@@ -1,0 +1,270 @@
+//! What scripts draw on a `<canvas>`, in captures and in live pages. Pages come
+//! from a local HTTP server on 127.0.0.1; another port is another origin.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_paint::{encode_png, Color, FontContext, Pixmap, Rect};
+use lean_shell::session::{Arrived, Cancel, Command, Navigation, PageSession, SessionOptions, Update};
+use lean_shell::{capture, default_renderer, style, CaptureOptions, LoadOptions, LoadedPage, PageLoader, Viewport};
+
+/// Path, headers, body.
+type Route = (&'static str, &'static str, Vec<u8>);
+type Hits = Arc<Mutex<HashMap<String, usize>>>;
+
+const PNG: &str = "Content-Type: image/png";
+const OPEN: &str = "Content-Type: image/png\r\nAccess-Control-Allow-Origin: *";
+
+fn serve(routes: Vec<Route>) -> (String, Hits) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Hits::default();
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            *counter.lock().unwrap().entry(path.clone()).or_default() += 1;
+            let (status, headers, body) = match routes.iter().find(|r| r.0 == path) {
+                Some(r) => ("200 OK", r.1, &r.2[..]),
+                None => ("404 Not Found", "Content-Type: text/plain", &b"no"[..]),
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(body);
+        }
+    });
+    (origin, hits)
+}
+
+/// A picture of one color.
+fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut p = Pixmap::new(w, h).unwrap();
+    for c in p.data_mut().chunks_exact_mut(4) {
+        c.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    encode_png(&p)
+}
+
+fn options() -> LoadOptions {
+    LoadOptions { viewport: Viewport { width: 400.0, height: 300.0, device_pixel_ratio: 1.0 }, ..LoadOptions::default() }
+}
+
+const HEAD: &str = "<!doctype html><style>body{margin:0}canvas{display:block}</style>";
+
+struct Shot {
+    page: LoadedPage,
+    pixels: Pixmap,
+    hits: Hits,
+}
+
+impl Shot {
+    fn at(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        let p = self.pixels.pixel(x, y).unwrap();
+        (p.red(), p.green(), p.blue())
+    }
+    fn text(&self) -> String {
+        let doc = &self.page.document;
+        let p = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("p")).unwrap();
+        doc.text_content(p)
+    }
+    fn hits(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+}
+
+fn shot(html: &str, mut routes: Vec<Route>) -> Shot {
+    routes.push(("/", "Content-Type: text/html; charset=utf-8", format!("{HEAD}{html}").into_bytes()));
+    let (origin, hits) = serve(routes);
+    let page = PageLoader::new().load(&format!("{origin}/"), &options()).unwrap();
+    let mut fonts = FontContext::new();
+    let mut styles = style(&page, options().viewport);
+    let opts = CaptureOptions { viewport: options().viewport, full_page: false, background: Color::WHITE };
+    let c = capture(&page, &mut styles, default_renderer(), &mut fonts, &opts).unwrap();
+    Shot { pixels: Pixmap::decode_png(&c.png).unwrap(), page, hits }
+}
+
+#[test]
+fn shapes_gradients_and_text_are_in_the_picture() {
+    let s = shot(
+        "<canvas id=c width=200 height=100></canvas><canvas id=d width=100 height=50 style='width:200px;height:100px'></canvas>\
+         <script>
+         const g = c.getContext('2d');
+         g.fillStyle = 'red'; g.fillRect(0, 0, 50, 50);
+         g.beginPath(); g.arc(75, 25, 20, 0, 7); g.fillStyle = '#00f'; g.fill();
+         const l = g.createLinearGradient(100, 0, 200, 0); l.addColorStop(0, 'black'); l.addColorStop(1, 'white');
+         g.fillStyle = l; g.fillRect(100, 0, 100, 50);
+         g.fillStyle = 'black'; g.font = '40px sans-serif'; g.textBaseline = 'top'; g.fillText('HHHH', 0, 55);
+         const h = d.getContext('2d'); h.filter = 'invert(1)'; h.fillStyle = 'white'; h.fillRect(0, 0, 50, 50);
+         h.filter = 'none'; h.drawImage(c, 0, 0, 50, 50, 50, 0, 50, 50);
+         </script>",
+        vec![],
+    );
+    assert_eq!(s.at(10, 10), (255, 0, 0));
+    assert_eq!((s.at(75, 25), s.at(52, 2)), ((0, 0, 255), (255, 255, 255)));
+    let (dark, light) = (s.at(110, 25).0, s.at(190, 25).0);
+    assert!(dark < 40 && light > 215, "{dark} {light}");
+    let ink = (0..100).filter(|x| s.at(*x, 75).0 < 80).count();
+    assert!((10..80).contains(&ink), "{ink} dark pixels of text");
+    // Scaled to twice its size, with a filter and a copy of the other.
+    assert_eq!((s.at(40, 150), s.at(150, 150)), ((0, 0, 0), (255, 0, 0)));
+}
+
+#[test]
+fn animations_and_sizes() {
+    let s = shot(
+        "<canvas id=c width=10 height=10></canvas><p></p><script>
+         const g = c.getContext('2d'); let n = 0;
+         const step = () => { if (++n === 5) c.width = c.height = 120; g.fillStyle = n < 10 ? 'red' : 'lime';
+           g.fillRect(0, 0, 120, 120); if (n < 10) requestAnimationFrame(step); else document.querySelector('p').textContent = c.getBoundingClientRect().width; };
+         requestAnimationFrame(step);
+         </script>",
+        vec![],
+    );
+    assert_eq!((s.at(110, 110), s.text().as_str()), ((0, 255, 0), "120"));
+}
+
+#[test]
+fn pictures_of_every_kind_can_be_drawn() {
+    let s = shot(
+        "<img src=/m.png hidden><canvas id=c width=200 height=100></canvas><p></p><script>
+         const g = c.getContext('2d'), note = (t) => { document.querySelector('p').textContent += t + ';' };
+         const a = new Image(); a.onload = () => { note('a' + a.naturalWidth + a.complete); g.drawImage(a, 0, 0) };
+         a.src = '/a.png'; note(a.complete);
+         const b = new Image(); b.src = '/none.png'; b.onerror = () => note('error');
+         b.decode().catch((e) => note(e.name));
+         onload = () => { g.drawImage(document.querySelector('img'), 50, 0);
+           g.fillStyle = g.createPattern(a, 'repeat'); g.fillRect(100, 0, 100, 100);
+           const u = c.toDataURL(); note(u.slice(0, 22)); note(g.getImageData(1, 1, 1, 1).data.join());
+           const i = new Image(); i.onload = () => { g.drawImage(i, 0, 50, 100, 50); note('round') }; i.src = u; };
+         </script>",
+        vec![("/a.png", PNG, png(20, 20, [0, 200, 0])), ("/m.png", PNG, png(30, 30, [0, 0, 200]))],
+    );
+    let text = s.text();
+    for part in ["false;", "a20true;", "error;", "EncodingError;", "data:image/png;base64,;", "0,200,0,255;", "round;"] {
+        assert!(text.contains(part), "{part} in {text}");
+    }
+    assert_eq!((s.at(10, 10), s.at(60, 10), s.at(150, 90)), ((0, 200, 0), (0, 0, 200), (0, 200, 0)));
+    // The copy of the canvas, at half its size.
+    assert_eq!((s.at(2, 52), s.at(30, 55)), ((0, 200, 0), (0, 0, 200)));
+    // The one in the markup was sent for before there was a canvas, and this
+    // server does not let anybody keep it.
+    assert!(s.hits("/a.png") == 1 && s.hits("/m.png") <= 2);
+}
+
+#[test]
+fn pages_without_a_canvas_load_no_more_than_before() {
+    let s = shot(
+        "<p></p><script>const i = new Image(); i.onload = () => document.querySelector('p').textContent = 'loaded'; i.src = '/a.png';</script>",
+        vec![("/a.png", PNG, png(2, 2, [0, 0, 0]))],
+    );
+    assert_eq!((s.text().as_str(), s.hits("/a.png")), ("loaded", 0));
+}
+
+#[test]
+fn a_picture_that_was_loaded_before_the_canvas_is_drawn() {
+    let s = shot(
+        "<p></p><script>const i = new Image(); i.onload = () => { const c = document.createElement('canvas');
+         document.body.prepend(c); c.getContext('2d').drawImage(i, 0, 0, 50, 50) }; i.src = '/a.png';</script>",
+        vec![("/a.png", PNG, png(2, 2, [1, 2, 3]))],
+    );
+    assert_eq!((s.at(20, 20), s.hits("/a.png")), ((1, 2, 3), 1));
+}
+
+/// A picture of another origin can be shown but not read, unless it came with
+/// CORS.
+#[test]
+fn pictures_of_others_taint() {
+    let (other, _) = serve(vec![("/x.png", OPEN, png(20, 20, [200, 0, 0]))]);
+    let page = |attribute: &str| {
+        shot(
+            &format!(
+                "<canvas id=c width=50 height=50></canvas><p></p><script>
+                 const g = c.getContext('2d'), out = [], p = document.querySelector('p');
+                 const i = new Image(); {attribute}
+                 i.onload = () => {{ g.drawImage(i, 0, 0);
+                   for (const f of [() => c.toDataURL(), () => g.getImageData(0, 0, 1, 1), () => c.toBlob(() => 0)])
+                     try {{ f(); out.push('read') }} catch (e) {{ out.push(e.name) }}
+                   const d = document.createElement('canvas'), h = d.getContext('2d'); h.drawImage(c, 0, 0);
+                   try {{ d.toDataURL(); out.push('read') }} catch (e) {{ out.push(e.name) }}
+                   p.textContent = out.join(); }};
+                 i.src = '{other}/x.png';</script>"
+            ),
+            vec![],
+        )
+    };
+    let closed = page("");
+    assert_eq!(closed.text(), "SecurityError,SecurityError,SecurityError,SecurityError");
+    assert_eq!(closed.at(10, 10), (200, 0, 0), "it is still shown");
+    assert_eq!(page("i.crossOrigin = 'anonymous';").text(), "read,read,read,read");
+}
+
+#[test]
+fn a_live_canvas_reports_what_changed() {
+    let html = format!(
+        "{HEAD}<canvas id=c width=100 height=100></canvas><script>const g = c.getContext('2d');
+         g.fillStyle = 'red'; g.fillRect(0, 0, 100, 100); const draw = (x) => g.fillRect(x, 20, 10, 10);
+         const i = new Image(); i.src = '/a.png'; let there = 0; i.onload = () => there = i.naturalWidth;</script>"
+    );
+    let (origin, _) = serve(vec![
+        ("/", "Content-Type: text/html", html.into_bytes()),
+        ("/a.png", PNG, png(20, 20, [0, 200, 0])),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    let mut o = SessionOptions::default();
+    o.load.viewport = options().viewport;
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(format!("{origin}/")), o).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let eval = |s: &mut PageSession, js: &str| {
+        s.command(Command::Eval(js.into()), Instant::now());
+        s.refresh();
+        let done = s.take_updates().into_iter().find_map(|u| match u {
+            Update::Evaluated(r) => Some(r.unwrap()),
+            _ => None,
+        });
+        done.unwrap()
+    };
+    let start = Instant::now();
+    while eval(&mut s, "there") != "20" {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        s.run(Instant::now());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    s.take_canvas_damage();
+    let shown = |s: &PageSession| s.paint(|l, fonts, _| l.display_list(fonts, Rect::new(0.0, 0.0, 400.0, 300.0)).images().len()).unwrap();
+    assert_eq!(shown(&s), 1);
+    let layouts = s.generation();
+    eval(&mut s, "draw(30)");
+    let damage = s.take_canvas_damage();
+    assert_eq!(damage.len(), 1);
+    let d = damage[0].1;
+    assert!((25..=30).contains(&d.x) && d.width <= 16 && d.height <= 16, "{d:?}");
+    assert_eq!(s.generation(), layouts, "drawing is no reason for a layout");
+    assert!(!s.has_drawn() && s.take_canvas_damage().is_empty());
+    eval(&mut s, "g.drawImage(i, 0, 0)");
+    assert_eq!(eval(&mut s, "g.getImageData(5, 5, 1, 1).data.join()"), "0,200,0,255");
+    // Hidden, frozen and shown again.
+    let bytes = s.memory().canvases;
+    assert_eq!(bytes, 100 * 100 * 4);
+    s.command(Command::Visible(false), Instant::now());
+    s.command(Command::Freeze, Instant::now());
+    assert!(s.memory().canvases < bytes / 4, "{}", s.memory().canvases);
+    s.command(Command::Visible(true), Instant::now());
+    s.refresh();
+    assert_eq!(eval(&mut s, "g.getImageData(5, 5, 1, 1).data.join()"), "0,200,0,255");
+    // A canvas that is gone gives everything back.
+    eval(&mut s, "c.width = 50, 0");
+    assert_eq!(eval(&mut s, "c.getBoundingClientRect().width"), "50");
+    assert!(s.generation() > layouts);
+}

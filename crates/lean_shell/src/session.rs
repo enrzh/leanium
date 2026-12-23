@@ -57,6 +57,7 @@ use crate::clock::Clock;
 use crate::css::document_base;
 use crate::feed::Edits;
 use crate::fonts;
+use crate::canvas;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
@@ -334,6 +335,8 @@ pub struct SessionMemory {
     pub images_encoded: usize,
     /// Decoded image pixels.
     pub images_decoded: usize,
+    /// Pixels of canvases.
+    pub canvases: usize,
     /// Glyphs and font tables, without the index of the system fonts.
     pub fonts: usize,
     /// The script heap with everything the engine allocated for it.
@@ -646,7 +649,7 @@ fn js_string(text: &str) -> String {
 }
 
 /// A name that a page cannot guess.
-fn random_name() -> String {
+pub(crate) fn random_name() -> String {
     use std::hash::{BuildHasher, Hasher};
     let part = || std::collections::hash_map::RandomState::new().build_hasher().finish();
     format!("lean{:016x}{:016x}", part(), part())
@@ -793,9 +796,11 @@ impl<'a> PageSession<'a> {
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(page_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
         let page = ScriptContext { security: security.clone(), cookies: options.script_cookies.clone() };
-        let mut services = Services::new(page);
+        let mut services = Services::new(page, opts.image_decoded_budget);
         services.group = options.group.clone();
         services.code = SiteCode::open(client.profile(), security.origin());
+        let canvases = services.canvases.clone();
+        let store = canvases.borrow().images.clone();
         let services = Rc::new(RefCell::new(services));
         let start = Start { client, budget: &live_budget, opts, page_url, cx: &cx, services: &services };
         let (loading, document) = Loading::new(start, incoming, charset, true);
@@ -818,7 +823,8 @@ impl<'a> PageSession<'a> {
             arrived: Vec::new(),
             fonts,
             images: Images {
-                store: ImageStore::new(opts.image_decoded_budget),
+                store,
+                canvases,
                 by_url: HashMap::new(),
                 by_node: HashMap::new(),
                 drawings: RefCell::new(Drawings::new(&security)),
@@ -1429,6 +1435,21 @@ impl<'a> PageSession<'a> {
         self.view.borrow().rebuilt.iter().map(|(why, n)| (*why, *n)).collect()
     }
 
+    /// Whether [`take_canvas_damage`](Self::take_canvas_damage) may have
+    /// something.
+    pub fn has_drawn(&self) -> bool {
+        self.view.borrow().images.canvases.borrow().is_drawn()
+    }
+
+    /// What scripts have drawn on canvases since the last call, in pixels of
+    /// each: the pictures in [`paint`](Self::paint) have changed without a new
+    /// layout.
+    pub fn take_canvas_damage(&mut self) -> Vec<(lean_paint::ImageId, lean_paint::DeviceRect)> {
+        let v = self.view.borrow();
+        let canvases = &mut *v.images.canvases.borrow_mut();
+        if canvases.is_drawn() { canvases.take_damage() } else { Vec::new() }
+    }
+
     /// What the page holds.
     pub fn memory(&mut self) -> SessionMemory {
         let script = match &mut self.engine {
@@ -1441,6 +1462,7 @@ impl<'a> PageSession<'a> {
         let dom = self.engine.doc(|d| d.memory_usage().total());
         let v = self.view.borrow();
         let images = v.images.store.memory_usage();
+        let canvases = v.images.canvases.borrow().bytes();
         let css = {
             let services = self.services.borrow();
             services.sheet_texts() + services.parsed_sheets()
@@ -1451,6 +1473,7 @@ impl<'a> PageSession<'a> {
             layout: v.layout.as_ref().map_or(0, |l| l.memory_usage()),
             images_encoded: images.encoded_bytes,
             images_decoded: images.decoded_bytes,
+            canvases,
             fonts: v.fonts.as_ref().map_or(0, |f| {
                 let m = f.memory_usage();
                 m.registered_font_bytes + m.glyph_cache_bytes + m.lookup_bytes
@@ -1601,6 +1624,13 @@ impl<'a> PageSession<'a> {
             };
             for (level, text) in console {
                 self.updates.push(Update::Console(format!("{level:?}: {text}")));
+            }
+            let shown = self.services.borrow().canvases.borrow_mut().take_shown();
+            if !shown.is_empty() {
+                let v = &mut *self.view.borrow_mut();
+                self.engine.doc(|d| v.arrived.extend(shown.into_iter().filter(|n| connected(d, *n))));
+                self.pending.arrived |= !v.arrived.is_empty();
+                v.layout_version = None;
             }
             if messages.is_empty() {
                 break;
@@ -1767,6 +1797,7 @@ impl<'a> PageSession<'a> {
         let before = self.before.as_mut().unwrap_or(&mut fresh);
         let view = self.view.clone();
         let mut view = view.borrow_mut();
+        self.services.borrow_mut().forget_nodes(&m);
         let v = &mut *view;
         let mut inserted = HashSet::new();
         self.engine.doc(|doc| {
@@ -2140,6 +2171,7 @@ impl<'a> PageSession<'a> {
         {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
+            let pictures = &self.services.borrow().pictures;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
             self.engine.doc(|doc| {
@@ -2162,6 +2194,12 @@ impl<'a> PageSession<'a> {
                         continue;
                     };
                     let key = request.url.to_string();
+                    if !images.by_url.contains_key(&key) {
+                        // Script may have loaded it already.
+                        if let Some(image) = pictures.by_url.get(&canvas::key(&key, request.mode == crate::security::RequestMode::Cors)) {
+                            images.by_url.insert(key.clone(), Some(*image));
+                        }
+                    }
                     if !images.by_url.contains_key(&key) {
                         if e.lazy {
                             assets.lazy.retain(|l| l.0 != e.node);
@@ -2276,14 +2314,14 @@ impl<'a> PageSession<'a> {
                 Asset::Drawing(url) => {
                     let Ok(body) = result else { continue };
                     let v = &mut *self.view.borrow_mut();
-                    let users = v.images.drawings.borrow_mut().arrived(&url, &body);
+                    let users = v.images.drawings.borrow_mut().arrived(&url, &body.bytes);
                     self.pending.arrived |= !users.is_empty();
                     self.engine.doc(|d| v.arrived.extend(users.into_iter().filter(|n| connected(d, *n))));
                     v.layout_version = None;
                 }
-                Asset::Font { rule, source, url } => self.font_arrived(rule, source, url, result),
+                Asset::Font { rule, source, url } => self.font_arrived(rule, source, url, result.map(|b| b.bytes)),
                 Asset::EarlyFont(url) => {
-                    if let Some((rule, source, result)) = self.assets.early.arrived(&url, result) {
+                    if let Some((rule, source, result)) = self.assets.early.arrived(&url, result.map(|b| b.bytes)) {
                         self.font_arrived(rule, source, url, result);
                     }
                 }
@@ -2395,6 +2433,7 @@ impl<'a> PageSession<'a> {
         self.frozen = false;
         self.hidden_since = now;
         self.set_activity(if on { Activity::Active } else { self.hidden_activity() });
+        self.view.borrow().images.canvases.borrow_mut().set_hidden(!on);
         if !on {
             self.drop_caches();
             if let Engine::Live(l) = &mut self.engine {
@@ -2453,7 +2492,8 @@ impl<'a> PageSession<'a> {
             }),
             Reliever::Images => {
                 let store = &v.images.store;
-                store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
+                let canvases = if all { v.images.canvases.borrow_mut().trim() } else { 0 };
+                canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
             }
             Reliever::Layout => {
                 let live = matches!(self.engine, Engine::Live(_));

@@ -30,15 +30,16 @@ use lean_net::{CacheMode, Client};
 use lean_paint::{FontContext, Point};
 use lean_style::{ScopedSheets, SheetSet, StyleContext, StyleMap, Url};
 
+use crate::canvas;
 use crate::clock::Clock;
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
-use crate::page::{ResourceError, ResourceKind};
+use crate::page::{LoadedImage, ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
-use crate::images::{ahead, has_lazy};
+use crate::images::{self, ahead, has_lazy};
 use crate::script_host::{too_deep, LayoutCost, Need, Services, ShellHost};
 use crate::security::{
-    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting,
+    element_nonce, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 
 /// The parser and the requests of the document itself.
@@ -240,6 +241,9 @@ pub(crate) enum Tag {
     Worker(u32, u32, bool),
     /// A script or module that the parser has not reached, by URL.
     Ahead(String, bool),
+    /// The picture of an `<img>` that script may draw, with its URL and the key
+    /// it is kept by.
+    Picture(NodeId, String, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -431,6 +435,8 @@ enum Answer {
     Data(u32, Vec<u8>),
     End(u32, Result<(), String>),
     Worker(u32, Result<WorkerSource, String>),
+    /// Of an `<img>` that script may draw; whether there is one.
+    Picture(NodeId, bool),
 }
 
 /// What the driver waits for, for the report.
@@ -612,6 +618,10 @@ impl<'a> Driver<'a> {
             report: ScriptReport::default(),
             mutations: Mutations::default(),
         };
+        let secret = crate::session::random_name();
+        let hook = format!("{}(\"{secret}\")", canvas::HOOK);
+        d.services.borrow_mut().pictures.secret = secret;
+        d.enter(|js| js.eval(&hook, "leanium:canvas").map(drop));
         for map in &import_maps {
             d.enter(|js| js.set_import_map(map));
         }
@@ -752,6 +762,7 @@ impl<'a> Driver<'a> {
         self.send_for_workers();
         self.send_requests();
         self.obey_sockets();
+        self.send_for_drawn();
         self.drain_mutations();
     }
 
@@ -782,6 +793,9 @@ impl<'a> Driver<'a> {
                     Answer::Data(id, data) => drop(js.response_data(id, data)),
                     Answer::End(id, result) => js.end_response(id, result),
                     Answer::Worker(id, result) => js.complete_worker_script(id, result),
+                    Answer::Picture(node, loaded) => {
+                        js.dispatch_event(node, if loaded { "load" } else { "error" }, false);
+                    }
                 }
                 Ok(())
             });
@@ -792,6 +806,7 @@ impl<'a> Driver<'a> {
         let new = self.js.take_mutations();
         let changed = !new.is_empty();
         self.report.mutations += new.records.len();
+        self.services.borrow_mut().forget_nodes(&new);
         let all = &mut self.mutations;
         if new.overflowed || all.records.len() + new.records.len() > 1 << 18 {
             all.records = Vec::new();
@@ -849,6 +864,21 @@ impl<'a> Driver<'a> {
             }
             // Only leaves `Orders::next` as what it stands for.
             Tag::Ahead(..) => {}
+            Tag::Picture(node, url, key) => {
+                let image = {
+                    let services = &mut *self.services.borrow_mut();
+                    let store = services.canvases.borrow().images.clone();
+                    let image = result.and_then(images::body_of).and_then(|body| images::add(&store, body));
+                    if let Ok(image) = &image {
+                        services.pictures.by_url.insert(key, *image);
+                    }
+                    image
+                };
+                if let Err(message) = &image {
+                    self.resource_error(url.clone(), ResourceKind::Image, message.clone());
+                }
+                self.picture_arrived(node, &url, image.ok());
+            }
             Tag::Worker(id, worker, first) => {
                 let source = self.worker_source(worker, first, result);
                 self.answers.push_back(Answer::Worker(id, source));
@@ -888,6 +918,49 @@ impl<'a> Driver<'a> {
             }
         }
         true
+    }
+
+    /// Before `load`, a page with canvases has the pictures of the document.
+    fn want_pictures(&mut self) {
+        let services = &self.services;
+        let base = self.loading.as_ref().map_or(self.page_url, |l| l.base());
+        self.js.with_document(|doc| {
+            let services = &mut *services.borrow_mut();
+            let drawn = !services.canvases.borrow().is_empty();
+            if services.pictures.loader.is_some() && (drawn || doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::CANVAS))) {
+                services.pictures.want_all(doc, base);
+            }
+        });
+        self.send_for_drawn();
+    }
+
+    /// Sends for the pictures that script wants to draw.
+    fn send_for_drawn(&mut self) {
+        let wanted = self.services.borrow_mut().pictures.take_wanted();
+        for (node, url) in wanted {
+            let request = Url::parse(&url).ok().filter(|u| allowed(self.page_url, u)).filter(|_| self.opts.load_images);
+            let Some(target) = request else {
+                self.picture_arrived(node, &url, None);
+                continue;
+            };
+            let request = self.js.with_document(|doc| SubresourceRequest::of_element(target, Destination::Image, doc, node));
+            let key = canvas::key(&url, request.mode == RequestMode::Cors);
+            let known = self.services.borrow().pictures.by_url.get(&key).copied();
+            match known {
+                Some(image) => self.picture_arrived(node, &url, Some(image)),
+                None => {
+                    let (_, job) = images::image_job(request, self.opts);
+                    self.submit(Tag::Picture(node, url, key), job);
+                }
+            }
+        }
+    }
+
+    /// Tells the element about its picture.
+    fn picture_arrived(&mut self, node: NodeId, url: &str, image: Option<LoadedImage>) {
+        if self.services.borrow_mut().pictures.arrived(node, url, image) {
+            self.answers.push_back(Answer::Picture(node, image.is_some()));
+        }
     }
 
     /// Whether something may arrive for scripts.
@@ -1103,6 +1176,7 @@ impl<'a> Driver<'a> {
     fn pending_before_load(&self) -> bool {
         let waiting = |s: &Script| s.when == When::Async && !matches!(s.source, Source::Done);
         self.loading.as_ref().is_some_and(Loading::is_busy)
+            || self.services.borrow().pictures.is_waiting()
             || self.orders.in_flight > 0
             && (self.blocking > 0 || !self.inserted_modules.is_empty() || self.scripts.iter().any(waiting))
     }

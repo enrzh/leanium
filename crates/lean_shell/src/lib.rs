@@ -23,6 +23,7 @@
 #![warn(missing_docs)]
 
 mod arrive;
+mod canvas;
 mod clock;
 mod codestore;
 mod computed;

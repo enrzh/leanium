@@ -23,6 +23,7 @@
 
 use super::*;
 use crate::arrive::{Incoming, Text};
+use crate::canvas::Loader;
 use crate::css::{import_request, imports_of, sheets_of};
 use crate::feed::{Edits, Feed, Stop};
 use crate::images::Asset;
@@ -133,6 +134,7 @@ impl Orders {
             Tag::Inserted(_) => "resource",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",
+            Tag::Picture(..) => "picture",
         };
         let flight = Flight { url: job.request.url.clone(), what, sent: Instant::now(), patience };
         self.flights.insert(self.last, flight);
@@ -358,6 +360,8 @@ impl<'a> Loading<'a> {
         let scripting = opts.scripts.enabled && services.borrow().page.security.allows_scripts();
         let (feed, document) = Feed::new(scripting);
         services.borrow_mut().feed = Some(Box::new(feed));
+        services.borrow_mut().pictures.loader =
+            opts.load_images.then(|| Loader { client: client.clone(), budget: budget.clone(), opts: opts.clone() });
         let wake = incoming.wake().clone();
         let loading = Loading {
             client: client.clone(),
@@ -1083,6 +1087,7 @@ impl Driver<'_> {
             js.fire_dom_content_loaded();
             Ok(())
         });
+        self.want_pictures();
         Step::Done
     }
 }

@@ -3,12 +3,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 use std::time::Duration;
 
 use lean_dom::{atoms, Document, NodeId};
 use lean_paint::{FontContext, ImageId, ImageStore, Point};
 use lean_style::{FontFace, ScopedSheets, SheetSet, StyleMap, Url};
 
+use crate::canvas::SharedCanvases;
 use crate::options::Viewport;
 use crate::scripts::ScriptReport;
 use crate::security::{Initiator, PageSecurity};
@@ -123,6 +125,9 @@ pub struct LoadedImage {
     pub height: u32,
     /// Encoded size in bytes.
     pub bytes: usize,
+    /// Whether scripts of the page may read its pixels: it is from the origin
+    /// of the page or came with CORS.
+    pub readable: bool,
 }
 
 /// The images of a page, by absolute URL (fragment removed).
@@ -131,7 +136,9 @@ pub struct LoadedImage {
 /// for `<img>` elements and [`get`](Self::get) for CSS `url(...)` values.
 pub struct LoadedImages {
     /// Holds the encoded files; decodes them when painting.
-    pub store: ImageStore,
+    pub store: Rc<ImageStore>,
+    /// What scripts have drawn.
+    pub(crate) canvases: SharedCanvases,
     pub(crate) by_url: HashMap<String, LoadedImage>,
     /// The URL an element shows, and its pixels per CSS px.
     pub(crate) by_node: HashMap<NodeId, (String, f32)>,
@@ -151,9 +158,11 @@ pub(crate) struct PendingFont {
 }
 
 impl LoadedImages {
-    pub(crate) fn new(store: ImageStore, page: &PageSecurity) -> Self {
+    pub(crate) fn new(canvases: SharedCanvases, page: &PageSecurity) -> Self {
+        let store = canvases.borrow().images.clone();
         LoadedImages {
             store,
+            canvases,
             by_url: HashMap::new(),
             by_node: HashMap::new(),
             drawings: RefCell::new(Drawings::new(page)),

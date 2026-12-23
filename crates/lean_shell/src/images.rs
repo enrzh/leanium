@@ -2,7 +2,7 @@
 //! fonts, registering them.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,11 +15,12 @@ use lean_style::{
     BackgroundImage, ComputedStyle, Content, ContentItem, FontFace, MediaQueryList, StyleContext, StyleMap, Url,
 };
 
+use crate::canvas::SharedCanvases;
 use crate::fonts::{self, walk_displayed};
 use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job, Wake};
-use crate::security::{Credentials, Destination, PageSecurity, RequestMode, SubresourceRequest};
+use crate::security::{Credentials, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use crate::shadow::{around, below};
 use crate::svg::without_fragment;
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
@@ -114,8 +115,26 @@ pub(crate) enum Asset {
     EarlyFont(String),
 }
 
+/// The contents of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Body {
+    pub bytes: Vec<u8>,
+    /// Whether script may see them; see [`Tainting`].
+    pub readable: bool,
+}
+
 /// Fetches images and fonts and hands over their contents, fonts unpacked.
-pub(crate) type AssetFetcher = Fetcher<Asset, Vec<u8>>;
+pub(crate) type AssetFetcher = Fetcher<Asset, Body>;
+
+/// What a response brings, unless the server says that it is something else.
+pub(crate) fn body_of(response: SubresourceResponse) -> Result<Body, String> {
+    let readable = response.tainting != Tainting::Opaque;
+    let response = response.into_internal();
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    Ok(Body { bytes: response.body, readable })
+}
 
 /// See [`AssetFetcher`].
 pub(crate) fn asset_fetcher(
@@ -126,15 +145,23 @@ pub(crate) fn asset_fetcher(
     wake: &Wake,
 ) -> AssetFetcher {
     Fetcher::with(client, page, budget, workers, wake, |job, response| {
-        let response = response.into_internal();
-        if !(200..300).contains(&response.status) {
-            return Err(format!("HTTP {}", response.status));
+        let mut body = body_of(response)?;
+        if job.request.destination == Destination::Font {
+            body.bytes = unpack_font(body.bytes).map_err(|e| e.to_string())?;
         }
-        match job.request.destination {
-            Destination::Font => unpack_font(response.body).map_err(|e| e.to_string()),
-            _ => Ok(response.body),
-        }
+        Ok(body)
     })
+}
+
+/// The request of an `<img>` that is not at hand; `cors` says whether it has a
+/// `crossorigin` attribute, and whether that wants cookies.
+pub(crate) fn script_request(url: &str, cors: Option<bool>) -> Option<SubresourceRequest> {
+    let mut request = SubresourceRequest::new(Url::parse(url).ok()?, Destination::Image);
+    if let Some(cookies) = cors {
+        request.mode = RequestMode::Cors;
+        request.credentials = if cookies { Credentials::Include } else { Credentials::SameOrigin };
+    }
+    Some(request)
 }
 
 /// The job for a picture.
@@ -333,8 +360,8 @@ pub(crate) fn is_above(doc: &Document, layout: &LayoutResult, node: NodeId, bott
         .is_none_or(|r| r.y <= bottom)
 }
 
-/// Fetches the page's images and fonts in parallel. The images are registered
-/// in a new store, the fonts kept for the first renderer.
+/// Fetches the page's images and fonts in parallel. The images join those
+/// that scripts have loaded, the fonts kept for the first renderer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_images(
     client: &Arc<Client>,
@@ -348,16 +375,18 @@ pub(crate) fn load_images(
     budget: &Arc<Budget>,
     context: &mut Option<FontContext>,
     errors: &mut Vec<ResourceError>,
+    (canvases, by_url): (SharedCanvases, HashMap<String, LoadedImage>),
 ) -> LoadedImages {
     let started = Instant::now();
-    let mut images = LoadedImages::new(ImageStore::new(opts.image_decoded_budget), page);
+    let mut images = LoadedImages::new(canvases, page);
+    images.by_url = by_url;
     let rules = styles.font_faces();
     let mut jobs: Vec<(Asset, Job)> = Vec::new();
     if opts.load_fonts {
         jobs.extend(fonts::needed(doc, styles, &[doc.root()]).into_iter().filter_map(|rule| font_job(rules, rule, 0, opts)));
     }
     let found = if opts.load_images { find(doc, styles, base, cx, &[doc.root()]) } else { Found::default() };
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = images.by_url.keys().cloned().collect();
     let mut later = Vec::new();
     for element in found.elements {
         let request = match element.request {
@@ -469,8 +498,8 @@ pub(crate) fn load_images(
             None => break,
         };
         let (asset, result) = match asset {
-            Asset::EarlyFont(url) => match early_fonts.arrived(&url, result) {
-                Some((rule, source, result)) => (Asset::Font { rule, source, url }, result),
+            Asset::EarlyFont(url) => match early_fonts.arrived(&url, result.map(|b| b.bytes)) {
+                Some((rule, source, result)) => (Asset::Font { rule, source, url }, result.map(|bytes| Body { bytes, readable: false })),
                 None => continue,
             },
             Asset::Image(url) if was_early && !wanted.contains(&url) => continue,
@@ -481,7 +510,7 @@ pub(crate) fn load_images(
         match asset {
             Asset::EarlyFont(_) => {}
             Asset::Drawing(url) => match result {
-                Ok(body) => drop(images.drawings.borrow_mut().arrived(&url, &body)),
+                Ok(body) => drop(images.drawings.borrow_mut().arrived(&url, &body.bytes)),
                 Err(why) => fail(&url, ResourceKind::Image, why),
             },
             Asset::Image(url) => match result.map(|body| add(&images.store, body)) {
@@ -492,7 +521,7 @@ pub(crate) fn load_images(
                 Err(why) => fail(&url, ResourceKind::Image, why),
             },
             Asset::Font { rule, source, url } => match result {
-                Ok(data) => fonts.push(PendingFont { rule, face: rules[rule].clone(), url, data }),
+                Ok(data) => fonts.push(PendingFont { rule, face: rules[rule].clone(), url, data: data.bytes }),
                 Err(why) => {
                     fail(&url, ResourceKind::Font, why);
                     let more = started.elapsed() < opts.font_deadline;
@@ -510,14 +539,14 @@ pub(crate) fn load_images(
 }
 
 /// Registers a picture.
-pub(crate) fn add(store: &ImageStore, body: Vec<u8>) -> Result<LoadedImage, String> {
-    let bytes = body.len();
-    let id = store.add(Arc::<[u8]>::from(body)).map_err(|e| match e {
+pub(crate) fn add(store: &ImageStore, body: Body) -> Result<LoadedImage, String> {
+    let (bytes, readable) = (body.bytes.len(), body.readable);
+    let id = store.add(Arc::<[u8]>::from(body.bytes)).map_err(|e| match e {
         ImageError::Unsupported(why) => format!("unsupported image: {why}"),
         e => e.to_string(),
     })?;
     let (width, height) = store.size(id).unwrap_or((0, 0));
-    Ok(LoadedImage { id, width, height, bytes })
+    Ok(LoadedImage { id, width, height, bytes, readable })
 }
 
 #[cfg(test)]

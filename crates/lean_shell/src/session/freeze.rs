@@ -132,6 +132,7 @@ impl PageSession<'_> {
         }
         self.drop_caches();
         self.strip();
+        self.view.borrow().images.canvases.borrow_mut().trim();
         if let Engine::Live(l) = &mut self.engine {
             l.set_activity(lean_js::Activity::Frozen);
             l.low_memory(lean_js::MemoryPressure::Critical);

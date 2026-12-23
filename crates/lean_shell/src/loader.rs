@@ -117,7 +117,7 @@ impl PageLoader {
         let page = ScriptContext { security: Arc::new(security), cookies: self.cookies.clone() };
         let vp = opts.viewport;
         let cx = context(&final_url, vp);
-        let mut services = Services::new(page);
+        let mut services = Services::new(page, opts.image_decoded_budget);
         services.code = SiteCode::open(self.client.profile(), services.page.security.origin());
         let services = Rc::new(RefCell::new(services));
         let start = Start {
@@ -242,6 +242,10 @@ impl PageLoader {
 
         // Images.
         let t = Instant::now();
+        let pictures = {
+            let services = &mut *services.borrow_mut();
+            (services.canvases.clone(), std::mem::take(&mut services.pictures.by_url))
+        };
         let images: LoadedImages = load_images(
             &self.client,
             &security,
@@ -254,6 +258,7 @@ impl PageLoader {
             &budget,
             &mut fonts,
             &mut errors,
+            pictures,
         );
         timings.fetch_images = t.elapsed();
         timings.to_first_paint_ready = started.elapsed();

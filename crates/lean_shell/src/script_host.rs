@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    BroadcastGroup, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
     WorkerRequest, WorkerScriptKind, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
-use lean_paint::{FontContext, Point};
+use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap};
 
+use crate::canvas::{self, Canvases, Pictures, SharedCanvases};
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
@@ -198,12 +199,32 @@ pub(crate) struct Services {
     pub scrolls: HashMap<NodeId, Point>,
     /// What of that has not fired `scroll` yet; `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
+    /// What scripts draw on, with all pictures of the page.
+    pub canvases: SharedCanvases,
+    /// The pictures that they may draw.
+    pub pictures: Pictures,
 }
 
 impl Services {
-    pub fn new(page: ScriptContext) -> Services {
+    /// Drops what is known about nodes that are gone, as others get their names.
+    pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
+        if self.pictures.is_empty() && self.canvases.borrow().is_empty() {
+            return;
+        }
+        for record in &news.records {
+            if let lean_js::MutationRecord::Freed { node } = record {
+                self.pictures.forget(*node);
+                self.canvases.borrow_mut().forget(*node);
+            }
+        }
+    }
+
+    /// `decoded` limits the bytes of decoded pictures.
+    pub fn new(page: ScriptContext, decoded: usize) -> Services {
         Services {
             page,
+            canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
+            pictures: Pictures::default(),
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -428,6 +449,8 @@ impl Services {
 
 pub(crate) struct ShellHost {
     pub services: Rc<RefCell<Services>>,
+    /// Those of `services`.
+    pub canvases: SharedCanvases,
     clock: Clock,
     cx: StyleContext<'static>,
     console: bool,
@@ -444,8 +467,10 @@ impl ShellHost {
         console: bool,
         layout_budget: Duration,
     ) -> ShellHost {
+        let canvases = services.borrow().canvases.clone();
         ShellHost {
             services,
+            canvases,
             clock,
             cx,
             console,
@@ -717,7 +742,62 @@ impl JsHost for ShellHost {
         }
     }
 
+    fn draws_canvas(&mut self) -> bool {
+        true
+    }
+
+    fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
+        self.canvases.borrow_mut().open(id, node, width, height)
+    }
+
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        let services = &mut *self.services.borrow_mut();
+        let (fonts, pictures) = (services.fonts.get_or_insert_with(FontContext::new), &services.pictures);
+        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.here(n).map(|i| i.id));
+    }
+
+    fn canvas_close(&mut self, id: CanvasId) {
+        self.canvases.borrow_mut().close(id);
+    }
+
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        self.canvases.borrow_mut().read(id, area)
+    }
+
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        self.canvases.borrow_mut().write(id, area, pixels);
+    }
+
+    fn canvas_encode(&mut self, id: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
+        self.canvases.borrow_mut().encode(id, kind, quality)
+    }
+
+    fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
+        self.canvases.borrow_mut().decode(id, file, max_pixels)
+    }
+
+    fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        let services = &mut *self.services.borrow_mut();
+        Some(canvas::measure(services.fonts.get_or_insert_with(FontContext::new), text, font))
+    }
+
+    fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
+        let services = &mut *self.services.borrow_mut();
+        let canvases = self.canvases.borrow();
+        if let Some(answer) = services.pictures.told_about(node, !canvases.is_empty()) {
+            return answer;
+        }
+        services.pictures.get(node, &canvases, &services.page.security).map(|i| (i.width, i.height))
+    }
+
+    fn image_is_readable(&mut self, node: NodeId) -> bool {
+        self.services.borrow().pictures.here(node).is_some_and(|i| i.readable)
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
+        if self.services.borrow_mut().pictures.hear(message) {
+            return;
+        }
         if self.console {
             let text: String = message.chars().take(2000).collect();
             eprintln!("leanium: console {level:?}: {text}");

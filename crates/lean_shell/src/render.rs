@@ -55,6 +55,9 @@ impl lean_layout::ImageResolver for PageImages<'_> {
         if doc.tag(element) == Some(a::SVG) {
             return images.drawings.borrow_mut().picture(doc, self.1, &images.store, self.2, element);
         }
+        if doc.tag(element) == Some(a::CANVAS) {
+            return images.canvases.borrow().picture(doc, element);
+        }
         images.for_node(element).map(|i| resolved(i, images.density(element)))
     }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
 use lean_js::{
-    BroadcastGroup, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_document, BoxIndex, Change, LayoutResult, ResolvedImage, Size, Updated};
@@ -17,6 +17,7 @@ use lean_style::{
     compute_styles_with, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
 };
 
+use crate::canvas::{self, SharedCanvases};
 use crate::computed::computed_value;
 use crate::incremental::Look;
 use crate::page::LoadedImage;
@@ -36,7 +37,9 @@ const FRAME_MS: f64 = 1000.0 / 60.0;
 
 /// The images of a live page.
 pub(crate) struct Images {
-    pub store: ImageStore,
+    pub store: Rc<ImageStore>,
+    /// What scripts have drawn.
+    pub canvases: SharedCanvases,
     /// By absolute URL; `None` for those that are on their way or failed.
     pub by_url: HashMap<String, Option<LoadedImage>>,
     /// What elements show, and its pixels per CSS px.
@@ -51,12 +54,22 @@ impl Images {
     }
 }
 
+impl Images {
+    /// The picture of an element, if it is here.
+    fn shown(&self, node: NodeId) -> Option<&LoadedImage> {
+        self.at(&self.by_node.get(&node)?.0)
+    }
+}
+
 struct Resolver<'a>(&'a Images, &'a StyleMap, &'a FontContext);
 
 impl lean_layout::ImageResolver for Resolver<'_> {
     fn element_image(&self, doc: &Document, element: NodeId) -> Option<ResolvedImage> {
         if doc.tag(element) == Some(atoms::SVG) {
             return self.0.drawings.borrow_mut().picture(doc, self.1, &self.0.store, self.2, element);
+        }
+        if doc.tag(element) == Some(atoms::CANVAS) {
+            return self.0.canvases.borrow().picture(doc, element);
         }
         let (url, density) = self.0.by_node.get(&element)?;
         self.0.at(url).map(|i| resolved(i, *density))
@@ -479,6 +492,9 @@ impl JsHost for LiveHost {
             if let Some(text) = message.strip_prefix(v.secret.as_str()) {
                 return v.message(text);
             }
+            if self.services.borrow_mut().pictures.hear(message) {
+                return;
+            }
             if v.console.len() < MAX_CONSOLE {
                 let text = message.chars().take(2000).collect();
                 v.console.push((level, text));
@@ -565,9 +581,61 @@ impl JsHost for LiveHost {
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         let v = self.view.borrow();
-        let (url, density) = v.images.by_node.get(&node)?;
-        let size = resolved(v.images.at(url)?, *density).size;
-        Some((size.width.round() as u32, size.height.round() as u32))
+        if !self.services.borrow().pictures.is_told() {
+            let shown = v.images.by_node.get(&node);
+            if let Some((image, density)) = shown.and_then(|(url, density)| Some((v.images.at(url)?, density))) {
+                let size = resolved(image, *density).size;
+                return Some((size.width.round() as u32, size.height.round() as u32));
+            }
+        }
+        drop(v);
+        self.shell.image_size(node)
+    }
+
+    fn image_is_readable(&mut self, node: NodeId) -> bool {
+        let shown = self.view.borrow().images.shown(node).map(|i| i.readable);
+        shown.unwrap_or_else(|| self.shell.image_is_readable(node))
+    }
+
+    fn draws_canvas(&mut self) -> bool {
+        true
+    }
+
+    fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
+        self.shell.canvas_open(id, node, width, height)
+    }
+
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        let services = self.services.borrow();
+        let v = &mut *self.view.borrow_mut();
+        let (fonts, images) = (v.fonts.get_or_insert_with(FontContext::new), &v.images);
+        let picture = |n| images.shown(n).copied().or_else(|| services.pictures.here(n)).map(|i| i.id);
+        images.canvases.borrow_mut().draw(id, commands, fonts, &picture);
+    }
+
+    fn canvas_close(&mut self, id: CanvasId) {
+        self.shell.canvas_close(id)
+    }
+
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        self.shell.canvas_read(id, area)
+    }
+
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        self.shell.canvas_write(id, area, pixels)
+    }
+
+    fn canvas_encode(&mut self, id: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
+        self.shell.canvas_encode(id, kind, quality)
+    }
+
+    fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
+        self.shell.canvas_decode(id, file, max_pixels)
+    }
+
+    fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        let v = &mut *self.view.borrow_mut();
+        Some(canvas::measure(v.fonts.get_or_insert_with(FontContext::new), text, font))
     }
 
     fn now(&mut self) -> f64 {
