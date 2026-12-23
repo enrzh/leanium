@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue};
+use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
@@ -30,6 +30,7 @@ use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, From
 use crate::feed::Feed;
 use crate::web_storage::{WebStorage, Whose};
 use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
+use crate::session::files::Chosen;
 use crate::session::forms::{self, Submission};
 use crate::session::Navigation;
 use crate::frames::{windows, Frames, Place};
@@ -216,7 +217,7 @@ pub(crate) struct Services {
     /// The pictures that they may draw.
     pub pictures: Pictures,
     /// The files that the user has chosen for its forms.
-    pub files: forms::Chosen,
+    pub files: Chosen,
     /// What was fetched for the layout that script sees, see
     /// [`Services::fetch_shown`].
     pub tried: Tried,
@@ -261,6 +262,12 @@ impl Services {
         self.touched.filter(|at| at.elapsed() < crate::frames::ACTIVATION)
     }
 
+    /// Script has put these files into a control.
+    pub fn set_files(&mut self, control: NodeId, files: Vec<InputFile>) {
+        let desk = &mut *self.frames.desk.borrow_mut();
+        self.files.set(&mut desk.lent, self.page.security.origin(), control, files);
+    }
+
     /// Drops what is known about nodes that are gone, as others get their names.
     pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
         if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.files.is_empty() && self.states.memory_usage() == 0 {
@@ -268,7 +275,7 @@ impl Services {
         }
         for record in &news.records {
             if let lean_js::MutationRecord::Freed { node } = record {
-                self.files.remove(node);
+                self.files.forget(*node);
                 self.states.remove(*node);
                 self.pictures.forget(*node);
                 self.canvases.borrow_mut().forget(*node);
@@ -365,7 +372,7 @@ impl Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             pictures: Pictures::default(),
-            files: forms::Chosen::new(),
+            files: Chosen::default(),
             tried: Tried::default(),
             without: RefCell::default(),
             is_loaded: false,
@@ -1276,6 +1283,20 @@ impl JsHost for ShellHost {
             desk.borrow_mut().open(&self.services);
             blank(Some(origin()), desk, Whom::Within(me, element))
         })
+    }
+
+    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        self.services.borrow().files.told(input)
+    }
+
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        let services = &*self.services.borrow();
+        let desk = services.frames.desk.borrow();
+        desk.lent.read(services.page.security.origin(), id, start, into)
+    }
+
+    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.services.borrow_mut().set_files(input, files);
     }
 
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {

@@ -25,6 +25,7 @@
 
 mod driver;
 mod edit;
+pub(crate) mod files;
 pub(crate) mod forms;
 mod frames;
 mod freeze;
@@ -54,6 +55,7 @@ use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleCon
 
 pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
+pub use files::PickedFile;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
@@ -1193,11 +1195,12 @@ impl<'a> PageSession<'a> {
         s.run(Instant::now());
         s.autofocus();
         s.refresh();
-        let forms = {
+        let (forms, files) = {
             let frames = &s.services.borrow().frames;
-            let forms = frames.desk.borrow_mut().forms.remove(&frames.seat.me);
-            forms.unwrap_or_default()
+            let left = frames.desk.borrow_mut().left.remove(&frames.seat.me);
+            left.unwrap_or_default()
         };
+        files.into_iter().for_each(|(control, files)| s.services.borrow_mut().set_files(control, files));
         forms.into_iter().for_each(|(form, by)| s.submit(form, by));
         Some(s)
     }

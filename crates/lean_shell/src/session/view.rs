@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue, NavigationKind, NavigationRequest};
+use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -628,6 +628,18 @@ impl JsHost for LiveHost {
     }
 
     /// What `bridge.js` and the scripts of all pages have to say.
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        self.shell.chosen_files(view, input)
+    }
+
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        self.shell.read_file(id, start, into)
+    }
+
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.shell.files_set(view, input, files)
+    }
+
     fn told(&mut self, dom: &DomView, name: &str, values: &[HostArg]) -> JsValue {
         if name.starts_with("storage ") {
             return self.shell.told(dom, name, values);

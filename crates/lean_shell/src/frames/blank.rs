@@ -3,12 +3,13 @@
 //! Once there is something, it gets one: see [`Frames::adopt`](super::Frames::adopt).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasFont, CanvasTextMetrics, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, JsHost, LogLevel,
+    CanvasFont, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
@@ -43,12 +44,16 @@ pub(crate) struct Blank {
 /// Forms with the buttons that submit them.
 pub(crate) type Forms = Vec<(NodeId, Option<NodeId>)>;
 
+/// What script has put into file controls.
+pub(crate) type Files = BTreeMap<NodeId, Vec<InputFile>>;
+
 /// What an empty document leaves to its session.
 pub(super) struct Legacy {
     /// Its policies, with those that script has written into it.
     pub page: Arc<PageSecurity>,
     /// The forms that script has submitted.
     pub forms: Forms,
+    pub files: Files,
 }
 
 impl Blank {
@@ -67,7 +72,7 @@ impl Blank {
 pub(crate) fn blank(origin: Option<Origin>, desk: Rc<RefCell<Desk>>, me: Whom) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
     let page = origin.as_ref().map(|o| o.page.security.clone());
-    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), forms: Forms::new() })));
+    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), forms: Forms::new(), files: Files::new() })));
     let host: Box<dyn JsHost> = Box::new(Blank { origin, shell: None, desk: desk.clone(), me, legacy: legacy.clone() });
     let host = Rc::new(RefCell::new(host));
     if let Some(legacy) = legacy {
@@ -89,6 +94,22 @@ impl JsHost for Blank {
         let lead = desk.judge(self.me, request);
         lead.into_iter().for_each(|l| desk.post(l));
         true
+    }
+
+    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        let by_script = self.legacy.as_ref().is_some_and(|l| l.borrow().files.contains_key(&input));
+        (!by_script).then(Vec::new)
+    }
+
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        let Some(legacy) = &self.legacy else { return false };
+        self.desk.borrow().lent.read(legacy.borrow().page.origin(), id, start, into)
+    }
+
+    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
+        if let Some(legacy) = &self.legacy {
+            legacy.borrow_mut().files.insert(input, files);
+        }
     }
 
     fn submit_form(&mut self, _: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {

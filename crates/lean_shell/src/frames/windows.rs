@@ -37,6 +37,7 @@ use super::{Asker, Lead, Step, Whom};
 use crate::clock::Clock;
 use crate::engine::Js;
 use crate::script_host::Services;
+use crate::session::files::Lent;
 use crate::security::{PageSecurity, ReferrerPolicy};
 use crate::session::{js_string, random_name, resolve_link, Navigation};
 
@@ -61,8 +62,11 @@ pub(crate) struct Desk {
     /// Documents whose script has asked for the window of an empty frame, which
     /// may not be among the speakers yet.
     opened: Vec<Weak<RefCell<Services>>>,
-    /// What was submitted in documents before they had a session.
-    pub forms: BTreeMap<u32, blank::Forms>,
+    /// The files that the user has chosen in the documents of the engine.
+    pub lent: Lent,
+    /// What was submitted and put into file controls in documents before they
+    /// had a session.
+    pub left: BTreeMap<u32, (blank::Forms, blank::Files)>,
     /// The empty documents that may be filled.
     waiting: Vec<Waiting>,
 }
@@ -413,7 +417,7 @@ impl Windows {
 
     /// Makes the empty document of a frame a real one, as it is: from now on
     /// `host` answers for it. The forms that were submitted in it go to
-    /// [`Desk::forms`].
+    /// [`Desk::left`].
     ///
     /// # Errors
     ///
@@ -425,9 +429,12 @@ impl Windows {
         let parent = parent.ok_or_else(gone)?;
         let element = self.own.get(&around).and_then(|own| own.iter().find(|o| o.1 == id)).ok_or_else(gone)?.0;
         let frame = js.frame_of(parent, element).ok_or_else(gone)?;
-        let place = self.desk.borrow().find_blank(around, id, element).and_then(|w| Some((w.host.upgrade()?, std::mem::take(&mut w.legacy.borrow_mut().forms))));
-        let (place, forms) = place.ok_or_else(gone)?;
-        self.desk.borrow_mut().forms.insert(id, forms);
+        let place = self.desk.borrow().find_blank(around, id, element).and_then(|w| {
+            let legacy = &mut *w.legacy.borrow_mut();
+            Some((w.host.upgrade()?, (std::mem::take(&mut legacy.forms), std::mem::take(&mut legacy.files))))
+        });
+        let (place, left) = place.ok_or_else(gone)?;
+        self.desk.borrow_mut().left.insert(id, left);
         // The old one may hold what is borrowed here.
         let old = place.replace(host);
         drop(old);
