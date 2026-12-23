@@ -683,6 +683,88 @@ fn idle_connection_is_closed_and_reopened() {
     assert!(c.stats().peak_total_connections <= 1);
 }
 
+/// Passes connections on to `port`. Those that were open when `frozen` was counted up go silent, as
+/// if a router had forgotten them.
+fn relay(port: u16) -> (u16, Arc<AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (own, frozen) = (l.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
+    let f = frozen.clone();
+    std::thread::spawn(move || {
+        for near in l.incoming().flatten() {
+            let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let age = f.load(Ordering::SeqCst);
+            for (mut from, mut to) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    let mut b = [0; 4096];
+                    while let Ok(n) = from.read(&mut b) {
+                        if n == 0 {
+                            break;
+                        }
+                        if f.load(Ordering::SeqCst) == age && to.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    if f.load(Ordering::SeqCst) == age {
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    }
+                });
+            }
+        }
+    });
+    (own, frozen)
+}
+
+#[test]
+fn a_connection_that_died_in_silence_is_replaced() {
+    let s = start(Config::h2(|r| Reply { delay: Duration::from_millis(if r.path == "/slow" { 900 } else { 0 }), ..Reply::ok(b"x") }));
+    let (port, frozen) = relay(s.port);
+    let c = s.client_with(ClientConfig { h2_idle_timeout: Duration::from_millis(400), h2_site_idle_timeout: Duration::from_secs(60), connect_timeout: Some(Duration::from_millis(500)), ..ClientConfig::default() });
+    let get = |path: &str| {
+        let mut r = Request::get(format!("https://localhost:{port}{path}"));
+        r.priority = lean_net::Priority::Document;
+        let start = Instant::now();
+        (c.fetch(&r).map(|r| r.status), start.elapsed())
+    };
+    assert_eq!(get("/").0.unwrap(), 200);
+    std::thread::sleep(Duration::from_millis(300));
+    // Slower than the limit for an answer, but the connection works.
+    assert_eq!(get("/slow").0.unwrap(), 200);
+    assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+    std::thread::sleep(Duration::from_millis(300));
+    frozen.fetch_add(1, Ordering::SeqCst);
+    let (status, took) = get("/");
+    assert_eq!(status.unwrap(), 200);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(s.accepted.load(Ordering::SeqCst), 2);
+    // What may have had an effect is not sent twice.
+    std::thread::sleep(Duration::from_millis(300));
+    frozen.fetch_add(1, Ordering::SeqCst);
+    let mut post = Request::get(format!("https://localhost:{port}/"));
+    (post.method, post.body, post.timeout) = ("POST".into(), b"a=1".to_vec(), Some(Duration::from_millis(1200)));
+    assert!(c.fetch(&post).is_err());
+    assert_eq!(s.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn connections_of_documents_stay_longer() {
+    let s = start(Config::h2(|_| Reply::ok(b"x")));
+    let cfg = ClientConfig { h2_idle_timeout: Duration::from_millis(100), h2_site_idle_timeout: Duration::from_millis(1500), ..ClientConfig::default() };
+    let (page, file) = (s.client_with(cfg.clone()), s.client_with(cfg));
+    let mut r = Request::get(s.url("/"));
+    file.fetch(&r).unwrap();
+    r.priority = lean_net::Priority::Document;
+    page.fetch(&r).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!((page.live_connections(), file.live_connections()), (1, 0));
+    page.fetch(&r).unwrap();
+    assert_eq!(page.stats().h2_connections, 1);
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(page.live_connections(), 0);
+}
+
 #[test]
 fn trimming_closes_an_idle_h2_connection_but_never_one_with_a_stream() {
     let srv = start(Config::h2(|s| {

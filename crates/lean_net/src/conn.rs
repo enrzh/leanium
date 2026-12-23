@@ -1472,6 +1472,7 @@ pub(crate) struct SharedOpts {
     #[cfg_attr(not(feature = "http3"), allow(dead_code))]
     pub http3: bool,
     pub h2_idle_timeout: Duration,
+    pub h2_site_idle_timeout: Duration,
     pub extra_roots: Vec<Vec<u8>>,
     pub spaces: Spaces,
     pub test_resolver: Option<TestResolver>,
@@ -1540,6 +1541,7 @@ impl Shared {
                 connect_timeout: o.connect_timeout,
                 happy_delay: o.happy_delay,
                 idle_timeout: o.h2_idle_timeout,
+                site_idle_timeout: o.h2_site_idle_timeout,
                 spaces: o.spaces.clone(),
                 park,
                 limits: limits.clone(),
