@@ -19,7 +19,7 @@ const USAGE: &str =
                [--no-js] [--jitless] [--js-budget-ms N] [--js-console]
                [--screenshot-at load|settled] [--local-only]
                [--until-console TEXT] [--host-map NAME=IP]... [--ca-file PEM]
-               [--profile DIR] <url>
+               [--profile DIR] [--test-input] <url>
   <url> is an http(s) URL, a file path, or a file: or data: URL.
   --no-js         do not run scripts
   --jitless       run scripts without generating machine code
@@ -35,7 +35,9 @@ const USAGE: &str =
   --host-map NAME=IP       find the host NAME at this address; may be repeated
   --ca-file PEM   also trust the certificates in this file, for this run only
   --profile DIR   keep cookies and the HTTP cache in this directory, which is
-                  made if it is not there; by default nothing is kept";
+                  made if it is not there; by default nothing is kept
+  --test-input    for test suites only: show the page as a window does, and let
+                  its scripts click, type and scroll as its user could";
 
 struct Args {
     screenshot: Option<String>,
@@ -50,6 +52,7 @@ struct Args {
     hosts: Vec<(String, IpAddr)>,
     ca_file: Option<String>,
     profile: Option<String>,
+    test_input: bool,
     scripts: ScriptOptions,
     url: String,
 }
@@ -68,6 +71,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         hosts: Vec::new(),
         ca_file: None,
         profile: None,
+        test_input: false,
         scripts: ScriptOptions::default(),
         url: String::new(),
     };
@@ -107,6 +111,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ca-file" => a.ca_file = Some(value("--ca-file")?),
             "--local-only" => a.local_only = true,
             "--profile" => a.profile = Some(value("--profile")?),
+            "--test-input" => a.test_input = true,
             "--no-js" => a.scripts.enabled = false,
             "--jitless" => a.scripts.jitless = true,
             "--js-console" => a.scripts.console = true,
@@ -124,6 +129,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     a.url = url.ok_or("missing <url>")?;
+    if a.test_input && (a.full_page || a.stats || a.profile.is_some()) {
+        return Err("--test-input goes with none of --full-page, --stats and --profile".into());
+    }
     Ok(a)
 }
 
@@ -223,6 +231,20 @@ fn run(args: &Args, loader: &PageLoader, started: Instant) -> ExitCode {
         let limit = Duration::from_secs_f64(secs.min(86_400.0));
         opts.overall_deadline = limit;
         opts.request_timeout = opts.request_timeout.min(limit);
+    }
+
+    if args.test_input {
+        let done = loader.drive(&args.url, &opts).map_err(|e| (e, 1)).and_then(|png| match &args.screenshot {
+            Some(path) => std::fs::write(path, png).map_err(|e| (format!("cannot write {path}: {e}"), 3)),
+            None => Ok(()),
+        });
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((e, code)) => {
+                eprintln!("leanium: {e}");
+                ExitCode::from(code)
+            }
+        };
     }
 
     let page = match loader.load(&args.url, &opts) {

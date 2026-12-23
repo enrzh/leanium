@@ -1001,6 +1001,17 @@ fn what_a_page_logs_is_no_message() {
     visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| assert_eq!(p.eval("localStorage.k"), "kept"));
 }
 
+/// Only a test run (`leanium --test-input`) can act as the user.
+#[test]
+fn pages_cannot_act_as_the_user() {
+    let l = late(|_| open_to_all("text/plain", ""));
+    l.show("", "<button id=b>b</button><iframe srcdoc='x'></iframe>");
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| {
+        let names = "[window, frames[0]].flatMap(w => ['leaniumTestInput', 'tellHost'].filter(n => n in w)).join() + typeof tellHost";
+        assert_eq!(p.eval(names), "undefined");
+    });
+}
+
 /// What a click handler of a page can do to use everything up. The page has to
 /// stay usable, and so has the next one.
 #[test]

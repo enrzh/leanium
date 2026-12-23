@@ -23,6 +23,7 @@
 //! `lean_js` offers no hooks for typed input events, navigation and history
 //! yet. `session/bridge.js` adds them; see there.
 
+mod driver;
 mod edit;
 pub(crate) mod forms;
 mod frames;
@@ -51,6 +52,7 @@ use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
+pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
@@ -961,6 +963,9 @@ pub struct PageSession<'a> {
     parked: bool,
     /// Tab has led out of the frame that it is in, and whether backwards.
     exit: Option<bool>,
+    /// What a test wants to do. Only [`driver`] has a list here, which gives the
+    /// page `leaniumTestInput`: its scripts can then do all that its user can.
+    inputs: Option<Vec<driver::Input>>,
 }
 
 impl<'a> PageSession<'a> {
@@ -1116,6 +1121,7 @@ impl<'a> PageSession<'a> {
             observed: (0, (0.0, 0.0)),
             parked: false,
             exit: None,
+            inputs: None,
         })
     }
 
@@ -1185,13 +1191,13 @@ impl<'a> PageSession<'a> {
             engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, parked, exit, _failures: _,
+            observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, parked, exit, _failures: failures,
+            observed, parked, exit, inputs, _failures: failures,
         }
     }
 
@@ -1317,7 +1323,10 @@ impl<'a> PageSession<'a> {
             probe: format!("key{}", random_name()),
         };
         let text = |s: &str| lean_js::JsValue::String(s.to_owned());
-        let hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe)])];
+        let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe)])];
+        if self.inputs.is_some() {
+            hooks.push(("test_input", Vec::new()));
+        }
         services.borrow_mut().referrer = Some(self.referrer.clone());
         let around_js = around.cloned();
         let input = DriverInput {
@@ -2090,6 +2099,11 @@ impl<'a> PageSession<'a> {
                 }
                 if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
                     self.navigate(url, None, true, false, None, false);
+                }
+            }
+            "test input" => {
+                if let Some(inputs) = &mut self.inputs {
+                    inputs.extend(driver::Input::new(m.args.into_iter()));
                 }
             }
             "reload" => self.updates.push(Update::Reload(self.security.space())),
@@ -2915,6 +2929,15 @@ impl<'a> PageSession<'a> {
         let result = l.eval(&format!("{}.{what}", b.name)).ok();
         self.after_script();
         result
+    }
+
+    /// Tells the test that the page has had its input.
+    fn answer_input(&mut self, id: u32, error: Option<String>) {
+        if let Engine::Live(l) = &mut self.engine {
+            let error = error.map_or("undefined".to_owned(), |e| js_string(&e));
+            let _ = l.eval(&format!("leaniumTestInput.done({id},{error})"));
+        }
+        self.after_script();
     }
 
     pub(crate) fn limits(&self) -> (f32, f32) {

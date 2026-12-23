@@ -94,3 +94,87 @@ fn a_page_lives_until_its_last_words() {
     assert!(out.status.success(), "{}", errors(&out));
     assert!(from.elapsed().as_secs() < 15);
 }
+
+/// What the page says about the input it has, line by line.
+const INPUT: &str = "<!DOCTYPE html><style>body { margin: 0; height: 5000px } #box:hover { color: red } div, input, iframe { position: absolute; border: 0 }</style>
+<div id=box style='left: 100px; top: 100px; width: 40px; height: 20px'></div>
+<input id=text style='left: 100px; top: 200px; width: 100px; height: 20px'>
+<div id=inner style='left: 300px; top: 100px; width: 50px; height: 50px; overflow: scroll'><p style='height: 500px'></div>
+<iframe id=frame style='left: 100px; top: 300px; width: 100px; height: 60px; border: 5px solid; padding: 10px' srcdoc='<body style=margin:0><button style=\"width:50px;height:30px\">x</button>'></iframe>
+<script>
+const $ = (id) => document.getElementById(id), say = (...a) => console.log(...a);
+const t = window.leaniumTestInput;
+if (!t) say('no input', 'leaniumTestInput' in window);
+else onload = async () => {
+  try {
+    for (const type of ['mousedown', 'mouseup', 'click', 'pointerdown']) $('box').addEventListener(type, (e) => say(type, e.isTrusted, e.clientX, e.clientY, e.button, e.shiftKey));
+    await t.click($('box'));
+    say('hover', getComputedStyle($('box')).color);
+    $('text').addEventListener('keydown', (e) => say('key', e.key, e.isTrusted, e.ctrlKey));
+    await t.sendKeys($('text'), 'aXb\\ue003c\\ue012d');
+    say('value', $('text').value, document.activeElement.id);
+    await t.actions([
+      { type: 'key', id: 'k', actions: [{ type: 'keyDown', value: '\\ue008' }, { type: 'pause' }, { type: 'pause' }, { type: 'keyUp', value: '\\ue008' }] },
+      { type: 'pointer', id: 'p', parameters: { pointerType: 'mouse' }, actions: [
+        { type: 'pointerMove', x: 5, y: -2, origin: $('box') }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }, { type: 'pause', duration: 20 }] },
+    ]);
+    const wheel = (x, y, deltaY, origin) => t.actions([{ type: 'wheel', id: 'w', actions: [{ type: 'scroll', x, y, deltaX: 0, deltaY, origin }] }]);
+    await wheel(0, 0, 30, $('inner'));
+    say('inner', $('inner').scrollTop, scrollY);
+    await wheel(10, 10, 70);
+    say('page', scrollY);
+    scrollTo(0, 0);
+    const b = $('frame').contentDocument.querySelector('button');
+    b.onclick = (e) => say('framed', e.isTrusted, e.clientX, e.clientY);
+    await t.click(b);
+    await t.click($('nothing') ?? document.createElement('p')).catch((e) => say('refused', e.message));
+    await t.actions([{ type: 'pointer', id: 'f', parameters: { pointerType: 'touch' }, actions: [] }]).catch((e) => say('refused', e.message));
+    await t.sendKeys($('text'), '\\ue020').catch((e) => say('refused', e.message));
+  } catch (e) { say('broken', e.message, e.stack); }
+  say('done');
+};
+</script>";
+
+#[test]
+fn a_test_acts_as_the_user() {
+    let url = format!("http://127.0.0.1:{}/", serve(INPUT, None));
+    let dir = std::env::temp_dir().join(format!("lean_shell-input-{}.png", std::process::id()));
+    let picture = dir.to_str().unwrap();
+    let common = ["--local-only", "--width", "800", "--height", "600", "--js-budget-ms", "60000", "--until-console", "done"];
+    let out = run(&[&common[..], &["--test-input", "--screenshot", picture, &url]].concat());
+    let said: Vec<_> = errors(&out).lines().filter_map(|l| Some(l.split_once("console Log: ")?.1.to_owned())).collect();
+    let want = "pointerdown true 120 110 0 false
+mousedown true 120 110 0 false
+mouseup true 120 110 0 false
+click true 120 110 0 false
+hover rgb(255, 0, 0)
+key a true false
+key X true false
+key b true false
+key Backspace true false
+key c true false
+key ArrowLeft true false
+key d true false
+value aXdc text
+pointerdown true 125 108 0 true
+mousedown true 125 108 0 true
+mouseup true 125 108 0 true
+click true 125 108 0 true
+inner 30 0
+page 70
+framed true 25 15
+refused the element has no box
+refused there is no input by touch
+refused there is no key for \"\\u{e020}\"
+done";
+    assert_eq!(said.join("\n"), want, "{}", errors(&out));
+    assert!(std::fs::read(&dir).unwrap().starts_with(b"\x89PNG"));
+    std::fs::remove_file(&dir).unwrap();
+
+    // Nobody else has it.
+    let out = run(&["--local-only", &url]);
+    assert!(errors(&out).contains("no input false"), "{}", errors(&out));
+    for with in ["--stats", "--full-page"] {
+        assert_eq!(run(&["--test-input", with, &url]).status.code(), Some(2), "{with}");
+    }
+}

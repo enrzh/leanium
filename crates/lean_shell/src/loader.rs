@@ -76,6 +76,18 @@ impl PageLoader {
         self
     }
 
+    /// Shows a page as a window does until it has come to rest, or as long as
+    /// `until` and `budget` of [`ScriptOptions`](crate::ScriptOptions) say, and
+    /// returns a picture of the viewport as a PNG file.
+    ///
+    /// For test suites: with `leaniumTestInput` (see `session/test_input.js`)
+    /// the page can do all that its user could. Never show it a page that is not
+    /// a test.
+    pub fn drive(&self, url: &str, opts: &LoadOptions) -> Result<Vec<u8>, String> {
+        let options = SessionOptions { load: opts.clone(), script_cookies: self.cookies.clone(), ..SessionOptions::default() };
+        crate::session::drive(&self.client, url, options)
+    }
+
     /// The network client.
     pub fn client(&self) -> &Arc<Client> {
         &self.client
