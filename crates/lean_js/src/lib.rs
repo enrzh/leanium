@@ -120,6 +120,7 @@ mod timing;
 mod urls;
 mod web;
 mod workers;
+mod writing;
 
 pub use canvas::{
     CanvasCommand, CanvasComposite, CanvasFont, CanvasGradient, CanvasGradientKind, CanvasId,

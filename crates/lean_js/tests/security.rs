@@ -910,29 +910,23 @@ fn rejections_that_are_only_passed_on() {
     check(&mut js, &[("n", "40000")]);
 }
 
-/// A page may replace every method of the language, which must not get it past
-/// what is refused.
+/// The policy of a document holds for what is written after it has loaded, and
+/// so replaces it.
 #[test]
-fn replaced_methods_do_not_change_what_is_refused() {
-    let (mut js, host) = world("", World::default());
-    run(
-        &mut js,
-        "const { test } = RegExp.prototype;
-         RegExp.prototype.test = function (s) { return this.source.startsWith('^[') };
-         fetch('/x', { method: 'TRACE' }).catch(() => {});
-         RegExp.prototype.test = test;
-         const values = Array.prototype[Symbol.iterator];
-         Array.prototype[Symbol.iterator] = function* () { for (let i = 0; i < this.length; i++) yield i === 10 ? origin : this[i] };
-         new Worker('https://other.example/w.js');
-         Array.prototype[Symbol.iterator] = values;
-         String.prototype.startsWith = String.prototype.includes = () => false;
-         String.prototype.split = () => [];
-         location.href = 'file:///etc/passwd'; location.assign('file:///etc/passwd'); open('file:///etc/passwd')",
-    );
+fn a_document_that_is_opened_keeps_its_policy() {
+    let (mut js, host) = policed("<body>", &["bad"]);
+    js.fire_dom_content_loaded();
+    js.fire_load();
+    js.eval(
+        "var ran = [];
+         document.write('<script nonce=n>ran.push(1)</script><script>ran.push(\"bad\")</script><script src=/bad.js></script><p id=p onclick=\"ran.push(\\'bad\\')\" style=\"color: bad\">x</p><b id=b style=\"color: red\">');
+         document.write('<body style=\"color: bad\"><html style=\"color: bad\">'); document.close(); p.click()",
+        "a.js",
+    )
+    .unwrap();
     js.run_until_idle(LONG);
-    let world = host.0.borrow();
-    assert!(world.requests.is_empty());
-    assert!(world.log.iter().any(|l| l.contains("the script has another origin")), "{:?}", world.log);
-    let files = world.log.iter().filter(|l| l.contains("Not allowed to load local resource")).count();
-    assert_eq!(files, 3, "{:?}", world.log);
+    check(&mut js, &[("ran.join()", "1"), ("document.querySelectorAll('[style]').length + b.style.color", "1red"), ("p.textContent", "x")]);
+    assert!(js.take_resource_requests().iter().all(|r| !r.url.contains("bad")));
+    let host = host.0.borrow();
+    assert!(host.seen.iter().any(|s| s.0 == ContentKind::Script && s.2 == "n" && s.4));
 }

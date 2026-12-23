@@ -2619,6 +2619,38 @@
     dressAs(the(isHtml ? 'HTMLDocument' : 'XMLDocument').prototype, doc);
     return doc;
   };
+  // `document.open`, `write` and `close`.
+  const canWrite = (doc) => {
+    if (doc.contentType !== 'text/html') throw new DOMException('script cannot write XML documents', 'InvalidStateError');
+  };
+  const openDocument = () => {
+    const url = native.mayOpen();
+    if (url === null) return;
+    // Those of the engine are attached to other objects.
+    for (const target of [...native.heardNodes(), document, window]) forgetListeners(target);
+    native.openDocument(url);
+    if (url !== href) {
+      href = url;
+      splitUrl();
+    }
+  };
+  // Documents that nobody shows are parsed as a whole, and before `close` only
+  // when the text has doubled, as the time for it would be quadratic.
+  const writtenInert = new WeakMap();
+  const parseInert = (doc, state) => {
+    state.parsed = state.text.length;
+    doc.replaceChildren();
+    // These documents are fragments, which cannot take a doctype.
+    for (const node of [...native.parseDocument(state.text, 'text/html').childNodes]) {
+      if (node.nodeType !== 10) doc.appendChild(node);
+    }
+  };
+  const writeInert = (doc, text) => {
+    if (!writtenInert.has(doc)) doc.open();
+    const state = writtenInert.get(doc);
+    state.text += text;
+    if (state.text.length >= 2 * state.parsed) parseInert(doc, state);
+  };
   section('DOMImplementation DOMParser XMLSerializer', () => {
     class DOMImplementation {
       constructor(key) { guard(key); }
@@ -2858,17 +2890,32 @@
     queryCommandEnabled() { return false; },
     async exitFullscreen() {},
     write(...text) {
-      if (this.readyState === 'complete') {
-        native.log(3, 'document.write after load would replace the page; ignored');
-        return;
-      }
-      if (!native.write(text.join(''))) {
-        native.log(3, 'document.write puts its markup behind the running script');
-      }
+      text = text.join('');
+      canWrite(this);
+      if (inert.has(this)) return writeInert(this, text);
+      const kind = native.writeKind();
+      if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
+      if (kind === 1) openDocument();
+      if (!native.write(text)) native.log(3, 'document.write puts its markup behind the running script');
     },
     writeln(...text) { this.write(...text, '\n'); },
-    open() { return this; },
-    close() {},
+    open(...args) {
+      if (args.length > 2) return window.open(...args);
+      canWrite(this);
+      if (inert.has(this)) {
+        writtenInert.set(this, { text: '', parsed: 0 });
+        this.replaceChildren();
+      } else openDocument();
+      return this;
+    },
+    close() {
+      canWrite(this);
+      if (!inert.has(this)) native.closeDocument();
+      else if (writtenInert.has(this)) {
+        parseInert(this, writtenInert.get(this));
+        writtenInert.delete(this);
+      }
+    },
     clear() {},
   });
 
