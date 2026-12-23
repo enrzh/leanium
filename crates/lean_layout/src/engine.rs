@@ -310,7 +310,9 @@ pub struct Engine<'a> {
     pub memory: Memory,
     /// How often boxes were laid out only to measure what is around them.
     pub tried: u32,
-    pub scratch: Vec<crate::inline::Scratch>,
+    // Boxed, as they are taken out for every block of text.
+    #[allow(clippy::vec_box)]
+    pub scratch: Vec<Box<crate::inline::Scratch>>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
     pub pace: Option<Pace<'a>>,
     /// Time is up: everything returns as fast as it can, and nothing that is
@@ -544,18 +546,17 @@ impl<'a> Engine<'a> {
         let l = &st.layout;
         // Cells count their edges in quirks mode.
         let whole = self.full_quirks && self.t.b(id).kind == Kind::Cell;
-        let v = |s: &_, basis| {
+        // Lines that cross those outside of it can be as long as the window.
+        let basis = match basis {
+            None if self.t.turns && self.crosses(id) => Some(self.window(id).1),
+            _ => basis,
+        };
+        let v = |s| {
             self.length(s, basis).map(|v| match whole {
                 true => v.max(e.y()),
                 false => Self::border_box(st, v, e.y()),
             })
         };
-        // Lines that cross those outside of it can be as long as the window.
-        let basis = match basis {
-            None if self.crosses(id) => Some(self.window(id).1),
-            _ => basis,
-        };
-        let v = |s| v(s, basis);
         let max = v(&l.max_height).unwrap_or(f32::INFINITY);
         let min = v(&l.min_height).unwrap_or(0.0).max(e.y());
         let mut h = v(&l.height);
@@ -596,11 +597,16 @@ impl<'a> Engine<'a> {
     }
 
     /// Quirks mode: the height the root element or the body at least has.
+    #[inline]
     pub fn room_in_viewport(&self, id: u32) -> Option<f32> {
-        let (root, body) = (self.t.root, self.t.body);
-        if id == 0 || id != root && id != body {
-            return None;
+        match id != 0 && (id == self.t.root || id == self.t.body) {
+            true => self.room_at_top(id),
+            false => None,
         }
+    }
+
+    fn room_at_top(&self, id: u32) -> Option<f32> {
+        let (root, body) = (self.t.root, self.t.body);
         let open = |id: u32| {
             let b = self.t.b(id);
             b.kind == Kind::Block && b.in_flow() && self.st(id).layout.height == Dim::Auto

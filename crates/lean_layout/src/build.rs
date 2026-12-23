@@ -182,6 +182,28 @@ struct Counter {
     depth: usize,
 }
 
+/// What building asks about a style again and again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Facts {
+    /// The kind that `flags` are for.
+    kind: Kind,
+    flags: u16,
+    percent_height: bool,
+    /// Counters inside are apart.
+    apart: bool,
+}
+
+impl Facts {
+    fn new(kind: Kind, st: &ComputedStyle) -> Self {
+        Facts {
+            kind,
+            flags: flags_of(kind, st),
+            percent_height: percent_height(st),
+            apart: st.contains().has(Contain::STYLE),
+        }
+    }
+}
+
 struct Builder<'a> {
     doc: &'a Document,
     nodes: Nodes<'a>,
@@ -191,6 +213,8 @@ struct Builder<'a> {
     quirks: bool,
     tree: Tree,
     styles: Vec<Rc<ComputedStyle>>,
+    /// By position in `styles`.
+    facts: Vec<Option<Facts>>,
     derived: Derived,
     /// Styles of pseudo-elements, or of everything when `part` is set.
     known: HashMap<usize, u32>,
@@ -235,6 +259,7 @@ impl<'a> Builder<'a> {
             quirks: doc.quirks_mode() == lean_dom::QuirksMode::Quirks,
             tree: Tree::default(),
             styles: Vec::new(),
+            facts: Vec::new(),
             derived: HashMap::new(),
             known: HashMap::new(),
             shown: Shown::default(),
@@ -777,6 +802,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `own` is the style of the element's box, `style` the one of its content.
+    #[inline]
     fn enter(
         &mut self,
         node: NodeId,
@@ -794,7 +820,8 @@ impl<'a> Builder<'a> {
             true => self.styles[style as usize].text.writing_mode,
             false => self.flow(),
         };
-        let apart = ctx && self.styles[own as usize].contains().has(Contain::STYLE);
+        let kind = self.ctx.last().map_or(Kind::Block, |c| c.kind);
+        let apart = ctx && self.facts(kind, own).apart;
         self.frames.push(Frame {
             fence: if apart { self.counters.len() } else { outer },
             node,
@@ -1266,9 +1293,30 @@ impl<'a> Builder<'a> {
             .unwrap_or(0)
     }
 
-    fn record(&self, kind: Kind, style: u32, node: Option<NodeId>) -> BoxRec {
+    #[inline]
+    fn facts(&mut self, kind: Kind, style: u32) -> Facts {
+        match self.facts.get(style as usize) {
+            Some(Some(f)) if f.kind == kind => *f,
+            _ => self.find_facts(kind, style),
+        }
+    }
+
+    fn find_facts(&mut self, kind: Kind, style: u32) -> Facts {
+        let i = style as usize;
+        let f = Facts::new(kind, &self.styles[i]);
+        // A part of a page has only few boxes.
+        if !self.part {
+            if i >= self.facts.len() {
+                self.facts.resize(self.styles.len(), None);
+            }
+            self.facts[i] = Some(f);
+        }
+        f
+    }
+
+    fn record(&mut self, kind: Kind, style: u32, node: Option<NodeId>) -> BoxRec {
         let mut rec = BoxRec::new(kind, style, node);
-        rec.flags = flags_of(kind, &self.styles[style as usize]);
+        rec.flags = self.facts(kind, style).flags;
         rec
     }
 
@@ -1277,15 +1325,15 @@ impl<'a> Builder<'a> {
         let c = &self.ctx[i];
         let (parent, last, flex) = (c.id, c.last, c.flexish());
         rec.parent = parent;
-        let st = &self.styles[rec.style as usize];
         if flex {
             // `float` has no effect on flex and grid items.
             rec.flags = rec.flags & !FLOAT | BFC;
+            let st = &self.styles[rec.style as usize];
             if st.layout.z_index != ZIndex::Auto {
                 rec.flags |= LAYER;
             }
         }
-        let pct = rec.kind != Kind::Text && percent_height(st);
+        let pct = rec.kind != Kind::Text && self.facts(rec.kind, rec.style).percent_height;
         let out = rec.flags & ABS != 0;
         let id = push(&mut self.tree.boxes, rec);
         if out {
@@ -1522,9 +1570,9 @@ impl<'a> Builder<'a> {
             if self.ctx[i].id != NONE {
                 continue;
             }
-            let c = &self.ctx[i];
-            let mut rec = self.record(Kind::Inline, c.style, c.node);
-            if c.split {
+            let (style, node, split) = (self.ctx[i].style, self.ctx[i].node, self.ctx[i].split);
+            let mut rec = self.record(Kind::Inline, style, node);
+            if split {
                 rec.flags |= NO_START;
             }
             let id = self.link(i - 1, rec);
