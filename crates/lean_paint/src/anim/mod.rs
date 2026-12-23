@@ -204,7 +204,7 @@ fn zeroed(len: usize) -> PageVec<u8> {
 pub(crate) fn scale_for(size: (u32, u32), min: (f32, f32)) -> Scale {
     let mut scale = Scale::fit(size, min);
     while u64::from(scale.of(size.0)) * u64::from(scale.of(size.1)) * 4 > MAX_CANVAS {
-        scale = Scale { num: 1, den: scale.den + scale.den / 4 + 1 };
+        scale = Scale::new(1, scale.den + scale.den / 4 + 1);
     }
     scale
 }
@@ -212,7 +212,7 @@ pub(crate) fn scale_for(size: (u32, u32), min: (f32, f32)) -> Scale {
 impl Animation {
     pub fn new(data: Arc<[u8]>, index: Arc<Index>, scale: Scale) -> Animation {
         let size = (scale.of(index.width), scale.of(index.height));
-        let canvas = Pixels { width: size.0, height: size.1, data: zeroed(size.0 as usize * size.1 as usize * 4) };
+        let canvas = Pixels { cut: None, width: size.0, height: size.1, data: zeroed(size.0 as usize * size.1 as usize * 4) };
         Animation { data, index, scale, size, canvas: Arc::new(canvas), at: None, restore: None }
     }
 
@@ -240,7 +240,7 @@ impl Animation {
 
     fn pixels_mut(&mut self) -> &mut Pixels {
         if Arc::get_mut(&mut self.canvas).is_none() {
-            let copy = Pixels { width: self.size.0, height: self.size.1, data: self.canvas.data[..].into() };
+            let copy = Pixels { cut: None, width: self.size.0, height: self.size.1, data: self.canvas.data[..].into() };
             self.canvas = Arc::new(copy);
         }
         Arc::get_mut(&mut self.canvas).expect("it is ours")

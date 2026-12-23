@@ -12,7 +12,7 @@ use crate::canvas2d::CanvasCell;
 use crate::glyphs::QuickState;
 use crate::decode;
 use crate::fonts::FontContext;
-use crate::shrink::Scale;
+use crate::shrink::{Need, Scale};
 use crate::svg_text::SvgFonts;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
 use lean_sys::PageVec;
@@ -103,6 +103,9 @@ pub(crate) const MAX_DECODE_BYTES: u64 = 512 << 20;
 pub(crate) struct Pixels {
     pub width: u32,
     pub height: u32,
+    /// If these are only some columns of a picture: how many are missing on the
+    /// left, and how many there are in all.
+    pub cut: Option<(u32, u32)>,
     /// Freed images leave no unused memory behind in this process.
     pub data: PageVec<u8>,
 }
@@ -122,10 +125,11 @@ pub(crate) trait Images {
     fn is_vector(&self, id: ImageId) -> bool;
     /// The limit for decoded pixels.
     fn budget(&self) -> usize;
-    /// Pixels at least `min` large, or at natural size if that is smaller.
+    /// Pixels at least as large as needed, or at natural size if that is
+    /// smaller. Columns that are not needed can be missing.
     /// They may be a reduced version of the image, whose size depends only on
     /// the arguments. Not for SVG documents.
-    fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>>;
+    fn pixels(&self, id: ImageId, need: Need) -> Option<Arc<Pixels>>;
     /// A drawing of an SVG document.
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>>;
     /// The cache for the images of a nested list, and where to note those
@@ -292,10 +296,22 @@ impl Decodes {
         match form {
             // Keeping to one size, even if there is a finer one, makes the
             // result independent of what was painted before.
-            Form::Reduced(s) => decoded.pixels.iter().find(|p| p.0 == *s).map(|p| &p.1),
+            Form::Reduced(s) => decoded.pixels.iter().find(|p| p.0.has(s)).map(|p| &p.1),
             Form::Drawing(r) => decoded.drawings.iter().find(|d| d.0 == *r).map(|d| &d.1),
         }
         .cloned()
+    }
+
+    /// What to make of an image if a form of it is not there. A picture that
+    /// has been cut in another place moves: then all of it, once.
+    fn missing(&self, entry: &Entry, form: Form) -> Form {
+        match form {
+            Form::Reduced(s) => {
+                let moves = self.get(entry.serial).is_some_and(|d| d.pixels.iter().any(|p| p.0.whole() == s.whole()));
+                Form::Reduced(if moves { s.whole() } else { s })
+            }
+            Form::Drawing(_) => form,
+        }
     }
 
     /// The newest pixels of a bitmap, at whatever size.
@@ -312,6 +328,7 @@ impl Decodes {
         let mut decoded = self.take(serial).unwrap_or_default();
         match form {
             Form::Reduced(scale) => {
+                decoded.pixels.retain(|p| !scale.has(&p.0));
                 decoded.pixels.push((*scale, pixels.clone()));
                 let most = MAX_SIZES_BYTES.min(self.budget.saturating_sub(DecodedCache::OVERHEAD));
                 while decoded.pixels.len() > MAX_SIZES || decoded.pixels.len() > 1 && decoded.bytes() > most {
@@ -552,6 +569,7 @@ impl ImageStore {
         }
         premultiply(&mut rgba);
         let pixels = Pixels {
+            cut: None,
             width,
             height,
             data: rgba.as_slice().into(),
@@ -761,13 +779,14 @@ impl ImageStore {
         if decodes.failed.contains(&entry.serial) {
             return None;
         }
+        let form = decodes.missing(entry, form);
         decodes.finish(entry.serial, &form, form.make(file, entry))
     }
 }
 
 /// The reduced size to decode for a wanted size.
-fn reduced(entry: &Entry, min: (f32, f32)) -> Form {
-    Form::Reduced(Scale::fit((entry.width, entry.height), min))
+fn reduced(entry: &Entry, need: Need) -> Form {
+    Form::Reduced(need.scale((entry.width, entry.height)))
 }
 
 impl Images for ImageStore {
@@ -781,8 +800,8 @@ impl Images for ImageStore {
     fn budget(&self) -> usize {
         self.inner.borrow().decodes.budget
     }
-    fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>> {
-        self.form(id, |e| reduced(e, min))
+    fn pixels(&self, id: ImageId, need: Need) -> Option<Arc<Pixels>> {
+        self.form(id, |e| reduced(e, need))
     }
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
         self.form(id, |_| Form::Drawing(request))
@@ -899,8 +918,8 @@ impl DecodedImages {
         self.0.budget
     }
 
-    pub(crate) fn pixels(&self, entry: &Entry, min: (f32, f32)) -> Option<Arc<Pixels>> {
-        self.form(entry, reduced(entry, min))
+    pub(crate) fn pixels(&self, entry: &Entry, need: Need) -> Option<Arc<Pixels>> {
+        self.form(entry, reduced(entry, need))
     }
 
     pub(crate) fn drawing(&self, entry: &Entry, request: Request) -> Option<Arc<Pixels>> {
@@ -908,15 +927,21 @@ impl DecodedImages {
     }
 
     /// An image that has to be decoded for a wanted size, if that takes long.
-    pub(crate) fn slow(&self, entry: &Entry, min: (f32, f32)) -> Option<Undecoded> {
+    pub(crate) fn slow(&self, entry: &Entry, need: Need) -> Option<Undecoded> {
         if u64::from(entry.width) * u64::from(entry.height) <= SLOW || !matches!(entry.source, Source::File(_)) {
             return None;
         }
-        let scale = Scale::fit((entry.width, entry.height), min);
+        let scale = need.scale((entry.width, entry.height));
         let state = self.lock();
         let known = state.decodes.failed.contains(&entry.serial)
             || state.decodes.find(entry, &Form::Reduced(scale)).is_some();
-        (!known).then(|| Undecoded { entry: entry.clone(), scale })
+        if known {
+            return None;
+        }
+        match state.decodes.missing(entry, Form::Reduced(scale)) {
+            Form::Reduced(scale) => Some(Undecoded { entry: entry.clone(), scale }),
+            Form::Drawing(_) => None,
+        }
     }
 
     /// The pixels of an image that are there, at some other size than wanted.
@@ -929,7 +954,7 @@ impl DecodedImages {
         self.form(&image.entry, Form::Reduced(image.scale));
     }
 
-    fn form(&self, entry: &Entry, form: Form) -> Option<Arc<Pixels>> {
+    fn form(&self, entry: &Entry, mut form: Form) -> Option<Arc<Pixels>> {
         let file = match &entry.source {
             Source::File(f) => f,
             Source::Raw(p) => return Some(p.clone()),
@@ -945,6 +970,7 @@ impl DecodedImages {
                 return None;
             }
             if state.busy.insert(serial) {
+                form = state.decodes.missing(entry, form);
                 break;
             }
             state = self
@@ -1004,7 +1030,7 @@ mod tests {
 
     fn pixels(kb: u32) -> Option<Pixels> {
         let data = vec![9; kb as usize * 1024].as_slice().into();
-        Some(Pixels { width: 256, height: kb, data })
+        Some(Pixels { cut: None, width: 256, height: kb, data })
     }
 
     #[test]
@@ -1036,7 +1062,7 @@ mod tests {
     fn a_picture_is_kept_at_some_sizes() {
         let mut d = Decodes::new(32 << 20);
         for num in 1..=9 {
-            d.finish(1, &Form::Reduced(Scale { num, den: 16 }), pixels(64));
+            d.finish(1, &Form::Reduced(Scale::new(num, 16)), pixels(64));
         }
         assert_eq!(d.bytes(), MAX_SIZES * (64 << 10));
         // Large ones replace each other.

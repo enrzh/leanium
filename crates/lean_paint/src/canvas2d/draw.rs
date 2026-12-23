@@ -771,6 +771,7 @@ fn free_glyph(
             return;
         }
         let pixels = Pixels {
+            cut: None,
             width: image.width,
             height: image.height,
             data: (&*image.data).into(),

@@ -24,6 +24,7 @@ use crate::nested::{NestedList, MAX_NESTED};
 use crate::pack::{Chunk, Commands, Glyphs};
 use crate::scratch;
 use crate::scan::{add_box, add_polygon, box_arcs, Arc, Outline, Rule, Scanner, SpanMask};
+use crate::shrink::Need;
 use crate::shade::{Axis, GradientShade, ImageShade, Map, Period};
 use crate::svg::{Request, PIECE};
 use image::{ExtendedColorType, ImageEncoder};
@@ -227,8 +228,9 @@ struct Painter<'a> {
     /// Opacity of folded groups.
     alpha: f32,
     scanner: Scanner,
-    /// Largest size each raster image is drawn at anywhere in the list.
-    needs: HashMap<ImageId, (f32, f32), QuickState>,
+    /// Largest size each raster image is drawn at anywhere in the list, and
+    /// what of it can be seen.
+    needs: HashMap<ImageId, Need, QuickState>,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
     /// How many lists this one is nested in.
@@ -286,13 +288,17 @@ fn image_needs(
     list: &DisplayList,
     images: &dyn Images,
     mut ts: Affine,
-) -> HashMap<ImageId, (f32, f32), QuickState> {
-    let mut needs: HashMap<ImageId, (f32, f32), QuickState> = HashMap::default();
+) -> HashMap<ImageId, Need, QuickState> {
+    let mut needs: HashMap<ImageId, Need, QuickState> = HashMap::default();
     if list.images().is_empty() && list.tiled_images().is_empty() {
         return needs;
     }
     let mut stack = Vec::new();
-    let mut add = |ts: &Affine, command: &Command| {
+    // What the clips of the list let through, from left to right. Around a
+    // filter they say nothing about what is inside of it.
+    let mut seen = EVERYWHERE;
+    let (mut clips, mut groups) = (Vec::new(), Vec::new());
+    let mut add = |ts: &Affine, seen: (f32, f32), command: &Command| {
         let (id, need) = match *command {
             Command::Image(n) => {
                 let Some(d) = list.images().get(n as usize) else {
@@ -300,7 +306,8 @@ fn image_needs(
                 };
                 let need = images.natural(d.image).and_then(|size| {
                     let place = Placement::new(ts, d, size)?;
-                    Some(place.need(size, d.sampling))
+                    let across = place.across(size.0, seen);
+                    Some(Need { size: place.need(size, d.sampling), across })
                 });
                 (d.image, need)
             }
@@ -310,21 +317,23 @@ fn image_needs(
                 };
                 let tile = d.tiling.tile;
                 let need = match d.sampling {
-                    Sampling::Smooth => Some((
-                        tile.width * ts.a.hypot(ts.b),
-                        tile.height * ts.c.hypot(ts.d),
-                    )),
+                    Sampling::Smooth => Some(
+                        (
+                            tile.width * ts.a.hypot(ts.b),
+                            tile.height * ts.c.hypot(ts.d),
+                        )
+                            .into(),
+                    ),
                     Sampling::Pixelated => {
-                        images.natural(d.image).map(|(w, h)| (w as f32, h as f32))
+                        images.natural(d.image).map(|(w, h)| (w as f32, h as f32).into())
                     }
                 };
                 (d.image, need)
             }
             _ => return,
         };
-        if let Some((w, h)) = need.filter(|n| n.0.is_finite() && n.1.is_finite()) {
-            let known = needs.entry(id).or_default();
-            *known = (known.0.max(w), known.1.max(h));
+        if let Some(need) = need.filter(|n: &Need| n.size.0.is_finite() && n.size.1.is_finite()) {
+            needs.entry(id).and_modify(|n| *n = n.and(need)).or_insert(need);
         }
     };
     let mut commands = Skipping::new(list, list.packed());
@@ -339,14 +348,36 @@ fn image_needs(
             Command::PopTransform => ts = stack.pop().unwrap_or(ts),
             Command::PushMask(n) => {
                 for part in list.mask_parts(n) {
-                    add(&ts, &part.content);
+                    add(&ts, EVERYWHERE, &part.content);
+                }
+                groups.push(seen);
+            }
+            Command::PushOpacity(_) | Command::PushBlend(_) => groups.push(seen),
+            Command::PushFilter(_) => {
+                groups.push(seen);
+                seen = EVERYWHERE;
+            }
+            Command::PopLayer => seen = groups.pop().unwrap_or(EVERYWHERE),
+            Command::PushClipRect(_) | Command::PushClipRoundedRect(_) | Command::PushClipPath(_) => {
+                clips.push(seen);
+                let bounds = match command {
+                    Command::PushClipRect(rect) => Some(ts.map_rect(&rect).round_out()),
+                    Command::PushClipRoundedRect(n) => list.rounded_at(n).map(|r| ts.map_rect(&r.rect).round_out()),
+                    Command::PushClipPath(n) => list.clip_paths().get(n as usize).map(|p| p.bounds(&ts)),
+                    _ => None,
+                };
+                if let Some(b) = bounds {
+                    seen = (seen.0.max(b.l as f32), seen.1.min(b.r as f32));
                 }
             }
-            _ => add(&ts, &command),
+            Command::PopClip => seen = clips.pop().unwrap_or(EVERYWHERE),
+            _ => add(&ts, seen, &command),
         }
     }
     needs
 }
+
+const EVERYWHERE: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
 
 /// Where an image goes.
 struct Placement {
@@ -391,6 +422,17 @@ impl Placement {
             src,
             scale,
         })
+    }
+
+    /// The columns of an image `width` wide that are drawn between two device
+    /// pixels, as parts of it.
+    fn across(&self, width: u32, seen: (f32, f32)) -> (f32, f32) {
+        let (mut from, mut to) = (self.src.x, self.src.right());
+        if self.ts == Affine::IDENTITY {
+            let at = |x: f32| self.src.x + (x - self.dest.x) / self.scale.0;
+            (from, to) = (from.max(at(seen.0)), to.min(at(seen.1)));
+        }
+        (from / width as f32, to / width as f32)
     }
 
     /// Device pixels that the whole image covers.
@@ -1118,7 +1160,7 @@ impl Painter<'_> {
             return;
         }
         let own = place.need(size, d.sampling);
-        let need = self.needs.get(&d.image).copied().unwrap_or(own);
+        let need = self.needs.get(&d.image).copied().unwrap_or(own.into());
         if let Some(p) = images.pixels(d.image, need) {
             self.placed(&p, &place, size, d.sampling);
         }
@@ -1126,6 +1168,7 @@ impl Painter<'_> {
 
     /// Draws `pixels`, a version of an image of size `size`, in its place.
     fn placed(&mut self, pixels: &Pixels, place: &Placement, size: (u32, u32), sampling: Sampling) {
+        let (left, all) = pixels.cut.unwrap_or((0, pixels.width));
         let Some(pixels) = pixels.view() else {
             return;
         };
@@ -1149,14 +1192,20 @@ impl Painter<'_> {
             }
         };
         let (dest, src) = (&place.dest, &place.src);
-        let x = axis(
+        let mut x = axis(
             dest.x,
             dest.width,
             (src.x, src.right()),
             place.scale.0,
             size.0,
-            pixels.width(),
+            all,
         );
+        if left > 0 || all > pixels.width() {
+            let last = pixels.width().max(1) - 1;
+            x.start -= f64::from(left);
+            x.low = x.low.saturating_sub(left).min(last);
+            x.high = x.high.saturating_sub(left).clamp(x.low, last);
+        }
         let y = axis(
             dest.y,
             dest.height,
@@ -1321,10 +1370,10 @@ impl Painter<'_> {
             let request = Self::bounded_drawing(images, (near(need.0), near(need.1)));
             paint(images.drawing(d.image, request));
         } else {
-            let need = known.unwrap_or(match smooth {
+            let need = known.unwrap_or(Need::from(match smooth {
                 true => need,
                 false => (size.0 as f32, size.1 as f32),
-            });
+            }));
             paint(images.pixels(d.image, need));
         }
     }
