@@ -28,6 +28,7 @@ mod fonts;
 mod geometry;
 mod glyphs;
 mod images;
+mod opened;
 mod pack;
 mod progressive;
 mod raster;
@@ -56,7 +57,7 @@ pub use canvas2d::{
 pub use clip_path::{ClipPart, ClipPath};
 pub use effects::{BlendMode, Filter};
 pub use fonts::{
-    FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest,
+    FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest, FontSynthesis,
     GenericFamily,
 };
 pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};

@@ -476,3 +476,22 @@ fn upright_glyphs() {
     }
     assert!(shape("123456", Orientation::Combined)[0].stretch < 1.0);
 }
+
+#[test]
+fn faces_are_not_made_up_when_that_is_off() {
+    let fonts = FontContext::new();
+    let images = ImageStore::default();
+    // It has neither a bold nor an italic face.
+    let plain = FontRequest::new([FontFamily::Named("Papyrus".into())]);
+    let mut made = plain.clone().with_weight(700).with_italic(true);
+    let draw = |request: &FontRequest| {
+        let runs = fonts.shape("Hallo", request, 24.0);
+        let mut list = DisplayList::new();
+        list.shaped_run(&runs[0], Point::new(5.0, 30.0), Color::BLACK, None);
+        let done = render(&list, &images, &fonts, 100, 40, 1.0, Color::WHITE).unwrap();
+        done.data().to_vec()
+    };
+    assert_ne!(draw(&made), draw(&plain));
+    made.font_synthesis = FontSynthesis::NONE;
+    assert_eq!(draw(&made), draw(&plain));
+}

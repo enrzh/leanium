@@ -4,6 +4,7 @@
 //! shaped once and becomes a [`ShapedRun`].
 
 use crate::fonts::{clean_size, FontContext, FontId, FontRequest, Inner};
+use crate::opened::MAX_PLANS;
 use harfrust::{Direction, Feature, Script, ShapePlan, ShaperFont, Tag};
 use skrifa::raw::TableProvider;
 use std::ops::Range;
@@ -388,10 +389,9 @@ fn shape_item(
     options: &ShapeOptions,
     narrow: Narrow,
 ) -> Option<ShapedRun> {
-    const MAX_PLANS: usize = 8;
     let mut buffer = inner.buffer.take().unwrap_or_default();
     let loaded = inner.load(font_id)?;
-    let font = loaded.font.clone();
+    let font = loaded.face.font.clone();
     let rtl = item.level % 2 == 1;
     let direction = if item.upright {
         Direction::TopToBottom
@@ -419,33 +419,36 @@ fn shape_item(
         Narrow::Quarter => Some(b"qwid"),
     };
     features.extend(form.map(|tag| Feature::new(Tag::new(tag), 1, ..)));
+    let fits = |(features, p): &(u8, Arc<ShapePlan>)| {
+        *features == feature_key
+            && p.direction() == direction
+            && p.script() == Some(item.script)
+            && p.language() == lang
+    };
+    let keep = |plans: &mut Vec<_>, plan| {
+        if plans.len() >= MAX_PLANS {
+            plans.remove(0);
+        }
+        plans.push(plan);
+    };
     let known = loaded
         .plans
         .iter()
-        .zip(&loaded.plan_features)
-        .position(|(p, f)| {
-            *f == feature_key
-                && p.direction() == direction
-                && p.script() == Some(item.script)
-                && p.language() == lang
-        });
+        .find(|p| fits(p))
+        .map(|p| p.1.clone());
     let plan = match known {
-        Some(i) => loaded.plans[i].clone(),
+        Some(plan) => plan,
         None => {
-            let plan = Arc::new(ShapePlan::new(
-                &font,
-                direction,
-                Some(item.script),
-                lang,
-                &features,
-            ));
-            if loaded.plans.len() >= MAX_PLANS {
-                loaded.plans.remove(0);
-                loaded.plan_features.remove(0);
-            }
-            loaded.plans.push(plan.clone());
-            loaded.plan_features.push(feature_key);
-            plan
+            let shared = loaded.face.known().plans.iter().find(|p| fits(p)).cloned();
+            let plan = shared.unwrap_or_else(|| {
+                let script = Some(item.script);
+                let plan = ShapePlan::new(&font, direction, script, lang, &features);
+                let plan = (feature_key, Arc::new(plan));
+                keep(&mut loaded.face.known().plans, plan.clone());
+                plan
+            });
+            keep(&mut loaded.plans, plan.clone());
+            plan.1
         }
     };
 
