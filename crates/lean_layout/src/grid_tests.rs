@@ -148,6 +148,9 @@ fn clipped_items_are_as_wide_as_their_content() {
     };
     assert_eq!(w("clip"), 150.0);
     assert_eq!(w("hidden"), 100.0);
+    let html = "<div style='display:flex;width:100px'><p style='flex:none;width:40px'></p>\
+                <iframe id=x style='flex:auto;border:0'></iframe></div>";
+    assert_eq!(page(html, 0.0).at("x")[2], 60.0);
 }
 
 #[test]

@@ -614,6 +614,7 @@ impl<'a> Engine<'a> {
             r.aspect_ratio.ratio
         };
         let align = |a: Align| (a != Align::Auto).then(|| items(a));
+        let field = matches!(b.kind, Kind::Replaced | Kind::Control);
         let mut s = Style {
             item_is_table: b.kind == Kind::Table,
             item_is_replaced: b.kind == Kind::Replaced,
@@ -622,8 +623,12 @@ impl<'a> Engine<'a> {
                 false => taffy::BoxSizing::BorderBox,
             },
             overflow: match b.has(CLIP) {
-                // This is no scroll container.
-                true if l.overflow_x == Overflow::Clip && l.overflow_y == Overflow::Clip => {
+                // This is no scroll container; fields and frames have a
+                // size to shrink from.
+                true if !field
+                    && l.overflow_x == Overflow::Clip
+                    && l.overflow_y == Overflow::Clip =>
+                {
                     taffy::Point {
                         x: taffy::Overflow::Clip,
                         y: taffy::Overflow::Clip,
