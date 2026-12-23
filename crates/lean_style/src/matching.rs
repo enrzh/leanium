@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{atoms, Document, NodeId};
 use lean_sys::PageVec;
 use selectors::bloom::BloomFilter;
 use selectors::context::{
@@ -106,6 +106,8 @@ pub(crate) struct Matcher<'a> {
     ranks: [Vec<Rank>; 4],
     buckets: Vec<u32>,
     blocks: Vec<u32>,
+    /// The attributes of the element, as in [`crate::rules::needs`].
+    attrs: u32,
     key: String,
 }
 
@@ -139,6 +141,7 @@ impl<'a> Matcher<'a> {
             ranks: Default::default(),
             buckets: Vec::new(),
             blocks: Vec::new(),
+            attrs: 0,
             key: String::new(),
         }
     }
@@ -210,6 +213,14 @@ impl<'a> Matcher<'a> {
     pub fn find(&mut self, id: NodeId) -> Found {
         let doc = self.tree.doc;
         self.ranks.iter_mut().for_each(Vec::clear);
+        self.attrs = 0;
+        // Cells also have what the table says.
+        let mut others = matches!(doc.tag(id), Some(atoms::TD | atoms::TH));
+        for a in doc.attrs(id) {
+            let hash = self.atoms.get(self.rules, doc, a.name).hash;
+            self.attrs |= crate::rules::attr_bit(hash);
+            others |= !matches!(a.name, atoms::CLASS | atoms::ID);
+        }
         match self.shadows {
             None => self.find_indexed::<false>(id, self.rules, None, None),
             Some(s) => self.find_in_flat_tree(id, s),
@@ -217,8 +228,9 @@ impl<'a> Matcher<'a> {
         Found {
             element: self.number(0),
             pseudo: [self.number(1), self.number(2), self.number(3)],
-            attrs: doc.attr(id, lean_dom::atoms::STYLE).is_some()
-                || hint_key(self.link, doc, id, &mut self.key),
+            attrs: others
+                && (doc.attr(id, atoms::STYLE).is_some()
+                    || hint_key(self.link, doc, id, &mut self.key)),
         }
     }
 
@@ -252,6 +264,7 @@ impl<'a> Matcher<'a> {
             mode: rules.mode,
             host: host.map(|h| self.tree.element::<true>(h).opaque()),
             is_host: false,
+            attrs: self.attrs,
             context: if self.shadows.is_some() { OWN } else { 0 },
             conditions: self.conditions,
             scopes: &self.scopes,
@@ -272,6 +285,7 @@ impl<'a> Matcher<'a> {
             mode: self.rules.mode,
             host: host.map(|h| self.tree.element::<true>(h).opaque()),
             is_host: host == Some(id),
+            attrs: self.attrs,
             context,
             conditions: self.conditions,
             scopes: &self.scopes,
@@ -392,6 +406,8 @@ struct Search<'m, 'a, const FLAT: bool> {
     host: Option<OpaqueElement>,
     /// The element is that host.
     is_host: bool,
+    /// The attributes it has, as in [`crate::rules::needs`].
+    attrs: u32,
     context: u16,
     conditions: &'m [bool],
     scopes: &'m [Within],
@@ -423,6 +439,9 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                 for rule in &all[b as usize] {
                     if rule.pseudo.is_some() != pseudo {
                         any_pseudo = true;
+                        continue;
+                    }
+                    if rule.needs & !self.attrs != 0 {
                         continue;
                     }
                     let mut rank = rule.rank;

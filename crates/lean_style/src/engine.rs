@@ -1016,6 +1016,7 @@ impl Styler {
                     hashes: AncestorHashes::new(selector, mode),
                     pseudo,
                     condition,
+                    needs: crate::rules::needs(selector),
                     scope: match rule.scope {
                         0 => 0,
                         s => scopes + s as u32,

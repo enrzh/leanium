@@ -2257,3 +2257,31 @@ fn lines_of_another_kind_need_a_block() {
     let l = &p.style("p").layout;
     assert_eq!((l.margin_top.clone(), l.margin_left.clone()), (LengthOrAuto::Length(LengthPercentage::ZERO), LengthOrAuto::Length(PX(16.0))));
 }
+
+/// Rules that need an attribute are left out early for elements without it.
+#[test]
+fn attributes_of_all_kinds_are_found() {
+    let p = Page::new(
+        "<style>
+         [Title] { top: 1px } [data-x='1' i] { left: 1px } :link { right: 1px }
+         [viewBox] { bottom: 1px } :not([title]) { z-index: 1 } :is([title], [lang]) { order: 1 }
+         [title]::before { content: 'x' } [*|href] { flex-grow: 3 }
+         p[title] > [data-x] { opacity: .5 }</style>
+         <p id=a title=t><b id=b data-x=1></b></p><a id=c href=x>x</a><p id=d lang=en></p>
+         <svg id=e viewBox='0 0 1 1'><a id=f xlink:href=x></a></svg><p id=g class=title></p>",
+    );
+    let st = |id: &str| p.style(id);
+    let set = |v: &LengthOrAuto| *v == px(1.0);
+    let of = |f: &dyn Fn(&ComputedStyle) -> bool| -> String {
+        "abcdefg".chars().filter(|c| f(&st(&c.to_string()))).collect()
+    };
+    assert_eq!(of(&|s| set(&s.layout.top)), "a");
+    assert_eq!(of(&|s| set(&s.layout.left)), "b");
+    assert_eq!(of(&|s| set(&s.layout.right)), "cf");
+    assert_eq!(of(&|s| set(&s.layout.bottom)), "e");
+    assert_eq!(of(&|s| s.rare.order == 1), "ad");
+    assert_eq!(of(&|s| s.rare.flex_grow == 3.0), "cf");
+    assert_eq!(of(&|s| s.rare.opacity == 0.5), "b");
+    assert_eq!(of(&|s| s.layout.z_index != lean_style::ZIndex::Auto), "bcdefg");
+    assert!(p.map.before(p.node("a")).is_some() && p.map.before(p.node("g")).is_none());
+}

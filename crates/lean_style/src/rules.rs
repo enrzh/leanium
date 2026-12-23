@@ -11,7 +11,9 @@ use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
-use crate::selector::{hash_str, never_matches, uses, uses_has, PseudoElement, Selectors, Tree};
+use crate::selector::{
+    hash_str, never_matches, uses, uses_has, PseudoClass, PseudoElement, Selectors, Tree,
+};
 
 /// Where a declaration comes from, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,6 +95,8 @@ pub(crate) struct Rule {
     pub condition: u32,
     /// Position of its `@scope` in [`crate::within::Scopes`]; 0 is none.
     pub scope: u32,
+    /// The attributes an element must have; see [`needs`].
+    pub needs: u32,
     pub rank: Rank,
 }
 
@@ -166,6 +170,39 @@ fn keys_from(s: &Selector<Selectors>, depth: usize) -> Vec<Key<'_>> {
             _ => return keys,
         }
     }
+}
+
+/// Attributes without which an element cannot match, as bits by the hashes of
+/// their names. Most elements lack most of them, and this is found out much
+/// faster than by looking at the selector.
+pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
+    let mut iter = s.iter();
+    let mut all = 0;
+    loop {
+        for c in iter.by_ref() {
+            let name = match c {
+                Component::AttributeInNoNamespaceExists {
+                    local_name,
+                    local_name_lower,
+                } if local_name == local_name_lower => local_name.as_str(),
+                Component::AttributeInNoNamespace { local_name, .. } => local_name.as_str(),
+                Component::NonTSPseudoClass(PseudoClass::Link) => "href",
+                _ => continue,
+            };
+            all |= attr_bit(hash_str(name) & BLOOM_HASH_MASK);
+        }
+        // As in `keys_from`.
+        match iter.next_sequence() {
+            Some(Combinator::PseudoElement) => {}
+            _ => return all,
+        }
+    }
+}
+
+/// The bit of an attribute in [`needs`].
+#[inline]
+pub(crate) fn attr_bit(hash: u32) -> u32 {
+    1 << ((hash ^ hash >> 11) & 31)
 }
 
 /// Improves the keys of a compound with one more of its parts.
