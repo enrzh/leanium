@@ -619,6 +619,8 @@ fn main() -> ExitCode {
         }
     };
     let mut args = args;
+    // It takes a moment, which nothing has to wait for this way.
+    lean_paint::find_fonts();
     args.options.profile = match open_profile(&args) {
         Ok(p) => p,
         Err(e) => {
