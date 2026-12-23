@@ -87,6 +87,7 @@ mod event_loop;
 mod events;
 mod fastmap;
 mod ffi;
+mod files;
 mod frames;
 mod host;
 mod html;
@@ -114,6 +115,7 @@ mod shadow;
 mod snapshot;
 mod sockets;
 mod state;
+mod states;
 mod streams;
 mod strings;
 mod timing;
@@ -138,6 +140,7 @@ pub use events::{
     PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
 };
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
+pub use files::{ChosenFile, InputFile};
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,
     HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,

@@ -14,7 +14,7 @@ const PSEUDO_CLASSES: &str = " active active-view-transition any-link autofill b
     disabled empty enabled first-child first-of-type focus focus-visible focus-within fullscreen future has-slotted \
     heading host hover in-range indeterminate invalid last-child last-of-type link local-link modal muted only-child \
     only-of-type open optional out-of-range past paused picture-in-picture placeholder-shown playing popover-open \
-    read-only read-write required root scope seeking stalled target target-after target-before target-current \
+    read-only read-write required root scope seeking stalled target target-after target-before target-current target-within \
     user-invalid user-valid valid visited volume-locked -webkit-any-link -webkit-autofill -webkit-full-screen \
     -webkit-drag -webkit-resizer horizontal vertical decrement increment start end double-button single-button \
     no-button corner-present window-inactive ";
@@ -163,10 +163,11 @@ impl Parser<'_> {
             }
         }
         loop {
-            self.compound(depth, &mut out)?;
+            let ended = self.compound(depth, &mut out)?;
             let spaced = self.space();
             match self.peek() {
                 None | Some(',' | ')') => return Some(out),
+                _ if ended => return None,
                 Some('>' | '+' | '~') => {
                     let c = self.combinator()?;
                     let _ = write!(out, " {c} ");
@@ -177,7 +178,8 @@ impl Parser<'_> {
         }
     }
 
-    fn compound(&mut self, depth: usize, out: &mut String) -> Option<()> {
+    /// Returns whether it ends in a pseudo-element, which nothing is in.
+    fn compound(&mut self, depth: usize, out: &mut String) -> Option<bool> {
         let start = out.len();
         let universal = self.element_name(out)?;
         let mut in_element = false;
@@ -218,7 +220,7 @@ impl Parser<'_> {
             }
             out.push('*');
         }
-        Some(())
+        Some(in_element)
     }
 
     /// A type selector. Returns whether it was `*`, which is written only if
@@ -306,6 +308,14 @@ impl Parser<'_> {
     /// Returns whether it is a pseudo-element.
     fn pseudo(&mut self, depth: usize, element: bool, out: &mut String) -> Option<bool> {
         let name = self.ident()?.to_ascii_lowercase();
+        let old = matches!(
+            name.as_str(),
+            "before" | "after" | "first-line" | "first-letter"
+        );
+        // None is what another selector could be about.
+        if (element || old) && depth > 0 {
+            return None;
+        }
         if self.eat('(') {
             let _ = write!(out, "{}{name}(", if element { "::" } else { ":" });
             self.space();
@@ -317,10 +327,6 @@ impl Parser<'_> {
             out.push(')');
             return Some(element);
         }
-        let old = matches!(
-            name.as_str(),
-            "before" | "after" | "first-line" | "first-letter"
-        );
         if element || old {
             // Browsers take any with their own prefix.
             if !listed(PSEUDO_ELEMENTS, &name) && !name.starts_with("-webkit-") {

@@ -664,8 +664,10 @@ pub(crate) fn describe(
 /// Lifts a termination and says why it happened.
 fn terminated(isolate: &v8::Isolate) -> JsError {
     let shared = ffi::shared(isolate);
-    // In a worker that has to end, nothing else may run.
-    if !shared.mail.is_stopped() {
+    // In a worker that has to end, nothing else may run, nor in a page whose
+    // heap is full: each callback after this one would fill it further. The
+    // runtime lifts that when it has cleaned up.
+    if !shared.mail.is_stopped() && shared.heap.out_of_memory.get().is_none() {
         isolate.cancel_terminate_execution();
     }
     if shared.heap.out_of_memory.get().is_some() {

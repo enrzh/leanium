@@ -147,27 +147,51 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // SAFETY: `data` is the `Heap` passed in `watch_heap_limit`. The `Shared`
     // it belongs to outlives the isolate and never lets go of it.
     let heap = unsafe { &*(data as *const Heap) };
-    let most = initial.saturating_mul(4).saturating_add(64 << 20);
-    // Not the heap but an array buffer hit its limit: script gets an
-    // exception for that, so go on. Should the heap be full as well, the next
-    // call says so.
-    if heap.buffer_refused.swap(false, Ordering::Relaxed) && current < most {
-        heap.limit_raised.set(Some(initial));
-        return (current + (1 << 20)).min(most);
-    }
-    heap.out_of_memory.set(Some(initial));
+    // Perhaps not the heap but an array buffer hit its limit, and script gets
+    // an exception for that. The refusal may also be an old one, so the heap is
+    // looked at before script goes on.
+    let refused = heap.buffer_refused.swap(false, Ordering::Relaxed);
     if let Some(handle) = heap.interrupt.get() {
-        handle.terminate_execution();
+        if refused && heap.out_of_memory.get().is_none() {
+            heap.limit_raised.set(Some(initial));
+            handle.request_interrupt(after_refusal, data);
+        } else {
+            heap.out_of_memory.set(Some(initial));
+            handle.terminate_execution();
+        }
     }
     // Room for the script to unwind. V8 asks only once before it gives up on
     // an allocation and ends the process, and the largest one possible, the
     // table of a big `Map` or array, is just over 1 GB. The script stops right
-    // after it, so this is no licence to use that much for long; one that does
-    // not get there within it takes the process with it.
+    // after it, so this is no licence to use that much for long. Functions of
+    // V8 that do not stop, such as `JSON.parse`, come here again; what they
+    // make is bounded by the length of a string.
     const LARGEST: usize = (1 << 30) + (64 << 20);
-    (current + current / 4 + LARGEST)
-        .min(most + LARGEST)
-        .max(current)
+    const MOST: usize = 16 << 30;
+    (current + current / 4 + LARGEST).min(MOST).max(current)
+}
+
+/// Runs in the script that was refused an array buffer: puts the heap limit
+/// back, or ends the script if its heap was over the limit anyway.
+unsafe extern "C" fn after_refusal(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: V8 passes the isolate that runs, on its thread, and `data` is the
+    // `Heap` that `near_heap_limit` got, which outlives the isolate.
+    let (isolate, heap) = unsafe {
+        (
+            v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate),
+            &*(data as *const Heap),
+        )
+    };
+    let Some(limit) = heap.limit_raised.get().filter(|_| heap.out_of_memory.get().is_none()) else {
+        return;
+    };
+    if isolate.get_heap_statistics().used_heap_size() > limit {
+        heap.out_of_memory.set(Some(limit));
+        isolate.terminate_execution();
+    } else {
+        isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+    }
 }
 
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
@@ -253,7 +277,11 @@ struct BufferBudget {
 impl BufferBudget {
     fn allocate(&self, len: usize) -> *mut c_void {
         let before = self.used.fetch_add(len, Ordering::Relaxed);
-        if before.saturating_add(len) <= self.limit {
+        // V8 keeps the bytes of small typed arrays in its heap until something
+        // asks for their buffer, and ends the process if there is none then.
+        // Each has a larger object in the heap, which has a limit of its own.
+        const IN_HEAP: usize = 64;
+        if before.saturating_add(len) <= self.limit || len <= IN_HEAP {
             // Zeroed in all cases: fresh pages come zeroed from the system,
             // so large buffers cost nothing until touched.
             let data = if len >= OWN_PAGES {

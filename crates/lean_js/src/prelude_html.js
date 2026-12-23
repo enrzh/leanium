@@ -36,6 +36,35 @@
     setRangeText(text) { this.value = text; },
   };
   const selections = new WeakMap();
+  // Those that script has put into a control have no `ids`, the others are
+  // the host's.
+  const inputFiles = new WeakMap();
+  const filesOf = internals.filesOf = (input) => {
+    let now = inputFiles.get(input);
+    const told = native.chosenFiles(input);
+    const ids = [];
+    if (told) for (let i = 0; i < told.length; i += 5) ids[ids.length] = told[i];
+    const same = now?.ids && now.ids.length === ids.length && now.ids.every((id, i) => id === ids[i]);
+    if (!now || (told && !same)) {
+      const list = ids.map((id, i) => {
+        const [, name, size, type, lastModified] = told.slice(i * 5, i * 5 + 5);
+        return new (the('File'))(only, name, { file: [id, 0, size], type, lastModified });
+      });
+      inputFiles.set(input, now = { ids: told && ids, list: Object.freeze(asList('FileList', list)) });
+    }
+    return now.list;
+  };
+  const setFiles = (input, list) => {
+    const parts = [];
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      const id = internals.fileId(file);
+      if (id === undefined) parts.push(file.name, file.type, internals.blobBytes(file));
+      else parts.push(id);
+    }
+    inputFiles.set(input, { list });
+    native.filesSet(input, parts);
+  };
   // The value a control had in the markup. Rendering reads attributes and text,
   // so that is where script changes go too.
   const initial = new WeakMap();
@@ -252,7 +281,9 @@
           if (dispatch(this, event, true) && !native.submitForm(this, submitter)) this.submit();
         },
         reset() {
-          if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true) || formNames.length === 0) return;
+          if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
+          for (const e of this.elements) if (e.localName === 'input' && e.type === 'file') e.value = '';
+          if (formNames.length === 0) return;
           for (const e of this.querySelectorAll(formNames.join())) {
             const callback = upgraded.get(e)?.formReset;
             if (callback) guarded(() => apply(callback, e, []));
@@ -286,8 +317,18 @@
       define(p, {
         get type() { return (this.getAttribute('type') ?? 'text').toLowerCase() || 'text'; },
         set type(v) { this.setAttribute('type', v); },
-        get value() { return this.getAttribute('value') ?? (/^(checkbox|radio)$/.test(this.type) ? 'on' : ''); },
+        get value() {
+          if (this.type === 'file') {
+            const list = filesOf(this);
+            return list.length ? `C:\\fakepath\\${list[0].name}` : '';
+          }
+          return this.getAttribute('value') ?? (/^(checkbox|radio)$/.test(this.type) ? 'on' : '');
+        },
         set value(v) {
+          if (this.type === 'file') {
+            if (v !== null && `${v}` !== '') throw new DOMException('only the user can choose a file', 'InvalidStateError');
+            return setFiles(this, Object.freeze(asList('FileList', [])));
+          }
           keep(this, 'value', this.getAttribute('value') ?? '');
           v = v === null ? '' : `${v}`;
           if (this.getAttribute('value') !== v && (v !== '' || this.hasAttribute('value'))) this.setAttribute('value', v);
@@ -310,7 +351,12 @@
         get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
         set valueAsNumber(v) { this.value = `${v}`; },
         get valueAsDate() { return this.value ? new Date(this.value) : null; },
-        get files() { return this.type === 'file' ? asList('FileList', []) : null; },
+        get files() { return this.type === 'file' ? filesOf(this) : null; },
+        set files(list) {
+          if (list === null || list === undefined) return;
+          if (!isA('FileList', list)) throw new TypeError('the value is not a FileList');
+          if (this.type === 'file') setFiles(this, list);
+        },
         get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },
         stepUp(n = 1) { this.value = Number(this.value) + n * (Number(this.step) || 1); },
         stepDown(n = 1) { this.stepUp(-n); },

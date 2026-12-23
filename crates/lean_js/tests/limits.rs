@@ -350,3 +350,74 @@ fn strings_and_source_text_are_counted() {
     println!("{n}");
     assert!(js.eval("1", "a").is_err() || (1..12).contains(&n));
 }
+
+/// V8 asks for memory only once before it ends the process, and it used to get
+/// too little if an array buffer had been refused before.
+#[test]
+fn a_full_heap_after_a_refused_buffer_ends_only_the_script() {
+    let bomb = || {
+        let config = JsConfig {
+            max_old_space: Some(64 << 20),
+            // Much comes into the old space at a time.
+            semi_space: Some(16 << 20),
+            max_array_buffers: 1 << 20,
+            ..JsConfig::default()
+        };
+        let (mut js, _) = page_with(config, "");
+        let limit = js.memory_usage().heap_limit;
+        let refused = "var n = 0; for (let i = 0; i < 40; i++) try { new ArrayBuffer(1e8) } catch (e) { n += e instanceof RangeError } n";
+        for _ in 0..3 {
+            check(&mut js, &[(refused, "40")]);
+            let full = js.eval("var a = []; for (;;) a.push(new Array(1e4).fill({}))", "");
+            assert_eq!(full.unwrap_err().kind, JsErrorKind::OutOfMemory);
+            check(&mut js, &[("a = null; 1 + 1", "2")]);
+        }
+        // Refusals do not make the heap larger, nor do they end a script.
+        check(&mut js, &[(&format!("{refused}; for (let i = 0; i < 1e6; i++) n += [i].length; n"), "1000040")]);
+        assert!(js.memory_usage().heap_limit <= limit + (16 << 20));
+    };
+    // Busy machines are where it happens.
+    std::thread::scope(|scope| (0..12).for_each(|_| _ = scope.spawn(bomb)));
+}
+
+/// One callback after the other fills the heap, inside of one call.
+#[test]
+fn nothing_runs_after_the_script_that_filled_the_heap() {
+    const FILL: &str = "for (;;) a.push(new Array(1e4).fill({}))";
+    let sources = [
+        format!("class X extends HTMLElement {{ connectedCallback() {{ calls++; {FILL} }} }}
+                 customElements.define('x-x', X); document.body.innerHTML = '<x-x></x-x>'.repeat(50)"),
+        format!("for (let i = 0; i < 50; i++) document.addEventListener('x', () => {{ calls++; {FILL} }});
+                 document.dispatchEvent(new Event('x'))"),
+        format!("for (let i = 0; i < 50; i++) queueMicrotask(() => {{ calls++; {FILL} }})"),
+        format!("function f() {{ calls++; try {{ {FILL} }} finally {{ f() }} }} f()"),
+    ];
+    for source in &sources {
+        let config = JsConfig {
+            max_old_space: Some(32 << 20),
+            ..JsConfig::default()
+        };
+        let (mut js, _) = page_with(config, "<body>");
+        js.eval("var a = [], calls = 0", "").unwrap();
+        _ = js.eval(source, "");
+        js.run_until_idle(LONG);
+        check(&mut js, &[("a = null; calls", "1")]);
+        // The page goes on.
+        check(&mut js, &[("var p = 0; Promise.resolve().then(() => p = 1); 0", "0"), ("p", "1")]);
+    }
+}
+
+/// V8 needs memory for the buffers of small typed arrays, or ends the process.
+#[test]
+fn small_arrays_have_a_buffer_when_none_is_left() {
+    let config = JsConfig {
+        max_array_buffers: 1 << 20,
+        ..JsConfig::default()
+    };
+    let (mut js, _) = page_with(config, "");
+    let source = "const all = []; for (const n of [1 << 16, 1 << 8, 65]) try { for (;;) all.push(new ArrayBuffer(n)) } catch {}
+         for (let i = 0; i < 100; i++) { const a = new Uint8Array(60).fill(7); structuredClone(a); crypto.getRandomValues(a); all.push(a.buffer) }
+         let over; try { new ArrayBuffer(1000) } catch (e) { over = e.name }
+         all.at(-1).byteLength + over";
+    assert_eq!(js.eval(source, "").unwrap().to_string(), "60RangeError");
+}

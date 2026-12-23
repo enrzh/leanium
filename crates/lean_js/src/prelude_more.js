@@ -318,16 +318,17 @@
   });
   lazy('DataTransferItem', () => {
     class DataTransferItem {
-      #type; #give;
-      constructor(key, type, give) {
+      #type; #give; #file;
+      constructor(key, type, give, file = null) {
         guard(key);
         this.#type = type;
         this.#give = give;
+        this.#file = file;
       }
-      get kind() { return 'string'; }
+      get kind() { return this.#file ? 'file' : 'string'; }
       get type() { return this.#type; }
-      getAsString(callback) { if (callback != null) this.#give(callbackArg(callback)); }
-      getAsFile() { return null; }
+      getAsString(callback) { if (callback != null && !this.#file) this.#give(callbackArg(callback)); }
+      getAsFile() { return this.#file; }
     }
     tag(DataTransferItem);
     return DataTransferItem;
@@ -377,6 +378,8 @@
   lazy('DataTransfer', () => {
     class DataTransfer {
       #data = new Map();
+      #files = [];
+      #list;
       // 0: only the types can be seen, 1: all can be read, 2: and changed.
       #access = 2;
       dropEffect = 'none'; effectAllowed = 'none';
@@ -393,16 +396,54 @@
         internals.endTransfer = (t) => {
           const all = [`${t.effectAllowed}`, `${t.dropEffect}`, ...[...t.#data].flat()];
           t.#data = new Map();
+          t.#setFiles([]);
           t.#access = 0;
           return all;
         };
       }
-      get types() { return Object.freeze([...this.#data.keys()]); }
-      get files() { return asList('FileList', []); }
-      get items() {
+      #setFiles(files) {
+        this.#files = files;
+        this.#list = undefined;
+      }
+      get types() { return Object.freeze([...this.#data.keys(), ...(this.#files.length ? ['Files'] : [])]); }
+      get files() { return this.#list ??= Object.freeze(asList('FileList', [...this.#files])); }
+      #items() {
         const Item = the('DataTransferItem');
-        return asList('DataTransferItemList', [...this.#data].map(([type, text]) => (
-          new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); }))));
+        return [...[...this.#data].map(([type, text]) => (
+          new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); }))),
+        ...this.#files.map((file) => new Item(only, file.type, undefined, file))];
+      }
+      get items() {
+        const list = asList('DataTransferItemList', this.#items());
+        // Again as things are now, after a change.
+        const renew = () => list.splice(0, list.length, ...this.#items());
+        const hidden = (name, value) => defineProperty(list, name, { value });
+        hidden('add', (data, type) => {
+          if (this.#access !== 2) return null;
+          if (isA('File', data)) this.#setFiles([...this.#files, data]);
+          else {
+            if (type === undefined) throw new TypeError('the data is not a File, and has no type');
+            type = DataTransfer.#type(type);
+            if (this.#data.has(type)) throw new DOMException('there is data of this type', 'NotSupportedError');
+            this.#data.set(type, `${data}`);
+          }
+          renew();
+          return list.find((item) => (isA('File', data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
+        });
+        hidden('remove', (i) => {
+          if (this.#access !== 2) throw new DOMException('the data cannot be changed', 'InvalidStateError');
+          const texts = [...this.#data.keys()];
+          if (i < texts.length) this.#data.delete(texts[i]);
+          else this.#setFiles(this.#files.filter((_, k) => k !== i - texts.length));
+          renew();
+        });
+        hidden('clear', () => {
+          if (this.#access !== 2) return;
+          this.#data.clear();
+          this.#setFiles([]);
+          renew();
+        });
+        return list;
       }
       static #type(type) {
         type = `${type}`.toLowerCase();
