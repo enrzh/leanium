@@ -60,6 +60,14 @@ pub fn compute_styles(doc: &Document, cx: &StyleContext) -> StyleMap {
     compute_styles_with(doc, &cx.clone().with_shadow(&scoped), &sheets)
 }
 
+/// The room for scrollbars, as a number to compute with.
+pub(crate) fn room(cx: &StyleContext) -> f32 {
+    match cx.scrollbar_room {
+        v if v > 0.0 => v.min(100.0),
+        _ => 0.0,
+    }
+}
+
 /// The custom elements at or below a node that are not defined.
 pub(crate) fn find_undefined(
     doc: &Document,
@@ -128,6 +136,7 @@ pub(crate) fn compute_in(
         font_faces: sheets.font_faces(cx),
         basis: Basis::new(doc, cx, sheets),
         top: cx.states.map_or(&[][..], |s| s.top_layer()).into(),
+        scrollbar_room: room(cx),
         ..Default::default()
     };
     for e in &sheets.entries {

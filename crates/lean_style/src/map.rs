@@ -35,6 +35,8 @@ pub struct StyleMap {
     pub(crate) pseudo: PageVec<PseudoStyles>,
     /// See [`top_layer`](StyleMap::top_layer).
     pub(crate) top: Box<[NodeId]>,
+    /// See [`StyleContext::scrollbar_room`](crate::StyleContext).
+    pub(crate) scrollbar_room: f32,
     pub(crate) font_faces: Vec<FontFace>,
     pub(crate) elements: usize,
     pub(crate) root: Option<NodeId>,
@@ -273,6 +275,13 @@ impl StyleMap {
     /// along the flat tree, and only elements in that have one.
     pub fn is_flat(&self) -> bool {
         self.roots.is_some()
+    }
+
+    /// How much room scrollbars take, from
+    /// [`StyleContext::scrollbar_room`](crate::StyleContext). After a change,
+    /// update the layout even if no style is different.
+    pub fn scrollbar_room(&self) -> f32 {
+        self.scrollbar_room
     }
 
     /// Number of elements with a style.

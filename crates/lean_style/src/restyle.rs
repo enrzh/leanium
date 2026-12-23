@@ -10,7 +10,8 @@ use lean_dom::{Document, NodeId, NodeKind};
 use crate::collect::SheetSet;
 use crate::containers::{ContainerSize, Questions};
 use crate::engine::{
-    compute_in, depth_below, find_undefined, matched_by, Basis, Engine, Styled, Styler, IDLE_BUDGET,
+    compute_in, depth_below, find_undefined, matched_by, room, Basis, Engine, Styled, Styler,
+    IDLE_BUDGET,
 };
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks, OtherTrees};
@@ -375,6 +376,7 @@ impl StyleMap {
         changes: &[StyleChange],
     ) -> RestyleResult {
         let top = cx.states.map_or(&[][..], |s| s.top_layer());
+        self.scrollbar_room = room(cx);
         let old = match *self.top == *top {
             true => None,
             false => Some(std::mem::replace(&mut self.top, top.into())),

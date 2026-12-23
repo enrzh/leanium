@@ -140,6 +140,10 @@ pub struct StyleContext<'a> {
     /// elements with a `-` in their name or an `is` attribute only. Without
     /// it, all are. Report changes with [`StyleChange::Defined`].
     pub is_defined: Option<&'a dyn Fn(lean_dom::NodeId) -> bool>,
+    /// How much room scrollbars take, in px. 0 (the default) is for those that
+    /// lie over the content; then `overflow: scroll` and `scrollbar-gutter`
+    /// leave no room either, as CSS has it.
+    pub scrollbar_room: f32,
     /// Threads used to style a whole document. 0 (the default) uses several
     /// for large documents only, 1 stays on the calling thread, and other
     /// numbers are used as given, up to 8.
@@ -161,6 +165,7 @@ impl<'a> StyleContext<'a> {
             skip_hidden: false,
             shadow: None,
             is_defined: None,
+            scrollbar_room: 0.0,
             threads: 0,
         }
     }
