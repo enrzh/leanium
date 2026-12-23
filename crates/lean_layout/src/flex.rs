@@ -6,9 +6,8 @@ use std::rc::Rc;
 
 use lean_style::{
     Align, BoxSizing, ComputedStyle, Direction, Display, FitTolerance, FlexBasis, FlexDirection,
-    FlexWrap, GridLanesPack, GridLine,
-    GridRepeat, GridTrack, LengthOrAuto, LengthPercentage, Overflow, Size as Dim, TrackBreadth,
-    TrackSize,
+    FlexWrap, GridLanesPack, GridLine, GridRepeat, GridTrack, LengthOrAuto, LengthPercentage,
+    Overflow, Size as Dim, TrackBreadth, TrackSize, Within,
 };
 use taffy::{
     AlignContent, AlignItems, AlignmentSafety, AvailableSpace, Baselines, Dimension, GridPlacement,
@@ -21,10 +20,11 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
-use crate::turn::Turn;
 use crate::subgrid::{
-    may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found, Ghost, Shared,
+    may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found,
+    Ghost, Shared,
 };
+use crate::turn::Turn;
 
 pub type Name = Rc<str>;
 pub type Style = taffy::Style<Name>;
@@ -579,9 +579,7 @@ fn parts_of_height(st: &ComputedStyle) -> bool {
     };
     let track = |t: &GridTrack| match t {
         GridTrack::Size(t) => size(t),
-        GridTrack::Repeat(_, l) => {
-            l.iter().any(|t| matches!(t, GridTrack::Size(t) if size(t)))
-        }
+        GridTrack::Repeat(_, l) => l.iter().any(|t| matches!(t, GridTrack::Size(t) if size(t))),
         _ => false,
     };
     let r = &st.rare;
@@ -656,10 +654,10 @@ impl<'a> Engine<'a> {
         let px = |mut v: [f32; 4]| {
             swap_sides(&mut v, [mx, my]);
             taffy::Rect {
-            top: Lp::length(v[0]),
-            right: Lp::length(v[1]),
-            bottom: Lp::length(v[2]),
-            left: Lp::length(v[3]),
+                top: Lp::length(v[0]),
+                right: Lp::length(v[1]),
+                bottom: Lp::length(v[2]),
+                left: Lp::length(v[3]),
             }
         };
         let mut s = Style {
@@ -674,8 +672,10 @@ impl<'a> Engine<'a> {
             align_content: content(mirror_align(r.align_content, my)),
             justify_content: content(mirror_align(
                 match self.t.b(id).kind != Kind::Grid
-                    && matches!(r.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
-                {
+                    && matches!(
+                        r.flex_direction,
+                        FlexDirection::Column | FlexDirection::ColumnReverse
+                    ) {
                     true => side(r.justify_content, true, true),
                     false => side(r.justify_content, !rtl, rtl),
                 },
@@ -710,7 +710,11 @@ impl<'a> Engine<'a> {
                 if !may_stretch(list) {
                     // Tracks that do not stretch are at the start, unless there
                     // are too many: then the first ones are what is seen.
-                    let to = if axis == 0 { &mut s.justify_content } else { &mut s.align_content };
+                    let to = if axis == 0 {
+                        &mut s.justify_content
+                    } else {
+                        &mut s.align_content
+                    };
                     if *to == AlignContent::NORMAL {
                         *to = AlignContent::END.with_safety(AlignmentSafety::Safe);
                     }
@@ -730,7 +734,9 @@ impl<'a> Engine<'a> {
                 (true, false) => taffy::GridAutoFlow::Column,
                 (true, true) => taffy::GridAutoFlow::ColumnDense,
             };
-            if st.layout.display == Display::GridLanes || st.layout.display == Display::InlineGridLanes {
+            if st.layout.display == Display::GridLanes
+                || st.layout.display == Display::InlineGridLanes
+            {
                 s.display = taffy::Display::GridLanes;
                 s.grid_lanes_direction = match crate::subgrid::lanes_are_rows(st) {
                     true => taffy::GridLanesDirection::Row,
@@ -763,10 +769,15 @@ impl<'a> Engine<'a> {
                 column_count: cut(a.columns),
             });
             if let (Some(axis), Some(a)) = (back, &mut s.grid_template_areas) {
-                let last = 2 + if axis == 0 { a.column_count } else { a.row_count };
+                let last = 2 + if axis == 0 {
+                    a.column_count
+                } else {
+                    a.row_count
+                };
                 for k in &mut a.areas {
                     if axis == 0 {
-                        (k.column_start, k.column_end) = (last - k.column_end, last - k.column_start);
+                        (k.column_start, k.column_end) =
+                            (last - k.column_end, last - k.column_start);
                     } else {
                         (k.row_start, k.row_end) = (last - k.row_end, last - k.row_start);
                     }
@@ -842,7 +853,10 @@ impl<'a> Engine<'a> {
         };
         let from = [p.rare.justify_items, p.rare.align_items];
         let column = !grid
-            && matches!(p.rare.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse);
+            && matches!(
+                p.rare.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            );
         for (k, a) in out.iter_mut().enumerate() {
             let special = |a: Align| {
                 let (a, safe) = a.safety();
@@ -885,19 +899,54 @@ impl<'a> Engine<'a> {
             false => [0.0; 4],
         };
         // Keywords become lengths; intrinsic sizes include the edges.
+        let functions = [
+            &l.width,
+            &l.height,
+            &l.min_width,
+            &l.min_height,
+            &l.max_width,
+            &l.max_height,
+        ];
+        let outside = match functions
+            .iter()
+            .any(|s| **s == Dim::FitContent || s.within().is_some())
+        {
+            true => self.margins(id, w.unwrap_or(0.0)),
+            false => [0.0; 4],
+        };
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
                 Dim::MinContent => self.content_sizes(id).0,
                 Dim::MaxContent => self.content_sizes(id).1,
+                Dim::Length(_) => match s.within()?.0 {
+                    Within::FitContent => self.width_value(id, s, w, 0.0, &e)?,
+                    Within::Stretch => return None,
+                },
                 Dim::FitContent => {
                     let (min, max) = self.content_sizes(id);
-                    max.min(w.unwrap_or(max).max(min))
+                    let room = w.map(|w| w - outside[1] - outside[3]);
+                    max.min(room.unwrap_or(max).max(min))
                 }
                 _ => return None,
             };
             Some(if content_box { (v - e.x()).max(0.0) } else { v })
         };
+        // `stretch()` for the size with these margins.
+        let filled = |s: &Dim, b: Option<f32>, m: f32, e: f32| {
+            let (Within::Stretch, v) = s.within()? else {
+                return None;
+            };
+            let v = finite(v.to_px().or(b.map(|b| v.resolve(b)))?).max(0.0) - m;
+            Some(if content_box {
+                (v - e).max(0.0)
+            } else {
+                v.max(e)
+            })
+        };
         let mut width = |s: &Dim| match s {
+            s if s.within().is_some() => filled(s, w, outside[1] + outside[3], e.x())
+                .or_else(|| keyword(s))
+                .map_or(Dimension::auto(), Dimension::length),
             Dim::Length(v) => match length(v, w) {
                 (true, v) => Dimension::percent(v.max(0.0)),
                 (false, v) => Dimension::length((v - bars[1] - bars[3]).max(0.0)),
@@ -916,6 +965,9 @@ impl<'a> Engine<'a> {
             s => limit(width(s), s),
         });
         let height = |s: &Dim| match s {
+            s if s.within().is_some() => {
+                filled(s, h, outside[0] + outside[2], e.y()).map(|v| (false, v))
+            }
             Dim::Length(LengthPercentage::Px(v)) => {
                 Some((false, (finite(*v) - bars[0] - bars[2]).max(0.0)))
             }
@@ -931,6 +983,7 @@ impl<'a> Engine<'a> {
         let size_h = match height(&l.height) {
             Some((true, v)) => Dimension::percent(v),
             Some((false, v)) => Dimension::length(v),
+            None if l.height == Dim::Stretch => Dimension::stretch(),
             None => Dimension::auto(),
         };
         let (m, p) = (st.margin(), st.padding());
@@ -1188,8 +1241,14 @@ impl<'a> Engine<'a> {
             && (matches!(
                 r.flex_direction,
                 FlexDirection::RowReverse | FlexDirection::ColumnReverse
-            ) || matches!(r.flex_wrap, FlexWrap::WrapReverse | FlexWrap::BalanceReverse));
-        let watched = (std::mem::replace(&mut self.watched, if back { id } else { NONE }), std::mem::take(&mut self.seen));
+            ) || matches!(
+                r.flex_wrap,
+                FlexWrap::WrapReverse | FlexWrap::BalanceReverse
+            ));
+        let watched = (
+            std::mem::replace(&mut self.watched, if back { id } else { NONE }),
+            std::mem::take(&mut self.seen),
+        );
         let out = self.run_taffy(id, style, items, grid, input);
         self.watched = watched.0;
         let seen = std::mem::replace(&mut self.seen, watched.1);
@@ -1199,7 +1258,13 @@ impl<'a> Engine<'a> {
             if let Some((c, _)) = self.lead_of_flex(id, false) {
                 let b = self.t.b(c);
                 let line = seen.iter().rev().find(|s| s.0 == c).and_then(|s| s.1);
-                let line = line.map(|v| if b.has(CLIP) { v.clamp(0.0, b.h.max(0.0)) } else { v });
+                let line = line.map(|v| {
+                    if b.has(CLIP) {
+                        v.clamp(0.0, b.h.max(0.0))
+                    } else {
+                        v
+                    }
+                });
                 first = Some(b.y + line.unwrap_or(b.h));
             }
         }
@@ -1367,7 +1432,10 @@ impl<'a> Engine<'a> {
             }
             self.tried += 1;
             let mut style = self.container_style(id, None, None, &e);
-            open_tracks(&mut style.grid_template_columns, &mut style.grid_auto_columns);
+            open_tracks(
+                &mut style.grid_template_columns,
+                &mut style.grid_auto_columns,
+            );
             let mut items = Items::default();
             let mut odd = false;
             for &c in &list {

@@ -1068,13 +1068,18 @@ fn a_smaller_document_is_styled_from_scratch() {
     for next in [&small, &Document::new()] {
         let mut map = compute_styles_with(&large, &cx, &sheets);
         map.restyle(&large, &cx, &sheets, &[]);
-        assert_eq!(large.document_element().map(|n| n.index()), small.document_element().map(|n| n.index()));
+        assert_eq!(
+            large.document_element().map(|n| n.index()),
+            small.document_element().map(|n| n.index())
+        );
         let result = map.restyle(next, &cx, &sheets, &[]);
         assert!(result.full);
         let fresh = compute_styles_with(next, &cx, &sheets);
         assert_eq!(map.element_count(), fresh.element_count());
         for i in 0..large.node_capacity() {
-            let Some(n) = NodeId::from_index(i) else { continue };
+            let Some(n) = NodeId::from_index(i) else {
+                continue;
+            };
             assert!(alike(map.get(n), fresh.get(n)), "{i}");
         }
     }

@@ -7,6 +7,7 @@ use lean_dom::QuirksMode;
 use lean_paint::FontContext;
 use lean_style::{
     Appearance, BoxSizing, ColumnSpan, ComputedStyle, Contain, LengthPercentage, Size as Dim,
+    Within,
 };
 use lean_sys::PageVec;
 
@@ -21,6 +22,8 @@ use crate::Size;
 pub struct Edges {
     pub border: [f32; 4],
     pub padding: [f32; 4],
+    /// What percentages refer to.
+    pub basis: f32,
 }
 
 impl Edges {
@@ -162,6 +165,10 @@ pub type Inside = (Option<Key>, Option<Lined>, Option<Flowed>);
 #[derive(Default)]
 pub struct Memory {
     content: BoxMap<(f32, f32)>,
+    /// Boxes whose content sizes depend on the height of what is around them.
+    tall: Vec<u32>,
+    /// Heights of absolutely positioned boxes in which that matters.
+    pub given: std::collections::HashMap<u32, f32>,
     memo: BoxMap<Memo>,
     memos: PageVec<Known>,
     /// One more than the first in a list of unused results; 0 without any.
@@ -179,6 +186,15 @@ impl Memory {
         Memory {
             all: true,
             ..Default::default()
+        }
+    }
+
+    /// Heights may be different from here on.
+    pub fn forget_tall(&mut self) {
+        for id in std::mem::take(&mut self.tall) {
+            if let Some(c) = self.content.get_mut(id) {
+                c.0 = f32::NAN;
+            }
         }
     }
 
@@ -318,6 +334,8 @@ pub struct Engine<'a> {
     pub memory: Memory,
     /// How often boxes were laid out only to measure what is around them.
     pub tried: u32,
+    /// How often content sizes depended on a height further up.
+    asked: u32,
     // Boxed, as they are taken out for every block of text.
     #[allow(clippy::vec_box)]
     pub scratch: Vec<Box<crate::inline::Scratch>>,
@@ -369,6 +387,7 @@ impl<'a> Engine<'a> {
             across: None,
             memory: Memory::default(),
             tried: 0,
+            asked: 0,
             scratch: Vec::new(),
             grids: HashMap::new(),
             pace: None,
@@ -437,6 +456,7 @@ impl<'a> Engine<'a> {
                 st.visual.border_bottom_width,
                 st.visual.border_left_width,
             ],
+            basis,
         };
         let b = self.t.b(id);
         if b.has(COLLAPSED) {
@@ -467,6 +487,9 @@ impl<'a> Engine<'a> {
     /// A length, or `None` for keywords and percentages without a basis.
     pub fn length(&self, s: &Dim, basis: Option<f32>) -> Option<f32> {
         let Dim::Length(l) = s else { return None };
+        if s.within().is_some() {
+            return None;
+        }
         let v = match (l.to_px(), basis) {
             (Some(px), _) => px,
             (None, Some(b)) => l.resolve(b),
@@ -495,12 +518,25 @@ impl<'a> Engine<'a> {
     ) -> Option<f32> {
         match s {
             Dim::Auto | Dim::None => None,
-            Dim::Length(_) => self.length(s, basis).map(|v| {
-                let bars = crate::finish::gutter(self.t, id, self.st(id));
-                let halves = self.outer_halves(id);
-                let edges = e.x() + halves[1] + halves[3];
-                Self::border_box(self.st(id), v, edges, bars[1] + bars[3])
-            }),
+            Dim::Length(_) => {
+                let outer = |v: f32| {
+                    let bars = crate::finish::gutter(self.t, id, self.st(id));
+                    let halves = self.outer_halves(id);
+                    let edges = e.x() + halves[1] + halves[3];
+                    Self::border_box(self.st(id), v, edges, bars[1] + bars[3])
+                };
+                let Some((function, l)) = s.within() else {
+                    return self.length(s, basis).map(outer);
+                };
+                let v = finite(l.to_px().or(basis.map(|b| l.resolve(b)))?).max(0.0);
+                let m = self.margins(id, basis.unwrap_or(0.0));
+                let v = (v - m[1] - m[3]).max(e.x());
+                if function == Within::Stretch {
+                    return Some(v);
+                }
+                let (min, max) = self.content_sizes_in(id, e);
+                Some(max.min(v.max(min)))
+            }
             Dim::MinContent => Some(self.content_sizes_in(id, e).0),
             Dim::MaxContent => Some(self.content_sizes_in(id, e).1),
             Dim::FitContent => {
@@ -530,12 +566,17 @@ impl<'a> Engine<'a> {
         e: &Edges,
     ) -> f32 {
         let l = &self.st(id).layout;
-        let max = self
-            .width_value(id, &l.max_width, basis, avail, e)
-            .unwrap_or(f32::INFINITY);
-        let min = self
-            .width_value(id, &l.min_width, basis, avail, e)
-            .unwrap_or(0.0);
+        // `fit-content()` stays between the content sizes even if its argument
+        // refers to nothing yet.
+        let fits = |s: &Dim| matches!(s.within(), Some((Within::FitContent, _)));
+        let max = match self.width_value(id, &l.max_width, basis, avail, e) {
+            None if fits(&l.max_width) => self.content_sizes_in(id, e).1,
+            v => v.unwrap_or(f32::INFINITY),
+        };
+        let min = match self.width_value(id, &l.min_width, basis, avail, e) {
+            None if fits(&l.min_width) => self.content_sizes_in(id, e).0,
+            v => v.unwrap_or(0.0),
+        };
         w.min(max).max(min).max(e.x())
     }
 
@@ -585,6 +626,9 @@ impl<'a> Engine<'a> {
         let bars = crate::finish::gutter(self.t, id, st);
         let halves = self.outer_halves(id);
         let v = |s| {
+            if let Some(h) = self.stretched_height(id, s, basis, e) {
+                return Some(h);
+            }
             self.length(s, basis).map(|v| match whole {
                 true => v.max(e.y()),
                 false => Self::border_box(st, v, e.y() + halves[0] + halves[2], bars[0] + bars[2]),
@@ -599,6 +643,51 @@ impl<'a> Engine<'a> {
         }
         let h = h.map(|h| h.min(max).max(min));
         (h, min, max.max(min))
+    }
+
+    /// A given height within limits such as `min-height: min-content`.
+    #[inline]
+    pub fn limit_by_content(&self, id: u32, h: f32, content: f32) -> f32 {
+        let st = self.st(id);
+        if !crate::build::content_limits(st) {
+            return h;
+        }
+        let key = |s: &Dim| matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent);
+        let l = &st.layout;
+        let h = if key(&l.max_height) {
+            h.min(content)
+        } else {
+            h
+        };
+        if key(&l.min_height) {
+            h.max(content)
+        } else {
+            h
+        }
+    }
+
+    /// The border box height that `stretch` and `stretch()` stand for.
+    #[inline]
+    pub fn stretched_height(&self, id: u32, s: &Dim, basis: Option<f32>, e: &Edges) -> Option<f32> {
+        if *s != Dim::Stretch && s.within().is_none() {
+            return None;
+        }
+        // The quirk that percentages look further up is not for these.
+        let up = self.t.b(id).parent;
+        let quirk = self.full_quirks && id != 0 && !self.t.b(id).has(ABS) && {
+            self.t.b(up).kind == Kind::Block && up != 0 && self.st(up).layout.height == Dim::Auto
+        };
+        let basis = basis.filter(|_| !quirk);
+        let h = match s {
+            Dim::Stretch => basis?,
+            Dim::Length(LengthPercentage::Calc(_)) => match s.within()? {
+                (Within::Stretch, l) => finite(l.to_px().or(basis.map(|b| l.resolve(b)))?).max(0.0),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let m = self.margins(id, e.basis);
+        Some((h - m[0] - m[2]).max(e.y()))
     }
 
     /// Whether a box is as large as if it had no content.
@@ -627,6 +716,84 @@ impl<'a> Engine<'a> {
             Some(h) => (h - self.edges(id, self.window(id).0).y()).max(0.0),
             None => around?,
         })
+    }
+
+    /// What percentage heights of a box refer to, as far as that is known
+    /// before layout: from styles alone.
+    fn height_around(&self, id: u32, depth: u32) -> Option<f32> {
+        let b = self.t.b(id);
+        if b.has(ABS) || id == 0 || depth > 60 {
+            return None;
+        }
+        let mut p = b.parent;
+        while p != 0 && self.t.b(p).kind == Kind::Inline {
+            p = self.t.b(p).parent;
+        }
+        self.height_inside(p, depth + 1)
+    }
+
+    /// The height of the content box, as far as styles tell.
+    fn height_inside(&self, id: u32, depth: u32) -> Option<f32> {
+        if id == 0 {
+            return Some(self.window(0).1);
+        }
+        let b = self.t.b(id);
+        if matches!(
+            b.kind,
+            Kind::Cell | Kind::Row | Kind::RowGroup | Kind::Table
+        ) || self.t.turns && self.crosses(id)
+        {
+            return None;
+        }
+        let st = self.st(id);
+        let e = self.edges(id, 0.0);
+        if b.has(ABS) {
+            let h = self.memory.given.get(&id)?;
+            return Some((h - e.y()).max(0.0));
+        }
+        let around = self.height_around(id, depth);
+        let (mut h, min, max) = self.heights(id, around, &e);
+        if h.is_none() && st.layout.height == Dim::Auto {
+            h = self.height_through(id, around);
+            if h.is_some() {
+                return h;
+            }
+            let w = self.length(&st.layout.width, None);
+            h = w
+                .and_then(|w| Self::ratio_height(st, w, &e))
+                .or_else(|| self.stretched_item(id, depth))
+                .map(|h| h.min(max).max(min));
+        }
+        Some((h? - e.y()).max(0.0))
+    }
+
+    /// The height of an item that fills the only line of a flex container.
+    fn stretched_item(&self, id: u32, depth: u32) -> Option<f32> {
+        use lean_style::{Align, FlexDirection, FlexWrap, LengthOrAuto};
+        let (b, st) = (self.t.b(id), self.st(id));
+        let p = b.parent;
+        if b.has(ABS) || p == NONE || self.t.b(p).kind != Kind::Flex {
+            return None;
+        }
+        let r = &self.st(p).rare;
+        let row = matches!(
+            r.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+        let align = match st.rare.align_self {
+            Align::Auto => r.align_items,
+            a => a,
+        };
+        let g = st.margin();
+        if !row
+            || r.flex_wrap != FlexWrap::Nowrap
+            || !matches!(align, Align::Auto | Align::Normal | Align::Stretch)
+            || [g.top, g.bottom].contains(&&LengthOrAuto::Auto)
+        {
+            return None;
+        }
+        let m = self.margins(id, 0.0);
+        Some(self.height_inside(p, depth + 1)? - m[0] - m[2])
     }
 
     /// Quirks mode: the height the root element or the body at least has.
@@ -685,23 +852,63 @@ impl<'a> Engine<'a> {
             BoxSizing::ContentBox => v,
             BoxSizing::BorderBox => (v - e).max(0.0),
         };
-        let dim = |s: &Dim, b, e| self.length(s, b).map(|v| inner(v, e));
+        let m = self.margins(id, basis.unwrap_or(0.0));
+        let dim = |s: &Dim, b: Option<f32>, e, m: f32| match s.within() {
+            None => self.length(s, b).map(|v| inner(v, e)),
+            Some((Within::Stretch, l)) => {
+                let v = finite(l.to_px().or(b.map(|b| l.resolve(b)))?);
+                Some((v.max(0.0) - m - e).max(0.0))
+            }
+            Some(_) => None,
+        };
+        let (mx, my) = (m[1] + m[3], m[0] + m[2]);
+        let high = |s: &Dim| match s {
+            Dim::Stretch => basis_h.map(|b| (b - my - e.y()).max(0.0)),
+            s => dim(s, basis_h, e.y(), my),
+        };
         let room = (avail - e.x()).max(0.0);
-        let mut w = dim(&l.width, basis, e.x());
+        let mut w = dim(&l.width, basis, e.x(), mx);
         if w.is_none() && matches!(l.width, Dim::Stretch) {
             w = Some(room);
         }
-        let h = dim(&l.height, basis_h, e.y());
+        let h = high(&l.height);
         let (max_w, min_w) = (
-            dim(&l.max_width, basis, e.x()).unwrap_or(f32::INFINITY),
-            dim(&l.min_width, basis, e.x()).unwrap_or(0.0),
+            dim(&l.max_width, basis, e.x(), mx).unwrap_or(f32::INFINITY),
+            dim(&l.min_width, basis, e.x(), mx).unwrap_or(0.0),
         );
         let (max_h, min_h) = (
-            dim(&l.max_height, basis_h, e.y()).unwrap_or(f32::INFINITY),
-            dim(&l.min_height, basis_h, e.y()).unwrap_or(0.0),
+            high(&l.max_height).unwrap_or(f32::INFINITY),
+            high(&l.min_height).unwrap_or(0.0),
         );
-        let cw = |v: f32| v.min(max_w).max(min_w);
-        let ch = |v: f32| v.min(max_h).max(min_h);
+        // Sizes of the content are the natural ones, or what the other given
+        // size makes of them.
+        let key = |s: &Dim| {
+            matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent)
+                || matches!(s.within(), Some((Within::FitContent, _)))
+        };
+        let (mut limits_w, mut limits_h) = ((min_w, max_w), (min_h, max_h));
+        if key(&l.min_width) || key(&l.max_width) {
+            let own = match (h, ratio) {
+                (Some(h), Some(q)) => h.min(max_h).max(min_h) * q,
+                _ => r.w.or(r.h.zip(ratio).map(|(h, q)| h * q)).unwrap_or(300.0),
+            };
+            limits_w = (
+                if key(&l.min_width) { own } else { min_w },
+                if key(&l.max_width) { own } else { max_w },
+            );
+        }
+        if key(&l.min_height) || key(&l.max_height) {
+            let own = match (w, ratio) {
+                (Some(w), Some(q)) => w.min(limits_w.1).max(limits_w.0) / q,
+                _ => r.h.or(r.w.zip(ratio).map(|(w, q)| w / q)).unwrap_or(150.0),
+            };
+            limits_h = (
+                if key(&l.min_height) { own } else { min_h },
+                if key(&l.max_height) { own } else { max_h },
+            );
+        }
+        let cw = |v: f32| v.min(limits_w.1).max(limits_w.0);
+        let ch = |v: f32| v.min(limits_h.1).max(limits_h.0);
         let (w, h) = match (w, h) {
             (Some(w), Some(h)) => (cw(w), ch(h)),
             (Some(w), None) => {
@@ -782,7 +989,7 @@ impl<'a> Engine<'a> {
         if self.pause() {
             return (0.0, 0.0);
         }
-        let tried = self.tried;
+        let (tried, asked) = (self.tried, self.asked);
         let v = deep(|| self.compute_content_sizes(id));
         if self.tried != tried {
             // Boxes inside are not where they were placed.
@@ -793,6 +1000,9 @@ impl<'a> Engine<'a> {
         }
         self.worked(1);
         let v = (finite(v.0), finite(v.1.max(v.0)));
+        if self.asked != asked {
+            self.memory.tall.push(id);
+        }
         self.memory.content.insert(id, v);
         v
     }
@@ -819,7 +1029,14 @@ impl<'a> Engine<'a> {
         }
         let (min, max) = match b.kind {
             Kind::Replaced => {
-                let w = self.replaced_size(id, None, None, 0.0).0;
+                let h = match crate::build::percent_height(self.st(id)) {
+                    true => {
+                        self.asked += 1;
+                        self.height_around(id, 0)
+                    }
+                    false => None,
+                };
+                let w = self.replaced_size(id, None, h, 0.0).0;
                 return (w, w);
             }
             Kind::Control => {
@@ -1091,6 +1308,9 @@ impl<'a> Engine<'a> {
         let h = match def {
             // Tables grow with their content, and captions come on top.
             _ if b.kind == Kind::Table => laid.h.max(min),
+            Some(h) if fixed.is_none() && b.kind == Kind::Block => {
+                self.limit_by_content(id, h, laid.h)
+            }
             Some(h) => h,
             None => laid.h.min(max).max(min),
         };
@@ -1205,7 +1425,10 @@ impl<'a> Engine<'a> {
         // The width was changed by the container (flex, insets).
         let l = &self.st(id).layout;
         let ratio = (rw - e.x()) / (rh - e.y());
-        if self.length(&l.height, cb.h).is_some() || !(ratio.is_finite() && ratio > 0.0) {
+        let given = self
+            .length(&l.height, cb.h)
+            .or_else(|| self.stretched_height(id, &l.height, cb.h, e));
+        if given.is_some() || !(ratio.is_finite() && ratio > 0.0) {
             return rh;
         }
         (w - e.x()).max(0.0) / ratio + e.y()

@@ -125,6 +125,15 @@ pub const PROPS: &[&str] = &[
     "isolation:isolate",
     "filter:blur(1px)",
     "height:40px;aspect-ratio:2",
+    "height:100%",
+    "height:20px;min-height:min-content",
+    "height:200px;max-height:max-content",
+    "height:stretch",
+    "height:stretch(80%);margin:3px",
+    "min-height:stretch(20px)",
+    "width:fit-content(50%)",
+    "max-width:fit-content(40px)",
+    "width:stretch(60%)",
     "position:absolute;inset:0;aspect-ratio:3",
     "list-style:inside decimal;display:list-item",
 ];
@@ -928,7 +937,8 @@ const LETTERS: &str = "<style>div::first-letter,li::first-letter{color:red;font-
     p+p::first-letter{float:none;margin:0 3px;text-decoration:underline;color:blue}\
     b::first-letter{color:green} li:hover::first-letter,.a::first-letter{font-size:9px}</style>";
 
-const FIRST_LINES: &str = "<style>div::first-line,li::first-line{color:red;font-size:2em;background:lime}\
+const FIRST_LINES: &str =
+    "<style>div::first-line,li::first-line{color:red;font-size:2em;background:lime}\
     p:first-line{font-size:30px;text-transform:uppercase;letter-spacing:2px}\
     p+p::first-line{text-decoration:underline;line-height:40px;color:blue}\
     td::first-line{font-weight:bold} li:hover::first-line,.a::first-line{font-size:9px}</style>";

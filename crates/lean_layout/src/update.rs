@@ -148,7 +148,11 @@ impl Index {
     /// Keeps what a layout found out, unless it is out of proportion.
     fn keep(&mut self, memory: Memory, boxes: usize) {
         self.memory = match memory.bytes() > boxes * MOST {
-            true => Memory::keeping(),
+            true => {
+                let mut new = Memory::keeping();
+                new.given = memory.given;
+                new
+            }
             false => memory,
         };
     }
@@ -416,7 +420,9 @@ fn has_percent_padding(st: &ComputedStyle) -> bool {
 
 fn keyword_width(st: &ComputedStyle) -> bool {
     let l = &st.layout;
-    let key = |s: &Dim| matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent);
+    let key = |s: &Dim| {
+        matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent) || s.within().is_some()
+    };
     key(&l.width) || key(&l.min_width) || key(&l.max_width)
 }
 
@@ -575,7 +581,9 @@ impl<'a> Update<'a> {
         let styled = changes.iter().filter(|c| matches!(c, Change::Style(..)));
         let few = live > LONG && styled.take(9).count() < 9;
         let mut paint = Vec::new();
-        let letters = !self.r.tree.lettered.is_empty() || self.map.has_first_letters() || self.map.has_first_lines();
+        let letters = !self.r.tree.lettered.is_empty()
+            || self.map.has_first_letters()
+            || self.map.has_first_lines();
         let whole = letters || self.r.tree.turns || self.map.styles().iter().any(is_vertical);
         for c in changes {
             if matches!(c, Change::Style(n, _) if left.contains(n)) {
@@ -1859,6 +1867,7 @@ impl<'a> Update<'a> {
                 v.border_left_width,
             ],
             padding: [pad.top, pad.right, pad.bottom, pad.left].map(px),
+            basis: 0.0,
         };
         if b.has(COLLAPSED) {
             if let Some(c) = self.r.tree.collapsed_border(p) {
@@ -2258,8 +2267,12 @@ impl<'a> Update<'a> {
                 if has_percent_padding(st) || st.rare.aspect_ratio.ratio.is_some() {
                     return climb("padding or ratio");
                 }
+                if build::content_limits(st) {
+                    return climb("limits by content");
+                }
                 match &l.height {
                     Dim::Length(v) if v.has_percent() => return climb("height in percent around"),
+                    Dim::Stretch => return climb("height in percent around"),
                     Dim::Length(_) if b.kind != Kind::Cell => {
                         out.absorbed = Some(x);
                         d = 0.0;
@@ -2269,7 +2282,10 @@ impl<'a> Update<'a> {
                         d = 0.0;
                     }
                     _ => {
-                        let percent = |s: &Dim| matches!(s, Dim::Length(v) if v.has_percent());
+                        let percent = |s: &Dim| match s {
+                            Dim::Length(v) => v.has_percent(),
+                            s => *s == Dim::Stretch,
+                        };
                         if percent(&l.min_height) || percent(&l.max_height) || b.has(PCT_H) {
                             return climb("minimum in percent");
                         }
@@ -3089,6 +3105,7 @@ impl LayoutResult {
         );
         en.pace = pace.map(|p| Pace::new(p.ask, p.least));
         en.memory = std::mem::take(&mut index.memory);
+        en.memory.forget_tall();
         let out = f(&mut en);
         index.memory = std::mem::take(&mut en.memory);
         out

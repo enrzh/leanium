@@ -271,6 +271,8 @@ struct Builder<'a> {
     /// Empty if there is no `::first-letter`.
     letters: Vec<Letter>,
     has_letters: bool,
+    /// A space between parts of a table and what comes next: style, decoration.
+    gap: Option<(u32, u32)>,
     has_first_lines: bool,
     /// The boxes whose first line has a style of its own, outer ones first.
     heads: Vec<Head>,
@@ -406,6 +408,7 @@ impl<'a> Builder<'a> {
             stash: Vec::new(),
             letters: Vec::new(),
             has_letters: map.has_first_letters(),
+            gap: None,
             has_first_lines: map.has_first_lines(),
             heads: Vec::new(),
             inner_letters: HashMap::new(),
@@ -650,8 +653,17 @@ pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>], quirks: bool) -> 
             && styles[b.style as usize].layout.height == Size::Auto
 }
 
+/// Whether the content limits the height, even a given one.
+pub fn content_limits(st: &ComputedStyle) -> bool {
+    let key = |s: &Size| matches!(s, Size::MinContent | Size::MaxContent | Size::FitContent);
+    key(&st.layout.min_height) || key(&st.layout.max_height)
+}
+
 pub fn percent_height(st: &ComputedStyle) -> bool {
-    let p = |s: &Size| matches!(s, Size::Length(l) if l.has_percent());
+    let p = |s: &Size| match s {
+        Size::Length(l) => l.has_percent(),
+        s => *s == Size::Stretch,
+    };
     p(&st.layout.height) || p(&st.layout.min_height) || p(&st.layout.max_height)
 }
 
@@ -664,7 +676,9 @@ fn has_edge(st: &ComputedStyle, start: bool) -> bool {
     let zero = LengthOrAuto::Length(LengthPercentage::ZERO);
     let (l, v) = (&*st.layout, &*st.visual);
     if start == (st.text.direction == lean_style::Direction::Ltr) {
-        v.border_left_width > 0.0 || l.padding_left != LengthPercentage::ZERO || l.margin_left != zero
+        v.border_left_width > 0.0
+            || l.padding_left != LengthPercentage::ZERO
+            || l.margin_left != zero
     } else {
         v.border_right_width > 0.0
             || l.padding_right != LengthPercentage::ZERO
@@ -1589,7 +1603,12 @@ impl<'a> Builder<'a> {
         let ws = st.white_space;
         if text.bytes().all(is_space) {
             let c = &self.ctx[self.base()];
-            if c.tableish() || c.flexish() {
+            if c.tableish() {
+                // It shows in front of what is not a part of the table.
+                self.gap = Some((style, deco));
+                return NONE;
+            }
+            if c.flexish() {
                 return NONE;
             }
             let kept = !collapses(ws) || (ws == WhiteSpace::PreLine && text.contains('\n'));
@@ -1790,6 +1809,43 @@ impl<'a> Builder<'a> {
     /// Prepares the open boxes for a child of the class and returns the index
     /// of the one that takes it.
     fn place(&mut self, class: Class) -> usize {
+        let b = self.make_room(class);
+        if class != Class::Oof {
+            self.gap = None;
+        }
+        b
+    }
+
+    /// Adds the space that was in front of the inline content that follows to
+    /// context `i`.
+    fn fill_gap(&mut self, i: usize) {
+        let Some((style, deco)) = self.gap.take() else {
+            return;
+        };
+        let ws = self.styles[style as usize].text.white_space;
+        if self.ctx[i].kind != Kind::Inline {
+            self.start_inline(i);
+        }
+        let mut bufs = self.ctx[..=i].iter_mut().rev();
+        let Some(buf) = bufs.find_map(|c| c.buf.as_mut()) else {
+            return;
+        };
+        if collapses(ws) && buf.space {
+            return;
+        }
+        let start = buf.text.len();
+        append(buf, " ", ws);
+        let len = buf.text.len() - start;
+        if len == 0 || start > u32::MAX as usize / 2 {
+            return;
+        }
+        let mut rec = BoxRec::new(Kind::Text, style, None);
+        (rec.first, rec.aux) = (start as u32, len as u32);
+        rec.set_deco(deco);
+        self.link(i, rec);
+    }
+
+    fn make_room(&mut self, class: Class) -> usize {
         // Each round opens or closes an anonymous box; the longest chain is
         // table, row, cell.
         let out = matches!(class, Class::Oof | Class::Float);
@@ -1832,6 +1888,11 @@ impl<'a> Builder<'a> {
                 };
                 if anon && b > 0 && leave {
                     self.close_at(b);
+                    let c = &self.ctx[b - 1];
+                    let inline = c.kind == Kind::Inline && c.id != NONE;
+                    if kind == Kind::Table && class == Class::Inline && inline {
+                        self.fill_gap(b - 1);
+                    }
                 } else {
                     self.push_anon(
                         b,
@@ -1841,6 +1902,9 @@ impl<'a> Builder<'a> {
                             Kind::Row
                         },
                     );
+                    if kind == Kind::Row && class == Class::Inline {
+                        self.fill_gap(b + 1);
+                    }
                 }
                 continue;
             }
@@ -1897,7 +1961,9 @@ impl<'a> Builder<'a> {
                 continue;
             }
             // The beginning of an inline box stays in front of the block.
-            let begins = |c: &Ctx| c.id == NONE && !c.split && has_edge(&self.styles[c.style as usize], true);
+            let begins = |c: &Ctx| {
+                c.id == NONE && !c.split && has_edge(&self.styles[c.style as usize], true)
+            };
             if self.ctx[b + 1..].iter().any(begins) {
                 self.materialize(b);
                 continue;
@@ -2045,6 +2111,9 @@ impl<'a> Builder<'a> {
                 self.place(Class::Inline);
                 // `place` may have opened an anonymous block below.
             }
+        }
+        if self.top().kind != Kind::Inline {
+            self.gap = None;
         }
         self.close_at(self.ctx.len() - 1);
     }

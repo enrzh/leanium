@@ -33,8 +33,8 @@ pub(crate) struct Env {
 pub(crate) struct Cx<'a> {
     pub env: &'a Env,
     pub em: f32,
-    /// Advance of the digit zero in em, for `ch`.
-    pub zero: f32,
+    /// Advance of the digit zero and height of an x in em, for `ch` and `ex`.
+    pub zero: (f32, f32),
     pub rem: f32,
     pub viewport: (f32, f32),
     /// What `cqw` and `cqh` are a hundredth of.
@@ -97,7 +97,7 @@ impl<'a> Cx<'a> {
         Cx {
             env,
             em: 16.0,
-            zero: 0.5,
+            zero: (0.5, 0.5),
             rem: 16.0,
             viewport: (1280.0, 720.0),
             container: (1280.0, 720.0),
@@ -164,9 +164,9 @@ impl<'a> Cx<'a> {
         } else if u("q") {
             96.0 / 101.6
         } else if u("ex") {
-            self.em() * 0.5
+            self.em() * self.zero.1
         } else if u("ch") {
-            self.em() * self.zero
+            self.em() * self.zero.0
         } else if u("cap") {
             self.em() * 0.7
         } else if u("ic") {
@@ -304,9 +304,7 @@ pub(crate) fn display(input: &mut Parser, _: &Cx) -> Res<Display> {
         _ if has("flow") => [Display::Block, Display::Inline][inline as usize],
         _ if has("flow-root") => [Display::FlowRoot, Display::InlineBlock][inline as usize],
         _ if has("flex") => [Display::Flex, Display::InlineFlex][inline as usize],
-        _ if has("grid-lanes") => {
-            [Display::GridLanes, Display::InlineGridLanes][inline as usize]
-        }
+        _ if has("grid-lanes") => [Display::GridLanes, Display::InlineGridLanes][inline as usize],
         _ if has("grid") => [Display::Grid, Display::InlineGrid][inline as usize],
         _ if has("table") => [Display::Table, Display::InlineTable][inline as usize],
         _ => return err(),
@@ -694,6 +692,25 @@ fn intrinsic(s: &str) -> Option<Size> {
     })
 }
 
+/// A length, or `fit-content()` or `stretch()` with one.
+fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
+    let function = |i: &mut Parser| -> Res<Within> {
+        let name = i.expect_function()?;
+        match () {
+            _ if name.eq_ignore_ascii_case("fit-content") => Ok(Within::FitContent),
+            _ if name.eq_ignore_ascii_case("stretch") => Ok(Within::Stretch),
+            _ => err(),
+        }
+    };
+    if let Ok(f) = input.try_parse(function) {
+        let l = input.parse_nested_block(|i| positive(i, cx))?;
+        return Ok(Size::Length(LengthPercentage::Calc(Rc::new(
+            CalcNode::Within(f, l),
+        ))));
+    }
+    positive(input, cx).map(Size::Length)
+}
+
 pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     if let Some(s) = try_ident(input, |s| {
         if s.eq_ignore_ascii_case("auto") {
@@ -704,7 +721,7 @@ pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    positive(input, cx).map(Size::Length)
+    length_size(input, cx)
 }
 
 pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
@@ -717,7 +734,7 @@ pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    positive(input, cx).map(Size::Length)
+    length_size(input, cx)
 }
 
 pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
@@ -883,36 +900,49 @@ pub(crate) fn font_family(input: &mut Parser, _: &Cx) -> Res<List<FontFamily>> {
     Ok(list.into())
 }
 
-/// How wide a zero is in the first family of a list that is known. Styles are
-/// computed without fonts; half an em is what the specification falls back to.
-pub(crate) fn zero_advance(list: &[FontFamily]) -> f32 {
-    const KNOWN: [(&str, f32); 14] = [
-        ("arial", 0.556),
-        ("helvetica", 0.556),
-        ("helvetica neue", 0.556),
-        ("liberation sans", 0.556),
-        ("-apple-system", 0.62),
-        ("blinkmacsystemfont", 0.62),
-        ("inter", 0.62),
-        ("georgia", 0.614),
-        ("verdana", 0.636),
-        ("menlo", 0.602),
-        ("sfmono-regular", 0.602),
-        ("consolas", 0.55),
-        ("courier new", 0.6),
-        ("times new roman", 0.5),
+/// How wide a zero and how high an x is in the first family of a list that is
+/// known, in em. Styles are computed without fonts; half an em is what the
+/// specification falls back to.
+pub(crate) fn font_units(list: &[FontFamily]) -> (f32, f32) {
+    const SANS: (f32, f32) = (0.556, 0.523);
+    const MONO: (f32, f32) = (0.602, 0.547);
+    const SYSTEM: (f32, f32) = (0.62, 0.508);
+    const SERIF: (f32, f32) = (0.5, 0.454);
+    const KNOWN: [(&str, (f32, f32)); 20] = [
+        ("arial", (0.556, 0.519)),
+        ("helvetica", SANS),
+        ("helvetica neue", (0.556, 0.517)),
+        ("liberation sans", (0.556, 0.519)),
+        ("-apple-system", SYSTEM),
+        ("blinkmacsystemfont", SYSTEM),
+        ("inter", (0.62, 0.546)),
+        ("georgia", (0.614, 0.481)),
+        ("verdana", (0.636, 0.545)),
+        ("tahoma", (0.546, 0.545)),
+        ("menlo", MONO),
+        ("monaco", (0.6, 0.545)),
+        ("sfmono-regular", (0.602, 0.526)),
+        ("consolas", (0.55, 0.49)),
+        ("courier new", (0.6, 0.423)),
+        ("times new roman", (0.5, 0.447)),
+        ("times", SERIF),
+        ("palatino", (0.5, 0.471)),
+        // All of its letters are squares.
+        ("ahem", (1.0, 0.8)),
+        ("geneva", (0.6, 0.545)),
     ];
     let one = |f: &FontFamily| match f {
         FontFamily::Named(n) => KNOWN
             .iter()
             .find(|k| n.eq_ignore_ascii_case(k.0))
             .map(|k| k.1),
-        FontFamily::SansSerif => Some(0.556),
-        FontFamily::Monospace => Some(0.602),
-        FontFamily::SystemUi => Some(0.62),
-        _ => Some(0.5),
+        FontFamily::SansSerif => Some(SANS),
+        FontFamily::Monospace => Some(MONO),
+        FontFamily::SystemUi => Some(SYSTEM),
+        FontFamily::Serif => Some(SERIF),
+        _ => Some((0.5, 0.5)),
     };
-    list.iter().find_map(one).unwrap_or(0.5)
+    list.iter().find_map(one).unwrap_or((0.5, 0.5))
 }
 
 pub(crate) fn is_monospace(list: &[FontFamily]) -> bool {

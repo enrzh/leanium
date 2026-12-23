@@ -216,9 +216,22 @@ impl Engine<'_> {
         let [mx, my] = crate::subgrid::mirrored(self.st(area.grid));
         let (w, h) = (self.t.b(area.grid).w, self.t.b(area.grid).h);
         let turn = |r: taffy::Rect<f32>| {
-            let (left, right) = if mx { (w - r.right, w - r.left) } else { (r.left, r.right) };
-            let (top, bottom) = if my { (h - r.bottom, h - r.top) } else { (r.top, r.bottom) };
-            taffy::Rect { left, right, top, bottom }
+            let (left, right) = if mx {
+                (w - r.right, w - r.left)
+            } else {
+                (r.left, r.right)
+            };
+            let (top, bottom) = if my {
+                (h - r.bottom, h - r.top)
+            } else {
+                (r.top, r.bottom)
+            };
+            taffy::Rect {
+                left,
+                right,
+                top,
+                bottom,
+            }
         };
         let around = turn(around);
         let line = |start, end| taffy::Line { start, end };
@@ -358,7 +371,16 @@ impl Engine<'_> {
                     };
                     match turned {
                         Some(w) => self.clamp_width(id, w, Some(area.w), avail, &e),
-                        None => self.fit_width(id, area.w, avail, &e),
+                        None => {
+                            if b.has(PCT_H) {
+                                self.memory.forget_tall();
+                                match fixed.or(self.heights(id, Some(area.h), &e).0) {
+                                    Some(h) => self.memory.given.insert(id, h),
+                                    None => self.memory.given.remove(&id),
+                                };
+                            }
+                            self.fit_width(id, area.w, avail, &e)
+                        }
                     }
                 }
             }

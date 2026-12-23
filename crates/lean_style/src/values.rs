@@ -416,6 +416,18 @@ pub enum CalcNode {
     Min(Vec<CalcNode>),
     /// `max()`.
     Max(Vec<CalcNode>),
+    /// `fit-content()` or `stretch()` around the only term of a [`Size`]; see
+    /// [`Size::within`].
+    Within(Within, LengthPercentage),
+}
+
+/// The functions among sizes. Both take the room there is supposed to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Within {
+    /// `fit-content()`: the size of the content, but no more than that.
+    FitContent,
+    /// `stretch()`: all of that, margins included.
+    Stretch,
 }
 
 impl CalcNode {
@@ -433,6 +445,7 @@ impl CalcNode {
                 .iter()
                 .map(|n| n.resolve(basis))
                 .fold(f32::NEG_INFINITY, f32::max),
+            CalcNode::Within(_, l) => l.resolve(basis),
         }
     }
 }
@@ -569,6 +582,18 @@ pub enum Size {
 }
 
 impl Size {
+    /// The function and its argument, if the size is one of [`Within`].
+    #[inline]
+    pub fn within(&self) -> Option<(Within, &LengthPercentage)> {
+        let Size::Length(LengthPercentage::Calc(n)) = self else {
+            return None;
+        };
+        match &**n {
+            CalcNode::Within(f, l) => Some((*f, l)),
+            _ => None,
+        }
+    }
+
     /// The px value for a basis, if this is a length or percentage.
     pub fn resolve(&self, basis: f32) -> Option<f32> {
         match self {

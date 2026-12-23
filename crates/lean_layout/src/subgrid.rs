@@ -8,8 +8,11 @@
 
 use std::rc::Rc;
 
-use lean_style::{Align, ComputedStyle, Direction, Display, GridLine, GridRepeat, GridTrack, TrackBreadth, TrackSize};
-use taffy::{GridPlacement, Line, LayoutInput};
+use lean_style::{
+    Align, ComputedStyle, Direction, Display, GridLine, GridRepeat, GridTrack, TrackBreadth,
+    TrackSize,
+};
+use taffy::{GridPlacement, LayoutInput, Line};
 
 use crate::boxes::*;
 use crate::engine::{finite, Engine};
@@ -121,7 +124,10 @@ fn keep_inside(line: &mut Line<taffy::GridPlacement<Name>>, lines: &Lines, areas
     let z = z.clamp(1, n.max(1));
     let a = a.clamp(0, z - 1);
     let to = |v: i32| crate::flex::placement(&GridLine::Line(v + 1));
-    *line = Line { start: to(a), end: to(z) };
+    *line = Line {
+        start: to(a),
+        end: to(z),
+    };
 }
 
 /// Where the tracks of one axis are.
@@ -174,7 +180,11 @@ pub struct Found {
 
 impl Found {
     fn axis(&self, axis: usize) -> &Axis {
-        if axis == 0 { &self.columns } else { &self.rows }
+        if axis == 0 {
+            &self.columns
+        } else {
+            &self.rows
+        }
     }
 
     pub fn grid(t: &taffy::DetailedGridInfo<Name>) -> Found {
@@ -196,15 +206,25 @@ impl Found {
     pub fn lanes(t: &taffy::DetailedGridLanesInfo<Name>) -> Found {
         let mut out = Found::default();
         let columns = t.columns().is_some();
-        *if columns { &mut out.columns } else { &mut out.rows } = Axis::new(&t.tracks);
+        *if columns {
+            &mut out.columns
+        } else {
+            &mut out.rows
+        } = Axis::new(&t.tracks);
         out.slots = t
             .items
             .iter()
             .map(|i| {
                 let at = (i.start as usize - 1, i.end as usize - 1);
                 match columns {
-                    true => Slot { columns: at, ..Slot::default() },
-                    false => Slot { rows: at, ..Slot::default() },
+                    true => Slot {
+                        columns: at,
+                        ..Slot::default()
+                    },
+                    false => Slot {
+                        rows: at,
+                        ..Slot::default()
+                    },
                 }
             })
             .collect();
@@ -283,7 +303,10 @@ pub fn reverse_lines(l: Line<GridPlacement<Name>>) -> Line<GridPlacement<Name>> 
         GridPlacement::NamedLine(name, n) => GridPlacement::NamedLine(name, -n),
         p => p,
     };
-    Line { start: turn(l.end), end: turn(l.start) }
+    Line {
+        start: turn(l.end),
+        end: turn(l.start),
+    }
 }
 
 /// Whether tracks take all the room there is if nothing else is asked for.
@@ -307,7 +330,11 @@ pub fn mirror_align(a: Align, yes: bool) -> Align {
         Align::End | Align::SelfEnd | Align::Right => (Align::Start, Align::SafeStart),
         _ => return a,
     };
-    if safe { with } else { plain }
+    if safe {
+        with
+    } else {
+        plain
+    }
 }
 
 /// The names that a subgrid gives to its `n + 1` lines.
@@ -419,7 +446,9 @@ impl Heights {
 
     fn sum(&self, at: (usize, usize)) -> f32 {
         let gaps = (at.1 - at.0).saturating_sub(1) as f32 * self.1;
-        self.0.get(at.0..at.1).map_or(0.0, |s| s.iter().sum::<f32>() + gaps)
+        self.0
+            .get(at.0..at.1)
+            .map_or(0.0, |s| s.iter().sum::<f32>() + gaps)
     }
 }
 
@@ -471,7 +500,10 @@ impl Engine<'_> {
             _ => (&r.grid_row_start, &r.grid_row_end),
         };
         let free = |l: &GridLine| {
-            matches!(l, GridLine::Auto | GridLine::Span(_) | GridLine::SpanNamed(..))
+            matches!(
+                l,
+                GridLine::Auto | GridLine::Span(_) | GridLine::SpanNamed(..)
+            )
         };
         free(a) && free(z)
     }
@@ -620,9 +652,19 @@ impl Engine<'_> {
             let rows = found.slots.get(i).filter(|_| takes[1]).map(|s| {
                 let n = s.rows.1 - s.rows.0;
                 let names = own_names(&self.st(c).rare.grid_template_rows, n);
-                Lines { sizes: vec![0.0; n], gap: 0.0, names }
+                Lines {
+                    sizes: vec![0.0; n],
+                    gap: 0.0,
+                    names,
+                }
             });
-            self.share(c, Shared { columns: None, rows });
+            self.share(
+                c,
+                Shared {
+                    columns: None,
+                    rows,
+                },
+            );
         }
         let rows = lanes && lanes_are_rows(self.st(id));
         if lanes {
@@ -647,7 +689,13 @@ impl Engine<'_> {
                 if takes[0] {
                     let columns = self.lines_of(id, c, &at.columns, found.slots[i].columns, 0);
                     let rows = self.shared(c).and_then(|s| s.rows.clone());
-                    self.share(c, Shared { columns: Some(columns), rows });
+                    self.share(
+                        c,
+                        Shared {
+                            columns: Some(columns),
+                            rows,
+                        },
+                    );
                 }
             }
         }
@@ -670,7 +718,13 @@ impl Engine<'_> {
             if takes[1] {
                 let rows = self.lines_of(id, c, &at.rows, found.slots[i].rows, 1);
                 let columns = self.shared(c).and_then(|s| s.columns.clone());
-                self.share(c, Shared { columns, rows: Some(rows) });
+                self.share(
+                    c,
+                    Shared {
+                        columns,
+                        rows: Some(rows),
+                    },
+                );
             }
         }
         true
@@ -695,14 +749,30 @@ impl Engine<'_> {
             return;
         }
         let first = self.capture(id, style.clone(), items.clone(), input);
-        let axis = |f: &Found| if rows { f.rows.clone() } else { f.columns.clone() };
+        let axis = |f: &Found| {
+            if rows {
+                f.rows.clone()
+            } else {
+                f.columns.clone()
+            }
+        };
         let at = axis(&first);
         let mut with = items.clone();
         for &&(i, c, _) in &subs {
-            let own = if rows { first.slots[i].rows } else { first.slots[i].columns };
+            let own = if rows {
+                first.slots[i].rows
+            } else {
+                first.slots[i].columns
+            };
             let at_own = match rows {
-                true => Slot { rows: own, columns: (0, 1) },
-                false => Slot { columns: own, rows: (0, 1) },
+                true => Slot {
+                    rows: own,
+                    columns: (0, 1),
+                },
+                false => Slot {
+                    columns: own,
+                    rows: (0, 1),
+                },
             };
             let mut ghosts = Ghosts::new();
             match rows {
@@ -739,11 +809,16 @@ impl Engine<'_> {
         if rows {
             (style.grid_template_rows, style.grid_template_row_names) = (tracks, Vec::new());
         } else {
-            (style.grid_template_columns, style.grid_template_column_names) = (tracks, Vec::new());
+            (
+                style.grid_template_columns,
+                style.grid_template_column_names,
+            ) = (tracks, Vec::new());
         }
         style.grid_template_areas = None;
         items.pin(|i, s| {
-            let Some(slot) = first.slots.get(i) else { return };
+            let Some(slot) = first.slots.get(i) else {
+                return;
+            };
             let (line, at) = match rows {
                 true => (&mut s.grid_row, slot.rows),
                 false => (&mut s.grid_column, slot.columns),
@@ -754,7 +829,10 @@ impl Engine<'_> {
                 matches!(l, At::Auto | At::Span(_) | At::NamedSpan(..))
             };
             if !free(&line.start) || !free(&line.end) {
-                *line = Line { start: to(at.0), end: to(at.1) };
+                *line = Line {
+                    start: to(at.0),
+                    end: to(at.1),
+                };
             }
         });
         // Where a subgrid ends up depends on the heights, and these on where
@@ -767,7 +845,13 @@ impl Engine<'_> {
                 ..sized.clone()
             };
             let slots: Vec<_> = (subs.iter())
-                .map(|s| if rows { now.slots[s.0].rows } else { now.slots[s.0].columns })
+                .map(|s| {
+                    if rows {
+                        now.slots[s.0].rows
+                    } else {
+                        now.slots[s.0].columns
+                    }
+                })
                 .collect();
             if slots == last {
                 break;
@@ -775,8 +859,14 @@ impl Engine<'_> {
             for (&&(_, c, _), slot) in subs.iter().zip(&slots) {
                 let lines = Some(self.lines_of(id, c, &at, *slot, k));
                 let new = match rows {
-                    true => Shared { columns: None, rows: lines },
-                    false => Shared { columns: lines, rows: None },
+                    true => Shared {
+                        columns: None,
+                        rows: lines,
+                    },
+                    false => Shared {
+                        columns: lines,
+                        rows: None,
+                    },
                 };
                 self.share(c, new);
             }
@@ -828,7 +918,11 @@ impl Engine<'_> {
             .collect();
         let gaps: Vec<f32> = (at.0..at.1 - 1).map(|i| axis.gap(i)).collect();
         let around = gaps.iter().copied().fold(0.0, f32::max);
-        let around = if gaps.is_empty() { self.gap_of(outer, k) } else { around };
+        let around = if gaps.is_empty() {
+            self.gap_of(outer, k)
+        } else {
+            around
+        };
         let gap = self.own_gap(id, k, around);
         for (i, g) in gaps.iter().enumerate() {
             sizes[i] -= (gap - g) / 2.0;
@@ -970,7 +1064,11 @@ impl Engine<'_> {
         let more = self.wider(id, axis);
         let mirrored = self.mirrored(id, axis);
         let mut out = Vec::new();
-        let mut all: Vec<_> = list.iter().copied().zip(found.slots.iter().copied()).collect();
+        let mut all: Vec<_> = list
+            .iter()
+            .copied()
+            .zip(found.slots.iter().copied())
+            .collect();
         if lanes && lanes_are_rows(self.st(id)) == (axis == 1) {
             // Where lanes put an item is only known when all have a size.
             for (&c, slot) in list.iter().zip(&found.slots) {
@@ -981,7 +1079,11 @@ impl Engine<'_> {
                 }
                 for p in (0..=n.saturating_sub(span)).filter(|p| *p != own.0) {
                     let mut s = *slot;
-                    *if axis == 0 { &mut s.columns } else { &mut s.rows } = (p, p + span);
+                    *if axis == 0 {
+                        &mut s.columns
+                    } else {
+                        &mut s.rows
+                    } = (p, p + span);
                     all.push((c, s));
                 }
             }
@@ -1031,8 +1133,18 @@ impl Engine<'_> {
             let last = if i + 1 == at.1 { own.1 + ends.1 } else { 0.0 };
             let v = first + last;
             let ghost = match axis {
-                0 => Ghost { min: v, max: v, height: 0.0, shrinks: false },
-                _ => Ghost { min: 0.0, max: 0.0, height: v, shrinks: false },
+                0 => Ghost {
+                    min: v,
+                    max: v,
+                    height: 0.0,
+                    shrinks: false,
+                },
+                _ => Ghost {
+                    min: 0.0,
+                    max: 0.0,
+                    height: v,
+                    shrinks: false,
+                },
             };
             if v > 0.0 {
                 to.push((ghost, (i, i + 1)));
@@ -1152,7 +1264,15 @@ impl Engine<'_> {
             let m = self.margins(c, cw);
             let height = self.t.b(c).h + m[0] + m[2] + beside.0 + beside.1;
             let shrinks = self.t.b(c).has(CLIP);
-            to.push((Ghost { min: 0.0, max: 0.0, height, shrinks }, slot.rows));
+            to.push((
+                Ghost {
+                    min: 0.0,
+                    max: 0.0,
+                    height,
+                    shrinks,
+                },
+                slot.rows,
+            ));
         }
     }
 

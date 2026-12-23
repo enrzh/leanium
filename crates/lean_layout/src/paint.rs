@@ -241,7 +241,7 @@ impl<'a> Painter<'a> {
                 v.border_bottom_width,
                 v.border_left_width,
             ],
-            padding: [0.0; 4],
+            ..Edges::default()
         };
         let p = st.padding();
         let all = [p.top, p.right, p.bottom, p.left];

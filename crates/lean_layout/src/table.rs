@@ -229,7 +229,11 @@ impl Engine<'_> {
         for k in &mut g.columns {
             if fixed {
                 // What is inside does not matter (CSS 2.2 section 17.5.2.1).
-                k.min = if k.fixed && k.percent == 0.0 { k.max } else { 0.0 };
+                k.min = if k.fixed && k.percent == 0.0 {
+                    k.max
+                } else {
+                    0.0
+                };
             }
             k.max = k.max.max(k.min);
         }
@@ -406,7 +410,9 @@ impl Engine<'_> {
             let l = self.layout_root(c.id, cw, None, Cb { w: cw, h: None }, full);
             let r = c.row as usize;
             // Cells without a line are not aligned with others.
-            let base = l.first.filter(|_| aligns_baseline(&self.st(c.id).layout.vertical_align));
+            let base = l
+                .first
+                .filter(|_| aligns_baseline(&self.st(c.id).layout.vertical_align));
             if let Some(base) = base {
                 bases[r] = bases[r].max(base);
                 if c.rows == 1 {
@@ -587,7 +593,12 @@ impl Engine<'_> {
             }
             // No cell aligns to the baseline: use the first cell's line, or the
             // lowest content edge of cells without any.
-            let row = || g.cells.iter().zip(&laid).filter(|(c, _)| c.row as usize == r);
+            let row = || {
+                g.cells
+                    .iter()
+                    .zip(&laid)
+                    .filter(|(c, _)| c.row as usize == r)
+            };
             let (_, first) = row().next()?;
             let edge = |id: u32| table.t.b(id).h - table.edges(id, w).bottom();
             let lowest = || row().map(|(c, _)| edge(c.id)).fold(0.0, f32::max);
@@ -716,12 +727,7 @@ impl Engine<'_> {
                     meet(3, first.1, 3);
                     meet(3, id, 3);
                 }
-                let around = [
-                    c.row == 0,
-                    ends,
-                    bottom as usize >= rows,
-                    c.col == 0,
-                ];
+                let around = [c.row == 0, ends, bottom as usize >= rows, c.col == 0];
                 for i in 0..4 {
                     if around[i] {
                         outer[i] = outer[i].max(sides[i].width / 2.0);

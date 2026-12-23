@@ -8,7 +8,7 @@ use crate::containers::{Question, UNITS};
 use crate::declarations::{Block, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
-use crate::parse::{is_monospace, zero_advance, Cx};
+use crate::parse::{font_units, is_monospace, Cx};
 use crate::properties::*;
 use crate::rules::Origin;
 use crate::scope::OWN_CONTEXT;
@@ -173,7 +173,7 @@ impl Styler {
         let mut rest = Resolver::new(&cascade, parent_style, &style.custom, is_root);
         rest.explicit = Some(&explicit);
         rest.values.em = size;
-        rest.values.zero = zero_advance(&style.text.font_family);
+        rest.values.zero = font_units(&style.text.font_family);
         if is_root {
             rest.values.rem = size;
         }
@@ -443,7 +443,7 @@ impl<'c, 's> Resolver<'c, 's> {
         let medium = styler.initial.text.font_size;
         let values = Cx {
             em: parent.text.font_size,
-            zero: zero_advance(&parent.text.font_family),
+            zero: font_units(&parent.text.font_family),
             rem: if is_root {
                 medium
             } else {

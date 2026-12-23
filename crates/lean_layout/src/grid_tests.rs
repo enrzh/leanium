@@ -185,7 +185,10 @@ fn subgrids_take_tracks() {
     let last = "<div id=x style='grid-area:2/2'></div>";
     assert_eq!(sub("", last), [130.0, 40.0, 70.0, 40.0]);
     // Its edges are in the first and last track.
-    assert_eq!(sub("padding:3px;border:1px solid", last), [130.0, 40.0, 66.0, 36.0]);
+    assert_eq!(
+        sub("padding:3px;border:1px solid", last),
+        [130.0, 40.0, 66.0, 36.0]
+    );
     // A gap of its own has its middle where that of the other grid is.
     assert_eq!(sub("gap:20px", last), [135.0, 45.0, 65.0, 35.0]);
     assert_eq!(sub("direction:rtl", last), [60.0, 40.0, 60.0, 40.0]);
@@ -233,7 +236,10 @@ fn areas_of_boxes_deeper_in_a_grid() {
          <div style='padding:3px'><b id=x style='position:absolute;grid-area:2/2/3/3;inset:0'></b></div></div>";
     let plain = at(html);
     assert_eq!(plain, [40.0, 20.0, 50.0, 30.0]);
-    assert_eq!(at(&format!("{html}<p style='writing-mode:vertical-rl'>")), plain);
+    assert_eq!(
+        at(&format!("{html}<p style='writing-mode:vertical-rl'>")),
+        plain
+    );
 }
 
 #[test]
@@ -250,9 +256,18 @@ fn lanes_run_backwards() {
     assert_eq!(of("fill-reverse", ""), [12.0, 74.0, 36.0, 20.0]);
     // The last track comes first. All are where they were, and so is `start`.
     assert_eq!(of("track-reverse", ""), [62.0, 6.0, 46.0, 20.0]);
-    assert_eq!(of("track-reverse", "width:10px;justify-self:start"), [62.0, 6.0, 10.0, 20.0]);
-    assert_eq!(of("track-reverse", "width:10px;justify-self:flow-start"), [98.0, 6.0, 10.0, 20.0]);
-    assert_eq!(of("track-reverse", "grid-column:1"), [12.0, 6.0, 36.0, 20.0]);
+    assert_eq!(
+        of("track-reverse", "width:10px;justify-self:start"),
+        [62.0, 6.0, 10.0, 20.0]
+    );
+    assert_eq!(
+        of("track-reverse", "width:10px;justify-self:flow-start"),
+        [98.0, 6.0, 10.0, 20.0]
+    );
+    assert_eq!(
+        of("track-reverse", "grid-column:1"),
+        [12.0, 6.0, 36.0, 20.0]
+    );
 }
 
 #[test]
@@ -295,7 +310,8 @@ fn baselines_in_flex_containers() {
 /// The middle of vertical lines is that of their height, whatever the font.
 #[test]
 fn baselines_in_the_middle_of_vertical_lines() {
-    let html = "<div style='display:flex;align-items:last baseline;width:200px;writing-mode:vertical-rl'>\
+    let html =
+        "<div style='display:flex;align-items:last baseline;width:200px;writing-mode:vertical-rl'>\
          <div style='margin-left:20px;padding-left:20px;font-size:20px;line-height:20px;\
          align-self:first baseline;writing-mode:vertical-lr'>a<br>b</div>\
          <div id=x style='font-size:30px;line-height:30px'>a<br>b</div></div>";

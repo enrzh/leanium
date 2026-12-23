@@ -6,7 +6,7 @@
 //! aligned to its start or end.
 
 use lean_style::{Align, Direction, FlexDirection, FlexWrap, LengthOrAuto, Size, TextOrientation};
-use taffy::{AlignItems, LengthPercentageAuto, LayoutInput};
+use taffy::{AlignItems, LayoutInput, LengthPercentageAuto};
 
 use crate::boxes::*;
 use crate::engine::{Cb, Engine};
@@ -30,11 +30,19 @@ impl Engine<'_> {
         let r = &self.st(id).rare;
         let parent = self.t.b(id).parent;
         let justify = axis == 0 && self.t.b(parent).kind == Kind::Grid;
-        let own = if justify { r.justify_self } else { r.align_self };
+        let own = if justify {
+            r.justify_self
+        } else {
+            r.align_self
+        };
         let own = match own {
             Align::Auto => {
                 let r = &self.st(parent).rare;
-                if justify { r.justify_items } else { r.align_items }
+                if justify {
+                    r.justify_items
+                } else {
+                    r.align_items
+                }
             }
             a => a,
         };
@@ -67,7 +75,10 @@ impl Engine<'_> {
     /// baseline, if all of them are in one line.
     pub fn flex_cross_axis(&self, id: u32) -> Option<usize> {
         let r = &self.st(id).rare;
-        let row = matches!(r.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let row = matches!(
+            r.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         (r.flex_wrap == FlexWrap::Nowrap).then_some(row as usize)
     }
 
@@ -102,19 +113,29 @@ impl Engine<'_> {
     /// shares a baseline in the line at that end, or the one at the end.
     pub fn lead_of_flex(&self, id: u32, last: bool) -> Option<(u32, bool)> {
         let r = &self.st(id).rare;
-        let row = matches!(r.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let row = matches!(
+            r.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         let back = matches!(
             r.flex_direction,
             FlexDirection::RowReverse | FlexDirection::ColumnReverse
         );
-        let up = matches!(r.flex_wrap, FlexWrap::WrapReverse | FlexWrap::BalanceReverse);
+        let up = matches!(
+            r.flex_wrap,
+            FlexWrap::WrapReverse | FlexWrap::BalanceReverse
+        );
         let rtl = row && self.st(id).text.direction == Direction::Rtl;
         let mut list = self.flex_items(id);
         if r.flex_wrap != FlexWrap::Nowrap {
             // A line ends where the next item is further back.
             let at = |c: u32| {
                 let b = self.t.b(c);
-                if row { (b.x, b.y) } else { (b.y, b.x) }
+                if row {
+                    (b.x, b.y)
+                } else {
+                    (b.y, b.x)
+                }
             };
             let ends = |a: u32, b: u32| {
                 let (a, b) = (at(a), at(b));
@@ -142,7 +163,9 @@ impl Engine<'_> {
             let c = found.find(|c| self.to_baseline(**c, 1) == Some(last));
             c.map(|c| (*c, last))
         };
-        on(last).or_else(|| on(!last)).or(list.first().map(|c| (*c, last)))
+        on(last)
+            .or_else(|| on(!last))
+            .or(list.first().map(|c| (*c, last)))
     }
 
     fn holds_turned(&self, id: u32) -> bool {
@@ -208,7 +231,11 @@ impl Engine<'_> {
             };
             if let Some(v) = line {
                 // Boxes that scroll have none outside of them.
-                let v = if b.has(CLIP) { v.clamp(0.0, b.h.max(0.0)) } else { v };
+                let v = if b.has(CLIP) {
+                    v.clamp(0.0, b.h.max(0.0))
+                } else {
+                    v
+                };
                 return (if last { b.h - v } else { v }, !last);
             }
         }
@@ -252,7 +279,10 @@ impl Engine<'_> {
         };
         let found = self.find_slots(id, &style, &items, input, shared.as_deref());
         let end = found.slots.iter().map(|s| s.rows.1).max()?;
-        let row = list.iter().zip(&found.slots).filter(|(_, s)| s.rows.1 == end);
+        let row = list
+            .iter()
+            .zip(&found.slots)
+            .filter(|(_, s)| s.rows.1 == end);
         let row: Vec<u32> = row.rev().map(|(c, _)| *c).collect();
         let (c, last) = self.lead_of(&row, true, true)?;
         let b = *self.t.b(c);
@@ -291,7 +321,11 @@ impl Engine<'_> {
                 _ => m[2],
             };
             let track = if start { at.0 } else { at.1 - 1 };
-            all.push(Member { index, group: (track, start), distance });
+            all.push(Member {
+                index,
+                group: (track, start),
+                distance,
+            });
         }
         if all.is_empty() {
             return false;
@@ -302,7 +336,10 @@ impl Engine<'_> {
             *v = m.distance.max(*v);
         }
         let mut next = all.iter().peekable();
-        let edges: Vec<[f32; 4]> = all.iter().map(|m| self.margins(list[m.index], 0.0)).collect();
+        let edges: Vec<[f32; 4]> = all
+            .iter()
+            .map(|m| self.margins(list[m.index], 0.0))
+            .collect();
         let rtl = list.first().is_some_and(|c| {
             let parent = self.t.b(*c).parent;
             self.st(parent).text.direction == Direction::Rtl
@@ -369,8 +406,8 @@ impl Engine<'_> {
         self.align_baselines(1, |i| found.slots.get(i).map(|s| s.rows), items);
         let first = found.slots.iter().map(|s| s.rows.0).min()?;
         let list: Vec<u32> = items.iter().map(|i| i.0).collect();
-        let row = (list.iter().zip(&found.slots))
-            .filter(|(c, s)| s.rows.0 == first && **c < GHOSTS);
+        let row =
+            (list.iter().zip(&found.slots)).filter(|(c, s)| s.rows.0 == first && **c < GHOSTS);
         let row: Vec<u32> = row.map(|(c, _)| *c).collect();
         let (c, last) = self.lead_of(&row, false, true)?;
         let (v, start) = self.baseline_of(c, 1, last);

@@ -1734,10 +1734,24 @@ impl Engine<'_> {
         // their letters on the right.
         let flips = self.t.turns && Turn::inside(self.st(cx.id)) == Turn::LeftRight;
         let frag_start = s.frags.len() as u32;
-        if s.lead && self.t.leads.get(&cx.id).is_some_and(|l| !plain(&self.styles[l.line as usize])) {
+        if s.lead
+            && self
+                .t
+                .leads
+                .get(&cx.id)
+                .is_some_and(|l| !plain(&self.styles[l.line as usize]))
+        {
             // The background of the line.
-            let up = if flips { root.font.descent } else { root.font.ascent };
-            let y = if flips { 2.0 * fl.y + height - baseline } else { baseline };
+            let up = if flips {
+                root.font.descent
+            } else {
+                root.font.ascent
+            };
+            let y = if flips {
+                2.0 * fl.y + height - baseline
+            } else {
+                baseline
+            };
             s.frags.push(Frag {
                 id: cx.id,
                 a: 0,

@@ -111,7 +111,12 @@ fn first_lines_have_a_style_of_their_own() {
     };
     assert_eq!(inside("<section>a<br>b</section>c"), [30.0, 16.0, 16.0]);
     assert_eq!(inside("<section></section>c"), [30.0]);
-    assert_eq!(inside("<section style='float:left'>a</section>c").iter().sum::<f32>(), 46.0);
+    assert_eq!(
+        inside("<section style='float:left'>a</section>c")
+            .iter()
+            .sum::<f32>(),
+        46.0
+    );
     assert_eq!(inside("<p>a<br>b"), [40.0, 16.0]);
     // Not in a table, and flex containers have none.
     assert_eq!(inside("<table><td>a</table>"), [16.0]);

@@ -86,7 +86,8 @@ pub fn find_leads(t: &mut Tree, styles: &mut Vec<Rc<ComputedStyle>>, heads: &[He
             t.leads.insert(at, Lead { style, line });
             if at == id || b.kind == Kind::Inline {
                 let inside = |c: &u32| {
-                    matches!(t.b(*c).kind, Kind::Inline | Kind::Text | Kind::Break) && t.b(*c).in_flow()
+                    matches!(t.b(*c).kind, Kind::Inline | Kind::Text | Kind::Break)
+                        && t.b(*c).in_flow()
                 };
                 stack.extend(t.children(at).filter(inside));
             }

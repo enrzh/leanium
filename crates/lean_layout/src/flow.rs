@@ -684,7 +684,15 @@ impl Engine<'_> {
         if fl.cleared && !fl.top().is_nan() && min <= e.y() {
             fl.settle();
         }
-        if let Some(d) = def {
+        if let Some(mut d) = def {
+            if crate::build::content_limits(st) {
+                let inside = if fl.top().is_nan() {
+                    0.0
+                } else {
+                    fl.y - fl.top()
+                };
+                d = self.limit_by_content(id, d, inside + e.bottom());
+            }
             if fl.top().is_nan() && d > 0.0 {
                 fl.settle();
             }

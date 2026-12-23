@@ -126,6 +126,7 @@ impl Turn {
         Edges {
             border: self.page_sides(e.border),
             padding: self.page_sides(e.padding),
+            basis: e.basis,
         }
     }
 
