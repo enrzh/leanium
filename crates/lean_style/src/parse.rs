@@ -741,11 +741,23 @@ pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
     if let Some(b) = try_ident(input, |s| match () {
         _ if s.eq_ignore_ascii_case("auto") => Some(FlexBasis::Auto),
         _ if s.eq_ignore_ascii_case("content") => Some(FlexBasis::Content),
-        _ => intrinsic(s).map(|_| FlexBasis::Content),
+        _ => intrinsic(s).map(|s| FlexBasis::Size(Rc::new(s))),
     }) {
         return Ok(b);
     }
-    positive(input, cx).map(FlexBasis::Length)
+    Ok(match length_size(input, cx)? {
+        s if s.within().is_some() => FlexBasis::Size(Rc::new(s)),
+        Size::Length(l) => FlexBasis::Length(l),
+        s => FlexBasis::Size(Rc::new(s)),
+    })
+}
+
+/// `flex-line-count`: a positive number.
+pub(crate) fn line_count(input: &mut Parser, cx: &Cx) -> Res<u16> {
+    match integer(input, cx)? {
+        n if n > 0 => Ok(n.min(1000) as u16),
+        _ => err(),
+    }
 }
 
 pub(crate) fn z_index(input: &mut Parser, cx: &Cx) -> Res<ZIndex> {

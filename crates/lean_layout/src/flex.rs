@@ -698,6 +698,7 @@ impl<'a> Engine<'a> {
                 FlexWrap::Balance => taffy::FlexWrap::Balance,
                 FlexWrap::BalanceReverse => taffy::FlexWrap::BalanceReverse,
             },
+            flex_line_count: r.flex_line_count,
             ..Style::DEFAULT
         };
         if self.t.b(id).kind == Kind::Grid {
@@ -910,10 +911,12 @@ impl<'a> Engine<'a> {
         let outside = match functions
             .iter()
             .any(|s| **s == Dim::FitContent || s.within().is_some())
+            || matches!(r.flex_basis, FlexBasis::Size(_))
         {
             true => self.margins(id, w.unwrap_or(0.0)),
             false => [0.0; 4],
         };
+        let row = self.lies(b.parent);
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
                 Dim::MinContent => self.content_sizes(id).0,
@@ -955,6 +958,16 @@ impl<'a> Engine<'a> {
             s => keyword(s).map_or(Dimension::auto(), Dimension::length),
         };
         let size_w = width(&l.width);
+        let basis = match &r.flex_basis {
+            FlexBasis::Size(s) if row && !grid => Some(match &**s {
+                Dim::Stretch => w.map_or(Dimension::content(), |w| {
+                    let v = w - outside[1] - outside[3];
+                    Dimension::length(if content_box { v - e.x() } else { v }.max(0.0))
+                }),
+                s => width(s),
+            }),
+            _ => None,
+        };
         let limit = |d: Dimension, s: &Dim| match (s, d.into_option()) {
             (Dim::Length(LengthPercentage::Percent(p)), _) => Lpa::percent(p.max(0.0)),
             (_, Some(v)) => Lpa::length(v),
@@ -964,6 +977,14 @@ impl<'a> Engine<'a> {
             Dim::Auto | Dim::None | Dim::Stretch => Lpa::auto(),
             s => limit(width(s), s),
         });
+        let mut limits = limits;
+        if b.kind == Kind::Table && !grid && row {
+            // Columns do not get narrower than their content.
+            let least = self.content_sizes(id).0;
+            let own = self.length(&l.min_width, w).unwrap_or(0.0);
+            let inner = if content_box { least - e.x() } else { least };
+            limits[0] = Lpa::length(own.max(inner).max(0.0));
+        }
         let height = |s: &Dim| match s {
             s if s.within().is_some() => {
                 filled(s, h, outside[0] + outside[2], e.y()).map(|v| (false, v))
@@ -1095,6 +1116,13 @@ impl<'a> Engine<'a> {
             s.flex_basis = match &r.flex_basis {
                 FlexBasis::Auto => Dimension::auto(),
                 FlexBasis::Content => Dimension::content(),
+                FlexBasis::Size(s) => match basis {
+                    Some(b) if !b.is_auto() => b,
+                    _ => match height(s) {
+                        Some((_, v)) => Dimension::length(v),
+                        None => Dimension::content(),
+                    },
+                },
                 FlexBasis::Length(v) => match length(v, w) {
                     (true, v) => Dimension::percent(v.max(0.0)),
                     (false, v) => Dimension::length(v.max(0.0)),
@@ -1169,6 +1197,7 @@ impl<'a> Engine<'a> {
                 ..Default::default()
             };
         }
+        let vague = h.is_some() && limits.0 < 0.0;
         let mut style = self.container_style(id, Some(cw), ch, &e);
         if std::mem::take(&mut self.open) {
             open_tracks(&mut style.grid_template_rows, &mut style.grid_auto_rows);
@@ -1189,7 +1218,7 @@ impl<'a> Engine<'a> {
                     None => grid && self.odd_baseline(c),
                     Some(axis) => self.odd_flex_baseline(c, axis),
                 };
-            let mut s = self.item_style(c, grid, Some(cw), ch);
+            let mut s = self.item_style(c, grid, Some(cw), ch.filter(|_| !vague));
             if loose {
                 s.align_self = Some(AlignItems::START);
             }
@@ -1209,7 +1238,7 @@ impl<'a> Engine<'a> {
             },
             known_dimensions_are_definite: taffy::Size {
                 width: true,
-                height: true,
+                height: !vague,
             },
             parent_size: taffy::Size {
                 width: Some(basis),
@@ -1399,13 +1428,17 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let w = finite(w).max(0.0);
+        let mut w = finite(w).max(0.0);
+        if self.t.b(id).kind == Kind::Table {
+            w = w.max(self.content_sizes_in(id, &e).0);
+        }
         let place = input.run_mode == RunMode::PerformLayout;
         let full = place && !self.dry;
         if !place && input.axis == RequestedAxis::Horizontal {
             return output(w, 0.0, None, None);
         }
         self.natural = !own && known.height.is_none();
+        self.vague = known.height.is_some() && !input.known_dimensions_are_definite.height;
         let watched = self.watched;
         let laid = self.layout_root(id, w, known.height.map(finite), cb, full);
         if place && watched != NONE && self.t.b(id).parent == watched {
@@ -1500,6 +1533,9 @@ impl<'a> Engine<'a> {
             if let Some(w) = line.and_then(|h| self.stretched_width(c, h, align)) {
                 (a, z) = (w, w);
             }
+            if row {
+                (a, z) = self.by_basis(c, (a, z));
+            }
             if self.t.b(c).has(CLIP) && self.st(c).layout.width == Dim::Auto {
                 // Scroll containers can shrink to nothing.
                 let k = self.st(c);
@@ -1510,12 +1546,117 @@ impl<'a> Engine<'a> {
             widest = (widest.0.max(a), widest.1.max(z));
             sum = (sum.0 + a, sum.1 + z);
         }
+        let (high, most) = match row || r.flex_wrap == FlexWrap::Nowrap {
+            true => (None, f32::INFINITY),
+            false => {
+                let (high, _, most) = self.heights(id, None, &e);
+                (high, most)
+            }
+        };
+        if high.is_some() || most.is_finite() {
+            let max = self.columns_width(id, &list, high, most, &e);
+            return (widest.0 + e.x(), max.max(widest.0 + e.x()));
+        }
         let (min, max) = match (row, r.flex_wrap) {
             (false, _) => widest,
             (true, FlexWrap::Nowrap) => (sum.0 + gaps, sum.1 + gaps),
             (true, _) => (widest.0, sum.1 + gaps),
         };
         (min + e.x(), max + e.x())
+    }
+
+    /// The width of a container whose items fill columns of a known height.
+    fn columns_width(
+        &mut self,
+        id: u32,
+        list: &[u32],
+        high: Option<f32>,
+        most: f32,
+        e: &Edges,
+    ) -> f32 {
+        self.tried += 1;
+        let inner = high.map(|h| (h - e.y()).max(0.0));
+        let mut style = self.container_style(id, None, inner, e);
+        if most.is_finite() {
+            style.max_size.height = Lpa::length(most);
+        }
+        let mut items = Items::default();
+        for &c in list {
+            let s = self.item_style(c, false, None, inner);
+            items.push(c, s);
+        }
+        let input = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: taffy::Size {
+                width: None,
+                height: high,
+            },
+            known_dimensions_are_definite: taffy::Size {
+                width: false,
+                height: high.is_some(),
+            },
+            available_space: taffy::Size {
+                width: AvailableSpace::MaxContent,
+                height: match most.is_finite() {
+                    true => AvailableSpace::Definite(most),
+                    false => AvailableSpace::MaxContent,
+                },
+            },
+            ..LayoutInput::HIDDEN
+        };
+        self.run_taffy(id, style, items, false, input).size.width
+    }
+
+    /// Whether the items of a flex container are next to each other.
+    fn lies(&self, id: u32) -> bool {
+        id != NONE
+            && matches!(
+                self.st(id).rare.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            )
+    }
+
+    /// What an item adds to the width of its container: items that cannot
+    /// shrink are at least as wide as their flex basis, and those that cannot
+    /// grow at most.
+    fn by_basis(&mut self, id: u32, (min, max): (f32, f32)) -> (f32, f32) {
+        let st = self.st(id);
+        let r = &st.rare;
+        let (grows, shrinks) = (r.flex_grow > 0.0, r.flex_shrink > 0.0);
+        let basis = match &r.flex_basis {
+            FlexBasis::Length(l) => l.to_px(),
+            _ => None,
+        };
+        if grows && shrinks || basis.is_none() && shrinks {
+            return (min, max);
+        }
+        let m = self.margins(id, 0.0);
+        let m = m[1] + m[3];
+        let base = match basis {
+            Some(v) => {
+                let e = self.edges(id, 0.0);
+                let v = Self::border_box(st, finite(v), e.x(), 0.0);
+                self.clamp_width(id, v, None, f32::MAX, &e) + m
+            }
+            None => max,
+        };
+        let fit = |v: f32| {
+            let v = if grows { v } else { v.min(base) };
+            if shrinks {
+                v
+            } else {
+                v.max(base)
+            }
+        };
+        let (min, max) = (fit(min), fit(max));
+        if basis.is_none() {
+            return (min, max);
+        }
+        let e = self.edges(id, 0.0);
+        let mut within = |v: f32| self.clamp_width(id, v - m, None, 0.0, &e) + m;
+        (within(min), within(max))
     }
 
     /// The width with margins of an item with an `aspect-ratio` that is as high

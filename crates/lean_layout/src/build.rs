@@ -664,7 +664,12 @@ pub fn percent_height(st: &ComputedStyle) -> bool {
         Size::Length(l) => l.has_percent(),
         s => *s == Size::Stretch,
     };
-    p(&st.layout.height) || p(&st.layout.min_height) || p(&st.layout.max_height)
+    let i = |v: &LengthOrAuto| matches!(v, LengthOrAuto::Length(l) if l.has_percent());
+    let moved = st.layout.position == Position::Relative;
+    p(&st.layout.height)
+        || p(&st.layout.min_height)
+        || p(&st.layout.max_height)
+        || moved && (i(st.inset().top) || i(st.inset().bottom))
 }
 
 fn has_side_edges(st: &ComputedStyle) -> bool {

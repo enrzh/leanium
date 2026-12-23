@@ -395,6 +395,8 @@ longhands! {
         "flex-direction" flex_direction: FlexDirection = FlexDirection::Row, FlexDirection, p::flex_direction;
         /// Wrapping.
         "flex-wrap" flex_wrap: FlexWrap = FlexWrap::Nowrap, FlexWrap, p::flex_wrap;
+        /// How many lines there are at least with `flex-wrap: balance`.
+        "flex-line-count" flex_line_count: u16 = 1, FlexLineCount, p::line_count;
         /// Grow factor.
         "flex-grow" flex_grow: f32 = 0.0, FlexGrow, p::positive_number;
         /// Shrink factor.

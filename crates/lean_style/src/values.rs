@@ -617,10 +617,12 @@ impl Field for Size {
 pub enum FlexBasis {
     /// `auto`: use `width`/`height`.
     Auto,
-    /// `content` and the intrinsic size keywords.
+    /// `content`.
     Content,
     /// A length or percentage.
     Length(LengthPercentage),
+    /// The size keywords and functions: never `Auto`, `None` or a plain length.
+    Size(Rc<Size>),
 }
 
 /// `z-index`.

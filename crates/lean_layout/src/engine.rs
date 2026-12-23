@@ -70,6 +70,7 @@ pub struct Laid {
 pub struct Key {
     pub w: f32,
     pub h: Option<f32>,
+    /// Negative if percentages inside do not refer to `h`.
     pub min_h: f32,
     pub max_h: f32,
     /// Basis of percentage padding, if there is any.
@@ -334,6 +335,8 @@ pub struct Engine<'a> {
     pub memory: Memory,
     /// How often boxes were laid out only to measure what is around them.
     pub tried: u32,
+    /// Percentages in the next box laid out do not refer to its given height.
+    pub vague: bool,
     /// How often content sizes depended on a height further up.
     asked: u32,
     // Boxed, as they are taken out for every block of text.
@@ -387,6 +390,7 @@ impl<'a> Engine<'a> {
             across: None,
             memory: Memory::default(),
             tried: 0,
+            vague: false,
             asked: 0,
             scratch: Vec::new(),
             grids: HashMap::new(),
@@ -500,7 +504,7 @@ impl<'a> Engine<'a> {
 
     /// Converts a `width` or `height` value to the border box. Scrollbars take
     /// their room, which is in the edges, from the content.
-    fn border_box(st: &ComputedStyle, v: f32, edges: f32, bars: f32) -> f32 {
+    pub fn border_box(st: &ComputedStyle, v: f32, edges: f32, bars: f32) -> f32 {
         match st.layout.box_sizing {
             BoxSizing::ContentBox => (v + edges - bars).max(edges),
             BoxSizing::BorderBox => v.max(edges),
@@ -1212,6 +1216,7 @@ impl<'a> Engine<'a> {
     /// false only the result counts and positions inside are not final.
     pub fn layout_root(&mut self, id: u32, w: f32, fixed: Option<f32>, cb: Cb, full: bool) -> Laid {
         let b = *self.t.b(id);
+        let vague = std::mem::take(&mut self.vague) && fixed.is_some();
         let w = finite(w).max(0.0);
         let e = self.edges(id, cb.w);
         if b.kind == Kind::Replaced {
@@ -1259,7 +1264,11 @@ impl<'a> Engine<'a> {
         let key = Key {
             w,
             h: def.filter(|_| sensitive),
-            min_h: if sensitive && def.is_none() { min } else { 0.0 },
+            min_h: match def {
+                None if sensitive => min,
+                Some(_) if sensitive && vague => -1.0,
+                _ => 0.0,
+            },
             max_h: if sensitive && def.is_none() {
                 max
             } else {
@@ -1455,7 +1464,8 @@ impl<'a> Engine<'a> {
         if b.first != NONE && !b.has(INLINE_KIDS) && self.t.b(b.first).extra & LEGEND != 0 {
             fl = Flow::new(e.top() + self.place_legend(b.first, key.w, e, full));
         }
-        let inner = key.h.map(|h| (h - e.y()).max(0.0)).or(key.through);
+        let inner = key.h.filter(|_| key.min_h >= 0.0);
+        let inner = inner.map(|h| (h - e.y()).max(0.0)).or(key.through);
         fl.start = b.kind == Kind::Cell && self.full_quirks;
         let cw = (key.w - e.x()).max(0.0);
         self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);
