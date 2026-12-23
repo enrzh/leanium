@@ -9,6 +9,11 @@
 //! In the engine of a frame, the page at the top is a stand-in too. The frame
 //! is in it, or in the one of the document around it.
 //!
+//! Frames of the same origin as the document around them live in its engine
+//! instead ([`Windows::settle`]): their documents are in the tree themselves.
+//! All real documents of an engine have one origin, and form a tree without
+//! gaps below the one it was made for.
+//!
 //! A stand-in costs some 40 KB, and 0.3 MB more once script runs in it. That is
 //! needed to hear a message, as the engine drops those to a document without
 //! script. So it is done for the documents around this one, for its frames, and
@@ -42,6 +47,8 @@ pub(crate) struct Desk {
     /// Starts the messages of [`HOOK`].
     secret: String,
     pub leads: Vec<Lead>,
+    /// The real documents of the engine.
+    reals: BTreeSet<u32>,
     /// For the console.
     pub notes: Vec<String>,
 }
@@ -63,13 +70,19 @@ impl JsHost for StandIn {
     fn log(&mut self, _: LogLevel, message: &str) {
         let desk = &mut *self.desk.borrow_mut();
         let Some(rest) = message.strip_prefix(desk.secret.as_str()) else { return };
+        // The path of the window that has written, if it has one.
+        let Some((path, rest)) = rest.split_once('|') else { return };
         let (Some(kind), Some((name, text))) = (rest.chars().next(), rest.get(1..).and_then(|r| r.split_once(' '))) else {
             return;
         };
         let name = decode(name, false);
         let (origin, port) = if kind == 'M' { (String::new(), Some(name)) } else { (name, None) };
         let target = if port.is_some() { "*".to_owned() } else { self.target.clone() };
-        let letter = Letter { from: self.me, origin, target, port, text: text.to_owned() };
+        // They all have one origin, so a wrong one of them would be no harm.
+        let path = path.split('.').map_while(|i| i.parse().ok());
+        let from = Some(()).filter(|()| desk.reals.len() > 1).and_then(|()| self.group.at(path));
+        let from = from.filter(|id| desk.reals.contains(id)).unwrap_or(self.me);
+        let letter = Letter { from, origin, target, port, text: text.to_owned() };
         if !self.group.post(self.id, letter) {
             desk.notes.push("a message to another frame was lost, as it does not read them".into());
         }
@@ -127,6 +140,12 @@ struct Known {
     stirs: bool,
 }
 
+/// An empty document in the place of one that has ended. It has the origin of
+/// the document around it, but nobody finds anything in it.
+fn hollow() -> FrameInit {
+    FrameInit::new(Box::new(Blank), empty(), "about:blank")
+}
+
 /// The documents of the page in one engine.
 pub(crate) struct Windows {
     group: Arc<Group>,
@@ -138,12 +157,23 @@ pub(crate) struct Windows {
     known: BTreeMap<u32, Known>,
     /// Documents that have written.
     wanted: BTreeSet<u32>,
+    /// The elements in real documents that have a frame, and which.
+    own: BTreeMap<u32, Vec<(NodeId, u32)>>,
 }
 
 impl Windows {
     pub fn new(group: Arc<Group>, me: u32) -> Windows {
-        let desk = Rc::new(RefCell::new(Desk { secret: random_name(), ..Desk::default() }));
-        Windows { group, me, desk, api: random_name(), version: None, known: BTreeMap::new(), wanted: BTreeSet::new() }
+        let desk = Desk { secret: random_name(), reals: BTreeSet::from([me]), ..Desk::default() };
+        Windows {
+            group,
+            me,
+            desk: Rc::new(RefCell::new(desk)),
+            api: random_name(),
+            version: None,
+            known: BTreeMap::new(),
+            wanted: BTreeSet::new(),
+            own: BTreeMap::new(),
+        }
     }
 
     /// The host of an engine that is made for a frame, its document and URL.
@@ -176,26 +206,86 @@ impl Windows {
     pub fn enter(&mut self, js: &mut JsRuntime, init: FrameInit) -> Result<FrameId, String> {
         self.version = None;
         let mut init = Some(init);
-        let known = self.follow(js, &[], &mut init);
+        let known = self.follow(js, &mut init);
         known.ok_or_else(|| "the frame is gone".to_owned())
     }
 
-    /// Makes the engine know the documents of the page as they are now. `own`
-    /// are the elements in this one that have a frame.
-    pub fn sync(&mut self, js: &Js, own: &[(NodeId, u32)]) {
-        if self.is_stale() {
-            js.page(|js| self.follow(js, own, &mut None));
+    fn is_real(&self, id: u32) -> bool {
+        id == self.me || self.desk.borrow().reals.contains(&id)
+    }
+
+    /// Says which elements of a real document have a frame.
+    pub fn set_own(&mut self, id: u32, own: Vec<(NodeId, u32)>) {
+        if self.is_real(id) && self.own.get(&id).map_or(!own.is_empty(), |o| *o != own) {
+            self.own.insert(id, own);
+            self.version = None;
         }
     }
 
-    fn follow(&mut self, js: &mut JsRuntime, own: &[(NodeId, u32)], enters: &mut Option<FrameInit>) -> Option<FrameId> {
-        let (version, all) = self.group.sight(self.me, &self.wanted);
+    /// Gives a frame of a real document a real one, with the same origin.
+    ///
+    /// # Errors
+    ///
+    /// If there is no such frame, or the engine has too many.
+    pub fn settle(&mut self, js: &mut JsRuntime, id: u32, init: FrameInit) -> Result<FrameId, String> {
+        let gone = || "the frame is gone".to_owned();
+        let around = self.group.around(id).filter(|a| *a != id && self.is_real(*a)).ok_or_else(gone)?;
+        let parent = if around == self.me { self.home() } else { self.known.get(&around).map(|k| k.frame) };
+        let parent = parent.ok_or_else(gone)?;
+        let own = self.own.get(&around).ok_or_else(gone)?;
+        let element = own.iter().find(|o| o.1 == id).ok_or_else(gone)?.0;
+        let name = self.group.name(id);
+        let frame = match self.known.get(&id).map(|k| k.frame).or_else(|| js.frame_of(parent, element)) {
+            Some(frame) => js.navigate_frame(frame, init).map(|_| frame),
+            None => js.create_frame(parent, element, init),
+        };
+        let frame = frame.map_err(|e| e.to_string())?;
+        let origin = self.group.origin(id);
+        self.known.insert(id, Known { frame, parent, element, name, origin, stirs: true });
+        self.desk.borrow_mut().reals.insert(id);
+        self.version = None;
+        Ok(frame)
+    }
+
+    /// The real document of a frame has ended, with all that it was doing. What
+    /// comes next has not begun yet.
+    pub fn unsettle(&mut self, js: &mut JsRuntime, id: u32) {
+        if id == self.me || !self.desk.borrow_mut().reals.remove(&id) {
+            return;
+        }
+        self.own.remove(&id);
+        self.version = None;
+        if let Some(k) = self.known.get_mut(&id) {
+            // An empty document is as it was with the first one.
+            (k.origin, k.stirs) = (None, false);
+            let _ = js.navigate_frame(k.frame, hollow());
+        }
+    }
+
+    /// The frame of the document that the engine was made for.
+    fn home(&self) -> Option<FrameId> {
+        if self.me == TOP { Some(FrameId::MAIN) } else { self.known.get(&self.me).map(|k| k.frame) }
+    }
+
+    /// Makes the engine know the documents of the page as they are now.
+    pub fn sync(&mut self, js: &Js) {
+        if self.is_stale() {
+            js.page(|js| self.follow(js, &mut None));
+        }
+    }
+
+    fn follow(&mut self, js: &mut JsRuntime, enters: &mut Option<FrameInit>) -> Option<FrameId> {
+        let reals = self.desk.borrow().reals.clone();
+        let open: BTreeSet<u32> = self.wanted.union(&reals).copied().collect();
+        let (version, all) = self.group.sight(self.me, &open);
         self.version = Some(version);
         self.wanted.retain(|id| all.iter().any(|s| s.id == *id));
         // Those in a frame that is gone are gone with it.
         let gone: Vec<u32> = self.known.keys().copied().filter(|id| !all.iter().any(|s| s.id == *id)).collect();
         for id in gone {
             if let Some(k) = self.known.remove(&id) {
+                self.desk.borrow_mut().reals.remove(&id);
+                self.own.remove(&id);
                 js.drop_frame(k.frame);
             }
         }
@@ -210,7 +300,7 @@ impl Windows {
                 continue;
             }
             let Some(parent) = spot.around.and_then(|id| around.get(&id).copied()) else { continue };
-            let mine = spot.around == Some(self.me);
+            let mine = spot.around.is_some_and(|a| reals.contains(&a));
             if mine && spot.origin.is_none() {
                 empties += 1;
                 if empties > MAX_EMPTY && !self.known.contains_key(&spot.id) {
@@ -219,7 +309,7 @@ impl Windows {
             }
             let element = match self.known.get(&spot.id).map(|k| k.element) {
                 Some(element) => element,
-                None if mine => match own.iter().find(|o| o.1 == spot.id) {
+                None if mine => match spot.around.and_then(|a| self.own.get(&a)).and_then(|o| o.iter().find(|o| o.1 == spot.id)) {
                     Some(o) => o.0,
                     None => continue,
                 },
@@ -242,7 +332,7 @@ impl Windows {
                     self.known.insert(spot.id, known);
                     entered = Some(frame);
                 }
-            } else {
+            } else if !reals.contains(&spot.id) {
                 self.stand_in(js, spot, parent, element, mine);
             }
             if let Some(k) = self.known.get(&spot.id) {
@@ -261,7 +351,7 @@ impl Windows {
 
     /// Whether script has to run in a stand-in.
     fn must_hear(&self, spot: &Spot, all: &[Spot]) -> bool {
-        if spot.id == self.me || spot.origin.is_none() {
+        if self.is_real(spot.id) || spot.origin.is_none() {
             return false;
         }
         let mut at = Some(self.me);
@@ -271,7 +361,7 @@ impl Windows {
             }
             at = all.iter().find(|s| s.id == id).and_then(|s| s.around);
         }
-        spot.around == Some(self.me) || self.wanted.contains(&spot.id)
+        spot.around.is_some_and(|a| self.is_real(a)) || self.wanted.contains(&spot.id)
     }
 
     /// Notes the page at the top, in the engine of a frame.
@@ -357,10 +447,13 @@ impl Windows {
         path
     }
 
-    /// Brings a letter to the script of this document.
-    pub fn deliver(&mut self, js: &mut JsRuntime, own: &[(NodeId, u32)], letter: &Letter) -> Result<(), JsError> {
+    /// Brings a letter to the script of `me`, a real document.
+    pub fn deliver(&mut self, js: &mut JsRuntime, me: u32, letter: &Letter) -> Result<(), JsError> {
         if self.wanted.insert(letter.from) || self.is_stale() {
-            self.follow(js, own, &mut None);
+            self.follow(js, &mut None);
+        }
+        if !self.is_real(me) {
+            return Ok(());
         }
         let Some(k) = self.known.get(&letter.from) else { return Ok(()) };
         // It would have the origin of what the frame shows now.
@@ -372,7 +465,7 @@ impl Windows {
         let (api, text) = (&self.api, js_string(&letter.text));
         let source = match &letter.port {
             Some(port) => format!("{api}.port({},{text})", js_string(port)),
-            None => format!("{api}.deliver({:?},{text})", self.path(js, self.me)),
+            None => format!("{api}.deliver({:?},{text})", self.path(js, me)),
         };
         js.in_frame(from, |js| js.eval(&source, "leanium:frames").map(drop)).unwrap_or(Ok(()))
     }

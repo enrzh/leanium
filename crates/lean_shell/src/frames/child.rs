@@ -1,5 +1,7 @@
-//! The thread of a frame: a page and the browser around it in one.
+//! A frame: a page and the browser around it in one, on a thread of its own or
+//! as a guest ([`Near`]) on that of the document around it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +9,10 @@ use lean_net::Client;
 use lean_paint::{render, Color, Rect};
 
 use super::{Mailbox, News, Order, Picture, Seat, Status, Target};
+use crate::engine::Js;
 use crate::options::Viewport;
+use crate::page::PageError;
+use crate::security::Origin;
 use crate::session::{Arrived, Command, Key, Mods, MouseKind, Navigation, Overlay, PageSession, SessionOptions, Update};
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -22,9 +27,6 @@ const SOON: Duration = Duration::from_millis(100);
 const ACTIVATION: Duration = Duration::from_secs(5);
 /// Most device pixels of a picture. Larger frames are painted more coarsely.
 const MAX_PIXELS: f32 = (8 << 20) as f32;
-/// The heap of the scripts of a frame, and its decoded pictures.
-const MAX_HEAP: usize = 128 << 20;
-const MAX_IMAGES: usize = 16 << 20;
 /// What an arrow key moves.
 const LINE: f32 = 40.0;
 
@@ -34,24 +36,162 @@ pub(super) struct Birth {
     pub options: SessionOptions,
     pub seat: Seat,
     pub mail: Arc<Mailbox>,
+    /// The document around it, if that takes guests.
+    pub around: Around,
 }
 
-/// Shows one document after the other until the frame ends.
-pub(super) fn live(mut birth: Birth, first: Target) {
-    let load = &mut birth.options.load;
-    load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);
-    load.image_decoded_budget = load.image_decoded_budget.min(MAX_IMAGES);
-    let mut state = State::default();
-    let mut next = Some((first, false));
-    while let Some((target, replace)) = next.take() {
-        state.next += 1;
-        state.note(Entry { target: target.clone(), document: state.next, state: 0 }, replace);
-        next = birth.show(target, &mut state);
+/// What decides whether a document lives in the engine of the one around it:
+/// that one must have an engine, and both the same origin.
+#[derive(Clone)]
+pub(super) struct Around {
+    pub origin: Origin,
+    pub hosts: Arc<AtomicBool>,
+}
+
+impl Around {
+    pub fn takes(&self, origin: &Origin) -> bool {
+        self.origin == *origin && self.hosts.load(Ordering::Acquire)
+    }
+}
+
+/// A document that has begun to arrive on the thread of a frame, and belongs
+/// into the engine of the one around it. The thread ends with that.
+pub(crate) struct Handed {
+    birth: Birth,
+    state: State,
+    target: Target,
+    arrived: Arrived,
+}
+
+/// Shows one document after the other until the frame ends, or until one goes
+/// to the engine of the document around it.
+pub(super) fn live(birth: Birth, state: State, first: (Target, bool)) {
+    go_on(birth, state, Some(first), None);
+}
+
+/// The same for one that has begun to arrive, and cannot be a guest any more.
+pub(super) fn live_after(handed: Handed) {
+    let Handed { birth, state, target, arrived } = handed;
+    go_on(birth, state, None, Some((target, arrived)));
+}
+
+fn go_on(birth: Birth, mut state: State, mut next: Option<(Target, bool)>, mut here: Option<(Target, Arrived)>) {
+    loop {
+        let (target, arrived) = match (here.take(), next.take()) {
+            (Some((target, arrived)), _) => (target, Ok(arrived)),
+            (None, Some((target, replace))) => {
+                state.begin(&target, replace);
+                let arrived = birth.fetch(&target);
+                (target, arrived)
+            }
+            (None, None) => return,
+        };
+        let arrived = match arrived {
+            Ok(arrived) => arrived,
+            Err(error) => {
+                if birth.mail.is_ended() {
+                    return;
+                }
+                birth.mail.news(News::Console(format!("Warn: a frame shows nothing: {error}")));
+                birth.mail.clear();
+                state.loads += 1;
+                next = birth.rest(&mut state, |to| Target { to, inline: None, embedding: target.embedding.clone() });
+                continue;
+            }
+        };
+        if birth.around.takes(arrived.security().origin()) {
+            let mail = birth.mail.clone();
+            return mail.hand(Handed { birth, state, target, arrived });
+        }
+        if let Some(size) = birth.mail.await_size(Instant::now() + SIZE_PATIENCE) {
+            state.size = Some(size);
+        }
+        let Some(mut page) = birth.open(arrived, target, &state, None) else { return };
+        let after = loop {
+            match page.step(&mut state) {
+                Ok(until) => page.mail.sleep(until),
+                Err(after) => break after,
+            }
+        };
+        next = page.close(after);
+    }
+}
+
+/// A frame in the engine of the document around it.
+pub(super) struct Near {
+    birth: Birth,
+    state: State,
+    /// Not begun yet.
+    arrived: Option<(Arrived, Target)>,
+    page: Option<Page>,
+    until: Option<Instant>,
+}
+
+/// What a frame needs that shows something else, or nothing.
+pub(super) struct Leave {
+    pub birth: Birth,
+    pub state: State,
+    pub next: Option<(Target, bool)>,
+}
+
+impl Near {
+    pub fn mail(&self) -> &Arc<Mailbox> {
+        &self.birth.mail
+    }
+
+    pub fn of(handed: Handed) -> Near {
+        let Handed { birth, state, target, arrived } = handed;
+        Near { birth, state, arrived: Some((arrived, target)), page: None, until: None }
+    }
+
+    /// For a document whose text is here.
+    pub fn inline(birth: Birth, mut state: State, target: Target, replace: bool) -> Near {
+        state.begin(&target, replace);
+        let arrived = birth.inline(&target);
+        Near { birth, state, arrived: Some((arrived, target)), page: None, until: None }
+    }
+
+    /// When [`step`](Self::step) has something to do.
+    pub fn due(&self, now: Instant) -> Option<Instant> {
+        let Some(page) = &self.page else { return Some(now) };
+        if page.mail.is_waiting() {
+            return Some(now);
+        }
+        [self.until, page.session.wake_at(now)].into_iter().flatten().min()
+    }
+
+    /// Does what is due. `js` is the document around it.
+    pub fn step(mut self, js: &Js) -> Result<Near, Leave> {
+        if let Some((arrived, target)) = self.arrived.take() {
+            self.state.size = self.birth.mail.await_size(Instant::now()).or(self.state.size);
+            self.page = self.birth.open(arrived, target, &self.state, Some(js));
+        }
+        let Some(page) = &mut self.page else {
+            self.birth.mail.clear();
+            return Err(Leave { birth: self.birth, state: self.state, next: None });
+        };
+        page.mail.wake_up();
+        let after = match page.step(&mut self.state) {
+            Ok(until) => {
+                self.until = until;
+                return Ok(self);
+            }
+            Err(after) => after,
+        };
+        let next = self.page.take().and_then(|p| p.close(after));
+        Err(Leave { birth: self.birth, state: self.state, next })
+    }
+
+    /// Ends the document. It has a moment for its last script.
+    pub fn close(self) {
+        if let Some(page) = self.page {
+            page.close(After::End);
+        }
     }
 }
 
 /// What stays from one document to the next.
-struct State {
+pub(super) struct State {
     size: Option<Viewport>,
     shown: bool,
     visible: bool,
@@ -76,6 +216,12 @@ struct Entry {
 }
 
 impl State {
+    /// Another document begins.
+    fn begin(&mut self, target: &Target, replace: bool) {
+        self.next += 1;
+        self.note(Entry { target: target.clone(), document: self.next, state: 0 }, replace);
+    }
+
     /// There is another entry, after the current one or instead of it.
     fn note(&mut self, entry: Entry, replace: bool) {
         if !replace || self.past.is_empty() {
@@ -130,45 +276,43 @@ fn straight(pixels: &mut [u8]) {
 }
 
 impl Birth {
-    /// Shows a document. Returns what follows it, `None` for nothing, and
-    /// whether that takes its place in the history.
-    fn show(&mut self, target: Target, state: &mut State) -> Option<(Target, bool)> {
-        let mail = self.mail.clone();
-        let Target { to, inline, embedding } = target;
-        let seat = self.seat.clone();
-        let result = match &inline {
-            Some(text) => Ok(Arrived::inline(&self.client, text, self.options.clone(), &embedding)),
-            None => Arrived::fetch_for(&self.client, &to, self.options.clone(), Some(&embedding), mail.request.clone()),
-        };
-        let next = |to: Navigation| Target { to, inline: None, embedding: embedding.clone() };
-        let mut arrived = match result {
-            Ok(arrived) => arrived,
-            Err(error) => {
-                if mail.is_ended() {
-                    return None;
-                }
-                mail.news(News::Console(format!("Warn: a frame shows nothing: {error}")));
-                mail.clear();
-                state.loads += 1;
-                return self.rest(state, next);
+    fn inline(&self, target: &Target) -> Arrived {
+        let text = target.inline.as_deref().unwrap_or("");
+        Arrived::inline(&self.client, text, self.options.clone(), &target.embedding)
+    }
+
+    /// Waits for the head of a document.
+    fn fetch(&self, target: &Target) -> Result<Arrived, PageError> {
+        match &target.inline {
+            Some(_) => Ok(self.inline(target)),
+            None => {
+                let (embedding, cancel) = (Some(&target.embedding), self.mail.request.clone());
+                Arrived::fetch_for(&self.client, &target.to, self.options.clone(), embedding, cancel)
             }
-        };
-        arrived.sit(seat);
-        if let Some(size) = mail.await_size(Instant::now() + SIZE_PATIENCE) {
-            state.size = Some(size);
         }
+    }
+
+    /// Begins to show a document, in an engine of its own or as a guest.
+    fn open(&self, mut arrived: Arrived, target: Target, state: &State, host: Option<&Js>) -> Option<Page> {
+        if host.is_some() && !self.around.takes(arrived.security().origin()) {
+            return None;
+        }
+        let mail = self.mail.clone();
+        arrived.sit(self.seat.clone());
         if let Some(size) = state.size {
             arrived.set_viewport(size);
         }
-        let fragment = to.url.split_once('#').map(|(_, f)| f.to_owned());
-        let again = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..to.clone() };
-        let mut session = PageSession::open(&mut arrived, fragment.as_deref(), None, state.visible, &mail.cancel)?;
+        let fragment = target.to.url.split_once('#').map(|(_, f)| f.to_owned());
+        let mut session = match host {
+            Some(js) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js)?,
+            None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel)?,
+        };
         let poke = mail.clone();
         session.set_waker(Arc::new(move || poke.poke()));
         let mut page = Page {
             shown: true,
             session,
-            mail: &mail,
+            mail,
             painted: Painted::default(),
             loaded: None,
             touched: None,
@@ -176,7 +320,9 @@ impl Birth {
             focused: false,
             weighed: false,
             held: false,
-            seat: &self.seat,
+            seat: self.seat.clone(),
+            frame_at: Instant::now(),
+            target,
         };
         if let Some(y) = page.session.anchor() {
             page.scroll_to(page.session.scroll().0, y);
@@ -184,15 +330,7 @@ impl Birth {
         if !state.shown {
             page.set_shown(false);
         }
-        let after = page.serve(state);
-        page.session.close();
-        match after {
-            After::End => None,
-            After::Go(target) => Some((*target, false)),
-            After::Lead(to, replace) => Some((next(to), replace)),
-            After::Again => Some((Target { to: again, inline, embedding: embedding.clone() }, true)),
-            After::Back(target) => Some((*target, true)),
-        }
+        Some(page)
     }
 
     /// Nothing is shown. Waits for something else.
@@ -218,7 +356,7 @@ impl Birth {
     }
 }
 
-enum After {
+pub(super) enum After {
     End,
     Go(Box<Target>),
     /// Whether it replaces the current entry of the history.
@@ -228,9 +366,9 @@ enum After {
     Back(Box<Target>),
 }
 
-struct Page<'a> {
-    session: PageSession<'a>,
-    mail: &'a Mailbox,
+struct Page {
+    session: PageSession<'static>,
+    mail: Arc<Mailbox>,
     painted: Painted,
     shown: bool,
     /// When it was loaded.
@@ -242,57 +380,77 @@ struct Page<'a> {
     focused: bool,
     weighed: bool,
     held: bool,
-    seat: &'a Seat,
+    seat: Seat,
+    /// When the next picture is due.
+    frame_at: Instant,
+    target: Target,
 }
 
-impl Page<'_> {
-    fn serve(&mut self, state: &mut State) -> After {
-        let mut frame_at = Instant::now();
-        loop {
-            if self.mail.is_ended() {
-                return After::End;
+impl Page {
+    /// Ends the document. Returns what follows it, `None` for nothing, and
+    /// whether that takes its place in the history.
+    fn close(self, after: After) -> Option<(Target, bool)> {
+        let Page { session, target, .. } = self;
+        session.close();
+        let Target { to, inline, embedding } = target;
+        match after {
+            After::End => None,
+            After::Go(target) => Some((*target, false)),
+            After::Lead(to, replace) => Some((Target { to, inline: None, embedding }, replace)),
+            After::Again => {
+                let to = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..to };
+                Some((Target { to, inline, embedding }, true))
             }
-            let now = Instant::now();
-            while let Some(order) = self.mail.next() {
-                if let Some(after) = self.obey(order, state, now) {
-                    return after;
-                }
-            }
-            if self.session.wake_at(now).is_some_and(|t| t <= now) {
-                self.session.run(now);
-            }
-            let paints = state.visible && self.shown;
-            if paints && now >= frame_at && (self.session.wants_animation() || self.session.is_dirty()) {
-                frame_at = now + FRAME;
-                self.session.animate();
-                self.session.refresh();
-            }
-            if let Some(after) = self.follow(state) {
-                return after;
-            }
-            let blocked = paints && !self.mail.has_room();
-            if paints && !blocked {
-                self.paint();
-            }
-            if self.loaded.is_none() && self.session.is_loaded() {
-                self.loaded = Some(Instant::now());
-                state.loads += 1;
-                self.status.loads = state.loads;
-            }
-            let busy = self.is_busy(paints, now) || blocked;
-            self.tell(busy);
-            if !busy && !std::mem::replace(&mut self.weighed, true) {
-                self.seat.group.set_bytes(self.seat.me, self.session.memory().total());
-            }
-            let again = paints && (self.session.wants_animation() || self.session.is_dirty());
-            let until = [
-                self.session.wake_at(Instant::now()),
-                again.then_some(frame_at),
-                // Somebody waits to hear that it is at rest.
-                busy.then(|| now + Duration::from_millis(50)),
-            ];
-            self.mail.sleep(until.into_iter().flatten().min());
+            After::Back(target) => Some((*target, true)),
         }
+    }
+
+    /// Does what is due. Returns when there is more to do, or what comes after
+    /// this document.
+    fn step(&mut self, state: &mut State) -> Result<Option<Instant>, After> {
+        if self.mail.is_ended() {
+            return Err(After::End);
+        }
+        let now = Instant::now();
+        while let Some(order) = self.mail.next() {
+            if let Some(after) = self.obey(order, state, now) {
+                return Err(after);
+            }
+        }
+        if self.session.wake_at(now).is_some_and(|t| t <= now) {
+            self.session.run(now);
+        }
+        let paints = state.visible && self.shown;
+        if paints && now >= self.frame_at && (self.session.wants_animation() || self.session.is_dirty()) {
+            self.frame_at = now + FRAME;
+            self.session.animate();
+            self.session.refresh();
+        }
+        if let Some(after) = self.follow(state) {
+            return Err(after);
+        }
+        let blocked = paints && !self.mail.has_room();
+        if paints && !blocked {
+            self.paint();
+        }
+        if self.loaded.is_none() && self.session.is_loaded() {
+            self.loaded = Some(Instant::now());
+            state.loads += 1;
+            self.status.loads = state.loads;
+        }
+        let busy = self.is_busy(paints, now) || blocked;
+        self.tell(busy);
+        if !busy && !std::mem::replace(&mut self.weighed, true) {
+            self.seat.group.set_bytes(self.seat.me, self.session.memory().total());
+        }
+        let again = paints && (self.session.wants_animation() || self.session.is_dirty());
+        let until = [
+            self.session.wake_at(Instant::now()),
+            again.then_some(self.frame_at),
+            // Somebody waits to hear that it is at rest.
+            busy.then(|| now + Duration::from_millis(50)),
+        ];
+        Ok(until.into_iter().flatten().min())
     }
 
     fn is_busy(&self, paints: bool, now: Instant) -> bool {

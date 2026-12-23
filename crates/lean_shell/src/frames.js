@@ -125,12 +125,22 @@
     return { data: get(root), ports: ports.map(get) };
   };
 
+  // Where a window is, as indices from the page on.
+  const place = (w) => {
+    const path = [];
+    for (let i; w && w !== w.parent; w = w.parent) {
+      for (i = 0; i < w.parent.length && w.parent[i] !== w;) i++;
+      path.unshift(i);
+    }
+    return path.join('.');
+  };
+
   // Ports go on through here: each side keeps one, and tells what it hears.
   const open = new Map();
   let count = 0;
   const relay = (port, key) => {
     open.set(key, port);
-    port.onmessage = (e) => debug(`${secret}M${escape(key)} ${encode(e.data, [...e.ports])}`);
+    port.onmessage = (e) => debug(`${secret}|M${escape(key)} ${encode(e.data, [...e.ports])}`);
   };
   const extend = (port) => {
     const key = `${mark}.${++count}`;
@@ -144,7 +154,7 @@
   };
 
   window.addEventListener('message', (e) => {
-    debug(`${secret}P${escape(e.origin)} ${encode(e.data, [...e.ports])}`);
+    debug(`${secret}${place(e.source)}|P${escape(e.origin)} ${encode(e.data, [...e.ports])}`);
   });
   defineProperty(window, name, {
     value: Object.freeze({

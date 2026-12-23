@@ -6,6 +6,7 @@
 //! one place. Only the order of things is different here.
 
 use super::*;
+use crate::frames;
 use crate::images::Asset;
 use lean_js::{Activity, JsMemory, JsValue, MemoryPressure, Pending};
 use loading::{Course, Phase};
@@ -53,6 +54,14 @@ pub(crate) struct Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
+        frames::end_guests(&self.d.services, true);
+        if self.d.guest {
+            // Its timers, workers and databases, and what is on its way.
+            let (js, me) = (self.d.js.clone(), self.d.services.borrow().frames.seat.me);
+            js.page(|rt| js.windows().borrow_mut().unsettle(rt, me));
+            js.stir();
+            return;
+        }
         // What was made is written when the services are gone.
         if self.code.is_some_and(|at| self.keeps || at <= Instant::now()) {
             self.d.js.store_code_caches(CODE_END);
@@ -83,13 +92,24 @@ impl Live {
         &self.d.js
     }
 
+    /// Whether the document is in the engine of another one.
+    pub fn is_guest(&self) -> bool {
+        self.d.guest
+    }
+
+    /// Whether the scripts of the browser are in the document. As long as they
+    /// are not, no script knows of it.
+    pub fn is_primed(&self) -> bool {
+        self.d.hooks.is_empty()
+    }
+
     /// See [`Windows::sync`].
     pub fn sync_windows(&mut self) {
         self.d.sync_windows();
     }
 
     pub fn has_other_windows(&self) -> bool {
-        self.d.windows.is_stale()
+        self.d.js.windows().borrow().is_stale()
     }
 
     /// Gives the next task its full time.
@@ -173,47 +193,21 @@ impl Live {
 
     /// Handles what has arrived and what is due, for about `slice` at most.
     pub fn turn(&mut self, slice: Duration, now: Instant) {
+        let behind = self.d.is_behind();
+        if behind {
+            self.d.seen = self.d.js.ran();
+            self.d.prime_if_seen();
+            self.d.collect();
+            // What script of others has done here may have led to more.
+            self.stirred = true;
+        }
+        if self.d.guest {
+            return self.turn_guest(slice, now);
+        }
         self.d.mind_workers((self.activity != Activity::Active).then_some(minder::HIDDEN_BUSY));
         // Before looking for what has arrived.
         let rung = self.d.services.borrow().bell.hush();
-        if self.d.is_expecting() || !self.d.answers.is_empty() || self.d.services.borrow().frames.has_post() {
-            self.renew();
-            self.d.deliver();
-            let end = now + slice;
-            while self.d.receive(Duration::ZERO) {
-                if Instant::now() >= end {
-                    // There may be more, of which nobody tells again.
-                    self.d.services.borrow().bell.ring();
-                    break;
-                }
-            }
-            self.d.run_ready_modules();
-        }
-        if self.course.is_some() {
-            let end = now + slice;
-            while self.step_document(Duration::ZERO) == Step::Ran && Instant::now() < end {}
-        }
-        if self.course.is_none() {
-            if let Some(l) = &mut self.d.loading {
-                l.receive();
-                if !l.is_busy() && l.assets.is_empty() {
-                    self.d.loading = None;
-                }
-            }
-        }
-        if self.course.is_none() && !self.loaded {
-            // `load` waits for the last of them too.
-            self.d.follow_frames();
-        }
-        if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
-            self.loaded = true;
-            self.run(|js| js.fire_load());
-            self.d.security.end_load();
-            self.code = self.d.services.borrow().code.is_some().then(|| Instant::now() + CODE_AFTER);
-        }
-        if self.code.is_some_and(|at| at <= now) {
-            self.keep_code(CODE_SLICE);
-        }
+        self.advance(slice, now);
         self.stirred |= rung;
         if self.rest.is_some_and(|at| at > now) {
             return;
@@ -247,6 +241,64 @@ impl Live {
         };
     }
 
+    /// Has the documents in this one that share its engine do what is due.
+    pub fn step_guests(&mut self, now: Instant) {
+        frames::step_guests(&self.d.services, &self.d.js, now);
+    }
+
+    /// The same for a document in the engine of another one, whose turn runs
+    /// the tasks of all.
+    fn turn_guest(&mut self, slice: Duration, now: Instant) {
+        self.d.services.borrow().bell.hush();
+        self.advance(slice, now);
+        self.d.run_ready_modules();
+        let room = self.d.sockets.has_room(&self.d.js) || self.d.streams.has_room(&self.d.js);
+        self.stirred = !self.d.answers.is_empty() || room;
+    }
+
+    /// Goes on with the document and what is on its way for it.
+    fn advance(&mut self, slice: Duration, now: Instant) {
+        if self.d.is_expecting() || !self.d.answers.is_empty() || self.d.services.borrow().frames.has_post() {
+            self.renew();
+            self.d.deliver();
+            let end = now + slice;
+            while self.d.receive(Duration::ZERO) {
+                if Instant::now() >= end {
+                    // There may be more, of which nobody tells again.
+                    self.d.services.borrow().bell.ring();
+                    break;
+                }
+            }
+            self.d.run_ready_modules();
+        }
+        if self.course.is_some() {
+            let end = now + slice;
+            while self.step_document(Duration::ZERO) == Step::Ran && Instant::now() < end {}
+        }
+        if self.course.is_none() {
+            if let Some(l) = &mut self.d.loading {
+                l.receive();
+                if !l.is_busy() && l.assets.is_empty() {
+                    self.d.loading = None;
+                }
+            }
+        }
+        if self.course.is_none() && !self.loaded {
+            // `load` waits for the last of them too.
+            self.d.follow_frames();
+        }
+        if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
+            self.loaded = true;
+            self.run(|js| js.fire_load());
+            self.d.security.end_load();
+            let keeps = !self.d.guest && self.d.services.borrow().code.is_some();
+            self.code = keeps.then(|| Instant::now() + CODE_AFTER);
+        }
+        if self.code.is_some_and(|at| at <= now) {
+            self.keep_code(CODE_SLICE);
+        }
+    }
+
     /// When [`turn`](Self::turn) has work next, results from the network aside.
     pub fn due(&self, now: Instant) -> Option<Instant> {
         let ready = match self.course {
@@ -254,12 +306,12 @@ impl Live {
             None => !self.loaded && !self.d.pending_before_load(),
         };
         let posted = self.d.services.borrow().frames.has_post();
-        let mut at = if self.stirred || ready || posted || self.d.services.borrow().bell.has_rung() {
+        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() {
             Some(self.rest.unwrap_or(now))
         } else {
             self.timer
         };
-        let working = self.d.js.workers().iter().any(|w| w.busy_for().is_some());
+        let working = !self.d.guest && self.d.js.workers().iter().any(|w| w.busy_for().is_some());
         let queued = self.d.streams.due().map(|after| now + after);
         for other in [self.code, queued, working.then(|| now + MIND)].into_iter().flatten() {
             at = Some(at.map_or(other, |at| at.min(other)));
@@ -269,7 +321,7 @@ impl Live {
 
     /// Whether messages may arrive that nobody tells the owner of the page about.
     pub fn is_deaf(&self) -> bool {
-        !self.d.services.borrow().bell.has_outer() && (!self.d.js.workers().is_empty() || self.d.hears())
+        !self.d.guest && !self.d.services.borrow().bell.has_outer() && (!self.d.js.workers().is_empty() || self.d.hears())
     }
 
     /// Stores code caches for about `most`, or plans to go on.
@@ -301,7 +353,9 @@ impl Live {
             self.d.end_sockets();
             self.d.end_streams();
             // They would go on, and nobody would look after them.
-            self.stop_busy(Duration::ZERO, "the page was frozen");
+            if !self.d.guest {
+                self.stop_busy(Duration::ZERO, "the page was frozen");
+            }
         }
     }
 
@@ -382,6 +436,10 @@ impl Live {
     }
 
     pub fn memory(&mut self) -> JsMemory {
+        if self.d.guest {
+            // The engine counts for the document that it was made for.
+            return JsMemory::default();
+        }
         self.d.js.memory_usage()
     }
 }

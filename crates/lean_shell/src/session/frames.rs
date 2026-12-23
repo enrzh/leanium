@@ -45,6 +45,7 @@ impl PageSession<'_> {
     /// Looks which frames there are now, and takes what they have sent.
     pub(super) fn follow_frames(&mut self) {
         if self.services.borrow().frames.stale {
+            self.host_frames();
             self.engine.doc(|doc| self.services.borrow_mut().follow_frames(doc));
         }
         if let Engine::Live(l) = &mut self.engine {
@@ -57,6 +58,10 @@ impl PageSession<'_> {
             self.call("frames()");
         }
         self.services.borrow_mut().receive_frames();
+        if matches!(self.engine, Engine::Still(_)) {
+            // Nobody listens for them.
+            self.services.borrow_mut().frames.take_loads();
+        }
         self.show_drawn();
         let (news, leads) = {
             let services = &mut *self.services.borrow_mut();
@@ -85,6 +90,16 @@ impl PageSession<'_> {
         }
         if self.input.focus.is_some_and(|f| self.frame(f).is_some()) {
             self.update_listens();
+        }
+    }
+
+    /// Starts an engine if the document has none and a frame that would share it.
+    fn host_frames(&mut self) {
+        let scripting = self.loading.as_ref().is_some_and(|l| l.runs_scripts()) && !self.no_engine;
+        let Engine::Still(doc) = &self.engine else { return };
+        let base = super::allowed_base(doc, &self.page_url, &self.security);
+        if scripting && self.services.borrow().frames.wants_engine(doc, &base, &self.security) {
+            self.go_live();
         }
     }
 

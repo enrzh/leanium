@@ -12,7 +12,8 @@ use lean_style::{compute_styles_with, StyleChange, StyleContext, StyleMap, Url};
 use crate::arrive::{Ask, Incoming};
 use crate::codestore::SiteCode;
 use crate::css::{document_base, load_sheets};
-use crate::frames::{Frames, Launch};
+use crate::engine::Js;
+use crate::frames::{end_guests, step_guests, Launch};
 use crate::images::load_images;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{
@@ -197,11 +198,13 @@ impl PageLoader {
             timings.fetch_document = arrived.map(|a| a - started).unwrap_or_default();
             timings.parse = parse;
         }
+        let failure = services.borrow_mut().failure.take();
+        if let Some(message) = failure {
+            end_guests(&services, true);
+            return Err(failed(message));
+        }
         let mut cache = {
             let services = &mut *services.borrow_mut();
-            if let Some(message) = services.failure.take() {
-                return Err(failed(message));
-            }
             errors.append(&mut services.errors);
             std::mem::take(&mut services.css)
         };
@@ -230,6 +233,7 @@ impl PageLoader {
         drop(cache);
         timings.fetch_css = t.elapsed();
         timings.to_load = started.elapsed();
+        let guests = outcome.as_mut().and_then(|done| done.guests.take());
         let mut fonts = None;
         let (mut scroll, mut scrolls) = ((0.0, 0.0), HashMap::new());
         let scripts = outcome.map(|mut done| {
@@ -310,39 +314,48 @@ impl PageLoader {
             scroll: Cell::new(scroll),
             scrolls,
         };
-        show_frames(&services, &page, opts, budget.time_left());
+        show_frames(&services, guests, &page, opts, budget.time_left());
         Ok(page)
     }
 }
 
 /// Waits until the frames of a page have come to rest, and ends them. Their
 /// pictures stay.
-fn show_frames(services: &RefCell<Services>, page: &LoadedPage, opts: &LoadOptions, left: Duration) {
-    let services = &mut *services.borrow_mut();
-    if !too_deep(&page.document) {
-        services.follow_frames(&page.document);
-    }
-    if services.frames.is_empty() {
-        return;
+fn show_frames(shared: &RefCell<Services>, guests: Option<Js>, page: &LoadedPage, opts: &LoadOptions, left: Duration) {
+    let empty = {
+        let services = &mut *shared.borrow_mut();
+        if !too_deep(&page.document) {
+            services.follow_frames(&page.document);
+        }
+        services.frames.is_empty()
+    };
+    if empty {
+        return end_guests(shared, true);
     }
     let vp = opts.viewport;
     let mut styles = style(page, vp);
     let mut fonts = page.fonts.take().unwrap_or_default();
     let layout = crate::render::lay_out(page, &mut styles, &mut fonts, vp);
-    services.place_frames(&layout, &styles, vp.device_pixel_ratio, vp.height * (1.0 + opts.lazy_margin));
+    shared.borrow_mut().place_frames(&layout, &styles, vp.device_pixel_ratio, vp.height * (1.0 + opts.lazy_margin));
     page.fonts.replace(Some(fonts));
     page.styles.replace(Some((vp, styles)));
     let end = Instant::now() + left.min(FRAME_PATIENCE);
     // At rest twice in a row, as an order may be on its way.
     let mut rests = 0;
     while rests < 2 && Instant::now() < end {
+        if let Some(js) = &guests {
+            step_guests(shared, js, Instant::now());
+        }
+        let services = &mut *shared.borrow_mut();
         services.receive_frames();
         rests = if services.frames.is_busy() || services.frames.is_loading() { 0 } else { rests + 1 };
         services.frames.take_loads();
         std::thread::sleep(Duration::from_millis(5));
     }
-    services.receive_frames();
-    services.frames = Frames::default();
+    shared.borrow_mut().receive_frames();
+    end_guests(shared, true);
+    let frames = std::mem::take(&mut shared.borrow_mut().frames);
+    drop(frames);
 }
 
 /// Empties `<noscript>`. With scripting on, its content is one piece of text

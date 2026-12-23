@@ -60,7 +60,8 @@ use crate::arrive::{Ask, Incoming};
 use crate::clock::Clock;
 use crate::css::document_base;
 use crate::feed::Edits;
-use crate::frames::{Launch, Seat};
+use crate::engine::Js;
+use crate::frames::{end_guests, Launch, Seat};
 use crate::fonts;
 use crate::canvas;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
@@ -73,7 +74,7 @@ use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
 use crate::scripts::live::Live;
 use crate::scripts::loading::{Advance, Loading, Start};
-use crate::scripts::{DriverInput, Step};
+use crate::scripts::{DriverInput, Guest, Step};
 use crate::security::{
     Ahead, Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
@@ -446,6 +447,10 @@ impl Arrived {
             seat: Seat::default(),
             referrer: frame.referrer(),
         }
+    }
+
+    pub(crate) fn security(&self) -> &PageSecurity {
+        &self.security
     }
 
     /// Which frame it is for.
@@ -868,6 +873,18 @@ impl<'a> PageSession<'a> {
         visible: bool,
         cancel: &Cancel,
     ) -> Option<PageSession<'a>> {
+        let mut s = Self::make(arrived, fragment, fonts, visible, cancel)?;
+        s.open_now(cancel).then_some(s)
+    }
+
+    /// Makes a session that has done nothing yet.
+    fn make(
+        arrived: &'a mut Arrived,
+        fragment: Option<&str>,
+        fonts: Option<FontContext>,
+        visible: bool,
+        cancel: &Cancel,
+    ) -> Option<PageSession<'a>> {
         let started = Instant::now();
         let Arrived { url, body, security, options, client, errors, seat, referrer, .. } = arrived;
         let (page_url, options) = (Rc::new(url.clone()), Rc::new(options.clone()));
@@ -949,7 +966,7 @@ impl<'a> PageSession<'a> {
             current.set_fragment(Some(f));
         }
         let now = Instant::now();
-        let mut s = PageSession {
+        Some(PageSession {
             engine: Engine::Still(Box::new(document)),
             loading: Some(loading),
             no_engine: false,
@@ -995,9 +1012,15 @@ impl<'a> PageSession<'a> {
             touched: None,
             parked: false,
             exit: None,
-        };
+        })
+    }
+
+    /// Loads until there is something to show, and lays that out. Returns
+    /// whether it is still wanted.
+    fn open_now(&mut self, cancel: &Cancel) -> bool {
+        let s = self;
         if !s.load_first(cancel) {
-            return None;
+            return false;
         }
         if let Engine::Live(live) = &mut s.engine {
             // Everything is styled from scratch, so what changed does not matter.
@@ -1017,13 +1040,55 @@ impl<'a> PageSession<'a> {
         let target = s.url.fragment().and_then(|f| s.engine.doc(|d| fragment_target(d, f)));
         s.view.borrow_mut().states.set_target(target);
         if !s.first_frame(cancel) {
-            return None;
+            return false;
         }
         s.follow_frames();
         s.place_frames();
         s.autofocus();
         s.refresh_now();
+        true
+    }
+
+    /// For a frame with an engine of its own, as [`open`](Self::open).
+    pub(crate) fn open_whole(mut arrived: Arrived, fragment: Option<&str>, visible: bool, cancel: &Cancel) -> Option<PageSession<'static>> {
+        let mut s = PageSession::make(&mut arrived, fragment, None, visible, cancel)?.free();
+        s.open_now(cancel).then_some(s)
+    }
+
+    /// For a frame in the engine of the document around it, `around`. Does not
+    /// wait for anything: all comes with [`run`](Self::run) and
+    /// [`refresh`](Self::refresh).
+    pub(crate) fn open_guest(mut arrived: Arrived, fragment: Option<&str>, visible: bool, around: &Js) -> Option<PageSession<'static>> {
+        let mut s = PageSession::make(&mut arrived, fragment, None, visible, &Cancel::default())?.free();
+        s.go_live_in(Some(around));
+        if s.no_engine {
+            return None;
+        }
+        s.assets.shown = true;
+        s.pending.all = true;
+        s.pending.layout = true;
+        s.pending.images = true;
+        s.run(Instant::now());
+        s.autofocus();
+        s.refresh();
         Some(s)
+    }
+
+    /// Without someone who wants to know what has failed.
+    fn free(self) -> PageSession<'static> {
+        let failures = Failures { errors: None, services: self.services.clone() };
+        let PageSession {
+            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
+            poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
+            observed, touched, parked, exit, _failures: _,
+        } = self;
+        PageSession {
+            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
+            poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
+            observed, touched, parked, exit, _failures: failures,
+        }
     }
 
     /// Parses, and runs the scripts on the way, until the page is worth a first
@@ -1125,6 +1190,11 @@ impl<'a> PageSession<'a> {
 
     /// Starts a script engine around the document.
     fn go_live(&mut self) {
+        self.go_live_in(None);
+    }
+
+    /// The same, in the engine of the document around it if there is one.
+    fn go_live_in(&mut self, around: Option<&Js>) {
         self.absorb_edits();
         let Some(loading) = self.loading.take() else { return };
         let document = match &mut self.engine {
@@ -1137,20 +1207,6 @@ impl<'a> PageSession<'a> {
         let cx = view.borrow().cx.clone();
         let shell = ShellHost::new(services.clone(), clock, cx, opts.scripts.console, opts.scripts.budget);
         let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
-        let input = DriverInput { document, loading, page_url: self.page_url.clone(), opts, services: services.clone(), clock, host };
-        let mut live = match Live::new(input) {
-            Ok(live) => Box::new(live),
-            Err(failed) => {
-                self.no_engine = true;
-                self.engine = Engine::Still(Box::new(failed.document));
-                self.loading = failed.loading;
-                return;
-            }
-        };
-        self.cancel.arm(live.js().interrupt_handle());
-        if !self.visible {
-            live.set_activity(self.hidden_activity());
-        }
         let bridge = Bridge {
             name: random_name(),
             // Events of this kind come out of shadow trees.
@@ -1164,7 +1220,25 @@ impl<'a> PageSession<'a> {
             bridge.probe,
             js_string(&self.referrer)
         );
-        self.bridge = live.eval(&source).is_ok().then_some(bridge);
+        let guest = around.map(|js| Guest { js: js.clone(), hook: source.clone() });
+        let input = DriverInput { document, loading, page_url: self.page_url.clone(), opts, services: services.clone(), clock, host, guest };
+        let mut live = match Live::new(input) {
+            Ok(live) => Box::new(live),
+            Err(failed) => {
+                self.no_engine = true;
+                self.engine = Engine::Still(Box::new(failed.document));
+                self.loading = failed.loading;
+                return;
+            }
+        };
+        // A guest ends when nobody asks for it any more; the engine goes on.
+        if around.is_none() {
+            self.cancel.arm(live.js().interrupt_handle());
+        }
+        if !self.visible {
+            live.set_activity(self.hidden_activity());
+        }
+        self.bridge = (live.is_guest() || live.eval(&source).is_ok()).then_some(bridge);
         let mut before = Before::default();
         live.js().with_document(|d| before.put_tree(d, d.root()));
         self.known.extend(before.handlers.drain());
@@ -1474,6 +1548,7 @@ impl<'a> PageSession<'a> {
         if self.assets.waiting() || self.loading.is_some() {
             add(Some(self.poll_at));
         }
+        add(self.services.borrow().frames.due(now));
         if self.unread || self.has_frame_news() {
             add(Some(now));
         }
@@ -1619,6 +1694,7 @@ impl<'a> PageSession<'a> {
     /// or `keepalive`; these go on without the page, nothing else does. That
     /// holds for a page that was [cancelled](Cancel) after it was opened, too.
     pub fn close(mut self) -> Option<FontContext> {
+        end_guests(&self.services, true);
         if let (Engine::Live(l), Some(b), false) = (&mut self.engine, &self.bridge, self.frozen) {
             l.leave(&format!("{}.leave()", b.name));
         }
@@ -1713,6 +1789,9 @@ impl<'a> PageSession<'a> {
                 l.shrink_pool(IDLE_WORKERS);
             }
             self.after_script();
+        }
+        if let Engine::Live(l) = &mut self.engine {
+            l.step_guests(now);
         }
         self.follow_loading(was_parsing);
         self.follow_frames();
@@ -2619,6 +2698,9 @@ impl<'a> PageSession<'a> {
     /// Calls a function of the bridge.
     fn call(&mut self, what: &str) -> Option<lean_js::JsValue> {
         let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) else { return None };
+        if !l.is_primed() {
+            return None;
+        }
         let result = l.eval(&format!("{}.{what}", b.name)).ok();
         self.after_script();
         result

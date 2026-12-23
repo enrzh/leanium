@@ -411,6 +411,11 @@ impl Loading {
         &self.cx
     }
 
+    /// Whether scripts would run in the document.
+    pub fn runs_scripts(&self) -> bool {
+        self.scripting
+    }
+
     /// Whether the parser is done.
     pub fn is_parsed(&self) -> bool {
         self.parsed
@@ -958,7 +963,7 @@ impl Driver {
     /// to that, so it is watched like a script.
     fn parse(&mut self, until: Option<Instant>) -> Stop {
         let services = self.services.clone();
-        self.watchdog.arm(Instant::now() + self.opts.scripts.budget / 2);
+        self.js.watchdog().arm(Instant::now() + self.opts.scripts.budget / 2);
         let stop = self.js.run_parser(|doc| {
             let services = &mut *services.borrow_mut();
             match &mut services.feed {
@@ -966,7 +971,7 @@ impl Driver {
                 None => Stop::End,
             }
         });
-        if self.watchdog.disarm() {
+        if self.js.watchdog().disarm() {
             self.js.clear_interrupt();
         }
         self.collect();

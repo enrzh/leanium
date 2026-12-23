@@ -1,7 +1,17 @@
 //! Documents inside of a document: `<iframe>`.
 //!
-//! A frame has a thread of its own with a [`PageSession`] in it: a document,
-//! styles, layout and script engine that share nothing with those around.
+//! A frame whose document has another origin than the one around it has a thread
+//! of its own with a [`PageSession`] in it: a document, styles, layout and
+//! script engine that share nothing with those around. So has one that a
+//! `sandbox` or a `data:` URL gives an origin like no other.
+//!
+//! One of the same origin is a guest: its session belongs to that of the
+//! document around it, and its scripts run in the same engine, as script of
+//! one origin may touch all of its documents. Which of the two it is, is decided
+//! for each document anew once its head has arrived, by the URL after all
+//! redirects ([`Around::takes`]). Until then the thread of the frame waits, and
+//! the document before has ended.
+//!
 //! Script sees the windows of the page as [`windows`] has them.
 //!
 //! ```text
@@ -26,8 +36,10 @@ pub(crate) mod windows;
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::Client;
@@ -36,12 +48,14 @@ use lean_style::Url;
 pub(crate) use group::{Group, Letter, TOP};
 pub(crate) use mail::{Mailbox, News, Order, Picture, Status, Target};
 
+use child::{Around, Birth, Leave, Near, State};
 use windows::Desk;
 
 use crate::canvas::Canvases;
 use crate::options::Viewport;
-use crate::script_host::Bell;
-use crate::security::{Embedding, PageSecurity, ReferrerPolicy};
+use crate::engine::Js;
+use crate::script_host::{Bell, Services};
+use crate::security::{Embedding, Origin, PageSecurity, ReferrerPolicy};
 use crate::session::{Navigation, SessionOptions};
 use crate::shadow::below;
 
@@ -51,6 +65,9 @@ pub const MAX_FRAMES: usize = 32;
 pub const MAX_DEPTH: usize = 4;
 /// What the frames of a page may take before no more are added.
 pub const MAX_BYTES: usize = 96 << 20;
+/// The heap of the scripts of a frame, and its decoded pictures.
+const MAX_HEAP: usize = 128 << 20;
+const MAX_IMAGES: usize = 16 << 20;
 /// `<iframe>` elements that are looked at, with or without a document.
 const MAX_ELEMENTS: usize = 500;
 
@@ -98,6 +115,8 @@ struct Frame {
     waiting: Option<Target>,
     mail: Option<Arc<Mailbox>>,
     thread: Option<JoinHandle<()>>,
+    /// Its document, if that is a guest.
+    near: Option<Box<Near>>,
     size: Option<Viewport>,
     shown: bool,
     /// Size of the picture that is there.
@@ -126,6 +145,11 @@ pub(crate) struct Frames {
     loads: Vec<NodeId>,
     news: Vec<(NodeId, News)>,
     hidden: bool,
+    /// The origin of the document, and whether it has an engine for guests.
+    origin: Option<Origin>,
+    hosts: Arc<AtomicBool>,
+    /// Guests whose frame is gone. They still have to end.
+    dying: Vec<Near>,
 }
 
 impl Drop for Frames {
@@ -155,9 +179,37 @@ impl Frames {
     }
 
     /// The document of this seat has begun.
-    pub fn enter(&self, page: &PageSecurity, bell: &Bell) {
+    pub fn enter(&mut self, page: &PageSecurity, bell: &Bell) {
         let origin = (!page.origin().is_opaque()).then(|| page.origin().to_string());
         self.seat.group.enter(self.seat.me, origin, bell.clone());
+        // Sandboxed or not is decided, and does not change.
+        self.origin = Some(page.origin().clone());
+    }
+
+    /// The document has an engine now, which others can share.
+    pub fn host(&self) {
+        self.hosts.store(true, Ordering::Release);
+    }
+
+    /// The document takes no more guests; those that are there stay.
+    pub fn unhost(&self) {
+        self.hosts.store(false, Ordering::Release);
+    }
+
+    pub fn has_guests(&self) -> bool {
+        self.list.iter().any(|f| f.near.is_some())
+    }
+
+    /// Whether the document has a frame that could be a guest, if only there was
+    /// an engine.
+    pub fn wants_engine(&self, doc: &Document, base: &Url, page: &PageSecurity) -> bool {
+        let guest = |node| {
+            let Some(target) = self.target_of(doc, node, base, page) else { return false };
+            let url = || Url::parse(&target.to.url).ok();
+            target.embedding.keeps_origin()
+                && (target.inline.is_some() || url().is_some_and(|u| Origin::of(&u) == *page.origin()))
+        };
+        self.launch.is_some() && below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).any(guest)
     }
 
     // ----- what the document has -----
@@ -169,9 +221,11 @@ impl Frames {
         if self.launch.is_none() {
             return false;
         }
+        self.origin.get_or_insert_with(|| page.origin().clone());
         let nodes: Vec<NodeId> = below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).collect();
         let mut changed = false;
         let group = self.seat.group.clone();
+        let dying = &mut self.dying;
         self.list.retain_mut(|f| {
             let stays = nodes.contains(&f.node);
             if !stays {
@@ -179,6 +233,7 @@ impl Frames {
                 if let Some(mail) = &f.mail {
                     mail.end();
                 }
+                dying.extend(f.near.take().map(|n| *n));
                 // It has nothing to say any more, so nobody waits for it.
                 group.remove(f.id);
                 canvases.close_frame(f.node, f.surface());
@@ -207,6 +262,7 @@ impl Frames {
                         waiting: None,
                         mail: None,
                         thread: None,
+                        near: None,
                         size: None,
                         shown: false,
                         pixels: None,
@@ -228,6 +284,8 @@ impl Frames {
                 None => {
                     if let Some(mail) = self.list[index].mail.take() {
                         mail.end();
+                        let near = self.list[index].near.take();
+                        self.dying.extend(near.map(|n| *n));
                         canvases.close_frame(node, self.list[index].surface());
                         self.list[index].pixels = None;
                         group.empty(self.list[index].id);
@@ -301,16 +359,101 @@ impl Frames {
         if self.hidden {
             mail.order(Order::Visible(false));
         }
-        let birth = child::Birth {
+        let Some(origin) = self.origin.clone() else { return };
+        let mut options = launch.options.clone();
+        let load = &mut options.load;
+        load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);
+        load.image_decoded_budget = load.image_decoded_budget.min(MAX_IMAGES);
+        let birth = Birth {
             client: launch.client.clone(),
-            options: launch.options.clone(),
+            options,
             seat: Seat { group: group.clone(), me: f.id, depth: self.seat.depth + 1, name: group.name(f.id) },
             mail: mail.clone(),
+            around: Around { origin, hosts: self.hosts.clone() },
         };
         f.status = mail.status();
-        match std::thread::Builder::new().name("frame".into()).stack_size(8 << 20).spawn(move || child::live(birth, target)) {
-            Ok(thread) => (f.thread, f.mail) = (Some(thread), Some(mail)),
-            Err(_) => self.loads.push(f.node),
+        f.mail = Some(mail);
+        self.show(index, birth, State::default(), (target, false));
+    }
+
+    /// Has a frame show a document: here if it is known to be a guest, else on a
+    /// thread that waits for it.
+    fn show(&mut self, index: usize, birth: Birth, state: State, (target, replace): (Target, bool)) {
+        let f = &mut self.list[index];
+        let guest = target.inline.is_some() && target.embedding.keeps_origin() && self.hosts.load(Ordering::Acquire);
+        birth.mail.set_near(guest);
+        if guest {
+            f.near = Some(Box::new(Near::inline(birth, state, target, replace)));
+            return;
+        }
+        self.spawn(index, move || child::live(birth, state, (target, replace)));
+    }
+
+    fn spawn(&mut self, index: usize, live: impl FnOnce() + Send + 'static) {
+        let f = &mut self.list[index];
+        let thread = std::thread::Builder::new().name("frame".into()).stack_size(8 << 20);
+        match thread.spawn(live) {
+            Ok(thread) => {
+                // The one before has nothing to do any more.
+                let _ = f.thread.replace(thread).map(JoinHandle::join);
+            }
+            Err(_) => {
+                f.mail = None;
+                self.loads.push(f.node);
+            }
+        }
+    }
+
+    // ----- guests -----
+
+    /// When a guest has something to do.
+    pub fn due(&self, now: Instant) -> Option<Instant> {
+        if !self.dying.is_empty() {
+            return Some(now);
+        }
+        self.list.iter().filter_map(|f| f.near.as_ref()?.due(now)).min()
+    }
+
+    /// Takes the guests that have something to do.
+    fn take_due(&mut self, now: Instant) -> Vec<(u32, Box<Near>)> {
+        let due = |f: &Frame| f.near.as_ref().is_some_and(|n| n.due(now).is_some_and(|at| at <= now));
+        self.list.iter_mut().filter(|f| due(f)).filter_map(|f| Some((f.id, f.near.take()?))).collect()
+    }
+
+    /// Takes all guests, as the document ends, or those that have to end.
+    fn take_guests(&mut self, all: bool) -> Vec<Near> {
+        let mut out = std::mem::take(&mut self.dying);
+        if all {
+            for f in &mut self.list {
+                f.mail.iter().for_each(|m| m.end());
+                out.extend(f.near.take().map(|n| *n));
+            }
+        }
+        out
+    }
+
+    fn put_back(&mut self, id: u32, result: Result<Near, Leave>) {
+        // It may show something else by now.
+        let index = self.list.iter().position(|f| {
+            let mail = match &result {
+                Ok(near) => near.mail(),
+                Err(leave) => &leave.birth.mail,
+            };
+            f.id == id && f.mail.as_ref().is_some_and(|m| Arc::ptr_eq(m, mail))
+        });
+        match (result, index) {
+            (Ok(near), Some(i)) => self.list[i].near = Some(Box::new(near)),
+            (Ok(near), None) => self.dying.push(near),
+            (Err(Leave { birth, state, next: Some(next) }), Some(i)) if !birth.mail.is_ended() => {
+                self.show(i, birth, state, next);
+            }
+            (Err(_), Some(i)) => {
+                // There is nothing to wait for.
+                if self.list[i].mail.take().is_some() {
+                    self.loads.push(self.list[i].node);
+                }
+            }
+            (Err(_), None) => {}
         }
     }
 
@@ -374,7 +517,8 @@ impl Frames {
     /// whether there was anything.
     pub fn receive(&mut self, canvases: &mut Canvases) -> bool {
         let mut any = false;
-        for f in &mut self.list {
+        let mut late = Vec::new();
+        for (index, f) in self.list.iter_mut().enumerate() {
             let Some(mail) = &f.mail else { continue };
             if canvases.has_lost_frame(1 << 31 | f.id) {
                 mail.order(Order::Again);
@@ -391,6 +535,15 @@ impl Frames {
                 canvases.close_frame(f.node, surface);
                 f.pixels = None;
             }
+            if let Some(handed) = parcel.handed {
+                if self.hosts.load(Ordering::Acquire) {
+                    let _ = f.thread.take().map(JoinHandle::join);
+                    mail.set_near(true);
+                    f.near = Some(Box::new(Near::of(*handed)));
+                } else {
+                    late.push((index, handed));
+                }
+            }
             if let Some(p) = parcel.picture {
                 let size = (p.width, p.height);
                 if f.pixels != Some(size) {
@@ -399,6 +552,9 @@ impl Frames {
                 }
                 canvases.write_frame(surface, &p);
             }
+        }
+        for (index, handed) in late {
+            self.spawn(index, move || child::live_after(*handed));
         }
         any
     }
@@ -484,4 +640,22 @@ impl Frames {
             mail.order(Order::Lead(to));
         }
     }
+}
+
+/// Has the guests of a document do what is due. `js` is that document.
+pub(crate) fn step_guests(services: &RefCell<Services>, js: &Js, now: Instant) {
+    end_guests(services, false);
+    let due = services.borrow_mut().frames.take_due(now);
+    // Their scripts may ask for anything of this document.
+    for (id, near) in due {
+        let result = near.step(js);
+        services.borrow_mut().frames.put_back(id, result);
+    }
+    end_guests(services, false);
+}
+
+/// Ends the guests whose frame is gone, or all of them.
+pub(crate) fn end_guests(services: &RefCell<Services>, all: bool) {
+    let guests = services.borrow_mut().frames.take_guests(all);
+    guests.into_iter().for_each(Near::close);
 }

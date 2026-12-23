@@ -322,7 +322,12 @@ fn far_frames_wait_and_hidden_ones_rest() {
         };
         let rate = |p: &mut Page| {
             let from = count(p);
-            std::thread::sleep(Duration::from_millis(300));
+            // Of the same origin, it lives where the page does.
+            let end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < end {
+                p.run();
+                std::thread::sleep(Duration::from_millis(2));
+            }
             count(p) - from
         };
         assert!(rate(p) > 5);
@@ -395,4 +400,72 @@ fn forms_and_referrers_of_frames() {
         p.hears("n ?q=1&go=2 /");
         assert!(!p.1.iter().any(|u| matches!(u, Update::Navigate { .. })));
     });
+}
+
+/// Frames of the same origin are documents of one engine: script reaches all of
+/// what is in them, both ways, and it shows.
+#[test]
+fn frames_of_the_same_origin_are_one_world() {
+    let a = format!(
+        "{TELL}<style>p {{ height: 50px; margin: 0 }}</style><body style='background:red'><p id=x>text</p>
+         <script>var here = 7; class Own {{}};
+         tell([parent.document.title, frameElement.id, parent.heard === undefined, parent.shared, document.defaultView === window].join());
+         parent.document.getElementById('mark').textContent = 'from inside'; parent.shared = 2;
+         function f() {{ return document.body.style.background }}</script>"
+    );
+    let top = "<title>outer</title><script>var shared = 1</script><p id=mark style='margin:0;height:20px'></p>
+        <iframe id=f name=n src=/a width=200 height=100></iframe>";
+    visit(top, vec![("/a", a)], |p, _| {
+        p.hears("outer,f,true,1,true");
+        assert_eq!(p.eval("[mark.textContent, shared, n.here, n.f()].join()"), "from inside,2,7,red");
+        assert_eq!(p.eval("[f.contentDocument === n.document, n.frameElement === f, n.document.referrer.length > 0].join()"), "true,true,true");
+        // It has styles and a layout of its own, and shows what is done to it.
+        assert_eq!(p.eval("[n.getComputedStyle(n.x).height, n.x.getBoundingClientRect().width, n.innerWidth, n.innerHeight].join()"), "50px,200,200,100");
+        p.turns(5, 90, RED);
+        p.eval("n.document.body.style.background = 'lime'; 0");
+        p.turns(5, 90, LIME);
+        p.eval("n.document.body.innerHTML = '<div style=\"height:100px;background:blue\">'; 0");
+        p.turns(5, 90, BLUE);
+        // Events that script of the page listens for in it.
+        p.eval("n.document.addEventListener('click', e => heard.push('at ' + e.clientY)); 0");
+        p.click(20.0, 60.0);
+        p.hears("at 40");
+        assert_eq!(p.eval("const e = f; e.remove(); [e.contentWindow, frames.length].join()"), ",0");
+    });
+}
+
+/// What a document was doing ends with it, whichever way the frame goes.
+#[test]
+fn nothing_goes_on_after_a_frame_has_left() {
+    let busy = "<!doctype html><script>
+        let n = 0; setInterval(() => { parent.ticks = (parent.ticks ?? 0) + 1 }, 1);
+        (function f() { parent.framed = (parent.framed ?? 0) + 1; requestAnimationFrame(f) })();
+        const again = () => fetch('/data').then(() => { parent.fetched = (parent.fetched ?? 0) + 1; again() }); again();
+        const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(1), 1)'])));
+        w.onmessage = () => { parent.worked = (parent.worked ?? 0) + 1 };
+        const channel = new BroadcastChannel('c'); channel.onmessage = () => parent.heard.push('still there');
+        parent.old = { set: (f) => setTimeout(f, 1), doc: document };
+        </script>";
+    let top = "<iframe id=f src=/busy></iframe><script>var ticks, framed, fetched, worked, old</script>";
+    let routes = vec![("/busy", busy.to_owned()), ("/data", "1".into()), ("/b", "<body>b".into())];
+    for leave in ["f.src = '/b'", "f.src = 'data:text/html,b'", "f.removeAttribute('src'); f.srcdoc = 'x'", "f.remove()", "f.contentWindow.location = '/b'"] {
+        visit(top, routes.clone(), |p, _| {
+            p.wait("work", |p| p.eval("[ticks, framed, fetched, worked].every(n => n > 2)") == "true");
+            p.eval(&format!("{leave}; 0"));
+            p.wait("the end", |p| {
+                p.eval("ticks = framed = fetched = worked = 0");
+                for _ in 0..30 {
+                    p.run();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                p.eval("ticks + framed + fetched + worked") == "0"
+            });
+            p.eval("heard.length = 0; let late = 0; try { old.set(() => late++) } catch {} new BroadcastChannel('c').postMessage(1); 0");
+            for _ in 0..30 {
+                p.run();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(p.eval("late + heard.join()"), "0", "{leave}");
+        });
+    }
 }

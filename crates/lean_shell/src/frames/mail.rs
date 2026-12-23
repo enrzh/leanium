@@ -8,6 +8,7 @@ use std::time::Instant;
 use lean_net::CancelHandle;
 use lean_style::Cursor;
 
+use super::child::Handed;
 use super::group::Group;
 use crate::options::Viewport;
 use crate::security::Embedding;
@@ -95,6 +96,8 @@ struct Box_ {
     picture: Option<Picture>,
     /// There was one, and now there is nothing to see.
     blank: bool,
+    handed: Option<Box<Handed>>,
+    near: bool,
 }
 
 /// What there is from a frame.
@@ -103,6 +106,8 @@ pub(crate) struct Parcel {
     pub news: Vec<News>,
     pub picture: Option<Picture>,
     pub blank: bool,
+    /// A document that belongs into the engine of the owner.
+    pub handed: Option<Box<Handed>>,
 }
 
 /// Between the document `owner` and one of its frames.
@@ -159,7 +164,13 @@ impl Mailbox {
 
     /// Ends the frame.
     pub fn end(&self) {
-        self.lock().ended = true;
+        let handed = {
+            let mut s = self.lock();
+            s.ended = true;
+            s.handed.take()
+        };
+        // It holds this mailbox.
+        drop(handed);
         self.cancel.cancel();
         self.request.cancel();
         self.wake.notify_all();
@@ -179,6 +190,7 @@ impl Mailbox {
             news: std::mem::take(&mut s.news),
             picture: s.picture.take(),
             blank: std::mem::take(&mut s.blank),
+            handed: s.handed.take(),
         };
         drop(s);
         if parcel.picture.is_some() {
@@ -203,8 +215,40 @@ impl Mailbox {
 
     /// Something has arrived for the frame from elsewhere.
     pub fn poke(&self) {
-        self.lock().poked = true;
+        let near = {
+            let mut s = self.lock();
+            s.poked = true;
+            s.near
+        };
         self.wake.notify_all();
+        if near {
+            self.group.ring(self.owner);
+        }
+    }
+
+    /// Whether the owner itself looks after the frame.
+    pub fn set_near(&self, on: bool) {
+        self.lock().near = on;
+    }
+
+    /// Gives a document to the owner, unless the frame has ended.
+    pub fn hand(&self, handed: Handed) {
+        if !self.is_ended() {
+            self.tell(|s| s.handed = Some(Box::new(handed)).filter(|_| !s.ended));
+        }
+    }
+
+    /// Whether there are orders, or something has arrived. For a frame that
+    /// does not [`sleep`](Self::sleep).
+    pub fn is_waiting(&self) -> bool {
+        let s = self.lock();
+        s.ended || s.poked || !s.orders.is_empty()
+    }
+
+    /// The frame looks for what there is.
+    pub fn wake_up(&self) {
+        let s = &mut *self.lock();
+        s.status.busy |= std::mem::take(&mut s.poked) || !s.orders.is_empty();
     }
 
     pub fn is_ended(&self) -> bool {

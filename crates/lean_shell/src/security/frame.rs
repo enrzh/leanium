@@ -209,10 +209,15 @@ impl Embedding {
         self.enclose(self.by.twin())
     }
 
+    /// Whether the sandbox leaves documents their origin.
+    pub fn keeps_origin(&self) -> bool {
+        !self.framing.sandbox.iter().any(|p| p.sandboxes("allow-same-origin"))
+    }
+
     fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
         let known: Vec<Policy> = self.framing.sandbox.iter().filter(|s| !page.policies.contains(s)).cloned().collect();
         page.policies.extend(known);
-        if self.framing.sandbox.iter().any(|p| p.sandboxes("allow-same-origin")) {
+        if !self.keeps_origin() {
             page.origin = Origin::opaque();
         }
         page.secure |= self.framing.secure;

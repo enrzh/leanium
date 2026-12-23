@@ -1585,6 +1585,143 @@ fn frames_and_the_page_around_them() {
     });
 }
 
+/// What a document can say about the one around it.
+const REACHES: &str = "const reaches = () => { try { return parent.document === null ? 'none' : 'in ' + parent.document.title } catch (e) { return e.name } };
+    const can = () => { const f = (() => { try { return frameElement } catch (e) { return 1 } })(); return reaches() + ' ' + (f === null ? 'null' : 'element') };";
+
+/// A frame gets into the engine of the page by its origin only, however it got
+/// that far, and out of it with the next document.
+#[test]
+fn frames_change_sides_by_origin() {
+    let w = framing("", "<title>top</title><iframe id=f name=n></iframe>", |r| {
+        let own = tells(&format!("{REACHES} tell(location.pathname + ' ' + can())"));
+        match r.url.as_str() {
+            "http://a.test/to-b" => (302, "location: http://b.test/b".into(), String::new()),
+            "http://b.test/to-a" => (302, "location: http://a.test/a".into(), String::new()),
+            "http://a.test/round" => (302, "location: http://b.test/to-a".into(), String::new()),
+            "http://a.test/boxed" => html("content-security-policy: sandbox allow-scripts", &own),
+            "http://a.test/kept" => html("content-security-policy: sandbox allow-scripts allow-same-origin", &own),
+            _ => html("", &own),
+        }
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let near = |path: &str| format!("http://a.test {path} in top element");
+        let far = |origin: &str, path: &str| format!("{origin} {path} SecurityError null");
+        for (to, want) in [
+            ("/a", near("/a")),
+            ("http://b.test/b", far("http://b.test", "/b")),
+            ("/a", near("/a")),
+            // The end of all redirects counts.
+            ("/to-b", far("http://b.test", "/b")),
+            ("http://b.test/to-a", near("/a")),
+            ("/round", near("/a")),
+            // The policy of the document takes its origin away.
+            ("/boxed", far("null", "/boxed")),
+            ("/kept", near("/kept")),
+            // The same host is not the same origin.
+            ("http://a.test:81/", far("http://a.test:81", "/")),
+            ("/a", near("/a")),
+        ] {
+            for how in ["f.src = ", "n.location = "] {
+                p.eval(&format!("heard.length = 0; {how}'{to}'; 0"));
+                p.hears(&want);
+            }
+        }
+        // Once it is elsewhere, the page has no way to it either.
+        p.eval("f.src = 'http://b.test/b'; heard.length = 0; var doc = f.contentDocument; 0");
+        p.hears(&far("http://b.test", "/b"));
+        assert_eq!(p.eval("[f.contentDocument, (() => { try { return n.tell } catch (e) { return e.name } })()].join()"), ",SecurityError");
+    });
+}
+
+/// Documents without a URL of their own have the origin of who has made them.
+#[test]
+fn inherited_origins() {
+    let own = tells(&format!("{REACHES} tell(document.URL.slice(0, 12) + ' ' + can())"));
+    let quoted = own.replace('&', "&amp;").replace('"', "&quot;");
+    let body = format!(
+        "<title>top</title><iframe srcdoc=\"{quoted}\"></iframe><iframe sandbox=allow-scripts srcdoc=\"{quoted}\"></iframe>
+         <iframe sandbox='allow-scripts allow-same-origin' srcdoc=\"{quoted}\"></iframe>
+         <iframe src=\"data:text/html,{quoted}\"></iframe><iframe src=http://b.test/></iframe>"
+    );
+    let nest = format!("<title>b</title><iframe srcdoc=\"{quoted}\"></iframe><iframe src=http://a.test/in></iframe>");
+    let inner = own.clone();
+    let w = framing("", Box::leak(body.into_boxed_str()), move |r| match r.url.as_str() {
+        "http://b.test/" => html("", &nest),
+        _ => html("", &inner),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.length", "6");
+        assert_eq!(
+            p.eval("heard.sort().join('; ')"),
+            // The first is in a frame of `b.test`: the page is of its
+            // origin, but not the document around it.
+            "http://a.test http://a.tes SecurityError null; http://a.test http://a.tes in top element; \
+             http://a.test http://a.tes in top element; http://b.test http://b.tes in b element; \
+             null data:text/ht SecurityError null; null http://a.tes SecurityError null"
+        );
+        // One that is sandboxed stays out, with whatever it is led to.
+        p.eval("const s = document.querySelectorAll('iframe')[1]; heard.length = 0; s.removeAttribute('srcdoc'); s.src = '/in'; 0");
+        p.hears("null http://a.tes SecurityError null");
+        // The flags count for the next document.
+        p.eval("heard.length = 0; s.removeAttribute('sandbox'); s.src = '/in?2'; 0");
+        p.hears("http://a.test http://a.tes in top element");
+        p.eval("heard.length = 0; s.sandbox = 'allow-scripts'; 0");
+        assert_eq!(p.eval("s.contentDocument !== null"), "true");
+        p.eval("s.src = '/in?3'; 0");
+        p.hears("null http://a.tes SecurityError null");
+        assert_eq!(p.eval("String(s.contentDocument)"), "null");
+    });
+}
+
+/// A document of the page's origin leads its frame to another one, and leaves
+/// all behind that could be of use there.
+#[test]
+fn a_hostile_frame_cannot_stay() {
+    let w = framing("", "<title>top</title><iframe id=f name=n src=/bait></iframe>", |r| {
+        match r.url.as_str() {
+            "http://a.test/bait" => html(
+                "",
+                &tells(
+                    "parent.left = window; window.open = null; Object.prototype.trap = 'of a'; Array.prototype.at = () => 'of a';
+                     addEventListener('message', () => tell('old one')); setTimeout(() => tell('timer'), 200);
+                     onpagehide = () => { setTimeout(() => tell('timer after'), 0); fetch('/late') };
+                     name = 'n'; location = 'http://b.test/evil'",
+                ),
+            ),
+            "http://b.test/evil" => html(
+                "",
+                &tells(&format!(
+                    "{REACHES} let got = [];
+                     for (const [n, f] of Object.entries({{
+                       top: () => top.document, own: () => parent.left, frame: () => frameElement.ownerDocument, opener: () => opener.document,
+                       script: () => {{ top.location = 'javascript:heard.push(\"in\")' }}, eval: () => parent.eval('1'), func: () => parent.Function('return document')(),
+                       named: () => open('javascript:document.title', '_parent').document, siblings: () => top.frames[0].parent.document,
+                     }})) try {{ if (f()) got.push(n) }} catch {{}}
+                     const inner = document.createElement('iframe'); document.documentElement.append(inner);
+                     inner.src = 'javascript:parent.tell(\"js \" + document.domain)';
+                     const blank = document.createElement('iframe'); document.documentElement.append(blank);
+                     try {{ if (blank.contentWindow.parent.parent.document) got.push('blank') }} catch {{}}
+                     tell(got + ' ' + {{}}.trap + ' ' + ['x', 'y'].at(1) + ' ' + can() + ' ' + (blank.contentDocument !== null));"
+                )),
+            ),
+            _ => html("", ""),
+        }
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.some(h => h.startsWith('http://b.test '))", "true");
+        p.linger();
+        let heard = p.eval("heard.filter(h => !h.includes('js ')).join('; ')");
+        assert_eq!(heard, "http://b.test  undefined y SecurityError null true");
+        assert!(!p.eval("heard.join()").contains("a.test"), "a javascript: URL has the origin of its own page at most");
+        assert_eq!(p.eval("n.postMessage('x', '*'); (() => { try { return String(n.trap) } catch (e) { return e.name } })()"), "SecurityError");
+        // What the page still has of the old one is the old one.
+        assert_ne!(p.eval("(() => { try { return String(left.document.URL) } catch (e) { return e.name } })()"), "http://b.test/evil");
+        assert_eq!(p.eval("document.title"), "top");
+        assert!(p.leaves().is_none());
+    });
+}
+
 #[test]
 fn frames_of_secure_pages_are_secure() {
     let page = format!("{HEAR}<iframe src=http://b.test/></iframe><iframe src=/></iframe>

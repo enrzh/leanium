@@ -189,6 +189,21 @@ impl Group {
         }
     }
 
+    /// The origin of a document, as in [`Spot`].
+    pub fn origin(&self, id: u32) -> Option<Option<String>> {
+        self.lock().members.get(&id).filter(|m| m.entered).map(|m| m.origin.clone())
+    }
+
+    /// The document that a path of indices leads to from the page.
+    pub fn at(&self, path: impl Iterator<Item = usize>) -> Option<u32> {
+        let tree = self.lock();
+        let mut id = TOP;
+        for i in path {
+            id = *tree.members.get(&id)?.children.get(i)?;
+        }
+        Some(id)
+    }
+
     pub fn name(&self, id: u32) -> String {
         self.lock().members.get(&id).map(|m| m.name.clone()).unwrap_or_default()
     }

@@ -288,7 +288,7 @@ fn allowed(page: &Url, target: &Url) -> bool {
 
 /// Stops scripts that do not return: a thread that interrupts the runtime when
 /// an armed deadline passes.
-struct Watchdog {
+pub(crate) struct Watchdog {
     shared: Arc<(Mutex<WatchState>, Condvar)>,
 }
 
@@ -300,7 +300,7 @@ struct WatchState {
 }
 
 impl Watchdog {
-    fn new(handle: InterruptHandle) -> Watchdog {
+    pub fn new(handle: InterruptHandle) -> Watchdog {
         let shared = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
         let theirs = shared.clone();
         std::thread::spawn(move || {
@@ -337,7 +337,7 @@ impl Watchdog {
         result
     }
 
-    fn arm(&self, deadline: Instant) {
+    pub fn arm(&self, deadline: Instant) {
         self.set(|s| {
             s.deadline = Some(deadline);
             s.fired = false;
@@ -346,7 +346,7 @@ impl Watchdog {
     }
 
     /// Returns whether the script was interrupted.
-    fn disarm(&self) -> bool {
+    pub fn disarm(&self) -> bool {
         self.set(|s| {
             s.deadline = None;
             s.fired
@@ -364,6 +364,8 @@ impl Drop for Watchdog {
 }
 
 pub(crate) struct ScriptOutcome {
+    /// The engine, if documents of frames still live in it.
+    pub guests: Option<Js>,
     pub document: Document,
     pub sheets: SheetSet,
     pub scoped: ScopedSheets,
@@ -455,7 +457,12 @@ enum For {
 
 struct Driver {
     js: Js,
-    windows: Windows,
+    /// The engine is that of the document around this one.
+    guest: bool,
+    /// The task of the engine after which this document was looked at.
+    seen: u64,
+    /// Scripts of the browser that run before any of the document.
+    hooks: Vec<(String, &'static str)>,
     /// The version of the document that observers of the layout know.
     observed: u64,
     clock: Clock,
@@ -464,7 +471,6 @@ struct Driver {
     /// [`Driver::send_for_pictures`] is called.
     pictures_due: Option<Duration>,
     services: Rc<RefCell<Services>>,
-    watchdog: Watchdog,
     orders: Orders,
     /// The document, until it is complete with its style sheets.
     loading: Option<Loading>,
@@ -513,6 +519,15 @@ pub(crate) struct DriverInput {
     /// The clock of the host.
     pub clock: Clock,
     pub host: Box<dyn JsHost>,
+    /// The engine of the document around it, if it has the same origin, and
+    /// scripts to run before those of the document.
+    pub guest: Option<Guest>,
+}
+
+/// A document in the engine of another one.
+pub(crate) struct Guest {
+    pub js: Js,
+    pub hook: String,
 }
 
 /// Runs the scripts of a page that is being parsed, and parses it to the end.
@@ -531,7 +546,7 @@ pub(crate) fn run_scripts(
     let host = ShellHost::new(services.clone(), clock, cx.clone(), console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let host = Box::new(host);
-    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host })?;
+    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, guest: None })?;
     d.page();
     d.finish(max_depth)
 }
@@ -557,7 +572,7 @@ pub(crate) enum Step {
 /// The engine of a document that is in others.
 fn start_framed(
     config: JsConfig,
-    windows: &mut Windows,
+    mut windows: Windows,
     init: FrameInit,
     clock: Clock,
     services: &RefCell<Services>,
@@ -568,8 +583,9 @@ fn start_framed(
         Ok(js) => js,
         Err(error) => return Err(Box::new((error.to_string(), init.document))),
     };
-    match windows.enter(&mut js, init) {
-        Ok(frame) => Ok(Js::new(js).of(frame)),
+    let entered = windows.enter(&mut js, init);
+    match entered {
+        Ok(frame) => Ok(Js::new(js, windows).of(frame)),
         Err(why) => Err(Box::new((why, Document::new()))),
     }
 }
@@ -578,7 +594,7 @@ impl Driver {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
     fn start(input: DriverInput) -> Result<Driver, Box<Failed>> {
-        let DriverInput { document, mut loading, page_url, opts, services, clock, host } = input;
+        let DriverInput { document, mut loading, page_url, opts, services, clock, host, guest } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
@@ -600,21 +616,34 @@ impl Driver {
             services.frames.stale = true;
         }
         let seat = services.borrow().frames.seat.clone();
-        let mut windows = Windows::new(seat.group, seat.me);
-        services.borrow_mut().frames.desk = windows.desk.clone();
-        let made = if seat.me == TOP {
+        let is_guest = guest.is_some();
+        let mut hooks = Vec::new();
+        let windows = || Windows::new(seat.group.clone(), seat.me);
+        let made = if let Some(Guest { js, hook }) = guest {
+            hooks.push((hook, "leanium:session"));
+            let init = FrameInit {
+                // Which the caller has compared.
+                origin: FrameOrigin::Parent,
+                sandbox: security.sandbox(),
+                name: Some(seat.name.clone()),
+                viewport: Some(config.viewport),
+                ..FrameInit::new(host, document, page_url.as_str())
+            };
+            let frame = js.page(|rt| js.windows().borrow_mut().settle(rt, seat.me, init));
+            frame.map(|f| js.of(f)).map_err(|why| Box::new((why, Document::new())))
+        } else if seat.me == TOP {
             let made = JsRuntime::new_or_return(config, host, document, page_url.as_str());
-            made.map(Js::new).map_err(|failed| Box::new((failed.0.to_string(), failed.1)))
+            made.map(|js| Js::new(js, windows())).map_err(|failed| Box::new((failed.0.to_string(), failed.1)))
         } else {
             let opaque = security.origin().is_opaque();
             let init = FrameInit {
                 origin: if opaque { FrameOrigin::Opaque } else { FrameOrigin::Url },
                 sandbox: security.sandbox(),
-                name: Some(seat.name),
+                name: Some(seat.name.clone()),
                 viewport: Some(config.viewport),
                 ..FrameInit::new(host, document, page_url.as_str())
             };
-            start_framed(config, &mut windows, init, clock, &services)
+            start_framed(config, windows(), init, clock, &services)
         };
         let js = match made {
             Ok(js) => js,
@@ -623,6 +652,11 @@ impl Driver {
                 return Err(Box::new(Failed { message, document, loading: Some(loading) }));
             }
         };
+        {
+            let frames = &mut services.borrow_mut().frames;
+            frames.desk = js.windows().borrow().desk.clone();
+            frames.host();
+        }
         if let Some(feed) = &mut services.borrow_mut().feed {
             feed.scripted = true;
             js.begin_parsing();
@@ -637,10 +671,11 @@ impl Driver {
         let streams = Streams::new(&orders.client, &orders.budget, bell, opts.workers, !clock.skips());
         let cx = loading.context().clone();
         let mut d = Driver {
-            watchdog: Watchdog::new(js.interrupt_handle()),
             observed: 0,
+            guest: is_guest,
+            seen: js.ran(),
+            hooks,
             js,
-            windows,
             clock,
             loaded: None,
             pictures_due: None,
@@ -671,11 +706,35 @@ impl Driver {
         let secret = crate::session::random_name();
         let hook = format!("{}(\"{secret}\")", without_comments(canvas::HOOK));
         d.services.borrow_mut().pictures.secret = secret;
-        d.enter(|js| js.eval(&hook, "leanium:canvas").map(drop));
+        d.hooks.insert(0, (hook, "leanium:canvas"));
+        if !is_guest {
+            d.prime();
+        }
         for map in &import_maps {
             d.enter(|js| js.set_import_map(map));
         }
         Ok(d)
+    }
+
+    /// Runs the scripts that the browser adds to a document, before any other.
+    /// They cost a context, which most documents without scripts never need.
+    fn prime(&mut self) {
+        for (source, name) in std::mem::take(&mut self.hooks) {
+            self.enter(|js| js.eval(&source, name).map(drop));
+        }
+    }
+
+    /// The same if script has looked into the document from elsewhere.
+    fn prime_if_seen(&mut self) {
+        if !self.hooks.is_empty() && self.js.has_context() {
+            self.prime();
+        }
+    }
+
+    /// Whether script of another document of the engine has run since this one
+    /// was looked at.
+    fn is_behind(&self) -> bool {
+        self.seen != self.js.ran()
     }
 
     /// Runs script under the watchdog, then sends what it asked for.
@@ -701,9 +760,9 @@ impl Driver {
         // One script that hangs must leave time for the others.
         let limit = self.left.min(most).min(self.opts.scripts.budget / 2);
         let t = Instant::now();
-        self.watchdog.arm(t + limit);
+        self.js.watchdog().arm(t + limit);
         let result = js.on(f);
-        if self.watchdog.disarm() {
+        if self.js.watchdog().disarm() {
             self.js.clear_interrupt();
         }
         if let Err(error) = result {
@@ -712,6 +771,11 @@ impl Driver {
         let spent = t.elapsed();
         self.report.script_time += spent;
         self.left = self.left.saturating_sub(spent);
+        let before = self.js.ran();
+        let now = self.js.stir();
+        if self.seen == before {
+            self.seen = now;
+        }
         self.collect();
     }
 
@@ -846,10 +910,9 @@ impl Driver {
                 self.lost_modules.insert(url.clone());
             }
             if let Answer::Letter(letter) = &answer {
-                let own = self.services.borrow().frames.own();
-                let mut windows = std::mem::replace(&mut self.windows, Windows::new(Arc::default(), TOP));
-                self.enter_page(|js| windows.deliver(js, &own, letter));
-                self.windows = windows;
+                self.sync_windows();
+                let (js, me) = (self.js.clone(), self.services.borrow().frames.seat.me);
+                self.enter_page(|rt| js.windows().borrow_mut().deliver(rt, me, letter));
                 continue;
             }
             self.enter(|js| {
@@ -981,6 +1044,7 @@ impl Driver {
                     match result {
                         Ok((text, url)) => {
                             self.report.executed += 1;
+                            self.prime();
                             self.enter(|js| js.run_script(node, &text, &url));
                             true
                         }
@@ -1005,10 +1069,15 @@ impl Driver {
 
     /// Makes the engine know the other documents of the page.
     fn sync_windows(&mut self) {
-        if self.windows.is_stale() {
-            let own = self.services.borrow().frames.own();
-            self.windows.sync(&self.js, &own);
-        }
+        // As long as their frames are still there.
+        crate::frames::end_guests(&self.services, false);
+        let (own, me) = {
+            let frames = &self.services.borrow().frames;
+            (frames.own(), frames.seat.me)
+        };
+        let windows = &mut *self.js.windows().borrow_mut();
+        windows.set_own(me, own);
+        windows.sync(&self.js);
     }
 
     /// Takes what other documents of the page have sent to this one. Returns
@@ -1031,7 +1100,7 @@ impl Driver {
     /// what its scripts want of them.
     fn mind_frames(&mut self) {
         self.follow_frames();
-        let leads = std::mem::take(&mut self.windows.desk.borrow_mut().leads);
+        let leads = std::mem::take(&mut self.services.borrow().frames.desk.borrow_mut().leads);
         for lead in leads {
             let to = crate::session::Navigation {
                 url: lead.url,
@@ -1143,6 +1212,7 @@ impl Driver {
             Source::Ready(Err(_)) => (false, None),
             Source::Module(script) => {
                 self.report.executed += 1;
+                self.prime();
                 self.enter(|js| js.run_module(&script));
                 let lost = |r: &SubresourceRequest| self.lost_modules.contains(r.url.as_str());
                 (!self.scripts[i].request.as_ref().is_some_and(lost), None)
@@ -1150,6 +1220,7 @@ impl Driver {
             Source::Waiting | Source::Done => return,
         };
         if let Some((text, mut url)) = source {
+            self.prime();
             if url.is_empty() {
                 url = self.page_url.to_string();
             }
@@ -1177,6 +1248,7 @@ impl Driver {
                 return true;
             }
             self.report.executed += 1;
+            self.prime();
             self.enter(|js| js.run_module(script));
             let loaded = !self.lost_modules.contains(url);
             self.answers.push_back(Answer::Resource(script.node, loaded));
@@ -1380,6 +1452,11 @@ impl Driver {
     /// whether nothing is left to do that is worth waiting for.
     fn turn(&mut self, frame: Option<Duration>) -> bool {
         self.mind_frames();
+        crate::frames::step_guests(&self.services, &self.js, Instant::now());
+        if self.is_behind() {
+            self.seen = self.js.ran();
+            self.collect();
+        }
         self.deliver();
         while self.receive(Duration::ZERO) {}
         self.mind_workers(Some(self.opts.scripts.budget / 2));
@@ -1442,9 +1519,9 @@ impl Driver {
     }
 
     fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed>> {
-        self.watchdog.arm(Instant::now() + Duration::from_millis(200));
+        self.js.watchdog().arm(Instant::now() + Duration::from_millis(200));
         self.js.hide_unslotted();
-        self.watchdog.disarm();
+        self.js.watchdog().disarm();
         self.drain_mutations();
         // V8 can only do it while the scripts are there.
         // They are written once the services are gone.
@@ -1457,7 +1534,6 @@ impl Driver {
         (report.code_cache_hits, report.code_cache_stored) = (code.hits, code.stored);
         report.heap_used = memory.heap_used;
         report.heap_total = memory.heap_total;
-        drop(self.watchdog);
         // Styles are needed in any case; most of the time little has changed.
         let mut up = (false, false);
         if !self.js.with_document(too_deep) {
@@ -1474,8 +1550,13 @@ impl Driver {
             let lacking = doc.has_shadow_roots() && !self.services.borrow().is_fresh(doc);
             (undefined(doc, view), if lacking { adopted_texts(doc, view) } else { AdoptedTexts::new() })
         });
-        // The host inside holds the other reference to the services.
-        drop(self.windows);
+        // Those that have not begun need the document around them.
+        crate::frames::step_guests(&self.services, &self.js, Instant::now());
+        let guests = {
+            let frames = &self.services.borrow().frames;
+            frames.unhost();
+            frames.has_guests().then(|| self.js.clone())
+        };
         let mut document = self.js.into_document();
         if max_depth > 0 {
             let root = document.root();
@@ -1495,6 +1576,7 @@ impl Driver {
         let fresh = services.is_fresh(&document);
         let boxes = std::mem::take(&mut services.boxes);
         Ok(ScriptOutcome {
+            guests,
             document,
             fresh,
             sheets: std::mem::take(&mut services.sheets),
