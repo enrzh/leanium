@@ -7,11 +7,12 @@
 //! are shared by all contexts (see `opened.rs`).
 
 use crate::glyphs::GlyphCache;
+use crate::installed;
 use crate::opened::{self, Face};
 use crate::webfont::{matching, unpack_font, FontError, FontFace, FontFaceStyle, WebFace};
 use fontique::{
-    Attributes, Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfoOverride,
-    FontInfo, FontStyle, FontWeight, FontWidth, Language, ScriptExt,
+    Attributes, Blob, Collection, FallbackKey, FamilyId, FamilyInfo, FontInfo, FontInfoOverride,
+    FontStyle, FontWeight, FontWidth, Language, ScriptExt,
 };
 use harfrust::{Buffer, ShapePlan};
 use skrifa::Font;
@@ -281,9 +282,12 @@ pub(crate) struct Stack {
 }
 
 pub(crate) struct Inner {
+    /// Fonts added with `register_font`.
     collection: Collection,
-    /// Whether the system's fonts are among them.
+    /// Whether the system's fonts are there, too.
     system: bool,
+    /// The families of the system that were used.
+    installed: HashMap<FamilyId, FamilyInfo>,
     /// Faces from `@font-face` rules. Entries stay, their data may go.
     web: Vec<WebFace>,
     /// Lowercase family names and the faces they have.
@@ -331,12 +335,12 @@ impl Default for FontContext {
 }
 
 impl FontContext {
-    /// Indexes the system fonts, with default cache limits.
+    /// A context with the fonts of the system and default cache limits.
     pub fn new() -> Self {
         Self::with_budget(FontBudget::default())
     }
 
-    /// Indexes the system fonts.
+    /// A context with the fonts of the system.
     pub fn with_budget(budget: FontBudget) -> Self {
         Self::build(budget, true)
     }
@@ -349,14 +353,9 @@ impl FontContext {
     fn build(budget: FontBudget, system_fonts: bool) -> Self {
         Self {
             inner: RefCell::new(Inner {
-                collection: match system_fonts {
-                    true => opened::collection(),
-                    false => Collection::new(CollectionOptions {
-                        shared: false,
-                        system_fonts,
-                    }),
-                },
+                collection: installed::empty(),
                 system: system_fonts,
+                installed: HashMap::new(),
                 web: Vec::new(),
                 web_families: HashMap::new(),
                 records: Vec::new(),
@@ -515,7 +514,7 @@ impl FontContext {
     pub fn family_name(&self, font: FontId) -> Option<String> {
         let inner = &mut *self.inner.borrow_mut();
         match inner.records.get(font.0 as usize)?.key.source {
-            Source::Family(family, _) => inner.collection.family_name(family).map(str::to_owned),
+            Source::Family(family, _) => Some(inner.family(family)?.name().to_owned()),
             Source::Web(i) => Some(inner.web.get(i as usize)?.face.family.clone()),
         }
     }
@@ -624,6 +623,24 @@ pub(crate) fn scaled_metrics(font: &Font, size: f32) -> FontMetrics {
 pub(crate) type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 impl Inner {
+    /// The family with a name. Added fonts hide those of the system.
+    fn family_id(&mut self, name: &str) -> Option<FamilyId> {
+        let own = self.collection.family_id(name);
+        own.or_else(|| self.system.then(|| opened::by_name(name)).flatten())
+    }
+
+    fn family(&mut self, id: FamilyId) -> Option<FamilyInfo> {
+        if let Some(known) = self.installed.get(&id) {
+            return Some(known.clone());
+        }
+        if let Some(own) = self.collection.family(id) {
+            return Some(own);
+        }
+        let info = self.system.then(|| opened::family(id)).flatten()?;
+        self.installed.insert(id, info.clone());
+        Some(info)
+    }
+
     fn clear_stacks(&mut self) {
         self.stacks = Vec::new();
         self.stack_index = HashMap::new();
@@ -642,7 +659,7 @@ impl Inner {
             match family {
                 FontFamily::Named(name) if self.push_web(name, request, &mut fonts) => {}
                 FontFamily::Named(name) => {
-                    let id = self.collection.family_id(name);
+                    let id = self.family_id(name);
                     fonts.extend(id.and_then(|f| self.face(f, request)));
                 }
                 FontFamily::Generic(g) => self.push_generic(*g, request, &mut fonts),
@@ -653,7 +670,8 @@ impl Inner {
         }
         if fonts.is_empty() {
             // No known serif font: take any family, so that text is visible.
-            let any = self.collection.family_ids().next();
+            let own = self.collection.family_ids().next();
+            let any = own.or_else(|| self.system.then(opened::any).flatten());
             fonts.extend(any.and_then(|f| self.face(f, request)));
         }
         let mut seen = Vec::with_capacity(fonts.len());
@@ -687,10 +705,13 @@ impl Inner {
             GenericFamily::Emoji => F::Emoji,
             GenericFamily::Math => F::Math,
         };
-        let mut families: Vec<FamilyId> = self.collection.generic_families(generic).collect();
+        let mut families = match self.system {
+            true => opened::generic(generic),
+            false => Vec::new(),
+        };
         if cfg!(target_os = "macos") && g == GenericFamily::Monospace {
             // What browsers and editors use there, not the thin system default.
-            families.splice(..0, self.collection.family_id("Menlo"));
+            families.splice(..0, self.family_id("Menlo"));
         }
         for f in families {
             out.extend(self.face(f, request));
@@ -750,7 +771,7 @@ impl Inner {
             },
             FontWeight::new(f32::from(request.weight.clamp(1, 1000))),
         );
-        let info = self.collection.family(family)?;
+        let info = self.family(family)?;
         let index =
             info.match_index(attributes.width, attributes.style, attributes.weight, true)?;
         let face = info.fonts().get(index)?;
@@ -817,7 +838,7 @@ impl Inner {
             return *id;
         }
         let family = match key.source {
-            Source::Family(family, index) => self.collection.family(family).map(|f| (f, index)),
+            Source::Family(family, index) => self.family(family).map(|f| (f, index)),
             Source::Web(_) => None,
         };
         let info = family.as_ref().and_then(|(f, i)| f.fonts().get(*i));
@@ -828,7 +849,7 @@ impl Inner {
     pub fn data(&mut self, id: FontId) -> Option<(FontBytes, u32, usize)> {
         Some(match self.records.get(id.0 as usize)?.key.source {
             Source::Family(family, index) => {
-                let family = self.collection.family(family)?;
+                let family = self.family(family)?;
                 let info = family.fonts().get(index)?;
                 let blob = info.load(None)?;
                 let bytes = blob.as_ref().len();
@@ -841,10 +862,10 @@ impl Inner {
 
     /// The face behind an id, opened.
     fn face_of(&mut self, id: FontId) -> Option<Arc<Face>> {
-        let key = &self.records.get(id.0 as usize)?.key;
-        if let Source::Family(family, index) = key.source {
-            let family = self.collection.family(family)?;
-            if let Some(face) = opened::open(family.fonts().get(index)?, &key.axes) {
+        if let Source::Family(family, index) = self.records.get(id.0 as usize)?.key.source {
+            let family = self.family(family)?;
+            let axes = &self.records.get(id.0 as usize)?.key.axes;
+            if let Some(face) = opened::open(family.fonts().get(index)?, axes) {
                 return Some(face);
             }
         }
@@ -884,12 +905,13 @@ impl Inner {
         if cfg!(target_os = "macos") {
             // Browsers on macOS give these three old families more room, and
             // pages are designed around the resulting line heights.
-            let name = match self.records.get(id.0 as usize).map(|r| r.key.source) {
-                Some(Source::Family(f, _)) => self.collection.family_name(f),
-                Some(Source::Web(i)) => self.web.get(i as usize).map(|w| &*w.face.family),
-                None => None,
+            let old = |name: &str| matches!(name, "Times" | "Helvetica" | "Courier");
+            let old = match self.records.get(id.0 as usize).map(|r| r.key.source) {
+                Some(Source::Family(f, _)) => self.family(f).is_some_and(|f| old(f.name())),
+                Some(Source::Web(i)) => self.web.get(i as usize).is_some_and(|w| old(&w.face.family)),
+                None => false,
             };
-            if matches!(name, Some("Times" | "Helvetica" | "Courier")) {
+            if old {
                 ascent += ((ascent + descent) * 0.15 + 0.5).floor();
             }
         }
@@ -1023,7 +1045,7 @@ impl Inner {
         self.push_script_fallbacks(&request, cluster, &mut fallback);
         self.push_generic(GenericFamily::Emoji, &request, &mut fallback);
         for name in SYMBOL_FAMILIES {
-            if let Some(f) = self.collection.family_id(name) {
+            if let Some(f) = self.family_id(name) {
                 fallback.extend(self.face(f, &request));
             }
         }

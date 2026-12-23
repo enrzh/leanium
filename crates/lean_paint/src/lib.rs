@@ -78,6 +78,7 @@ mod fonts;
 mod geometry;
 mod glyphs;
 mod images;
+mod installed;
 mod jpeg;
 mod nested;
 mod opened;
@@ -121,6 +122,7 @@ pub use images::{
     AnimationInfo, AnimationStep, DecodedImages, ImageError, ImageId, ImageMemory, ImageStore, LoopCount, Undecoded,
 };
 pub use nested::NestedList;
+pub use opened::find_fonts;
 pub use raster::{encode_png, render, render_region, RenderError};
 pub use reclaim::{FontReclaim, ImageReclaim};
 pub use scrollbar::Scrollbar;

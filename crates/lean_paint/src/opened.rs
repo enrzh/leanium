@@ -6,14 +6,13 @@
 //! read. A face stays open while a context uses it, and some more stay for the
 //! next page; [`release`] closes those.
 
-use fontique::{
-    Collection, CollectionOptions, FallbackKey, FamilyId, FontInfo, SourceCache,
-    SourceCacheOptions, SourceKind,
-};
+use crate::installed::Installed;
+use fontique::{Blob, FallbackKey, FamilyId, FamilyInfo, FontInfo, GenericFamily, SourceKind};
 use harfrust::ShapePlan;
 use skrifa::Font;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// Faces kept open at once, apart from those that contexts still use.
 const MAX_FACES: usize = 96;
@@ -75,9 +74,16 @@ struct Open {
     used: u64,
 }
 
+/// A font file.
+struct Source {
+    number: u64,
+    /// Two faces of one file map it once, and closing them really unmaps it.
+    data: Weak<Blob<u8>>,
+}
+
 struct Fonts {
-    collection: Collection,
-    sources: SourceCache,
+    installed: Installed,
+    sources: HashMap<Arc<Path>, Source>,
     faces: HashMap<FaceKey, Open>,
     clock: u64,
     /// The number of a face with its synthesised settings.
@@ -89,56 +95,93 @@ static FONTS: Mutex<Option<Fonts>> = Mutex::new(None);
 fn with<T>(f: impl FnOnce(&mut Fonts) -> T) -> T {
     let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
     f(fonts.get_or_insert_with(|| Fonts {
-        collection: Collection::new(CollectionOptions {
-            shared: false,
-            system_fonts: true,
-        }),
-        // The shared store holds weak references: two faces of one file map it
-        // once, and closing them really unmaps it.
-        sources: SourceCache::new(SourceCacheOptions { shared: true }),
+        installed: Installed::new(),
+        sources: HashMap::new(),
         faces: HashMap::new(),
         clock: 0,
         numbers: HashMap::new(),
     }))
 }
 
-/// The installed fonts. Adding others to it changes nothing for anyone else.
-pub(crate) fn collection() -> Collection {
-    with(|f| f.collection.clone())
+/// Finds out which fonts are installed, unless that is known already. It takes
+/// some milliseconds, so a program can do it on another thread while it waits
+/// for the network.
+pub fn find_fonts() {
+    with(|_| ());
+}
+
+/// The installed family with a name, whatever its case.
+pub(crate) fn by_name(name: &str) -> Option<FamilyId> {
+    with(|f| f.installed.by_name(name))
+}
+
+/// The faces of an installed family.
+pub(crate) fn family(id: FamilyId) -> Option<FamilyInfo> {
+    with(|f| f.installed.family(id))
+}
+
+/// The installed families for a generic one.
+pub(crate) fn generic(family: GenericFamily) -> Vec<FamilyId> {
+    with(|f| f.installed.generic(family))
+}
+
+/// Any installed family.
+pub(crate) fn any() -> Option<FamilyId> {
+    with(|f| f.installed.any())
 }
 
 /// Installed families with a script.
 pub(crate) fn fallbacks(key: FallbackKey) -> Vec<FamilyId> {
-    with(|f| f.collection.fallback_families(key).collect())
+    with(|f| f.installed.fallbacks(key))
 }
 
-fn key(info: &FontInfo, axes: &Axes) -> FaceKey {
-    (info.source().id().to_u64(), info.index(), axes.clone())
-}
+impl Fonts {
+    /// Names a face by its file. `None` if it is in none, and so is not one of
+    /// the system.
+    fn key(&mut self, info: &FontInfo, axes: &Axes) -> Option<FaceKey> {
+        let SourceKind::Path(path) = info.source().kind() else {
+            return None;
+        };
+        let next = self.sources.len() as u64;
+        let number = match self.sources.get(&**path) {
+            Some(s) => s.number,
+            None => {
+                let data = Weak::new();
+                self.sources.insert(path.clone(), Source { number: next, data });
+                next
+            }
+        };
+        Some((number, info.index(), axes.clone()))
+    }
 
-/// Whether the face is in a file, and so one of the system.
-fn is_installed(info: &FontInfo) -> bool {
-    matches!(info.source().kind(), SourceKind::Path(_))
+    /// The file of a face, mapped once.
+    fn data(&mut self, info: &FontInfo) -> Option<Arc<Blob<u8>>> {
+        let SourceKind::Path(path) = info.source().kind() else {
+            return None;
+        };
+        let source = self.sources.get_mut(&**path)?;
+        if let Some(data) = source.data.upgrade() {
+            return Some(data);
+        }
+        let data = Arc::new(info.load(None)?);
+        source.data = Arc::downgrade(&data);
+        Some(data)
+    }
 }
 
 /// Opens a face of the system, or finds it open. `None` if it is broken or is
 /// none of the system's.
 pub(crate) fn open(info: &FontInfo, axes: &Axes) -> Option<Arc<Face>> {
-    if !is_installed(info) {
-        return None;
-    }
-    let key = key(info, axes);
     with(|f| {
+        let key = f.key(info, axes)?;
         f.clock += 1;
         if let Some(open) = f.faces.get_mut(&key) {
             open.used = f.clock;
             return Some(open.face.clone());
         }
-        let blob = info.load(Some(&mut f.sources));
-        f.sources.prune(0, false);
-        let blob = blob?;
-        let bytes = blob.as_ref().len();
-        let data: crate::fonts::FontBytes = Arc::new(blob);
+        let data = f.data(info)?;
+        let bytes = data.len();
+        let data: crate::fonts::FontBytes = data;
         let face = Face::new(Font::new(data, info.index())?, axes, bytes);
         f.make_room(bytes);
         let used = f.clock;
@@ -162,16 +205,13 @@ pub(crate) fn number(
     skew: i8,
     next: impl FnOnce() -> u32,
 ) -> Option<u32> {
-    if !is_installed(info) {
-        return None;
-    }
-    let key = (key(info, axes), embolden, skew);
-    Some(with(|f| {
+    with(|f| {
+        let key = (f.key(info, axes)?, embolden, skew);
         if f.numbers.len() >= MAX_NUMBERS {
             f.numbers.clear();
         }
-        *f.numbers.entry(key).or_insert_with(next)
-    }))
+        Some(*f.numbers.entry(key).or_insert_with(next))
+    })
 }
 
 /// Closes the faces that no context uses. Returns the bytes of their files.
@@ -213,9 +253,8 @@ mod tests {
 
     #[test]
     fn faces_are_open_once() {
-        let mut fonts = collection();
-        let id = fonts.family_id("Helvetica").expect("installed");
-        let family = fonts.family(id).expect("installed");
+        let id = by_name("Helvetica").expect("installed");
+        let family = family(id).expect("installed");
         let info = &family.fonts()[0];
         let none = Axes::new();
         let a = open(info, &none).expect("a font");
