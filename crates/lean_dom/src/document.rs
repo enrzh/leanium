@@ -715,6 +715,8 @@ impl Document {
 
     #[inline]
     pub(crate) fn node(&self, id: NodeId) -> &Node {
+        // Otherwise there is at least the root.
+        debug_assert!(!self.nodes.is_empty(), "the document is packed");
         self.nodes.get(id.index()).unwrap_or(&DEAD)
     }
 

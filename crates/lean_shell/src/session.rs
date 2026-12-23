@@ -24,7 +24,7 @@
 //! yet. `session/bridge.js` adds them; see there.
 
 mod edit;
-mod forms;
+pub(crate) mod forms;
 mod frames;
 mod freeze;
 mod glide;
@@ -51,20 +51,20 @@ use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub use edit::{Motion, TextEdit};
+pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use lean_style::Cursor;
 
-use crate::arrive::{Ask, Incoming};
+use crate::arrive::{Ask, Incoming, Kind};
 use crate::clock::Clock;
-use crate::css::document_base;
 use crate::feed::Edits;
 use crate::engine::Js;
-use crate::frames::{end_guests, Launch, Seat};
+use crate::frames::{end_guests, Inline, Launch, Seat};
 use crate::fonts;
 use crate::canvas;
-use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
+use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
@@ -74,7 +74,7 @@ use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
 use crate::scripts::live::Live;
 use crate::scripts::loading::{Advance, Loading, Start};
-use crate::scripts::{DriverInput, Guest, Step};
+use crate::scripts::{DriverInput, Step};
 use crate::security::{
     Ahead, Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
@@ -84,8 +84,6 @@ use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
 use view::{Images, LiveHost, View};
 
-/// The script that connects a page to its session.
-const BRIDGE: &str = include_str!("session/bridge.js");
 /// Script tasks run for about this long before the page looks at its input
 /// and paints. A single task may take longer.
 const SLICE: Duration = Duration::from_millis(8);
@@ -151,7 +149,7 @@ pub struct Navigation {
     /// The URL, with its fragment.
     pub url: String,
     /// The body of a form sent with POST.
-    pub post: Option<Vec<u8>>,
+    pub post: Option<FormBody>,
     /// The page that leads there; `None` if the user asked for it. See
     /// [`LoadOptions::initiator`].
     pub initiator: Option<Initiator>,
@@ -413,7 +411,7 @@ impl Arrived {
             initiator: load.initiator.as_ref(),
             frame,
             cancel,
-            post: to.post.as_deref(),
+            post: to.post.as_ref(),
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
             cache_mode: load.cache_mode,
@@ -442,15 +440,30 @@ impl Arrived {
         })
     }
 
-    /// The document of a frame that has its text in the page (`srcdoc`).
-    pub(crate) fn inline(client: &Arc<Client>, text: &str, options: SessionOptions, frame: &Embedding) -> Arrived {
-        let security = frame.inline();
+    /// The document of a frame that is in the page.
+    pub(crate) fn inline(client: &Arc<Client>, what: Option<&Inline>, options: SessionOptions, frame: &Embedding) -> Arrived {
+        let about = |to: &str, or: &Url| Url::parse(to).unwrap_or_else(|_| or.clone());
+        let (security, incoming, charset) = match what {
+            Some(Inline::Srcdoc(text, base)) => {
+                let security = frame.inline(about("about:srcdoc", base), base.clone());
+                (security, Incoming::of(text.clone().into_bytes(), Kind::Srcdoc), Some("utf-8".to_owned()))
+            }
+            Some(Inline::Blob(url, data)) => {
+                let charset = data.mime.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset="));
+                let charset = charset.map(|c| c.trim_matches('"').to_owned());
+                let incoming = Incoming::of(data.bytes.clone(), Kind::of(&data.mime));
+                (frame.inline(url.clone(), url.clone()), incoming, charset)
+            }
+            None => {
+                let blank = about("about:blank", &frame.url());
+                (frame.inline(blank, frame.url()), Incoming::of(Vec::new(), Kind::Html), None)
+            }
+        };
         Arrived {
             url: security.url().clone(),
             security,
             status: 200,
-            // Such a document is never in quirks mode.
-            body: Some((Incoming::of(&format!("<!DOCTYPE html>{text}")), Some("utf-8".into()))),
+            body: Some((incoming, charset)),
             options,
             client: client.clone(),
             errors: Vec::new(),
@@ -607,8 +620,6 @@ enum Probe {
 struct Bridge {
     name: String,
     probe: String,
-    /// It knows that the page has frames.
-    frames: bool,
 }
 
 /// What has to be brought up to date before the next frame.
@@ -654,15 +665,6 @@ fn displayed(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
         .all(|n| styles.get(n).is_some_and(|s| s.layout.display != Display::None))
 }
 
-/// The base for relative URLs, unless the policies forbid the page to set it.
-fn allowed_base(doc: &Document, page: &Url, security: &PageSecurity) -> Url {
-    let base = document_base(doc, page);
-    if base != *page && !security.allows_base(&base) {
-        return page.clone();
-    }
-    base
-}
-
 /// Whether a document may claim to be at `to` without a load
 /// (`history.pushState`; "can have its URL rewritten" in the HTML standard).
 fn may_become(page: &Url, to: &Url) -> bool {
@@ -693,10 +695,15 @@ fn has_content(doc: &Document) -> bool {
 /// Resolves the address of a link or form: `None` for those that lead nowhere
 /// (`javascript:`, `mailto:`) or that a page must not open.
 pub fn resolve_link(page: &Url, base: &Url, href: &str) -> Option<Url> {
+    resolve_link_in(page, base, href, encoding_rs::UTF_8)
+}
+
+/// The same for a document in another encoding.
+pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'static encoding_rs::Encoding) -> Option<Url> {
     let href = href.trim();
     // Fragments of a `data:` document cannot be joined to other bases.
     let base = if page.scheme() == "data" && href.starts_with('#') { page } else { base };
-    let url = base.join(href).ok()?;
+    let url = crate::urls::join(base, href, encoding)?;
     match url.scheme() {
         "http" | "https" => Some(url),
         "file" => (page.scheme() == "file").then_some(url),
@@ -910,7 +917,8 @@ impl<'a> PageSession<'a> {
 
         let security = Arc::new(security.clone());
         let vp = opts.viewport;
-        let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(page_url.as_str());
+        let base = security.base(&Document::new());
+        let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
         let cookies = security.own_jar().or_else(|| options.script_cookies.clone());
         let third = security.is_third_party();
@@ -993,7 +1001,7 @@ impl<'a> PageSession<'a> {
             client: client.clone(),
             security,
             budget: live_budget,
-            base: Url::clone(&page_url),
+            base,
             page_url,
             url: current,
             entry: 0,
@@ -1167,7 +1175,7 @@ impl<'a> PageSession<'a> {
         }
         self.follow_security();
         self.send_assets();
-        self.base = self.engine.doc(|d| allowed_base(d, &self.page_url, &self.security));
+        self.base = self.engine.doc(|d| self.security.base(d));
         !cancel.is_cancelled()
     }
 
@@ -1221,17 +1229,22 @@ impl<'a> PageSession<'a> {
             name: random_name(),
             // Events of this kind come out of shadow trees.
             probe: format!("key{}", random_name()),
-            frames: false,
         };
-        let source = format!(
-            "{BRIDGE}(\"{}\", \"{}\", \"{}\", {})",
-            bridge.name,
-            self.view.borrow().secret,
-            bridge.probe,
-            js_string(&self.referrer)
-        );
-        let guest = around.map(|js| Guest { js: js.clone(), hook: source.clone() });
-        let input = DriverInput { document, loading, page_url: self.page_url.clone(), opts, services: services.clone(), clock, host, guest };
+        let text = |s: &str| lean_js::JsValue::String(s.to_owned());
+        let hooks = vec![("bridge", vec![text(&bridge.name), text(&self.view.borrow().secret), text(&bridge.probe)])];
+        services.borrow_mut().referrer = Some(self.referrer.clone());
+        let around_js = around.cloned();
+        let input = DriverInput {
+            document,
+            loading,
+            page_url: self.page_url.clone(),
+            opts,
+            services: services.clone(),
+            clock,
+            host,
+            around: around_js,
+            hooks,
+        };
         let mut live = match Live::new(input) {
             Ok(live) => Box::new(live),
             Err(failed) => {
@@ -1248,7 +1261,7 @@ impl<'a> PageSession<'a> {
         if !self.visible {
             live.set_activity(self.hidden_activity());
         }
-        self.bridge = (live.is_guest() || live.eval(&source).is_ok()).then_some(bridge);
+        self.bridge = Some(bridge);
         let mut before = Before::default();
         live.js().with_document(|d| before.put_tree(d, d.root()));
         self.known.extend(before.handlers.drain());
@@ -1389,7 +1402,8 @@ impl<'a> PageSession<'a> {
 
     /// The box of the first link whose text or address contains `text`, in
     /// page coordinates.
-    pub fn find_link(&self, text: &str) -> Option<Rect> {
+    pub fn find_link(&mut self, text: &str) -> Option<Rect> {
+        self.thaw();
         let links = self.engine.doc(|d| {
             let link = |&n: &NodeId| d.tag(n) == Some(a::A) && d.attr(n, a::HREF).is_some();
             let has = |&n: &NodeId| {
@@ -1612,6 +1626,7 @@ impl<'a> PageSession<'a> {
         if activity == Activity::Frozen {
             return self.freeze();
         }
+        self.thaw();
         self.frozen = false;
         if let Engine::Live(l) = &mut self.engine {
             l.set_activity(activity);
@@ -1631,7 +1646,8 @@ impl<'a> PageSession<'a> {
             MemoryPressure::Critical => lean_js::MemoryPressure::Critical,
             _ => lean_js::MemoryPressure::Moderate,
         };
-        if let Engine::Live(l) = &mut self.engine {
+        // A collection looks at the document. When it was packed there was one.
+        if let (Engine::Live(l), None) = (&mut self.engine, &self.frost.packed) {
             l.low_memory(pressure);
         }
     }
@@ -1692,7 +1708,7 @@ impl<'a> PageSession<'a> {
             }
             Engine::Still(_) => 0,
         };
-        let dom = self.engine.doc(|d| d.memory_usage().total());
+        let dom = self.engine.doc(|d| d.memory_usage().total()) + self.frost.packed.as_ref().map_or(0, |p| p.bytes());
         let v = self.view.borrow();
         let images = v.images.store.memory_usage();
         let canvases = v.images.canvases.borrow().bytes();
@@ -1786,6 +1802,9 @@ impl<'a> PageSession<'a> {
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
+        }
+        if self.frozen && !self.frost.is_asleep() {
+            self.put_aside(false);
         }
     }
 
@@ -1929,11 +1948,6 @@ impl<'a> PageSession<'a> {
         let number = |i: usize| m.args.get(i).and_then(|a| a.parse::<f64>().ok()).unwrap_or(0.0);
         let node = m.nodes.first().copied();
         match m.kind.as_str() {
-            "again" => {
-                if let Some(n) = node {
-                    self.services.borrow_mut().frames.renew(n);
-                }
-            }
             "focus" => self.focus_moved(node),
             "activate" => {
                 if let Some(n) = node {
@@ -2215,10 +2229,15 @@ impl<'a> PageSession<'a> {
         if self.is_outdated() || self.frozen {
             return;
         }
-        let services = self.services.borrow();
+        let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         let Some(styles) = &mut v.styles else { return };
+        let live = matches!(self.engine, Engine::Live(_));
         self.engine.view(|doc, view| {
+            if live && services.refresh_sheets(&v.cx, doc) {
+                // They were packed.
+                services.follow_scopes(&v.cx, doc, view, None);
+            }
             let defined = |n| view.is_some_and(|v| v.is_defined(n));
             let sheets = services.sheets(&defined);
             let cx = v.cx.clone();
@@ -2239,9 +2258,13 @@ impl<'a> PageSession<'a> {
             return;
         }
         self.keep_relevant();
-        let services = self.services.borrow();
+        let live = matches!(self.engine, Engine::Live(_));
+        let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         self.engine.view(|doc, view| {
+            if live && services.refresh_sheets(&v.cx, doc) {
+                services.follow_scopes(&v.cx, doc, view, None);
+            }
             let defined = |n| view.is_some_and(|v| v.is_defined(n));
             v.show_near(doc, services.sheets(&defined));
         });
@@ -2249,9 +2272,13 @@ impl<'a> PageSession<'a> {
 
     /// Has the box of a node made, wherever it is.
     fn reveal(&mut self, node: NodeId) {
-        let services = self.services.borrow();
+        let live = matches!(self.engine, Engine::Live(_));
+        let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         self.engine.view(|doc, view| {
+            if live && services.refresh_sheets(&v.cx, doc) {
+                services.follow_scopes(&v.cx, doc, view, None);
+            }
             let defined = |n| view.is_some_and(|v| v.is_defined(n));
             v.reveal(doc, services.sheets(&defined), node);
         });
@@ -2263,7 +2290,7 @@ impl<'a> PageSession<'a> {
     }
 
     fn refresh_now(&mut self) -> bool {
-        if self.frost.bare || !self.is_outdated() {
+        if self.frost.bare || self.frost.packed.is_some() || !self.is_outdated() {
             return false;
         }
         let started = Instant::now();
@@ -2328,7 +2355,7 @@ impl<'a> PageSession<'a> {
         let new = generation != self.seen;
         self.seen = generation;
         if new {
-            self.base = self.engine.doc(|d| allowed_base(d, &self.page_url, &self.security));
+            self.base = self.engine.doc(|d| self.security.base(d));
         }
         if self.has_scripts() {
             if let Some(current) = self.version(if possible { Probe::Fresh } else { Probe::Gather }) {
@@ -2558,6 +2585,19 @@ impl<'a> PageSession<'a> {
                 }
             });
         }
+        let mut blobs = Vec::new();
+        jobs.retain(|(asset, job)| match asset {
+            Asset::Image(url) if job.request.url.scheme() == "blob" => {
+                let known = self.security.allows_blob(&job.request.url);
+                let blob = if let (true, Engine::Live(l)) = (known, &self.engine) { l.js().blob(url) } else { None };
+                blobs.extend(blob.map(|b| (url.clone(), b.bytes)));
+                false
+            }
+            _ => true,
+        });
+        for (url, bytes) in blobs {
+            self.image_arrived(url, Ok(Body { bytes, readable: true }));
+        }
         for (asset, job) in jobs {
             let known = match &asset {
                 Asset::Font { rule, source, url } => self.assets.early.want(url, *rule, *source),
@@ -2617,29 +2657,7 @@ impl<'a> PageSession<'a> {
             any = true;
             self.assets.in_flight = self.assets.in_flight.saturating_sub(1);
             match asset {
-                Asset::Image(url) => {
-                    let v = &mut *self.view.borrow_mut();
-                    let Some(image) = result.ok().and_then(|body| images::add(&v.images.store, body).ok()) else {
-                        continue;
-                    };
-                    v.images.store.load_svg_fonts(image.id, v.fonts.get_or_insert_with(FontContext::new));
-                    let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
-                    let before = v.arrived.len();
-                    v.arrived.extend(shows);
-                    self.pending.arrived |= v.arrived.len() > before;
-                    // Styles look their pictures up when the page is laid out.
-                    let styles = v.styles.as_ref();
-                    let named = |s: &lean_style::ComputedStyle| {
-                        images::style_urls(s).any(|u| u.split('#').next() == Some(url.as_str()))
-                    };
-                    if styles.is_some_and(|s| s.styles().iter().any(|s| named(s))) {
-                        self.pending.layout = true;
-                        v.look.relayout();
-                    }
-                    v.images.by_url.insert(url, Some(image));
-                    // A layout made for a script lacks the picture.
-                    v.layout_version = None;
-                }
+                Asset::Image(url) => self.image_arrived(url, result),
                 Asset::Drawing(url) => {
                     let Ok(body) = result else { continue };
                     let v = &mut *self.view.borrow_mut();
@@ -2660,6 +2678,26 @@ impl<'a> PageSession<'a> {
             self.assets.fetcher = None;
         }
         any
+    }
+
+    fn image_arrived(&mut self, url: String, result: Result<Body, String>) {
+        let v = &mut *self.view.borrow_mut();
+        let Some(image) = result.ok().and_then(|body| images::add(&v.images.store, body).ok()) else { return };
+        v.images.store.load_svg_fonts(image.id, v.fonts.get_or_insert_with(FontContext::new));
+        let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
+        let before = v.arrived.len();
+        v.arrived.extend(shows);
+        self.pending.arrived |= v.arrived.len() > before;
+        // Styles look their pictures up when the page is laid out.
+        let styles = v.styles.as_ref();
+        let named = |s: &lean_style::ComputedStyle| images::style_urls(s).any(|u| u.split('#').next() == Some(url.as_str()));
+        if styles.is_some_and(|s| s.styles().iter().any(|s| named(s))) {
+            self.pending.layout = true;
+            v.look.relayout();
+        }
+        v.images.by_url.insert(url, Some(image));
+        // A layout made for a script lacks the picture.
+        v.layout_version = None;
     }
 
     fn font_arrived(&mut self, rule: usize, source: usize, url: String, result: Result<Vec<u8>, String>) {
@@ -2829,6 +2867,9 @@ impl<'a> PageSession<'a> {
         }
         let critical = pressure == MemoryPressure::Critical;
         let all = critical || !self.visible;
+        if step == Reliever::Layout && self.frozen && all {
+            return self.drop_layout();
+        }
         let v = &mut *self.view.borrow_mut();
         match step {
             Reliever::Fonts => v.fonts.as_ref().map_or(0, |f| {
@@ -2882,7 +2923,7 @@ impl<'a> PageSession<'a> {
     fn navigate(
         &mut self,
         to: Url,
-        post: Option<Vec<u8>>,
+        post: Option<FormBody>,
         new_tab: bool,
         replace: bool,
         referrer: Option<ReferrerPolicy>,

@@ -32,9 +32,20 @@ pub struct PageSecurity {
     pub(super) local: bool,
     /// What is around the document if it is in a frame.
     pub(super) framing: Option<Arc<Framing>>,
+    /// Set for a document that is in another one and has its URL here.
+    pub(super) inner: Option<Arc<Inner>>,
     /// `content` of the `<meta>` policies already in `policies`.
     seen_meta: Vec<String>,
     shared: Arc<Shared>,
+}
+
+/// What is different in a document that comes from the one around it.
+#[derive(Debug)]
+pub(super) struct Inner {
+    /// `document.URL`, such as `about:srcdoc`.
+    pub shown: Url,
+    /// What references are relative to without a `<base>`.
+    pub base: Option<Url>,
 }
 
 #[derive(Debug, Default)]
@@ -87,9 +98,28 @@ impl PageSecurity {
             secure: url.scheme() == "https",
             local: url.scheme() == "file",
             framing: None,
+            inner: None,
             seen_meta: Vec::new(),
             shared: Arc::default(),
         }
+    }
+
+    /// The base for relative URLs in `doc`, unless the policies forbid it to set
+    /// one.
+    pub(crate) fn base(&self, doc: &Document) -> Url {
+        let own = self.inner.as_ref().and_then(|i| i.base.as_ref()).unwrap_or(&self.url);
+        let base = crate::css::document_base(doc, own);
+        if base != *own && !self.allows_base(&base) { own.clone() } else { base }
+    }
+
+    /// `document.URL`, and what it says about references in the document.
+    pub(crate) fn shown(&self) -> (&Url, Option<&Url>) {
+        self.inner.as_ref().map_or((&self.url, None), |i| (&i.shown, i.base.as_ref()))
+    }
+
+    /// Whether the picture of a `blob:` URL may be shown.
+    pub(crate) fn allows_blob(&self, url: &Url) -> bool {
+        self.check_url(CspUse::Image, url, CspSubject::default()).is_ok()
     }
 
     /// For another document that is like this one, with notes of its own.

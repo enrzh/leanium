@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{Databases, FrameInit, NavigationKind, NavigationRequest};
+use lean_js::{Databases, FrameInit, ImageRequest, ImageState, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -383,7 +383,7 @@ impl View {
         let kind = parts.next().unwrap_or_default();
         let args: Vec<String> = parts.collect();
         let missing = match kind.as_str() {
-            "again" | "activate" | "reset" | "select" => 1,
+            "activate" | "reset" | "select" => 1,
             "submit" if args.first().is_some_and(|a| a == "1") => 2,
             "submit" => 1,
             _ => 0,
@@ -751,16 +751,34 @@ impl JsHost for LiveHost {
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
-        let v = self.view.borrow();
-        if !self.services.borrow().pictures.is_told() {
+        {
+            let v = self.view.borrow();
             let shown = v.images.by_node.get(&node);
             if let Some((image, density)) = shown.and_then(|(url, density)| Some((v.images.at(url)?, density))) {
                 let size = resolved(image, *density).size;
                 return Some((size.width.round() as u32, size.height.round() as u32));
             }
         }
-        drop(v);
         self.shell.image_size(node)
+    }
+
+    fn load_image(&mut self, dom: &DomView, request: ImageRequest) -> bool {
+        // What it shows until the page has looked at it again is old.
+        self.view.borrow_mut().images.by_node.remove(&request.element);
+        self.shell.load_image(dom, request)
+    }
+
+    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+        let known = self.shell.image_state(node);
+        known.or_else(|| self.view.borrow().images.shown(node).map(|_| ImageState::Loaded))
+    }
+
+    fn frame_source_set(&mut self, dom: &DomView, element: NodeId) {
+        self.shell.frame_source_set(dom, element);
+    }
+
+    fn referrer(&mut self) -> Option<String> {
+        self.shell.referrer()
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {

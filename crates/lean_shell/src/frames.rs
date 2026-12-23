@@ -29,6 +29,7 @@
 //! There are limits for the page as a whole: [`MAX_FRAMES`], [`MAX_DEPTH`] and
 //! [`MAX_BYTES`]. A frame beyond them stays empty.
 
+mod blank;
 mod child;
 mod group;
 mod mail;
@@ -47,7 +48,8 @@ use lean_net::Client;
 use lean_style::Url;
 
 pub(crate) use group::{Group, Letter, TOP};
-pub(crate) use mail::{Mailbox, News, Order, Picture, Status, Target};
+pub(crate) use blank::{blank, Origin as BlankOrigin};
+pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Target};
 
 use child::{Around, Birth, Leave, Near, State};
 use windows::Desk;
@@ -58,7 +60,7 @@ use crate::options::Viewport;
 use crate::engine::Js;
 use crate::script_host::{Bell, Services};
 use crate::security::{Embedding, Origin, PageSecurity, ReferrerPolicy};
-use crate::session::{Navigation, SessionOptions};
+use crate::session::{FormBody, Navigation, SessionOptions};
 use crate::shadow::below;
 
 /// Frames with a document on one page.
@@ -101,10 +103,22 @@ pub(crate) struct Place {
     pub shown: bool,
 }
 
+/// Where a link or form leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Goal {
+    Here,
+    NewTab,
+    /// Another document of the page.
+    Window(u32),
+}
+
 /// A script leads a frame, or the page, elsewhere.
 pub(crate) struct Lead {
     pub id: u32,
     pub url: String,
+    /// It is a form, which may send something.
+    pub form: bool,
+    pub post: Option<FormBody>,
 }
 
 struct Frame {
@@ -141,6 +155,9 @@ pub(crate) struct Frames {
     pub stale: bool,
     /// What script wants of other documents.
     pub desk: Rc<RefCell<Desk>>,
+    /// What the `blob:` URLs of new frames stand for, for the next
+    /// [`follow`](Self::follow).
+    pub blobs: Vec<(String, lean_js::BlobData)>,
     /// Elements whose document was loaded.
     loads: Vec<NodeId>,
     news: Vec<(NodeId, News)>,
@@ -218,6 +235,12 @@ impl Frames {
     /// Returns whether there are others.
     pub fn follow(&mut self, doc: &Document, base: &Url, page: &PageSecurity, canvases: &mut Canvases) -> bool {
         self.stale = false;
+        let changed = self.follow_known(doc, base, page, canvases);
+        self.blobs.clear();
+        changed
+    }
+
+    fn follow_known(&mut self, doc: &Document, base: &Url, page: &PageSecurity, canvases: &mut Canvases) -> bool {
         if self.launch.is_none() {
             return false;
         }
@@ -296,8 +319,23 @@ impl Frames {
         changed
     }
 
-    fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
+    pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
         Embedding::new(page, doc.attr_by_name(node, "sandbox"), &self.seat.group.jar)
+    }
+
+    /// What a `blob:` URL stands for, if the policies let the frame show it.
+    fn blob(&self, url: &Url, embedding: &Embedding) -> Option<Inline> {
+        let known = self.blobs.iter().find(|b| b.0 == url.as_str().split('#').next().unwrap_or(""))?;
+        let data = lean_js::BlobData { mime: known.1.mime.clone(), bytes: known.1.bytes.clone() };
+        embedding.admits_blob(url).then(|| Inline::Blob(url.clone(), data))
+    }
+
+    /// The `blob:` URLs that frames show which are not known yet.
+    pub fn lacking_blobs(&self, doc: &Document) -> Vec<String> {
+        let new = |n: &NodeId| self.list.iter().find(|f| f.node == *n).is_none_or(|f| f.source != source_of(doc, *n));
+        let frames = below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).filter(new);
+        let url = |n| doc.attr(n, a::SRC).map(str::trim).filter(|s| s.starts_with("blob:"));
+        frames.filter_map(url).map(|u| u.split('#').next().unwrap_or("").to_owned()).collect()
     }
 
     /// What an `<iframe>` asks for; `None` for an empty document.
@@ -306,16 +344,18 @@ impl Frames {
         if let Some(p) = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse) {
             initiator.referrer_policy = p;
         }
-        let inline = doc.attr_by_name(node, "srcdoc").map(Arc::from);
-        let url = match &inline {
-            Some(_) => page.url().clone(),
+        let embedding = self.embedding(doc, node, page);
+        let (url, inline) = match doc.attr_by_name(node, "srcdoc") {
+            Some(text) => (page.url().clone(), Some(Inline::Srcdoc(text.to_owned(), base.clone()))),
             None => {
                 let src = doc.attr(node, a::SRC).map(str::trim).filter(|s| !s.is_empty())?;
-                base.join(src).ok().filter(|u| !matches!(u.scheme(), "about" | "javascript"))?
+                let url = base.join(src).ok().filter(|u| !matches!(u.scheme(), "about" | "javascript"))?;
+                let blob = if url.scheme() == "blob" { self.blob(&url, &embedding) } else { None };
+                (url, blob)
             }
         };
         let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
-        Some(Target { to, inline, embedding: self.embedding(doc, node, page) })
+        Some(Target { to, inline: inline.map(Arc::new), embedding })
     }
 
     /// Has a frame show something, now or when it comes close.
@@ -468,6 +508,11 @@ impl Frames {
         self.list.iter().map(|f| (f.node, f.id)).collect()
     }
 
+    /// Those of them with an empty document.
+    pub fn empties(&self) -> Vec<(NodeId, u32)> {
+        self.list.iter().filter(|f| f.mail.is_none() && f.waiting.is_none()).map(|f| (f.node, f.id)).collect()
+    }
+
     pub fn nodes(&self) -> Vec<NodeId> {
         self.list.iter().map(|f| f.node).collect()
     }
@@ -500,6 +545,19 @@ impl Frames {
                     self.start(i, target);
                 }
             }
+        }
+    }
+
+    /// Which window a `target` means. A name that nobody has means this one.
+    pub fn goal(&self, name: &str) -> Goal {
+        let seat = &self.seat;
+        let window = |id: u32| if id == seat.me { Goal::Here } else { Goal::Window(id) };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "_self" => Goal::Here,
+            "_blank" => Goal::NewTab,
+            "_top" => window(TOP),
+            "_parent" => window(seat.group.around(seat.me).unwrap_or(seat.me)),
+            _ => seat.group.find(seat.me, name.trim()).map_or(Goal::Here, window),
         }
     }
 

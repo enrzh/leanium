@@ -14,11 +14,11 @@ use lean_paint::Rect;
 use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign, Url};
 
 use super::edit::{from_utf16, to_utf16};
-use super::forms::{self, TextKind};
-use super::frames::Goal;
+use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection};
-use super::{connected, displayed, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use super::{connected, displayed, resolve_link_in, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
 use crate::bars::{Bar, Bars};
+use crate::frames::Goal;
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
 use std::time::{Duration, Instant};
@@ -414,7 +414,7 @@ impl PageSession<'_> {
                 Cursor::Auto => hit.cursor,
                 other => other,
             };
-            let href = link.and_then(|l| resolve_link(&self.page_url, &self.base, doc.attr(l, a::HREF)?));
+            let href = link.and_then(|l| resolve_link_in(&self.page_url, &self.base, doc.attr(l, a::HREF)?, self.services.borrow().encoding));
             (cursor, href.map(String::from))
         })
     }
@@ -665,7 +665,8 @@ impl PageSession<'_> {
             } else {
                 d.attr(link, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse)
             };
-            let url = d.attr(link, a::HREF).and_then(|h| resolve_link(&self.page_url, &self.base, h));
+            let encoding = self.services.borrow().encoding;
+            let url = d.attr(link, a::HREF).and_then(|h| resolve_link_in(&self.page_url, &self.base, h, encoding));
             (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
         let Some(url) = url else { return };
@@ -708,10 +709,10 @@ impl PageSession<'_> {
             return;
         }
         let to = self.engine.doc(|d| {
-            let base = &self.base;
-            connected(d, form).then(|| forms::submission(d, form, by, &self.url, base)).flatten()
+            let (base, encoding) = (&self.base, self.services.borrow().encoding);
+            connected(d, form).then(|| forms::submission(d, form, by, &self.url, base, encoding)).flatten()
         });
-        if let Some((url, post, name)) = to {
+        if let Some(Submission { url, body: post, window: name }) = to {
             if self.security.allows_form_action(&url) {
                 let new_tab = match self.goal(&name) {
                     Goal::Window(id) => {
@@ -1329,6 +1330,9 @@ impl PageSession<'_> {
 
     /// Marks to draw over the page.
     pub fn overlay(&mut self) -> Overlay {
+        if self.frost.packed.is_some() {
+            return Overlay::default();
+        }
         let bars = self.bars(Instant::now());
         Overlay { bars, ..self.marks() }
     }

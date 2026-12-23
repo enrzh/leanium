@@ -1,5 +1,8 @@
 //! URL handling: command-line input, resolution, `srcset` and `sizes`.
 
+use std::borrow::Cow;
+
+use encoding_rs::{EncoderResult, Encoding, UTF_8};
 use lean_style::Url;
 
 /// Turns what the user typed into a URL: `http(s):`, `file:`, `data:` and
@@ -38,11 +41,44 @@ pub fn resolve_url(base: Option<&Url>, href: &str) -> Option<Url> {
         Some(b) => b.join(href).ok()?,
         None => Url::parse(href).ok()?,
     };
-    if !matches!(url.scheme(), "http" | "https" | "file" | "data") {
+    if !matches!(url.scheme(), "http" | "https" | "file" | "data" | "blob") {
         return None;
     }
     url.set_fragment(None);
     Some(url)
+}
+
+/// Text in another encoding; `instead` is for characters that it does not have.
+pub(crate) fn encode<'t>(text: &'t str, encoding: &'static Encoding, instead: impl Fn(char) -> String) -> Cow<'t, [u8]> {
+    if encoding == UTF_8 {
+        return Cow::Borrowed(text.as_bytes());
+    }
+    let mut encoder = encoding.new_encoder();
+    let (mut out, mut rest) = (Vec::with_capacity(text.len()), text);
+    loop {
+        out.reserve(rest.len() + 16);
+        let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+        rest = &rest[read..];
+        match result {
+            EncoderResult::InputEmpty => return Cow::Owned(out),
+            EncoderResult::OutputFull => {}
+            // It is back in ASCII then.
+            EncoderResult::Unmappable(c) => out.extend(instead(c).into_bytes()),
+        }
+    }
+}
+
+/// `base.join(href)` for a document in this encoding: the query of a link is
+/// written in it.
+pub(crate) fn join(base: &Url, href: &str, encoding: &'static Encoding) -> Option<Url> {
+    let encoding = encoding.output_encoding();
+    if encoding == UTF_8 || href.is_ascii() {
+        return base.join(href).ok();
+    }
+    fn query<'t>(text: &'t str, encoding: &'static Encoding) -> Cow<'t, [u8]> {
+        encode(text, encoding, |c| format!("%26%23{}%3B", c as u32))
+    }
+    Url::options().base_url(Some(base)).encoding_override(Some(&|text| query(text, encoding))).parse(href).ok()
 }
 
 /// What a `srcset` candidate says about its resolution.
@@ -327,5 +363,15 @@ mod tests {
         assert_eq!(slot_width("(max-width: 600px) 480px, 800px", 1000.0, &always), 480.0);
         // Unknown lengths fall back to the viewport.
         assert_eq!(slot_width("calc(100vw - 20px)", 1000.0, &never), 1000.0);
+    }
+
+    #[test]
+    fn a_query_is_written_in_the_encoding_of_the_document() {
+        let base = Url::parse("https://a.test/d/").unwrap();
+        let to = |href, encoding| String::from(join(&base, href, encoding).unwrap());
+        assert_eq!(to("ä?ä#ä", UTF_8), "https://a.test/d/%C3%A4?%C3%A4#%C3%A4");
+        assert_eq!(to("ä?ä&あ#ä", encoding_rs::WINDOWS_1252), "https://a.test/d/%C3%A4?%E4&%26%2312354%3B#%C3%A4");
+        assert_eq!(to("?あ", encoding_rs::UTF_16LE), "https://a.test/d/?%E3%81%82");
+        assert_eq!(to("?a %", encoding_rs::EUC_KR), "https://a.test/d/?a%20%");
     }
 }

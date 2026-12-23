@@ -206,7 +206,7 @@ fn external_use(doc: &Document, node: NodeId, base: &Url) -> Option<Use> {
     if link.starts_with('#') || !link.contains('#') {
         return None;
     }
-    let url = resolve_url(Some(base), link).filter(|u| u.scheme() != "data")?;
+    let url = resolve_url(Some(base), link).filter(|u| !matches!(u.scheme(), "data" | "blob"))?;
     let svg = around(doc, node).filter(|n| doc.tag(*n) == Some(a::SVG)).last()?;
     // Other origins may not be used, whatever they say.
     let mut request = SubresourceRequest::new(url, Destination::Image);
@@ -313,6 +313,34 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
     found
 }
 
+/// The pictures that the document shows from `blob:` URLs, which only the
+/// engine knows. `has` says which are at hand.
+pub(crate) fn blobs(
+    js: &crate::engine::Js,
+    styles: Option<&StyleMap>,
+    page: &PageSecurity,
+    store: &ImageStore,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<(String, LoadedImage)> {
+    let is_blob = |u: &str| u.trim_start().starts_with("blob:");
+    let mut urls: HashSet<String> = js.with_document(|doc| {
+        let own = |n| [a::SRC, a::SRCSET, a::POSTER, a::DATA].into_iter().filter_map(move |name| doc.attr(n, name));
+        let all = below(doc, doc.root()).filter(|n| doc.tag(*n) != Some(a::IFRAME)).flat_map(own).filter(|v| is_blob(v));
+        all.filter_map(|v| v.split_ascii_whitespace().next()).map(str::to_owned).collect()
+    });
+    let named = styles.into_iter().flat_map(|s| s.styles()).flat_map(|s| style_urls(s));
+    urls.extend(named.filter(|u| is_blob(u)).map(str::to_owned));
+    let find = |url: String| {
+        let url = url.split('#').next()?.trim_end_matches(',').to_owned();
+        if has(&url) || !page.allows_blob(&Url::parse(&url).ok()?) {
+            return None;
+        }
+        let image = add(store, Body { bytes: js.blob(&url)?.bytes, readable: true }).ok()?;
+        Some((url, image))
+    };
+    urls.into_iter().filter_map(find).collect()
+}
+
 /// Whether there are pictures that depend on the layout.
 pub(crate) fn has_lazy(doc: &Document) -> bool {
     below(doc, doc.root()).any(|n| {
@@ -347,7 +375,7 @@ pub(crate) fn ahead(
         }
         jobs.extend(found.styles.into_iter().map(|r| image_job(r, opts)));
     }
-    jobs.retain(|j| j.1.request.url.scheme() != "data");
+    jobs.retain(|j| !matches!(j.1.request.url.scheme(), "data" | "blob"));
     jobs
 }
 
@@ -425,6 +453,8 @@ pub(crate) fn load_images(
             jobs.push(image_job(request, opts));
         }
     }
+    // The engine knew what they are, and it is gone.
+    jobs.retain(|j| j.1.request.url.scheme() != "blob");
     let mut fonts = Vec::new();
     let mut early_fonts = Default::default();
     let mut early_images = HashSet::new();

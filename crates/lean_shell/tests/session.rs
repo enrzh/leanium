@@ -327,7 +327,7 @@ fn links_forms_and_prevention() {
             Update::Navigate { to, .. } => to.post.clone(),
             _ => None,
         });
-        assert_eq!(post.unwrap(), b"q=%C3%B6");
+        assert_eq!(post.unwrap().bytes, b"q=%C3%B6");
         p.updates.clear();
         p.eval("document.querySelector('#a').click()");
         p.eval("location.href='https://l.test/'");

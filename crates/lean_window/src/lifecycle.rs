@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | active | | |
 //! | hidden | tiles, display lists, decoded images; timers run once a second, animations not at all | the picture of the tab at once, painted again meanwhile |
-//! | frozen | also styles, layout, parsed style sheets and unused script memory; no script runs | the same, after a layout |
+//! | frozen | also parsed style sheets and unused script memory, and the document is packed; no script runs | the same |
 //! | discarded | the page; its address, history, scroll position and form values are kept | the picture, until the page is loaded again |
 //!
 //! A tab is hidden as soon as another one is shown, frozen when it was hidden
@@ -12,8 +12,9 @@
 //! after [`Options::discard_after`](crate::Options::discard_after). When memory
 //! is short, or the process holds more than
 //! [`Options::memory_budget`](crate::Options::memory_budget), the next step is
-//! taken earlier: caches go first, then the tabs that were not used for the
-//! longest time are frozen one by one, then discarded, until it is enough.
+//! taken earlier: caches go first, then tabs are frozen one by one, then
+//! discarded, until it is enough. First come those that hold much and were not
+//! used for long, by the product of both.
 //!
 //! A page that is loading or waits for the network, plays something, is about
 //! to be left, or has text in a field that the user has typed is neither
@@ -24,13 +25,16 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use lean_mem::{decompress, Codec, Compressor, PageVec};
+use lean_mem::{decompress, Charge, Codec, Compressor, MemoryAccount, MemoryKind, PageVec};
 use lean_shell::session::FormValue;
 
 use crate::tiles::{Frame, PxRect};
 
 /// Time between two looks at the memory while there is enough.
 pub(crate) const TEND: Duration = Duration::from_secs(10);
+/// The same if the system tells of pressure: only for tabs that are due to be
+/// discarded.
+pub(crate) const TEND_TOLD: Duration = Duration::from_secs(60);
 /// Time from closing a tab to looking for what it has left.
 pub(crate) const SWEEP: Duration = Duration::from_secs(3);
 /// How often that is put off at most while the page on screen is busy.
@@ -44,6 +48,60 @@ const MAX_PICTURE: usize = 2 << 20;
 /// Rows of a picture that are compressed together.
 const STRIP: usize = 64;
 
+/// The memory of a tab in the books of the process, by kind. It goes from them
+/// with the tab.
+pub(crate) struct Holding {
+    account: MemoryAccount,
+    charges: Vec<(MemoryKind, Charge)>,
+}
+
+impl Default for Holding {
+    fn default() -> Self {
+        Holding { account: MemoryAccount::new(), charges: Vec::new() }
+    }
+}
+
+impl Holding {
+    pub fn account(&self) -> &MemoryAccount {
+        &self.account
+    }
+
+    /// Takes over what the page says it holds.
+    pub fn set(&mut self, m: &crate::page::PageMemory, frozen: bool) {
+        // The document is packed then.
+        let (dom, packed) = if frozen { (0, m.dom) } else { (m.dom, 0) };
+        for (kind, bytes) in [
+            (MemoryKind::Dom, dom),
+            (MemoryKind::Frozen, packed),
+            (MemoryKind::Style, m.styles),
+            (MemoryKind::Layout, m.layout),
+            (MemoryKind::Images, m.images_encoded + m.images_decoded + m.canvases),
+            (MemoryKind::Fonts, m.fonts),
+            (MemoryKind::Script, m.script),
+            (MemoryKind::Other, m.frames),
+        ] {
+            self.charge(kind, bytes);
+        }
+    }
+
+    /// Bytes of the picture that is kept of it.
+    pub fn set_picture(&mut self, bytes: usize) {
+        self.charge(MemoryKind::Tiles, bytes);
+    }
+
+    fn charge(&mut self, kind: MemoryKind, bytes: usize) {
+        match self.charges.iter_mut().find(|c| c.0 == kind) {
+            Some((_, charge)) => charge.set(bytes),
+            None if bytes == 0 => {}
+            None => {
+                let mut charge = Charge::to(&self.account, kind);
+                charge.set(bytes);
+                self.charges.push((kind, charge));
+            }
+        }
+    }
+}
+
 /// What a tab holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TabState {
@@ -51,7 +109,7 @@ pub enum TabState {
     Active,
     /// In the background, ready to be shown.
     Hidden,
-    /// Its scripts are paused, and it has no layout.
+    /// Its scripts are paused and its document is packed.
     Frozen,
     /// It is loaded again when it is shown.
     Discarded,

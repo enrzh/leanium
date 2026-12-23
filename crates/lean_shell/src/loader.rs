@@ -11,7 +11,7 @@ use lean_style::{compute_styles_with, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::arrive::{Ask, Incoming};
 use crate::codestore::SiteCode;
-use crate::css::{document_base, load_sheets};
+use crate::css::load_sheets;
 use crate::engine::Js;
 use crate::frames::{end_guests, step_guests, Launch};
 use crate::images::load_images;
@@ -212,10 +212,7 @@ impl PageLoader {
 
         // What the page is now. Scripts can add policies, but not take any away.
         let security = services.borrow().page.security.clone();
-        let mut base_url = document_base(&document, &final_url);
-        if base_url != final_url && !security.allows_base(&base_url) {
-            base_url = final_url.clone();
-        }
+        let base_url = security.base(&document);
         let mut late_fetches = 0;
         let (styled, laid) = outcome.as_mut().map_or((None, None), |done| (done.styles.take(), done.layout.take()));
         let adopted = outcome.as_mut().map(|done| std::mem::take(&mut done.adopted)).unwrap_or_default();

@@ -8,6 +8,7 @@ use lean_net::CacheMode;
 
 use crate::security::Initiator;
 use crate::warm::Early;
+use crate::web_storage::TabStorage;
 
 /// The size of the window a page is laid out for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +81,8 @@ pub struct LoadOptions {
     /// that too, but fails if the document is not there, as for the answer to
     /// a form, which must not be sent again without asking.
     pub cache_mode: CacheMode,
+    /// The `sessionStorage` of the tab the page is in.
+    pub tab: TabStorage,
 }
 
 impl LoadOptions {
@@ -164,6 +167,7 @@ impl Default for LoadOptions {
             scripts: ScriptOptions::default(),
             initiator: None,
             cache_mode: CacheMode::Default,
+            tab: TabStorage::default(),
         }
     }
 }

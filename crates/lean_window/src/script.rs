@@ -577,6 +577,9 @@ impl Runner {
                 .uint("script", t.page.script as u64)
                 .uint("frames", t.page.frames as u64)
                 .uint("tiles", t.tiles as u64);
+            let usage = t.account.usage();
+            let kinds = usage.largest().into_iter().fold(JsonObject::new(), |o, (kind, bytes)| o.uint(kind.name(), bytes));
+            let o = o.object("by_kind", kinds);
             tabs = tabs.object(&(i + 1).to_string(), o);
         }
         let mut returns = JsonObject::new();

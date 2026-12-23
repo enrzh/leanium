@@ -12,6 +12,9 @@ use lean_paint::{DisplayList, Point, RasterAssets};
 
 use super::child::Handed;
 use super::group::Group;
+use lean_js::BlobData;
+use lean_style::Url;
+
 use crate::bars::Bar;
 use crate::options::Viewport;
 use crate::security::Embedding;
@@ -20,12 +23,21 @@ use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
 
+/// A document that is in the page.
+#[derive(Debug)]
+pub(crate) enum Inline {
+    /// The value of `srcdoc`, and what references in it are relative to.
+    Srcdoc(String, Url),
+    /// What script has made a `blob:` URL for.
+    Blob(Url, BlobData),
+}
+
 /// What a frame is to show.
 #[derive(Clone)]
 pub(crate) struct Target {
     pub to: Navigation,
-    /// The text of the document (`srcdoc`), instead of what is at the URL.
-    pub inline: Option<Arc<str>>,
+    /// The document, instead of what is at the URL.
+    pub inline: Option<Arc<Inline>>,
     pub embedding: Embedding,
 }
 

@@ -45,6 +45,7 @@ use lean_net::{registrable_domain, ClearWhat, MemoryCookieJar, Profile, ProfileE
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{aead, digest, hmac};
 
+use crate::web_storage::Area;
 
 /// Bytes on the disk for all databases below one top-level site.
 const SITE_QUOTA: u64 = 2 << 30;
@@ -58,6 +59,9 @@ const SHORT: usize = 64;
 const SMALL: u64 = 1 << 20;
 /// What an entry costs on top of its bytes, at most.
 const ENTRY: u64 = 48;
+
+/// The file with the `localStorage` of a partition. Databases end in `.db`.
+const ITEMS: &str = "items.local";
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -715,6 +719,19 @@ impl Files {
         self.dir.join(self.cipher.name(name)).with_extension("db")
     }
 
+    /// Makes the directory if it is not there.
+    fn prepare(&self) -> Result<(), StoreError> {
+        let gone = lock(&self.gate.gone);
+        let about = self.dir.join("about");
+        if !*gone && !about.exists() {
+            private_dir(&self.dir).map_err(failed)?;
+            let mut text = Vec::new();
+            self.cipher.seal(b"about", self.about.as_bytes(), &mut text)?;
+            private(&about).and_then(|mut f| f.write_all(&text)).map_err(failed)?;
+        }
+        Ok(())
+    }
+
     /// The name of the database in a file.
     fn name_of(&self, path: &Path) -> Option<String> {
         let file = File::open(path).ok()?;
@@ -743,15 +760,7 @@ impl DatabaseBackend for Files {
     }
 
     fn open(&mut self, name: &str) -> Result<Box<dyn DatabaseStore>, StoreError> {
-        let gone = lock(&self.gate.gone);
-        let about = self.dir.join("about");
-        if !*gone && !about.exists() {
-            private_dir(&self.dir).map_err(failed)?;
-            let mut text = Vec::new();
-            self.cipher.seal(b"about", self.about.as_bytes(), &mut text)?;
-            private(&about).and_then(|mut f| f.write_all(&text)).map_err(failed)?;
-        }
-        drop(gone);
+        self.prepare()?;
         let store = FileStore::open(self.path(name), name, self.cipher.clone(), self.gate.clone(), self.quota)?;
         Ok(Box::new(store))
     }
@@ -770,6 +779,37 @@ impl DatabaseBackend for Files {
     }
 }
 
+/// The `localStorage` of a partition. Most pages only look whether something is
+/// there, so nothing is made before they write.
+struct Items {
+    files: Files,
+    store: FileStore,
+}
+
+impl DatabaseStore for Items {
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.get(key)
+    }
+
+    fn scan(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        reverse: bool,
+        keys_only: bool,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.store.scan(start, end, reverse, keys_only, each)
+    }
+
+    fn commit(&mut self, changes: Vec<StoreChange>, durable: bool) -> Result<(), StoreError> {
+        if self.store.file.is_none() {
+            self.files.prepare()?;
+        }
+        self.store.commit(changes, durable)
+    }
+}
+
 /// The databases of one origin below one top-level site.
 struct Part {
     origin: String,
@@ -778,6 +818,7 @@ struct Part {
     dir: PathBuf,
     gate: Arc<Gate>,
     open: Weak<Databases>,
+    items: Weak<Area>,
 }
 
 /// The databases of a profile.
@@ -795,6 +836,7 @@ struct Parts {
     all: HashMap<String, Part>,
     /// Those in memory stay as long as the profile.
     held: HashMap<String, (String, Arc<Databases>)>,
+    items: HashMap<String, Arc<Area>>,
 }
 
 impl Storage {
@@ -827,6 +869,29 @@ impl Storage {
         open
     }
 
+    /// The `localStorage` of an origin; `site` as in [`databases`](Self::databases).
+    fn area(&self, origin: &str, site: &str) -> Arc<Area> {
+        let about = format!("{origin}\n{site}");
+        let parts = &mut *lock(&self.parts);
+        let Some((root, cipher)) = &self.files else {
+            return parts.items.entry(about).or_insert_with(|| Area::new(None)).clone();
+        };
+        self.look(parts, root, cipher);
+        if let Some(open) = parts.all.get(&about).and_then(|p| p.items.upgrade()) {
+            return open;
+        }
+        let part = part(&about, root.join(cipher.name(&about)), &parts.all);
+        let part = parts.all.entry(about.clone()).or_insert(part);
+        let (dir, gate) = (part.dir.clone(), part.gate.clone());
+        let path = dir.join(ITEMS);
+        let store = FileStore::open(path, "localStorage", cipher.clone(), gate.clone(), self.quota);
+        let files = Files { dir, about, cipher: cipher.clone(), gate, quota: self.quota };
+        // One that cannot be read is as if there were none, until the browser ends.
+        let area = Area::new(store.ok().map(|store| Box::new(Items { files, store }) as Box<dyn DatabaseStore>));
+        part.items = Arc::downgrade(&area);
+        area
+    }
+
     /// Finds the partitions on the disk, and how large they are.
     fn look(&self, parts: &mut Parts, root: &Path, cipher: &Cipher) {
         if std::mem::replace(&mut parts.known, true) {
@@ -856,6 +921,7 @@ impl Storage {
         let site = site.map(domain);
         let is_of = |origin: &str, top: &str| site.as_ref().is_none_or(|s| *s == domain(origin) || *s == domain(top));
         parts.held.retain(|about, _| !about.split_once('\n').is_some_and(|(o, t)| is_of(o, t)));
+        parts.items.retain(|about, _| !about.split_once('\n').is_some_and(|(o, t)| is_of(o, t)));
         let Some((root, cipher)) = &self.files else { return Ok(()) };
         self.look(parts, root, cipher);
         let mut done = Ok(());
@@ -895,7 +961,7 @@ fn part(about: &str, dir: PathBuf, all: &HashMap<String, Part>) -> Part {
     let top = site.split('|').next().unwrap_or_default().to_owned();
     let used = all.values().find(|p| p.top == top).map(|p| p.gate.used.clone()).unwrap_or_default();
     let gate = Gate::new(used);
-    Part { origin: origin.to_owned(), top, dir, gate, open: Weak::new() }
+    Part { origin: origin.to_owned(), top, dir, gate, open: Weak::new(), items: Weak::new() }
 }
 
 /// The registrable domain of an origin, a site or a host.
@@ -946,6 +1012,11 @@ pub fn new_key() -> Option<[u8; 32]> {
 /// The databases of an origin, for documents whose cache is that of `site`.
 pub(crate) fn of(profile: &Profile, origin: &str, site: &str) -> Arc<Databases> {
     storage(profile, None).databases(origin, site)
+}
+
+/// The `localStorage` of an origin, for documents whose cache is that of `site`.
+pub(crate) fn area(profile: &Profile, origin: &str, site: &str) -> Arc<Area> {
+    storage(profile, None).area(origin, site)
 }
 
 /// They count as [`ClearWhat::Cookies`].

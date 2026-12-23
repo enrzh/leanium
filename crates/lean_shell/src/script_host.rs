@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{Databases, FrameInit};
+use lean_js::{ImageRequest, ImageState, Databases, FrameInit};
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
@@ -19,7 +19,7 @@ use lean_js::{
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
-use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap};
+use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
@@ -28,6 +28,9 @@ use crate::codestore::SiteCode;
 use crate::computed::computed_value;
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
+use crate::web_storage::{WebStorage, Whose};
+use crate::frames::{blank, BlankOrigin, Goal, Lead};
+use crate::session::forms::{self, Submission};
 use crate::frames::{windows, Frames, Place};
 use crate::images::{body_of, font_job, Asset};
 use crate::incremental::Look;
@@ -213,6 +216,17 @@ pub(crate) struct Services {
     pub canvas_fonts: CanvasFonts,
     /// The documents in this one.
     pub frames: Frames,
+    pub web: WebStorage,
+    /// The encoding of the document.
+    pub encoding: &'static encoding_rs::Encoding,
+    /// `document.referrer`, if it is not for the engine to say.
+    pub referrer: Option<String>,
+}
+
+/// Whose storage a document sees. Those with an origin of their own have none.
+fn whose(profile: &Option<Profile>, security: &PageSecurity) -> Option<Whose> {
+    let origin = security.origin();
+    (!origin.is_opaque()).then(|| Whose { profile: profile.clone(), origin: origin.to_string(), site: security.cache_site() })
 }
 
 impl Services {
@@ -232,17 +246,59 @@ impl Services {
     /// Takes a message of the scripts that the shell adds to a page. Returns
     /// whether it is one.
     pub fn hear(&mut self, message: &str) -> bool {
-        self.pictures.hear(message)
+        let (profile, page) = (&self.profile, &self.page);
+        self.web.hear(message, || whose(profile, &page.security))
+    }
+
+    /// What an empty document in an element begins with.
+    pub fn blank_origin(
+        &self,
+        doc: &Document,
+        element: NodeId,
+        cx: &StyleContext,
+        clock: Clock,
+        budget: Duration,
+    ) -> BlankOrigin {
+        let ratio = cx.device_pixel_ratio;
+        let layout = self.boxes.layout.as_ref();
+        let size = layout.zip(self.boxes.styles.as_ref()).and_then(|(layout, styles)| {
+            let r = crate::session::content_box(layout.node_rect(element)?, styles.get(element)?);
+            Some((r.width, r.height)).filter(|s| s.0 > 0.0)
+        });
+        let given = |name: &str, or: f32| {
+            let value = doc.attr_by_name(element, name).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+            value.filter(|v| (0.0..100_000.0).contains(v)).unwrap_or(or)
+        };
+        let size = size.unwrap_or_else(|| (given("width", 300.0), given("height", 150.0)));
+        let embedding = self.frames.embedding(doc, element, &self.page.security);
+        let base = self.page.security.base(doc);
+        let shown = Url::parse("about:blank").unwrap_or_else(|_| base.clone());
+        let mut cx = StyleContext::new(size.0, size.1).with_base_url(base.as_str());
+        cx.device_pixel_ratio = ratio;
+        BlankOrigin {
+            page: ScriptContext { security: Arc::new(embedding.inline(shown, base)), cookies: None },
+            cx,
+            clock,
+            budget,
+        }
+    }
+
+    /// Whether other pages, or documents of this one, have sent something.
+    pub fn has_post(&self) -> bool {
+        self.frames.has_post() || self.web.has_news()
+    }
+
+    /// Has a page that listens to `storage` hear of what others change.
+    pub fn listen_to_storage(&mut self) {
+        let (profile, page) = (&self.profile, &self.page);
+        self.web.listen(|| whose(profile, &page.security));
     }
 
     /// Looks which frames the document has now. Returns whether there are
     /// others.
     pub fn follow_frames(&mut self, doc: &Document) -> bool {
         let security = self.page.security.clone();
-        let own = security.url();
-        let base = crate::css::document_base(doc, own);
-        let base = if security.allows_base(&base) { &base } else { own };
-        self.frames.follow(doc, base, &self.page.security, &mut self.canvases.borrow_mut())
+        self.frames.follow(doc, &security.base(doc), &security, &mut self.canvases.borrow_mut())
     }
 
     /// Tells the frames of a page that is only captured where they are.
@@ -278,6 +334,9 @@ impl Services {
             pictures: Pictures::default(),
             canvas_fonts: CanvasFonts::default(),
             frames: Frames::default(),
+            web: WebStorage::default(),
+            encoding: encoding_rs::UTF_8,
+            referrer: None,
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -899,10 +958,40 @@ impl JsHost for ShellHost {
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         let services = &mut *self.services.borrow_mut();
         let canvases = self.canvases.borrow();
-        if let Some(answer) = services.pictures.told_about(node, !canvases.is_empty()) {
-            return answer;
-        }
         services.pictures.get(node, &canvases, &services.page.security).map(|i| (i.width, i.height))
+    }
+
+    fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
+        let services = &mut *self.services.borrow_mut();
+        let (doc, node) = (view.document, request.element);
+        let url = if doc.attr(node, lean_dom::atoms::SRCSET).is_some() {
+            let base = services.page.security.base(doc);
+            let href = crate::images::pick_image_source(doc, node, &self.cx);
+            href.and_then(|h| crate::urls::resolve_url(Some(&base), &h)).map(String::from).unwrap_or_default()
+        } else {
+            request.url.clone()
+        };
+        let mut request = request;
+        if let Some(blob) = &mut request.blob {
+            // One that is forbidden is as if it were broken.
+            if !Url::parse(&url).is_ok_and(|u| services.page.security.allows_blob(&u)) {
+                blob.bytes.clear();
+            }
+        }
+        services.pictures.load(doc, request, url, &self.canvases.borrow())
+    }
+
+    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+        self.services.borrow().pictures.state(node)
+    }
+
+    fn frame_source_set(&mut self, _: &DomView, element: NodeId) {
+        self.services.borrow_mut().frames.renew(element);
+    }
+
+    fn referrer(&mut self) -> Option<String> {
+        let services = &mut *self.services.borrow_mut();
+        services.web.take_answer().or_else(|| services.referrer.clone())
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {
@@ -984,7 +1073,25 @@ impl JsHost for ShellHost {
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
         // Those of the shell show up with the next look at the document.
         self.services.borrow_mut().frames.stale = true;
-        windows::may_open(view, element).then(windows::blank)
+        let origin = || self.services.borrow().blank_origin(view.document, element, &self.cx, self.clock, self.layout_budget);
+        windows::may_open(view, element).then(|| blank(Some(origin())))
+    }
+
+    fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        let services = &*self.services.borrow();
+        let (doc, page) = (view.document, &services.page.security);
+        if page.is_sandboxed("allow-forms") {
+            return true;
+        }
+        let to = forms::submission(doc, form, submitter, page.url(), &page.base(doc), services.encoding);
+        let Some(Submission { url, body, window }) = to else { return true };
+        // The page itself stays where it is.
+        let Goal::Window(id) = services.frames.goal(&window) else { return false };
+        if page.allows_form_action(&url) {
+            let lead = Lead { id, url: url.into(), form: true, post: body };
+            services.frames.desk.borrow_mut().leads.push(lead);
+        }
+        true
     }
 
     fn match_media(&mut self, query: &str) -> bool {

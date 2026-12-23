@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
-    JsRuntime, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
+    JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
 use lean_net::Client;
@@ -48,6 +48,7 @@ use crate::security::{
 #[path = "loading.rs"]
 pub(crate) mod loading;
 
+use crate::web_storage::{News, WebStorage};
 use crate::shadow::{adopted_texts, undefined, AdoptedTexts, ScopeCounts};
 use loading::{Loading, Orders};
 
@@ -443,6 +444,9 @@ enum Answer {
     Picture(NodeId, bool),
     /// The document of an `<iframe>` was loaded.
     Frame(NodeId),
+    /// Another page has changed `localStorage`; the secret of the script that
+    /// is told, and what.
+    Stored(String, News),
     /// What brings a message from another frame to its listeners.
     Letter(Letter),
 }
@@ -462,7 +466,7 @@ struct Driver {
     /// The task of the engine after which this document was looked at.
     seen: u64,
     /// Scripts of the browser that run before any of the document.
-    hooks: Vec<(String, &'static str)>,
+    hooks: Vec<Hook>,
     /// The version of the document that observers of the layout know.
     observed: u64,
     clock: Clock,
@@ -509,6 +513,9 @@ struct Driver {
     mutations: Mutations,
 }
 
+/// A function of `bootstrap.list` in `lean_js`, and its arguments.
+pub(crate) type Hook = (&'static str, Vec<JsValue>);
+
 /// What a [`Driver`] is made from.
 pub(crate) struct DriverInput {
     pub document: Document,
@@ -519,15 +526,10 @@ pub(crate) struct DriverInput {
     /// The clock of the host.
     pub clock: Clock,
     pub host: Box<dyn JsHost>,
-    /// The engine of the document around it, if it has the same origin, and
-    /// scripts to run before those of the document.
-    pub guest: Option<Guest>,
-}
-
-/// A document in the engine of another one.
-pub(crate) struct Guest {
-    pub js: Js,
-    pub hook: String,
+    /// The engine of the document around it, if it has the same origin.
+    pub around: Option<Js>,
+    /// What runs before the scripts of the document.
+    pub hooks: Vec<Hook>,
 }
 
 /// Runs the scripts of a page that is being parsed, and parses it to the end.
@@ -546,7 +548,7 @@ pub(crate) fn run_scripts(
     let host = ShellHost::new(services.clone(), clock, cx.clone(), console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let host = Box::new(host);
-    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, guest: None })?;
+    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, around: None, hooks: Vec::new() })?;
     d.page();
     d.finish(max_depth)
 }
@@ -594,7 +596,7 @@ impl Driver {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
     fn start(input: DriverInput) -> Result<Driver, Box<Failed>> {
-        let DriverInput { document, mut loading, page_url, opts, services, clock, host, guest } = input;
+        let DriverInput { document, mut loading, page_url, opts, services, clock, host, around, mut hooks } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
@@ -616,18 +618,21 @@ impl Driver {
             services.frames.stale = true;
         }
         let seat = services.borrow().frames.seat.clone();
-        let is_guest = guest.is_some();
-        let mut hooks = Vec::new();
+        let is_guest = around.is_some();
+        let (shown, base) = security.shown();
+        let base_url = base.map(|b| b.to_string());
+        // As a document in another one has the origin of that.
+        let inner = base_url.is_some();
         let windows = || Windows::new(seat.group.clone(), seat.me);
-        let made = if let Some(Guest { js, hook }) = guest {
-            hooks.push((hook, "leanium:session"));
+        let made = if let Some(js) = around {
             let init = FrameInit {
                 // Which the caller has compared.
                 origin: FrameOrigin::Parent,
                 sandbox: security.sandbox(),
                 name: Some(seat.name.clone()),
                 viewport: Some(config.viewport),
-                ..FrameInit::new(host, document, page_url.as_str())
+                base_url,
+                ..FrameInit::new(host, document, shown.as_str())
             };
             let frame = js.page(|rt| js.windows().borrow_mut().settle(rt, seat.me, init));
             frame.map(|f| js.of(f)).map_err(|why| Box::new((why, Document::new())))
@@ -637,11 +642,16 @@ impl Driver {
         } else {
             let opaque = security.origin().is_opaque();
             let init = FrameInit {
-                origin: if opaque { FrameOrigin::Opaque } else { FrameOrigin::Url },
+                origin: match opaque {
+                    true => FrameOrigin::Opaque,
+                    false if inner => FrameOrigin::Parent,
+                    false => FrameOrigin::Url,
+                },
                 sandbox: security.sandbox(),
                 name: Some(seat.name.clone()),
                 viewport: Some(config.viewport),
-                ..FrameInit::new(host, document, page_url.as_str())
+                base_url,
+                ..FrameInit::new(host, document, shown.as_str())
             };
             start_framed(config, windows(), init, clock, &services)
         };
@@ -674,7 +684,7 @@ impl Driver {
             observed: 0,
             guest: is_guest,
             seen: js.ran(),
-            hooks,
+            hooks: Vec::new(),
             js,
             clock,
             loaded: None,
@@ -703,10 +713,14 @@ impl Driver {
             report: ScriptReport::default(),
             mutations: Mutations::default(),
         };
-        let secret = crate::session::random_name();
-        let hook = format!("{}(\"{secret}\")", without_comments(canvas::HOOK));
-        d.services.borrow_mut().pictures.secret = secret;
-        d.hooks.insert(0, (hook, "leanium:canvas"));
+        {
+            let secret = crate::session::random_name();
+            let services = &mut *d.services.borrow_mut();
+            let bell = services.bell.clone();
+            services.web = WebStorage::new(secret.clone(), d.js.number(), bell, d.opts.tab.clone());
+            hooks.push(("web_storage", vec![JsValue::String(secret)]));
+        }
+        d.hooks = hooks;
         if !is_guest {
             d.prime();
         }
@@ -719,8 +733,8 @@ impl Driver {
     /// Runs the scripts that the browser adds to a document, before any other.
     /// They cost a context, which most documents without scripts never need.
     fn prime(&mut self) {
-        for (source, name) in std::mem::take(&mut self.hooks) {
-            self.enter(|js| js.eval(&source, name).map(drop));
+        for (name, args) in std::mem::take(&mut self.hooks) {
+            self.enter(|js| js.bootstrap(name, &args).map(drop));
         }
     }
 
@@ -806,6 +820,9 @@ impl Driver {
     /// Sends the requests that scripts have made.
     fn collect(&mut self) {
         self.follow_policies();
+        if !self.services.borrow().web.listens() && self.js.listening("storage") != Listening::No {
+            self.services.borrow_mut().listen_to_storage();
+        }
         for request in self.js.take_resource_requests() {
             let url = Url::parse(&request.url).ok().filter(|u| allowed(&self.page_url, u));
             if request.kind == lean_js::ResourceKind::Module {
@@ -936,10 +953,13 @@ impl Driver {
                     Answer::Data(id, data) => drop(js.response_data(id, data)),
                     Answer::End(id, result) => js.end_response(id, result),
                     Answer::Worker(id, result) => js.complete_worker_script(id, result),
-                    Answer::Picture(node, loaded) => {
-                        js.dispatch_event(node, if loaded { "load" } else { "error" }, false);
-                    }
+                    Answer::Picture(node, loaded) => js.image_done(node, loaded),
                     Answer::Frame(node) => drop(js.dispatch_event(node, "load", false)),
+                    Answer::Stored(secret, news) => {
+                        let mut args = vec![JsValue::String(secret), JsValue::Number(news.index as f64)];
+                        args.extend(news.change.map(JsValue::String));
+                        js.bootstrap("web_storage", &args)?;
+                    }
                     Answer::Letter(_) => {}
                 }
                 Ok(())
@@ -969,7 +989,7 @@ impl Driver {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
-        if self.read_streams() | self.read_sockets() | self.read_frames() {
+        if self.read_streams() | self.read_sockets() | self.read_frames() | self.read_storage() {
             self.received += 1;
             return true;
         }
@@ -1074,8 +1094,7 @@ impl Driver {
     /// Looks which frames the document has now.
     fn follow_frames(&mut self) {
         if self.services.borrow().frames.stale {
-            let services = &self.services;
-            self.js.with_document(|doc| services.borrow_mut().follow_frames(doc));
+            follow_frames(&self.js, &self.services);
         }
         self.sync_windows();
     }
@@ -1089,6 +1108,14 @@ impl Driver {
             (frames.own(), frames.seat.me)
         };
         let windows = &mut *self.js.windows().borrow_mut();
+        if windows.is_stale() || !own.is_empty() {
+            let services = self.services.borrow();
+            let new: Vec<_> = services.frames.empties().into_iter().filter(|e| !windows.knows(e.1)).collect();
+            let budget = self.opts.scripts.budget / 3;
+            let origin = |(node, id)| (id, self.js.with_document(|doc| services.blank_origin(doc, node, &self.cx, self.clock, budget)));
+            let blanks: std::collections::BTreeMap<_, _> = new.into_iter().map(origin).collect();
+            windows.desk.borrow_mut().blanks = blanks;
+        }
         windows.set_own(me, own);
         windows.sync(&self.js);
     }
@@ -1109,6 +1136,18 @@ impl Driver {
         true
     }
 
+    /// Takes what other pages have changed in `localStorage`. Returns whether
+    /// there was anything.
+    fn read_storage(&mut self) -> bool {
+        let services = self.services.borrow();
+        if !services.web.has_news() {
+            return false;
+        }
+        let secret = services.web.secret();
+        self.answers.extend(services.web.news().into_iter().map(|n| Answer::Stored(secret.to_owned(), n)));
+        true
+    }
+
     /// For a page that is only captured: says how large its frames are, and does
     /// what its scripts want of them.
     fn mind_frames(&mut self) {
@@ -1117,7 +1156,8 @@ impl Driver {
         for lead in leads {
             let to = crate::session::Navigation {
                 url: lead.url,
-                initiator: Some(self.security.as_initiator()),
+                initiator: Some(if lead.form { self.security.as_form_initiator() } else { self.security.as_initiator() }),
+                post: lead.post,
                 ..Default::default()
             };
             let services = &mut *self.services.borrow_mut();
@@ -1162,6 +1202,8 @@ impl Driver {
 
     /// Sends for the pictures that script wants to draw.
     fn send_for_drawn(&mut self) {
+        let ready = self.services.borrow_mut().pictures.take_ready();
+        self.answers.extend(ready.into_iter().map(|(node, loaded)| Answer::Picture(node, loaded)));
         let wanted = self.services.borrow_mut().pictures.take_wanted();
         for (node, url) in wanted {
             let request = Url::parse(&url).ok().filter(|u| allowed(&self.page_url, u)).filter(|_| self.opts.load_images);
@@ -1566,6 +1608,13 @@ impl Driver {
             let lacking = doc.has_shadow_roots() && !self.services.borrow().is_fresh(doc);
             (undefined(doc, view), if lacking { adopted_texts(doc, view) } else { AdoptedTexts::new() })
         });
+        {
+            let services = &mut *self.services.borrow_mut();
+            let store = services.canvases.borrow().images.clone();
+            let known = &services.pictures.by_url;
+            let found = images::blobs(&self.js, services.boxes.styles.as_ref(), &services.page.security, &store, &|u| known.contains_key(u));
+            services.pictures.by_url.extend(found);
+        }
         // Those that have not begun need the document around them.
         crate::frames::step_guests(&self.services, &self.js, Instant::now());
         let guests = {
@@ -1611,10 +1660,12 @@ impl Driver {
         })
     }
 }
-/// A script of ours without comments that have lines of their own, and without
-/// indentation: the engine reads it again for every document.
-pub(crate) fn without_comments(source: &str) -> String {
-    let lines = source.lines().map(str::trim_start).filter(|l| !l.is_empty() && !l.starts_with("//"));
-    lines.fold(String::with_capacity(source.len()), |all, line| all + line + "\n").trim_end().to_owned()
+/// Looks which frames the document of an engine has now.
+pub(crate) fn follow_frames(js: &Js, services: &RefCell<Services>) {
+    // What they stand for is with the engine.
+    let lacking = js.with_document(|doc| services.borrow().frames.lacking_blobs(doc));
+    let blobs = lacking.into_iter().filter_map(|url| js.blob(&url).map(|b| (url, b))).collect();
+    services.borrow_mut().frames.blobs = blobs;
+    js.with_document(|doc| services.borrow_mut().follow_frames(doc));
 }
 

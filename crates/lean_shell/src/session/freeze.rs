@@ -2,14 +2,21 @@
 //! it, and what is kept of a page that is dropped altogether.
 //!
 //! A frozen page keeps its document and its scripts, with everything they
-//! refer to. Styles, boxes and style sheets are dropped, as they can be made
-//! again from the document and the texts of the sheets, which are compressed.
-//! That happens when the page is shown again.
+//! refer to; the document is packed. Style sheets are dropped, as they can be
+//! made again from their texts, which are compressed. Styles and boxes stay if
+//! they are up to date, so that the page can be painted at once when it is
+//! shown again. If memory is short they go too, and are made again then.
+//!
+//! Nothing may read a packed document. Everything that a session is asked for
+//! either does without it or unpacks it first, and no script runs. In debug
+//! builds a read is an error. A document whose engine others share, as those of
+//! frames do, stays as it is: a collection of one looks at all.
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_sys::FrozenArenas;
 
 use super::forms::{self, TextKind};
-use super::{above, below, Before, Engine, PageSession, Update};
+use super::{above, below, Before, Engine, PageSession, Probe, Update};
 
 /// Why a page must not be frozen or dropped now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +56,16 @@ enum ControlState {
 pub(super) struct Frost {
     /// Styles and layout are gone, and nothing makes new ones.
     pub(super) bare: bool,
+    /// The contents of the document, if it is packed.
+    pub(super) packed: Option<FrozenArenas>,
+    /// Something has to follow when the page goes on.
+    asleep: bool,
+}
+
+impl Frost {
+    pub(super) fn is_asleep(&self) -> bool {
+        self.asleep
+    }
 }
 
 /// Something that is asked of the scripts: whether anything plays.
@@ -94,6 +111,10 @@ impl PageSession<'_> {
         if self.updates.iter().any(|u| matches!(u, Update::Navigate { .. } | Update::Reload(_))) {
             return Some(Hold::Leaving);
         }
+        if self.frost.packed.is_some() {
+            // What was typed or plays would have kept it from that.
+            return None;
+        }
         if self.services.borrow().frames.is_held() {
             return Some(Hold::Edited);
         }
@@ -134,40 +155,100 @@ impl PageSession<'_> {
             return;
         }
         self.services.borrow().frames.freeze();
-        self.drop_caches();
-        self.strip();
         self.view.borrow().images.canvases.borrow_mut().trim();
         if let Engine::Live(l) = &mut self.engine {
             l.set_activity(lean_js::Activity::Frozen);
+        }
+        self.frozen = true;
+        self.put_aside(true);
+    }
+
+    /// The part of [`freeze`](Self::freeze) that comes again when something was
+    /// asked of the frozen page. `first` collects what scripts have left.
+    pub(super) fn put_aside(&mut self, first: bool) {
+        self.drop_caches();
+        let current = !self.is_outdated() && !self.frost.bare && {
+            let v = self.view.borrow();
+            v.layout.is_some() && v.styles.is_some()
+        };
+        if current {
+            self.pack_sheets();
+        } else {
+            self.strip();
+        }
+        self.frost.asleep = true;
+        if let (Engine::Live(l), true) = (&mut self.engine, first) {
             l.low_memory(lean_js::MemoryPressure::Critical);
         }
         self.engine.edit(|doc| doc.shrink_to_fit());
-        self.frozen = true;
+        if !self.is_framed() && !self.services.borrow().frames.has_guests() {
+            self.pack();
+        }
     }
 
-    /// Drops styles and boxes, and the style sheets if there are texts to make
-    /// them from again.
+    fn pack(&mut self) {
+        self.frost.packed = Some(self.engine.edit(|doc| FrozenArenas::freeze(doc)));
+    }
+
+    /// Makes the document readable again.
+    pub(super) fn unpack(&mut self) -> bool {
+        let Some(packed) = self.frost.packed.take() else { return false };
+        let result = self.engine.edit(|doc| packed.thaw(doc));
+        // Only broken memory can cause an error; the page is empty then.
+        debug_assert!(result.is_ok());
+        if result.is_err() {
+            self.engine.edit(|doc| *doc = Document::new());
+            self.updates.push(Update::Reload(self.security.space()));
+        }
+        true
+    }
+
+    /// Drops the style sheets if there are texts to make them from again.
+    fn pack_sheets(&mut self) {
+        if let Engine::Live(_) = self.engine {
+            self.services.borrow_mut().pack_sheets();
+            let v = &mut *self.view.borrow_mut();
+            (v.style_version, v.layout_version) = (None, None);
+            v.index.take();
+            self.before = self.before.is_some().then(Before::default);
+        }
+    }
+
+    /// Drops styles and boxes of a frozen page. Returns the bytes freed.
+    pub(super) fn drop_layout(&mut self) -> usize {
+        if self.frost.bare {
+            return 0;
+        }
+        let bytes = {
+            let v = self.view.borrow();
+            v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + v.layout.as_ref().map_or(0, |l| l.memory_usage())
+        };
+        self.strip();
+        bytes
+    }
+
+    /// Drops styles and boxes too.
     fn strip(&mut self) {
         {
             let v = &mut *self.view.borrow_mut();
             (v.styles, v.layout, v.old) = (None, None, None);
-            (v.style_version, v.layout_version) = (None, None);
-            v.index.take();
         }
-        if let Engine::Live(_) = self.engine {
-            self.services.borrow_mut().pack_sheets();
-            self.before = self.before.is_some().then(Before::default);
-        }
+        self.pack_sheets();
         self.frost.bare = true;
         self.pending.all = true;
         self.pending.layout = true;
     }
 
-    /// Takes back what a frozen page has put aside. Styles and boxes follow
-    /// with the next [`refresh`](Self::refresh).
+    /// Takes back what a frozen page has put aside. Styles and boxes that are
+    /// gone follow with the next [`refresh`](Self::refresh).
     pub(super) fn thaw(&mut self) {
-        if !std::mem::take(&mut self.frost.bare) {
+        if !std::mem::take(&mut self.frost.asleep) {
             return;
+        }
+        self.unpack();
+        if !std::mem::take(&mut self.frost.bare) {
+            // The same as before, by another number.
+            self.version(Probe::Edited);
         }
         if let Some(before) = &mut self.before {
             self.engine.doc(|d| before.put_tree(d, d.root()));
@@ -176,8 +257,9 @@ impl PageSession<'_> {
 
     /// The controls that the user has changed, for a page that is dropped and
     /// loaded again later. Passwords are not among them.
-    pub fn form_values(&self) -> Vec<FormValue> {
-        self.engine.doc(|doc| {
+    pub fn form_values(&mut self) -> Vec<FormValue> {
+        let packed = self.unpack();
+        let values = self.engine.doc(|doc| {
             let changed = |node: &NodeId| {
                 self.defaults.iter().any(|(n, _)| {
                     n == node || doc.is_alive(*n) && above(doc, *n).any(|a| a == *node)
@@ -187,12 +269,17 @@ impl PageSession<'_> {
             all.filter(|(_, n)| changed(n))
                 .filter_map(|(index, n)| Some(FormValue { index, name: name_of(doc, n), state: state_of(doc, n)? }))
                 .collect()
-        })
+        });
+        if packed {
+            self.pack();
+        }
+        values
     }
 
     /// Fills in controls as they were. Returns those that are not there, as a
     /// script may still make them.
     pub fn restore_form(&mut self, values: Vec<FormValue>) -> Vec<FormValue> {
+        self.thaw();
         let mut missing = Vec::new();
         for v in values {
             let node = self.engine.doc(|doc| {

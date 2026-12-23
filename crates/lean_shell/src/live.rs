@@ -92,11 +92,6 @@ impl Live {
         &self.d.js
     }
 
-    /// Whether the document is in the engine of another one.
-    pub fn is_guest(&self) -> bool {
-        self.d.guest
-    }
-
     /// Whether the scripts of the browser are in the document. As long as they
     /// are not, no script knows of it.
     pub fn is_primed(&self) -> bool {
@@ -258,7 +253,7 @@ impl Live {
 
     /// Goes on with the document and what is on its way for it.
     fn advance(&mut self, slice: Duration, now: Instant) {
-        if self.d.is_expecting() || !self.d.answers.is_empty() || self.d.services.borrow().frames.has_post() {
+        if self.d.is_expecting() || !self.d.answers.is_empty() || self.d.services.borrow().has_post() {
             self.renew();
             self.d.deliver();
             let end = now + slice;

@@ -1654,11 +1654,11 @@ fn inherited_origins() {
         p.until("heard.length", "6");
         assert_eq!(
             p.eval("heard.sort().join('; ')"),
-            // The first is in a frame of `b.test`: the page is of its
+            // The third is in a frame of `b.test`: the page is of its
             // origin, but not the document around it.
-            "http://a.test http://a.tes SecurityError null; http://a.test http://a.tes in top element; \
-             http://a.test http://a.tes in top element; http://b.test http://b.tes in b element; \
-             null data:text/ht SecurityError null; null http://a.tes SecurityError null"
+            "http://a.test about:srcdoc in top element; http://a.test about:srcdoc in top element; \
+             http://a.test http://a.tes SecurityError null; http://b.test about:srcdoc in b element; \
+             null about:srcdoc SecurityError null; null data:text/ht SecurityError null"
         );
         // One that is sandboxed stays out, with whatever it is led to.
         p.eval("const s = document.querySelectorAll('iframe')[1]; heard.length = 0; s.removeAttribute('srcdoc'); s.src = '/in'; 0");

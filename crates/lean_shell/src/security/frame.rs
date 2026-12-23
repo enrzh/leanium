@@ -18,7 +18,7 @@ use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
 use super::origin::{is_trustworthy, Origin};
-use super::page::{short, PageSecurity};
+use super::page::{short, Inner, PageSecurity};
 
 /// A document around another one.
 #[derive(Clone, Debug)]
@@ -60,6 +60,11 @@ pub(crate) struct Embedding {
 }
 
 impl Embedding {
+    /// The URL of the document around the frame.
+    pub fn url(&self) -> Url {
+        self.by.url.clone()
+    }
+
     /// `document.referrer` of a frame with `srcdoc`.
     pub fn referrer(&self) -> String {
         self.by.referrer_policy().referer(&self.by.url, &self.by.url).unwrap_or_default()
@@ -203,10 +208,19 @@ impl Embedding {
         self.enclose(PageSecurity::new(url, headers, space))
     }
 
-    /// A document whose text is in the page (`srcdoc`): it is of the same
-    /// origin and under the same policies, apart from the sandbox.
-    pub fn inline(&self) -> PageSecurity {
-        self.enclose(self.by.twin())
+    /// A document that is in the page: it is of the same origin and under the
+    /// same policies, apart from the sandbox. `shown` is its URL, `base` what
+    /// references in it are relative to.
+    pub fn inline(&self, shown: Url, base: Url) -> PageSecurity {
+        let mut page = self.by.twin();
+        page.inner = Some(Arc::new(Inner { shown, base: Some(base) }));
+        self.enclose(page)
+    }
+
+    /// Whether the policies let the frame show a `blob:` URL.
+    pub fn admits_blob(&self, url: &Url) -> bool {
+        let answer = self.by.check_url(CspUse::Frame, url, CspSubject::default());
+        answer.inspect_err(|why| self.by.warn(format!("a frame with {}: {why}", short(url.as_str())))).is_ok()
     }
 
     /// Whether the sandbox leaves documents their origin.
@@ -394,7 +408,7 @@ mod tests {
         assert!(some.allows_scripts() && !some.origin().is_opaque());
         let inner = frame(&frame(&outer, Some("allow-scripts")), None);
         assert!(inner.origin().is_opaque() && inner.is_sandboxed("allow-popups") && inner.allows_scripts());
-        let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin"), &jar).inline();
+        let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin"), &jar).inline(url("about:srcdoc"), url("https://a.test/"));
         assert!(!doc.allows_embedded_images() && !doc.allows_scripts() && !doc.origin().is_opaque());
     }
 

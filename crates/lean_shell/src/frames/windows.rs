@@ -4,7 +4,7 @@
 //! that: `parent`, `top`, `frames`, `closed`, names, and who may touch what. A
 //! document that another engine has is in the tree as well, as an empty one
 //! with the origin of the real one: a stand-in. What script posts to it is
-//! passed on ([`HOOK`]), and so is where it is led.
+//! passed on (`frames.js`), and so is where it is led.
 //!
 //! In the engine of a frame, the page at the top is a stand-in too. The frame
 //! is in it, or in the one of the document around it.
@@ -29,14 +29,13 @@ use lean_js::{
     DomView, FrameId, FrameInit, FrameOrigin, JsError, JsHost, JsRuntime, LogLevel, NavigationRequest, Waker,
 };
 
+use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
 use super::Lead;
 use crate::clock::Clock;
 use crate::engine::Js;
 use crate::session::{decode, js_string, random_name};
 
-/// Runs in the stand-ins.
-const HOOK: &str = include_str!("../frames.js");
 /// Empty frames that are made before script asks for them. They show in
 /// `window.length`.
 const MAX_EMPTY: usize = 64;
@@ -44,11 +43,13 @@ const MAX_EMPTY: usize = 64;
 /// What the stand-ins of an engine have to say.
 #[derive(Default)]
 pub(crate) struct Desk {
-    /// Starts the messages of [`HOOK`].
+    /// Starts the messages of `frames.js`.
     secret: String,
     pub leads: Vec<Lead>,
     /// The real documents of the engine.
     reals: BTreeSet<u32>,
+    /// What empty documents begin with that are not made yet.
+    pub blanks: BTreeMap<u32, blank::Origin>,
     /// For the console.
     pub notes: Vec<String>,
 }
@@ -91,7 +92,7 @@ impl JsHost for StandIn {
     fn uncaught(&mut self, _: &JsError) {}
 
     fn navigate(&mut self, request: &NavigationRequest) -> bool {
-        self.desk.borrow_mut().leads.push(Lead { id: self.id, url: request.url.to_owned() });
+        self.desk.borrow_mut().leads.push(Lead { id: self.id, url: request.url.to_owned(), form: false, post: None });
         true
     }
 
@@ -106,18 +107,6 @@ impl JsHost for StandIn {
     fn waker(&mut self) -> Option<Waker> {
         self.clock.as_ref().map(|(_, w)| w.clone())
     }
-}
-
-/// The host of an empty document that script of the page fills.
-struct Blank;
-
-impl JsHost for Blank {
-    fn log(&mut self, _: LogLevel, _: &str) {}
-}
-
-/// An empty frame, which has the origin of the document around it.
-pub(crate) fn blank() -> FrameInit {
-    FrameInit::new(Box::new(Blank), empty(), "about:blank")
 }
 
 fn empty() -> Document {
@@ -143,7 +132,7 @@ struct Known {
 /// An empty document in the place of one that has ended. It has the origin of
 /// the document around it, but nobody finds anything in it.
 fn hollow() -> FrameInit {
-    FrameInit::new(Box::new(Blank), empty(), "about:blank")
+    blank(None)
 }
 
 /// The documents of the page in one engine.
@@ -151,7 +140,7 @@ pub(crate) struct Windows {
     group: Arc<Group>,
     me: u32,
     pub desk: Rc<RefCell<Desk>>,
-    /// What [`HOOK`] offers.
+    /// What `frames.js` offers.
     api: String,
     version: Option<u64>,
     known: BTreeMap<u32, Known>,
@@ -220,6 +209,11 @@ impl Windows {
             self.own.insert(id, own);
             self.version = None;
         }
+    }
+
+    /// Whether the engine has a document for a frame.
+    pub fn knows(&self, id: u32) -> bool {
+        self.known.contains_key(&id)
     }
 
     /// Gives a frame of a real document a real one, with the same origin.
@@ -381,7 +375,7 @@ impl Windows {
     fn stand_in(&mut self, js: &mut JsRuntime, spot: &Spot, parent: FrameId, element: NodeId, mine: bool) {
         let init = || {
             if spot.origin.is_none() && mine {
-                return blank();
+                return blank(self.desk.borrow_mut().blanks.remove(&spot.id));
             }
             let (url, target) = place_of(&spot.origin);
             let host = StandIn {
@@ -423,11 +417,10 @@ impl Windows {
     /// Has a stand-in listen.
     fn wake(&mut self, js: &mut JsRuntime, id: u32) {
         let Some(k) = self.known.get_mut(&id).filter(|k| !k.stirs) else { return };
-        let hook = crate::scripts::without_comments(HOOK);
-        let secret = &self.desk.borrow().secret.clone();
-        let source = format!("{hook}(\"{secret}\", \"{}\", \"{}>{id}\")", self.api, self.me);
+        let text = |s: String| lean_js::JsValue::String(s);
+        let args = [text(self.desk.borrow().secret.clone()), text(self.api.clone()), text(format!("{}>{id}", self.me))];
         // A sandbox without scripts does not have it; nobody could write.
-        let _ = js.in_frame(k.frame, |js| js.eval(&source, "leanium:frames"));
+        let _ = js.in_frame(k.frame, |js| js.bootstrap("frames", &args));
         k.stirs = true;
     }
 

@@ -5,6 +5,7 @@
 //! The document itself is elsewhere, where scripts, styles and layout find it;
 //! the parser borrows it for each step.
 
+use std::collections::VecDeque;
 use std::mem::swap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, Document, HtmlParser, NodeId, ParseLimits, ParseOptions, ParseReport, Progress};
 use lean_js::{script_kind, ScriptKind, WriteOutcome};
 
+use crate::arrive::Kind;
 use crate::scan::Cutter;
 use crate::security::PageSecurity;
 
@@ -42,8 +44,18 @@ pub(crate) struct Edits {
     pub other: bool,
 }
 
+/// XML is read at once, when all of it is here.
+struct Xml {
+    scripting: bool,
+    /// The scripts that have not run, once it was read.
+    scripts: Option<VecDeque<NodeId>>,
+    /// Why it was not read to the end.
+    error: Option<String>,
+}
+
 pub(crate) struct Feed {
     parser: HtmlParser,
+    xml: Option<Xml>,
     /// Decoded text; what is before `at` was given to the parser.
     text: String,
     at: usize,
@@ -108,12 +120,18 @@ fn way(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
     })
 }
 
+fn limits() -> ParseLimits {
+    ParseLimits { max_nodes: lean_js::JsLimits::default().nodes_per_task, ..ParseLimits::default() }
+}
+
 impl Feed {
     /// A parser, and the document it works on.
-    pub fn new(scripting: bool) -> (Feed, Document) {
-        let most = lean_js::JsLimits::default().nodes_per_task;
-        let limits = ParseLimits { max_nodes: most, ..ParseLimits::default() };
-        let mut parser = HtmlParser::new(&ParseOptions { encoding_hint: None, scripting }, &limits);
+    pub fn new(scripting: bool, kind: Kind) -> (Feed, Document) {
+        let (options, limits) = (ParseOptions { encoding_hint: None, scripting }, limits());
+        let mut parser = match kind {
+            Kind::Srcdoc => HtmlParser::for_srcdoc(&options, &limits),
+            Kind::Html | Kind::Xml => HtmlParser::new(&options, &limits),
+        };
         parser.pause_at_scripts(scripting);
         parser.allow_shadow_roots(true);
         // All input is inserted as text from here on.
@@ -122,6 +140,7 @@ impl Feed {
         let document = std::mem::take(parser.document_mut());
         let feed = Feed {
             parser,
+            xml: (kind == Kind::Xml).then_some(Xml { scripting, scripts: None, error: None }),
             text: String::new(),
             at: 0,
             gone: 0,
@@ -156,6 +175,9 @@ impl Feed {
     /// The text from `from` on, counted from the start of the document, that
     /// the parser has not read; and where it begins and ends.
     pub fn ahead(&self, from: usize) -> (usize, &str) {
+        if self.xml.is_some() {
+            return (from, "");
+        }
         let from = from.max(self.gone + self.at);
         (from, self.text.get(from - self.gone..).unwrap_or(""))
     }
@@ -169,8 +191,42 @@ impl Feed {
         std::mem::take(&mut self.news)
     }
 
+    /// Why the document ends too early, if it is XML that is not well-formed.
+    pub fn error(&self) -> Option<&str> {
+        self.xml.as_ref()?.error.as_deref()
+    }
+
+    /// Reads all of an XML document, then names its scripts.
+    fn run_xml(&mut self, doc: &mut Document, security: &mut Arc<PageSecurity>) -> Stop {
+        if !self.complete {
+            return Stop::Hungry;
+        }
+        if self.xml.as_ref().is_some_and(|x| x.scripts.is_none()) {
+            let text = std::mem::take(&mut self.text);
+            self.step(doc, security, |feed| {
+                let Some(xml) = &mut feed.xml else { return };
+                let parsed = lean_dom::parse_xml(text.as_bytes(), &ParseOptions { encoding_hint: Some("utf-8"), scripting: xml.scripting }, &limits());
+                xml.error = parsed.error.map(|e| e.to_string());
+                let document = parsed.document;
+                let all = document.descendants(document.root());
+                xml.scripts = Some(all.filter(|n| xml.scripting && document.tag(*n) == Some(a::SCRIPT)).collect());
+                *feed.parser.document_mut() = document;
+            });
+        }
+        let scripts = self.xml.as_mut().and_then(|x| x.scripts.as_mut());
+        // Those before may have removed it.
+        let is_there = |n: &NodeId| doc.is_alive(*n) && crate::shadow::is_connected(doc, *n);
+        match scripts.and_then(|s| std::iter::from_fn(|| s.pop_front()).find(is_there)) {
+            Some(script) => Stop::Script(script),
+            None => Stop::End,
+        }
+    }
+
     /// Goes on parsing.
     pub fn run(&mut self, doc: &mut Document, security: &mut Arc<PageSecurity>, until: Option<Instant>) -> Stop {
+        if self.xml.is_some() {
+            return self.run_xml(doc, security);
+        }
         self.held = false;
         self.step(doc, security, |feed| loop {
             match feed.parser.run(until) {
@@ -235,6 +291,9 @@ impl Feed {
     /// `document.write`. After [`WriteOutcome::Script`] the call that follows
     /// that script has no markup.
     pub fn write(&mut self, doc: &mut Document, security: &mut Arc<PageSecurity>, markup: &str) -> WriteOutcome {
+        if self.xml.is_some() {
+            return WriteOutcome::Unhandled;
+        }
         if markup.is_empty() && self.places.len() > 1 {
             self.places.pop();
         }
@@ -274,6 +333,9 @@ impl Feed {
 
     /// Ends the parse.
     pub fn finish(mut self: Box<Self>, doc: &mut Document, security: &mut Arc<PageSecurity>) -> (ParseReport, Vec<NodeId>, Edits) {
+        if self.xml.is_some() {
+            return (doc.parse_report(), self.news, self.edits);
+        }
         let before = Before::new(doc, self.scripted);
         swap(self.parser.document_mut(), doc);
         *doc = self.parser.finish();
@@ -363,7 +425,7 @@ mod tests {
     /// set of known nodes.
     fn parse(html: &str, size: usize, scripting: bool) -> Document {
         let mut security = Arc::new(PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &[], None));
-        let (mut feed, mut doc) = Feed::new(scripting);
+        let (mut feed, mut doc) = Feed::new(scripting, Kind::Html);
         let mut seen = std::collections::HashSet::new();
         for piece in html.as_bytes().chunks(size) {
             feed.append(false, |t| t.push_str(std::str::from_utf8(piece).unwrap()));
@@ -417,12 +479,36 @@ mod tests {
     #[test]
     fn a_style_sheet_is_never_seen_in_part() {
         let mut security = Arc::new(PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &[], None));
-        let (mut feed, mut doc) = Feed::new(true);
+        let (mut feed, mut doc) = Feed::new(true, Kind::Html);
         feed.append(false, |t| t.push_str("<p>a</p><style>p{color:red}p{dis"));
         assert_eq!(feed.run(&mut doc, &mut security, None), Stop::Hungry);
         assert!(!lean_dom::serialize(&doc, doc.root()).contains("color") && doc.text_content(doc.root()) == "a");
         feed.append(false, |t| t.push_str("play:none}</style>"));
         feed.run(&mut doc, &mut security, None);
         assert!(doc.text_content(doc.root()).contains("none"));
+    }
+
+    #[test]
+    fn xml_is_read_when_it_is_complete() {
+        let mut security = Arc::new(PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &[], None));
+        let text = "<html xmlns='http://www.w3.org/1999/xhtml'><head><style><![CDATA[p > b {}]]></style><script/></head><body>\
+                    <p onclick='x'>a<br/>b</p><script>1 &lt; 2</script></body></html>";
+        let (mut feed, mut doc) = Feed::new(true, Kind::Xml);
+        feed.append(false, |t| t.push_str(&text[..60]));
+        assert_eq!(feed.run(&mut doc, &mut security, None), Stop::Hungry);
+        feed.append(true, |t| t.push_str(&text[60..]));
+        let Stop::Script(first) = feed.run(&mut doc, &mut security, None) else { panic!() };
+        let Stop::Script(second) = feed.run(&mut doc, &mut security, None) else { panic!() };
+        assert_eq!((doc.text_content(first), doc.text_content(second)), (String::new(), "1 < 2".into()));
+        assert_eq!(feed.run(&mut doc, &mut security, None), Stop::End);
+        assert_eq!(feed.error(), None);
+        assert!(!doc.is_html_document() && !feed.take_news().is_empty());
+        let style = doc.descendants(doc.root()).find(|n| doc.tag(*n) == Some(a::STYLE)).unwrap();
+        assert_eq!(doc.text_content(style), "p > b {}");
+
+        let (mut feed, mut doc) = Feed::new(true, Kind::Xml);
+        feed.append(true, |t| t.push_str("<p xmlns='http://www.w3.org/1999/xhtml'>shown<b></p>"));
+        assert_eq!(feed.run(&mut doc, &mut security, None), Stop::End);
+        assert!(feed.error().is_some() && doc.text_content(doc.root()).contains("shown"));
     }
 }

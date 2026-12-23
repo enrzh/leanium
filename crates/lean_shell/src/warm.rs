@@ -219,7 +219,7 @@ pub(crate) fn look(
                 let lazy = doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
                 let url = pick_image_source(doc, node, cx).filter(|_| !lazy);
                 let Some(url) = url.and_then(|h| resolve_url(Some(base), &h)) else { continue };
-                if url.scheme() != "data" && seen.insert(url.to_string()) {
+                if !matches!(url.scheme(), "data" | "blob") && seen.insert(url.to_string()) {
                     jobs.push(image_job(SubresourceRequest::of_element(url, Destination::Image, doc, node), opts));
                 }
             }

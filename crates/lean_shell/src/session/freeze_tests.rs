@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_net::Client;
+use lean_mem::MemoryPressure;
+use lean_paint::Rect;
 
 use super::*;
+use crate::Reliever;
 use crate::session::{Arrived, Cancel, Command, Key, Mods, Navigation, SessionOptions};
 
 fn with(html: &str, f: impl FnOnce(&mut PageSession)) {
@@ -56,25 +59,110 @@ fn type_into(s: &mut PageSession, selector: &str, text: &str) {
 fn a_frozen_page_comes_back_as_it_was() {
     let html = "<style>p{width:123px;height:20px}#b{width:77px}</style><p id=a>one</p><p id=b>two</p>\
         <script>window.kept={n:41};const a=document.querySelector('#a')</script>";
-    with(html, |s| {
+    with(&format!("{html}{}", "<i class=many>word</i> ".repeat(300)), |s| {
         eval(s, "a.style.height='55px';a.className='x';kept.n++");
         settle(s);
         let before = s.memory();
         let layouts = s.generation();
+        let shown = picture(s);
         assert!(before.styles > 0 && before.layout > 0);
         assert!(freezes(s));
         let frozen = s.memory();
-        assert_eq!((frozen.styles, frozen.layout, frozen.fonts), (0, 0, 0));
+        assert!(frozen.dom > 0 && frozen.dom < before.dom && frozen.fonts == 0);
+        assert!(frozen.styles <= before.styles && frozen.layout <= before.layout);
         assert_eq!(s.wake_at(Instant::now()), None);
         s.command(Command::Visible(true), Instant::now());
-        assert!(!s.is_frozen() && s.refresh() && s.generation() > layouts);
-        assert!(s.memory().layout > 0);
+        // It can be painted at once, from the layout that it had.
+        assert!(!s.is_frozen() && !s.refresh() && s.generation() == layouts);
+        assert!(picture(s) == shown);
         let sizes = "[...document.querySelectorAll('p')].map(p=>p.offsetWidth+'x'+p.offsetHeight).join()+kept.n+a.className";
         assert_eq!(eval(s, sizes), "123x55,77x2042x");
         // Changes are followed again, those of classes too.
         eval(s, "document.head.insertAdjacentHTML('beforeend','<style>.y{height:9px!important}</style>');a.className='y'");
         settle(s);
         assert_eq!(eval(s, "a.offsetHeight"), "9");
+    });
+}
+
+fn picture(s: &PageSession) -> String {
+    s.paint(|layout, fonts, _| {
+        let list = layout.display_list(fonts, Rect::new(0.0, 0.0, 800.0, 600.0));
+        let glyphs: Vec<_> = list.text_runs().iter().map(|r| list.glyphs(r)).collect();
+        format!("{:?}{glyphs:?}", list.commands())
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_layout_is_given_up_when_memory_is_short() {
+    with("<style>p{width:41px}</style><p>x</p><script>1</script>", |s| {
+        assert!(freezes(s));
+        let kept = s.memory();
+        assert!(kept.layout > 0);
+        assert!(s.trim(MemoryPressure::Critical, Reliever::Layout) > 0);
+        assert_eq!((s.memory().styles, s.memory().layout), (0, 0));
+        assert_eq!(s.trim(MemoryPressure::Critical, Reliever::Layout), 0);
+        s.command(Command::Visible(true), Instant::now());
+        assert!(s.refresh());
+        assert_eq!(eval(s, "document.querySelector('p').offsetWidth"), "41");
+    });
+}
+
+/// In debug builds every read of a packed document panics.
+#[test]
+fn nothing_touches_a_frozen_document() {
+    let html = "<title>t</title><p style='position:fixed'><a href=/x>link</a><input id=i><canvas></canvas><div id=s style='overflow:auto;height:9px'>\
+        <p>x<p>y</div><script>setInterval(()=>document.title+='x',1);requestAnimationFrame(function f(){document.body.append('');requestAnimationFrame(f)});\
+        for(let i=0;i<500;i++)document.createElement('b').id=i;let nodes=[...document.querySelectorAll('*')];\
+        onvisibilitychange=()=>nodes.length;new MutationObserver(()=>{}).observe(document,{childList:true,subtree:true})</script>";
+    with(html, |s| {
+        type_into(s, "#i", "");
+        assert!(freezes(s));
+        assert!(s.frost.packed.is_some());
+        let title = s.title().to_owned();
+        let later = Instant::now() + Duration::from_secs(3600);
+        for pressure in [MemoryPressure::Moderate, MemoryPressure::Critical] {
+            s.low_memory(pressure);
+            for step in [Reliever::Scripts, Reliever::Fonts, Reliever::Images, Reliever::Layout, Reliever::Network] {
+                s.trim(pressure, step);
+            }
+            s.run(later);
+            s.animate();
+            s.refresh();
+            s.refresh_until(later);
+            s.prepare();
+            assert!(!s.is_dirty() || s.frost.bare);
+            let _ = (s.overlay(), s.memory(), s.hold(), s.is_fetching(), s.can_freeze(), s.wants_animation(), s.has_drawn());
+            let _ = (s.pending(Duration::ZERO), s.wake_at(later), s.scroll(), s.rebuilt(), s.scope_counts(), s.is_unfinished());
+            let _ = (s.paint(|l, _, _| l.memory_usage()), s.take_updates(), s.take_canvas_damage(), s.take_framed());
+            s.command(Command::Freeze, later);
+            s.command(Command::Visible(false), later);
+            s.set_activity(lean_js::Activity::Frozen);
+            assert!(s.frost.packed.is_some() && s.is_frozen());
+            assert_eq!(s.engine.edit(|d| d.memory_usage().nodes), 0, "something was added");
+        }
+        // What needs it unpacks it and packs it again.
+        assert_eq!(s.form_values(), []);
+        assert!(s.frost.packed.is_some());
+        assert_eq!(eval(s, "nodes.every(n=>n.isConnected)&&nodes.length"), "12");
+        assert!(s.frost.packed.is_some() && s.is_frozen());
+        assert_eq!(s.title(), title);
+        assert!(s.find_link("link").is_none() || s.frost.packed.is_none());
+        s.command(Command::Visible(true), Instant::now());
+        assert!(s.frost.packed.is_none());
+        settle(s);
+        assert_eq!(eval(s, "nodes.every(n=>n.isConnected)"), "true");
+    });
+}
+
+#[test]
+fn an_engine_that_frames_share_keeps_its_documents() {
+    let html = "<iframe srcdoc='<p id=p>in</p><script>1</script>'></iframe><script>1</script>";
+    with(html, |s| {
+        settle(s);
+        assert!(freezes(s));
+        assert!(s.frost.packed.is_none());
+        assert_eq!(eval(s, "frames[0].document.getElementById('p').textContent"), "in");
     });
 }
 

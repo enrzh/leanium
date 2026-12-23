@@ -6,22 +6,23 @@
 //! [`Browser::needs_frame`] says so. Between those calls it does nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_mem::{MemoryPressure, PageVec};
+use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::security::Initiator;
-use lean_shell::{parse_input_url, Viewport};
-use lean_sys::{OsPressure, OsPressureConfig, PressureLevel};
+use lean_shell::{parse_input_url, TabStorage, Viewport};
+use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 
 use crate::clipboard;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
-use crate::lifecycle::{Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND};
+use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
 use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::scene::Scene;
@@ -190,9 +191,13 @@ impl Shown {
 #[derive(Default)]
 struct Tab {
     history: History,
+    /// The `sessionStorage` of its pages.
+    storage: TabStorage,
     shown: Option<Shown>,
     loading: Option<Loading>,
     memory: PageMemory,
+    /// The same by kind, with its pictures.
+    holding: Holding,
     /// What is left of a page that was discarded.
     rest: Option<Rest>,
     /// What it looked like when it was left.
@@ -231,6 +236,11 @@ impl Tab {
             _ if self.frozen => TabState::Frozen,
             _ => TabState::Hidden,
         }
+    }
+
+    fn set_memory(&mut self, memory: PageMemory) {
+        self.memory = memory;
+        self.holding.set(&memory, self.frozen);
     }
 
     /// Whether it may be asked to give up memory.
@@ -384,6 +394,8 @@ pub struct TabMemory {
     pub page: PageMemory,
     /// Bytes of its tiles, or of its picture in the background.
     pub tiles: usize,
+    /// What the page holds, by kind.
+    pub account: MemoryAccount,
     /// What state it is in.
     pub state: TabState,
 }
@@ -476,6 +488,10 @@ pub struct Browser {
     /// Times until it was, in ms.
     resizes: Vec<f32>,
     pressure: OsPressure,
+    /// Tells of changes, unless the system cannot.
+    watch: Option<PressureWatch>,
+    /// It has done so.
+    alarmed: Arc<AtomicBool>,
     /// When to look at the memory again.
     tend_at: Instant,
     /// Caches were trimmed since memory became short.
@@ -525,6 +541,14 @@ impl Browser {
             use_system_signal: options.system_pressure,
             ..OsPressureConfig::default()
         });
+        let alarmed = Arc::new(AtomicBool::new(false));
+        let watch = options.system_pressure.then(|| {
+            let (news, wake) = (alarmed.clone(), waker.clone());
+            PressureWatch::new(&OsPressureConfig::default(), move |_| {
+                news.store(true, Ordering::Release);
+                wake();
+            })
+        });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
         let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, pages: Arc::default() };
         let mut b = Browser {
@@ -573,6 +597,8 @@ impl Browser {
             resized: (None, Vec::new()),
             resizes: Vec::new(),
             pressure,
+            watch: watch.and_then(Result::ok),
+            alarmed,
             tend_at: Instant::now() + TEND,
             trimmed: false,
             sweeps: 0,
@@ -794,6 +820,7 @@ impl Browser {
                     _ if i == self.active => self.tiles.bytes(),
                     picture => picture.as_ref().map_or(0, Picture::bytes),
                 },
+                account: t.holding.account().clone(),
                 state: if i == self.active { TabState::Active } else { t.state() },
             })
             .collect()
@@ -1031,7 +1058,7 @@ impl Browser {
             posted: to.post.is_some(),
             target: scroll,
             initiator: to.initiator.clone(),
-            page: PageHandle::load(&self.shared, to, viewport, visible, forms.unwrap_or_default(), &self.inbox, &self.waker),
+            page: PageHandle::load(&self.shared, to, t.storage.clone(), viewport, visible, forms.unwrap_or_default(), &self.inbox, &self.waker),
             kind,
             started: now,
             loaded: false,
@@ -1242,7 +1269,7 @@ impl Browser {
         if self.clear_until.is_some_and(|t| now >= t) {
             self.clear_until = None;
         }
-        if now >= self.tend_at {
+        if self.alarmed.swap(false, Ordering::AcqRel) || now >= self.tend_at {
             self.tend(now);
         }
     }
@@ -1250,7 +1277,9 @@ impl Browser {
     /// Looks after the memory: discards tabs that were not used for long, and
     /// takes one step if memory is short.
     fn tend(&mut self, now: Instant) {
-        self.tend_at = now + TEND;
+        // Nobody tells of a budget that is used up.
+        let told = self.watch.is_some() && self.options.memory_budget.is_none();
+        self.tend_at = now + if told { TEND_TOLD.min(self.options.discard_after.max(TEND)) } else { TEND };
         let old = |t: &Tab| t.used.is_some_and(|u| now.saturating_duration_since(u) >= self.options.discard_after);
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != self.active && t.frozen && t.is_spare(now) && old(t) {
@@ -1299,7 +1328,11 @@ impl Browser {
             return true;
         }
         let active = self.active;
-        if let Some(t) = oldest(&mut self.tabs, active, now, |t| !t.frozen) {
+        for t in &mut self.tabs {
+            let bytes = t.picture.as_ref().map_or(0, Picture::bytes);
+            t.holding.set_picture(bytes);
+        }
+        if let Some(t) = heaviest(&mut self.tabs, active, now, |t| !t.frozen) {
             t.held = Some(now + HELD);
             if let Some(s) = &t.shown {
                 s.page.freeze(critical);
@@ -1309,7 +1342,7 @@ impl Browser {
         if !critical {
             return false;
         }
-        if let Some(t) = oldest(&mut self.tabs, active, now, |t| t.shown.as_ref().is_some_and(|s| !s.posted)) {
+        if let Some(t) = heaviest(&mut self.tabs, active, now, |t| t.shown.as_ref().is_some_and(|s| !s.posted)) {
             discard(t, now);
             return true;
         }
@@ -1398,12 +1431,12 @@ impl Browser {
                     if let Some(s) = t.shown.take() {
                         t.rest = Some(Rest { url: s.info.url.clone(), title: s.info.title.clone(), forms });
                     }
-                    t.memory = PageMemory::default();
                     t.frozen = false;
+                    t.set_memory(PageMemory::default());
                     self.sweeps = SWEEPS;
                 }
             }
-            PageEvent::Memory(m) if !from_loading || t.shown.is_none() => t.memory = m,
+            PageEvent::Memory(m) if !from_loading || t.shown.is_none() => t.set_memory(m),
             _ => {}
         }
     }
@@ -1615,9 +1648,9 @@ impl Browser {
                 *e = entry;
             }
         }
-        t.memory = PageMemory::default();
         t.rest = None;
         t.frozen = false;
+        t.set_memory(PageMemory::default());
         let asked = info.viewport;
         let limit = limits(&info);
         page.show(info.layout);
@@ -2681,10 +2714,17 @@ fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, vi
 }
 
 /// Of the tabs that may be asked to give up memory and for which `fits` is
-/// true, the one that was not used for the longest time.
-fn oldest(tabs: &mut [Tab], active: usize, now: Instant, fits: impl Fn(&Tab) -> bool) -> Option<&mut Tab> {
+/// true, the one that holds the most for the longest time: its bytes times the
+/// time since it was used.
+fn heaviest(tabs: &mut [Tab], active: usize, now: Instant, fits: impl Fn(&Tab) -> bool) -> Option<&mut Tab> {
     let spare = tabs.iter_mut().enumerate().filter(|(i, t)| *i != active && t.is_spare(now) && fits(t));
-    spare.min_by_key(|(_, t)| t.used).map(|(_, t)| t)
+    spare.max_by_key(|(_, t)| weight(t.holding.account().usage().total(), t.used.map(|u| now.saturating_duration_since(u)))).map(|(_, t)| t)
+}
+
+/// How much it helps, and how little it hurts, to have a tab give up its memory.
+fn weight(bytes: u64, idle: Option<Duration>) -> u128 {
+    // Small tabs go by age alone.
+    u128::from(bytes.max(8 << 20)) * idle.unwrap_or(Duration::MAX).as_millis().min(1 << 60).max(1)
 }
 
 /// Asks the page of a tab whether it can be dropped. Its answer does that.
@@ -2837,5 +2877,13 @@ mod tests {
         bar.clip.height = 80.0;
         assert!(painted(&bar, now).0 < count);
         assert_eq!(painted(&bar, now + Duration::from_secs(2)).0, 0);
+    }
+
+    #[test]
+    fn who_gives_up_memory_first() {
+        let of = |mb: u64, seconds| weight(mb << 20, Some(Duration::from_secs(seconds)));
+        assert!(of(1, 60) > of(7, 50) && of(7, 60) > of(1, 50));
+        assert!(of(100, 60) > of(10, 300) && of(100, 60) < of(10, 3000));
+        assert!(weight(0, None) > of(100, 1 << 30));
     }
 }

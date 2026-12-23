@@ -334,6 +334,8 @@ pub(crate) struct Loading {
     /// Nodes and report of the end of the parse.
     news: Vec<NodeId>,
     pub report: lean_dom::ParseReport,
+    /// What is wrong with an XML document.
+    malformed: Option<String>,
     /// The changes of a document without an engine.
     pub edits: Edits,
     /// When the last byte arrived, and how long the parser took.
@@ -358,7 +360,8 @@ impl Loading {
     pub fn new(start: Start<'_>, incoming: Incoming, charset: Option<String>, interactive: bool) -> (Loading, Document) {
         let Start { client, budget, opts, page_url, cx, services } = start;
         let scripting = opts.scripts.enabled && services.borrow().page.security.allows_scripts();
-        let (feed, document) = Feed::new(scripting);
+        let base = services.borrow().page.security.base(&Document::new());
+        let (feed, document) = Feed::new(scripting, incoming.kind);
         services.borrow_mut().feed = Some(Box::new(feed));
         services.borrow_mut().pictures.loader =
             (opts.load_images || opts.load_fonts).then(|| Loader { client: client.clone(), budget: budget.clone(), opts: (*opts).clone() });
@@ -370,14 +373,14 @@ impl Loading {
             page_url: page_url.clone(),
             cx: cx.clone(),
             services: services.clone(),
+            text: Text::new(charset, incoming.kind),
             incoming: Some(incoming),
-            text: Text::new(charset),
             scripting,
             interactive,
             handlers: false,
             parsed: false,
             quirks: false,
-            base: Url::clone(&page_url),
+            base,
             has_base: false,
             scan: Scan::new(scripting),
             scanned: 0,
@@ -394,6 +397,7 @@ impl Loading {
             nonce: String::new(),
             news: Vec::new(),
             report: Default::default(),
+            malformed: None,
             edits: Edits::default(),
             arrived: None,
             parse_time: Duration::ZERO,
@@ -453,6 +457,9 @@ impl Loading {
                 if let Some(feed) = &mut self.services.borrow_mut().feed {
                     feed.append(end.is_some(), |out| self.text.push(&bytes, end.is_some(), out));
                 }
+                if let Some(encoding) = self.text.encoding() {
+                    self.services.borrow_mut().encoding = encoding;
+                }
             }
             if let Some(end) = end {
                 self.incoming = None;
@@ -482,6 +489,10 @@ impl Loading {
             None if report.attributes_dropped => "an element has too many attributes; some were ignored".to_owned(),
             None => return,
         };
+        self.note(message);
+    }
+
+    fn note(&self, message: String) {
         eprintln!("leanium: {}: {message}", self.page_url);
         let services = &mut *self.services.borrow_mut();
         services.notes.push(message.clone());
@@ -581,10 +592,12 @@ impl Loading {
     /// The first half of [`end`](Self::end): only touches the document.
     pub(super) fn finish(&mut self, feed: Box<Feed>, doc: &mut Document, security: &mut Arc<PageSecurity>) {
         self.parse_time = feed.time;
+        let error = feed.error().map(|e| format!("the XML is not well-formed: {e}"));
         let t = Instant::now();
         let (report, news, edits) = feed.finish(doc, security);
         self.parse_time += t.elapsed();
         self.report = report;
+        self.malformed = error;
         self.edits = edits;
         self.news = news;
         self.parsed = true;
@@ -594,6 +607,9 @@ impl Loading {
     pub(super) fn look_at_end(&mut self, doc: &Document) {
         self.look(doc);
         self.note_report(self.report);
+        if let Some(error) = self.malformed.take() {
+            self.note(error);
+        }
         if let Some(early) = self.early.take() {
             self.budget.keep_early(Some(early));
         }
@@ -636,10 +652,7 @@ impl Loading {
             match doc.tag(n) {
                 Some(a::BASE) if !self.has_base && doc.is_html_element(n) && doc.attr(n, a::HREF).is_some() => {
                     self.has_base = true;
-                    let base = crate::css::document_base(doc, &self.page_url);
-                    if base == *self.page_url || page.allows_base(&base) {
-                        self.base = base;
-                    }
+                    self.base = page.base(doc);
                 }
                 Some(a::BODY) => self.handlers |= doc.attr(n, a::ONLOAD).is_some(),
                 Some(a::LINK) if self.scripting && doc.attr(n, a::REL) == Some("modulepreload") => {
@@ -693,7 +706,7 @@ impl Loading {
         let page = page.with_meta(&doc).map(Arc::new).unwrap_or(page);
         let mut base = self.base.clone();
         if !self.has_base {
-            base = crate::css::document_base(&doc, &self.page_url);
+            base = page.base(&doc);
         }
         for n in doc.descendants(doc.root()).filter(|&n| doc.is_html_element(n)) {
             match doc.tag(n) {

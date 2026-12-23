@@ -33,7 +33,7 @@ use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
 };
-use lean_shell::{relieve, Viewport};
+use lean_shell::{relieve, TabStorage, Viewport};
 
 use crate::fixed;
 use crate::pages;
@@ -207,11 +207,13 @@ impl Drop for PageHandle {
 
 impl PageHandle {
     /// Starts loading a page. `visible` is false for a background tab, which
-    /// gives up its caches right after layout. `forms` is filled in.
+    /// gives up its caches right after layout. `storage` is that of the tab.
+    /// `forms` is filled in.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         shared: &Arc<Shared>,
         to: Navigation,
+        storage: TabStorage,
         viewport: Viewport,
         visible: bool,
         forms: Vec<FormValue>,
@@ -225,7 +227,7 @@ impl PageHandle {
         let (sh, mb, stop) = (shared.clone(), mailbox.clone(), cancel.clone());
         let failed = post.clone();
         let thread = shared.threads.run(move |fonts| {
-            run(&sh, &to, viewport, visible, forms, &mb, &stop, post, fonts);
+            run(&sh, &to, storage, viewport, visible, forms, &mb, &stop, post, fonts);
             // The engine and the document are gone now.
             lean_sys::release_free_memory();
         });
@@ -356,9 +358,10 @@ impl Post {
 }
 
 /// Fetches a document, or makes the page that explains why it did not arrive.
-fn fetch(shared: &Shared, to: &Navigation, viewport: Viewport) -> Option<(Arrived, bool)> {
+fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport) -> Option<(Arrived, bool)> {
     let mut options = shared.session.clone();
     options.load.viewport = viewport;
+    options.load.tab = storage;
     let special = pages::builtin(&to.url).map(Navigation::to);
     match Arrived::fetch(&shared.client, special.as_ref().unwrap_or(to), options.clone()) {
         Ok(page) => Some((page, false)),
@@ -373,6 +376,7 @@ fn fetch(shared: &Shared, to: &Navigation, viewport: Viewport) -> Option<(Arrive
 fn run(
     shared: &Shared,
     to: &Navigation,
+    storage: TabStorage,
     viewport: Viewport,
     visible: bool,
     forms: Vec<FormValue>,
@@ -381,7 +385,7 @@ fn run(
     post: Post,
     fonts: &mut Fonts,
 ) {
-    let Some((mut arrived, failed)) = fetch(shared, to, viewport) else { return };
+    let Some((mut arrived, failed)) = fetch(shared, to, storage, viewport) else { return };
     if cancel.is_cancelled() {
         return;
     }
@@ -752,6 +756,7 @@ impl Worker<'_, '_> {
 
     /// Records again what [`hide`](Self::hide) has dropped.
     fn unhide(&mut self) {
+        self.prepared = false;
         self.record_layers();
         self.unfilled = true;
         self.laid.scene.announce();

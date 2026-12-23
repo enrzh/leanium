@@ -590,7 +590,7 @@ impl ApplicationHandler<Wake> for App {
 }
 
 fn main() -> ExitCode {
-    lean_shell::use_lean_malloc();
+    lean_sys::configure_allocator();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) if e.is_empty() => {

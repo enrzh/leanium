@@ -5,7 +5,7 @@
 // Messages to the browser are console messages that start with a secret, and a
 // node travels as a question about its rectangle (`tell`). What the bridge
 // offers is nothing a page could not do to itself.
-(function (name, secret, probe, referrer) {
+(function (name, secret, probe) {
   'use strict';
   const window = globalThis;
   const { document, console, history, location, URL } = window;
@@ -185,7 +185,6 @@
   const D = window.Document.prototype;
   getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
   getter(D, 'hidden', () => !visible);
-  getter(D, 'referrer', () => referrer);
   const media = window.matchMedia;
   let lists = [];
   method(window, 'matchMedia', (query) => {
@@ -219,19 +218,6 @@
           apply(send, list, [new window.MediaQueryListEvent('change', { media: list.media, matches: l.matches })]);
         }
         return !!list;
-      });
-    },
-    // Setting `src` to what it is loads a frame again, but is no mutation.
-    frames() {
-      const frame = window.HTMLIFrameElement.prototype;
-      const { get, set } = own(frame, 'src');
-      getter(frame, 'src', get, function (value) {
-        const old = this.getAttribute('src');
-        apply(set, this, [value]);
-        if (this.getAttribute('src') === old) {
-          post('again');
-          tell(this);
-        }
       });
     },
     seen(on) { visible = on; },

@@ -5,8 +5,29 @@
 //! `value` attribute, `checked` and `selected` say what is chosen, and the
 //! value of a `<textarea>` is its text.
 
+use encoding_rs::Encoding;
 use lean_dom::{atoms as a, Atom, Document, NodeId};
 use lean_style::Url;
+
+use crate::urls::encode;
+
+/// What a form sends with POST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormBody {
+    /// Its `Content-Type`.
+    pub kind: String,
+    /// The bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Where a form goes.
+#[derive(Debug)]
+pub(crate) struct Submission {
+    pub url: Url,
+    pub body: Option<FormBody>,
+    /// The `target`.
+    pub window: String,
+}
 
 /// A field that text is typed into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,10 +234,10 @@ pub(crate) fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -
 }
 
 /// `application/x-www-form-urlencoded`.
-pub(crate) fn encode(entries: &[(String, String)]) -> String {
+fn urlencoded(entries: &[(String, String)], encoding: &'static Encoding) -> String {
     let part = |text: &str| {
         let mut out = String::with_capacity(text.len());
-        for b in text.bytes() {
+        for &b in encode(text, encoding, |c| format!("&#{};", c as u32)).iter() {
             match b {
                 b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
                 b' ' => out.push('+'),
@@ -229,34 +250,89 @@ pub(crate) fn encode(entries: &[(String, String)]) -> String {
     pairs.join("&")
 }
 
+/// `multipart/form-data`, with nothing where files would be: nobody can choose
+/// any yet.
+fn multipart(doc: &Document, controls: &[NodeId], entries: &[(String, String)], encoding: &'static Encoding) -> FormBody {
+    let bytes = |text: &str| encode(text, encoding, |c| format!("&#{};", c as u32)).into_owned();
+    // Whatever begins a line in what is sent, the random part does not.
+    let boundary = format!("----LeaniumForm{}", super::random_name());
+    let is_file = |name: &str| {
+        let named = |n: &NodeId| doc.attr(*n, a::NAME) == Some(name);
+        controls.iter().any(|n| named(n) && input_type(doc, *n).as_deref() == Some("file"))
+    };
+    let mut out = Vec::new();
+    for (name, value) in entries {
+        let quoted = name.replace('\r', "%0D").replace('\n', "%0A").replace('"', "%22");
+        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").as_bytes());
+        out.extend(bytes(&quoted));
+        if is_file(name) {
+            out.extend_from_slice(b"\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+        } else {
+            out.extend_from_slice(b"\"\r\n\r\n");
+            out.extend(bytes(value));
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    FormBody { kind: format!("multipart/form-data; boundary={boundary}"), bytes: out }
+}
+
 /// Where a form goes and what it sends there. `None` if it stays, as with
-/// `method=dialog` or an address that forms must not use.
+/// `method=dialog` or an address that forms must not use. `encoding` is that of
+/// the document.
 pub(crate) fn submission(
     doc: &Document,
     form: NodeId,
     submitter: Option<NodeId>,
     page: &Url,
     base: &Url,
-) -> Option<(Url, Option<Vec<u8>>, String)> {
+    encoding: &'static Encoding,
+) -> Option<Submission> {
     let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
     let of = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(str::trim);
     let action = of("action").filter(|s| !s.is_empty());
     let mut url = match action {
-        Some(to) => super::resolve_link(page, base, to)?,
+        Some(to) => super::resolve_link_in(page, base, to, encoding)?,
         None => page.clone(),
     };
     url.set_fragment(None);
     let window = of("target").unwrap_or("").to_owned();
-    let data = encode(&entries(doc, form, submitter));
+    // What it names itself comes first. In UTF-16 nothing is sent.
+    let named = doc.attr_by_name(form, "accept-charset").unwrap_or("");
+    let named = named.split([' ', ',', '\t', '\n']).find_map(|l| Encoding::for_label(l.as_bytes()));
+    let encoding = named.unwrap_or(encoding).output_encoding();
+    let mut entries = entries(doc, form, submitter);
+    for (name, value) in &mut entries {
+        if name.eq_ignore_ascii_case("_charset_") {
+            let hidden = |n: &NodeId| doc.attr(*n, a::NAME) == Some(name) && input_type(doc, *n).as_deref() == Some("hidden");
+            if controls(doc, form).iter().any(hidden) {
+                *value = encoding.name().to_owned();
+            }
+        }
+    }
     let method = of("method").unwrap_or("get").to_ascii_lowercase();
     match method.as_str() {
         "dialog" => None,
-        "post" if matches!(url.scheme(), "http" | "https") => Some((url, Some(data.into_bytes()), window)),
+        "post" if matches!(url.scheme(), "http" | "https") => {
+            let body = match of("enctype").unwrap_or("").to_ascii_lowercase().as_str() {
+                "multipart/form-data" => multipart(doc, &controls(doc, form), &entries, encoding),
+                "text/plain" => {
+                    let text: String = entries.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
+                    let bytes = encode(&text, encoding, |c| format!("&#{};", c as u32)).into_owned();
+                    FormBody { kind: "text/plain".into(), bytes }
+                }
+                _ => FormBody {
+                    kind: "application/x-www-form-urlencoded".into(),
+                    bytes: urlencoded(&entries, encoding).into_bytes(),
+                },
+            };
+            Some(Submission { url, body: Some(body), window })
+        }
         _ => {
             if matches!(url.scheme(), "http" | "https" | "file") {
-                url.set_query(Some(&data));
+                url.set_query(Some(&urlencoded(&entries, encoding)));
             }
-            Some((url, None, window))
+            Some(Submission { url, body: None, window })
         }
     }
 }
@@ -291,6 +367,7 @@ pub(crate) fn tab_index(doc: &Document, node: NodeId) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encoding_rs::UTF_8;
 
     fn parse(html: &str) -> Document {
         lean_dom::parse_html(html.as_bytes(), None)
@@ -309,7 +386,8 @@ mod tests {
         );
         let form = by_id(&doc, doc.root(), "f").unwrap();
         let page = Url::parse("https://a.test/dir/page?x#y").unwrap();
-        let (url, body, tab) = submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page).unwrap();
+        let Submission { url, body, window: tab } =
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, UTF_8).unwrap();
         assert_eq!(
             url.as_str(),
             "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
@@ -323,11 +401,25 @@ mod tests {
         let of = |html: &str| {
             let doc = parse(html);
             let form = by_id(&doc, doc.root(), "f").unwrap();
-            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page)
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, encoding_rs::EUC_JP)
         };
-        let (url, body, _) = of("<form id=f method=POST><input name=a value=1></form>").unwrap();
-        assert_eq!((url.as_str(), body.as_deref()), ("https://a.test/p", Some(&b"a=1"[..])));
-        let (url, ..) = of("<form id=f><button id=b formaction=/other name=n value=v></form>").unwrap();
+        let sent = |html: &str| {
+            let Submission { url, body, .. } = of(html).unwrap();
+            assert_eq!(url.as_str(), "https://a.test/p");
+            let body = body.unwrap();
+            (body.kind, String::from_utf8(body.bytes).unwrap())
+        };
+        // In the encoding of the document, or its own.
+        let url_encoded = "application/x-www-form-urlencoded".to_owned();
+        assert_eq!(sent("<form id=f method=POST><input name=a value='1あ\u{1f600}'></form>"), (url_encoded.clone(), "a=1%A4%A2%26%23128512%3B".into()));
+        let own = "<form id=f method=POST accept-charset='x, UTF-16 euc-kr'><input name=a value=é><input type=hidden name=_charset_></form>";
+        assert_eq!(sent(own), (url_encoded, "a=%C3%A9&_charset_=UTF-8".into()));
+        let (kind, body) = sent("<form id=f method=POST enctype=multipart/form-data><input name='a\"' value=1><input type=file name=b></form>");
+        let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let file = "form-data; name=\"b\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n";
+        assert_eq!(body, format!("--{boundary}\r\nContent-Disposition: form-data; name=\"a%22\"\r\n\r\n1\r\n--{boundary}\r\nContent-Disposition: {file}--{boundary}--\r\n"));
+        assert_eq!(sent("<form id=f method=POST enctype=text/plain><input name=a value='1 2'></form>").1, "a=1 2\r\n");
+        let Submission { url, .. } = of("<form id=f><button id=b formaction=/other name=n value=v></form>").unwrap();
         assert_eq!(url.as_str(), "https://a.test/other?n=v");
         assert!(of("<form id=f action='javascript:1'></form>").is_none());
         assert!(of("<form id=f method=dialog></form>").is_none());

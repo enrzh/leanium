@@ -60,6 +60,7 @@ mod svg;
 pub mod sys;
 mod urls;
 mod warm;
+mod web_storage;
 
 pub use lean_js::use_lean_malloc;
 pub use codestore::clear_data;
@@ -79,6 +80,7 @@ pub use script_host::LayoutCost;
 pub use scripts::{left_behind, ScriptReport, SettleReport, SettleRequest};
 pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
+pub use web_storage::TabStorage;
 pub use urls::{
     parse_input_url, parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor,
 };

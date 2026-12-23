@@ -142,7 +142,7 @@ fn loader(args: &Args) -> Result<PageLoader, String> {
 }
 
 fn main() -> ExitCode {
-    lean_js::use_lean_malloc();
+    lean_sys::configure_allocator();
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(msg) => {

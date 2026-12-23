@@ -9,6 +9,8 @@ use lean_net::{
 };
 use lean_style::Url;
 
+use crate::session::FormBody;
+
 use super::ahead::Ahead;
 use super::csp::Policy;
 use super::frame::Embedding;
@@ -65,7 +67,7 @@ pub(crate) fn fetch_document(
     url: &Url,
     initiator: Option<&Initiator>,
     frame: Option<&Embedding>,
-    mut post: Option<&[u8]>,
+    mut post: Option<&FormBody>,
     (timeout, max_bytes, cache_mode): (Duration, usize, CacheMode),
     cancel: &CancelHandle,
     ahead: &Ahead,
@@ -119,8 +121,8 @@ pub(crate) fn fetch_document(
         ahead.refer(referer.as_deref());
         if let Some(body) = post {
             request.method = "POST".into();
-            request.headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
-            request.body = body.to_vec();
+            request.headers.push(("Content-Type".into(), body.kind.clone()));
+            request.body = body.bytes.clone();
             if let Some((origin, _)) = &from {
                 // Told to nobody who may not have the referrer either.
                 let hide = tainted_origin || referer.is_none();

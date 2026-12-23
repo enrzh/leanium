@@ -10,9 +10,10 @@ use lean_style::Url;
 
 use super::input::content_box;
 use super::{
-    resolve_link, Command, Engine, Hold, Key, Listens, Mods, MouseKind, Navigation, PageSession,
+    resolve_link, Command, FormBody, Engine, Hold, Key, Listens, Mods, MouseKind, Navigation, PageSession,
     ReferrerPolicy, Update,
 };
+use crate::frames::Goal;
 use crate::bars::Bar;
 use crate::frames::{News, Order, Place, Status, TOP};
 use crate::options::Viewport;
@@ -22,14 +23,6 @@ pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
 /// Movements of the wheel closer than this belong together.
 const GESTURE: Duration = Duration::from_millis(200);
 
-/// Where a link or form leads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Goal {
-    Here,
-    NewTab,
-    /// Another document of the page.
-    Window(u32),
-}
 
 impl PageSession<'_> {
     // ----- the frames of this document -----
@@ -52,16 +45,18 @@ impl PageSession<'_> {
     pub(super) fn follow_frames(&mut self) {
         if self.services.borrow().frames.stale {
             self.host_frames();
-            self.engine.doc(|doc| self.services.borrow_mut().follow_frames(doc));
+            match &self.engine {
+                Engine::Live(l) => crate::scripts::follow_frames(l.js(), &self.services),
+                engine => {
+                    engine.doc(|doc| self.services.borrow_mut().follow_frames(doc));
+                }
+            }
         }
         if let Engine::Live(l) = &mut self.engine {
             l.sync_windows();
         }
         if self.services.borrow().frames.is_empty() && !self.is_led_away() {
             return;
-        }
-        if self.bridge.as_mut().is_some_and(|b| !std::mem::replace(&mut b.frames, true)) {
-            self.call("frames()");
         }
         self.services.borrow_mut().receive_frames();
         if matches!(self.engine, Engine::Still(_)) {
@@ -83,7 +78,7 @@ impl PageSession<'_> {
         }
         for lead in leads {
             if let Some(url) = resolve_link(&self.page_url, &self.base, &lead.url) {
-                let to = self.navigation(url, None, None, false);
+                let to = self.navigation(url, lead.post, None, lead.form);
                 self.lead(lead.id, to);
             }
         }
@@ -103,7 +98,7 @@ impl PageSession<'_> {
     fn host_frames(&mut self) {
         let scripting = self.loading.as_ref().is_some_and(|l| l.runs_scripts()) && !self.no_engine;
         let Engine::Still(doc) = &self.engine else { return };
-        let base = super::allowed_base(doc, &self.page_url, &self.security);
+        let base = self.security.base(doc);
         if scripting && self.services.borrow().frames.wants_engine(doc, &base, &self.security) {
             self.go_live();
         }
@@ -287,16 +282,7 @@ impl PageSession<'_> {
 
     /// Which window a `target` means. A name that nobody has means this one.
     pub(super) fn goal(&self, name: &str) -> Goal {
-        let services = self.services.borrow();
-        let seat = &services.frames.seat;
-        let window = |id: u32| if id == seat.me { Goal::Here } else { Goal::Window(id) };
-        match name.trim().to_ascii_lowercase().as_str() {
-            "" | "_self" => Goal::Here,
-            "_blank" => Goal::NewTab,
-            "_top" => window(TOP),
-            "_parent" => window(seat.group.around(seat.me).unwrap_or(seat.me)),
-            _ => seat.group.find(seat.me, name.trim()).map_or(Goal::Here, window),
-        }
+        self.services.borrow().frames.goal(name)
     }
 
     /// Has another document of the page replaced, if this one may do that.
@@ -318,7 +304,7 @@ impl PageSession<'_> {
         self.engine.doc(|doc: &Document| self.services.borrow_mut().frames.lead(id, to, doc, &security));
     }
 
-    pub(super) fn navigation(&self, to: Url, post: Option<Vec<u8>>, referrer: Option<ReferrerPolicy>, form: bool) -> Navigation {
+    pub(super) fn navigation(&self, to: Url, post: Option<FormBody>, referrer: Option<ReferrerPolicy>, form: bool) -> Navigation {
         let mut initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
         initiator.url = self.url.clone();
         initiator.referrer_policy = referrer.unwrap_or(initiator.referrer_policy);

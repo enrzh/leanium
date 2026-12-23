@@ -471,3 +471,50 @@ fn nothing_goes_on_after_a_frame_has_left() {
         });
     }
 }
+
+#[test]
+fn a_document_in_an_attribute_takes_after_the_one_around_it() {
+    let inner = "<script>parent.postMessage([document.URL, document.baseURI.split('/').pop(), document.compatMode, origin == parent.origin].join())</script>\
+                 <img src=y.png>";
+    let top = format!("<base href=/deep/x><iframe srcdoc=\"{inner}\"></iframe>");
+    visit(&top, vec![("/deep/y.png", String::new())], |p, hits| {
+        p.hears("about:srcdoc,x,CSS1Compat,true");
+        p.wait("the picture", |_| hits.lock().unwrap().contains_key("/deep/y.png"));
+    });
+}
+
+/// A picture of one lime pixel.
+const LIME_GIF: &str = "R0lGODlhAQABAIAAAAD/AAAAACwAAAAAAQABAAACAkQBADs=";
+
+#[test]
+fn blobs_are_shown_wherever_they_are_named() {
+    let script = format!(
+        "<div id=d style='width:50px;height:50px'></div><div id=h></div><iframe id=f width=50 height=50></iframe>
+         <script>const bytes = Uint8Array.from(atob('{LIME_GIF}'), c => c.charCodeAt(0));
+         const url = () => URL.createObjectURL(new Blob([bytes], {{ type: 'image/gif' }}));
+         d.style.backgroundImage = `url(${{url()}})`;
+         h.innerHTML = `<img src=${{url()}} width=50 height=50 style='display:block'>`;
+         f.src = URL.createObjectURL(new Blob(['<body style=background:lime><script>parent.postMessage(document.URL.slice(0, 9))</' + 'script>'], {{ type: 'text/html' }}));
+         </script>"
+    );
+    let (p, _) = shot(&script, vec![], true);
+    assert_eq!([25, 75, 125].map(|y| color(&p, 25, y)), [LIME; 3]);
+    visit(&script, vec![], |p, _| {
+        p.hears("blob:http");
+        for y in [25, 75, 125] {
+            p.turns(25, y, LIME);
+        }
+        // The same as any other file is not to be had.
+        p.eval("h.innerHTML = '<img src=blob:null/x width=50 height=50>', 0");
+        p.turns(25, 75, WHITE);
+    });
+}
+
+#[test]
+fn script_can_measure_an_empty_frame() {
+    let top = "<iframe id=f width=200 height=100></iframe>";
+    let measure = "{ const d = f.contentDocument, e = d.createElement('div'); e.style.cssText = 'height:30px;margin:0 10px';
+        d.body.style.margin = 0; d.body.append(e); const r = e.getBoundingClientRect();
+        [r.left, r.width, e.offsetHeight, f.contentWindow.getComputedStyle(e).marginLeft, f.contentWindow.innerWidth].join() }";
+    visit(top, vec![], |p, _| assert_eq!(p.eval(measure), "10,180,30,10px,200"));
+}

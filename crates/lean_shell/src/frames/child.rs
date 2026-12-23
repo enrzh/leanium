@@ -261,8 +261,7 @@ struct Painted {
 
 impl Birth {
     fn inline(&self, target: &Target) -> Arrived {
-        let text = target.inline.as_deref().unwrap_or("");
-        Arrived::inline(&self.client, text, self.options.clone(), &target.embedding)
+        Arrived::inline(&self.client, target.inline.as_deref(), self.options.clone(), &target.embedding)
     }
 
     /// Waits for the head of a document.

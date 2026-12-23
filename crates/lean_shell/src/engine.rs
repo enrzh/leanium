@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
+    BlobData,
     Activity, CodeCacheStats, DomView, FetchResponse, FrameId, InterruptHandle, JsMemory, JsRuntime, Listening, MemoryPressure,
     ModuleScript, Mutations, Pending, ResourceRequest, SocketClose, SocketMessage, TopLayerKind, WorkerHandle,
 };
@@ -62,6 +63,11 @@ impl Js {
     pub fn stir(&self) -> u64 {
         self.page.ran.set(self.page.ran.get() + 1);
         self.page.ran.get()
+    }
+
+    /// A number that no other engine of the process has while this one lives.
+    pub fn number(&self) -> usize {
+        Rc::as_ptr(&self.page) as *const () as usize
     }
 
     /// Another one of the same engine.
@@ -146,6 +152,7 @@ pass! { on:
     take_resource_requests() -> Vec<ResourceRequest>;
     take_module_requests() -> Vec<String>;
     script_text(node: NodeId) -> String;
+    blob(url: &str) -> Option<BlobData>;
     add_module_script(node: NodeId, url: &str, text: Option<&str>) -> ModuleScript;
     is_module_ready(script: &ModuleScript) -> bool;
     mark_script_started(node: NodeId);

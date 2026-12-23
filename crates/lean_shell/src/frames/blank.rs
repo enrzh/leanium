@@ -1,0 +1,113 @@
+//! An empty document (`about:blank`) that script of the page around it fills.
+//! It has no session of its own, but script can measure what is in it.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use lean_dom::NodeId;
+use lean_js::{
+    CanvasFont, CanvasTextMetrics, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, JsHost, LogLevel,
+    ScrollBehavior, ScrollBox, ScrollIntoView,
+};
+use lean_style::StyleContext;
+
+use crate::script_host::{Services, ShellHost};
+
+/// Pixels of its pictures; nobody loads any.
+const DECODED: usize = 1 << 20;
+
+/// What the document takes from the one around it.
+pub(crate) struct Origin {
+    pub page: crate::security::ScriptContext,
+    pub cx: StyleContext<'static>,
+    pub clock: crate::clock::Clock,
+    pub budget: std::time::Duration,
+}
+
+/// The host. Styles and layout are made when script first asks for them.
+pub(crate) struct Blank {
+    origin: Option<Origin>,
+    shell: Option<ShellHost>,
+}
+
+impl Blank {
+    fn shell(&mut self) -> Option<&mut ShellHost> {
+        if let Some(Origin { page, cx, clock, budget }) = self.origin.take() {
+            let services = Rc::new(RefCell::new(Services::new(page, DECODED)));
+            self.shell = Some(ShellHost::new(services, clock, cx, false, budget));
+        }
+        self.shell.as_mut()
+    }
+}
+
+/// The document. Without `origin`, nothing in it can be measured.
+pub(crate) fn blank(origin: Option<Origin>) -> FrameInit {
+    let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
+    let host = Blank { origin, shell: None };
+    let document = lean_dom::parse_html(b"", None);
+    FrameInit { viewport, ..FrameInit::new(Box::new(host), document, "about:blank") }
+}
+
+impl JsHost for Blank {
+    fn log(&mut self, _: LogLevel, _: &str) {}
+
+    fn styles_shadow_trees(&mut self) -> bool {
+        self.origin.is_some() || self.shell.is_some()
+    }
+
+    fn has_content_policy(&mut self) -> bool {
+        self.shell().is_some_and(|s| s.has_content_policy())
+    }
+
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        self.shell().is_none_or(|s| s.allows(check))
+    }
+
+    fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.shell()?.layout_rect(view, node)
+    }
+
+    fn observes_layout(&mut self) -> bool {
+        self.shell().is_some_and(|s| s.observes_layout())
+    }
+
+    fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
+        self.shell()?.element_layout(view, node)
+    }
+
+    fn clipping_ancestor(&mut self, view: &DomView, node: NodeId) -> Option<NodeId> {
+        self.shell()?.clipping_ancestor(view, node)
+    }
+
+    fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
+        self.shell()?.clip_area(view, node)
+    }
+
+    fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.shell()?.scroll_box(view, node)
+    }
+
+    fn scroll_to(&mut self, view: &DomView, node: Option<NodeId>, to: [f64; 2], behavior: ScrollBehavior) {
+        if let Some(shell) = self.shell() {
+            shell.scroll_to(view, node, to, behavior);
+        }
+    }
+
+    fn scroll_into_view(&mut self, view: &DomView, node: NodeId, how: ScrollIntoView) {
+        if let Some(shell) = self.shell() {
+            shell.scroll_into_view(view, node, how);
+        }
+    }
+
+    fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
+        self.shell()?.computed_style(view, node, property)
+    }
+
+    fn match_media(&mut self, query: &str) -> bool {
+        self.shell().is_some_and(|s| s.match_media(query))
+    }
+
+    fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        self.shell()?.measure_text(text, font)
+    }
+}
