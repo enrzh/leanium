@@ -2,7 +2,8 @@
 //!
 //! Where a format allows it, rows go straight from the decoder into a
 //! [`Shrink`], so that no more than some rows exist at the size of the file:
-//! sequential JPEG, PNG and GIF that are not interlaced. Interlaced files need
+//! sequential JPEG and PNG that are not interlaced. A GIF frame is read whole
+//! (one byte per pixel). Interlaced files need
 //! one buffer in the format of the file, lossy WebP its three planes, and
 //! progressive JPEG its coefficients, of which [`crate::jpeg`] keeps only a
 //! part. Damage in the middle of a file leaves the rows before it.
@@ -317,11 +318,21 @@ fn read_gif(data: &[u8], scale: Scale) -> Option<Pixels> {
             *to = [c[0], c[1], c[2], 255];
         }
     }
-    let all = if interlaced { width * height as usize } else { 0 };
+    // Reading the frame in one piece: `fill_buffer` of the `gif` crate stops
+    // early on some streams if the buffer is a row (found with a 10 x 11
+    // frame of random colours).
+    let all = width * height as usize;
     let _live = Live::new(cost(size, scale, all as u64)?);
     let mut all = buffer(all);
-    if interlaced {
-        d.read_into_buffer(&mut all).ok()?;
+    let mut rows = None;
+    if d.read_into_buffer(&mut all).is_err() {
+        if interlaced {
+            return None;
+        }
+        // Damage: the rows that come before it are still good.
+        let mut again = open_gif(data).ok()?;
+        again.next_frame_info().ok()??;
+        rows = Some(again);
     }
     let whole = clear.is_none() && left == 0 && top == 0 && (width as u32, height) == size;
     let mut out = Shrink::new(size, if whole { 3 } else { 4 }, scale);
@@ -332,16 +343,16 @@ fn read_gif(data: &[u8], scale: Scale) -> Option<Pixels> {
         if y < top || y - top >= height {
             line.fill([0; 4]);
         } else {
-            let row = if interlaced {
-                let at = (y - top) as usize * width;
-                &all[at..at + width]
-            } else {
+            let row = if let Some(d) = rows.as_mut() {
                 match d.fill_buffer(&mut indices) {
                     Ok(true) => {}
                     _ if y == top => return None,
                     _ => break,
                 }
                 &indices[..]
+            } else {
+                let at = (y - top) as usize * width;
+                &all[at..at + width]
             };
             if whole {
                 for (px, i) in opaque.iter_mut().zip(row) {
