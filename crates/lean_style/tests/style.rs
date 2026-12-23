@@ -864,7 +864,8 @@ fn size_queries_ask_the_nearest_container() {
     assert_eq!(get(&map, "z").layout.left, px(1.0));
     // Another viewport keeps them, and without sizes it is as before.
     let wide = StyleContext::new(1100.0, 800.0);
-    assert!(map.restyle(&doc, &wide, &sheets, &[]).full);
+    // It only reaches what depends on it, not every element.
+    assert!(!map.restyle(&doc, &wide, &sheets, &[]).full);
     assert_eq!(get(&map, "x").layout.left, px(1.0));
     map.resize_containers(&doc, &wide, &sheets, &[]);
     assert_eq!(get(&map, "x").layout.left, LengthOrAuto::Auto);

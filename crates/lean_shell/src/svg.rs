@@ -18,8 +18,10 @@ use std::sync::Arc;
 
 use lean_dom::{atoms as a, Atom, Document, Namespace, NodeId};
 use lean_layout::{ResolvedImage, Size};
-use lean_paint::ImageStore;
-use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Url, Visibility, PAINT_PROPERTIES};
+use lean_paint::{FontContext, ImageStore};
+use lean_style::{
+    ComputedStyle, Display, FontFamily, FontStyle, Rgba, StyleMap, TextStyle, Url, Visibility, PAINT_PROPERTIES,
+};
 
 use crate::security::PageSecurity;
 use crate::shadow::below;
@@ -241,6 +243,9 @@ struct Writer<'a> {
     failed: bool,
 }
 
+/// What [`Writer::font`] writes.
+const FONT_PROPERTIES: [&str; 6] = ["font", "font-family", "font-size", "font-weight", "font-style", "letter-spacing"];
+
 impl Writer<'_> {
     /// A value of a paint property as `usvg` reads it.
     fn paint(&mut self, property: &str, value: &str, style: Option<&ComputedStyle>) -> String {
@@ -255,6 +260,52 @@ impl Writer<'_> {
         value.to_owned()
     }
 
+    /// The font, as far as it is not that of the element `above`. Attributes,
+    /// which `lean_style` does not know, are written as they are.
+    fn font(&mut self, node: NodeId, s: &ComputedStyle, above: Option<&ComputedStyle>, css: &mut String) {
+        let (doc, t) = (self.doc, &s.text);
+        let new = |name: &str, same: fn(&TextStyle, &TextStyle) -> bool| match above {
+            Some(p) => !same(&p.text, t),
+            None => !std::iter::once(node).chain(doc.ancestors(node)).any(|n| doc.attr_by_name(n, name).is_some()),
+        };
+        if new("font-family", |a, b| a.font_family == b.font_family) && !t.font_family.is_empty() {
+            css.push_str("font-family:");
+            for (i, family) in t.font_family.iter().enumerate() {
+                css.push_str(if i > 0 { "," } else { "" });
+                let generic = match family {
+                    FontFamily::Named(name) => {
+                        let _ = write!(css, "'{}'", name.replace(['\'', '\\', ';'], ""));
+                        continue;
+                    }
+                    FontFamily::Serif => "serif",
+                    FontFamily::Monospace => "monospace",
+                    FontFamily::Cursive => "cursive",
+                    FontFamily::Fantasy => "fantasy",
+                    FontFamily::SystemUi => "system-ui",
+                    _ => "sans-serif",
+                };
+                css.push_str(generic);
+            }
+            css.push(';');
+        }
+        if new("font-size", |a, b| a.font_size == b.font_size) {
+            let _ = write!(css, "font-size:{}px;", t.font_size);
+        }
+        if new("font-weight", |a, b| a.font_weight == b.font_weight) {
+            let _ = write!(css, "font-weight:{};", t.font_weight);
+        }
+        if new("font-style", |a, b| a.font_style == b.font_style) {
+            css.push_str(if t.font_style == FontStyle::Normal { "font-style:normal;" } else { "font-style:italic;" });
+        }
+        if new("letter-spacing", |a, b| a.letter_spacing == b.letter_spacing) && (t.letter_spacing != 0.0 || above.is_some()) {
+            let _ = write!(css, "letter-spacing:{}px;", t.letter_spacing);
+        }
+    }
+
+    fn in_text(&self, node: NodeId) -> bool {
+        self.doc.ancestors(node).any(|n| self.doc.tag_name(n) == Some("text"))
+    }
+
     /// The declarations of a `style` attribute.
     fn declarations(&mut self, text: &str, style: Option<&ComputedStyle>, css: &mut String) {
         let (b, mut at) = (text.as_bytes(), 0);
@@ -266,7 +317,8 @@ impl Writer<'_> {
             if let Some((name, value)) = text.get(at..end).and_then(|d| d.split_once(':')) {
                 let name = name.trim();
                 // These are part of the computed style.
-                let done = ["color", "transform", "translate", "rotate", "scale", "transform-origin"].contains(&name);
+                let done = ["color", "transform", "translate", "rotate", "scale", "transform-origin"].contains(&name)
+                    || style.is_some() && FONT_PROPERTIES.contains(&name);
                 if is_name(name.trim_start_matches('-')) && !name.starts_with("--") && !done {
                     let (value, important) = match value.rsplit_once('!') {
                         Some((v, i)) if i.trim().eq_ignore_ascii_case("important") => (v, true),
@@ -316,14 +368,14 @@ impl Writer<'_> {
         }
         let Some(name) = doc.tag_name(node).filter(|n| is_name(n)) else { return };
         // Never drawn, or not by `lean_paint`.
-        let mute = ["script", "foreignObject", "title", "desc", "metadata", "text", "animate", "animateTransform", "set"];
+        let mute = ["script", "foreignObject", "title", "desc", "metadata", "animate", "animateTransform", "set"];
         if doc.namespace(node) != Some(Namespace::Svg) || mute.contains(&name) {
             return;
         }
         let style = self.styles.get(node).map(|s| &**s);
         let shape = matches!(
             name,
-            "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "use" | "image" | "a"
+            "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "use" | "image" | "a" | "text" | "tspan" | "textPath"
         );
         if shape && style.is_some_and(|s| s.layout.display == Display::None) {
             return;
@@ -352,6 +404,11 @@ impl Writer<'_> {
                 && (root || above.is_none_or(|p| p.text.visibility == Visibility::Visible))
             {
                 css.push_str("visibility:hidden;");
+            }
+            match (name, above) {
+                ("text", _) => self.font(node, s, None, &mut css),
+                ("tspan" | "textPath" | "a", Some(_)) => self.font(node, s, above, &mut css),
+                _ => {}
             }
             for (property, custom) in PAINT_PROPERTIES {
                 let Some(value) = s.custom_property(custom) else { continue };
@@ -419,8 +476,13 @@ impl Writer<'_> {
         if name == "style" {
             escape(&doc.text_content(node), &mut self.out);
         }
-        for child in doc.children(node).filter(|&c| doc.is_element(c)) {
-            self.element(child, None, depth + 1);
+        let is_text = matches!(name, "text" | "tspan" | "textPath") || name == "a" && self.in_text(node);
+        for child in doc.children(node) {
+            if doc.is_element(child) {
+                self.element(child, None, depth + 1);
+            } else if let Some(text) = doc.text(child).filter(|_| is_text) {
+                escape(text, &mut self.out);
+            }
         }
         if !root {
             self.close(name);
@@ -586,6 +648,7 @@ struct Drawing {
     bytes: usize,
     /// When it was asked for last.
     used: u64,
+    has_text: bool,
 }
 
 /// The inline drawings of a page. Equal ones share a picture.
@@ -639,6 +702,7 @@ impl Drawings {
         doc: &Document,
         styles: &StyleMap,
         store: &ImageStore,
+        fonts: &FontContext,
         svg: NodeId,
     ) -> Option<ResolvedImage> {
         let (text, (width, height)) = serialize(doc, styles, svg, self.images, &self.files, &mut self.shared)?;
@@ -648,12 +712,23 @@ impl Drawings {
         let drawing = self.known.entry(hasher.finish()).or_insert_with(|| {
             let bytes = text.len();
             *total += bytes;
+            let has_text = text.contains("<text");
             let id = add(store, text);
+            if let Some(id) = id.filter(|_| has_text) {
+                store.load_svg_fonts(id, fonts);
+            }
             let image = id.map(|id| ResolvedImage { id, size: Size::new(width, height) });
-            Drawing { image, bytes, used: pass }
+            Drawing { image, bytes, used: pass, has_text }
         });
         drawing.used = pass;
         drawing.image
+    }
+
+    /// There are other fonts than before.
+    pub fn use_fonts(&self, store: &ImageStore, fonts: &FontContext) {
+        for image in self.known.values().filter(|d| d.has_text).filter_map(|d| d.image) {
+            store.load_svg_fonts(image.id, fonts);
+        }
     }
 
     /// The document has changed.
@@ -773,12 +848,12 @@ mod tests {
         for (link, new) in [("i.svg#a", true), ("i.svg#none", false), ("j.svg#a", true)] {
             assert_eq!(drawings.refers(svg, link, &page.join(link).unwrap()), new);
         }
-        let before = drawings.picture(&doc, &styles, &store, svg).unwrap().id;
+        let before = drawings.picture(&doc, &styles, &store, &FontContext::new(), svg).unwrap().id;
         let file = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'><style>.k{fill:lime}</style>\
             <linearGradient id='p'><stop/></linearGradient><symbol id='a' viewBox='0 0 8 8'><path class='k' d='M0 0h8v8z'/>\
             <path fill='url(#p)' d='M0 0h1'/><script>x</script></symbol></svg>";
         assert_eq!(drawings.arrived("http://a.test/i.svg", file.as_bytes()), [svg]);
-        assert_ne!(drawings.picture(&doc, &styles, &store, svg).unwrap().id, before);
+        assert_ne!(drawings.picture(&doc, &styles, &store, &FontContext::new(), svg).unwrap().id, before);
         let (text, _) = serialize(&doc, &styles, svg, true, &drawings.files, &mut Shared::default()).unwrap();
         for (part, count) in [("<symbol id=\"leanium0-a\"", 0), ("<symbol", 1), ("href=\"#", 3), ("fill:lime", 1), ("url(#leanium", 1), ("<linearGradient", 1), ("script", 0), (" id=\"p\"", 1)] {
             if count > 0 {
@@ -804,6 +879,26 @@ mod tests {
     }
 
     #[test]
+    fn text_has_the_font_of_the_page() {
+        let html = "<style>svg{font:italic 20px/1 Menlo,monospace} .b{font-weight:700} text{text-anchor:middle}</style>\
+            <svg width=90 height=30 font-size=9><text y=20>a<tspan class=b>b &amp;</tspan><a href='#'>c</a></text><g font-size=7><text>d</text></g></svg>";
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
+        let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
+        let (text, _) = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).unwrap();
+        let twice = ["font-family:'Menlo',monospace;", "font-style:italic", "text-anchor:middle"];
+        for part in twice.into_iter().chain(["font-weight:700", ">a<tspan", "b &amp;</tspan><a", ">c</a></text>"]) {
+            assert_eq!(text.matches(part).count(), 1 + twice.contains(&part) as usize, "{part} in {text}");
+        }
+        assert!(!text.contains("font-size:"), "{text}");
+        let store = ImageStore::new(1 << 20);
+        let fonts = FontContext::new();
+        let mut drawings = Drawings::new(&PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None));
+        let id = drawings.picture(&doc, &styles, &store, &fonts, svg).unwrap().id;
+        assert!(!store.load_svg_fonts(id, &fonts), "it has them");
+    }
+
+    #[test]
     fn unused_drawings_go_when_there_are_many() {
         let store = ImageStore::new(1 << 20);
         let mut drawings = Drawings::new(&PageSecurity::new(&lean_style::Url::parse("http://a.test/").unwrap(), &[], None));
@@ -814,7 +909,7 @@ mod tests {
             let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
             let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
             drawings.begin();
-            assert!(drawings.picture(&doc, &styles, &store, svg).is_some());
+            assert!(drawings.picture(&doc, &styles, &store, &FontContext::new(), svg).is_some());
             drawings.end(&store);
             assert!(drawings.bytes <= BUDGET);
             assert_eq!(store.memory_usage().encoded_bytes, drawings.bytes);

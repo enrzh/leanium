@@ -313,17 +313,17 @@ impl<'a> Painter<'a> {
                 let (x, y) = (finite(at.x.resolve(r.width)), finite(at.y.resolve(r.height)));
                 oval(r, (x, y), (radius(&radii[0], x, r.width), radius(&radii[1], y, r.height)))
             }
-            // SEAM: exact for rectangles and for nothing at all, which hides
-            // things from the eye only; `lean_paint` cannot clip to a path.
-            ClipPath::Polygon(points) => {
-                let (mut from, mut to) = ((f32::INFINITY, f32::INFINITY), (f32::NEG_INFINITY, f32::NEG_INFINITY));
-                for (x, y) in points {
-                    let (x, y) = (finite(x.resolve(r.width)), finite(y.resolve(r.height)));
-                    from = (from.0.min(x), from.1.min(y));
-                    to = (to.0.max(x), to.1.max(y));
+            ClipPath::Polygon(points, even_odd) => {
+                let place = |(x, y): &(LengthPercentage, LengthPercentage)| {
+                    Point::new(r.x + finite(x.resolve(r.width)), r.y + finite(y.resolve(r.height)))
+                };
+                let points: Vec<Point> = points.iter().map(place).collect();
+                let path = lean_paint::ClipPath::polygon(&points, *even_odd);
+                match &mut self.probe {
+                    Some(p) => p.enter_path(&path),
+                    None => self.list.push_clip_path(path),
                 }
-                let area = Rect::new(r.x + from.0, r.y + from.1, to.0 - from.0, to.1 - from.1);
-                (area, CornerRadii::default())
+                return true;
             }
             ClipPath::Other => return false,
         };

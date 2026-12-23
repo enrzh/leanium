@@ -961,8 +961,8 @@ pub enum ClipPath {
     Circle(ShapeRadius, Position2D),
     /// `ellipse()`: horizontal and vertical radius, and the centre.
     Ellipse([ShapeRadius; 2], Position2D),
-    /// The points of `polygon()`.
-    Polygon(Box<[(LengthPercentage, LengthPercentage)]>),
+    /// The points of `polygon()`, and whether it is `evenodd`.
+    Polygon(Box<[(LengthPercentage, LengthPercentage)]>, bool),
     /// Another shape, which is not supported and does not clip.
     Other,
 }
@@ -1155,7 +1155,7 @@ impl Field for Rc<ClipPath> {
     }
     fn heap(&self) -> usize {
         let points = match &**self {
-            ClipPath::Polygon(points) => size_of_val(&**points),
+            ClipPath::Polygon(points, _) => size_of_val(&**points),
             _ => 0,
         };
         16 + size_of::<ClipPath>() + points

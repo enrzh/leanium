@@ -47,13 +47,13 @@ pub fn default_renderer() -> Renderer {
 }
 
 /// Resolves images of the loaded page for `lean_layout`.
-struct PageImages<'a>(&'a LoadedPage, &'a StyleMap);
+struct PageImages<'a>(&'a LoadedPage, &'a StyleMap, &'a FontContext);
 
 impl lean_layout::ImageResolver for PageImages<'_> {
     fn element_image(&self, doc: &Document, element: NodeId) -> Option<lean_layout::ResolvedImage> {
         let images = &self.0.images;
         if doc.tag(element) == Some(a::SVG) {
-            return images.drawings.borrow_mut().picture(doc, self.1, &images.store, element);
+            return images.drawings.borrow_mut().picture(doc, self.1, &images.store, self.2, element);
         }
         images.for_node(element).map(|i| resolved(i, images.density(element)))
     }
@@ -83,9 +83,12 @@ pub fn layout_renderer(
 ) -> RenderOutput {
     let size = lean_layout::Size { width: viewport.width, height: viewport.height };
     page.images.register_fonts(&page.url.origin().ascii_serialization(), fonts);
+    for (_, image) in page.images.iter() {
+        page.images.store.load_svg_fonts(image.id, fonts);
+    }
     page.images.drawings.borrow_mut().begin();
     let doc = &page.document;
-    let mut result = lean_layout::layout_document(doc, styles, fonts, &PageImages(page, styles), size);
+    let mut result = lean_layout::layout_document(doc, styles, fonts, &PageImages(page, styles, fonts), size);
     if styles.has_containers() {
         let defined = |n: NodeId| page.is_defined(n);
         let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), None);
@@ -95,7 +98,7 @@ pub fn layout_renderer(
             fonts,
             |styles, sizes| styles.resize_containers(doc, &cx, &page.sheets, sizes),
             |result, styles, changes| {
-                result.update(doc, styles, fonts, &PageImages(page, styles), changes);
+                result.update(doc, styles, fonts, &PageImages(page, styles, fonts), changes);
             },
         );
     }

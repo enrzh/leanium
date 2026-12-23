@@ -1731,9 +1731,20 @@ fn clip_path_shapes() {
     assert_eq!(clip("circle(farthest-side at left)"), Some(([-40.0, -30.0, 80.0, 80.0], (40.0, 40.0))));
     assert_eq!(clip("ellipse(50% 25%)"), Some(([0.0, 5.0, 40.0, 10.0], (20.0, 5.0))));
     assert_eq!(clip("ellipse(at 10px 5px)"), Some(([0.0, 0.0, 20.0, 10.0], (10.0, 5.0))));
-    assert_eq!(clip("polygon(0 0, 50% 0, 50% 100%, 0 100%)"), Some(([0.0, 0.0, 20.0, 20.0], (0.0, 0.0))));
-    assert_eq!(clip("polygon(0 0, 0 0, 0 0)"), Some(([0.0, 0.0, 0.0, 0.0], (0.0, 0.0))));
     assert_eq!(clip("path('M0 0h1')"), None);
+}
+
+#[test]
+fn clip_path_polygons() {
+    let html = "<body style='margin:0'><div id=a style='width:40px;height:20px;background:red;clip-path:polygon(evenodd, 0 0, 100% 0, 0 20px)'></div>";
+    let p = page(html);
+    let list = p.paint();
+    assert!(list.commands().iter().any(|c| matches!(c, Command::PushClipPath(0))));
+    let part = &list.clip_paths()[0].parts[0];
+    assert_eq!((part.path.points.as_slice(), part.even_odd), (&[[0.0, 0.0], [40.0, 0.0], [0.0, 20.0]][..], true));
+    let hit = |x, y| p.out.hit_test(&p.doc, &fonts(), Rect::new(0.0, 0.0, 800.0, 600.0), Point::new(x, y)).map(|h| h.node);
+    assert_eq!(hit(5.0, 5.0), Some(p.node("a")));
+    assert_ne!(hit(35.0, 15.0), Some(p.node("a")));
 }
 
 #[test]

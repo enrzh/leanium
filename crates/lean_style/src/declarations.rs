@@ -271,8 +271,9 @@ impl BlockBuilder {
 ///
 /// The last four are not inherited, but those only matter on elements without
 /// children.
-pub const PAINT_PROPERTIES: [(&str, &str); 14] = [
+pub const PAINT_PROPERTIES: [(&str, &str); 16] = [
     ("clip-rule", "--lean-clip-rule"),
+    ("dominant-baseline", "--lean-dominant-baseline"),
     ("fill", "--lean-fill"),
     ("fill-opacity", "--lean-fill-opacity"),
     ("fill-rule", "--lean-fill-rule"),
@@ -286,10 +287,11 @@ pub const PAINT_PROPERTIES: [(&str, &str); 14] = [
     ("stroke-miterlimit", "--lean-stroke-miterlimit"),
     ("stop-color", "--lean-stop-color"),
     ("stop-opacity", "--lean-stop-opacity"),
+    ("text-anchor", "--lean-text-anchor"),
 ];
 
 fn paint_property(name: &str) -> Option<&'static str> {
-    if !matches!(name.as_bytes().first(), Some(b'c' | b'f' | b's' | b'C' | b'F' | b'S')) {
+    if !matches!(name.as_bytes().first(), Some(b'c' | b'd' | b'f' | b's' | b't' | b'C' | b'D' | b'F' | b'S' | b'T')) {
         return None;
     }
     let known = PAINT_PROPERTIES.iter();

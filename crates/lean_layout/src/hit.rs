@@ -89,6 +89,10 @@ impl Probe {
         self.clips.push(!holds(area, self.point));
     }
 
+    pub fn enter_path(&mut self, path: &lean_paint::ClipPath) {
+        self.clips.push(!path.contains(self.point));
+    }
+
     pub fn leave(&mut self) {
         self.clips.pop();
     }

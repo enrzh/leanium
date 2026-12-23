@@ -51,12 +51,12 @@ impl Images {
     }
 }
 
-struct Resolver<'a>(&'a Images, &'a StyleMap);
+struct Resolver<'a>(&'a Images, &'a StyleMap, &'a FontContext);
 
 impl lean_layout::ImageResolver for Resolver<'_> {
     fn element_image(&self, doc: &Document, element: NodeId) -> Option<ResolvedImage> {
         if doc.tag(element) == Some(atoms::SVG) {
-            return self.0.drawings.borrow_mut().picture(doc, self.1, &self.0.store, element);
+            return self.0.drawings.borrow_mut().picture(doc, self.1, &self.0.store, self.2, element);
         }
         let (url, density) = self.0.by_node.get(&element)?;
         self.0.at(url).map(|i| resolved(i, *density))
@@ -179,7 +179,7 @@ impl View {
         self.arrived.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().begin();
-        let mut new = layout_document(doc, styles, fonts, &Resolver(&self.images, styles), size);
+        let mut new = layout_document(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size);
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
         self.scrolls.retain(|node, at| {
@@ -212,7 +212,7 @@ impl View {
         self.index.get_mut().clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
-        let updated = layout.resize(doc, styles, fonts, &Resolver(&self.images, styles), size, changes);
+        let updated = layout.resize(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, changes);
         if let Some(why) = layout.rebuilt_because().filter(|_| updated == Updated::Rebuilt) {
             *self.rebuilt.entry(why).or_default() += 1;
         }
@@ -283,7 +283,7 @@ fn settle(
         fonts,
         |styles, sizes| styles.resize_containers(doc, &cx, sheets.document, sizes),
         |layout, styles, changes| {
-            layout.update(doc, styles, fonts, &Resolver(images, styles), changes);
+            layout.update(doc, styles, fonts, &Resolver(images, styles, fonts), changes);
         },
     )
 }

@@ -2253,6 +2253,7 @@ impl<'a> PageSession<'a> {
                     let Some(image) = result.ok().and_then(|body| images::add(&v.images.store, body).ok()) else {
                         continue;
                     };
+                    v.images.store.load_svg_fonts(image.id, v.fonts.get_or_insert_with(FontContext::new));
                     let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
                     let before = v.arrived.len();
                     v.arrived.extend(shows);
@@ -2328,6 +2329,7 @@ impl<'a> PageSession<'a> {
         for f in new {
             self.pending.layout |= fonts::register(context, &origin, &f.face, &f.url, f.data);
         }
+        v.images.drawings.borrow().use_fonts(&v.images.store, context);
         v.layout_version = None;
         v.look.relayout();
     }

@@ -2550,11 +2550,12 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
             Ok(ClipPath::Ellipse(both.unwrap_or([ShapeRadius::ClosestSide, ShapeRadius::ClosestSide]), centre(i)?))
         }
         "polygon" => {
-            if try_word(i, "nonzero") || try_word(i, "evenodd") {
+            let even_odd = try_word(i, "evenodd");
+            if even_odd || try_word(i, "nonzero") {
                 i.expect_comma()?;
             }
             let point = |i: &mut Parser| Ok((length_percentage(i, cx)?, length_percentage(i, cx)?));
-            Ok(ClipPath::Polygon(i.parse_comma_separated(point)?.into()))
+            Ok(ClipPath::Polygon(i.parse_comma_separated(point)?.into(), even_odd))
         }
         _ => err(),
     }
