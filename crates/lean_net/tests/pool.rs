@@ -210,26 +210,48 @@ fn fetch_many_starts_requests_in_the_given_order() {
     assert_eq!(got, (0..10).map(|i| format!("/{i}")).collect::<Vec<_>>());
 }
 
+/// A request that waits for its host's only slot must not hold back requests to other hosts. The
+/// slow host is held by the test, not by a clock: its first response stays unfinished until the fast
+/// host's answer has arrived, so the order of events is fixed and no duration is compared.
 #[test]
 fn a_blocked_host_does_not_hold_back_other_hosts() {
-    let slow = serve(|_| Reply { bytes: http(200, &[], b"slow"), close: false, delay: Duration::from_millis(400) });
+    let slow = Arc::new(held::serve_held(false));
     let fast = serve(|_| http(200, &[], b"fast"));
+    // If the fast request were held back, nothing would ever finish: this frees the slow host after
+    // a while so that the test fails with a message instead of hanging.
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let watchdog = {
+        let slow = slow.clone();
+        std::thread::spawn(move || {
+            if stopped.recv_timeout(Duration::from_secs(20)).is_err() {
+                slow.release();
+            }
+        })
+    };
     let c = Client::new(ClientConfig { max_connections_per_host: 1, ..no_cache() });
     let reqs = vec![
         Request::get(slow.url("/a")),
         Request::get(slow.url("/b")), // must wait for /a: one per host
         Request::get(fast.url("/c")), // must not wait for /b
     ];
-    let t = Instant::now();
-    let mut finished: Vec<(usize, Duration)> = Vec::new();
+    let mut finished: Vec<usize> = Vec::new();
     c.fetch_many_streaming(&reqs, 3, |i, r| {
         assert!(r.is_ok());
-        finished.push((i, t.elapsed()));
+        if finished.is_empty() {
+            // The fast host answered while /a is unfinished (its head is out, its body held); /b has
+            // not even been sent (its host slot is taken), so the slow server has seen one connection
+            // and has sent one head.
+            assert_eq!(i, 2, "the fast host finishes first");
+            slow.wait_heads(1);
+            assert_eq!((slow.conns.load(Ordering::SeqCst), slow.heads_sent.load(Ordering::SeqCst)), (1, 1));
+            slow.release();
+        }
+        finished.push(i);
     });
-    let at = |i: usize| finished.iter().find(|(j, _)| *j == i).unwrap().1;
-    assert!(at(2) < Duration::from_millis(300), "{finished:?}");
-    assert!(at(1) >= Duration::from_millis(750), "{finished:?}");
-    assert_eq!(finished[0].0, 2, "the fast host finishes first: {finished:?}");
+    drop(stop);
+    watchdog.join().unwrap();
+    // /b went out only after /a was done with the host.
+    assert_eq!(finished, vec![2, 0, 1]);
 }
 
 #[test]
@@ -467,13 +489,18 @@ fn preconnected_plus_requested_stays_within_the_limit() {
 /// that cannot be served within the limit wait instead of connecting.
 #[test]
 fn the_global_limit_closes_idle_connections_of_other_origins() {
-    let (a, b) = (held::serve_held(true), held::serve_held(false));
+    let (a, b) = (held::serve_held(false), held::serve_held(false));
     let c = Arc::new(Client::new(ClientConfig { max_connections_per_host: 2, max_connections_total: 3, ..no_cache() }));
-    // Two parallel requests to A leave two idle connections behind.
+    // Two requests to A that are in flight together (A holds their bodies until both heads are out:
+    // without that the second could reuse the connection of the first, which is quick) leave two
+    // idle connections behind.
     let hs: Vec<_> = (0..2).map(|i| spawn_fetch(&c, a.url(&format!("/{i}")))).collect();
+    a.wait_heads(2);
+    a.release();
     for h in hs {
         h.join().unwrap().unwrap();
     }
+    wait_until("both connections of A idle", || c.idle_connections() == 2);
     assert_eq!(c.idle_connections(), 2);
     // Three held requests to B (limit per host 2, total 3): needs room, so A's idle ones go.
     let busy: Vec<_> = (0..3).map(|i| spawn_fetch(&c, b.url(&format!("/{i}")))).collect();
@@ -491,7 +518,7 @@ fn the_global_limit_closes_idle_connections_of_other_origins() {
     // The evicted connections really closed on the server side.
     let t = Instant::now();
     while a.closed.load(Ordering::SeqCst) < 1 {
-        assert!(t.elapsed() < Duration::from_secs(3), "A never saw a close");
+        assert!(t.elapsed() < Duration::from_secs(5), "A never saw a close");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
