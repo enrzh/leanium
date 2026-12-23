@@ -8,6 +8,8 @@
     const log = console.log.bind(console), json = JSON.stringify, started = new Set(), told = new Set();
     const cut = (text, n) => {
         text = text === null || text === undefined ? "" : String(text);
+        // check-layout-th.js quotes the markup first and says what is wrong in the last line
+        if (text.length > n) text = text.slice(0, n >> 2) + " ... " + text.slice(-(n >> 1));
         // escapes make a text longer: what counts is its length as JSON
         while (json(text).length > n) text = text.slice(0, Math.floor(text.length * n / json(text).length) - 1);
         return text;

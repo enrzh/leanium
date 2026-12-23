@@ -36,12 +36,17 @@ priv fn root_of(roots: Vec<str>, url: str) -> str {
     best
 }
 
+/// What a message says: check-layout-th.js quotes the markup and names the difference in the last line.
+pub fn gist(message: str) -> str {
+    let lines = [std.text.trim(l) for l in std.text.lines(message) if std.text.trim(l).len() > 0]
+    if lines.len() > 1 && lines[0].ends_with(":") { "${lines[0]} ${lines[lines.len() - 1]}" } else { message.clone() }
+}
+
 /// `assert_equals: x expected "a" but got 3` and the like without what differs from test to test.
 pub fn cause_of(message: str) -> str {
-    let line = std.text.lines(message)
-    if line.len() == 0 { return "(no message)" }
-    let text = line[0].clone()
-    let d: [u8] = text
+    if message.len() == 0 { return "(no message)" }
+    // a quoted function goes over several lines, so the first line is taken at the end
+    let d: [u8] = message
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < d.len() {
@@ -60,7 +65,8 @@ pub fn cause_of(message: str) -> str {
         out.push_byte(d[i])
         i += 1
     }
-    ltools.js.head(out.into_str_lossy(), 200)
+    let lines = std.text.lines(out.into_str_lossy())
+    if lines.len() == 0 { "(no message)" } else { ltools.js.head(lines[0], 200) }
 }
 
 /// The topic of a reftest: its directory below `root`, or the first two words of its name.
@@ -71,7 +77,8 @@ pub fn area_of(root: str, url: str) -> str {
     if words.len() > 2 { "${words[0]}-${words[1]}-*" } else { "${words[0]}*" }
 }
 
-priv fn Tally.blame(mut t: Tally, message: str, url: str) {
+priv fn Tally.blame(mut t: Tally, told: str, url: str) {
+    let message = gist(told)
     let key = cause_of(message)
     let c = t.causes.remove(key) ?? Cause { subtests: 0, tests: 0, last: "", message: message.clone(), example: url.clone() }
     c.subtests += 1
