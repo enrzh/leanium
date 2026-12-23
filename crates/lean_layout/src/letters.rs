@@ -1,0 +1,244 @@
+//! `text-transform`, and characters that are shown as others.
+
+use lean_style::TextTransform;
+
+/// Half-width katakana from U+FF61 on in full width.
+const KATAKANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン\u{3099}\u{309A}";
+/// Small kana, and the large ones.
+const SMALL: &str = "ぁぃぅぇぉゕゖっゃゅょゎ𛄲𛅐𛅑𛅒ァィゥェォヵㇰヶㇱㇲッㇳㇴㇵㇶㇷㇸㇹㇺャュョㇻㇼㇽㇾㇿヮ𛅕𛅤𛅥𛅦𛅧ｧｨｩｪｫｯｬｭｮ";
+const LARGE: &str = "あいうえおかけつやゆよわこゐゑをアイウエオカクケシスツトヌハヒフヘホムヤユヨラリルレロワコヰヱヲンｱｲｳｴｵﾂﾔﾕﾖ";
+
+/// Applies `text-transform`. `before` is the character in front of the text
+/// and `spaces` tells whether white space stays as it is.
+pub fn transform(
+    text: &str,
+    t: TextTransform,
+    before: Option<char>,
+    lang: &str,
+    spaces: bool,
+) -> String {
+    let (case, wide, kana) = t.parts();
+    let mut out = match case {
+        TextTransform::Uppercase => upper(text, lang),
+        TextTransform::Lowercase => lower(text, lang),
+        TextTransform::Capitalize => capitalize(text, before, lang),
+        _ => text.to_owned(),
+    };
+    if kana {
+        out = out.chars().map(full_size).collect();
+    }
+    if wide {
+        out = out.chars().map(|c| full_width(c, spaces)).collect();
+    }
+    out
+}
+
+/// Whether `lang` is a language or a variety of it.
+pub fn is_lang(lang: &str, of: &str) -> bool {
+    let (Some(start), rest) = (lang.get(..of.len()), lang.as_bytes().get(of.len())) else {
+        return false;
+    };
+    start.eq_ignore_ascii_case(of) && matches!(rest, None | Some(b'-'))
+}
+
+fn turkic(lang: &str) -> bool {
+    is_lang(lang, "tr") || is_lang(lang, "az")
+}
+
+fn upper(text: &str, lang: &str) -> String {
+    if turkic(lang) {
+        return text.replace('i', "\u{130}").to_uppercase();
+    }
+    if is_lang(lang, "el") && !text.is_ascii() {
+        return greek(text);
+    }
+    text.to_uppercase()
+}
+
+fn lower(text: &str, lang: &str) -> String {
+    if turkic(lang) {
+        let text = text.replace("I\u{307}", "i").replace('\u{130}', "i");
+        return text.replace('I', "\u{131}").to_lowercase();
+    }
+    text.to_lowercase()
+}
+
+/// Capital letters have no accents in Greek, other than a dialytika.
+fn greek(text: &str) -> String {
+    let plain = |c: char| {
+        Some(match c {
+            'ά' | 'Ά' => 'Α',
+            'έ' | 'Έ' => 'Ε',
+            'ή' | 'Ή' => 'Η',
+            'ί' | 'Ί' => 'Ι',
+            'ό' | 'Ό' => 'Ο',
+            'ύ' | 'Ύ' => 'Υ',
+            'ώ' | 'Ώ' => 'Ω',
+            _ => return None,
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    // Whether the letter before had an accent, and whether it was a letter.
+    let (mut accent, mut inside) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let alone = !inside && !chars.peek().is_some_and(|n| n.is_alphabetic());
+        inside = c.is_alphabetic();
+        let had = std::mem::take(&mut accent);
+        match c {
+            'ή' | 'Ή' if alone => out.push('Ή'),
+            'ΐ' => out.push('Ϊ'),
+            'ΰ' => out.push('Ϋ'),
+            // The accent kept these two apart.
+            'ι' | 'Ι' if had => out.push('Ϊ'),
+            'υ' | 'Υ' if had => out.push('Ϋ'),
+            '\u{301}' | '\u{300}' | '\u{342}' => {}
+            _ => match plain(c) {
+                Some(p) => {
+                    accent = matches!(p, 'Α' | 'Ε' | 'Ο' | 'Υ');
+                    out.push(p);
+                }
+                None => out.extend(c.to_uppercase()),
+            },
+        }
+    }
+    out
+}
+
+fn capitalize(text: &str, before: Option<char>, lang: &str) -> String {
+    let mut inside = before.is_some_and(|c| c.is_alphanumeric());
+    let mut out = String::with_capacity(text.len());
+    let dutch = is_lang(lang, "nl");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let word = c.is_alphanumeric() || (inside && (c == '\'' || c == '\u{2019}'));
+        if word && !inside {
+            match c {
+                // One letter that looks like two.
+                '\u{1C4}'..='\u{1C6}' => out.push('\u{1C5}'),
+                '\u{1C7}'..='\u{1C9}' => out.push('\u{1C8}'),
+                '\u{1CA}'..='\u{1CC}' => out.push('\u{1CB}'),
+                '\u{1F1}'..='\u{1F3}' => out.push('\u{1F2}'),
+                'i' if turkic(lang) => out.push('\u{130}'),
+                'i' if dutch && chars.peek() == Some(&'j') => {
+                    chars.next();
+                    out.push_str("IJ");
+                }
+                // Only the first of several letters is a capital.
+                _ => {
+                    let mut up = c.to_uppercase();
+                    out.extend(up.next());
+                    out.extend(up.flat_map(char::to_lowercase));
+                }
+            }
+        } else {
+            out.push(c);
+        }
+        inside = word;
+    }
+    out
+}
+
+fn full_size(c: char) -> char {
+    if (c as u32) < 0x3041 {
+        return c;
+    }
+    let at = SMALL.chars().position(|s| s == c);
+    at.and_then(|i| LARGE.chars().nth(i)).unwrap_or(c)
+}
+
+fn full_width(c: char, spaces: bool) -> char {
+    let n = c as u32;
+    let other = match n {
+        0x20 if spaces => 0x3000,
+        0x21..=0x7E => n + 0xFEE0,
+        0xA2 | 0xA3 => n - 0xA2 + 0xFFE0,
+        0xA5 => 0xFFE5,
+        0xA6 => 0xFFE4,
+        0xAC => 0xFFE2,
+        0xAF => 0xFFE3,
+        0x20A9 => 0xFFE6,
+        0x2985 | 0x2986 => n - 0x2985 + 0xFF5F,
+        0xFF61..=0xFF9F => return KATAKANA.chars().nth(n as usize - 0xFF61).unwrap_or(c),
+        0xFFA0 => 0x3164,
+        0xFFA1..=0xFFBE => n - 0xFFA1 + 0x3131,
+        0xFFC2..=0xFFC7 => n - 0xFFC2 + 0x314F,
+        0xFFCA..=0xFFCF => n - 0xFFCA + 0x3155,
+        0xFFD2..=0xFFD7 => n - 0xFFD2 + 0x315B,
+        0xFFDA..=0xFFDC => n - 0xFFDA + 0x3161,
+        0xFFE8 => 0x2502,
+        0xFFE9..=0xFFEC => n - 0xFFE9 + 0x2190,
+        0xFFED => 0x25A0,
+        0xFFEE => 0x25CB,
+        _ => n,
+    };
+    char::from_u32(other).unwrap_or(c)
+}
+
+/// Whether there may be a character for [`show_controls`] in a text.
+#[inline]
+pub fn may_have_controls(text: &str) -> bool {
+    // No early end, so that this works on many bytes at once.
+    text.bytes().fold(false, |any, b| {
+        any | (b < 0x20) & !matches!(b, b'\t' | b'\n' | b'\r') | (b == 0x7F) | (b == 0xC2)
+    })
+}
+
+/// Control characters that are not white space have to be visible, but fonts
+/// have nothing for them: others are shown in their places.
+#[cold]
+pub fn show_controls(text: &str) -> String {
+    let show = |c: char| match c as u32 {
+        0x9 | 0xA | 0xD => c,
+        n @ 0..=0x1F => char::from_u32(0x2400 + n).unwrap_or(c),
+        0x7F => '\u{2421}',
+        0x80..=0x9F => '\u{FFFD}',
+        _ => c,
+    };
+    text.chars().map(show).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TextTransform::*;
+
+    #[test]
+    fn letters_depend_on_the_language() {
+        let t = |text, t, lang| transform(text, t, Option::None, lang, false);
+        assert_eq!(t("iı", Uppercase, "tr"), "İI");
+        assert_eq!(t("Iİ", Lowercase, "az-Latn"), "ıi");
+        assert_eq!(t("iı", Uppercase, "trx"), "II");
+        assert_eq!(t("μαΐου ή άι", Uppercase, "el"), "ΜΑΪΟΥ Ή ΑΪ");
+        assert_eq!(t("ijs ij", Capitalize, "nl"), "IJs IJ");
+        assert_eq!(t("ǆ ﬁx it's", Capitalize, ""), "ǅ Fix It's");
+    }
+
+    #[test]
+    fn widths_and_kana() {
+        assert_eq!(
+            transform("a ｶ", FullWidth, Option::None, "", true),
+            "ａ\u{3000}カ"
+        );
+        assert_eq!(
+            transform("aﾡ ", UppercaseFullWidth, Option::None, "", false),
+            "Ａㄱ "
+        );
+        assert_eq!(
+            transform("ゃㇰｧ", FullSizeKana, Option::None, "", false),
+            "やクｱ"
+        );
+        assert_eq!(SMALL.chars().count(), LARGE.chars().count());
+        assert_eq!(KATAKANA.chars().count(), 0xFF9F - 0xFF61 + 1);
+    }
+
+    #[test]
+    fn control_characters_show() {
+        assert!(!may_have_controls("a\tb\r\n é"));
+        assert!(may_have_controls("a\u{1}"));
+        assert_eq!(
+            show_controls("a\u{1}\n\u{7F}\u{85}\u{A0}"),
+            "a␁\n␡\u{FFFD}\u{A0}"
+        );
+    }
+}

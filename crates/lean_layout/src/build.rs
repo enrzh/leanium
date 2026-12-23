@@ -22,6 +22,7 @@ use lean_sys::PageVec;
 use crate::boxes::*;
 use crate::leads::{find_leads, Head};
 use crate::letter::first_letter;
+use crate::letters;
 use crate::nodes::Nodes;
 use crate::turn::{inner_style, is_inner, map_style, Turn};
 use crate::{ImageResolver, ResolvedImage};
@@ -1675,8 +1676,18 @@ impl<'a> Builder<'a> {
         let text = match st.text_transform {
             TextTransform::None => text,
             t => {
-                changed = transform(text, t, before.or(buf.text.chars().next_back()));
+                let before = before.or(buf.text.chars().next_back());
+                let lang = st.lang.as_ref().map_or("", |l| l);
+                changed = letters::transform(text, t, before, lang, !collapses(ws));
                 &changed
+            }
+        };
+        let shown;
+        let text = match letters::may_have_controls(text) {
+            false => text,
+            true => {
+                shown = letters::show_controls(text);
+                &shown
             }
         };
         append(buf, text, ws);
@@ -2808,6 +2819,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && decorates(a) == decorates(b)
         && s.white_space == t.white_space
         && s.text_transform == t.text_transform
+        && (s.lang == t.lang || s.text_transform == TextTransform::None)
         && s.quotes == t.quotes
         && s.writing_mode == t.writing_mode
         && s.border_collapse == t.border_collapse
@@ -2866,28 +2878,6 @@ fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
         // Splits next to ASCII, so on character boundaries.
         out.push_str(text.get(start..i).unwrap_or(""));
         buf.space = false;
-    }
-}
-
-fn transform(text: &str, t: TextTransform, before: Option<char>) -> String {
-    match t {
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase => text.to_lowercase(),
-        TextTransform::Capitalize => {
-            let mut inside = before.is_some_and(|c| c.is_alphanumeric());
-            let mut out = String::with_capacity(text.len());
-            for c in text.chars() {
-                let word = c.is_alphanumeric() || (inside && (c == '\'' || c == '\u{2019}'));
-                if word && !inside {
-                    out.extend(c.to_uppercase());
-                } else {
-                    out.push(c);
-                }
-                inside = word;
-            }
-            out
-        }
-        TextTransform::None => text.to_owned(),
     }
 }
 

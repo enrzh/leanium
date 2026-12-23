@@ -1,7 +1,10 @@
 //! Line break opportunities. Plain English-like text, by far the most common
 //! kind, gets a table instead of the full algorithm of UAX 14.
 
+use lean_style::LineBreak;
 use unicode_linebreak::BreakOpportunity;
+
+use crate::letters::is_lang;
 
 /// Classes of ASCII characters whose rules the table knows.
 const OTHER: u8 = 0;
@@ -108,6 +111,82 @@ pub fn find(text: &str, add: &mut dyn FnMut(u32, bool), scratch: &mut Vec<u32>) 
             add(i as u32, kind == BreakOpportunity::Mandatory);
         }
     }
+}
+
+/// Finds breaks between ideographs that the algorithm leaves out because it is
+/// as strict as possible. `part` is the piece of the text with this style.
+pub fn soften(
+    text: &str,
+    part: std::ops::Range<usize>,
+    rule: LineBreak,
+    lang: &str,
+    add: &mut dyn FnMut(usize),
+) {
+    let Some(own) = text.get(part.clone()) else {
+        return;
+    };
+    if matches!(rule, LineBreak::Strict | LineBreak::Anywhere) || own.is_ascii() {
+        return;
+    }
+    let loose = rule == LineBreak::Loose;
+    let asian = is_lang(lang, "ja") || is_lang(lang, "zh");
+    let mut last = text.get(..part.start).and_then(|t| t.chars().next_back());
+    for (i, c) in own.char_indices() {
+        let before = last.replace(c);
+        let Some(before) = before.filter(|b| wide(*b)) else {
+            if loose && inseparable(c) && before == Some(c) {
+                add(part.start + i);
+            }
+            continue;
+        };
+        let ok = match c {
+            _ if small_kana(c) => true,
+            '\u{2010}' | '\u{2013}' => loose || asian && rule == LineBreak::Normal,
+            '\u{301C}' | '\u{30A0}' => asian && loose || rule == LineBreak::Normal && asian,
+            '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}' => loose,
+            '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{FF65}' | '\u{203C}' | '\u{2047}'
+            | '\u{2048}' | '\u{2049}' | '\u{FF01}' | '\u{FF1F}' => loose && asian,
+            '\u{B0}' | '\u{2030}' | '\u{2032}' | '\u{2033}' | '\u{2103}' | '\u{FF05}'
+            | '\u{FFE0}' | '%' => loose && asian,
+            _ => prefix(before) && loose && asian && wide(c),
+        };
+        if ok {
+            add(part.start + i);
+        }
+    }
+}
+
+/// `‥` and `…`
+fn inseparable(c: char) -> bool {
+    matches!(c, '\u{2025}' | '\u{2026}')
+}
+
+/// Signs for currencies and numbers, which hold on to what comes next.
+fn prefix(c: char) -> bool {
+    matches!(
+        c,
+        '\u{20AC}' | '\u{2116}' | '\u{FF04}' | '\u{FFE1}' | '\u{FFE5}'
+    )
+}
+
+/// Small kana and the mark for long sounds.
+fn small_kana(c: char) -> bool {
+    matches!(c as u32,
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308E
+        | 0x3095 | 0x3096 | 0x30A1 | 0x30A3 | 0x30A5 | 0x30A7 | 0x30A9 | 0x30C3 | 0x30E3 | 0x30E5
+        | 0x30E7 | 0x30EE | 0x30F5 | 0x30F6 | 0x30FC | 0x31F0..=0x31FF | 0xFF67..=0xFF70
+        | 0x1B132 | 0x1B150..=0x1B152 | 0x1B155 | 0x1B164..=0x1B167)
+}
+
+/// Ideographs, kana and the like, and the prefixes from above.
+fn wide(c: char) -> bool {
+    prefix(c)
+        || matches!(c as u32,
+            0x2E80..=0x2FFF | 0x3005..=0x3007 | 0x3021..=0x302F | 0x3031..=0x3035 | 0x3038..=0x303C
+            | 0x3041..=0x3096 | 0x309D..=0x309F | 0x30A1..=0x30FA | 0x30FC..=0x31FF
+            | 0x3200..=0x4DBF | 0x4E00..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+            | 0xFF10..=0xFF19 | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A | 0xFF66..=0xFF9D
+            | 0x1B000..=0x1B2FF | 0x1F200..=0x1F2FF | 0x20000..=0x3FFFD)
 }
 
 /// Collects the breaks after spaces, or returns false if the text is not

@@ -7,9 +7,9 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, OverflowWrap,
-    Position, TextAlign, TextOverflow, TextWrapStyle, UnicodeBidi, VerticalAlign, WhiteSpace,
-    WordBreak,
+    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, LineBreak,
+    OverflowWrap, Position, TextAlign, TextAlignLast, TextOverflow, TextStyle, TextWrapStyle,
+    UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
@@ -236,6 +236,8 @@ struct Lines {
     top: f32,
     root: Open,
     align: TextAlign,
+    /// The same for lines at the end of a paragraph.
+    align_last: TextAlign,
     ellipsis: bool,
     quirks: bool,
 }
@@ -506,6 +508,7 @@ impl Engine<'_> {
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
+                        _ if st.text.line_break == LineBreak::Anywhere => Some(true),
                         (WordBreak::BreakAll, _) => Some(true),
                         (WordBreak::BreakWord, _)
                         | (_, OverflowWrap::BreakWord | OverflowWrap::Anywhere) => Some(false),
@@ -635,12 +638,31 @@ impl Engine<'_> {
             }
         };
         crate::breaks::find(text, &mut add, &mut s.simple);
+        if !text.is_ascii() {
+            let mut more = Vec::new();
+            for k in s.items.iter().filter(|k| k.is == Is::Text && !k.nowrap) {
+                let st = &self.st(k.id).text;
+                let lang = st.lang.as_ref().map_or("", |l| l);
+                let part = k.off as usize..(k.off + k.len) as usize;
+                crate::breaks::soften(text, part, st.line_break, lang, &mut |i| {
+                    more.push((i as u32, false))
+                });
+            }
+            if !more.is_empty() {
+                s.breaks.append(&mut more);
+                s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
+                s.breaks.dedup_by_key(|b| b.0);
+            }
+        }
         if any_break {
             for k in s.items.iter().filter(|k| k.break_any == Some(true)) {
-                for i in k.off + 1..k.off + k.len {
+                // Then even between spaces and at the edges of other boxes.
+                let all = self.st(k.id).text.line_break == LineBreak::Anywhere;
+                let from = k.off + u32::from(!all || k.off == 0 || k.nowrap_before);
+                for i in from..k.off + k.len {
                     if text.is_char_boundary(i as usize)
                         && s.sums[i as usize] > s.sums[i as usize - 1]
-                        && text.as_bytes()[i as usize] != b' '
+                        && (all || text.as_bytes()[i as usize] != b' ')
                     {
                         s.breaks.push((i, false));
                     }
@@ -749,7 +771,10 @@ impl Engine<'_> {
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if text.bytes().any(|b| b == b'\t' || b == b'\n') {
             let font = self.texts.info(style, self.styles, self.fonts);
-            let stop = f64::from(font.space * self.styles[style as usize].text.tab_size);
+            let stop = f64::from(match self.styles[style as usize].text.tab_size {
+                px if px < 0.0 => -px,
+                n => (font.space + font.letter_spacing + font.word_spacing) * n,
+            });
             let mut added = 0.0;
             for (i, c) in text.bytes().enumerate() {
                 sums[off + i] += added;
@@ -1016,10 +1041,13 @@ impl Engine<'_> {
     /// break: nothing on them is placed or sized by it.
     fn scales(&self, id: u32, s: &Scratch) -> bool {
         let st = self.st(id);
-        let left = matches!(
-            st.text.text_align,
-            TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft
-        );
+        let left = |a| {
+            matches!(
+                a,
+                TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft
+            )
+        };
+        let left = left(st.text.text_align) && left(align_last(&st.text));
         let plain = |k: &Item| match k.is {
             Is::Text | Is::Break | Is::Close | Is::Abs => true,
             Is::Atom | Is::Float => false,
@@ -1093,6 +1121,7 @@ impl Engine<'_> {
                 filled: false,
             },
             align: st.text.text_align,
+            align_last: align_last(&st.text),
             ellipsis: self.t.b(owner).has(CLIP)
                 && self.st(owner).rare.text_overflow == TextOverflow::Ellipsis,
             // List items have full lines even then.
@@ -1791,8 +1820,15 @@ impl Engine<'_> {
         }
         let slack = (room - pen).max(0.0);
         let mut x0 = l;
-        let align = match cx.align {
-            TextAlign::Start | TextAlign::Justify if s.rtl => TextAlign::Right,
+        let align = match how {
+            End::Soft => cx.align,
+            _ => cx.align_last,
+        };
+        let justify = matches!(align, TextAlign::Justify | TextAlign::JustifyAll);
+        let align = match align {
+            TextAlign::Start | TextAlign::Justify | TextAlign::JustifyAll if s.rtl => {
+                TextAlign::Right
+            }
             TextAlign::End => match s.rtl {
                 true => TextAlign::Left,
                 false => TextAlign::Right,
@@ -1806,7 +1842,7 @@ impl Engine<'_> {
             TextAlign::Center | TextAlign::LegacyCenter => x0 += slack / 2.0,
             _ => {}
         }
-        if cx.align == TextAlign::Justify && how == End::Soft && slack > 0.0 && !s.bidi {
+        if justify && slack > 0.0 && !s.bidi {
             self.justify(s, base, slack);
         }
 
@@ -2107,6 +2143,20 @@ impl Entry {
         dy: 0.0,
         extra: 0.0,
     };
+}
+
+/// Alignment of lines at the end of a paragraph.
+fn align_last(st: &TextStyle) -> TextAlign {
+    match (st.text_align_last, st.text_align) {
+        (TextAlignLast::Auto | TextAlignLast::MatchParent, TextAlign::Justify) => TextAlign::Start,
+        (TextAlignLast::Auto | TextAlignLast::MatchParent, a) => a,
+        (TextAlignLast::Start, _) => TextAlign::Start,
+        (TextAlignLast::End, _) => TextAlign::End,
+        (TextAlignLast::Left, _) => TextAlign::Left,
+        (TextAlignLast::Right, _) => TextAlign::Right,
+        (TextAlignLast::Center, _) => TextAlign::Center,
+        (TextAlignLast::Justify, _) => TextAlign::Justify,
+    }
 }
 
 /// Whether an inline box has nothing to paint itself.
