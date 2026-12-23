@@ -1,6 +1,6 @@
 //! Review of f21ac92..f6c8d54: frames of the same origin share the engine of the
 //! page. What must hold for sides, origins, reach, messages, storage and the end
-//! of frames. Tests that show a defect are ignored with `review: ...`.
+//! of frames.
 //!
 //! All hosts lead to one local server, whatever their names.
 
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{AddressSpace, Client, ClientConfig, MemoryCookieJar};
 use lean_shell::session::{
-    Arrived, Cancel, Command, Navigation, PageSession, SessionOptions, Update,
+    Arrived, Cancel, Command, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update,
 };
 use lean_shell::Viewport;
 
@@ -284,32 +284,27 @@ fn a_sandbox_set_later_counts_for_src() {
 }
 
 #[test]
-#[ignore = "review: a sandbox set after the load is lost when script leads the frame"]
 fn a_sandbox_set_later_counts_for_location() {
     assert_eq!(sandbox_after_load("n.location = '/three'"), "null /three far");
 }
 
 #[test]
-#[ignore = "review: a sandbox set after the load is lost when the frame leads itself"]
 fn a_sandbox_set_later_counts_for_the_frame_itself() {
     assert_eq!(sandbox_after_load("n.go('/three')"), "null /three far");
 }
 
 #[test]
-#[ignore = "review: a sandbox set after the load is lost with reload()"]
 fn a_sandbox_set_later_counts_for_reload() {
     assert_eq!(sandbox_after_load("n.location.reload()"), "null /two far");
 }
 
 #[test]
-#[ignore = "review: a sandbox set after the load is lost with history.back()"]
 fn a_sandbox_set_later_counts_for_back() {
     assert_eq!(sandbox_after_load("n.history.back()"), "null /one far");
 }
 
 /// A policy that the page gets later holds for where its frames go from then on.
 #[test]
-#[ignore = "review: frame-src added after the load is not asked when a frame is led elsewhere"]
 fn a_later_frame_src_counts_for_location() {
     let w = framing("", "<iframe id=f name=n src=/one></iframe>", |_| html("", &tells("tell(location.href)")));
     open(&w, "http://a.test/", |p| {
@@ -325,7 +320,6 @@ fn a_later_frame_src_counts_for_location() {
 /// An empty frame is under the sandbox of its element: with `allow-same-origin`
 /// alone, the page may fill it, but no script of that runs.
 #[test]
-#[ignore = "review: an empty sandboxed frame runs scripts"]
 fn an_empty_sandboxed_frame_runs_no_script() {
     let w = framing("", "<iframe id=f sandbox=allow-same-origin></iframe><script>var ran = []</script>", |_| html("", ""));
     open(&w, "http://a.test/", |p| {
@@ -337,7 +331,6 @@ fn an_empty_sandboxed_frame_runs_no_script() {
 }
 
 #[test]
-#[ignore = "review: an empty sandboxed frame has the origin of the page"]
 fn an_empty_sandboxed_frame_has_an_origin_of_its_own() {
     let w = framing("", "<iframe id=f sandbox=allow-scripts></iframe>", |_| html("", ""));
     open(&w, "http://a.test/", |p| assert_eq!(p.eval("String(f.contentDocument)"), "null"));
@@ -345,7 +338,6 @@ fn an_empty_sandboxed_frame_has_an_origin_of_its_own() {
 
 /// ... and under the policy of the page.
 #[test]
-#[ignore = "review: an empty frame does not have the policy of the page"]
 fn an_empty_frame_has_the_policy_of_the_page() {
     let page = "content-security-policy: script-src 'nonce-1'";
     let w = world(move |_| html(page, "<iframe id=f></iframe><script nonce=1>var ran = []</script>"));
@@ -376,7 +368,6 @@ fn documents_in_the_page_have_its_policy() {
 }
 
 #[test]
-#[ignore = "review: of two navigations at once, the first one wins in a frame"]
 fn the_last_of_two_navigations_wins() {
     let w = framing("", "<iframe id=f name=n src=/one></iframe>", |_| html("", &tells("tell(location.pathname)")));
     open(&w, "http://a.test/", |p| {
@@ -389,7 +380,6 @@ fn the_last_of_two_navigations_wins() {
 
 /// A server that does not answer keeps the frame from nothing else.
 #[test]
-#[ignore = "review: a frame cannot go elsewhere while it waits for a server"]
 fn a_silent_server_does_not_hold_the_frame() {
     let w = framing("", "<iframe id=f></iframe>", |r| {
         if r.url.ends_with("/slow") {
@@ -569,13 +559,11 @@ fn referrer_of_a_led_frame(page: &'static str, how: &str) -> String {
 }
 
 #[test]
-#[ignore = "review: a guest led by the page sends its own URL as Referer"]
 fn the_page_leads_a_frame_of_its_origin() {
     assert_eq!(referrer_of_a_led_frame("", "n.location = '/led'"), "http://a.test/");
 }
 
 #[test]
-#[ignore = "review: a guest led by a page with no-referrer sends a Referer"]
 fn the_page_leads_a_frame_and_keeps_its_policy() {
     assert_eq!(referrer_of_a_led_frame("referrer-policy: no-referrer", "n.location = 'http://b.test/led'"), "-");
 }
@@ -589,7 +577,6 @@ fn a_guest_leads_a_frame_of_another_origin() {
 }
 
 #[test]
-#[ignore = "review: a frame led by the page gets the referrer of a guest"]
 fn the_page_leads_a_frame_beside_a_guest() {
     assert_eq!(
         referrer_of_a_led_frame("referrer-policy: no-referrer", "setTimeout(() => { other.location = 'http://b.test/led' })"),
@@ -731,7 +718,6 @@ fn policies_of_guests_are_their_own() {
 
 /// A sandbox that asks for a click before the page is led away.
 #[test]
-#[ignore = "review: a sandboxed guest leads the page away without a click"]
 fn a_sandboxed_guest_needs_a_click_to_leave() {
     let flags = "allow-scripts allow-same-origin allow-top-navigation-by-user-activation";
     let body = format!("<iframe sandbox='{flags}' src=/in></iframe>");
@@ -740,6 +726,73 @@ fn a_sandboxed_guest_needs_a_click_to_leave() {
         p.hears("http://a.test in");
         p.linger();
         assert_eq!(p.leaves().map(|to| to.url), None);
+    });
+}
+
+/// A click in another document of the engine is none in the sandboxed guest; one
+/// in the guest itself lets it lead the page away, with its own referrer.
+#[test]
+fn only_a_click_in_the_guest_counts() {
+    let flags = "allow-scripts allow-same-origin allow-top-navigation-by-user-activation";
+    let body = format!("<style>* {{ margin: 0 }} iframe {{ display: block; border: 0; width: 300px; height: 100px }}</style>
+        <iframe src=/beside></iframe><iframe sandbox='{flags}' src=/in></iframe>");
+    let say = tells("var clicks = 0; onmousedown = () => { clicks++ }; var go = to => { top.location = to }; tell(location.pathname)");
+    let w = framing("", Box::leak(body.into_boxed_str()), move |_| html("", &format!("<body style='height:100px'>{say}")));
+    open(&w, "http://a.test/", |p| {
+        p.hears("http://a.test /beside; http://a.test /in");
+        let click = |p: &mut Page, y: f32| {
+            for kind in [MouseKind::Move, MouseKind::Down(1), MouseKind::Up(1)] {
+                p.s.command(Command::Mouse { kind, point: (20.0, y), mods: Mods::default() }, p.now);
+            }
+            p.linger();
+        };
+        let go = "frames[1].setTimeout(\"go('http://c.test/away')\"); 0";
+        // In the page, and in the guest beside it.
+        click(p, 350.0);
+        click(p, 50.0);
+        assert_eq!(p.eval("frames[0].clicks + ' ' + frames[1].clicks"), "1 0");
+        p.eval(go);
+        p.linger();
+        assert_eq!(p.leaves().map(|to| to.url), None);
+        click(p, 150.0);
+        assert_eq!(p.eval("frames[1].clicks"), "1");
+        p.eval(go);
+        p.linger();
+        let to = p.leaves().expect("it was clicked");
+        assert_eq!((to.url.as_str(), to.initiator.unwrap().url.as_str()), ("http://c.test/away", "http://a.test/in"));
+    });
+}
+
+/// Without an origin, there is no storage at all; not even an empty one.
+#[test]
+fn storage_without_an_origin_throws() {
+    let ask = "tell(['localStorage', 'sessionStorage'].map(n => { try { return typeof window[n] } catch (e) { return e.name } }).join() + ' ' + typeof Storage)";
+    let w = framing("", "<iframe sandbox=allow-scripts src=/box></iframe><iframe src=/free></iframe>", move |_| html("", &tells(ask)));
+    open(&w, "http://a.test/", |p| p.hears("http://a.test object,object function; null SecurityError,SecurityError function"));
+}
+
+/// A frame that is emptied again is under what its element says by then.
+#[test]
+fn an_emptied_frame_is_sandboxed_anew() {
+    let w = framing("", "<iframe id=f src=/one></iframe><script>var ran = []</script>", |_| html("", &tells("tell('one')")));
+    open(&w, "http://a.test/", |p| {
+        p.hears("http://a.test one");
+        p.eval("f.sandbox = 'allow-same-origin'; f.src = 'about:blank'; 0");
+        p.linger();
+        p.eval("const d = f.contentDocument, s = d.createElement('script'); s.textContent = 'parent.ran.push(1)'; d.documentElement.append(s); 0");
+        assert_eq!(p.eval("ran.join()"), "");
+        p.eval("f.sandbox = 'allow-scripts'; f.src = '/one'; heard.length = 0; 0");
+        p.hears("null one");
+        p.eval("f.removeAttribute('src'); 0");
+        p.linger();
+        assert_eq!(p.eval("String(f.contentDocument)"), "null");
+        // And without one, script runs in it again.
+        p.eval("f.removeAttribute('sandbox'); f.src = '/one'; heard.length = 0; 0");
+        p.hears("http://a.test one");
+        p.eval("f.src = 'about:blank'; 0");
+        p.linger();
+        p.eval("{ const d = f.contentDocument, s = d.createElement('script'); s.textContent = 'parent.ran.push(2)'; d.documentElement.append(s) } 0");
+        assert_eq!(p.eval("ran.join()"), "2");
     });
 }
 
@@ -840,7 +893,6 @@ fn observers_end_with_their_frame() {
 
 /// Only the last of many navigations of one task is worth a request.
 #[test]
-#[ignore = "review: each of many navigations of a frame is loaded, one after the other"]
 fn many_navigations_are_one() {
     let w = framing("", "<iframe id=f name=n src=http://b.test/one></iframe>", |_| html("", &tells("tell(location.pathname)")));
     open(&w, "http://a.test/", |p| {
@@ -851,8 +903,9 @@ fn many_navigations_are_one() {
             p.s.run(Instant::now());
             std::thread::sleep(Duration::from_millis(1));
         }
+        // The server has seen the request; the answer still has to run.
+        p.until("heard.at(-1)", "http://b.test /199");
         let hits = w.outside.take().iter().filter(|r| r.url.contains("b.test/")).count();
-        assert_eq!(p.eval("heard.at(-1)"), "http://b.test /199", "after {hits} requests");
         assert!(hits < 20, "{hits} requests");
     });
 }

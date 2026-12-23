@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use lean_dom::NodeId;
 use lean_js::{
-    CanvasFont, CanvasTextMetrics, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, JsHost, LogLevel,
+    CanvasFont, CanvasTextMetrics, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, JsHost, LogLevel,
     ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
@@ -40,12 +40,18 @@ impl Blank {
     }
 }
 
-/// The document. Without `origin`, nothing in it can be measured.
+/// The document, under the policies of the page around it and the sandbox of
+/// its element. Without `origin`, nothing in it can be measured and no script
+/// runs.
 pub(crate) fn blank(origin: Option<Origin>) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
+    let page = origin.as_ref().map(|o| o.page.security.clone());
     let host = Blank { origin, shell: None };
     let document = lean_dom::parse_html(b"", None);
-    FrameInit { viewport, ..FrameInit::new(Box::new(host), document, "about:blank") }
+    let init = FrameInit { viewport, ..FrameInit::new(Box::new(host), document, "about:blank") };
+    let Some(page) = page else { return init };
+    let origin = if page.origin().is_opaque() { FrameOrigin::Opaque } else { FrameOrigin::Parent };
+    FrameInit { origin, sandbox: page.sandbox(), ..init }
 }
 
 impl JsHost for Blank {
@@ -56,11 +62,11 @@ impl JsHost for Blank {
     }
 
     fn has_content_policy(&mut self) -> bool {
-        self.shell().is_some_and(|s| s.has_content_policy())
+        self.shell().is_none_or(|s| s.has_content_policy())
     }
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
-        self.shell().is_none_or(|s| s.allows(check))
+        self.shell().is_some_and(|s| s.allows(check))
     }
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {

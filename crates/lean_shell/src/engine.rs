@@ -54,6 +54,11 @@ impl Js {
         &self.page.windows
     }
 
+    /// Which of the documents this is.
+    pub fn frame(&self) -> FrameId {
+        self.frame
+    }
+
     /// The tasks run so far, in any of the documents.
     pub fn ran(&self) -> u64 {
         self.page.ran.get()

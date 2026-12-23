@@ -8,7 +8,8 @@
 // and keeps lone surrogates; nobody outside takes them apart.
 //
 // With `index`, it is called later: another page has changed an area. Without
-// `change`, nobody knows how.
+// `change`, nobody knows how. Without `index`, `change` says whether the document
+// has an origin like no other, which has no storage.
 (function (secret, index, change) {
   'use strict';
   const { parse, stringify } = JSON;
@@ -52,6 +53,16 @@
       }
     }
     internals.stored(name, key, old, now, url);
+    return;
+  }
+  if (change === true) {
+    for (const name of names) {
+      defineProperty(window, name, {
+        configurable: true,
+        enumerable: true,
+        get() { throw new DOMException(`a document without an origin has no ${name}`, 'SecurityError'); },
+      });
+    }
     return;
   }
   names.forEach((name, i) => {

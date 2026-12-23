@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use lean_net::Client;
 use lean_paint::{Color, Point, RasterAssets, Rect};
 
-use super::{Mailbox, News, Order, Picture, Seat, Status, Target};
+use super::{Inline, Mailbox, News, Order, Picture, Seat, Status, Step, Target, Wish, ACTIVATION};
 use crate::bars::Bar;
 use crate::engine::Js;
 use crate::options::Viewport;
@@ -24,8 +24,6 @@ const SIZE_PATIENCE: Duration = Duration::from_millis(500);
 const RESTLESS: Duration = Duration::from_millis(1500);
 /// Timers this close may change what is seen.
 const SOON: Duration = Duration::from_millis(100);
-/// A new tab may be opened for so long after a click.
-const ACTIVATION: Duration = Duration::from_secs(5);
 /// What an arrow key moves.
 const LINE: f32 = 40.0;
 
@@ -64,7 +62,7 @@ pub(crate) struct Handed {
 
 /// Shows one document after the other until the frame ends, or until one goes
 /// to the engine of the document around it.
-pub(super) fn live(birth: Birth, state: State, first: (Target, bool)) {
+pub(super) fn live(birth: Birth, state: State, first: Target) {
     go_on(birth, state, Some(first), None);
 }
 
@@ -74,13 +72,18 @@ pub(super) fn live_after(handed: Handed) {
     go_on(birth, state, None, Some((target, arrived)));
 }
 
-fn go_on(birth: Birth, mut state: State, mut next: Option<(Target, bool)>, mut here: Option<(Target, Arrived)>) {
+fn go_on(birth: Birth, mut state: State, mut next: Option<Target>, mut here: Option<(Target, Arrived)>) {
     loop {
         let (target, arrived) = match (here.take(), next.take()) {
             (Some((target, arrived)), _) => (target, Ok(arrived)),
-            (None, Some((target, replace))) => {
-                state.begin(&target, replace);
+            (None, Some(target)) => {
                 let arrived = birth.fetch(&target);
+                if birth.mail.is_led() {
+                    // Nobody sees this one.
+                    next = birth.rest(&mut state);
+                    continue;
+                }
+                state.begin(&target);
                 (target, arrived)
             }
             (None, None) => return,
@@ -94,7 +97,7 @@ fn go_on(birth: Birth, mut state: State, mut next: Option<(Target, bool)>, mut h
                 birth.mail.news(News::Console(format!("Warn: a frame shows nothing: {error}")));
                 birth.mail.clear();
                 state.loads += 1;
-                next = birth.rest(&mut state, |to| Target { to, inline: None, embedding: target.embedding.clone() });
+                next = birth.rest(&mut state);
                 continue;
             }
         };
@@ -130,7 +133,7 @@ pub(super) struct Near {
 pub(super) struct Leave {
     pub birth: Birth,
     pub state: State,
-    pub next: Option<(Target, bool)>,
+    pub next: Option<Target>,
 }
 
 impl Near {
@@ -144,8 +147,8 @@ impl Near {
     }
 
     /// For a document whose text is here.
-    pub fn inline(birth: Birth, mut state: State, target: Target, replace: bool) -> Near {
-        state.begin(&target, replace);
+    pub fn inline(birth: Birth, mut state: State, target: Target) -> Near {
+        state.begin(&target);
         let arrived = birth.inline(&target);
         Near { birth, state, arrived: Some((arrived, target)), page: None, until: None }
     }
@@ -207,7 +210,8 @@ const MAX_PAST: usize = 50;
 
 /// An entry in the history of a frame.
 struct Entry {
-    target: Target,
+    to: Navigation,
+    inline: Option<Arc<Inline>>,
     /// The document that it belongs to, by number, and which one of its
     /// entries it is. Entries of a document that is gone load it again.
     document: u32,
@@ -216,9 +220,13 @@ struct Entry {
 
 impl State {
     /// Another document begins.
-    fn begin(&mut self, target: &Target, replace: bool) {
+    fn begin(&mut self, target: &Target) {
         self.next += 1;
-        self.note(Entry { target: target.clone(), document: self.next, state: 0 }, replace);
+        if let Step::To(at) = target.step {
+            self.at = at.min(self.past.len().saturating_sub(1));
+        }
+        let entry = Entry { to: target.to.clone(), inline: target.inline.clone(), document: self.next, state: 0 };
+        self.note(entry, target.step != Step::New);
     }
 
     /// There is another entry, after the current one or instead of it.
@@ -269,7 +277,7 @@ impl Birth {
         match &target.inline {
             Some(_) => Ok(self.inline(target)),
             None => {
-                let (embedding, cancel) = (Some(&target.embedding), self.mail.request.clone());
+                let (embedding, cancel) = (Some(&target.embedding), self.mail.begin_request());
                 Arrived::fetch_for(&self.client, &target.to, self.options.clone(), embedding, cancel)
             }
         }
@@ -305,7 +313,6 @@ impl Birth {
             held: false,
             seat: self.seat.clone(),
             frame_at: Instant::now(),
-            target,
         };
         if let Some(y) = page.session.anchor() {
             page.scroll_to(page.session.scroll().0, y);
@@ -317,7 +324,7 @@ impl Birth {
     }
 
     /// Nothing is shown. Waits for something else.
-    fn rest(&self, state: &mut State, next: impl Fn(Navigation) -> Target) -> Option<(Target, bool)> {
+    fn rest(&self, state: &mut State) -> Option<Target> {
         loop {
             self.mail.set_status(Status { loads: state.loads, ..Status::default() });
             self.seat.group.set_bytes(self.seat.me, 0);
@@ -327,8 +334,7 @@ impl Birth {
             }
             while let Some(order) = self.mail.next() {
                 match order {
-                    Order::Go(target) => return Some((*target, false)),
-                    Order::Lead(to) => return Some((next(to), false)),
+                    Order::Go(target) => return Some(*target),
                     Order::Size(size) => state.size = Some(size),
                     Order::Shown(on) => state.shown = on,
                     Order::Visible(on) => state.visible = on,
@@ -342,11 +348,6 @@ impl Birth {
 pub(super) enum After {
     End,
     Go(Box<Target>),
-    /// Whether it replaces the current entry of the history.
-    Lead(Navigation, bool),
-    Again,
-    /// Another entry of the history.
-    Back(Box<Target>),
 }
 
 struct Page {
@@ -366,26 +367,22 @@ struct Page {
     seat: Seat,
     /// When the next picture is due.
     frame_at: Instant,
-    target: Target,
 }
 
 impl Page {
-    /// Ends the document. Returns what follows it, `None` for nothing, and
-    /// whether that takes its place in the history.
-    fn close(self, after: After) -> Option<(Target, bool)> {
-        let Page { session, target, .. } = self;
-        session.close();
-        let Target { to, inline, embedding } = target;
+    /// Ends the document. Returns what follows it, `None` for nothing.
+    fn close(self, after: After) -> Option<Target> {
+        self.session.close();
         match after {
             After::End => None,
-            After::Go(target) => Some((*target, false)),
-            After::Lead(to, replace) => Some((Target { to, inline: None, embedding }, replace)),
-            After::Again => {
-                let to = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..to };
-                Some((Target { to, inline, embedding }, true))
-            }
-            After::Back(target) => Some((*target, true)),
+            After::Go(target) => Some(*target),
         }
+    }
+
+    /// Wants to show something else. The document around has the last word: its
+    /// element and policies may be others by now.
+    fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, step: Step) {
+        self.seat.group.ask(self.seat.me, Wish { to, inline, step });
     }
 
     /// Does what is due. Returns when there is more to do, or what comes after
@@ -409,9 +406,7 @@ impl Page {
             self.session.animate();
             self.session.refresh();
         }
-        if let Some(after) = self.follow(state) {
-            return Err(after);
-        }
+        self.follow(state);
         let blocked = paints && !self.mail.has_room();
         if paints && !blocked {
             // A document that got shorter does not stay beyond its end.
@@ -505,13 +500,12 @@ impl Page {
                 self.session.unfocus();
             }
             Order::Go(target) => return Some(After::Go(target)),
-            Order::Lead(to) => return Some(After::Lead(to, false)),
         }
         None
     }
 
     /// Does what the page wants from its browser.
-    fn follow(&mut self, state: &mut State) -> Option<After> {
+    fn follow(&mut self, state: &mut State) {
         // Scrolling can lead to more.
         for _ in 0..10 {
             let updates = self.session.take_updates();
@@ -537,28 +531,33 @@ impl Page {
                             self.mail.news(News::Open(to));
                         }
                     }
-                    Update::Navigate { to, replace, .. } => return Some(After::Lead(to, replace)),
+                    Update::Navigate { to, replace, .. } => {
+                        self.ask(to, None, if replace { Step::Same } else { Step::New });
+                    }
                     Update::SameDocument { url, state: number, push } => {
                         let Some(now) = state.past.get(state.at) else { continue };
-                        let mut target = now.target.clone();
-                        target.to.url = url;
-                        state.note(Entry { target, document: state.next, state: number }, !push);
+                        let to = Navigation { url, ..now.to.clone() };
+                        state.note(Entry { to, inline: now.inline.clone(), document: state.next, state: number }, !push);
                     }
                     Update::Travel(by) => {
                         // Not beyond the first one: that is the history of the page.
                         let to = usize::try_from(state.at as i64 + i64::from(by)).ok();
                         let Some((to, entry)) = to.and_then(|i| Some((i, state.past.get(i)?))) else { continue };
-                        state.at = to;
                         if entry.document != state.next {
-                            let mut target = entry.target.clone();
                             // Nothing is sent twice.
-                            target.to.post = None;
-                            return Some(After::Back(Box::new(target)));
+                            let target = Navigation { post: None, ..entry.to.clone() };
+                            self.ask(target, entry.inline.clone(), Step::To(to));
+                            continue;
                         }
-                        let travel = Command::Travel { url: entry.target.to.url.clone(), state: entry.state };
+                        let travel = Command::Travel { url: entry.to.url.clone(), state: entry.state };
+                        state.at = to;
                         self.session.command(travel, Instant::now());
                     }
-                    Update::Reload(_) => return Some(After::Again),
+                    Update::Reload(_) => {
+                        let Some(now) = state.past.get(state.at) else { continue };
+                        let to = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..now.to.clone() };
+                        self.ask(to, now.inline.clone(), Step::Same);
+                    }
                     Update::Hover { cursor, link } => self.mail.news(News::Hover(cursor, link)),
                     Update::Popup(popup) => {
                         let (dx, dy) = self.session.scroll();
@@ -576,7 +575,6 @@ impl Page {
             }
         }
         self.session.take_exit().map(|back| self.mail.news(News::Out(back)));
-        None
     }
 
     fn scroll_to(&mut self, x: f32, y: f32) {

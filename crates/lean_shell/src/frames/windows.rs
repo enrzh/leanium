@@ -21,20 +21,23 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Instant;
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_style::Url;
 use lean_js::{
-    DomView, FrameId, FrameInit, FrameOrigin, JsError, JsHost, JsRuntime, LogLevel, NavigationRequest, Waker,
+    DomView, FrameId, FrameInit, FrameOrigin, JsError, JsHost, JsRuntime, LogLevel, NavigationKind, NavigationRequest, Waker,
 };
 
 use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
-use super::Lead;
+use super::{Lead, Step, ACTIVATION};
 use crate::clock::Clock;
 use crate::engine::Js;
-use crate::session::{decode, js_string, random_name};
+use crate::script_host::Services;
+use crate::session::{decode, js_string, random_name, resolve_link, Navigation};
 
 /// Empty frames that are made before script asks for them. They show in
 /// `window.length`.
@@ -52,6 +55,62 @@ pub(crate) struct Desk {
     pub blanks: BTreeMap<u32, blank::Origin>,
     /// For the console.
     pub notes: Vec<String>,
+    /// Whose script runs in a frame of the engine.
+    speakers: BTreeMap<FrameId, Speaker>,
+}
+
+/// A document whose script may lead others elsewhere.
+#[derive(Clone)]
+struct Speaker {
+    services: Weak<RefCell<Services>>,
+    /// They are its own, not those of the document around an empty one.
+    own: bool,
+}
+
+impl Desk {
+    /// The script in a frame is that of a document.
+    pub fn speak(&mut self, frame: FrameId, services: &Rc<RefCell<Services>>) {
+        self.speakers.insert(frame, Speaker { services: Rc::downgrade(services), own: true });
+    }
+
+    /// Whether script of the document itself asks.
+    pub fn is_own(&self, request: &NavigationRequest, services: &Rc<RefCell<Services>>) -> bool {
+        let speaker = self.speakers.get(&request.initiator);
+        speaker.is_some_and(|s| s.own && s.services.as_ptr() == Rc::as_ptr(services))
+    }
+
+    /// Where a script leads the document `to`: with the referrer of its own
+    /// document, and only if that may do so now. What the script engine has
+    /// checked are the sandboxes; whether the user has just clicked is known
+    /// here, for each document on its own.
+    pub fn judge(&self, to: u32, request: &NavigationRequest) -> Option<Lead> {
+        let speaker = self.speakers.get(&request.initiator).cloned();
+        // An empty document that nobody has looked at yet belongs to one of
+        // those of the engine, which all have one origin.
+        let speaker = speaker.or_else(|| self.speakers.values().find(|s| s.own).map(|s| Speaker { own: false, ..s.clone() }))?;
+        let services = speaker.services.upgrade()?;
+        let services = services.borrow();
+        let (page, seat) = (&services.page.security, &services.frames.seat);
+        let touched = speaker.own && services.touched.is_some_and(|at: Instant| at.elapsed() < ACTIVATION);
+        let allowed = match to {
+            _ if to == seat.me && speaker.own => true,
+            TOP => page.may_leave_page(touched) && (touched || !request.needs_activation),
+            _ => seat.group.may_lead(seat.me, to),
+        };
+        if !allowed {
+            page.warn("a frame may not lead the page around it elsewhere".into());
+            return None;
+        }
+        let url = resolve_link(page.url(), page.url(), request.url)?;
+        let mut initiator = page.as_initiator();
+        // It may have given itself another one of its origin.
+        if let Some(own) = Url::parse(request.initiator_url).ok().filter(|u| speaker.own && !matches!(u.scheme(), "about" | "data")) {
+            initiator.url = own;
+        }
+        let step = if request.kind == NavigationKind::Push { Step::New } else { Step::Same };
+        let to_url = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
+        Some(Lead { id: to, to: to_url, step })
+    }
 }
 
 /// The host of a stand-in.
@@ -92,7 +151,9 @@ impl JsHost for StandIn {
     fn uncaught(&mut self, _: &JsError) {}
 
     fn navigate(&mut self, request: &NavigationRequest) -> bool {
-        self.desk.borrow_mut().leads.push(Lead { id: self.id, url: request.url.to_owned(), form: false, post: None });
+        let desk = &mut *self.desk.borrow_mut();
+        let lead = desk.judge(self.id, request);
+        desk.leads.extend(lead);
         true
     }
 
@@ -127,10 +188,14 @@ struct Known {
     origin: Option<Option<String>>,
     /// Script runs in it.
     stirs: bool,
+    /// See [`hollow`].
+    hollow: bool,
 }
 
-/// An empty document in the place of one that has ended. It has the origin of
-/// the document around it, but nobody finds anything in it.
+/// An empty document in the place of one that has ended, until the next one is
+/// there. It has the origin of the document around it, but nobody finds
+/// anything in it, and no script runs there: which sandbox and which policies
+/// hold for the frame now is not known here.
 fn hollow() -> FrameInit {
     blank(None)
 }
@@ -211,9 +276,10 @@ impl Windows {
         }
     }
 
-    /// Whether the engine has a document for a frame.
-    pub fn knows(&self, id: u32) -> bool {
-        self.known.contains_key(&id)
+    /// Whether a frame needs an empty document. `idle` says that none is on its
+    /// way.
+    pub fn wants_blank(&self, id: u32, idle: bool) -> bool {
+        self.known.get(&id).is_none_or(|k| idle && (k.hollow || k.origin.is_some()))
     }
 
     /// Gives a frame of a real document a real one, with the same origin.
@@ -235,7 +301,7 @@ impl Windows {
         };
         let frame = frame.map_err(|e| e.to_string())?;
         let origin = self.group.origin(id);
-        self.known.insert(id, Known { frame, parent, element, name, origin, stirs: true });
+        self.known.insert(id, Known { frame, parent, element, name, origin, stirs: true, hollow: false });
         self.desk.borrow_mut().reals.insert(id);
         self.version = None;
         Ok(frame)
@@ -251,7 +317,8 @@ impl Windows {
         self.version = None;
         if let Some(k) = self.known.get_mut(&id) {
             // An empty document is as it was with the first one.
-            (k.origin, k.stirs) = (None, false);
+            (k.origin, k.stirs, k.hollow) = (None, false, true);
+            self.desk.borrow_mut().speakers.remove(&k.frame);
             let _ = js.navigate_frame(k.frame, hollow());
         }
     }
@@ -278,7 +345,11 @@ impl Windows {
         let gone: Vec<u32> = self.known.keys().copied().filter(|id| !all.iter().any(|s| s.id == *id)).collect();
         for id in gone {
             if let Some(k) = self.known.remove(&id) {
-                self.desk.borrow_mut().reals.remove(&id);
+                {
+                    let desk = &mut *self.desk.borrow_mut();
+                    desk.reals.remove(&id);
+                    desk.speakers.remove(&k.frame);
+                }
                 self.own.remove(&id);
                 js.drop_frame(k.frame);
             }
@@ -322,6 +393,7 @@ impl Windows {
                         name: spot.name.clone(),
                         origin: spot.origin.clone(),
                         stirs: true,
+                        hollow: false,
                     };
                     self.known.insert(spot.id, known);
                     entered = Some(frame);
@@ -367,15 +439,17 @@ impl Windows {
         let element = empty().root();
         let (frame, parent) = (FrameId::MAIN, FrameId::MAIN);
         let known =
-            Known { frame, parent, element, name: String::new(), origin: spot.origin.clone(), stirs: false };
+            Known { frame, parent, element, name: String::new(), origin: spot.origin.clone(), stirs: false, hollow: false };
         self.known.insert(TOP, known);
     }
 
     /// Makes a stand-in, or gives it the origin that its document has now.
     fn stand_in(&mut self, js: &mut JsRuntime, spot: &Spot, parent: FrameId, element: NodeId, mine: bool) {
+        let origin = self.desk.borrow_mut().blanks.remove(&spot.id).filter(|_| spot.origin.is_none() && mine);
+        let is_blank = origin.is_some();
         let init = || {
             if spot.origin.is_none() && mine {
-                return blank(self.desk.borrow_mut().blanks.remove(&spot.id));
+                return blank(origin);
             }
             let (url, target) = place_of(&spot.origin);
             let host = StandIn {
@@ -389,15 +463,16 @@ impl Windows {
             FrameInit { origin: FrameOrigin::Url, ..FrameInit::new(Box::new(host), empty(), &url) }
         };
         let frame = match self.known.get(&spot.id) {
-            Some(k) if k.origin == spot.origin && k.name == spot.name => return,
+            Some(k) if k.origin == spot.origin && k.name == spot.name && !(k.hollow && is_blank) => return,
             Some(k) => Some(k.frame),
             // Script may have asked for it.
             None => js.frame_of(parent, element),
         };
         let named = || FrameInit { name: Some(spot.name.clone()), ..init() };
+        // What script has done to an empty one stays.
+        let kept = frame.is_some() && spot.origin.is_none() && !self.known.contains_key(&spot.id);
         let frame = match frame {
-            // What script has done to an empty one stays.
-            Some(frame) if spot.origin.is_none() && !self.known.contains_key(&spot.id) => Some(frame),
+            Some(frame) if kept => Some(frame),
             Some(frame) => js.navigate_frame(frame, named()).is_ok().then_some(frame),
             None => js.create_frame(parent, element, named()).ok(),
         };
@@ -409,8 +484,16 @@ impl Windows {
                 name: spot.name.clone(),
                 origin: spot.origin.clone(),
                 stirs: false,
+                hollow: spot.origin.is_none() && mine && !is_blank && !kept,
             };
             self.known.insert(spot.id, known);
+            let desk = &mut *self.desk.borrow_mut();
+            let around = desk.speakers.get(&parent).filter(|_| spot.origin.is_none() && mine);
+            if let Some(around) = around.map(|s| Speaker { own: false, ..s.clone() }) {
+                desk.speakers.insert(frame, around);
+            } else {
+                desk.speakers.remove(&frame);
+            }
         }
     }
 

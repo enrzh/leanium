@@ -369,7 +369,7 @@ impl PageSession<'_> {
             return;
         }
         if matches!(kind, MouseKind::Down(_)) {
-            self.touched = Some(now);
+            self.touch(now);
         }
         match (kind, hit) {
             (MouseKind::Move, Some(_)) => {

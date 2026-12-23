@@ -3,23 +3,21 @@
 
 use std::time::{Duration, Instant};
 
-use lean_dom::{Document, NodeId};
+use lean_dom::NodeId;
 use lean_layout::HitResult;
 use lean_paint::Rect;
 use lean_style::Url;
 
 use super::input::content_box;
 use super::{
-    resolve_link, Command, FormBody, Engine, Hold, Key, Listens, Mods, MouseKind, Navigation, PageSession,
+    Command, FormBody, Engine, Hold, Key, Listens, Mods, MouseKind, Navigation, PageSession,
     ReferrerPolicy, Update,
 };
 use crate::frames::Goal;
 use crate::bars::Bar;
-use crate::frames::{News, Order, Place, Status, TOP};
+use crate::frames::{Lead, News, Order, Place, Status, Step, ACTIVATION, TOP};
 use crate::options::Viewport;
 
-/// How long after a click or a key a frame may lead the page elsewhere.
-pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
 /// Movements of the wheel closer than this belong together.
 const GESTURE: Duration = Duration::from_millis(200);
 
@@ -76,11 +74,20 @@ impl PageSession<'_> {
         for (node, news) in news {
             self.frame_told(node, news);
         }
-        for lead in leads {
-            if let Some(url) = resolve_link(&self.page_url, &self.base, &lead.url) {
-                let to = self.navigation(url, lead.post, None, lead.form);
-                self.lead(lead.id, to);
+        let is_top = self.services.borrow().frames.seat.me == TOP;
+        for Lead { id, to, step } in leads {
+            if id == TOP && is_top {
+                self.updates.push(Update::Navigate { to, new_tab: false, replace: step != Step::New });
+            } else {
+                self.services.borrow().frames.lead(id, to, step);
             }
+        }
+        if self.services.borrow().frames.is_asking() {
+            self.engine.doc(|doc| {
+                let services = &mut *self.services.borrow_mut();
+                let page = services.page.security.clone();
+                services.frames.grant(doc, &page);
+            });
         }
         let away = {
             let seat = &self.services.borrow().frames.seat;
@@ -203,7 +210,7 @@ impl PageSession<'_> {
         match kind {
             MouseKind::Down(_) => {
                 self.input.frame_buttons += 1;
-                self.touched = Some(now);
+                self.touch(now);
                 self.input.selection = None;
                 self.focus_frame(node);
             }
@@ -287,8 +294,10 @@ impl PageSession<'_> {
 
     /// Has another document of the page replaced, if this one may do that.
     pub(super) fn lead(&mut self, id: u32, to: Navigation) {
-        let touched = self.touched.is_some_and(|at| at.elapsed() < ACTIVATION);
-        let me = self.services.borrow().frames.seat.me;
+        let (touched, me) = {
+            let s = self.services.borrow();
+            (s.touched.is_some_and(|at| at.elapsed() < ACTIVATION), s.frames.seat.me)
+        };
         let allowed = match id {
             _ if id == me => true,
             TOP => self.security.may_leave_page(touched),
@@ -300,8 +309,7 @@ impl PageSession<'_> {
         if id == me {
             return self.updates.push(Update::Navigate { to, new_tab: false, replace: false });
         }
-        let security = self.security.clone();
-        self.engine.doc(|doc: &Document| self.services.borrow_mut().frames.lead(id, to, doc, &security));
+        self.services.borrow().frames.lead(id, to, Step::New);
     }
 
     pub(super) fn navigation(&self, to: Url, post: Option<FormBody>, referrer: Option<ReferrerPolicy>, form: bool) -> Navigation {
@@ -342,7 +350,7 @@ impl PageSession<'_> {
 
     /// The user has just done something in it.
     pub(crate) fn touch(&mut self, now: Instant) {
-        self.touched = Some(now);
+        self.services.borrow_mut().touched = Some(now);
     }
 
     /// The frame is far from what the user sees: no animations, and timers now

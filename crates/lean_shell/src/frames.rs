@@ -41,7 +41,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::Client;
@@ -49,7 +49,7 @@ use lean_style::Url;
 
 pub(crate) use group::{Group, Letter, TOP};
 pub(crate) use blank::{blank, Origin as BlankOrigin};
-pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Target};
+pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Step, Target, Wish};
 
 use child::{Around, Birth, Leave, Near, State};
 use windows::Desk;
@@ -60,7 +60,7 @@ use crate::options::Viewport;
 use crate::engine::Js;
 use crate::script_host::{Bell, Services};
 use crate::security::{Embedding, Origin, PageSecurity, ReferrerPolicy};
-use crate::session::{FormBody, Navigation, SessionOptions};
+use crate::session::{Navigation, SessionOptions};
 use crate::shadow::below;
 
 /// Frames with a document on one page.
@@ -74,6 +74,9 @@ const MAX_HEAP: usize = 128 << 20;
 const MAX_IMAGES: usize = 16 << 20;
 /// `<iframe>` elements that are looked at, with or without a document.
 const MAX_ELEMENTS: usize = 500;
+/// How long after a click or a key a document may open a tab, or lead the page
+/// elsewhere if it may not do that by itself.
+pub(crate) const ACTIVATION: Duration = Duration::from_secs(5);
 
 /// Where a document is on its page.
 #[derive(Clone, Default)]
@@ -112,13 +115,12 @@ pub(crate) enum Goal {
     Window(u32),
 }
 
-/// A script leads a frame, or the page, elsewhere.
+/// A script leads a frame, or the page, elsewhere, and may do so.
 pub(crate) struct Lead {
     pub id: u32,
-    pub url: String,
-    /// It is a form, which may send something.
-    pub form: bool,
-    pub post: Option<FormBody>,
+    /// Its initiator is the document of the script.
+    pub to: Navigation,
+    pub step: Step,
 }
 
 struct Frame {
@@ -312,6 +314,7 @@ impl Frames {
                         group.empty(self.list[index].id);
                     }
                     self.list[index].waiting = None;
+                    group.unask(self.list[index].id);
                     self.loads.push(node);
                 }
             }
@@ -355,12 +358,13 @@ impl Frames {
             }
         };
         let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
-        Some(Target { to, inline: inline.map(Arc::new), embedding })
+        Some(Target { to, inline: inline.map(Arc::new), step: Step::New, embedding })
     }
 
     /// Has a frame show something, now or when it comes close.
     fn send(&mut self, index: usize, target: Target) {
         let f = &mut self.list[index];
+        self.seat.group.unask(f.id);
         match &f.mail {
             Some(mail) => {
                 f.status.busy = true;
@@ -411,20 +415,20 @@ impl Frames {
         };
         f.status = mail.status();
         f.mail = Some(mail);
-        self.show(index, birth, State::default(), (target, false));
+        self.show(index, birth, State::default(), target);
     }
 
     /// Has a frame show a document: here if it is known to be a guest, else on a
     /// thread that waits for it.
-    fn show(&mut self, index: usize, birth: Birth, state: State, (target, replace): (Target, bool)) {
+    fn show(&mut self, index: usize, birth: Birth, state: State, target: Target) {
         let f = &mut self.list[index];
         let guest = target.inline.is_some() && target.embedding.keeps_origin() && self.hosts.load(Ordering::Acquire);
         birth.mail.set_near(guest);
         if guest {
-            f.near = Some(Box::new(Near::inline(birth, state, target, replace)));
+            f.near = Some(Box::new(Near::inline(birth, state, target)));
             return;
         }
-        self.spawn(index, move || child::live(birth, state, (target, replace)));
+        self.spawn(index, move || child::live(birth, state, target));
     }
 
     fn spawn(&mut self, index: usize, live: impl FnOnce() + Send + 'static) {
@@ -508,9 +512,12 @@ impl Frames {
         self.list.iter().map(|f| (f.node, f.id)).collect()
     }
 
-    /// Those of them with an empty document.
-    pub fn empties(&self) -> Vec<(NodeId, u32)> {
-        self.list.iter().filter(|f| f.mail.is_none() && f.waiting.is_none()).map(|f| (f.node, f.id)).collect()
+    /// Those of them without a document of their own, and whether none is on its
+    /// way.
+    pub fn empties(&self) -> Vec<(NodeId, u32, bool)> {
+        let idle = |f: &Frame| f.mail.is_none() && f.waiting.is_none();
+        let group = &self.seat.group;
+        self.list.iter().filter(|f| idle(f) || group.origin(f.id).is_none()).map(|f| (f.node, f.id, idle(f))).collect()
     }
 
     pub fn nodes(&self) -> Vec<NodeId> {
@@ -565,7 +572,12 @@ impl Frames {
 
     /// Whether a frame has sent something.
     pub fn has_mail(&self) -> bool {
-        self.list.iter().any(|f| f.mail.as_ref().is_some_and(|m| m.is_full()))
+        self.list.iter().any(|f| f.mail.as_ref().is_some_and(|m| m.is_full())) || self.is_asking()
+    }
+
+    /// Whether a frame is to be led elsewhere.
+    pub fn is_asking(&self) -> bool {
+        !self.list.is_empty() && self.seat.group.is_asking(self.seat.me)
     }
 
     /// Takes what frames have sent, pictures right to the canvases. Returns
@@ -631,7 +643,7 @@ impl Frames {
 
     /// Whether something may still change in a frame soon.
     pub fn is_busy(&self) -> bool {
-        self.list.iter().any(|f| f.mail.as_ref().is_some_and(|m| m.status().busy || m.is_full())) || self.seat.group.is_writing()
+        self.list.iter().any(|f| f.mail.as_ref().is_some_and(|m| m.status().busy || m.is_full())) || self.is_asking() || self.seat.group.is_writing()
     }
 
     /// Whether a frame must not be thrown away.
@@ -679,17 +691,26 @@ impl Frames {
 
     /// Has another document of the page show something else. The caller has
     /// checked whether it may.
-    pub fn lead(&mut self, id: u32, to: Navigation, doc: &Document, page: &PageSecurity) {
-        let group = self.seat.group.clone();
+    pub fn lead(&self, id: u32, to: Navigation, step: Step) {
         if id == TOP {
-            return group.leave(to);
+            return self.seat.group.leave(to);
         }
-        if let Some(i) = self.list.iter().position(|f| f.id == id) {
+        self.seat.group.ask(id, Wish { to, inline: None, step });
+    }
+
+    /// Has the frames of this document show what they are led to, under what
+    /// their elements and the document allow now.
+    pub fn grant(&mut self, doc: &Document, page: &PageSecurity) {
+        for (id, Wish { to, inline, step }) in self.seat.group.wishes(self.seat.me) {
+            let Some(i) = self.list.iter().position(|f| f.id == id) else { continue };
             let embedding = self.embedding(doc, self.list[i].node, page);
+            if let Some(Inline::Blob(url, _)) = inline.as_deref() {
+                if !embedding.admits_blob(url) {
+                    continue;
+                }
+            }
             self.list[i].lazy = false;
-            self.send(i, Target { to, inline: None, embedding });
-        } else if let Some(mail) = group.mail(id) {
-            mail.order(Order::Lead(to));
+            self.send(i, Target { to, inline, step, embedding });
         }
     }
 }

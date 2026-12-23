@@ -29,8 +29,9 @@ use crate::computed::computed_value;
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::web_storage::{WebStorage, Whose};
-use crate::frames::{blank, BlankOrigin, Goal, Lead};
+use crate::frames::{blank, BlankOrigin, Goal, Lead, Step};
 use crate::session::forms::{self, Submission};
+use crate::session::Navigation;
 use crate::frames::{windows, Frames, Place};
 use crate::images::{body_of, font_job, Asset};
 use crate::incremental::Look;
@@ -208,6 +209,8 @@ pub(crate) struct Services {
     pub scrolls: HashMap<NodeId, Point>,
     /// What of that has not fired `scroll` yet; `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
+    /// When the user has last clicked or typed in the document.
+    pub touched: Option<Instant>,
     /// What scripts draw on, with all pictures of the page.
     pub canvases: SharedCanvases,
     /// The pictures that they may draw.
@@ -372,6 +375,7 @@ impl Services {
             scroll: (0.0, 0.0),
             scrolls: HashMap::new(),
             scrolled: Vec::new(),
+            touched: None,
         }
     }
 
@@ -1087,9 +1091,10 @@ impl JsHost for ShellHost {
         let Some(Submission { url, body, window }) = to else { return true };
         // The page itself stays where it is.
         let Goal::Window(id) = services.frames.goal(&window) else { return false };
-        if page.allows_form_action(&url) {
-            let lead = Lead { id, url: url.into(), form: true, post: body };
-            services.frames.desk.borrow_mut().leads.push(lead);
+        if page.allows_form_action(&url) && services.frames.seat.group.may_lead(services.frames.seat.me, id) {
+            let initiator = Some(page.as_form_initiator());
+            let to = Navigation { url: url.into(), post: body, initiator, ..Navigation::default() };
+            services.frames.desk.borrow_mut().leads.push(Lead { id, to, step: Step::New });
         }
         true
     }

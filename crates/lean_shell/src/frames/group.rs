@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use lean_js::BroadcastGroup;
 use lean_net::MemoryCookieJar;
 
-use super::mail::Mailbox;
+use super::mail::{Mailbox, Wish};
 use crate::script_host::Bell;
 use crate::session::Navigation;
 
@@ -46,6 +46,8 @@ struct Member {
     inbox_bytes: usize,
     mail: Option<Arc<Mailbox>>,
     bytes: usize,
+    /// Where it was led last, until the document around it has seen to that.
+    wish: Option<Box<Wish>>,
 }
 
 #[derive(Default)]
@@ -208,10 +210,6 @@ impl Group {
         self.lock().members.get(&id).map(|m| m.name.clone()).unwrap_or_default()
     }
 
-    pub fn mail(&self, id: u32) -> Option<Arc<Mailbox>> {
-        self.lock().members.get(&id)?.mail.clone()
-    }
-
     pub fn set_mail(&self, id: u32, mail: Arc<Mailbox>) {
         if let Some(m) = self.lock().members.get_mut(&id) {
             m.mail = Some(mail);
@@ -316,6 +314,39 @@ impl Group {
             at = m.around;
         }
         false
+    }
+
+    /// Leads a frame elsewhere. The document around it decides anew what its
+    /// element and policies allow. Only the last wish counts.
+    pub fn ask(&self, id: u32, wish: Wish) {
+        let around = {
+            let mut tree = self.lock();
+            let Some(m) = tree.members.get_mut(&id) else { return };
+            m.wish = Some(Box::new(wish));
+            m.around
+        };
+        if let Some(around) = around {
+            self.ring(around);
+        }
+    }
+
+    /// Forgets the wish for a frame that shows something else now.
+    pub fn unask(&self, id: u32) {
+        if let Some(m) = self.lock().members.get_mut(&id) {
+            m.wish = None;
+        }
+    }
+
+    /// Whether a frame in the document `around` is to be led elsewhere.
+    pub fn is_asking(&self, around: u32) -> bool {
+        self.lock().members.values().any(|m| m.wish.is_some() && m.around == Some(around))
+    }
+
+    /// Takes where the frames in the document `around` are led.
+    pub fn wishes(&self, around: u32) -> Vec<(u32, Wish)> {
+        let mut tree = self.lock();
+        let own = tree.members.iter_mut().filter(|(_, m)| m.around == Some(around));
+        own.filter_map(|(id, m)| Some((*id, *m.wish.take()?))).collect()
     }
 
     /// Leads the page itself elsewhere.

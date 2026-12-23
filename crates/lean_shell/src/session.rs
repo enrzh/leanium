@@ -871,7 +871,6 @@ pub struct PageSession<'a> {
     /// The layout and the scroll offset that observers have been told of.
     observed: (u64, (f32, f32)),
     /// When the user has last pressed something.
-    touched: Option<Instant>,
     /// It is in a frame that is far from what the user sees.
     parked: bool,
     /// Tab has led out of the frame that it is in, and whether backwards.
@@ -1027,7 +1026,6 @@ impl<'a> PageSession<'a> {
             known: HashSet::new(),
             show: None,
             observed: (0, (0.0, 0.0)),
-            touched: None,
             parked: false,
             exit: None,
         })
@@ -1099,13 +1097,13 @@ impl<'a> PageSession<'a> {
             engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, touched, parked, exit, _failures: _,
+            observed, parked, exit, _failures: _,
         } = self;
         PageSession {
             engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, touched, parked, exit, _failures: failures,
+            observed, parked, exit, _failures: failures,
         }
     }
 
@@ -1766,12 +1764,12 @@ impl<'a> PageSession<'a> {
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
                 if down && key != Key::Escape {
-                    self.touched = Some(now);
+                    self.touch(now);
                 }
                 self.key(key, mods, down, paste);
             }
             Command::Compose { text, caret, done } => {
-                self.touched = Some(now);
+                self.touch(now);
                 self.compose(text, caret, done);
             }
             Command::Choose(option) => self.choose(option),
@@ -1971,12 +1969,17 @@ impl<'a> PageSession<'a> {
             }
             "go" => {
                 if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
+                    let bare = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_owned();
+                    if url.fragment().is_some() && bare(&url) == bare(&self.url) {
+                        return self.go_to_fragment(url);
+                    }
                     self.navigate(url, None, false, arg(1) == "1", None, false);
                 }
             }
             "open" => {
                 // One window for each click or key.
-                if !self.touched.take().is_some_and(|at| at.elapsed() < frames::ACTIVATION) {
+                let touched = self.services.borrow_mut().touched.take();
+                if !touched.is_some_and(|at| at.elapsed() < crate::frames::ACTIVATION) {
                     let why = "Warn: a window was not opened, as the user has not clicked or typed";
                     return self.updates.push(Update::Console(why.into()));
                 }

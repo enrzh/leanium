@@ -666,6 +666,7 @@ impl Driver {
             let frames = &mut services.borrow_mut().frames;
             frames.desk = js.windows().borrow().desk.clone();
             frames.host();
+            frames.desk.borrow_mut().speak(js.frame(), &services);
         }
         if let Some(feed) = &mut services.borrow_mut().feed {
             feed.scripted = true;
@@ -718,7 +719,10 @@ impl Driver {
             let services = &mut *d.services.borrow_mut();
             let bell = services.bell.clone();
             services.web = WebStorage::new(secret.clone(), d.js.number(), bell, d.opts.tab.clone());
-            hooks.push(("web_storage", vec![JsValue::String(secret)]));
+            let page = &d.security;
+            // Files have no origin either, but their own storage as long as the page lives.
+            let refused = page.is_sandboxed("allow-same-origin") || page.origin().is_opaque() && page.url().scheme() != "file";
+            hooks.push(("web_storage", vec![JsValue::String(secret), JsValue::Undefined, JsValue::Bool(refused)]));
         }
         d.hooks = hooks;
         if !is_guest {
@@ -1110,9 +1114,9 @@ impl Driver {
         let windows = &mut *self.js.windows().borrow_mut();
         if windows.is_stale() || !own.is_empty() {
             let services = self.services.borrow();
-            let new: Vec<_> = services.frames.empties().into_iter().filter(|e| !windows.knows(e.1)).collect();
+            let new: Vec<_> = services.frames.empties().into_iter().filter(|e| windows.wants_blank(e.1, e.2)).collect();
             let budget = self.opts.scripts.budget / 3;
-            let origin = |(node, id)| (id, self.js.with_document(|doc| services.blank_origin(doc, node, &self.cx, self.clock, budget)));
+            let origin = |(node, id, _)| (id, self.js.with_document(|doc| services.blank_origin(doc, node, &self.cx, self.clock, budget)));
             let blanks: std::collections::BTreeMap<_, _> = new.into_iter().map(origin).collect();
             windows.desk.borrow_mut().blanks = blanks;
         }
@@ -1153,19 +1157,13 @@ impl Driver {
     fn mind_frames(&mut self) {
         self.follow_frames();
         let leads = std::mem::take(&mut self.services.borrow().frames.desk.borrow_mut().leads);
-        for lead in leads {
-            let to = crate::session::Navigation {
-                url: lead.url,
-                initiator: Some(if lead.form { self.security.as_form_initiator() } else { self.security.as_initiator() }),
-                post: lead.post,
-                ..Default::default()
-            };
-            let services = &mut *self.services.borrow_mut();
-            let me = services.frames.seat.me;
+        {
+            let frames = &self.services.borrow().frames;
             // The page itself stays where it is, as with a link.
-            if lead.id != me && services.frames.seat.group.may_lead(me, lead.id) {
-                self.js.with_document(|doc| services.frames.lead(lead.id, to, doc, &self.security));
-            }
+            leads.into_iter().filter(|l| l.id != frames.seat.me).for_each(|l| frames.lead(l.id, l.to, l.step));
+        }
+        if self.services.borrow().frames.is_asking() {
+            grant(&self.js, &self.services);
         }
         if !self.loading.as_ref().is_none_or(Loading::is_parsed) || !self.services.borrow().frames.wants_places() {
             return;
@@ -1660,6 +1658,15 @@ impl Driver {
         })
     }
 }
+/// Has the frames of a document show what they are led to.
+pub(crate) fn grant(js: &Js, services: &RefCell<Services>) {
+    js.with_document(|doc| {
+        let services = &mut *services.borrow_mut();
+        let page = services.page.security.clone();
+        services.frames.grant(doc, &page);
+    });
+}
+
 /// Looks which frames the document of an engine has now.
 pub(crate) fn follow_frames(js: &Js, services: &RefCell<Services>) {
     // What they stand for is with the engine.

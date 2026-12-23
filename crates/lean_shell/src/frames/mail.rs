@@ -22,6 +22,8 @@ use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
+/// Orders kept until the frame obeys. It may wait for a server.
+const MAX_ORDERS: usize = 1000;
 
 /// A document that is in the page.
 #[derive(Debug)]
@@ -32,12 +34,31 @@ pub(crate) enum Inline {
     Blob(Url, BlobData),
 }
 
+/// What happens to the history of a frame when it shows something else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Step {
+    #[default]
+    New,
+    /// The current entry is replaced.
+    Same,
+    /// It goes to another entry.
+    To(usize),
+}
+
+/// Where a frame is led, by itself or by others.
+pub(crate) struct Wish {
+    pub to: Navigation,
+    pub inline: Option<Arc<Inline>>,
+    pub step: Step,
+}
+
 /// What a frame is to show.
 #[derive(Clone)]
 pub(crate) struct Target {
     pub to: Navigation,
     /// The document, instead of what is at the URL.
     pub inline: Option<Arc<Inline>>,
+    pub step: Step,
     pub embedding: Embedding,
 }
 
@@ -55,8 +76,6 @@ pub(crate) enum Order {
     Focus(bool),
     Blur,
     Go(Box<Target>),
-    /// Another document leads it elsewhere.
-    Lead(Navigation),
 }
 
 /// What a frame tells once.
@@ -113,6 +132,8 @@ struct Box_ {
     blank: bool,
     handed: Option<Box<Handed>>,
     near: bool,
+    /// Of the document that is under way.
+    request: Option<CancelHandle>,
 }
 
 /// What there is from a frame.
@@ -133,7 +154,6 @@ pub(crate) struct Mailbox {
     full: AtomicBool,
     /// Ends the frame, also in the middle of a script or a request.
     pub cancel: Cancel,
-    pub request: CancelHandle,
     group: Arc<Group>,
     owner: u32,
 }
@@ -146,7 +166,6 @@ impl Mailbox {
             wake: Condvar::new(),
             full: AtomicBool::new(false),
             cancel: Cancel::default(),
-            request: CancelHandle::new(),
             group,
             owner,
         }
@@ -160,9 +179,20 @@ impl Mailbox {
 
     pub fn order(&self, order: Order) {
         let mut s = self.lock();
-        // Only the last place of the pointer and the last size count.
+        // Only the last one of these counts,
+        let same = |old: &Order| {
+            matches!(
+                (old, &order),
+                (Order::Size(_), Order::Size(_))
+                    | (Order::Shown(_), Order::Shown(_))
+                    | (Order::Go(_), Order::Go(_))
+            )
+        };
+        if let Some(i) = s.orders.iter().rposition(same) {
+            s.orders.remove(i);
+        }
+        // and the last place of the pointer.
         let same = |old: &Order| match (old, &order) {
-            (Order::Size(_), Order::Size(_)) | (Order::Shown(_), Order::Shown(_)) => true,
             (Order::Command(Command::Mouse { kind: a, .. }), Order::Command(Command::Mouse { kind: b, .. })) => {
                 a == b && *a == crate::session::MouseKind::Move
             }
@@ -170,6 +200,16 @@ impl Mailbox {
         };
         if s.orders.back().is_some_and(same) {
             s.orders.pop_back();
+        }
+        if s.orders.len() >= MAX_ORDERS {
+            // Of the others, there are only a few.
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::Go(_));
+            if let Some(i) = s.orders.iter().position(input) {
+                s.orders.remove(i);
+            }
+        }
+        if let (Order::Go(_), Some(request)) = (&order, &s.request) {
+            request.cancel();
         }
         s.orders.push_back(order);
         s.status.busy = true;
@@ -182,12 +222,14 @@ impl Mailbox {
         let handed = {
             let mut s = self.lock();
             s.ended = true;
+            if let Some(request) = &s.request {
+                request.cancel();
+            }
             s.handed.take()
         };
         // It holds this mailbox.
         drop(handed);
         self.cancel.cancel();
-        self.request.cancel();
         self.wake.notify_all();
     }
 
@@ -271,6 +313,23 @@ impl Mailbox {
         s.status.busy |= std::mem::take(&mut s.poked) || !s.orders.is_empty();
     }
 
+    /// For the request of the next document. Ends if the frame is told to show
+    /// something else.
+    pub fn begin_request(&self) -> CancelHandle {
+        let request = CancelHandle::new();
+        let mut s = self.lock();
+        if s.ended || s.orders.iter().any(|o| matches!(o, Order::Go(_))) {
+            request.cancel();
+        }
+        s.request = Some(request.clone());
+        request
+    }
+
+    /// Whether the frame is to show something else.
+    pub fn is_led(&self) -> bool {
+        self.lock().orders.iter().any(|o| matches!(o, Order::Go(_)))
+    }
+
     pub fn is_ended(&self) -> bool {
         self.lock().ended
     }
@@ -312,8 +371,14 @@ impl Mailbox {
         });
     }
 
-    pub fn set_status(&self, status: Status) {
-        if self.lock().status != status {
+    pub fn set_status(&self, mut status: Status) {
+        let differs = {
+            let s = self.lock();
+            // It has not looked at them yet.
+            status.busy |= !s.orders.is_empty();
+            s.status != status
+        };
+        if differs {
             self.tell(|s| s.status = status);
         }
     }
@@ -347,5 +412,39 @@ impl Mailbox {
             s.status.busy = true;
         }
         s.poked = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::MouseKind;
+
+    #[test]
+    fn a_frame_that_does_not_obey() {
+        let mail = Mailbox::new(Arc::default(), 0);
+        let page = crate::security::PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None);
+        let go = |url: &str| {
+            let embedding = Embedding::new(&page, None, &Arc::default());
+            mail.order(Order::Go(Box::new(Target { to: Navigation::to(url), inline: None, step: Step::New, embedding })));
+        };
+        let request = mail.begin_request();
+        go("http://a.test/1");
+        assert!(request.is_cancelled() && mail.is_led());
+        mail.order(Order::Visible(false));
+        for _ in 0..2 * MAX_ORDERS {
+            for kind in [MouseKind::Down(1), MouseKind::Up(1)] {
+                mail.order(Order::Command(Command::Mouse { kind, point: (0.0, 0.0), mods: Mods::default() }));
+            }
+        }
+        go("http://a.test/2");
+        mail.set_status(Status::default());
+        assert!(mail.status().busy);
+        let orders: Vec<Order> = std::iter::from_fn(|| mail.next()).collect();
+        assert!(orders.len() <= MAX_ORDERS);
+        assert!(orders.iter().any(|o| matches!(o, Order::Visible(false))));
+        let led: Vec<&str> = orders.iter().filter_map(|o| if let Order::Go(t) = o { Some(t.to.url.as_str()) } else { None }).collect();
+        assert_eq!(led, ["http://a.test/2"]);
+        assert!(!mail.begin_request().is_cancelled());
     }
 }

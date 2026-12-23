@@ -21,6 +21,7 @@ use lean_style::{
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::computed_value;
+use crate::frames::TOP;
 use crate::incremental::Look;
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
@@ -735,6 +736,25 @@ impl JsHost for LiveHost {
             NavigationKind::Replace => ("go", "1"),
             NavigationKind::Reload => ("reload", ""),
         };
+        let (me, desk) = {
+            let frames = &self.services.borrow().frames;
+            (frames.seat.me, frames.desk.clone())
+        };
+        let desk = &mut *desk.borrow_mut();
+        let is_own = desk.is_own(request, &self.services);
+        if !is_own || me != TOP {
+            // The document around a frame has the last word about where that is
+            // led.
+            let Some(lead) = desk.judge(me, request) else { return true };
+            let bare = |url: &str| url.split('#').next().unwrap_or("").to_owned();
+            let own = self.services.borrow().page.security.url().to_string();
+            // Script of the document itself never says so.
+            let here = !is_own && request.url.contains('#') && bare(request.url) == bare(&own);
+            if request.kind != NavigationKind::Reload && !here {
+                desk.leads.push(lead);
+                return true;
+            }
+        }
         self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()]);
         true
     }
