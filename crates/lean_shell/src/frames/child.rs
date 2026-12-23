@@ -9,6 +9,7 @@ use lean_net::Client;
 use lean_paint::{Color, Point, RasterAssets, Rect};
 
 use super::{Mailbox, News, Order, Picture, Seat, Status, Target};
+use crate::bars::Bar;
 use crate::engine::Js;
 use crate::options::Viewport;
 use crate::page::PageError;
@@ -523,6 +524,7 @@ impl Page {
                     Update::ScrollTo(x, y) => self.scroll_to(x, y),
                     Update::WheelDefault { delta, .. } => {
                         let (x, y) = self.session.scroll();
+                        self.session.show_bars((delta.0 != 0.0, delta.1 != 0.0), Instant::now());
                         self.scroll_to(x + delta.0, y + delta.1);
                     }
                     Update::KeyDefault(key, mods) => {
@@ -605,6 +607,7 @@ impl Page {
             Key::Text(t) if t == " " => (x, if mods.shift { y - page } else { y + page }),
             _ => return false,
         };
+        self.session.show_bars((to.0 != x, to.1 != y), Instant::now());
         self.scroll_to(to.0, to.1);
         self.session.scroll() != (x, y)
     }
@@ -613,6 +616,10 @@ impl Page {
     /// has only been scrolled within the recorded part is sent as it is.
     fn paint(&mut self) {
         let mut overlay = self.session.overlay();
+        // The page draws them over the frame, so they can fade without it.
+        let (dx, dy) = self.session.scroll();
+        let still = |b: Bar| if b.fixed { b } else { b.moved(-dx, -dy) };
+        self.mail.set_bars(std::mem::take(&mut overlay.bars).into_iter().map(still).collect());
         if !self.focused {
             // With `autofocus`, for example.
             (overlay.caret, overlay.ring) = (None, None);

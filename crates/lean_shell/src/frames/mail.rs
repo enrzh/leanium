@@ -12,6 +12,7 @@ use lean_paint::{DisplayList, Point, RasterAssets};
 
 use super::child::Handed;
 use super::group::Group;
+use crate::bars::Bar;
 use crate::options::Viewport;
 use crate::security::Embedding;
 use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
@@ -94,6 +95,7 @@ struct Box_ {
     poked: bool,
     status: Status,
     news: Vec<News>,
+    bars: Vec<Bar>,
     picture: Option<Picture>,
     /// There was one, and now there is nothing to see.
     blank: bool,
@@ -201,6 +203,11 @@ impl Mailbox {
         Some(parcel)
     }
 
+    /// The scrollbars in the frame, relative to it.
+    pub fn bars(&self) -> Vec<Bar> {
+        self.lock().bars.clone()
+    }
+
     /// How the frame is right now.
     pub fn status(&self) -> Status {
         self.lock().status
@@ -296,6 +303,12 @@ impl Mailbox {
     pub fn set_status(&self, status: Status) {
         if self.lock().status != status {
             self.tell(|s| s.status = status);
+        }
+    }
+
+    pub fn set_bars(&self, bars: Vec<Bar>) {
+        if self.lock().bars != bars {
+            self.tell(|s| s.bars = bars);
         }
     }
 

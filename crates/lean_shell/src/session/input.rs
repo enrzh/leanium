@@ -18,6 +18,7 @@ use super::forms::{self, TextKind};
 use super::frames::Goal;
 use super::hit::{Gesture, Selection};
 use super::{connected, displayed, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use crate::bars::{Bar, Bars};
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
 use std::time::{Duration, Instant};
@@ -71,6 +72,9 @@ pub struct Overlay {
     pub selection: Vec<Rect>,
     /// Around the focused element.
     pub ring: Option<Rect>,
+    /// Scrollbars of boxes and frames inside the page. Each knows itself what
+    /// it is relative to.
+    pub bars: Vec<Bar>,
 }
 
 /// A text field being edited.
@@ -116,6 +120,10 @@ pub(super) struct Input {
     pub(super) gesture: Gesture,
     /// The pointer is over an element that can be scrolled.
     pub(super) over_scroller: bool,
+    /// Scrollbars of elements, and in a frame that of the document.
+    pub(super) bars: Bars<Option<NodeId>>,
+    /// The button went down on one of them, so script hears nothing of it.
+    pub(super) on_bar: bool,
 }
 
 /// What a click on an element does.
@@ -304,6 +312,9 @@ impl PageSession<'_> {
         let old = std::mem::replace(&mut self.input.point, point);
         let moved = old != point;
         self.input.movement = if moved { (point.0 - old.0, point.1 - old.1) } else { (0.0, 0.0) };
+        if self.point_at_bars(kind, now) {
+            return;
+        }
         let mut hit = if kind == MouseKind::Leave { None } else { self.hit(point) };
         let usable = self.usable();
         if let Some(h) = hit.filter(|h| self.engine.doc(|d| is_blocked(d, usable.as_deref(), h.node))) {
@@ -1248,6 +1259,11 @@ impl PageSession<'_> {
 
     /// Marks to draw over the page.
     pub fn overlay(&mut self) -> Overlay {
+        let bars = self.bars(Instant::now());
+        Overlay { bars, ..self.marks() }
+    }
+
+    fn marks(&mut self) -> Overlay {
         self.sync_edit();
         let mut out = Overlay::default();
         out.selection = self.selection_marks();

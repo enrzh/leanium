@@ -7,9 +7,10 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ScrollAlign, ScrollIntoView};
 use lean_layout::{HitResult, ScrollBox, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{Display, UserSelect};
+use lean_style::{Direction, Display, UserSelect};
 
-use super::{around, connected, walk_shown, PageSession, Update};
+use super::{around, connected, walk_shown, MouseKind, PageSession, Update};
+use crate::bars::{Bar, Bars, Scrolled};
 use crate::places::{shift, Scrolls};
 
 /// Wheel events closer together than this belong to one movement.
@@ -87,8 +88,149 @@ impl PageSession<'_> {
         let Some(b) = target.copied() else { return false };
         let step = |on: bool, d: f32| if on { d } else { 0.0 };
         let to = Point::new(b.offset.x + step(b.scroll_x, delta.0), b.offset.y + step(b.scroll_y, delta.1));
+        self.input.bars.show(Some(b.node), (b.scroll_x && delta.0 != 0.0, b.scroll_y && delta.1 != 0.0), now);
         self.scroll_inside(b.node, to);
         true
+    }
+
+    // ----- scrollbars -----
+
+    /// The user scrolls the document, which is in a frame.
+    pub(crate) fn show_bars(&mut self, ways: (bool, bool), now: Instant) {
+        self.input.bars.show(None, ways, now);
+    }
+
+    /// What is scrolled, in coordinates of the viewport.
+    fn scrolled_now(&self, node: Option<NodeId>) -> Option<Scrolled> {
+        let v = self.view.borrow();
+        let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
+        let bright = |n: NodeId| {
+            let c = styles.get(n)?.text.color;
+            // Bright text is on something dark.
+            Some(u32::from(c.r) * 3 + u32::from(c.g) * 6 + u32::from(c.b) > 1400)
+        };
+        let Some(node) = node else {
+            let (size, content) = (v.viewport(), layout.content_size());
+            let root = self.engine.doc(|d| d.children(d.root()).filter(|&n| d.is_element(n)).last());
+            return Some(Scrolled {
+                area: Rect::new(0.0, 0.0, size.width, size.height),
+                content: (content.width, content.height),
+                offset: v.scroll,
+                ways: (true, true),
+                dark: root.and_then(bright).unwrap_or(false),
+            });
+        };
+        let b = layout.scroll_boxes().into_iter().find(|b| b.node == node)?;
+        let ((dx, dy), fixed) = self.engine.doc(|d| connected(d, node).then(|| shift(d, styles, &v.scrolls, node)))?;
+        let (sx, sy) = if fixed { (0.0, 0.0) } else { v.scroll };
+        // From right to left, offsets go from 0 to negative values.
+        let back = styles.get(node)?.text.direction == Direction::Rtl;
+        let x = if back { b.offset.x + b.content.width - b.rect.width } else { b.offset.x };
+        Some(Scrolled {
+            area: Rect::new(b.rect.x - dx - sx, b.rect.y - dy - sy, b.rect.width, b.rect.height),
+            content: (b.content.width, b.content.height),
+            offset: (x, b.offset.y),
+            ways: (b.scroll_x, b.scroll_y),
+            dark: bright(node).unwrap_or(false),
+        })
+    }
+
+    fn is_fixed(&self, node: NodeId) -> bool {
+        self.rect_of(node).is_some_and(|r| r.1)
+    }
+
+    /// The bars that are seen, those of frames included.
+    pub(super) fn bars(&mut self, now: Instant) -> Vec<Bar> {
+        let mut out = Vec::new();
+        let scroll = self.view.borrow().scroll;
+        // Relative to the page, they stay at their place until the next time.
+        let place = |bar: Bar, fixed: bool| match fixed {
+            true => Bar { fixed, ..bar },
+            false => bar.moved(scroll.0, scroll.1),
+        };
+        if !self.input.bars.is_empty() {
+            let mut bars = std::mem::take(&mut self.input.bars);
+            let all = bars.all(now, |n| self.scrolled_now(n));
+            self.input.bars = bars;
+            for (of, bar) in all {
+                let Some(node) = of else {
+                    out.push(Bar { fixed: true, ..bar });
+                    continue;
+                };
+                let outer = self.scrollers(node).into_iter().skip(1);
+                let clip = outer.filter_map(|b| self.scrolled_now(Some(b.node))).fold(bar, |b, s| b.clipped(&s.area));
+                out.push(place(clip, self.is_fixed(node)));
+            }
+        }
+        for (node, bars) in self.frame_bars() {
+            let Some(area) = self.frame_area(node) else { continue };
+            let fixed = self.is_fixed(node);
+            out.extend(bars.into_iter().map(|b| place(Bar { fixed: false, ..b }.moved(area.x, area.y).clipped(&area), fixed)));
+        }
+        out
+    }
+
+    /// Gives the pointer to the scrollbars first. Returns whether one of them
+    /// has it.
+    pub(super) fn point_at_bars(&mut self, kind: MouseKind, now: Instant) -> bool {
+        if self.input.bars.is_empty() && !self.input.on_bar {
+            return false;
+        }
+        let at = Point::new(self.input.point.0, self.input.point.1);
+        let mut bars = std::mem::take(&mut self.input.bars);
+        let dragging = bars.is_dragging();
+        let find = |n| self.scrolled_now(n);
+        let (to, taken) = match kind {
+            MouseKind::Leave if dragging => (None, true),
+            MouseKind::Leave => (bars.point(None, now, find), false),
+            MouseKind::Move => {
+                // A box can be behind another one.
+                let free = dragging || self.bar_is_free(&mut bars, at, now);
+                (bars.point(free.then_some(at), now, find), dragging)
+            }
+            MouseKind::Down(0) if self.bar_is_free(&mut bars, at, now) => {
+                let pressed = bars.press(at, now, find);
+                (pressed.flatten(), pressed.is_some())
+            }
+            MouseKind::Up(0) if dragging => {
+                bars.release(now);
+                (None, true)
+            }
+            _ => (None, false),
+        };
+        self.input.bars = bars;
+        self.input.on_bar = match kind {
+            MouseKind::Down(0) => taken,
+            MouseKind::Up(0) if std::mem::take(&mut self.input.on_bar) => return true,
+            _ => self.input.on_bar,
+        };
+        match to {
+            Some((None, (x, y))) => self.updates.push(Update::ScrollTo(x, y)),
+            Some((Some(node), (x, y))) => {
+                let back = {
+                    let v = self.view.borrow();
+                    let rtl = v.styles.as_ref().and_then(|s| s.get(node)).is_some_and(|s| s.text.direction == Direction::Rtl);
+                    let all = v.layout.as_ref().map(|l| l.scroll_boxes()).unwrap_or_default();
+                    all.iter().find(|b| rtl && b.node == node).map_or(0.0, |b| b.content.width - b.rect.width)
+                };
+                self.scroll_inside(node, Point::new(x - back, y));
+            }
+            None => {}
+        }
+        taken || self.input.on_bar
+    }
+
+    /// Whether what is under the pointer belongs to what a bar there scrolls.
+    fn bar_is_free(&self, bars: &mut Bars<Option<NodeId>>, at: Point, now: Instant) -> bool {
+        let on = |b: &Bar| {
+            let t = b.shape.track();
+            at.x >= t.x && at.y >= t.y && at.x < t.right() + 2.0 && at.y < t.bottom() + 2.0
+        };
+        let all = bars.all(now, |n| self.scrolled_now(n));
+        let Some((of, _)) = all.into_iter().rev().find(|b| on(&b.1)) else { return true };
+        let Some(node) = of else { return true };
+        let Some(hit) = self.hit((at.x, at.y)) else { return false };
+        self.engine.doc(|d| std::iter::once(hit.node).chain(around(d, hit.node)).any(|n| n == node))
     }
 
     /// Scrolls the content of an element and tells its scripts.

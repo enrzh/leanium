@@ -13,6 +13,7 @@ use super::{
     resolve_link, Command, Engine, Hold, Key, Listens, Mods, MouseKind, Navigation, PageSession,
     ReferrerPolicy, Update,
 };
+use crate::bars::Bar;
 use crate::frames::{News, Order, Place, Status, TOP};
 use crate::options::Viewport;
 
@@ -36,6 +37,11 @@ impl PageSession<'_> {
     /// How the frame of an element is, if it shows a document.
     pub(super) fn frame(&self, node: NodeId) -> Option<Status> {
         self.services.borrow().frames.status(node)
+    }
+
+    /// The scrollbars seen in frames, relative to those.
+    pub(super) fn frame_bars(&self) -> Vec<(NodeId, Vec<Bar>)> {
+        self.services.borrow().frames.bars()
     }
 
     fn order(&self, node: NodeId, order: Order) {
@@ -116,7 +122,7 @@ impl PageSession<'_> {
     }
 
     /// The area of the viewport that a frame shows its document in.
-    fn frame_area(&self, node: NodeId) -> Option<Rect> {
+    pub(super) fn frame_area(&self, node: NodeId) -> Option<Rect> {
         let (rect, fixed) = self.rect_of(node)?;
         let v = self.view.borrow();
         let area = content_box(rect, v.styles.as_ref()?.get(node)?);

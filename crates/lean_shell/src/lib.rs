@@ -27,6 +27,7 @@
 #![warn(missing_docs)]
 
 mod arrive;
+pub mod bars;
 mod canvas;
 mod clock;
 mod codestore;

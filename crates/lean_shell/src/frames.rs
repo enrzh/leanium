@@ -52,6 +52,7 @@ pub(crate) use mail::{Mailbox, News, Order, Picture, Status, Target};
 use child::{Around, Birth, Leave, Near, State};
 use windows::Desk;
 
+use crate::bars::Bar;
 use crate::canvas::Canvases;
 use crate::options::Viewport;
 use crate::engine::Js;
@@ -590,6 +591,12 @@ impl Frames {
     /// How the frame of an element is, if it has a document.
     pub fn status(&self, node: NodeId) -> Option<Status> {
         self.list.iter().find(|f| f.node == node && f.mail.is_some()).map(|f| f.status)
+    }
+
+    /// The scrollbars seen in frames.
+    pub fn bars(&self) -> Vec<(NodeId, Vec<Bar>)> {
+        let of = |f: &Frame| f.mail.as_ref().filter(|_| f.shown).map(|m| (f.node, m.bars()));
+        self.list.iter().filter_map(of).filter(|b| !b.1.is_empty()).collect()
     }
 
     pub fn order(&self, node: NodeId, order: Order) {
