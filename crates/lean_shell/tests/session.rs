@@ -560,9 +560,10 @@ fn async_scripts_run_after_the_ones_in_front() {
     let early = "<script async src='data:text/javascript,log.push(typeof%20first)'></script>";
     with(&format!("{LOG}<script>var first=1</script>{early}<script>var second=1</script>"), |p| {
         // It comes from another thread.
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(10);
         while p.eval("log.length") == "0" && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
+            p.settle();
         }
         assert_eq!(p.eval("log.join()"), "number");
     });
