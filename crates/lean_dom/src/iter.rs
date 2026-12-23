@@ -95,13 +95,15 @@ impl<'a> Descendants<'a> {
         self.next = self.after(id);
     }
 
+    #[inline]
     fn after(&self, id: NodeId) -> Option<NodeId> {
         let mut cur = id;
         while cur != self.root {
-            if let Some(s) = self.doc.next_sibling(cur) {
-                return Some(s);
+            let n = self.doc.node(cur);
+            if n.next.is_some() {
+                return n.next;
             }
-            cur = self.doc.parent(cur)?;
+            cur = n.parent?;
         }
         None
     }
@@ -110,9 +112,16 @@ impl<'a> Descendants<'a> {
 impl Iterator for Descendants<'_> {
     type Item = NodeId;
 
+    #[inline]
     fn next(&mut self) -> Option<NodeId> {
         let id = self.next?;
-        self.next = self.doc.first_child(id).or_else(|| self.after(id));
+        // Looks at each node once; this is what most queries wait for.
+        let n = self.doc.node(id);
+        self.next = match (n.first, n.next) {
+            (None, Some(next)) => Some(next),
+            (None, None) => n.parent.and_then(|p| self.after(p)),
+            (first, _) => first,
+        };
         Some(id)
     }
 }
@@ -128,6 +137,9 @@ pub struct SiblingIndexer<'a> {
     doc: &'a Document,
     last: HashMap<NodeId, (NodeId, usize)>,
     counts: HashMap<NodeId, usize>,
+    /// For the parents that were asked for by type: the positions of all their
+    /// element children among those of the same type, from both ends.
+    types: HashMap<NodeId, HashMap<NodeId, (usize, usize)>>,
 }
 
 impl<'a> SiblingIndexer<'a> {
@@ -136,6 +148,7 @@ impl<'a> SiblingIndexer<'a> {
             doc,
             last: HashMap::new(),
             counts: HashMap::new(),
+            types: HashMap::new(),
         }
     }
 
@@ -172,5 +185,39 @@ impl<'a> SiblingIndexer<'a> {
             .entry(parent)
             .or_insert_with(|| doc.children(parent).filter(|&c| doc.is_element(c)).count());
         count + 1 - self.index(id)
+    }
+
+    /// 1-based position among the siblings with the same name and namespace,
+    /// as for `:nth-of-type`. The first question about a parent costs
+    /// O(children), all others O(1).
+    pub fn index_of_type(&mut self, id: NodeId) -> usize {
+        self.of_type(id).0
+    }
+
+    /// 1-based position from the end, as for `:nth-last-of-type`.
+    pub fn index_of_type_from_end(&mut self, id: NodeId) -> usize {
+        self.of_type(id).1
+    }
+
+    fn of_type(&mut self, id: NodeId) -> (usize, usize) {
+        let doc = self.doc;
+        let Some(parent) = doc.parent(id) else { return (1, 1) };
+        let positions = self.types.entry(parent).or_insert_with(|| {
+            let name = |n| Some((doc.tag(n)?, doc.namespace_uri(n)));
+            let mut count = HashMap::new();
+            let mut out = HashMap::new();
+            for n in doc.children(parent) {
+                let Some(name) = name(n) else { continue };
+                let c = count.entry(name).or_insert(0usize);
+                *c += 1;
+                out.insert(n, (*c, 0));
+            }
+            for (&n, position) in &mut out {
+                let all = name(n).and_then(|t| count.get(&t)).copied().unwrap_or(0);
+                position.1 = all + 1 - position.0;
+            }
+            out
+        });
+        positions.get(&id).copied().unwrap_or((1, 1))
     }
 }

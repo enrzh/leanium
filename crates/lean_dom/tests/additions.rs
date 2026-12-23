@@ -244,3 +244,16 @@ fn depth_cap_reparents_without_losing_nodes() {
     assert!(depth <= 8, "{depth}");
     assert_eq!(d.descendants(nodes[0]).count(), 99);
 }
+
+#[test]
+fn positions_by_type() {
+    let doc = lean_dom::parse_html(b"<div><i></i>x<b></b><i></i><b></b><i></i></div>", None);
+    let mut indexer = doc.sibling_indexer();
+    let div = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("div")).unwrap();
+    let all: Vec<(usize, usize)> = doc
+        .children(div)
+        .filter(|&n| doc.is_element(n))
+        .map(|n| (indexer.index_of_type(n), indexer.index_of_type_from_end(n)))
+        .collect();
+    assert_eq!(all, [(1, 3), (1, 2), (2, 2), (2, 1), (3, 1)]);
+}

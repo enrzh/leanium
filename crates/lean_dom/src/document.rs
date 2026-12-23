@@ -239,11 +239,11 @@ const NAMED: u16 = 512;
 /// - free slot (`kind` is `None`): `next` = next free slot
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
-    parent: Option<NodeId>,
-    first: Option<NodeId>,
+    pub(crate) parent: Option<NodeId>,
+    pub(crate) first: Option<NodeId>,
     last: Option<NodeId>,
     prev: Option<NodeId>,
-    next: Option<NodeId>,
+    pub(crate) next: Option<NodeId>,
     pub(crate) kind: Option<NodeKind>,
     pub(crate) ns: Namespace,
     pub(crate) flags: u16,
@@ -694,6 +694,7 @@ impl Document {
         std::ptr::from_ref(self.node(id)) as usize
     }
 
+    #[inline]
     pub(crate) fn node(&self, id: NodeId) -> &Node {
         self.nodes.get(id.index()).unwrap_or(&DEAD)
     }
