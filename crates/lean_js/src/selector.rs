@@ -574,7 +574,7 @@ impl Nth {
 }
 
 /// Parses `odd`, `even`, `3`, `2n+1`, `-n + 3`.
-fn an_plus_b(text: &str) -> Option<(i32, i32)> {
+pub(crate) fn an_plus_b(text: &str) -> Option<(i32, i32)> {
     let text = text.trim().to_ascii_lowercase();
     match text.as_str() {
         "odd" => return Some((2, 1)),

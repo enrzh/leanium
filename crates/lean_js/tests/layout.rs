@@ -67,7 +67,13 @@ impl JsHost for Layout {
     }
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let own = attribute(view.document, node, &format!("data-{property}"));
-        Some(own.unwrap_or(if property == "opacity" { "1" } else { "visible" }).to_owned())
+        let initial = match property {
+            "opacity" => "1",
+            "position" => "static",
+            "visibility" | "content-visibility" => "visible",
+            _ => "none",
+        };
+        Some(own.unwrap_or(initial).to_owned())
     }
     fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
         self.0.borrow_mut().questions += 1;
@@ -356,4 +362,54 @@ fn without_layout_each_target_is_reported_once() {
     js.run_until_idle(Duration::from_secs(1));
     assert_eq!(run(&mut js, "log.join()"), "2true,r1");
     assert_eq!(run(&mut js, "scrollTo(0, 5); a.scrollTop = 5; a.scrollIntoView(); a.scrollTop + scrollY"), "0");
+}
+
+#[test]
+fn offsets_count_from_the_offset_parent() {
+    let (mut js, layout) = start(
+        "<html data-box='0 0 800 2000'><body data-box='8 8 784 1900'>
+         <p id=a data-box='8 50 100 20'></p>
+         <div id=r data-box='20 100 300 300' data-position=relative data-clip=1>
+           <p id=b data-box='31 112 50 20'></p>
+           <table id=t data-box='40 200 90 90'><tr><td id=c data-box='42 203 40 40'><i id=d data-box='45 210 9 9'></i>
+             <i id=e data-box='45 210 9 9' data-position=absolute></i></table>
+           <b id=f data-box='5 6 7 8' data-position=fixed></b>
+           <s id=g></s>
+         </div>
+         <div id=m data-box='0 500 10 10' data-transform='matrix(1, 0, 0, 1, 0, 0)'><b id=h data-box='3 507 1 1' data-position=fixed></b></div>
+         <div id=v data-box='1 2 30.6 40.4' data-vertical=1></div>",
+    );
+    let probe = "o = (id) => { const e = document.getElementById(id); return [e.offsetParent?.id || e.offsetParent?.localName, e.offsetLeft, e.offsetTop].join() }; 1";
+    check(
+        &mut js,
+        &[
+            (probe, "1"),
+            ("o('a')", "body,8,50"),
+            // Less the border of 1 and 2.
+            ("o('b')", "r,10,10"),
+            ("o('c')", "t,2,3"),
+            ("o('d')", "c,3,7"),
+            ("o('e')", "r,24,108"),
+            ("o('f')", ",5,6"),
+            ("o('g')", ",0,0"),
+            ("o('h')", "m,3,7"),
+            ("[document.body, document.documentElement].map((e) => [e.offsetParent, e.offsetLeft, e.offsetTop].join()).join('|')", ",0,0|,0,0"),
+            ("[v.offsetWidth, v.offsetHeight].join()", "40,31"),
+            ("n = document.createElement('p'); [n.offsetParent, n.offsetTop, n.offsetWidth].join()", ",0,0"),
+        ],
+    );
+    // Scrolling changes nothing but for what is fixed.
+    let before = run(&mut js, "['a', 'b', 'c', 'd', 'e'].map(o).join('|')");
+    layout.0.borrow_mut().offsets = [[0.0, 70.0], [3.0, 40.0]];
+    assert_eq!(run(&mut js, "['a', 'b', 'c', 'd', 'e'].map(o).join('|')"), before);
+}
+
+/// Deep trees and nonsense from the host.
+#[test]
+fn offsets_of_the_hostile() {
+    let (mut js, layout) = start("<body><div id=d data-box='0 0 1 1'></div>");
+    let deep = "let e = d; for (let i = 0; i < 20000; i++) { const n = document.createElement('p'); e.append(n); e = n } e.setAttribute('data-box', '1 2 3 4'); inner = e; e.offsetTop";
+    assert_eq!(run(&mut js, deep), "2");
+    layout.0.borrow_mut().broken = true;
+    assert_eq!(run(&mut js, "inner.offsetWidth + inner.offsetParent.localName"), "0body");
 }

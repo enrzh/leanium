@@ -29,10 +29,6 @@
     ['PerformanceMark PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
       + 'PerformanceLongTaskTiming PerformanceEventTiming LargestContentfulPaint LayoutShift', 'PerformanceEntry'],
     ['PerformanceNavigationTiming', 'PerformanceResourceTiming'],
-    ['CSSStyleRule CSSGroupingRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule '
-      + 'CSSNamespaceRule CSSLayerStatementRule CSSPropertyRule', 'CSSRule'],
-    ['CSSConditionRule CSSLayerBlockRule', 'CSSGroupingRule'],
-    ['CSSMediaRule CSSSupportsRule CSSContainerRule', 'CSSConditionRule'],
   ]) lazy(names, (name) => illegal(name, parent && the(parent)));
 
   // The elements of SVG. What layout knows is their box.
@@ -368,15 +364,16 @@
   // Documents without a window are fragments (see `inertDocument`). They keep
   // the functions of one, which look at what they are called on, but are
   // instances of `Document`.
-  const inertPrototypes = {};
-  const dressAs = (name, doc) => {
-    inertPrototypes[name] ??= (() => {
+  const inertPrototypes = new WeakMap();
+  const dressAs = (prototype, doc) => {
+    let inner = inertPrototypes.get(prototype);
+    if (!inner) {
       const members = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
       delete members.constructor;
       delete members[Symbol.toStringTag];
-      return create(the(name).prototype, members);
-    })();
-    setPrototypeOf(doc, inertPrototypes[name]);
+      inertPrototypes.set(prototype, inner = create(prototype, members));
+    }
+    setPrototypeOf(doc, inner);
   };
   const { HTMLDocument } = window;
   values.HTMLDocument = HTMLDocument;

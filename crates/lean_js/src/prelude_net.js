@@ -17,58 +17,120 @@
   const encodeForm = (s) => encodeURIComponent(s.toWellFormed())
     .replace(/%20/g, '+').replace(/[!'()~]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
   section('URLSearchParams', () => {
+    // Strings without lone surrogates.
+    const text = (v) => `${v}`.toWellFormed();
+    const need = (args, n) => {
+      if (args.length < n) throw new TypeError(`${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present`);
+    };
+    const decodePart = (v) => decodeForm(v).toWellFormed();
     class URLSearchParams {
+      // Its pairs change in place, as iterators follow them.
       #list = []; #changed = null;
       constructor(init = '') {
-        if (typeof init === 'object' && init !== null) {
-          if (typeof init[Symbol.iterator] === 'function') {
+        if ((typeof init === 'object' && init !== null) || typeof init === 'function') {
+          const iterate = init[Symbol.iterator];
+          if (iterate !== undefined && iterate !== null) {
+            if (typeof iterate !== 'function') throw new TypeError('the value cannot be iterated');
             for (const pair of init) {
-              const [k, v, ...rest] = pair;
-              if (v === undefined || rest.length) throw new TypeError('each pair must be a name and a value');
-              this.#list.push([`${k}`, `${v}`]);
+              if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null) throw new TypeError('each pair must be a sequence');
+              const items = [...pair];
+              if (items.length !== 2) throw new TypeError('each pair must be a name and a value');
+              this.#list.push([text(items[0]), text(items[1])]);
             }
-          } else for (const k of Object.keys(init)) this.#list.push([k, `${init[k]}`]);
-        } else this.#parse(`${init}`);
+          } else {
+            const seen = new Map();
+            for (const k of Reflect.ownKeys(init)) {
+              if (Object.getOwnPropertyDescriptor(init, k)?.enumerable) seen.set(text(k), text(init[k]));
+            }
+            this.#list = [...seen];
+          }
+        } else this.#parse(text(init));
       }
-      #parse(text) {
-        this.#list = text.replace(/^\?/, '').split('&').filter(Boolean).map((part) => {
+      #parse(from) {
+        const pairs = from.replace(/^\?/, '').split('&').filter(Boolean).map((part) => {
           const at = part.indexOf('=');
-          return at < 0 ? [decodeForm(part), ''] : [decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1))];
+          return at < 0 ? [decodePart(part), ''] : [decodePart(part.slice(0, at)), decodePart(part.slice(at + 1))];
         });
+        this.#fill(pairs);
+      }
+      #fill(pairs) {
+        const list = this.#list;
+        list.length = 0;
+        for (const pair of pairs) list.push(pair);
       }
       static {
-        internals.bindParams = (params, text, changed) => {
-          params.#parse(text);
+        internals.bindParams = (params, from, changed) => {
+          params.#parse(from);
           params.#changed = changed;
         };
       }
       #touch() { this.#changed?.(this.toString()); }
       get size() { return this.#list.length; }
-      append(k, v) { this.#list.push([`${k}`, `${v}`]); this.#touch(); }
-      delete(k, v) {
-        this.#list = this.#list.filter((p) => p[0] !== `${k}` || (v !== undefined && p[1] !== `${v}`));
+      append(name, value) { need(arguments, 2); this.#list.push([text(name), text(value)]); this.#touch(); }
+      delete(name, value = undefined) {
+        need(arguments, 1);
+        name = text(name);
+        if (value !== undefined) value = text(value);
+        this.#fill(this.#list.filter((p) => p[0] !== name || (value !== undefined && p[1] !== value)));
         this.#touch();
       }
-      get(k) { return this.#list.find((p) => p[0] === `${k}`)?.[1] ?? null; }
-      getAll(k) { return this.#list.filter((p) => p[0] === `${k}`).map((p) => p[1]); }
-      has(k, v) { return this.#list.some((p) => p[0] === `${k}` && (v === undefined || p[1] === `${v}`)); }
-      set(k, v) {
-        k = `${k}`;
-        const first = this.#list.find((p) => p[0] === k);
+      get(name) { need(arguments, 1); name = text(name); return this.#list.find((p) => p[0] === name)?.[1] ?? null; }
+      getAll(name) { need(arguments, 1); name = text(name); return this.#list.filter((p) => p[0] === name).map((p) => p[1]); }
+      has(name, value = undefined) {
+        need(arguments, 1);
+        name = text(name);
+        if (value !== undefined) value = text(value);
+        return this.#list.some((p) => p[0] === name && (value === undefined || p[1] === value));
+      }
+      set(name, value) {
+        need(arguments, 2);
+        name = text(name);
+        value = text(value);
+        const first = this.#list.find((p) => p[0] === name);
         if (first) {
-          first[1] = `${v}`;
-          this.#list = this.#list.filter((p) => p[0] !== k || p === first);
-        } else this.#list.push([k, `${v}`]);
+          first[1] = value;
+          this.#fill(this.#list.filter((p) => p[0] !== name || p === first));
+        } else this.#list.push([name, value]);
         this.#touch();
       }
       sort() { this.#list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this.#touch(); }
-      forEach(f, self) { for (const [k, v] of this.#list) apply(f, self, [v, k, this]); }
-      keys() { return this.#list.map((p) => p[0]).values(); }
-      values() { return this.#list.map((p) => p[1]).values(); }
-      entries() { return this.#list.map((p) => [...p]).values(); }
-      [Symbol.iterator]() { return this.entries(); }
+      forEach(f, self = undefined) {
+        if (typeof f !== 'function') throw new TypeError('the callback is not a function');
+        for (let i = 0; i < this.#list.length; i++) apply(f, self, [this.#list[i][1], this.#list[i][0], this]);
+      }
+      // The iterators of arrays follow a list that changes as these have to.
+      keys() { return iterator(this.#list, (p) => p[0]); }
+      values() { return iterator(this.#list, (p) => p[1]); }
+      entries() { return iterator(this.#list, (p) => [p[0], p[1]]); }
       toString() { return this.#list.map(([k, v]) => `${encodeForm(k)}=${encodeForm(v)}`).join('&'); }
     }
+    const next = getPrototypeOf([].values()).next;
+    const steps = new WeakMap();
+    const iteratorPrototype = create(getPrototypeOf(getPrototypeOf([].values())), {
+      next: {
+        value: function next() {
+          const step = steps.get(this);
+          if (!step) throw new TypeError('Illegal invocation');
+          return step();
+        },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      },
+      [Symbol.toStringTag]: { value: 'URLSearchParams Iterator', configurable: true },
+    });
+    const iterator = (list, part) => {
+      const inner = list.values();
+      const outer = create(iteratorPrototype);
+      steps.set(outer, () => {
+        const { done, value } = apply(next, inner, []);
+        return { value: done ? undefined : part(value), done };
+      });
+      return outer;
+    };
+    defineProperty(URLSearchParams.prototype, Symbol.iterator, {
+      value: URLSearchParams.prototype.entries, writable: true, configurable: true,
+    });
     tag(URLSearchParams);
     return { URLSearchParams };
   });
@@ -80,13 +142,19 @@
   section('URL webkitURL', () => {
     class URL {
       #parts; #params = null;
-      constructor(url, base) {
+      constructor(url, base = undefined) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
         this.#parts = native.url(`${url}`, base === undefined ? undefined : `${base}`);
         if (this.#parts === null) throw new TypeError(`Failed to construct 'URL': Invalid URL`);
       }
-      static canParse(url, base) { return native.url(`${url}`, base === undefined ? undefined : `${base}`) !== null; }
-      static parse(url, base) { return URL.canParse(url, base) ? new URL(url, base) : null; }
+      static canParse(url, base = undefined) {
+        if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+        return native.url(`${url}`, base === undefined ? undefined : `${base}`) !== null;
+      }
+      static parse(url, base = undefined) {
+        if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+        return URL.canParse(url, base) ? new URL(url, base) : null;
+      }
       static createObjectURL(blob) {
         const url = `blob:${ownOrigin}/${the('crypto').randomUUID()}`;
         objectUrls.set(url, blob);
@@ -740,7 +808,7 @@
       async bytes() { return (await this.#take()).slice(); }
       async blob() { return new (the('Blob'))([await this.#take()], { type: this.headers.get('content-type') ?? '' }); }
       async formData() {
-        const text = await this.text();
+        const text = native.decode(await this.#take(), 0, false);
         const data = new (the('FormData'))();
         for (const [k, v] of new (the('URLSearchParams'))(text)) data.append(k, v);
         return data;
@@ -839,6 +907,8 @@
       }
     }
     tag(Request);
+    // For these, there is no body, whatever arrives.
+    const noBody = [101, 103, 204, 205, 304];
     class Response extends Body {
       #status; #statusText; #url; #type; #redirected; #headers;
       // `made` is for the engine: a finished body, headers and the rest.
@@ -856,9 +926,9 @@
         init = init ?? {};
         const content = makeBody(body);
         super(only, content);
-        const status = init.status === undefined ? 200 : Math.trunc(Number(init.status)) || 0;
+        const status = init.status === undefined ? 200 : Math.trunc(Number(init.status)) & 65535;
         if (status < 200 || status > 599) throw new RangeError('the status is out of range');
-        if (body !== undefined && body !== null && [204, 205, 304].includes(status)) {
+        if (body !== undefined && body !== null && noBody.includes(status)) {
           throw new TypeError(`a response with status ${status} cannot have a body`);
         }
         this.#status = status;
@@ -872,8 +942,8 @@
       }
       static {
         internals.received = (status, url, headers, bytes, type, redirected) =>
-          new Response(isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
-            { status, url, type, redirected, headers: internals.freeze(headers) });
+          new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
+            { status, url, type, redirected, headers: internals.freeze(headers), statusText: /^(data|blob):/.test(url) && status === 200 ? 'OK' : '' });
       }
       get status() { return this.#status; }
       get statusText() { return this.#statusText; }
@@ -1018,6 +1088,7 @@
           parts: true,
           done(status, url, headers, data, type, redirected) {
             signal?.removeEventListener('abort', abort);
+            if (data === true && noBody.includes(status)) forgetFetch(id), data = null;
             if (data === true) data = arriving(id, signal);
             // Nothing of an opaque response is here to begin with.
             if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false));

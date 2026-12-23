@@ -138,7 +138,7 @@
       get cssText() { return formatDeclarations(this.#read()); }
       set cssText(text) { if (!this.#computed) this.#write(parseDeclarations(`${text}`)); }
       get length() { return this.#read().size; }
-      get parentRule() { return null; }
+      get parentRule() { return this.#source.rule ?? null; }
       item(i) { return [...this.#read().keys()][i] ?? ''; }
       [Symbol.iterator]() { return [...this.#read().keys()].values(); }
     };
@@ -183,46 +183,471 @@
   // ----- style sheets -----
 
   lazy('StyleSheet', () => illegal('StyleSheet'));
-  lazy('CSSRule', () => {
-    const cls = illegal('CSSRule');
-    constants(cls, '- STYLE_RULE CHARSET_RULE IMPORT_RULE MEDIA_RULE FONT_FACE_RULE PAGE_RULE KEYFRAMES_RULE '
-      + 'KEYFRAME_RULE MARGIN_RULE NAMESPACE_RULE COUNTER_STYLE_RULE SUPPORTS_RULE');
-    return cls;
-  });
-  const ruleClasses = {
-    import: 'Import', media: 'Media', 'font-face': 'FontFace', page: 'Page', keyframes: 'Keyframes',
-    supports: 'Supports', container: 'Container', layer: 'LayerBlock', property: 'Property', namespace: 'Namespace',
-  };
-  lazy('CSSStyleSheet', () => {
-    const rule = (text, sheet) => {
-      text = text.trim();
-      const brace = text.indexOf('{');
-      const prelude = text.slice(0, brace < 0 ? undefined : brace).trim();
-      const at = /^@([a-z-]+)/i.exec(prelude)?.[1].toLowerCase();
-      const type = at === undefined ? 1
-        : { import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, supports: 12 }[at] ?? 0;
-      const kind = at === undefined ? 'Style' : ruleClasses[at.replace(/^-[a-z]+-/, '')] ?? '';
-      const r = create(the(`CSS${kind}Rule`).prototype);
-      define(r, { cssText: text, type, parentStyleSheet: sheet, parentRule: null });
-      const inner = brace < 0 ? '' : text.slice(brace + 1, text.lastIndexOf('}'));
-      if (type === 1 || type === 5) {
-        r.selectorText = prelude;
-        let body = inner;
-        r.style = new (styleClass())(only, { read: () => body, write: (t) => { body = t; } });
-      } else if (inner) {
-        r.cssRules = splitCss(stripComments(inner), '}').map((t) => rule(t, sheet));
-        r.conditionText = prelude.replace(/^@[a-z-]+\s*/i, '');
-        r.media = { mediaText: r.conditionText };
-      }
-      return r;
+  // The rules in the text of a sheet or a block, as text: at-rules end with a
+  // semicolon or a block. With `list`, declarations between them are told
+  // apart: `[text, whether it is a rule]`.
+  const splitRules = (text, declarations) => {
+    const out = [];
+    let depth = 0;
+    let start = 0;
+    let at = false;
+    let first = true;
+    const push = (end, block) => {
+      const part = text.slice(start, end).trim();
+      if (part !== '' && part !== ';') out.push(declarations ? [part, block] : part);
+      start = end;
+      first = true;
+      at = false;
     };
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (first && !/\s/.test(c)) {
+        first = false;
+        at = c === '@';
+      }
+      if (c === '"' || c === "'") {
+        for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
+      } else if (c === '\\') i++;
+      else if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') {
+        if (depth > 0) depth--;
+        if (c === '}' && depth === 0 && !(declarations && !at && /^\s*--[\w-]*\s*:/.test(text.slice(start, start + 200)))) push(i + 1, true);
+      } else if (c === ';' && depth === 0 && (at || declarations)) push(i + 1, at);
+    }
+    push(text.length, at || depth > 0);
+    // Whether everything was closed.
+    out.closed = depth === 0;
+    return out;
+  };
+  // The first of these characters outside of strings and brackets, or -1.
+  const findCss = (text, wanted) => {
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (depth === 0 && wanted.includes(c)) return i;
+      if (c === '"' || c === "'") {
+        for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
+      } else if (c === '\\') i++;
+      else if (c === '(' || c === '[') depth++;
+      else if ((c === ')' || c === ']') && depth > 0) depth--;
+    }
+    return -1;
+  };
+  const oneSpace = (text) => text.trim().replace(/\s+/g, ' ');
+  const mediaList = (text, changed) => {
+    let list;
+    const fill = (value) => {
+      const parts = splitCss(`${value}`, ',').map(oneSpace).filter(Boolean);
+      list.splice(0, list.length, ...parts);
+    };
+    list = asList('MediaList', []);
+    fill(text ?? '');
+    return defineProperties(list, {
+      mediaText: {
+        get: () => list.join(', '),
+        set(v) { fill(v ?? ''); changed(); },
+      },
+      appendMedium: { value(m) { if (!list.includes(oneSpace(`${m}`))) { list.push(oneSpace(`${m}`)); changed(); } } },
+      deleteMedium: {
+        value(m) {
+          const i = list.indexOf(oneSpace(`${m}`));
+          if (i < 0) throw new DOMException('there is no such medium', 'NotFoundError');
+          list.splice(i, 1);
+          changed();
+        },
+      },
+      toString: { value: () => list.join(', ') },
+    });
+  };
+  section('CSSRule CSSStyleRule CSSGroupingRule CSSConditionRule CSSMediaRule CSSSupportsRule CSSContainerRule CSSScopeRule '
+    + 'CSSLayerBlockRule CSSLayerStatementRule CSSStartingStyleRule CSSImportRule CSSFontFaceRule CSSPageRule CSSKeyframesRule '
+    + 'CSSKeyframeRule CSSPropertyRule CSSNamespaceRule CSSNestedDeclarations CSSStyleSheet', () => {
+    // What a rule is made of: kind, prelude, body (the text in its block),
+    // parent, sheet, source (its text as long as script has not changed it)
+    // and, once asked for, rules and style.
+    let of;
+    let setOwner;
+    const detach = (rule) => setOwner(rule, null, null);
+    const changed = (s) => {
+      for (let r = s; r; r = r.parent && of(r.parent)) r.source = null;
+      const root = s.sheet;
+      if (root) internals.rewriteSheet(root);
+    };
+    const declarations = (s) => s.style ??= new (styleClass())(only, {
+      rule: s.rule,
+      read: () => s.body,
+      write: (t) => { s.body = t; changed(s); },
+    });
+    const rulesOf = (s) => {
+      if (s.rules) return s.rules;
+      const list = [];
+      if (s.nests) {
+        // Declarations of a style rule are its own until the first rule.
+        let own = '';
+        let loose = '';
+        const flush = () => {
+          if (loose !== '') list.push(new classes.CSSNestedDeclarations(only, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
+          loose = '';
+        };
+        for (const [text, block] of splitRules(s.body, true)) {
+          if (!block) {
+            if (list.length === 0 && s.kind === 'style') own += text;
+            else loose += text;
+            continue;
+          }
+          const made = parse(text, s.rule, s.sheet, true);
+          if (made) {
+            flush();
+            list.push(made);
+          }
+        }
+        flush();
+        if (s.kind === 'style') s.body = own;
+      } else {
+        for (const text of splitRules(s.body)) {
+          const made = parse(text, s.rule, s.sheet, false);
+          if (made) list.push(made);
+        }
+        s.body = '';
+      }
+      return s.rules = asList('CSSRuleList', list);
+    };
+    const block = (header, rules, style = '') => {
+      const lines = rules.map((r) => `\n  ${r.cssText}`).join('');
+      return `${header} {${style && `\n  ${style}`}${lines}\n}`;
+    };
+    const plainBlock = (header, style) => `${header} { ${style && `${style} `}}`;
+    class CSSRule {
+      #s;
+      constructor(key, s, parent, sheet) {
+        guard(key);
+        this.#s = s;
+        s.rule = this;
+        s.parent = parent;
+        s.depth = parent ? of(parent).depth + 1 : 0;
+        s.sheet = sheet;
+      }
+      get type() { return { style: 1, import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, keyframe: 8, namespace: 10, supports: 12 }[this.#s.kind] ?? 0; }
+      get parentRule() { return this.#s.parent; }
+      get parentStyleSheet() { return this.#s.sheet; }
+      get cssText() {
+        const s = this.#s;
+        const { kind, prelude } = s;
+        switch (kind) {
+          case 'style': {
+            const rules = rulesOf(s);
+            const style = declarations(s).cssText;
+            return rules.length ? block(prelude, rules, style) : plainBlock(prelude, style);
+          }
+          case 'nested': return declarations(s).cssText;
+          case 'font-face': case 'page': case 'keyframe': return plainBlock(kind === 'keyframe' ? prelude : `@${kind}${prelude && ` ${prelude}`}`, declarations(s).cssText);
+          case 'property': return plainBlock(`@property ${prelude}`, formatDeclarations(parseDeclarations(s.body)));
+          case 'namespace': return `@namespace ${s.prefix && `${s.prefix} `}url(${JSON.stringify(s.href)});`;
+          case 'layer-statement': return `@layer ${prelude};`;
+          case 'import': return `@import url(${JSON.stringify(s.href)})${s.layer === null ? '' : s.layer ? ` layer(${s.layer})` : ' layer'}${s.supports === null ? '' : ` supports(${s.supports})`}${s.media.length ? ` ${s.media.mediaText}` : ''};`;
+          case 'other': return s.source ?? '';
+          default: return block(`@${kind}${this.#header()}`, rulesOf(s));
+        }
+      }
+      set cssText(v) {}
+      #header() {
+        const { kind, prelude, media, from, to } = this.#s;
+        if (kind === 'media') return ` ${media.mediaText}`;
+        if (kind === 'scope') return `${from === null ? '' : ` (${from})`}${to === null ? '' : ` to (${to})`}`;
+        return prelude && ` ${prelude}`;
+      }
+      static {
+        of = (rule) => rule.#s;
+        setOwner = (rule, parent, sheet) => {
+          const s = rule.#s;
+          s.parent = parent;
+          s.sheet = sheet;
+          for (const r of s.rules ?? []) setOwner(r, rule, sheet);
+        };
+        // What goes into the text of the sheet.
+        internals.ruleText = (rule) => rule.#s.source ?? rule.cssText;
+      }
+    }
+    constants(CSSRule, '- STYLE_RULE CHARSET_RULE IMPORT_RULE MEDIA_RULE FONT_FACE_RULE PAGE_RULE KEYFRAMES_RULE '
+      + 'KEYFRAME_RULE MARGIN_RULE NAMESPACE_RULE COUNTER_STYLE_RULE SUPPORTS_RULE');
+
+    // A new rule for a list, or an exception.
+    const insert = (rules, text, index, parent, sheet, nests) => {
+      index >>>= 0;
+      if (index > rules.length) throw new DOMException('the index is out of range', 'IndexSizeError');
+      const clean = stripComments(`${text}`);
+      const parts = splitRules(clean, nests && !/^\s*@/.test(clean) && findCss(clean, '{') < 0);
+      let made = null;
+      if (parts.length === 1 && typeof parts[0] === 'string') made = parse(parts[0], parent, sheet, nests);
+      else if (nests && parts.length > 0 && parts.every((p) => typeof p !== 'string' && !p[1]) && parseDeclarations(clean).size > 0) {
+        made = new classes.CSSNestedDeclarations(only, { kind: 'nested', prelude: '', body: clean }, parent, sheet);
+      }
+      if (made === null) throw new DOMException('the rule cannot be parsed', 'SyntaxError');
+      const kindAt = (i) => (rules[i] ? of(rules[i]).kind : '');
+      const early = (kind) => kind === 'import' || kind === 'layer-statement';
+      const { kind } = of(made);
+      const wrong = kind === 'import' ? parent || rules.slice(0, index).some((r) => !early(of(r).kind))
+        : parent ? kind === 'namespace'
+          : kind === 'namespace' ? rules.slice(index).some((r) => of(r).kind === 'import') || rules.slice(0, index).some((r) => !early(of(r).kind) && of(r).kind !== 'namespace')
+            : !early(kind) && (kindAt(index) === 'import' || kindAt(index) === 'namespace');
+      if (wrong) throw new DOMException('the rule may not be there', 'HierarchyRequestError');
+      if (kind === 'namespace' && rules.some((r) => !early(of(r).kind) && of(r).kind !== 'namespace')) {
+        throw new DOMException('there are other rules already', 'InvalidStateError');
+      }
+      rules.splice(index, 0, made);
+      return [index, parts.closed ? clean.trim() : made.cssText];
+    };
+    const remove = (rules, index) => {
+      index >>>= 0;
+      if (index >= rules.length) throw new DOMException('the index is out of range', 'IndexSizeError');
+      detach(rules[index]);
+      rules.splice(index, 1);
+    };
+    const holdsRules = (cls) => define(cls.prototype, {
+      get cssRules() { return rulesOf(of(this)); },
+      insertRule(text, index = 0) {
+        const s = of(this);
+        const [at] = insert(rulesOf(s), text, index, this, s.sheet, s.nests);
+        changed(s);
+        return at;
+      },
+      deleteRule(index) {
+        const s = of(this);
+        remove(rulesOf(s), index);
+        changed(s);
+      },
+    });
+    const hasStyle = (cls) => define(cls.prototype, {
+      get style() {
+        const s = of(this);
+        if (s.kind === 'style') rulesOf(s);
+        return declarations(s);
+      },
+      set style(text) { this.style.cssText = text; },
+    });
+    const classes = {};
+    const cls = (name, parent, members) => {
+      const made = { [name]: class extends parent {} }[name];
+      if (members) define(made.prototype, members);
+      tag(made, name);
+      return classes[name] = made;
+    };
+    tag(CSSRule);
+    classes.CSSRule = CSSRule;
+    const setSelector = (rule, text) => {
+      const s = of(rule);
+      const selector = native.selectorText(`${text}`, s.parent !== null);
+      if (selector === undefined || selector === s.prelude) return;
+      s.prelude = selector;
+      changed(s);
+    };
+    cls('CSSStyleRule', CSSRule, {
+      get selectorText() { return of(this).prelude; },
+      set selectorText(v) { setSelector(this, v); },
+    });
+    const grouping = cls('CSSGroupingRule', CSSRule);
+    const condition = cls('CSSConditionRule', grouping, {
+      get conditionText() { return of(this).media?.mediaText ?? of(this).prelude; },
+    });
+    cls('CSSMediaRule', condition, {
+      get media() { return of(this).media; },
+      set media(v) { of(this).media.mediaText = v; },
+    });
+    cls('CSSSupportsRule', condition);
+    cls('CSSContainerRule', condition, {
+      get containerName() { return /^(?!(?:not|and|or)\b)[\w-]+(?=\s|$)/i.exec(of(this).prelude)?.[0] ?? ''; },
+      get containerQuery() { return of(this).prelude.slice(this.containerName.length).trim(); },
+    });
+    cls('CSSScopeRule', grouping, { get start() { return of(this).from; }, get end() { return of(this).to; } });
+    cls('CSSLayerBlockRule', grouping, { get name() { return of(this).prelude; } });
+    cls('CSSStartingStyleRule', grouping);
+    cls('CSSLayerStatementRule', CSSRule, { get nameList() { return Object.freeze(of(this).prelude.split(', ')); } });
+    cls('CSSImportRule', CSSRule, {
+      get href() { return of(this).href; },
+      get media() { return of(this).media; },
+      set media(v) { of(this).media.mediaText = v; },
+      get layerName() { return of(this).layer; },
+      get supportsText() { return of(this).supports; },
+      get styleSheet() { return null; },
+    });
+    cls('CSSFontFaceRule', CSSRule);
+    cls('CSSPageRule', CSSRule, { get selectorText() { return of(this).prelude; } });
+    cls('CSSKeyframeRule', CSSRule, {
+      get keyText() { return of(this).prelude; },
+      set keyText(v) {
+        const s = of(this);
+        const text = keyframe(`${v}`);
+        if (text === null) throw new DOMException('that is no place in an animation', 'SyntaxError');
+        s.prelude = text;
+        changed(s);
+      },
+    });
+    cls('CSSKeyframesRule', CSSRule, {
+      get name() { return of(this).prelude; },
+      set name(v) { of(this).prelude = `${v}`; changed(of(this)); },
+      get cssRules() { return rulesOf(of(this)); },
+      get length() { return this.cssRules.length; },
+      appendRule(text) {
+        const s = of(this);
+        const made = parse(stripComments(`${text}`), this, s.sheet, false);
+        if (made) rulesOf(s).push(made), changed(s);
+      },
+      findRule(key) { return rulesOf(of(this)).findLast((r) => r.keyText === keyframe(`${key}`)) ?? null; },
+      deleteRule(key) {
+        const i = rulesOf(of(this)).lastIndexOf(this.findRule(key));
+        if (i >= 0) remove(rulesOf(of(this)), i), changed(of(this));
+      },
+    });
+    const descriptor = (rule, name) => parseDeclarations(of(rule).body).get(name)?.[0];
+    cls('CSSPropertyRule', CSSRule, {
+      get name() { return of(this).prelude; },
+      get syntax() { return descriptor(this, 'syntax')?.replace(/^(["'])(.*)\1$/, '$2') ?? ''; },
+      get inherits() { return descriptor(this, 'inherits') === 'true'; },
+      get initialValue() { return descriptor(this, 'initial-value') ?? null; },
+    });
+    cls('CSSNamespaceRule', CSSRule, {
+      get namespaceURI() { return of(this).href; },
+      get prefix() { return of(this).prefix; },
+    });
+    cls('CSSNestedDeclarations', CSSRule);
+    [classes.CSSStyleRule, grouping].forEach(holdsRules);
+    for (const name of ['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations']) hasStyle(classes[name]);
+
+    const keyframe = (text) => {
+      const parts = text.split(',').map((p) => p.trim().toLowerCase());
+      const fits = parts.every((p) => p === 'from' || p === 'to' || (/^\+?(\d*\.)?\d+(e[+-]?\d+)?%$/.test(p) && parseFloat(p) <= 100));
+      return fits ? parts.map((p) => ({ from: '0%', to: '100%' }[p] ?? `${parseFloat(p)}%`)).join(', ') : null;
+    };
+    const urlOf = (text) => {
+      const quoted = /^(["'])((?:\\.|(?!\1)[^])*)\1/.exec(text);
+      if (quoted) return [quoted[2].replace(/\\(.)/g, '$1'), text.slice(quoted[0].length)];
+      const plain = /^url\(\s*(?:(["'])((?:\\.|(?!\1)[^])*)\1|([^"')]*?))\s*\)/i.exec(text);
+      return plain && [(plain[2] ?? plain[3]).replace(/\\(.)/g, '$1'), text.slice(plain[0].length)];
+    };
+    const IDENT = '-?(?:[a-z_\\\\]|[^\\x00-\\x7f]|-)(?:[\\w-]|\\\\.|[^\\x00-\\x7f])*';
+    const isIdent = (text) => new RegExp(`^${IDENT}$`, 'i').test(text);
+    const isLayer = (text) => text.split('.').every(isIdent);
+    // The rule in a text without comments; `null` if it is not valid.
+    const parse = (text, parent, sheet, nested) => {
+      if (parent && of(parent).depth >= 100) return null;
+      text = text.trim();
+      const brace = findCss(text, '{;');
+      const hasBlock = text[brace] === '{';
+      const head = text.slice(0, brace < 0 ? undefined : brace).trim();
+      const { closed } = splitRules(text);
+      const body = hasBlock ? text.slice(brace + 1, closed ? text.lastIndexOf('}') : undefined) : '';
+      const at = /^@([a-z-]+)/i.exec(head);
+      const source = closed ? text : null;
+      const make = (name, s) => new classes[name](only, { prelude: '', body, nests: nested, source, ...s }, parent, sheet);
+      if (parent && of(parent).kind === 'keyframes') {
+        const key = hasBlock ? keyframe(head) : null;
+        return key === null ? null : make('CSSKeyframeRule', { kind: 'keyframe', prelude: key });
+      }
+      if (at === null) {
+        // Nested if a style rule is anywhere around it.
+        const selector = hasBlock ? native.selectorText(head, nested || inScope(parent)) : undefined;
+        return selector === undefined ? null : make('CSSStyleRule', { kind: 'style', prelude: selector, nests: true });
+      }
+      const kind = at[1].toLowerCase().replace(/^-(webkit|moz|o)-(?=keyframes)/, '');
+      const prelude = oneSpace(head.slice(at[0].length));
+      if (hasBlock) {
+        switch (kind) {
+          case 'media': {
+            const rule = make('CSSMediaRule', { kind });
+            of(rule).media = mediaList(prelude, () => changed(of(rule)));
+            return rule;
+          }
+          case 'supports': return prelude === '' ? null : make('CSSSupportsRule', { kind, prelude });
+          case 'container': return prelude === '' ? null : make('CSSContainerRule', { kind, prelude });
+          case 'starting-style': return prelude === '' ? make('CSSStartingStyleRule', { kind }) : null;
+          case 'layer': return prelude === '' || isLayer(prelude) ? make('CSSLayerBlockRule', { kind, prelude }) : null;
+          case 'scope': {
+            const part = (t) => {
+              const end = t[0] === '(' ? closing(t) : -1;
+              return end < 0 ? undefined : [t.slice(1, end), t.slice(end + 1).trim()];
+            };
+            let rest = prelude;
+            let from = null;
+            let to = null;
+            if (rest[0] === '(') {
+              const found = part(rest);
+              if (!found) return null;
+              from = native.selectorText(found[0], nested || inScope(parent));
+              rest = found[1];
+            }
+            if (/^to\b/i.test(rest)) {
+              const found = part(rest.slice(2).trim());
+              if (!found) return null;
+              to = native.selectorText(found[0], true);
+              rest = found[1];
+            }
+            if (rest !== '' || from === undefined || to === undefined) return null;
+            return make('CSSScopeRule', { kind, from, to, nests: nested });
+          }
+          case 'keyframes': {
+            const name = /^(["'])(.*)\1$/.exec(prelude)?.[2] ?? prelude;
+            return name === '' || (name === prelude && !isIdent(name)) ? null : make('CSSKeyframesRule', { kind, prelude: name });
+          }
+          // Those without an interface here are kept as they are.
+          case 'counter-style': case 'font-feature-values': case 'font-palette-values': case 'position-try':
+          case 'view-transition': case 'color-profile':
+            return closed ? make('CSSRule', { kind: 'other' }) : null;
+          case 'font-face': return prelude === '' ? make('CSSFontFaceRule', { kind }) : null;
+          case 'page': return make('CSSPageRule', { kind, prelude });
+          case 'property': return prelude.startsWith('--') && isIdent(prelude) ? make('CSSPropertyRule', { kind, prelude }) : null;
+        }
+        return null;
+      }
+      if (kind === 'layer') {
+        const names = prelude.split(',').map((n) => n.trim());
+        return names.every(isLayer) ? make('CSSLayerStatementRule', { kind: 'layer-statement', prelude: names.join(', ') }) : null;
+      }
+      if (kind === 'namespace') {
+        const prefix = new RegExp(`^${IDENT}(?=\\s)`, 'i').exec(prelude)?.[0] ?? '';
+        const url = urlOf(prelude.slice(prefix.length).trim());
+        return url && url[1].trim() === '' ? make('CSSNamespaceRule', { kind, prefix, href: url[0] }) : null;
+      }
+      if (kind !== 'import') return null;
+      const url = urlOf(prelude);
+      if (!url) return null;
+      let rest = url[1].trim();
+      let layer = null;
+      let supports = null;
+      const named = /^layer(?:\(\s*([^)]*?)\s*\)|(?![\w(-]))/i.exec(rest);
+      if (named && (named[1] === undefined || isLayer(named[1]))) {
+        layer = named[1] ?? '';
+        rest = rest.slice(named[0].length).trim();
+      }
+      if (/^supports\(/i.test(rest)) {
+        const end = closing(rest.slice(8));
+        supports = rest.slice(9, 8 + end).trim();
+        rest = rest.slice(9 + end).trim();
+      }
+      const rule = make('CSSImportRule', { kind, href: url[0], layer, supports });
+      of(rule).media = mediaList(rest, () => changed(of(rule)));
+      return rule;
+    };
+    // The end of the bracket that the text starts with.
+    const closing = (text) => {
+      const end = findCss(text.slice(1), ')');
+      return end < 0 ? -1 : end + 1;
+    };
+    const inScope = (rule) => {
+      for (let r = rule; r; r = r.parentRule) if (of(r).kind === 'scope' || of(r).kind === 'style') return true;
+      return false;
+    };
+
     // Rules of a <style> live in its text, so changes here reach the page.
     class CSSStyleSheet extends the('StyleSheet') {
-      #owner; #text = ''; #rules = null; #seen = null;
+      #owner; #text = ''; #rules = null; #seen = null; #media;
       disabled = false;
       constructor(key, owner) {
         super(only);
         this.#owner = key === only ? owner : null;
+        if (key !== only && key !== undefined) {
+          this.#media = mediaList(typeof key.media === 'string' ? key.media : key.media?.mediaText, () => {});
+          this.disabled = !!key.disabled;
+        }
       }
       get ownerNode() { return this.#owner; }
       get ownerRule() { return null; }
@@ -230,15 +655,22 @@
       get type() { return 'text/css'; }
       get href() { return this.#owner?.localName === 'link' ? this.#owner.href : null; }
       get title() { return this.#owner?.title || null; }
-      get media() { return { mediaText: this.#owner?.media ?? '', length: 0 }; }
+      get media() {
+        const text = this.#owner?.getAttribute('media') ?? '';
+        if (!this.#media || (this.#owner && this.#media.mediaText !== text)) {
+          this.#media = mediaList(text, () => this.#owner?.setAttribute('media', this.#media.mediaText));
+        }
+        return this.#media;
+      }
+      set media(v) { this.media.mediaText = v; }
       get text() { return this.#text; }
       #source() { return this.#owner ? (this.#owner.localName === 'style' ? this.#owner.textContent : '') : this.#text; }
       get cssRules() {
         const text = this.#source();
         if (text !== this.#seen) {
           this.#seen = text;
-          this.#rules = splitCss(stripComments(text), '}').map((t) => rule(t, this));
-          asList('CSSRuleList', this.#rules);
+          const rules = splitRules(stripComments(text)).map((t) => parse(t, null, this, false)).filter(Boolean);
+          this.#rules = asList('CSSRuleList', rules);
         }
         return this.#rules;
       }
@@ -249,36 +681,42 @@
         for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
         if (sheetIds.has(this)) native.adoptSheets(null, [sheetIds.get(this)], [text]);
       }
+      // The rules have changed, and stay the objects they are.
+      #rewrite() {
+        const text = this.#rules.map(internals.ruleText).join('\n');
+        this.#store(text);
+        this.#seen = this.#source();
+      }
       insertRule(text, index = 0) {
-        text = `${text}`.trim();
         const rules = this.cssRules;
-        if (index > rules.length) throw new DOMException('the index is out of range', 'IndexSizeError');
-        if (!text.includes('{') && !text.startsWith('@')) throw new DOMException('the rule cannot be parsed', 'SyntaxError');
-        if (index === rules.length && this.#owner?.localName === 'style') {
+        const [at, clean] = insert(rules, text, index, null, this, false);
+        if (at === rules.length - 1 && this.#owner?.localName === 'style') {
           // The usual case for CSS-in-JS: grow without rewriting.
-          native.sheetText(this.#owner, `${text}\n`, true);
-          rules.push(rule(text, this));
-          this.#seen = this.#seen + text + '\n';
-        } else {
-          const texts = rules.map((r) => r.cssText);
-          texts.splice(index, 0, text);
-          this.#store(texts.join('\n'));
-        }
-        return index;
+          const more = `${this.#seen === '' || this.#seen.endsWith('\n') ? '' : '\n'}${clean}\n`;
+          native.sheetText(this.#owner, more, true);
+          this.#seen += more;
+        } else this.#rewrite();
+        return at;
       }
       deleteRule(index) {
-        const texts = this.cssRules.map((r) => r.cssText);
-        if (!(index < texts.length)) throw new DOMException('the index is out of range', 'IndexSizeError');
-        texts.splice(index, 1);
-        this.#store(texts.join('\n'));
+        remove(this.cssRules, index);
+        this.#rewrite();
       }
-      addRule(selector, body, index) { return this.insertRule(`${selector}{${body}}`, index ?? this.cssRules.length); }
+      addRule(selector = 'undefined', body = 'undefined', index = undefined) {
+        this.insertRule(`${selector}{${body}}`, index ?? this.cssRules.length);
+        return -1;
+      }
       removeRule(index = 0) { this.deleteRule(index); }
-      replaceSync(text) { this.#store(`${text}`); }
+      replaceSync(text) {
+        if (this.#owner) throw new DOMException('the sheet was not made by script', 'NotAllowedError');
+        this.#store(`${text}`);
+      }
       async replace(text) { this.replaceSync(text); return this; }
+      static { internals.rewriteSheet = (sheet) => sheet.#rewrite(); }
     }
     tag(CSSStyleSheet);
-    return CSSStyleSheet;
+    classes.CSSStyleSheet = CSSStyleSheet;
+    return classes;
   });
   const sheets = new WeakMap();
   const sheetOf = (element) => {
@@ -1096,13 +1534,11 @@
     },
     get outerText() { return this.textContent; },
     set outerText(text) { this.replaceWith(document.createTextNode(text)); },
-    get offsetWidth() { return Math.round(boxOf(this).width); },
-    get offsetHeight() { return Math.round(boxOf(this).height); },
-    get offsetTop() { return Math.round(boxOf(this).top); },
-    get offsetLeft() { return Math.round(boxOf(this).left); },
-    get offsetParent() {
-      return this === document.body || native.rect(this) === undefined ? null : document.body;
-    },
+    get offsetWidth() { return native.offsetSize(this, false); },
+    get offsetHeight() { return native.offsetSize(this, true); },
+    get offsetTop() { return native.offset(this, true); },
+    get offsetLeft() { return native.offset(this, false); },
+    get offsetParent() { return native.offsetParent(this); },
     click() {
       if (this.disabled) return;
       const type = this.localName === 'input' ? this.type : '';
@@ -1664,7 +2100,20 @@
     apply(formAssociated, element, [form]);
   };
   // `new.target` of an HTMLElement constructor call -> the element.
-  const construct = (newTarget) => {
+  const { createTextNode, createComment, createDocumentFragment } = Document.prototype;
+  // `kind`: 1 for a text, 2 a comment, 3 a fragment, 4 a document, 0 an
+  // element, for which `newTarget` has to be known.
+  const construct = (newTarget, kind = 0, data = undefined) => {
+    if (kind > 0) {
+      const node = kind === 1 ? apply(createTextNode, document, [data === undefined ? '' : `${data}`])
+        : kind === 2 ? apply(createComment, document, [data === undefined ? '' : `${data}`])
+          : kind === 3 ? apply(createDocumentFragment, document, [])
+            : dressInert(native.documentOf(null), 'application/xml', 'about:blank');
+      const { prototype } = newTarget;
+      if (kind === 4) dressAs(prototype ?? Document.prototype, node);
+      else if (typeof prototype === 'object' && prototype !== null && prototype !== getPrototypeOf(node)) setPrototypeOf(node, prototype);
+      return node;
+    }
     const definition = byConstructor.get(newTarget);
     if (definition === undefined) throw new TypeError('Illegal constructor');
     const waiting = constructing[constructing.length - 1];
@@ -1869,8 +2318,8 @@
         super(only);
         const { startContainer, startOffset, endContainer, endOffset } = init;
         for (const node of [startContainer, endContainer]) {
-          if (!isNode(node)) throw new TypeError('a container is not a node');
-          if (node.nodeType === 10) throw new DOMException('a range cannot be in a doctype', 'InvalidNodeTypeError');
+          if (!isNode(node) && !isA('Attr', node)) throw new TypeError('a container is not a node');
+          if (node.nodeType === 10 || node.nodeType === 2) throw new DOMException('a range cannot be in a doctype', 'InvalidNodeTypeError');
         }
         this.#init = [startContainer, startOffset >>> 0, endContainer, endOffset >>> 0];
       }
@@ -2079,7 +2528,8 @@
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);
     return dressInert(doc, type);
   };
-  const dressInert = (doc, type) => {
+  // `url` is `about:blank` if script made it from nothing.
+  const dressInert = (doc, type, url = document.URL) => {
     const isHtml = type === 'text/html';
     inert.set(doc, doc);
     const part = (name) => ({ get: () => [...doc.documentElement?.children ?? []].find((c) => c.localName === name) ?? null, configurable: true });
@@ -2103,8 +2553,8 @@
       contentType: { value: type },
       defaultView: { value: null },
       location: { value: null },
-      URL: { value: document.URL },
-      documentURI: { value: document.URL },
+      URL: { value: url },
+      documentURI: { value: url },
       readyState: { value: 'complete' },
       compatMode: { value: isHtml && doc.firstChild?.nodeType !== 10 ? 'BackCompat' : 'CSS1Compat' },
       characterSet: { value: 'UTF-8' },
@@ -2131,7 +2581,7 @@
         name === 'getElementsByTagName' ? x : `${x}`.trim().split(/\s+/).map((c) => '.' + CSS.escape(c)).join('')) });
     }
     defineProperty(doc, 'getElementsByTagNameNS', { value: (ns, name) => byNamespace(doc, ns, name) });
-    dressAs(isHtml ? 'HTMLDocument' : 'XMLDocument', doc);
+    dressAs(the(isHtml ? 'HTMLDocument' : 'XMLDocument').prototype, doc);
     return doc;
   };
   section('DOMImplementation DOMParser XMLSerializer', () => {
@@ -2147,7 +2597,7 @@
         const root = name == null || name === '' ? null : document.createElementNS(ns, name);
         const doc = native.documentOf(doctype);
         if (root) doc.appendChild(root);
-        return dressInert(doc, type);
+        return dressInert(doc, type, 'about:blank');
       }
       createDocumentType(name, publicId, systemId) { return native.doctype(name, publicId, systemId); }
     }

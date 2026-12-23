@@ -1,0 +1,344 @@
+//! `URL` as script sees it: parsing, and what its setters do.
+//!
+//! The setters put the new text together and parse it, rather than to change
+//! a parsed URL in place: the crate's own can leave one behind whose parts do
+//! not fit its text, and reading that panics. What the text would turn into
+//! something else is refused or escaped before.
+
+use std::fmt::Write;
+
+use url::Url;
+
+fn special(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+fn slash(c: char, special: bool) -> bool {
+    c == '/' || special && c == '\\'
+}
+
+/// Parses `text`, against `base` if there is one.
+pub(crate) fn parse(text: &str, base: Option<&str>) -> Option<Url> {
+    let url = match base {
+        None => Url::parse(text).ok()?,
+        Some(base) => {
+            join(&Url::parse(base).ok()?, text)?
+        }
+    };
+    // The last space before a query or fragment is escaped, so that the path
+    // stays what it is when they go.
+    if url.cannot_be_a_base() && url.path().ends_with(' ') {
+        let path = url.path();
+        let parts = Parts::of(&url);
+        let path = format!("{}%20", &path[..path.len() - 1]);
+        return Parts { path, ..parts }.url();
+    }
+    Some(url)
+}
+
+/// `text` as a URL that may be relative to `base`.
+pub(crate) fn join(base: &Url, text: &str) -> Option<Url> {
+    if let Ok(url) = base.join(text) {
+        return Some(url);
+    }
+    // More slashes than two start a host too.
+    let start = text.trim_start_matches(|c: char| c <= ' ');
+    let rest = start.trim_start_matches(|c| slash(c, true));
+    let scheme = base.scheme();
+    if start.len() - rest.len() < 2 || !special(scheme) || scheme == "file" {
+        return None;
+    }
+    Url::parse(&format!("{scheme}://{rest}")).ok()
+}
+
+struct Parts {
+    scheme: String,
+    username: String,
+    password: String,
+    host: Option<String>,
+    port: Option<u16>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+impl Parts {
+    fn of(url: &Url) -> Parts {
+        Parts {
+            scheme: url.scheme().to_owned(),
+            username: url.username().to_owned(),
+            password: url.password().unwrap_or("").to_owned(),
+            host: url
+                .has_authority()
+                .then(|| url.host_str().unwrap_or("").to_owned()),
+            port: url.port(),
+            path: url.path().to_owned(),
+            query: url.query().map(str::to_owned),
+            fragment: url.fragment().map(str::to_owned),
+        }
+    }
+
+    /// Whether there may be a user or a port.
+    fn may_have_user(&self) -> bool {
+        self.host.as_deref().is_some_and(|h| !h.is_empty()) && self.scheme != "file"
+    }
+
+    fn url(&self) -> Option<Url> {
+        let mut text = format!("{}:", self.scheme);
+        match &self.host {
+            Some(host) => {
+                text.push_str("//");
+                if !self.username.is_empty() || !self.password.is_empty() {
+                    text.push_str(&self.username);
+                    if !self.password.is_empty() {
+                        text.push(':');
+                        text.push_str(&self.password);
+                    }
+                    text.push('@');
+                }
+                text.push_str(host);
+                if let Some(port) = self.port {
+                    let _ = write!(text, ":{port}");
+                }
+            }
+            None if self.path.starts_with("//") => text.push_str("/."),
+            None => {}
+        }
+        text.push_str(&self.path);
+        if let Some(query) = &self.query {
+            text.push('?');
+            text.push_str(query);
+        }
+        if let Some(fragment) = &self.fragment {
+            text.push('#');
+            text.push_str(fragment);
+        }
+        Url::parse(&text).ok()
+    }
+}
+
+/// `text` with the characters for which `which` is true, and those the parser
+/// would drop from the end, as `%XX`.
+fn escape(text: &str, which: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c <= ' ' || c == '\x7f' || which(c) {
+            let mut bytes = [0; 4];
+            for byte in c.encode_utf8(&mut bytes).bytes() {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The URL after script has set a part of it to `value`; `None` if that
+/// changes nothing.
+pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
+    let mut parts = Parts::of(url);
+    let is_special = special(&parts.scheme);
+    // Nothing but the names and passwords keeps these.
+    let clean: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    match part {
+        "protocol" => {
+            let scheme = clean.split(':').next()?.to_ascii_lowercase();
+            let fits = scheme.starts_with(|c: char| c.is_ascii_lowercase())
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+            // Without a colon, there must not be anything after it.
+            if !fits || special(&scheme) != is_special {
+                return None;
+            }
+            let user = !parts.username.is_empty() || !parts.password.is_empty();
+            if scheme == "file" && (user || parts.port.is_some())
+                || parts.scheme == "file" && parts.host.as_deref().unwrap_or("").is_empty()
+            {
+                return None;
+            }
+            parts.scheme = scheme;
+        }
+        "username" | "password" => {
+            if !parts.may_have_user() {
+                return None;
+            }
+            let text = escape(value, |c| "/:;=@[\\]^|?`{}\"#<>'%".contains(c) && c != '%' && c != '\'' || !c.is_ascii());
+            if part == "username" {
+                parts.username = text;
+            } else {
+                parts.password = text;
+            }
+        }
+        "host" | "hostname" => {
+            if url.cannot_be_a_base() {
+                return None;
+            }
+            let end = clean
+                .find(|c| slash(c, is_special) || c == '?' || c == '#')
+                .unwrap_or(clean.len());
+            let text = &clean[..end];
+            let mut bracket = false;
+            let colon = text.find(|c| {
+                bracket = c == '[' || bracket && c != ']';
+                c == ':' && !bracket
+            });
+            let (host, port) = match colon {
+                Some(at) => (&text[..at], Some(&text[at + 1..])),
+                None => (text, None),
+            };
+            let file = parts.scheme == "file";
+            // The parser would see a user, a drive or an end in these.
+            if host.contains(|c: char| c <= ' ' || "@/\\?#".contains(c) || file && c == '|')
+                || port.is_some() && (file || host.is_empty() || part == "hostname")
+            {
+                return None;
+            }
+            let bound = !parts.username.is_empty() || !parts.password.is_empty() || parts.port.is_some();
+            if host.is_empty() && (is_special && !file || bound) {
+                return None;
+            }
+            parts.host = Some(host.to_owned());
+            // A port that is none leaves the old one, and the host changes.
+            if let Some(port) = port.and_then(port_of) {
+                parts.port = Some(port);
+            }
+        }
+        "port" => {
+            if !parts.may_have_user() {
+                return None;
+            }
+            parts.port = if clean.is_empty() {
+                None
+            } else {
+                Some(port_of(&clean)?)
+            };
+        }
+        "pathname" => {
+            if url.cannot_be_a_base() {
+                return None;
+            }
+            let mut path = escape(&clean, |c| c == '?' || c == '#');
+            let bare = path.is_empty() && !is_special && parts.host.is_some();
+            if !bare && !path.starts_with(|c| slash(c, is_special)) {
+                path.insert(0, '/');
+            }
+            parts.path = path;
+        }
+        "search" | "hash" => {
+            let mark = if part == "search" { '?' } else { '#' };
+            let text = clean.strip_prefix(mark).unwrap_or(&clean);
+            let text = escape(text, |c| c == '#' && mark == '?');
+            // For a lone mark, the part is there, and empty.
+            let text = (!value.is_empty()).then_some(text);
+            if mark == '?' {
+                parts.query = text;
+            } else {
+                parts.fragment = text;
+            }
+        }
+        _ => return None,
+    }
+    parts.url()
+}
+
+/// The digits that `text` starts with.
+fn port_of(text: &str) -> Option<u16> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    // Leading zeros are of no matter, but would be too long for a number.
+    let digits = text[..end].trim_start_matches('0');
+    match digits {
+        "" if end > 0 => Some(0),
+        digits => digits.parse().ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setters() {
+        for (url, part, value, wanted) in [
+            ("https://example.net:8080/", "protocol", "http", "http://example.net:8080/"),
+            ("http://example.net:443/", "protocol", "https:foo", "https://example.net/"),
+            ("http://example.net", "protocol", "b", "http://example.net/"),
+            ("file://localhost/", "protocol", "http", "file:///"),
+            ("a://example.net", "protocol", "B+c", "b+c://example.net"),
+            ("http://example.net/", "username", "a@b:c%d", "http://a%40b%3Ac%d@example.net/"),
+            ("http://a:b@example.net/", "password", "", "http://a@example.net/"),
+            ("http://a:b@example.net/", "host", "", "http://a:b@example.net/"),
+            ("http://a:b@example.net/", "host", "x@y", "http://a:b@example.net/"),
+            ("http://example.net:80/p", "host", "other:81/x", "http://other:81/p"),
+            ("http://example.net:8/p", "host", "other:", "http://other:8/p"),
+            ("http://example.net:8/p", "host", "other:65536", "http://other:8/p"),
+            ("http://example.net:8/p", "hostname", "other:9", "http://example.net:8/p"),
+            ("http://example.net/p", "host", "[::0:1]:3", "http://[::1]:3/p"),
+            ("http://example.net/p", "host", "[::1", "http://example.net/p"),
+            ("file:///p", "host", "C|", "file:///p"),
+            ("file:///p", "host", "x:1", "file:///p"),
+            ("file://x/p", "hostname", "localhost", "file:///p"),
+            ("a://x/p", "hostname", "", "a:///p"),
+            ("a:/p", "hostname", "h", "a://h/p"),
+            ("mailto:me", "host", "h", "mailto:me"),
+            ("http://example.net:8080", "port", "90x", "http://example.net:90/"),
+            ("http://example.net:8080", "port", "x", "http://example.net:8080/"),
+            ("http://example.net:8080", "port", "", "http://example.net/"),
+            ("http://example.net:8080", "port", "0000000000080", "http://example.net/"),
+            ("http://example.net:8080", "port", "0", "http://example.net:0/"),
+            ("a:/", "pathname", "//p", "a:/.//p"),
+            ("a://h/p", "pathname", "", "a://h"),
+            ("http://h/p?q", "pathname", "?a#b ", "http://h/%3Fa%23b%20?q"),
+            ("http://h/p?q", "search", "?a#b ", "http://h/p?a%23b%20"),
+            ("http://h/p?q", "search", "?", "http://h/p?"),
+            ("http://h/p?q#f", "search", "", "http://h/p#f"),
+            ("http://h/p?q", "hash", "#a b", "http://h/p?q#a%20b"),
+            ("data:a  #f", "hash", "", "data:a %20"),
+        ] {
+            let url = parse(url, None).unwrap();
+            let got = set(&url, part, value).unwrap_or(url);
+            assert_eq!(got.as_str(), wanted, "{part} = {value:?}");
+        }
+        let joined = |text, base| parse(text, Some(base)).map(|u| u.to_string());
+        assert_eq!(joined("///test", "http://a/b").as_deref(), Some("http://test/"));
+        assert_eq!(joined("//", "http://a/b"), None);
+    }
+
+    /// Whatever is set to whatever: the parts must fit the text.
+    #[test]
+    fn no_setter_breaks_a_url() {
+        let pieces = [
+            "", "/", "//", "\\", ":", "@", "?", "#", " ", "\t", ".", "..", "/..//", "%", "%2e", "[", "]", "[::1]", "|",
+            "C|", "C:", "a", "localhost", "80", "65536", "\0", "é", "\u{fffd}", "xn--", "1.2.3", "&", "'",
+        ];
+        let starts = [
+            "http://u:p@h:1/a/b?q#f", "https://h", "file:///C:/x", "file://h/", "a://h", "a:/b", "a:/.//b", "a:b  #x",
+            "a:///p", "a://u@h:4/p?", "javascript:1", "ws://[::1]:5/",
+        ];
+        let names = [
+            "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash",
+        ];
+        let mut seed = 7u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for round in 0..20_000 {
+            let mut url = parse(starts[round % starts.len()], None).unwrap();
+            for _ in 0..6 {
+                let value: String = (0..next(4)).map(|_| pieces[next(pieces.len())]).collect();
+                let part = names[next(names.len())];
+                let Some(changed) = set(&url, part, &value) else { continue };
+                let again = Url::parse(changed.as_str());
+                assert_eq!(again.as_ref(), Ok(&changed), "{url} {part} {value:?}");
+                url = changed;
+            }
+        }
+    }
+}

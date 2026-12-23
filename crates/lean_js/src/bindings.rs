@@ -229,13 +229,20 @@ impl<'s> Interface<'s> {
     ) -> Self {
         snapshot::record_function(construct_event_target);
         snapshot::record_function(construct_html_element);
+        snapshot::record_function(construct_node::<1>);
+        snapshot::record_function(construct_node::<2>);
+        snapshot::record_function(construct_node::<3>);
+        snapshot::record_function(construct_node::<4>);
         snapshot::record_function(illegal_constructor);
-        let template = if name == "EventTarget" {
-            v8::FunctionTemplate::new(scope, construct_event_target)
-        } else if name == "HTMLElement" {
-            v8::FunctionTemplate::new(scope, construct_html_element)
-        } else {
-            v8::FunctionTemplate::new(scope, illegal_constructor)
+        // The numbers are those `construct` in the prelude knows.
+        let template = match name {
+            "EventTarget" => v8::FunctionTemplate::new(scope, construct_event_target),
+            "HTMLElement" => v8::FunctionTemplate::new(scope, construct_html_element),
+            "Text" => v8::FunctionTemplate::new(scope, construct_node::<1>),
+            "Comment" => v8::FunctionTemplate::new(scope, construct_node::<2>),
+            "DocumentFragment" => v8::FunctionTemplate::new(scope, construct_node::<3>),
+            "Document" => v8::FunctionTemplate::new(scope, construct_node::<4>),
+            _ => v8::FunctionTemplate::new(scope, illegal_constructor),
         };
         template.set_class_name(js_name(scope, name));
         template
@@ -730,6 +737,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     );
     crate::ranges::natives_into(s, natives);
     add(s, natives, "nodeOf", create_xml_node);
+    add(s, natives, "selectorText", selector_text);
     add(s, natives, "serializeXml", serialize_xml);
     add(s, natives, "instructionTarget", instruction_target);
     add(s, natives, "prefix", element_prefix);
@@ -975,10 +983,15 @@ fn illegal_constructor(scope: Scope, _args: Args, _rv: Ret) {
 /// `super()` in the constructor of a custom element, or `new` on its class.
 /// The prelude knows the definitions.
 fn construct_html_element(scope: Scope, args: Args, rv: Ret) {
-    crate::frames::at_home(scope, |scope| construct_own_element(scope, args, rv));
+    crate::frames::at_home(scope, |scope| construct_own_node(scope, args, rv, 0));
 }
 
-fn construct_own_element(scope: Scope, args: Args, mut rv: Ret) {
+/// `new Text()` and the like, or `super()` in a class made from them.
+fn construct_node<const KIND: i32>(scope: Scope, args: Args, rv: Ret) {
+    crate::frames::at_home(scope, |scope| construct_own_node(scope, args, rv, KIND));
+}
+
+fn construct_own_node(scope: Scope, args: Args, mut rv: Ret, kind: i32) {
     let construct = {
         let state = ffi::shared(scope).state.borrow();
         state
@@ -991,8 +1004,9 @@ fn construct_own_element(scope: Scope, args: Args, mut rv: Ret) {
         return throw_type_error(scope, "Illegal constructor");
     };
     let this = v8::undefined(scope).into();
-    if let Some(element) = construct.call(scope, this, &[args.new_target()]) {
-        rv.set(element);
+    let kind = v8::Integer::new(scope, kind).into();
+    if let Some(node) = construct.call(scope, this, &[args.new_target(), kind, args.get(0)]) {
+        rv.set(node);
     }
 }
 
@@ -1569,6 +1583,23 @@ fn element_prefix(scope: Scope, args: Args, mut rv: Ret) {
     match state.doc.prefix(node) {
         Some(prefix) => rv.set(js_str(scope, prefix).into()),
         None => rv.set_null(),
+    }
+}
+
+/// `selectorText(text, relative)`: a selector as `CSSStyleRule` has it, or
+/// `undefined` if it is none.
+fn selector_text(scope: Scope, args: Args, mut rv: Ret) {
+    use crate::css_selectors::{serialize, Context};
+    let Some(text) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let context = if args.get(1).is_true() {
+        Context::Relative
+    } else {
+        Context::Top
+    };
+    if let Some(text) = serialize(&text, context) {
+        rv.set(js_str(scope, &text).into());
     }
 }
 

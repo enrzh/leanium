@@ -77,6 +77,7 @@ mod codecache;
 mod collect;
 mod collections;
 mod crypto;
+mod css_selectors;
 mod databases;
 mod error;
 mod event_loop;
@@ -113,6 +114,7 @@ mod state;
 mod streams;
 mod strings;
 mod timing;
+mod urls;
 mod web;
 mod workers;
 

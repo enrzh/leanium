@@ -566,6 +566,9 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add(s, natives, "unwatch", unwatch);
     add(s, natives, "watches", watches);
     add(s, natives, "scrollBox", scroll_box);
+    add(s, natives, "offsetParent", offset_parent);
+    add(s, natives, "offset", offset);
+    add(s, natives, "offsetSize", offset_size);
     add(s, natives, "scrollTo", scroll_to);
     add(s, natives, "scrollIntoView", scroll_into_view);
 }
@@ -696,6 +699,149 @@ fn scroll_box(scope: Scope, args: Args, mut rv: Ret) {
         let values = [x, y, w, h, left, top, cw, ch].map(|v| v8::Number::new(scope, v).into());
         rv.set(v8::Array::new_with_elements(scope, &values).into());
     }
+}
+
+fn body_of(doc: &lean_dom::Document) -> Option<NodeId> {
+    crate::bindings::section(doc, &[lean_dom::atoms::BODY, lean_dom::atoms::FRAMESET])
+}
+
+/// The element that `offsetLeft` and `offsetTop` of `el` count from; `None` for
+/// the page.
+fn offset_parent_of(host: &mut dyn JsHost, view: &DomView, el: NodeId) -> Option<NodeId> {
+    use lean_dom::atoms as a;
+    let doc = view.document;
+    if body_of(doc) == Some(el) || doc.document_element() == Some(el) {
+        return None;
+    }
+    host.layout_rect(view, el)?;
+    // Whether `position: fixed` in there is not fixed to the viewport.
+    let holds_fixed = |host: &mut dyn JsHost, node| {
+        ["transform", "perspective", "filter", "backdrop-filter", "translate", "rotate", "scale"]
+            .into_iter()
+            .any(|p| {
+                host.computed_style(view, node, p)
+                    .is_some_and(|v| !v.is_empty() && v != "none")
+            })
+    };
+    let position = host.computed_style(view, el, "position");
+    let fixed = position.as_deref() == Some("fixed");
+    let positioned = position.is_some_and(|p| !p.is_empty() && p != "static");
+    // Not one in a shadow tree that `el` is not in.
+    let visible = |node| {
+        let Some(root) = doc.containing_shadow_root(node) else {
+            return true;
+        };
+        let mut own = doc.containing_shadow_root(el);
+        while let Some(r) = own {
+            if r == root {
+                return true;
+            }
+            own = doc
+                .shadow_host(r)
+                .and_then(|h| doc.containing_shadow_root(h));
+        }
+        false
+    };
+    let mut next = doc.flat_parent_element(el);
+    while let Some(node) = next {
+        next = doc.flat_parent_element(node);
+        let shown = !doc.has_shadow_roots() || visible(node);
+        let body = body_of(doc) == Some(node);
+        if fixed {
+            if shown && holds_fixed(host, node) {
+                return Some(node);
+            }
+            continue;
+        }
+        if body {
+            return Some(node);
+        }
+        let table = !positioned
+            && doc.is_html_element(node)
+            && matches!(doc.tag(node), Some(a::TD | a::TH | a::TABLE));
+        if shown
+            && (table
+                || host
+                    .computed_style(view, node, "position")
+                    .is_some_and(|p| !p.is_empty() && p != "static")
+                || holds_fixed(host, node))
+        {
+            return Some(node);
+        }
+    }
+    None
+}
+
+/// `offsetParent(element)`
+fn offset_parent(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(Some(node)) = scroller(scope, &args) else {
+        return rv.set_null();
+    };
+    let found = ask(scope, |host, view| offset_parent_of(host, view, node));
+    match found {
+        Some(node) => {
+            let state = &mut *ffi::shared(scope).state.borrow_mut();
+            crate::bindings::return_node(scope, &mut rv, state, Some(node));
+        }
+        None => rv.set_null(),
+    }
+}
+
+/// `offset(element, axis)`: `offsetLeft` for 0, `offsetTop` for 1.
+fn offset(scope: Scope, args: Args, mut rv: Ret) {
+    let axis = usize::from(args.get(1).is_true());
+    let Some(Some(node)) = scroller(scope, &args) else {
+        return rv.set_int32(0);
+    };
+    let value = ask(scope, |host, view| {
+        let doc = view.document;
+        let own = host
+            .layout_rect(view, node)
+            .filter(|_| body_of(doc) != Some(node))?[axis];
+        let page = |host: &mut dyn JsHost| host.scroll_box(view, None).map_or(0.0, |b| b.offset[axis]);
+        let parent = offset_parent_of(host, view, node);
+        let position = |host: &mut dyn JsHost, node| host.computed_style(view, node, "position");
+        let Some(parent) = parent else {
+            // Fixed to the viewport, or the root element.
+            let fixed = position(host, node).as_deref() == Some("fixed");
+            return Some(own + if fixed { 0.0 } else { page(host) });
+        };
+        // The scrolling of what is in between does not count.
+        let mut scrolled = 0.0;
+        let mut next = doc.flat_parent_element(node);
+        while let Some(n) = next {
+            if body_of(doc) != Some(n) && doc.document_element() != Some(n) {
+                scrolled += host.scroll_box(view, Some(n)).map_or(0.0, |b| b.offset[axis]);
+            }
+            if n == parent {
+                break;
+            }
+            next = doc.flat_parent_element(n);
+        }
+        // Browsers count from the page for a body that is not positioned.
+        if body_of(doc) == Some(parent)
+            && position(host, parent).is_none_or(|p| p.is_empty() || p == "static")
+        {
+            return Some(own + scrolled + page(host));
+        }
+        let edge = host.layout_rect(view, parent)?[axis]
+            + host.scroll_box(view, Some(parent)).map_or(0.0, |b| b.client[axis]);
+        Some(own + scrolled - edge)
+    });
+    rv.set_int32(value.unwrap_or(0.0).round() as i32);
+}
+
+/// `offsetSize(element, axis)`: `offsetWidth` for 0, `offsetHeight` for 1.
+fn offset_size(scope: Scope, args: Args, mut rv: Ret) {
+    let axis = usize::from(args.get(1).is_true());
+    let Some(Some(node)) = scroller(scope, &args) else {
+        return rv.set_int32(0);
+    };
+    let size = ask(scope, |host, view| match host.element_layout(view, node) {
+        Some(b) => b.border_size[if b.vertical { 1 - axis } else { axis }],
+        None => host.layout_rect(view, node).map_or(0.0, |r| r[2 + axis]),
+    });
+    rv.set_int32(size.round() as i32);
 }
 
 /// `scrollTo(element, x, y, behavior)`

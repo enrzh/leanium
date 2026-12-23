@@ -611,17 +611,17 @@ fn parse_url(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let base = args.get(1);
-    let url = if base.is_undefined() {
-        Url::parse(&href)
+    let base = if base.is_undefined() {
+        None
     } else {
         let Some(base) = to_text(scope, base) else {
             return;
         };
-        Url::parse(&base).and_then(|b| b.join(&href))
+        Some(base)
     };
-    match url {
-        Ok(url) => rv.set(url_parts(scope, &url)),
-        Err(_) => rv.set_null(),
+    match crate::urls::parse(&href, base.as_deref()) {
+        Some(url) => rv.set(url_parts(scope, &url)),
+        None => rv.set_null(),
     }
 }
 
@@ -636,47 +636,11 @@ fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
     let Some(value) = to_text(scope, args.get(2)) else {
         return;
     };
-    let Ok(mut url) = Url::parse(&href) else {
+    let Some(url) = crate::urls::parse(&href, None) else {
         return;
     };
     // Setters ignore values that do not fit, per the URL standard.
-    let _ = match part.as_str() {
-        "protocol" => url.set_scheme(value.split(':').next().unwrap_or("")),
-        "username" => url.set_username(&value),
-        "password" => url.set_password(Some(value.as_str()).filter(|v| !v.is_empty())),
-        "hostname" => url.set_host(Some(&value)).map_err(|_| ()),
-        "host" => {
-            let (host, port) = match value.rsplit_once(':') {
-                Some((h, p)) if !h.is_empty() && !p.contains(']') => (h, p.parse().ok()),
-                _ => (value.as_str(), None),
-            };
-            url.set_host(Some(host))
-                .map_err(|_| ())
-                .and_then(|()| match port {
-                    Some(p) => url.set_port(Some(p)),
-                    None => Ok(()),
-                })
-        }
-        "port" => {
-            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
-            url.set_port(digits.parse().ok())
-        }
-        "pathname" => {
-            url.set_path(&value);
-            Ok(())
-        }
-        "search" => {
-            let query = value.strip_prefix('?').unwrap_or(&value);
-            url.set_query(Some(query).filter(|q| !q.is_empty()));
-            Ok(())
-        }
-        "hash" => {
-            let fragment = value.strip_prefix('#').unwrap_or(&value);
-            url.set_fragment(Some(fragment).filter(|f| !f.is_empty()));
-            Ok(())
-        }
-        _ => Ok(()),
-    };
+    let url = crate::urls::set(&url, &part, &value).unwrap_or(url);
     rv.set(url_parts(scope, &url));
 }
 

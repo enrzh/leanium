@@ -493,3 +493,49 @@ fn globals_made_on_first_use_look_like_the_others() {
         ],
     );
 }
+
+/// `url`'s own setters could leave a URL that made the next look at it panic.
+#[test]
+fn url_setters_survive_anything() {
+    let (mut js, _) = page("<a id=a href=x>");
+    let source = "
+      const values = ['', '/', '//', '\\\\', ':', '@', '?', '#', ' ', '\\t', '..', '/..//p', '%', '[', '[::1]', 'C|', 'x:1', 'a@b', 'localhost', '99999', '\\0', '\\ud800', 'xn--'];
+      const names = ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
+      const starts = ['http://u:p@h:1/a?q#f', 'file:///C:/x', 'file://h/', 'a://h', 'a:/b', 'a:/.//b', 'a:b  #x', 'javascript:1'];
+      let count = 0;
+      for (const start of starts) for (const n of names) for (const v of values) for (const m of names) {
+        const u = new URL(start);
+        u[n] = v;
+        u[m] = values[count++ % values.length];
+        if (new URL(u.href).href !== u.href) throw new Error([start, n, v, m, u.href].join(' '));
+      }
+      for (const v of values) for (const n of names) { a[n] = v; a.host; }
+      count";
+    assert_eq!(run(&mut js, source), "14904");
+    check(
+        &mut js,
+        &[
+            ("u = new URL('a://h/p'); u.hostname = ''; u.pathname = '//x'; u.host = 'b'; u.href", "a://b//x"),
+            ("b = document.createElement('a'); b.href = 'http://f:b/'; [b.protocol, b.host, b.href].join()", ":,,http://f:b/"),
+            ("p = new URLSearchParams('a=1&b=2&c=3'); r = []; for (const [k] of p) { p.delete('b'); r.push(k) } r.join()", "a,c"),
+            ("new URLSearchParams({ '\\ud800x': 1, '\\ufffdx': 2 }).toString()", "%EF%BF%BDx=2"),
+            ("Object.prototype.toString.call(p.keys())", "[object URLSearchParams Iterator]"),
+        ],
+    );
+}
+
+#[test]
+fn nodes_from_constructors() {
+    let (mut js, _) = page("<p id=p></p>");
+    check(
+        &mut js,
+        &[
+            ("[new Text().data, new Text(undefined).data, new Text(null).data, new Comment(1).data].join('|')", "||null|1"),
+            ("class T extends Text { get x() { return 1 } }; t = new T('a'); p.append(t); [t.x, p.firstChild === t, t.ownerDocument === document, p.textContent].join()", "1,true,true,a"),
+            ("f = new DocumentFragment(); f.append(new Comment('c'), 'd'); p.replaceChildren(f); p.innerHTML", "<!--c-->d"),
+            ("d = new Document(); d.append(d.createElement('Root')); [d.documentElement.localName, d.URL, d.contentType, d instanceof XMLDocument].join()", "Root,about:blank,application/xml,false"),
+            ("tries = [() => Text('a'), () => new Text(Symbol()), () => new CharacterData(), () => new Node(), () => new Element(), () => Reflect.construct(Text, [], Comment).constructor.name]; tries.map((f) => { try { return f() } catch (e) { return e.name } }).join()", "TypeError,TypeError,TypeError,TypeError,TypeError,Comment"),
+            ("[DOMException.ABORT_ERR, new DOMException().DATA_CLONE_ERR, new DOMException('', 'AbortError').code].join()", "20,25,20"),
+        ],
+    );
+}

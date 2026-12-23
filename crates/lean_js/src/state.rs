@@ -426,8 +426,8 @@ impl State {
     /// Resolves a reference as written in an attribute or passed by script.
     pub fn resolve(&mut self, href: &str) -> Option<url::Url> {
         match self.base_url() {
-            Some(base) => base.join(href.trim()).ok(),
-            None => url::Url::parse(href.trim()).ok(),
+            Some(base) => crate::urls::join(&base, href),
+            None => crate::urls::parse(href, None),
         }
     }
 }

@@ -47,7 +47,7 @@
   const urlPart = (proto, names) => {
     for (const name of names) {
       accessor(proto, name,
-        function get() { return native.url(this.href)?.[URL_PARTS.indexOf(name)] ?? ''; },
+        function get() { return native.url(this.href)?.[URL_PARTS.indexOf(name)] ?? (name === 'protocol' ? ':' : ''); },
         function set(v) {
           const changed = native.urlSet(this.href, name, `${v}`);
           if (changed) this.setAttribute('href', changed[0]);
