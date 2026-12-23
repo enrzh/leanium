@@ -6,8 +6,8 @@ use std::rc::Rc;
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
 use lean_style::{
-    Appearance, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle, Contain, LengthPercentage,
-    Size as Dim, Within,
+    Align, Appearance, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle, Contain,
+    LengthPercentage, Size as Dim, Within,
 };
 use lean_sys::PageVec;
 
@@ -613,8 +613,9 @@ impl<'a> Engine<'a> {
         let b = self.t.b(id);
         matches!(b.kind, Kind::Table | Kind::Replaced | Kind::Control)
             || b.has(BUTTON | FLOAT | ABS | ATOMIC)
-            || self.crosses(id)
-            || self.holds_crossing(id)
+            || (self.crosses(id) || self.holds_crossing(id))
+                && self.st(id).rare.justify_self != Align::Stretch
+            || self.block_side(id).is_some()
     }
 
     /// Used border box width; `avail` is the containing block's width without
@@ -1224,7 +1225,10 @@ impl<'a> Engine<'a> {
                     Some(w) => (w, w),
                     None => {
                         // Percentages: replaced content can shrink to nothing.
-                        let c = self.content_sizes(id);
+                        let c = match self.ratio_content(id, &e) {
+                            Some(w) => (w, w),
+                            None => self.content_sizes(id),
+                        };
                         match self.t.b(id).kind {
                             Kind::Replaced | Kind::Control => (e.x(), c.1),
                             _ => c,
@@ -1233,11 +1237,8 @@ impl<'a> Engine<'a> {
                 }
             }
             _ => {
-                let h = match self.st(id).rare.aspect_ratio.ratio {
-                    Some(_) => self.heights(id, None, &e).0,
-                    None => None,
-                };
-                match h.and_then(|h| self.ratio_width(id, h, 0.0, 0.0, &e)) {
+                let auto = l.width == Dim::Auto;
+                match auto.then(|| self.ratio_content(id, &e)).flatten() {
                     Some(w) => (w, w),
                     None => self.content_sizes(id),
                 }
@@ -1257,6 +1258,32 @@ impl<'a> Engine<'a> {
             self.clamp_width(id, min, None, 0.0, &e),
             self.clamp_width(id, max, None, f32::MAX, &e),
         )
+    }
+
+    /// The width that the height and `aspect-ratio` lead to if nothing is known
+    /// about the containing block but perhaps its height.
+    fn ratio_content(&mut self, id: u32, e: &Edges) -> Option<f32> {
+        let st = self.st(id);
+        let q = st.rare.aspect_ratio.ratio?;
+        if !(q.is_finite() && q > 0.0)
+            || matches!(
+                self.t.b(id).kind,
+                Kind::Replaced | Kind::Table | Kind::Control
+            )
+        {
+            return None;
+        }
+        let h = self.known_heights(id, e).0?;
+        let st = self.st(id);
+        let w = Self::width_by_ratio(st, h, q, e);
+        Some(self.clamp_width(id, w, None, 0.0, e))
+    }
+
+    fn width_by_ratio(st: &ComputedStyle, h: f32, q: f32, e: &Edges) -> f32 {
+        match st.layout.box_sizing {
+            BoxSizing::BorderBox => finite(h * q),
+            BoxSizing::ContentBox => finite((h - e.y()).max(0.0) * q) + e.x(),
+        }
     }
 
     /// Fit-content width for boxes sized by their content, margins excluded.
@@ -1286,10 +1313,7 @@ impl<'a> Engine<'a> {
         {
             return None;
         }
-        let w = match st.layout.box_sizing {
-            BoxSizing::BorderBox => finite(h * q),
-            BoxSizing::ContentBox => finite((h - e.y()).max(0.0) * q) + e.x(),
-        };
+        let w = Self::width_by_ratio(st, h, q, e);
         Some(self.clamp_width(id, w, Some(basis), avail, e))
     }
 
@@ -1306,7 +1330,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if self.crosses(id) {
+        if self.crosses(id) && self.st(id).rare.justify_self != Align::Stretch {
             if let Some(w) = self.turned_width(id, cb.h, None, e) {
                 return self.clamp_width(id, w, Some(cb.w), avail, e);
             }
@@ -1602,7 +1626,8 @@ impl<'a> Engine<'a> {
         };
         if let Some(part) = shift.filter(|v| *v > 0.0) {
             let spare = (key.h.unwrap_or(key.min_h) - h) * part;
-            if spare > 0.0 {
+            let up = || key.h.is_some() && self.st(id).rare.align_content.is_unsafe();
+            if spare > 0.0 || spare < 0.0 && up() {
                 if full {
                     self.shift_inside(id, spare);
                 }

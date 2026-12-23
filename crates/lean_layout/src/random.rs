@@ -974,6 +974,11 @@ const LANES: &str = "<style>div{display:grid-lanes;grid-template-columns:repeat(
     div>div>div{display:grid;grid-template-rows:1fr 2fr} b{display:grid;grid:subgrid/subgrid} \
     [style*=flex]{flex-wrap:balance} span span{display:table-cell}</style>";
 
+/// Blocks at a side of their containers, some with crossing lines.
+const SIDES: &str = "<style>div{justify-items:center} [style*=width]{justify-self:safe end} li{justify-self:self-start;direction:rtl} \
+    p{justify-self:stretch;writing-mode:vertical-rl} b{align-self:end;justify-self:left} ul{direction:rtl;height:30px;align-content:unsafe end} \
+    span{align-self:center}</style>";
+
 /// Items on common baselines in both directions, some with crossing lines.
 const BASELINES: &str = "<style>div{display:grid;grid:auto 30px/auto 1fr auto;align-items:last baseline;padding:1px 3px} \
     p{justify-self:baseline;writing-mode:vertical-rl;margin:2px 4px} li{align-self:baseline;writing-mode:vertical-lr} \
@@ -1078,6 +1083,7 @@ fn random_updates(interrupted: bool) {
                 _ if FOUND.contains(&seed) || FOUND_LATER.contains(&seed) => "",
                 1 => SUBGRIDS,
                 2 => LANES,
+                0 => SIDES,
                 3 => BASELINES,
                 5 | 8 => FIRST_LINES,
                 _ => "",

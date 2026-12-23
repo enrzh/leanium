@@ -2510,3 +2510,84 @@ fn sides_in_columns_of_vertical_text() {
         }
     }
 }
+
+/// `justify-self` also moves blocks, which are only as wide as their content
+/// then.
+#[test]
+fn blocks_at_a_side_of_their_container() {
+    let at = |around: &str, own: &str| {
+        let r = page(&format!(
+            "<style>body{{margin:0}}</style><div style='width:100px;{around}'>\
+             <div id=x style='{own}'><div style='width:20px;height:10px'></div></div></div>"
+        ))
+        .rect("x");
+        [r.x, r.width]
+    };
+    assert_eq!(at("", "justify-self:end"), [80.0, 20.0]);
+    assert_eq!(at("direction:rtl", "justify-self:end"), [0.0, 20.0]);
+    assert_eq!(at("", "justify-self:center;margin-left:20px"), [50.0, 20.0]);
+    assert_eq!(at("", "justify-self:right;margin:auto"), [40.0, 20.0]);
+    assert_eq!(at("justify-items:center", ""), [40.0, 20.0]);
+    assert_eq!(
+        at("justify-items:center", "justify-self:normal"),
+        [0.0, 100.0]
+    );
+    let wide = |a: &str| at("", &format!("width:120px;justify-self:{a}"))[0];
+    assert_eq!([wide("end"), wide("safe end")], [-20.0, 0.0]);
+    let crossing = |a: &str| at("", &format!("writing-mode:vertical-rl;{a}"))[1];
+    assert_eq!(
+        [crossing(""), crossing("justify-self:stretch")],
+        [20.0, 100.0]
+    );
+}
+
+/// Positioned boxes that do not fit between their insets stay in the
+/// containing block if they can, and without insets they are aligned in the
+/// box around them.
+#[test]
+fn positioned_boxes_stay_in_reach() {
+    let at = |around: &str, own: &str| {
+        let r = page(&format!(
+            "<style>body{{margin:0}}</style><div style='width:100px;height:100px;position:relative'>\
+             <div style='margin-left:20px;{around}'>\
+             <div id=x style='position:absolute;{own}'></div></div></div>"
+        ))
+        .rect("x");
+        [r.x, r.y]
+    };
+    let high = |h: i32, a: &str| {
+        at(
+            "",
+            &format!("inset:20px 0 10px;height:{h}px;align-self:{a}"),
+        )[1]
+    };
+    assert_eq!(
+        [high(80, "center"), high(95, "center"), high(120, "center")],
+        [15.0, 5.0, 0.0]
+    );
+    assert_eq!(high(120, "unsafe center"), -5.0);
+    let size = "width:40px;height:40px;";
+    assert_eq!(
+        at("", &format!("{size}justify-self:end;align-self:end")),
+        [60.0, -40.0]
+    );
+    assert_eq!(
+        at("direction:rtl", &format!("{size}justify-self:end")),
+        [20.0, 0.0]
+    );
+    assert_eq!(
+        at("direction:rtl", &format!("{size}justify-self:center")),
+        [40.0, 0.0]
+    );
+}
+
+/// A height in percent that is known counts for the width by a ratio.
+#[test]
+fn ratio_of_a_height_from_insets() {
+    let p = page(
+        "<style>body{margin:0}</style><div style='position:relative;width:200px;height:100px'>\
+         <div id=x style='position:absolute;top:0;bottom:0'>\
+         <div style='height:100%;width:100%;aspect-ratio:1/2'></div></div></div>",
+    );
+    p.at("x", [0.0, 0.0, 50.0, 100.0]);
+}

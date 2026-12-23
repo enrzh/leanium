@@ -325,9 +325,12 @@ impl Engine<'_> {
             .iter()
             .zip(&found.slots)
             .filter(|(_, s)| s.rows.1 == end);
-        let row = row
-            .rev()
-            .map(|(c, s)| (*c, s.rows.0 + 1 == end || self.to_baseline(*c, 1) == Some(true)));
+        let row = row.rev().map(|(c, s)| {
+            (
+                *c,
+                s.rows.0 + 1 == end || self.to_baseline(*c, 1) == Some(true),
+            )
+        });
         let row: Vec<_> = row.collect();
         let (c, last) = self.lead_of(&row, true)?;
         let b = *self.t.b(c);

@@ -765,11 +765,13 @@ impl Engine<'_> {
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
         let (l, r) = (auto(&st.layout.margin_left), auto(&st.layout.margin_right));
         let rtl = around.direction == Direction::Rtl;
+        let side = self.block_side(id);
         let shift = match (l, r) {
-            _ if slack <= 0.0 && !rtl => 0.0,
+            _ if slack <= 0.0 && !rtl && side.is_none() => 0.0,
             (true, true) if slack > 0.0 => slack / 2.0,
             (true, false) if slack > 0.0 => slack,
             (false, true) if slack > 0.0 => 0.0,
+            _ if side.is_some() => side.map_or(0.0, |a| self.block_shift(id, a, slack, rtl)),
             _ => match around.text_align {
                 TextAlign::LegacyCenter if slack > 0.0 => slack / 2.0,
                 TextAlign::LegacyRight if slack > 0.0 => slack,

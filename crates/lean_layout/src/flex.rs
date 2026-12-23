@@ -1801,7 +1801,8 @@ impl<'a> Engine<'a> {
         let part = |s: &Dim| matches!(s, Dim::Length(l) if l.has_percent());
         for &c in list {
             let mut s = self.item_style(c, false, None, inner);
-            if s.aspect_ratio.is_some() && s.size.height.is_auto() && part(&self.st(c).layout.width) {
+            if s.aspect_ratio.is_some() && s.size.height.is_auto() && part(&self.st(c).layout.width)
+            {
                 // Its basis is as high as the width that it has for now says.
                 let e = self.edges(c, 0.0).x();
                 let w = self.content_sizes(c).1;
