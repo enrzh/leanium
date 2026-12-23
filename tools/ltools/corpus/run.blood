@@ -294,11 +294,10 @@ pub fn run_all(o: Options) needs { ltools.proc.Machine, std.tasks.Tasks } fails 
     let modes: Vec<Mode> = [Mode { name: "nojs", extra: if able.no_js_flag { ["--no-js"] } else { [] } }]
     if able.no_js_flag && o.leanium_scripts { modes.push(Mode { name: "js", extra: [] }) }
     // as Chrome's --host-resolver-rules: scripts in a snapshot must not reach the internet
-    if able.has("--local-only") {
-        for m in mut modes { m.extra.push("--local-only") }
-    } else {
-        log("WARNING: this leanium has no --local-only: scripts in snapshots may use the real network")
+    if !able.has("--local-only") {
+        fail ltools.Failure { why: "`leanium --help` does not list --local-only: snapshots would load from the internet (run it again)" }
     }
+    for m in mut modes { m.extra.push("--local-only") }
     let references: Vec<str> = if o.chrome_scripts { ["off", "on"] } else { ["off"] }
 
     let meta = ltools.js.obj()
