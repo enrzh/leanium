@@ -1139,6 +1139,35 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Puts the text `new` where `old` is in a control of the same size.
+    /// Returns false if it is not known where that is.
+    pub fn place_value(&mut self, id: u32, old: u32, new: u32) -> bool {
+        if new == NONE {
+            return true;
+        }
+        let b = *self.t.b(id);
+        let e = self.edges(id, 0.0);
+        let area = self.t.controls.get(b.aux as usize).map(|c| c.kind) == Some(ControlKind::TextArea);
+        // One line is in the middle, wherever that is.
+        let middle = match (area, old) {
+            (true, _) => 0.0,
+            (_, NONE) => {
+                let natural = self.control_size(id).1;
+                let Some(key) = self.memory.placed(id) else {
+                    return false;
+                };
+                e.top() + key.h.map_or(natural, |h| (h - e.y()).max(0.0)) / 2.0
+            }
+            (_, old) => self.t.b(old).y + self.t.b(old).h / 2.0,
+        };
+        let w = (b.w - e.x()).max(0.0);
+        let c = self.layout_root(new, w, None, Cb { w, h: None }, true);
+        let y = if area { e.top() } else { middle - c.h / 2.0 };
+        let c = self.t.m(new);
+        (c.x, c.y) = (e.left(), y);
+        true
+    }
+
     /// Moves everything inside a block container down.
     pub fn shift_inside(&mut self, id: u32, dy: f32) {
         if dy == 0.0 {

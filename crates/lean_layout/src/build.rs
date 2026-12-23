@@ -831,7 +831,9 @@ impl<'a> Builder<'a> {
             }
             a::INPUT => self.input(node, style, class, deco),
             a::TEXTAREA => {
-                let text = self.doc.text_content(node);
+                // Not what is in elements inside, which only scripts put there.
+                let doc = self.doc;
+                let text: String = doc.children(node).filter_map(|n| doc.text(n)).collect();
                 let (text, gray) = match text.is_empty() {
                     true => (attr(a::PLACEHOLDER).unwrap_or("").to_owned(), true),
                     false => (text, false),

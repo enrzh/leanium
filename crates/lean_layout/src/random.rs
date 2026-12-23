@@ -39,8 +39,8 @@ impl Random {
     }
 }
 
-const TAGS: [&str; 24] = [
-    "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "b",
+const TAGS: [&str; 26] = [
+    "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "textarea", "input", "b",
     "center", "br", "tbody", "caption", "select", "h1", "pre", "fieldset", "legend", "bdo", "q",
 ];
 pub const PROPS: &[&str] = &[
@@ -615,6 +615,19 @@ fn mutate_at(
     effects: bool,
 ) -> Vec<StyleChange> {
     let element = doc.is_element(node);
+    let tag = doc.tag(node);
+    if tag == Some(lean_dom::atoms::INPUT) && rng.below(2) == 0 {
+        let name = ["value", "value", "value", "placeholder", "size", "type"][rng.below(6)];
+        let c = StyleChange::attribute(doc, node, name);
+        let word = WORDS[rng.below(WORDS.len())];
+        let value = match name {
+            "size" => ["3", "30"][rng.below(2)],
+            "type" => ["text", "password", "submit", "checkbox"][rng.below(4)],
+            _ => ["", "a", word][rng.below(3)],
+        };
+        doc.set_attr(node, name, value).unwrap();
+        return vec![c];
+    }
     match rng.below(8) {
         0 | 1 if doc.is_text(node) => {
             let text = WORDS[rng.below(WORDS.len())].repeat(1 + rng.below(12));
@@ -1211,6 +1224,61 @@ fn updates_drop_generated_content_of_slotted_nodes() {
         doc.detach(slot).unwrap();
         c
     });
+}
+
+/// Typing puts other text into the box that is there.
+#[test]
+fn typing_only_lays_out_the_field() {
+    let html = "<!DOCTYPE html><div style='display:flex'><p>a</p><div><b>b</b>
+         <input id=x placeholder=nothing style='padding:3px;height:40px'>
+         <input id=y><textarea id=z style='width:90px'></textarea></div></div>";
+    let mut l = Live::new(html);
+    let root = l.doc.document_element().unwrap();
+    let id = |doc: &Document, name: &str| {
+        let is = |n: &NodeId| doc.attr(*n, lean_dom::atoms::ID) == Some(name);
+        doc.descendants(root).find(is).unwrap()
+    };
+    let (x, y, z) = (id(&l.doc, "x"), id(&l.doc, "y"), id(&l.doc, "z"));
+    let text = l.doc.create_text("");
+    l.doc.append_child(z, text).unwrap();
+    // The first layout of all knows nothing yet.
+    for n in [x, y, x, y] {
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, n, "value");
+            let new = format!("{}g", doc.attr_by_name(n, "value").unwrap_or(""));
+            doc.set_attr(n, "value", &new).unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None);
+    }
+    let boxes = l.page.tree.boxes.len();
+    for t in ["o", "one two three", "one two three four five six", ""] {
+        l.change(|doc| {
+            doc.set_text(text, t).unwrap();
+            vec![StyleChange::text(text)]
+        });
+        assert_eq!(l.difference(), None);
+    }
+    // The control, a block, and its text; none when it is empty.
+    assert!(l.page.tree.boxes.len() - boxes <= 10);
+}
+
+/// An element gets generated text like that of a child without a box.
+#[test]
+fn updates_tell_generated_content_of_children_apart() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><style>.a::before{content:'before'}</style>\
+         <p id=x><i class=a style='display:contents'></i>text</p>",
+    );
+    let root = l.doc.document_element().unwrap();
+    let named = |n: &NodeId| l.doc.attr(*n, lean_dom::atoms::ID).is_some();
+    let x = l.doc.descendants(root).find(named).unwrap();
+    l.change(|doc| {
+        let c = StyleChange::attribute(doc, x, "class");
+        doc.set_attr(x, "class", "a").unwrap();
+        vec![c]
+    });
+    assert_eq!(l.difference(), None);
 }
 
 /// Text in the middle of a legend changes its width.

@@ -25,6 +25,12 @@ impl<'a> Nodes<'a> {
         std::iter::successors(self.parent(n), move |n| self.parent(*n))
     }
 
+    pub fn children(&self, n: NodeId) -> impl Iterator<Item = NodeId> + 'a {
+        let own = (!self.flat).then(|| self.doc.children(n));
+        let flat = self.flat.then(|| self.doc.flat_children(n));
+        own.into_iter().flatten().chain(flat.into_iter().flatten())
+    }
+
     /// Everything inside of a node.
     pub fn descendants(&self, n: NodeId) -> Inside<'a> {
         match self.flat {

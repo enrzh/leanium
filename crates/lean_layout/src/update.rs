@@ -591,7 +591,9 @@ impl Update<'_> {
     /// boxes that were inside of it and returns whether there are any.
     fn orphans(&mut self, parent: NodeId) -> bool {
         let up = std::iter::once(parent).chain(self.nodes.ancestors(parent));
-        let Some(top) = up.map(|n| self.box_of(n)).find(|b| *b != NONE) else {
+        // Blocks inside of an inline box are next to its pieces.
+        let around = |b: &u32| *b != NONE && self.b(*b).kind != Kind::Inline;
+        let Some(top) = up.map(|n| self.box_of(n)).find(around) else {
             return true;
         };
         let root = self.doc.root();
@@ -987,6 +989,10 @@ impl Update<'_> {
         loop {
             let id = self.box_of(n);
             if id != NONE && self.exchangeable(id) && self.same_role(id, n) {
+                if self.exchange_value(id, n) {
+                    self.done.insert(n);
+                    return Ok(());
+                }
                 let p = self.b(id).parent;
                 let prev = self.prev(p, id, Some(n));
                 match self.splice(p, prev, id, Some(n)) {
@@ -1010,6 +1016,67 @@ impl Update<'_> {
             }
             n = self.nodes.parent(n).ok_or(why)?;
         }
+    }
+
+    /// Puts other text into a field whose size does not depend on it, as
+    /// typing does. Returns false if there is more to do.
+    fn exchange_value(&mut self, id: u32, node: NodeId) -> bool {
+        let b = *self.b(id);
+        let fixed = |c: &Control| c.cols > 0.0;
+        let was = self.r.tree.controls.get(b.aux as usize).copied();
+        let Some(was) = was.filter(|c| b.kind == Kind::Control && fixed(c)) else {
+            return false;
+        };
+        let nowhere = b.w == 0.0 && b.h == 0.0;
+        if nowhere || b.has(MARKER) || has_percent_padding(self.st(id)) || self.r.shown.odd_quotes {
+            return false;
+        }
+        let mark = self.mark();
+        let (p, atomic) = (b.parent, b.has(ATOMIC));
+        let (first, flags) = (self.b(p).first, self.b(p).flags);
+        let new = self.build_part(p, atomic, node);
+        let t = &mut self.r.tree;
+        let parent = t.m(p);
+        (parent.first, parent.flags) = (first, flags);
+        let same = new.is_some_and(|new| {
+            let n = t.b(new);
+            let c = t.controls.get(n.aux as usize);
+            let same = |c: &Control| {
+                c.kind == was.kind
+                    && (c.cols, c.rows, c.value) == (was.cols, was.rows, was.value)
+                    && c.measure.1 == 0
+                    && was.measure.1 == 0
+            };
+            n.kind == Kind::Control
+                && (n.style, n.flags) == (b.style, b.flags)
+                && c.is_some_and(same)
+        });
+        let (Some(new), true) = (new, same) else {
+            self.go_back(&mark);
+            return false;
+        };
+        let gone = self.subtree(id);
+        let text = self.b(new).first;
+        if !self.with_engine(|en| en.place_value(id, b.first, text)) {
+            self.go_back(&mark);
+            return false;
+        }
+        // The box itself stays, and with it all that refers to it.
+        let t = &mut self.r.tree;
+        t.m(id).first = text;
+        if text != NONE {
+            t.m(text).parent = id;
+        }
+        let n = t.m(new);
+        (n.node, n.first) = (0, NONE);
+        t.controls.truncate(mark.controls);
+        t.m(new).aux = b.aux;
+        self.kill(&gone[1..], mark.abs);
+        self.kill(&[new], mark.abs);
+        self.register(mark.boxes);
+        self.finish = true;
+        self.out = self.out.max(Updated::Relaid);
+        true
     }
 
     /// Whether a box can be exchanged for one with the same role without
@@ -1260,42 +1327,25 @@ impl Update<'_> {
             if self.r.shown.odd_quotes {
                 return Err(Stop::Page("open quotes"));
             }
-            let styles = self.r.styles.len();
+            self.counts = Some(counts);
+            let built = self.build_part(p, atomic, node);
             let r = &mut *self.r;
-            let Some(index) = r.index.as_mut() else {
-                return Err(Stop::Page("no index"));
-            };
-            let part = Part {
-                tree: &mut r.tree,
-                styles: &mut r.styles,
-                derived: &mut r.derived,
-                known: &mut index.styles,
-                root: r.root.0,
-                body: r.root.1,
-                parent: p,
-                atomic,
-                numbers: &counts.numbers,
-                texts: &counts.texts,
-            };
-            let ok = build::build_part(self.doc, self.map, self.images, part, node);
-            build::style_images(&r.styles[styles..], self.images, &mut r.images);
             let b = r.tree.m(p);
-            new = b.first;
             (b.first, b.flags) = (first, flags);
             const ROLE: u16 = FLOAT | ABS | ATOMIC;
-            let fits = ok && new != NONE && {
-                let b = r.tree.b(new);
-                b.next == NONE
-                    && b.node as usize == node.index()
-                    && (old == NONE || items || (b.flags ^ r.tree.b(old).flags) & ROLE == 0)
+            let fits = |new: &u32| {
+                old == NONE || items || (r.tree.b(*new).flags ^ r.tree.b(old).flags) & ROLE == 0
             };
-            if !fits {
-                self.counts = Some(counts);
-                self.go_back(&mark);
-                return climb("not one box");
+            match built.filter(fits) {
+                Some(id) => new = id,
+                None => {
+                    self.go_back(&mark);
+                    return climb("not one box");
+                }
             }
+        } else {
+            self.counts = Some(counts);
         }
-        self.counts = Some(counts);
         let Some(percent) = self.percent_inside(p, old, new) else {
             self.go_back(&mark);
             return climb("height in percent");
@@ -1322,6 +1372,37 @@ impl Update<'_> {
         self.again = true;
         self.out = self.out.max(Updated::Relaid);
         Ok(())
+    }
+
+    /// Builds the box of `node` as the only one in `p`. `None` if that did not
+    /// become one box; what was made is there either way.
+    fn build_part(&mut self, p: u32, atomic: bool, node: NodeId) -> Option<u32> {
+        let counts = self.counts.take();
+        let counts = counts.unwrap_or_else(|| Counts::new(&self.r.shown));
+        let styles = self.r.styles.len();
+        let r = &mut *self.r;
+        let index = r.index.as_mut()?;
+        let part = Part {
+            tree: &mut r.tree,
+            styles: &mut r.styles,
+            derived: &mut r.derived,
+            known: &mut index.styles,
+            root: r.root.0,
+            body: r.root.1,
+            parent: p,
+            atomic,
+            numbers: &counts.numbers,
+            texts: &counts.texts,
+        };
+        let ok = build::build_part(self.doc, self.map, self.images, part, node);
+        build::style_images(&r.styles[styles..], self.images, &mut r.images);
+        self.counts = Some(counts);
+        let new = r.tree.b(p).first;
+        let one = ok && new != NONE && {
+            let b = r.tree.b(new);
+            b.next == NONE && b.node as usize == node.index()
+        };
+        one.then_some(new)
     }
 
     /// Whether `p` has a child with a height in percent when `new` is there
@@ -2461,7 +2542,19 @@ impl Update<'_> {
             seen += 1;
         }
         // Anything inside anonymous boxes is not looked for.
-        seen == now.iter().flatten().count()
+        seen == now.iter().flatten().count() && (seen == 0 || !self.holds_generated(node))
+    }
+
+    /// Whether children without a box have generated content, which is among
+    /// the boxes of `node` then.
+    fn holds_generated(&self, node: NodeId) -> bool {
+        self.nodes.children(node).any(|n| {
+            let st = self.map.get(n).filter(|_| self.doc.is_element(n));
+            st.is_some_and(|s| s.layout.display == Display::Contents)
+                && (self.map.before(n).is_some()
+                    || self.map.after(n).is_some()
+                    || self.holds_generated(n))
+        })
     }
 
     /// Whether a box has generated content, also in anonymous boxes.
