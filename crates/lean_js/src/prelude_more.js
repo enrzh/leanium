@@ -11,7 +11,7 @@
     defineProperty(cls, Symbol.species, { value: Array });
     return cls;
   };
-  lazy('StyleSheetList CSSRuleList FileList DOMRectList TouchList TextTrackList TextTrackCueList '
+  lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
     + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList MediaList PluginArray '
     + 'MimeTypeArray SVGTransformList', listClass);
   // For lists of nodes that no native code keeps.
@@ -270,8 +270,13 @@
     queryCommandState() { return false; },
     queryCommandIndeterm() { return false; },
     queryCommandValue() { return ''; },
-    caretRangeFromPoint() { return null; },
-    caretPositionFromPoint() { return null; },
+    caretRangeFromPoint(x = 0, y = 0) {
+      const at = this.caretPositionFromPoint(x, y);
+      if (!at) return null;
+      const range = this.createRange();
+      range.setStart(at.offsetNode, at.offset);
+      return range;
+    },
   });
 
   constants(DOMException, '- INDEX_SIZE_ERR DOMSTRING_SIZE_ERR HIERARCHY_REQUEST_ERR WRONG_DOCUMENT_ERR '
@@ -311,6 +316,64 @@
     tag(ImageData);
     return ImageData;
   });
+  lazy('DataTransferItem', () => {
+    class DataTransferItem {
+      #type; #give;
+      constructor(key, type, give) {
+        guard(key);
+        this.#type = type;
+        this.#give = give;
+      }
+      get kind() { return 'string'; }
+      get type() { return this.#type; }
+      getAsString(callback) { if (callback != null) this.#give(callback); }
+      getAsFile() { return null; }
+    }
+    tag(DataTransferItem);
+    return DataTransferItem;
+  });
+  section('Clipboard ClipboardItem', () => {
+    class ClipboardItem {
+      #items = new Map(); #style;
+      constructor(items, { presentationStyle = 'unspecified' } = {}) {
+        for (const [type, data] of Object.entries(items)) this.#items.set(type.trim().toLowerCase(), data);
+        if (this.#items.size === 0) throw new TypeError('there is nothing in the item');
+        this.#style = `${presentationStyle}`;
+      }
+      get types() { return Object.freeze([...this.#items.keys()]); }
+      get presentationStyle() { return this.#style; }
+      async getType(type) {
+        if (!this.#items.has(type = `${type}`)) throw new DOMException(`the item has no ${type}`, 'NotFoundError');
+        const data = await this.#items.get(type);
+        return data instanceof Blob ? data : new Blob([`${data}`], { type });
+      }
+      static supports(type) { return `${type}`.toLowerCase() === 'text/plain'; }
+    }
+    tag(ClipboardItem);
+    const refused = () => new DOMException('the page may not use the clipboard', 'NotAllowedError');
+    // The host decides about each text. Nothing is ever read.
+    class Clipboard extends EventTarget {
+      constructor(key) {
+        guard(key);
+        super();
+      }
+      async writeText(text) {
+        if (arguments.length === 0) throw new TypeError('there is no text');
+        if (!native.writeClipboard(`${text}`)) throw refused();
+      }
+      async write(items) {
+        items = [...items];
+        if (items.length !== 1 || !(items[0] instanceof ClipboardItem) || !items[0].types.includes('text/plain')) throw refused();
+        await this.writeText(await (await items[0].getType('text/plain')).text());
+      }
+      async read() { throw refused(); }
+      async readText() { throw refused(); }
+    }
+    tag(Clipboard);
+    let clipboard;
+    internals.clipboard = () => clipboard ??= new Clipboard(only);
+    return { Clipboard, ClipboardItem };
+  });
   lazy('DataTransfer', () => {
     class DataTransfer {
       #data = new Map();
@@ -336,7 +399,11 @@
       }
       get types() { return Object.freeze([...this.#data.keys()]); }
       get files() { return asList('FileList', []); }
-      get items() { return [...this.#data].map(([type, text]) => ({ kind: 'string', type, getAsString: (f) => { if (this.#access > 0) later(() => f(text)); }, getAsFile: () => null })); }
+      get items() {
+        const Item = the('DataTransferItem');
+        return asList('DataTransferItemList', [...this.#data].map(([type, text]) => (
+          new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); }))));
+      }
       static #type(type) {
         type = `${type}`.toLowerCase();
         return type === 'text' ? 'text/plain' : type === 'url' ? 'text/uri-list' : type;

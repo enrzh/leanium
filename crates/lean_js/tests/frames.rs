@@ -580,6 +580,10 @@ impl JsHost for Navigator {
     fn history_length(&mut self) -> Option<u32> {
         Some(7)
     }
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        self.0.borrow_mut().push(format!("clipboard {text}"));
+        text != "no"
+    }
     fn open_window(&mut self, url: &str, name: &str, features: &str) -> bool {
         self.0.borrow_mut().push(format!("open {url} {name} {features}"));
         true
@@ -841,4 +845,23 @@ fn input_for_a_frame() {
         assert_eq!(js.top_layer(), [(dialog, TopLayerKind::Modal)]);
     })
     .unwrap();
+}
+
+/// The host decides about each text that goes to the clipboard.
+#[test]
+fn clipboard() {
+    let (mut js, _, top, _) = navigators("", OTHER, None);
+    js.eval(
+        "said = []; c = navigator.clipboard; say = (p) => p.then(() => said.push('ok'), (e) => said.push(e.name));
+         (async () => {
+           await say(c.writeText('a')); await say(c.writeText('no')); await say(c.writeText());
+           await say(c.write([new ClipboardItem({ 'text/plain': Promise.resolve('b') })]));
+           await say(c.write([new ClipboardItem({ 'text/html': 'b' })])); await say(c.readText()); await say(c.read());
+         })()",
+        "t.js",
+    )
+    .unwrap();
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    check(&mut js, &[("said.join()", "ok,NotAllowedError,TypeError,ok,NotAllowedError,NotAllowedError,NotAllowedError")]);
+    assert_eq!(took(&top), "clipboard a; clipboard no; clipboard b");
 }

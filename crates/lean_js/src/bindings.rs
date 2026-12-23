@@ -1175,8 +1175,13 @@ fn text_content(scope: Scope, args: Args, mut rv: Ret) {
 
 fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
     let Some(node) = this(&args) else { return };
-    let Some(text) = nullable_string(scope, args.get(0)) else {
-        return;
+    let text = if args.get(0).is_undefined() {
+        v8::String::empty(scope)
+    } else {
+        let Some(text) = nullable_string(scope, args.get(0)) else {
+            return;
+        };
+        text
     };
     if !reserve_nodes(scope, 1) {
         return;
@@ -1246,6 +1251,20 @@ fn insert_before(scope: Scope, args: Args, mut rv: Ret) {
         .state
         .borrow_mut()
         .insert(parent, child, reference);
+    // That the parent can have no children comes first.
+    let result = result.map_err(|error| {
+        let doc = &ffi::shared(scope).state.borrow().doc;
+        let childless = matches!(
+            doc.kind(parent),
+            Some(NodeKind::Text | NodeKind::Comment | NodeKind::Doctype)
+        );
+        let around = || child == parent || doc.ancestors(parent).any(|a| a == child);
+        if matches!(error, DomError::NotAChild) && (childless || around()) {
+            DomError::Hierarchy
+        } else {
+            error
+        }
+    });
     if check(scope, result) {
         rv.set(args.get(0));
         settle(scope);
@@ -1282,33 +1301,12 @@ fn replace_child(scope: Scope, args: Args, mut rv: Ret) {
     };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        replace(state, parent, new, old)
+        state.replace(parent, new, old)
     };
     if check(scope, result) {
         rv.set(args.get(1));
         settle(scope);
     }
-}
-
-fn replace(state: &mut State, parent: NodeId, new: NodeId, old: NodeId) -> Result<(), DomError> {
-    if state.doc.parent(old) != Some(parent) {
-        return Err(DomError::NotAChild);
-    }
-    if new == old {
-        return Ok(());
-    }
-    // Take the old node out first, so that replacing the root element does not
-    // look like a second one; put it back if the new one does not fit.
-    let mut next = state.doc.next_sibling(old);
-    if next == Some(new) {
-        next = state.doc.next_sibling(new);
-    }
-    let after = state.doc.next_sibling(old);
-    state.detach(old);
-    state.insert(parent, new, next).inspect_err(|_| {
-        // Cannot fail: this restores the previous state.
-        let _ = state.insert(parent, old, after);
-    })
 }
 
 fn remove(scope: Scope, args: Args, _rv: Ret) {
@@ -1850,13 +1848,14 @@ fn prefixed_attribute<'d>(
     node: NodeId,
     name: &str,
 ) -> Option<&'d str> {
-    if doc.is_html_element(node) || !name.contains(':') {
+    let declares = name == "xmlns";
+    if !declares && (doc.is_html_element(node) || !name.contains(':')) {
         return None;
     }
     doc.attrs(node)
         .find(|a| {
             let prefix = attribute_prefix(a);
-            !prefix.is_empty() && name.strip_prefix(prefix) == Some(doc.atom_str(a.name))
+            (declares && a.namespace == Namespace::XmlNs || !prefix.is_empty()) && name.strip_prefix(prefix) == Some(doc.atom_str(a.name))
         })
         .map(|a| a.value)
 }
@@ -2086,12 +2085,25 @@ fn change_class(scope: Scope, args: Args, mut rv: Ret) {
     let had = atom.is_some_and(|a| doc.has_class(node, a));
     rv.set_bool(if op == 3 { !had } else { had });
     let op = if op == 3 { 1 + had as u32 } else { op };
-    let Some(atom) = atom.filter(|_| (op == 1 && !had) || (op == 2 && had)) else {
+    let changes = (op == 1 && !had) || (op == 2 && had);
+    if op == 0 || !changes && !(had || state.doc.attr(node, atoms::CLASS).is_some()) {
         return;
-    };
+    }
+    let doc = &state.doc;
+    if !changes && !state.hears_of_attributes() {
+        // Without a change there may still be spaces and doubles to lose.
+        let text = doc.attr(node, atoms::CLASS).unwrap_or("");
+        let classes = doc.classes(node);
+        let length: usize = classes.iter().map(|&c| doc.atom_str(c).len() + 1).sum();
+        let plain = |b: u8| !matches!(b, b'\t' | b'\n' | b'\r' | b'\x0c');
+        if text.len() + 1 == length.max(1) && text.bytes().all(plain) {
+            return;
+        }
+    }
     let mut value = String::new();
-    let kept = doc.classes(node).iter().filter(|&&c| c != atom);
-    for &class in kept.chain((op == 1).then_some(&atom)) {
+    let kept = doc.classes(node).iter().filter(|&&c| Some(c) != atom || op == 1);
+    let new = atom.as_ref().filter(|_| op == 1 && !had);
+    for &class in kept.chain(new) {
         if !value.is_empty() {
             value.push(' ');
         }

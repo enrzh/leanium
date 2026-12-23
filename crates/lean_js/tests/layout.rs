@@ -70,6 +70,7 @@ impl JsHost for Layout {
         let initial = match property {
             "opacity" => "1",
             "position" => "static",
+            "pointer-events" => "auto",
             "visibility" | "content-visibility" => "visible",
             _ => "none",
         };
@@ -412,4 +413,23 @@ fn offsets_of_the_hostile() {
     assert_eq!(run(&mut js, deep), "2");
     layout.0.borrow_mut().broken = true;
     assert_eq!(run(&mut js, "inner.offsetWidth + inner.offsetParent.localName"), "0body");
+}
+
+#[test]
+fn elements_at_a_place() {
+    let (mut js, _) = start(
+        "<html data-box='0 0 800 600'><body data-box='0 0 800 600'>
+         <div id=a data-box='10 10 100 100'><p id=b data-box='20 20 10 10'></p></div>
+         <i id=c data-box='20 20 50 50' data-pointer-events=none></i>",
+    );
+    check(
+        &mut js,
+        &[
+            ("at = (x, y) => document.elementsFromPoint(x, y).map((e) => e.id || e.localName).join(); 1", "1"),
+            ("at(25, 25)", "b,a,body,html"),
+            ("at(500, 25) + '|' + at(-1, 5) + '|' + document.elementFromPoint(1e9, 5)", "body,html||null"),
+            ("p = document.caretPositionFromPoint(12, 12); [p.offsetNode.id, p.offset].join()", "a,0"),
+            ("try { document.elementFromPoint(NaN, 1) } catch (e) { e.name }", "TypeError"),
+        ],
+    );
 }

@@ -539,3 +539,43 @@ fn nodes_from_constructors() {
         ],
     );
 }
+
+#[test]
+fn observables() {
+    let (mut js, _) = page("<p id=p></p>");
+    check(
+        &mut js,
+        &[
+            ("out = []; o = new Observable((s) => { s.addTeardown(() => out.push('t')); s.next(1); s.next(2); s.next(3); s.complete(); s.next(4) }); o.map((x) => x * 2).filter((x) => x > 2).take(1).subscribe({ next: (v) => out.push(v), complete: () => out.push('c') }); out.join()", "4,t,c"),
+            ("out = []; Observable.from([1, 2]).flatMap((x) => [x, x]).drop(1).subscribe((v) => out.push(v)); out.join()", "1,2,2"),
+            ("out = []; c = new AbortController(); p.when('x').subscribe((e) => out.push(e.type), { signal: c.signal }); p.dispatchEvent(new Event('x')); c.abort(); p.dispatchEvent(new Event('x')); out.join()", "x"),
+            ("out = []; p.when('a').takeUntil(p.when('b')).subscribe({ next: () => out.push('a'), complete: () => out.push('end') }); for (const t of ['a', 'b', 'a']) p.dispatchEvent(new Event(t)); out.join()", "a,end"),
+            // What goes wrong ends it, and is not lost.
+            ("out = []; Observable.from([1, 2]).map(() => { throw 'bad' }).catch((e) => [e, 'after']).subscribe((v) => out.push(v)); out.join()", "bad,after"),
+            ("try { Observable.from(1) } catch (e) { e.name }", "TypeError"),
+            // A source without end, left by a teardown that unsubscribes.
+            ("n = 0; new Observable((s) => { while (s.active) s.next(n++) }).take(1000).subscribe(); n", "1000"),
+            ("done = []; Promise.all([Observable.from([1, 2, 3]).toArray(), Observable.from([1, 2, 3]).reduce((a, b) => a + b), Observable.from([]).first().catch((e) => e.name), Observable.from([1, 5]).find((x) => x > 2), Observable.from((async function* () { yield 7 })()).last()]).then((r) => done = r); 1", "1"),
+        ],
+    );
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(run(&mut js, "JSON.stringify(done)"), "[[1,2,3],6,\"RangeError\",5,7]");
+}
+
+/// Checks that come before anything changes.
+#[test]
+fn replacing_and_inserting() {
+    let (mut js, _) = page("<div id=d><p id=a>x</p><p id=b></p></div>");
+    check(
+        &mut js,
+        &[
+            ("bad = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; r = document.createRange(); r.setStart(d, 1); r.setEnd(d, 2); 1", "1"),
+            ("[bad(() => a.replaceChild(d, a.firstChild)), bad(() => a.replaceChild(document, a.firstChild)), a.textContent, bad(() => a.replaceChild(a, a)), bad(() => a.firstChild.insertBefore(b, b)), bad(() => d.insertBefore(b, document.body))].join()", "HierarchyRequestError,HierarchyRequestError,x,HierarchyRequestError,HierarchyRequestError,NotFoundError"),
+            ("d.replaceChild(b, b); [d.children.length, d.lastChild === b, r.startOffset, r.endOffset].join()", "2,true,1,1"),
+            ("i = document.implementation.createHTMLDocument('t'); [bad(() => i.append(i.createElement('p'))), bad(() => i.append('text')), bad(() => i.replaceChild(i.createElement('x'), i.documentElement)), i.documentElement.localName].join()", "HierarchyRequestError,HierarchyRequestError,ok,x"),
+            ("t = a.firstChild; r.setStart(t, 1); t.data = t.data; r.startOffset", "0"),
+            ("a.className = ' x  y x '; a.classList.add('x'); a.className", "x y"),
+            ("bad(() => document.dispatchEvent(document.createEvent('Event')))", "InvalidStateError"),
+        ],
+    );
+}

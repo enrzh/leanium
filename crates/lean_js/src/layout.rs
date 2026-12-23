@@ -567,6 +567,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add(s, natives, "watches", watches);
     add(s, natives, "scrollBox", scroll_box);
     add(s, natives, "offsetParent", offset_parent);
+    add(s, natives, "elementsAt", elements_at);
     add(s, natives, "offset", offset);
     add(s, natives, "offsetSize", offset_size);
     add(s, natives, "scrollTo", scroll_to);
@@ -785,6 +786,49 @@ fn offset_parent(scope: Scope, args: Args, mut rv: Ret) {
         }
         None => rv.set_null(),
     }
+}
+
+/// `elementsAt(x, y)`: what is there, the element on top first. Those in shadow
+/// trees are given as their hosts.
+fn elements_at(scope: Scope, args: Args, mut rv: Ret) {
+    let [x, y] = [0, 1].map(|i| args.get(i).number_value(scope).unwrap_or(f64::NAN));
+    let mut found = ask(scope, |host, view| {
+        let doc = view.document;
+        let mut found = host.elements_at(view, x, y).unwrap_or_else(|| {
+            let Some(body) = body_of(doc) else {
+                return Vec::new();
+            };
+            let mut all: Vec<NodeId> = doc.descendants(body).filter(|&n| doc.is_element(n)).collect();
+            all.retain(|&n| {
+                let hit = host.layout_rect(view, n).is_some_and(|[left, top, w, h]| {
+                    x >= left && y >= top && x < left + w && y < top + h
+                });
+                let none = |host: &mut dyn JsHost, name: &str, value: &str| {
+                    host.computed_style(view, n, name).as_deref() == Some(value)
+                };
+                hit && !none(host, "visibility", "hidden") && !none(host, "pointer-events", "none")
+            });
+            all.reverse();
+            all.extend(Some(body).filter(|&b| !all.contains(&b)));
+            all.extend(doc.document_element());
+            all
+        });
+        for node in &mut found {
+            while let Some(root) = doc.containing_shadow_root(*node) {
+                let Some(outer) = doc.shadow_host(root) else { break };
+                *node = outer;
+            }
+        }
+        found.dedup();
+        found
+    });
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    found.retain(|&n| state.doc.is_element(n));
+    let nodes: Vec<v8::Local<v8::Value>> = found
+        .into_iter()
+        .filter_map(|n| Some(crate::bindings::wrap(scope, state, n)?.into()))
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &nodes).into());
 }
 
 /// `offset(element, axis)`: `offsetLeft` for 0, `offsetTop` for 1.

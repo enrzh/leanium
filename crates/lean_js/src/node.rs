@@ -365,8 +365,8 @@ impl State {
         reference: Option<NodeId>,
     ) -> Result<(), DomError> {
         self.index.ensure(&self.doc, &mut self.wrappers);
-        if parent == self.doc.root() {
-            self.check_document_child(child)?;
+        if self.is_document(parent) {
+            self.check_document_child(parent, child, reference, None)?;
         }
         let fragment = self.doc.kind(child) == Some(NodeKind::DocumentFragment);
         let moved: Vec<NodeId> = if fragment {
@@ -507,21 +507,89 @@ impl State {
         }
     }
 
-    /// A document has at most one element child.
-    fn check_document_child(&self, child: NodeId) -> Result<(), DomError> {
+    /// Whether `child` may become a child of `parent`, a document, before
+    /// `reference` or in place of `gone`: a document has at most one doctype,
+    /// one element after it, and no text.
+    fn check_document_child(
+        &self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+        gone: Option<NodeId>,
+    ) -> Result<(), DomError> {
         let doc = &self.doc;
         let new = match doc.kind(child) {
             Some(NodeKind::DocumentFragment) => {
+                if doc.children(child).any(|c| doc.is_text(c)) {
+                    return Err(DomError::Hierarchy);
+                }
                 doc.children(child).filter(|&c| doc.is_element(c)).count()
             }
             Some(NodeKind::Element) => 1,
+            Some(NodeKind::Text) => return Err(DomError::Hierarchy),
             _ => 0,
         };
-        let other = doc.document_element().filter(|&e| e != child).is_some();
-        if new + other as usize > 1 && new > 0 {
+        let stays = |c: NodeId| c != child && Some(c) != gone;
+        let mut others = doc.children(parent).filter(|&c| stays(c));
+        if new == 0 {
+            if doc.kind(child) != Some(NodeKind::Doctype) {
+                return Ok(());
+            }
+            // Before any element, and the only one.
+            let before = doc.children(parent).take_while(|&c| Some(c) != reference);
+            let late = before.filter(|&c| stays(c)).any(|c| doc.is_element(c));
+            let second = others.any(|c| doc.kind(c) == Some(NodeKind::Doctype));
+            return if late || second {
+                Err(DomError::Hierarchy)
+            } else {
+                Ok(())
+            };
+        }
+        // The doctype comes first.
+        let early = reference.is_some_and(|r| {
+            let after = std::iter::successors(Some(r), |&c| doc.next_sibling(c));
+            after.filter(|&c| stays(c)).any(|c| doc.kind(c) == Some(NodeKind::Doctype))
+        });
+        if new > 1 || early || others.any(|c| doc.is_element(c)) {
             return Err(DomError::Hierarchy);
         }
         Ok(())
+    }
+
+    fn is_document(&self, node: NodeId) -> bool {
+        node == self.doc.root() || !self.inert.is_empty() && self.inert.contains_key(&node)
+    }
+
+    /// `replaceChild`, whose checks come before anything changes.
+    pub fn replace(&mut self, parent: NodeId, new: NodeId, old: NodeId) -> Result<(), DomError> {
+        let doc = &self.doc;
+        if matches!(
+            doc.kind(parent),
+            Some(NodeKind::Text | NodeKind::Comment | NodeKind::Doctype)
+        ) || doc.kind(new) == Some(NodeKind::Document)
+            || new == parent
+            || doc.first_child(new).is_some() && doc.ancestors(parent).any(|a| a == new)
+        {
+            return Err(DomError::Hierarchy);
+        }
+        if doc.parent(old) != Some(parent) {
+            return Err(DomError::NotAChild);
+        }
+        let mut next = doc.next_sibling(old);
+        if next == Some(new) {
+            next = doc.next_sibling(new);
+        }
+        if self.is_document(parent) {
+            self.check_document_child(parent, new, next, Some(old))?;
+        }
+        // Take the old node out first, so that replacing the root element does
+        // not look like a second one; put it back if the new one does not fit.
+        let after = self.doc.next_sibling(old);
+        self.detach(old);
+        self.insert(parent, new, next).inspect_err(|_| {
+            // Cannot fail: this restores the previous state.
+            let _ = self.insert(parent, old, after);
+        })
     }
 
     /// Takes a node out of its parent; it stays alive.
@@ -699,6 +767,15 @@ impl State {
     /// Sets the data of a text or comment node.
     pub fn set_data(&mut self, node: NodeId, text: &str) -> Result<(), DomError> {
         if self.doc.text(node) == Some(text) {
+            // Ranges and observers notice all the same.
+            if !self.ranges.is_empty() {
+                self.ranges.text_replaced(node, 0, usize::MAX, 0);
+                // Its own ranges, such as the selection, move as well.
+                self.doc.set_text(node, text)?;
+            }
+            if self.observers.active() {
+                self.observers.text(&self.doc, node, text.to_owned());
+            }
             return Ok(());
         }
         if self.observers.active() {

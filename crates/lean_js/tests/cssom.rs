@@ -97,3 +97,18 @@ fn hostile_sheets() {
     assert_eq!(run(&mut js, "for (let i = 0; i < 3000; i++) s.insertRule(`.d${i} { top: ${i}px }`, s.cssRules.length); s.cssRules.length"), "3201");
     assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }
+
+#[test]
+fn supports() {
+    let (mut js, _) = page("");
+    check(
+        &mut js,
+        &[
+            ("['(color: red)', 'color: red', '(nope: 1)', 'not (nope: 1)', '(color: red) and (nope: 1)', '(color: red) or (nope: 1)', '((color: red))',\
+              '(color: red) and (top: 0) or (left: 0)', 'selector(a > b)', 'selector(:nope)', 'not selector(:nope)', '', '(', 'x(y)', '(--a: b)']\
+              .map((c) => +CSS.supports(c)).join('')", "110101101010001"),
+            ("CSS.supports('('.repeat(100000) + 'color: red' + ')'.repeat(100000))", "false"),
+            ("[CSS.supports('color', 'red'), CSS.supports('nope', 'red')].join()", "true,false"),
+        ],
+    );
+}

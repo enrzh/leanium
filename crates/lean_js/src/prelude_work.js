@@ -559,3 +559,448 @@
   const work = () => workParts ??= makeWork();
   lazy('structuredClone MessagePort MessageChannel', (name) => work()[name]);
   lazy('BroadcastChannel Worker SharedWorker', (name) => work()[`make${name}`]());
+
+  // ----- Observable -----
+
+  section('Observable Subscriber', () => {
+    const AbortController = the('AbortController');
+    const AbortSignal = the('AbortSignal');
+    const callable = (f, what) => {
+      if (typeof f !== 'function') throw new TypeError(`${what} is not a function`);
+      return f;
+    };
+    const report = (e) => native.report(e);
+    const quietly = (f, ...args) => {
+      try {
+        f(...args);
+      } catch (e) {
+        report(e);
+      }
+    };
+    // Observers here are objects with functions that do not throw.
+    let start;
+    class Subscriber {
+      #observers = []; #active = true; #abort = new AbortController(); #teardowns = [];
+      constructor(key) { guard(key); }
+      get active() { return this.#active; }
+      get signal() { return this.#abort.signal; }
+      next(value) {
+        if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+        if (this.#active) for (const o of [...this.#observers]) o.next(value);
+      }
+      error(error) {
+        if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+        if (!this.#active) return report(error);
+        const observers = [...this.#observers];
+        this.#close(error);
+        for (const o of observers) o.error(error);
+      }
+      complete() {
+        if (!this.#active) return;
+        const observers = [...this.#observers];
+        this.#close();
+        for (const o of observers) o.complete();
+      }
+      addTeardown(teardown) {
+        callable(teardown, 'the teardown');
+        if (this.#active) this.#teardowns.push(teardown);
+        else quietly(teardown);
+      }
+      #close(...reason) {
+        if (!this.#active) return;
+        this.#active = false;
+        this.#abort.abort(...reason);
+        while (this.#teardowns.length > 0) quietly(this.#teardowns.pop());
+      }
+      #add(observer, signal) {
+        this.#observers.push(observer);
+        if (!signal) return;
+        // The last observer to leave ends the subscription.
+        const leave = () => {
+          const i = this.#observers.indexOf(observer);
+          if (i >= 0) this.#observers.splice(i, 1);
+          if (this.#observers.length === 0) this.#close(signal.reason);
+        };
+        if (signal.aborted) leave();
+        else signal.addEventListener('abort', leave, { signal: this.#abort.signal });
+      }
+      static {
+        start = (running, observer, signal, run) => {
+          if (running?.active) {
+            if (!signal?.aborted) running.#add(observer, signal);
+            return running;
+          }
+          const subscriber = new Subscriber(only);
+          subscriber.#add(observer, signal);
+          run(subscriber);
+          return subscriber;
+        };
+      }
+    }
+    tag(Subscriber);
+
+    const pass = (subscriber, next) => ({
+      next,
+      error: (e) => subscriber.error(e),
+      complete: () => subscriber.complete(),
+    });
+    // `f(...args)`, whose exception ends the subscription. The result is in an
+    // array, to tell it apart from having failed.
+    const attempt = (subscriber, f, ...args) => {
+      try {
+        return [f(...args)];
+      } catch (e) {
+        subscriber.error(e);
+        return null;
+      }
+    };
+    const signalOf = (options) => {
+      const signal = options?.signal;
+      if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('the signal is not an AbortSignal');
+      return signal;
+    };
+    const count = (n) => {
+      // As an unsigned number of 64 bits: a negative one is very large.
+      n = Math.trunc(Number(n)) || 0;
+      return n < 0 ? Infinity : n;
+    };
+
+    class Observable {
+      #callback; #running = null;
+      constructor(callback) { this.#callback = callable(callback, 'the callback'); }
+
+      #run(observer, signal) {
+        start(this.#running?.deref(), observer, signal, (subscriber) => {
+          this.#running = new WeakRef(subscriber);
+          attempt(subscriber, this.#callback, subscriber);
+        });
+      }
+      subscribe(observer = undefined, options = undefined) {
+        const own = { next() {}, error: report, complete() {} };
+        if (typeof observer === 'function') own.next = (v) => quietly(observer, v);
+        else if (observer !== undefined && observer !== null) {
+          if (typeof observer !== 'object') throw new TypeError('the observer is neither a function nor an object');
+          for (const name of ['complete', 'error', 'next']) {
+            const f = observer[name];
+            if (f !== undefined) own[name] = (...args) => quietly(() => apply(callable(f, name), observer, args));
+            if (f !== undefined) callable(f, name);
+          }
+        }
+        this.#run(own, signalOf(options));
+      }
+
+      static from(value) {
+        if (value instanceof Observable) return value;
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+          throw new TypeError('the value cannot be made an Observable');
+        }
+        for (const [symbol, isAsync] of [[Symbol.asyncIterator, true], [Symbol.iterator, false]]) {
+          const method = value[symbol];
+          if (method === undefined || method === null) continue;
+          callable(method, 'the method for the iterator');
+          return new Observable((subscriber) => {
+            const { signal } = subscriber;
+            if (signal.aborted) return;
+            const iterator = apply(method, value, []);
+            if (iterator === null || typeof iterator !== 'object') throw new TypeError('the iterator is not an object');
+            const { next } = iterator;
+            let ended = false;
+            signal.addEventListener('abort', () => {
+              if (ended) return;
+              ended = true;
+              const done = iterator.return?.();
+              if (isAsync) Promise.resolve(done).catch(report);
+            });
+            const step = (result) => {
+              if (result === null || typeof result !== 'object') throw new TypeError('the result of the iterator is not an object');
+              if (result.done) {
+                ended = true;
+                subscriber.complete();
+                return false;
+              }
+              subscriber.next(result.value);
+              return !signal.aborted;
+            };
+            // An iterator that throws is not asked to return.
+            const failed = (e) => { ended = true; subscriber.error(e); };
+            if (!isAsync) {
+              try {
+                while (step(apply(next, iterator, [])));
+              } catch (e) {
+                failed(e);
+              }
+              return;
+            }
+            const go = () => {
+              let result;
+              try {
+                result = Promise.resolve(apply(next, iterator, []));
+              } catch (e) {
+                return failed(e);
+              }
+              result.then((r) => { if (!signal.aborted && step(r)) go(); }).catch((e) => { if (!signal.aborted) failed(e); });
+            };
+            go();
+          });
+        }
+        if (value instanceof Promise) {
+          return new Observable((subscriber) => {
+            value.then((v) => {
+              subscriber.next(v);
+              subscriber.complete();
+            }, (e) => subscriber.error(e));
+          });
+        }
+        throw new TypeError('the value cannot be made an Observable');
+      }
+
+      takeUntil(value) {
+        const notifier = Observable.from(value);
+        return new Observable((subscriber) => {
+          const stop = () => subscriber.complete();
+          notifier.#run({ next: stop, error: stop, complete() {} }, subscriber.signal);
+          if (subscriber.active) this.#run(pass(subscriber, (v) => subscriber.next(v)), subscriber.signal);
+        });
+      }
+      map(mapper) {
+        callable(mapper, 'the mapper');
+        return new Observable((subscriber) => {
+          let i = 0;
+          this.#run(pass(subscriber, (v) => {
+            const made = attempt(subscriber, mapper, v, i++);
+            if (made) subscriber.next(made[0]);
+          }), subscriber.signal);
+        });
+      }
+      filter(predicate) {
+        callable(predicate, 'the predicate');
+        return new Observable((subscriber) => {
+          let i = 0;
+          this.#run(pass(subscriber, (v) => {
+            if (attempt(subscriber, predicate, v, i++)?.[0]) subscriber.next(v);
+          }), subscriber.signal);
+        });
+      }
+      take(amount) {
+        const most = count(amount);
+        return new Observable((subscriber) => {
+          let left = most;
+          if (left === 0) return subscriber.complete();
+          this.#run(pass(subscriber, (v) => {
+            subscriber.next(v);
+            if (--left === 0) subscriber.complete();
+          }), subscriber.signal);
+        });
+      }
+      drop(amount) {
+        const least = count(amount);
+        return new Observable((subscriber) => {
+          let left = least;
+          this.#run(pass(subscriber, (v) => { if (left > 0) left--; else subscriber.next(v); }), subscriber.signal);
+        });
+      }
+      flatMap(mapper) {
+        callable(mapper, 'the mapper');
+        return new Observable((subscriber) => {
+          const queue = [];
+          let i = 0;
+          let busy = false;
+          let done = false;
+          const work = (v) => {
+            busy = true;
+            const inner = attempt(subscriber, () => Observable.from(mapper(v, i++)));
+            inner?.[0].#run({
+              ...pass(subscriber, (x) => subscriber.next(x)),
+              complete() {
+                if (queue.length > 0) return work(queue.shift());
+                busy = false;
+                if (done) subscriber.complete();
+              },
+            }, subscriber.signal);
+          };
+          this.#run({
+            ...pass(subscriber, (v) => { if (busy) queue.push(v); else work(v); }),
+            complete() {
+              done = true;
+              if (!busy) subscriber.complete();
+            },
+          }, subscriber.signal);
+        });
+      }
+      switchMap(mapper) {
+        callable(mapper, 'the mapper');
+        return new Observable((subscriber) => {
+          let i = 0;
+          let done = false;
+          let active = null;
+          this.#run({
+            ...pass(subscriber, (v) => {
+              active?.abort();
+              const own = active = new AbortController();
+              const inner = attempt(subscriber, () => Observable.from(mapper(v, i++)));
+              inner?.[0].#run({
+                ...pass(subscriber, (x) => subscriber.next(x)),
+                complete() {
+                  if (active === own) active = null;
+                  if (done && active === null) subscriber.complete();
+                },
+              }, AbortSignal.any([own.signal, subscriber.signal]));
+            }),
+            complete() {
+              done = true;
+              if (active === null) subscriber.complete();
+            },
+          }, subscriber.signal);
+        });
+      }
+      inspect(inspector = undefined) {
+        const own = typeof inspector === 'function' ? { next: inspector } : inspector ?? {};
+        const { subscribe, abort, next, error, complete } = own;
+        for (const [name, f] of Object.entries({ subscribe, abort, next, error, complete })) if (f !== undefined) callable(f, name);
+        return new Observable((subscriber) => {
+          const { signal } = subscriber;
+          // Only if it is the consumer that ends it.
+          const aborted = () => quietly(abort, signal.reason);
+          if (subscribe) {
+            try {
+              subscribe();
+            } catch (e) {
+              return subscriber.error(e);
+            }
+          }
+          if (abort) signal.addEventListener('abort', aborted);
+          const quiet = () => { if (abort) signal.removeEventListener('abort', aborted); };
+          const tell = (f, ...args) => {
+            if (!f) return true;
+            try {
+              f(...args);
+              return true;
+            } catch (e) {
+              quiet();
+              subscriber.error(e);
+              return false;
+            }
+          };
+          this.#run({
+            next(v) { if (tell(next, v)) subscriber.next(v); },
+            error(e) { quiet(); if (tell(error, e)) subscriber.error(e); },
+            complete() { quiet(); if (tell(complete)) subscriber.complete(); },
+          }, signal);
+        });
+      }
+      catch(callback) {
+        callable(callback, 'the callback');
+        return new Observable((subscriber) => {
+          this.#run({
+            ...pass(subscriber, (v) => subscriber.next(v)),
+            error(e) {
+              const inner = attempt(subscriber, () => Observable.from(callback(e)));
+              inner?.[0].#run(pass(subscriber, (v) => subscriber.next(v)), subscriber.signal);
+            },
+          }, subscriber.signal);
+        });
+      }
+      finally(callback) {
+        callable(callback, 'the callback');
+        return new Observable((subscriber) => {
+          subscriber.addTeardown(callback);
+          this.#run(pass(subscriber, (v) => subscriber.next(v)), subscriber.signal);
+        });
+      }
+
+      // A promise for what an observer finds: `make(resolve, reject)` returns
+      // the observer. Settling it ends the subscription.
+      #promise(options, make) {
+        return new Promise((resolve, reject) => {
+          const outer = signalOf(options);
+          const own = new AbortController();
+          if (outer?.aborted) return reject(outer.reason);
+          outer?.addEventListener('abort', () => { reject(outer.reason); own.abort(outer.reason); }, { signal: own.signal });
+          const stop = (settle) => (v) => { settle(v); own.abort(v); };
+          this.#run({ error: reject, ...make(resolve, reject, stop(resolve), stop(reject)) }, own.signal);
+        });
+      }
+      async toArray(options = undefined) {
+        const all = [];
+        return this.#promise(options, (resolve) => ({ next: (v) => all.push(v), complete: () => resolve(all) }));
+      }
+      async forEach(callback, options = undefined) {
+        callable(callback, 'the callback');
+        let i = 0;
+        return this.#promise(options, (resolve, reject, found, failed) => ({
+          next(v) {
+            try {
+              callback(v, i++);
+            } catch (e) {
+              failed(e);
+            }
+          },
+          complete: () => resolve(),
+        }));
+      }
+      // `test` says of each result of the callback whether it settles all.
+      #search(callback, options, test, last) {
+        callable(callback, 'the callback');
+        let i = 0;
+        return this.#promise(options, (resolve, reject, found, failed) => ({
+          next(v) {
+            let result;
+            try {
+              result = test(callback(v, i++), v);
+            } catch (e) {
+              return failed(e);
+            }
+            if (result) found(result[0]);
+          },
+          complete: () => resolve(last),
+        }));
+      }
+      async every(predicate, options = undefined) { return this.#search(predicate, options, (r) => (r ? null : [false]), true); }
+      async some(predicate, options = undefined) { return this.#search(predicate, options, (r) => (r ? [true] : null), false); }
+      async find(predicate, options = undefined) { return this.#search(predicate, options, (r, v) => (r ? [v] : null), undefined); }
+      async first(options = undefined) {
+        return this.#promise(options, (resolve, reject, found) => ({
+          next: found, complete: () => reject(new RangeError('there are no values')),
+        }));
+      }
+      async last(options = undefined) {
+        let last;
+        return this.#promise(options, (resolve, reject) => ({
+          next(v) { last = [v]; },
+          complete: () => (last ? resolve(last[0]) : reject(new RangeError('there are no values'))),
+        }));
+      }
+      async reduce(reducer, ...rest) {
+        callable(reducer, 'the reducer');
+        let sum = rest.length > 0 ? [rest[0]] : null;
+        let i = 0;
+        return this.#promise(rest[1], (resolve, reject, found, failed) => ({
+          next(v) {
+            if (sum === null) {
+              sum = [v];
+              i++;
+              return;
+            }
+            try {
+              sum = [reducer(sum[0], v, i++)];
+            } catch (e) {
+              failed(e);
+            }
+          },
+          complete: () => (sum ? resolve(sum[0]) : reject(new TypeError('there are no values and no first one'))),
+        }));
+      }
+    }
+    tag(Observable);
+    return { Observable, Subscriber };
+  });
+  define(EventTarget.prototype, {
+    when(type, options = undefined) {
+      const { capture = false, passive } = options ?? {};
+      type = `${type}`;
+      const target = this ?? window;
+      return new (the('Observable'))((subscriber) => {
+        target.addEventListener(type, (event) => subscriber.next(event), { capture, passive, signal: subscriber.signal });
+      });
+    },
+  });

@@ -1484,6 +1484,15 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
     });
 }
 
+/// `writeClipboard(text)`: whether the host took it.
+fn write_clipboard(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(text) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let taken = ffi::shared(scope).host.borrow_mut().write_clipboard(&text);
+    rv.set_bool(taken);
+}
+
 /// `openWindow(url, name, features)`: `window.open` for another window.
 fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
@@ -1566,6 +1575,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add_native(s, natives, "adopt", adopt_node);
     add_native(s, natives, "navigate", navigate);
     add_native(s, natives, "openWindow", open_window);
+    add_native(s, natives, "writeClipboard", write_clipboard);
     add_native(s, natives, "submitForm", submit_form);
     add_native(s, natives, "historyGo", history_go);
     add_native(s, natives, "historyPush", history_push);

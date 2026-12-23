@@ -1206,9 +1206,31 @@
 
   // ----- nodes -----
 
+  lazy('CaretPosition', () => {
+    class CaretPosition {
+      #node; #offset;
+      constructor(key, node, offset) {
+        guard(key);
+        this.#node = node;
+        this.#offset = offset;
+      }
+      get offsetNode() { return this.#node; }
+      get offset() { return this.#offset; }
+      getClientRect() {
+        const range = document.createRange();
+        range.setStart(this.#node, this.#offset);
+        const r = range.getBoundingClientRect();
+        return newRect(r.left, r.top, 0, r.height);
+      }
+    }
+    tag(CaretPosition);
+    return CaretPosition;
+  });
+  const xmlName = /^[:A-Z_a-z\xC0-\xD6\xD8-\xF6\xF8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][-:.\w\xB7\xC0-\xD6\xD8-\xF6\xF8-\u037D\u037F-\u1FFF\u200C\u200D\u203F\u2040\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}]*$/u;
   // The namespace that a prefix stands for at an element; `null` for the
   // default one.
   const namespaceOf = (element, prefix) => {
+    if (!element) return null;
     if (prefix === 'xml') return 'http://www.w3.org/XML/1998/namespace';
     if (prefix === 'xmlns') return 'http://www.w3.org/2000/xmlns/';
     for (let e = element; e instanceof Element; e = e.parentElement) {
@@ -1658,8 +1680,8 @@
     set adoptedStyleSheets(v) { adoptedBy(this).replace(v); },
     get fullscreenElement() { return null; },
     get pointerLockElement() { return null; },
-    elementFromPoint() { return null; },
-    elementsFromPoint() { return []; },
+    elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
+    elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); },
     getSelection: () => getSelection(),
     getAnimations() { return []; },
   });
@@ -2228,8 +2250,8 @@
   section('NodeFilter TreeWalker NodeIterator', () => {
     const NodeFilter = {
       FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1,
-      SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64,
-      SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
+      SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64,
+      SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048,
     };
     // What native code asks about each node, or `undefined`.
     const asker = (filter) => {
@@ -2240,7 +2262,7 @@
         if (active) throw new DOMException('the filter is running', 'InvalidStateError');
         active = true;
         try {
-          return typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
+          return Number(typeof filter === 'function' ? filter(node) : filter.acceptNode(node)) & 65535;
         } finally {
           active = false;
         }
@@ -2266,7 +2288,10 @@
         this.#current = node;
       }
       #go(where) {
-        const found = native.walk(this.#root, this.#show, this.#current, where, this.#ask);
+        // What is neither accepted, rejected nor skipped has no children to
+        // look at for the first and the last child.
+        const ask = this.#ask && (where === 1 || where === 2) ? (node) => this.#ask(node) || 2 : this.#ask;
+        const found = native.walk(this.#root, this.#show, this.#current, where, ask);
         if (found) this.#current = found;
         return found;
       }
@@ -2368,7 +2393,9 @@
         return range;
       }
       compareBoundaryPoints(how, other) {
-        if (how >>> 0 > 3) throw new DOMException('there is no such comparison', 'NotSupportedError');
+        if (arguments.length < 2) throw new TypeError('2 arguments required');
+        how = Math.trunc(Number(how)) & 65535;
+        if (how > 3) throw new DOMException('there is no such comparison', 'NotSupportedError');
         return native.rangeOrder(this.#id, how, other.#id);
       }
       comparePoint(node, offset) { return native.rangePoint(this.#id, node, offset, 0); }
@@ -2563,6 +2590,15 @@
       adoptedStyleSheets: { value: [], writable: true },
       activeElement: { value: null },
       createElement: { value: make },
+      charset: { value: 'UTF-8' },
+      inputEncoding: { value: 'UTF-8' },
+      createRange: {
+        value() {
+          const range = document.createRange();
+          range.setStart(doc, 0);
+          return range;
+        },
+      },
       createCDATASection: {
         value(data) {
           if (isHtml) throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError');
@@ -2571,7 +2607,7 @@
       },
     });
     for (const name of ['createElementNS', 'createTextNode', 'createComment', 'createProcessingInstruction',
-      'createDocumentFragment', 'createRange', 'createTreeWalker', 'createNodeIterator', 'createEvent',
+      'createDocumentFragment', 'createTreeWalker', 'createNodeIterator', 'createEvent',
       'createAttribute', 'createAttributeNS', 'importNode']) {
       defineProperty(doc, name, { value: (...args) => document[name](...args) });
     }
@@ -2626,6 +2662,37 @@
   });
 
   const cookies = new Map();
+  // The condition of `@supports`: whether it holds, and `null` for what is
+  // none.
+  const supported = (text, depth = 0) => {
+    let rest = text.trim();
+    let result = null;
+    let joint = null;
+    while (depth < 50) {
+      const not = /^not(?=\s)/i.test(rest);
+      if (not) rest = rest.slice(3).trim();
+      const name = /^[\w-]*(?=\()/.exec(rest)?.[0].toLowerCase();
+      const end = name === undefined ? -1 : findCss(rest.slice(name.length + 1), ')');
+      if (end < 0) return null;
+      const inner = rest.slice(name.length + 1, name.length + 1 + end);
+      rest = rest.slice(name.length + end + 2).trim();
+      let one = false;
+      if (name === 'selector') one = native.selectorText(inner, false) !== undefined;
+      else if (name === '') {
+        const property = /^\s*(-{0,2}[a-z][\w-]*)\s*:\s*\S/i.exec(inner)?.[1].toLowerCase();
+        one = property ? property.startsWith('--') || cssNameSet().has(property) : supported(inner, depth + 1);
+        if (one === null) return null;
+      }
+      if (not) one = !one;
+      result = joint === null ? one : joint === 'and' ? result && one : result || one;
+      if (rest === '') return result;
+      const next = /^(and|or)(?=\s)/i.exec(rest)?.[1].toLowerCase();
+      if (!next || not || (joint !== null && joint !== next)) return null;
+      joint = next;
+      rest = rest.slice(next.length).trim();
+    }
+    return null;
+  };
   const CSS = {
     escape: (value) => `${value}`.replace(/[^]/gu, (c, i, all) => {
       const code = c.codePointAt(0);
@@ -2639,8 +2706,8 @@
     // Knows the names of properties, not which values the engine handles.
     supports(property, value) {
       if (value !== undefined) return property.startsWith('--') || cssNameSet().has(`${property}`.toLowerCase());
-      const conditions = `${property}`.match(/\(\s*(-{0,2}[a-z][\w-]*)\s*:/gi) ?? [`(${property}`];
-      return conditions.every((c) => /^\(\s*--/.test(c) || cssNameSet().has(/[-a-z]+/i.exec(c)?.[0].toLowerCase()));
+      property = `${property}`;
+      return (supported(property) ?? supported(`(${property})`)) === true;
     },
   };
   const legacyEvents = {
@@ -2650,7 +2717,7 @@
     + 'StorageEvent HashChangeEvent BeforeUnloadEvent DragEvent TouchEvent').split(' ')) legacyEvents[name.toLowerCase()] = name;
   for (const name of ['Event', 'UIEvent', 'MouseEvent']) legacyEvents[`${name.toLowerCase()}s`] = name;
   legacyEvents.htmlevents = 'Event';
-  legacyEvents.textevent = 'CompositionEvent';
+  legacyEvents.textevent = 'TextEvent';
   const list = (selector) => ({
     get() { return this.querySelectorAll(selector); },
     enumerable: true,
@@ -2719,14 +2786,19 @@
     createEvent(kind) {
       const name = legacyEvents[`${kind}`.toLowerCase()];
       if (!name) throw new DOMException(`there are no events of the kind ${kind}`, 'NotSupportedError');
-      return new (the(name))('');
+      const event = new (the(name))('');
+      internals.uninitialized(event);
+      return event;
     },
     createRange() { return new (the('Range'))(); },
     createTreeWalker(root, show = 0xffffffff, filter = null) { return new (the('TreeWalker'))(only, root, show, filter); },
     createNodeIterator(root, show = 0xffffffff, filter = null) { return new (the('NodeIterator'))(only, root, show, filter); },
     createAttribute(name) { return new (the('Attr'))(only, null, `${name}`.toLowerCase(), ''); },
     createCDATASection(text) { throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError'); },
-    createProcessingInstruction(target, data) { return native.nodeOf(7, data, target); },
+    createProcessingInstruction(target, data) {
+      if (!xmlName.test(target = `${target}`)) throw new DOMException('the target is not a name', 'InvalidCharacterError');
+      return native.nodeOf(7, data, target);
+    },
     importNode(node, deep = false) {
       const copy = node.cloneNode(deep);
       native.adopt(this, copy);
@@ -2749,9 +2821,38 @@
     getElementsByName(name) { return this.querySelectorAll(`[name="${CSS.escape(name)}"]`); },
     getElementsByTagNameNS(ns, name) { return byNamespace(this, ns, name); },
     getSelection,
-    // Layout knows boxes, not stacking, so there is no good answer.
-    elementFromPoint() { return this.body; },
-    elementsFromPoint() { return this.body ? [this.body] : []; },
+    elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
+    elementsFromPoint(x, y) {
+      x = Number(x);
+      y = Number(y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('the place is not a number');
+      return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : native.elementsAt(x, y);
+    },
+    // The character at a place, as far as the host knows where text is.
+    caretPositionFromPoint(x, y) {
+      const element = this.elementFromPoint(x, y);
+      if (!element) return null;
+      const range = this.createRange();
+      const hit = (node, from, to) => {
+        range.setStart(node, from);
+        range.setEnd(node, to);
+        return [...range.getClientRects()].find((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+      };
+      for (const node of element.childNodes) {
+        if (node.nodeType !== 3 || node.length === 0 || !hit(node, 0, node.length)) continue;
+        // Halves what is left as long as one half has the place in it.
+        let from = 0;
+        let to = node.length;
+        while (to - from > 1) {
+          const middle = (from + to) >> 1;
+          if (hit(node, from, middle)) to = middle;
+          else from = middle;
+        }
+        const box = hit(node, from, to);
+        return new (the('CaretPosition'))(only, node, box && x > (box.left + box.right) / 2 ? to : from);
+      }
+      return new (the('CaretPosition'))(only, element, 0);
+    },
     getAnimations() { return []; },
     execCommand() { return false; },
     queryCommandSupported() { return false; },

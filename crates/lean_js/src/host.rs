@@ -704,6 +704,15 @@ pub trait JsHost {
         None
     }
 
+    /// The elements at a place in the viewport, the one on top first, for
+    /// `document.elementsFromPoint`. `None` makes script guess from
+    /// [`layout_rect`](JsHost::layout_rect): what comes later in the document
+    /// counts as being on top.
+    fn elements_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        let _ = (view, x, y);
+        None
+    }
+
     /// How an element clips its content; `None` if it does not.
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         let _ = (view, node);
@@ -1079,6 +1088,14 @@ pub trait JsHost {
     /// `history.length`. With `None`, the runtime counts for itself.
     fn history_length(&mut self) -> Option<u32> {
         None
+    }
+
+    /// `navigator.clipboard.writeText(text)`: returns whether the clipboard has
+    /// the text now. Only allow it right after the user did something, such as
+    /// a click.
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        let _ = text;
+        false
     }
 
     /// `window.open(url, name, features)` for a window that is no frame of this

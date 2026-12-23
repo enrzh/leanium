@@ -99,6 +99,8 @@
   // ----- events -----
 
   let internals;
+  // Events from `createEvent` that `initEvent` has not been called for.
+  let blankEvents = null;
   class Event {
     #type; #bubbles; #cancelable; #composed; #init;
     #target = null; #current = null; #phase = 0; #path = null;
@@ -143,7 +145,9 @@
       return list;
     }
     initEvent(type, bubbles = false, cancelable = false) {
+      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       if (this.#phase) return;
+      if (blankEvents !== null) blankEvents.delete(this);
       this.#type = `${type}`;
       this.#bubbles = !!bubbles;
       this.#cancelable = !!cancelable;
@@ -151,6 +155,10 @@
     }
     static {
       internals = {
+        uninitialized(event, ask) {
+          if (ask) return blankEvents !== null && blankEvents.has(event);
+          (blankEvents ??= new WeakSet()).add(event);
+        },
         is: (e) => typeof e === 'object' && e !== null && #type in e,
         busy: (e) => e.#phase !== 0,
         field: (e, name) => e.#init?.[name],
@@ -267,6 +275,7 @@
       FocusEvent: ['UIEvent', { relatedTarget: null }],
       InputEvent: ['UIEvent', { data: null, inputType: '', isComposing: false, dataTransfer: null }],
       CompositionEvent: ['UIEvent', { data: '' }],
+      TextEvent: ['UIEvent', { data: '' }],
       TouchEvent: ['UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
       AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
       TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
@@ -293,7 +302,7 @@
   values.Event = Event;
   values.CustomEvent = CustomEvent;
   lazy('UIEvent MouseEvent PointerEvent WheelEvent DragEvent KeyboardEvent FocusEvent '
-    + 'InputEvent CompositionEvent TouchEvent AnimationEvent TransitionEvent ClipboardEvent '
+    + 'InputEvent CompositionEvent TextEvent TouchEvent AnimationEvent TransitionEvent ClipboardEvent '
     + 'ProgressEvent MessageEvent ErrorEvent PromiseRejectionEvent PopStateEvent '
     + 'HashChangeEvent PageTransitionEvent StorageEvent SubmitEvent FormDataEvent ToggleEvent '
     + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent IDBVersionChangeEvent CommandEvent', (name) => {
@@ -550,7 +559,7 @@
     dispatchEvent(event) {
       const I = internals.is(event) ? internals : native.kinOf(0, event)?.internals;
       if (!I?.is(event)) throw new TypeError("parameter 1 is not of type 'Event'");
-      if (I.busy(event)) {
+      if (I.busy(event) || I.uninitialized(event, true)) {
         throw new DOMException('the event is already being dispatched', 'InvalidStateError');
       }
       return dispatch(this ?? window, event, false, I, internals.idbPath?.(this));
@@ -582,7 +591,7 @@
   };
   {
     // In a block of its own, so that the list goes.
-    const handlerNames = ('abort animationcancel animationend animationiteration animationstart '
+    const handlerNames = ('webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend abort animationcancel animationend animationiteration animationstart '
       + 'auxclick command beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
       + 'contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
       + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
@@ -953,6 +962,7 @@
       get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
       get pdfViewerEnabled() { return false; }
       javaEnabled() { return false; }
+      get clipboard() { the('Clipboard'); return internals.clipboard(); }
       get mediaSession() { the('MediaSession'); return values.mediaSession; }
       get storage() { the('StorageManager'); return values.storageManager; }
       sendBeacon(url, data = null) { return net().beacon(url, data); }
