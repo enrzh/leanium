@@ -12,13 +12,17 @@
 //! * The first request of an unknown origin opens a connection whose TLS handshake offers ALPN
 //!   `h2, http/1.1` (the *probe*). If the server picks `h2`, the connection becomes the origin's
 //!   one shared HTTP/2 connection. If it picks `http/1.1`, the origin is remembered as such
-//!   (for 30 minutes), the finished TLS connection is parked in the HTTP/1.1 stash, and the
+//!   (for a day), the finished TLS connection is parked in the HTTP/1.1 stash, and the
 //!   request is told to fall back to the `ureq` path, which picks the parked connection up.
 //! * Requests that arrive while the connection is being set up wait for it (one connection
 //!   attempt per origin at a time).
 //! * Streams beyond the peer's `MAX_CONCURRENT_STREAMS` wait inside `h2` (`SendRequest::ready`).
 //! * A connection that has no stream for `idle_timeout` is closed (the handle is dropped, `h2`
-//!   sends GOAWAY and ends). A connection that fails or receives GOAWAY is dropped from the
+//!   sends GOAWAY and ends). The [`SITES_KEPT`] last ones that carried a document stay for
+//!   `site_idle_timeout`: that is how long people read before they follow a link.
+//! * A connection may have died in silence while nothing was sent: a router forgot it, or the
+//!   machine slept. The first request after half of `idle_timeout` goes out together with a `PING`.
+//!   If neither is answered within [`PONG_TIMEOUT`], the request is sent on a new connection. A connection that fails or receives GOAWAY is dropped from the
 //!   table; the next request opens a new one.
 //! * A request that fails before any response byte arrived is sent again (at most twice)
 //!   when that is safe: the server refused the stream or sent GOAWAY (never processed), or the
@@ -41,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rustls::pki_types::ServerName;
@@ -59,7 +63,11 @@ use crate::upload::UploadBody;
 use crate::NetError;
 
 /// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
-const H1_VERDICT_TTL: Duration = Duration::from_secs(30 * 60);
+const H1_VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Connections of documents that are kept longer than others.
+const SITES_KEPT: usize = 4;
+/// How long a connection that was idle may take for any answer.
+const PONG_TIMEOUT: Duration = Duration::from_secs(3);
 const PROTO_TABLE_MAX: usize = 512;
 /// A request is tried at most this many times (first attempt included).
 const MAX_TRIES: u8 = 3;
@@ -100,6 +108,8 @@ pub(crate) struct Env {
     pub connect_timeout: Option<Duration>,
     pub happy_delay: Duration,
     pub idle_timeout: Duration,
+    /// The same for a connection that carried a document.
+    pub site_idle_timeout: Duration,
     pub spaces: Spaces,
     pub park: ParkFn,
     /// Connection permits: a connection attempt holds one from before the socket is opened.
@@ -425,7 +435,7 @@ impl H2Manager {
     }
 
     /// Takes over a verdict remembered by an earlier run. An HTTP/1.1 verdict keeps its own
-    /// clock: `secs_left` of the usual 30 minutes remain.
+    /// clock: `secs_left` of the usual day remain.
     pub(crate) fn import(&self, key: &str, p: Proto, secs_left: u64) {
         let age = match p {
             Proto::H1 => H1_VERDICT_TTL.saturating_sub(Duration::from_secs(secs_left)),
@@ -585,7 +595,57 @@ struct Session {
     peer: SocketAddr,
     setup: Setup,
     active: usize,
-    idle_since: Option<Instant>,
+    idle_since: Option<Moment>,
+    /// It carried a document.
+    site: bool,
+    ping: Option<Arc<tokio::sync::Mutex<h2::PingPong>>>,
+    /// The last time it was asked whether it still works.
+    check: Option<Arc<Check>>,
+}
+
+/// A point in time that also counts while the machine sleeps, unlike [`Instant`].
+#[derive(Clone, Copy)]
+struct Moment(Instant, SystemTime);
+
+impl Moment {
+    fn now() -> Moment {
+        Moment(Instant::now(), SystemTime::now())
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed().max(self.1.elapsed().unwrap_or_default())
+    }
+}
+
+/// Whether a connection that was idle still works.
+struct Check {
+    /// Something came back.
+    heard: AtomicBool,
+    /// Closed when it does not.
+    dead: tokio::sync::Semaphore,
+}
+
+impl Check {
+    fn new() -> Arc<Check> {
+        Arc::new(Check { heard: AtomicBool::new(false), dead: tokio::sync::Semaphore::new(0) })
+    }
+
+    /// Runs `work` until the connection is found to be dead.
+    async fn guard(check: Option<&Check>, work: impl Future<Output = Result<(), Fail>>) -> Result<(), Fail> {
+        let Some(check) = check else { return work.await };
+        let (mut work, mut dead) = (pin!(work), pin!(check.dead.acquire()));
+        poll_fn(|cx| {
+            if let Poll::Ready(r) = work.as_mut().poll(cx) {
+                return Poll::Ready(r);
+            }
+            if !check.heard.load(Ordering::SeqCst) && dead.as_mut().poll(cx).is_ready() {
+                let err = NetError::Connect("the connection no longer answers".into());
+                return Poll::Ready(Err(Fail { err, retry_always: false, retry_idempotent: true, kill: true, goaway: false }));
+            }
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 #[derive(Default)]
@@ -738,7 +798,16 @@ impl Inner {
                 return;
             }
             s.active += 1;
-            s.idle_since = None;
+            s.site |= cmd.req.urgency == 0;
+            let quiet = s.idle_since.take().map_or(Duration::ZERO, |t| t.elapsed());
+            if let Some(ping) = s.ping.as_ref().filter(|_| quiet >= self.env.idle_timeout / 2) {
+                let check = Check::new();
+                s.check = Some(check.clone());
+                self.handle.spawn(self.clone().ask(cmd.target.key.clone(), s.id, ping.clone(), check));
+            }
+            // A body may keep the line busy, and one that was sent must not be sent twice.
+            let simple = idempotent(&cmd.req.method) && cmd.req.body.is_empty() && cmd.req.upload.is_none();
+            let check = s.check.clone().filter(|_| simple);
             self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
             let mut marks = Marks { reused: !cmd.waited, ..Marks::default() };
             if cmd.waited {
@@ -746,7 +815,7 @@ impl Inner {
             }
             let (id, send, peer) = (s.id, s.send.clone(), s.peer);
             drop(st);
-            self.spawn_stream(id, send, peer, marks, cmd);
+            self.spawn_stream(id, send, peer, (marks, check), cmd);
             return;
         }
         if o.queue.len() >= MAX_QUEUED {
@@ -760,7 +829,21 @@ impl Inner {
         self.ensure_connecting(&target, policy);
     }
 
-    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: Marks, cmd: ReqCmd) {
+    /// Finds out whether a connection still works, and drops it if not.
+    async fn ask(self: Arc<Self>, key: String, id: u64, ping: Arc<tokio::sync::Mutex<h2::PingPong>>, check: Arc<Check>) {
+        let limit = self.env.connect_timeout.map_or(PONG_TIMEOUT, |t| t.min(PONG_TIMEOUT));
+        let pong = async { ping.lock().await.ping(h2::Ping::opaque()).await };
+        let answered = matches!(tokio::time::timeout(limit, pong).await, Ok(Ok(_)));
+        // The answer to a ping can be far behind that to a request.
+        if answered || check.heard.load(Ordering::SeqCst) {
+            check.heard.store(true, Ordering::SeqCst);
+            return;
+        }
+        self.kill_session(&key, id, false);
+        check.dead.close();
+    }
+
+    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: (Marks, Option<Arc<Check>>), cmd: ReqCmd) {
         let me = self.clone();
         self.handle.spawn(async move { me.run_stream(id, send, peer, marks, cmd).await });
     }
@@ -862,15 +945,16 @@ impl Inner {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }
-            Ok((Connected::H2(send, conn), peer, permit, setup)) => {
+            Ok((Connected::H2(send, mut conn), peer, permit, setup)) => {
                 self.protos.set(&t.key, Proto::H2);
                 add(&self.env.counters.h2_connections, 1);
+                let ping = conn.ping_pong().map(|p| Arc::new(tokio::sync::Mutex::new(p)));
                 let (id, queue) = {
                     let mut st = lock(&self.state);
                     st.next_id += 1;
                     let id = st.next_id;
                     let o = st.origins.entry(t.key.clone()).or_default();
-                    o.session = Some(Session { id, send, peer, setup, active: 0, idle_since: Some(Instant::now()) });
+                    o.session = Some(Session { id, send, peer, setup, active: 0, idle_since: Some(Moment::now()), site: false, ping, check: None });
                     o.connecting = false;
                     (id, std::mem::take(&mut o.queue))
                 };
@@ -943,23 +1027,29 @@ impl Inner {
         }
     }
 
-    /// Drop the session when nothing used it for `idle_timeout`; the connection then ends.
+    /// Drop the session when nothing used it for `idle_timeout`, or `site_idle_timeout` if it is one
+    /// of the last that carried a document; the connection then ends.
     async fn reap_when_idle(self: Arc<Self>, key: String, id: u64) {
-        let idle = self.env.idle_timeout;
+        let (idle, site_idle) = (self.env.idle_timeout, self.env.site_idle_timeout.max(self.env.idle_timeout));
+        let mut wait = idle;
         loop {
-            tokio::time::sleep((idle / 2).max(Duration::from_millis(50))).await;
+            // Not for all of a long time: a sleep of the machine does not count for the timer.
+            tokio::time::sleep(wait.clamp(Duration::from_millis(50), idle.max(Duration::from_millis(50)))).await;
             let mut st = lock(&self.state);
-            let Some(o) = st.origins.get_mut(&key) else { return };
-            match &o.session {
-                Some(s) if s.id == id => {
-                    if s.active == 0 && s.idle_since.is_some_and(|t| t.elapsed() >= idle) {
-                        o.session = None;
-                        prune(&mut st, &key);
-                        return;
-                    }
+            let Some(s) = st.origins.get(&key).and_then(|o| o.session.as_ref()).filter(|s| s.id == id) else { return };
+            wait = idle;
+            let Some(quiet) = s.idle_since.filter(|_| s.active == 0).map(|t| t.elapsed()) else { continue };
+            let sites = st.origins.values().filter_map(|o| o.session.as_ref()).filter(|o| o.site);
+            let later = sites.filter(|o| o.id != id && o.idle_since.is_none_or(|t| t.elapsed() < quiet)).count();
+            let limit = if s.site && later < SITES_KEPT { site_idle } else { idle };
+            if quiet >= limit {
+                if let Some(o) = st.origins.get_mut(&key) {
+                    o.session = None;
                 }
-                _ => return,
+                prune(&mut st, &key);
+                return;
             }
+            wait = limit - quiet;
         }
     }
 
@@ -1001,16 +1091,19 @@ impl Inner {
             if s.id == id {
                 s.active = s.active.saturating_sub(1);
                 if s.active == 0 {
-                    s.idle_since = Some(Instant::now());
+                    s.idle_since = Some(Moment::now());
                 }
             }
         }
     }
 
-    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: Marks, mut cmd: ReqCmd) {
+    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, (marks, check): (Marks, Option<Arc<Check>>), mut cmd: ReqCmd) {
         add(&self.env.counters.h2_streams, 1);
         let cancel = cmd.cancel.clone();
-        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, peer, marks, &cmd)).await;
+        let outcome = {
+            let work = self.stream_inner(id, send, peer, (marks, check.as_deref()), &cmd);
+            unless_cancelled(&cancel, Check::guard(check.as_deref(), work)).await
+        };
         self.stream_done(&cmd.target.key, id);
         let Some(Err(f)) = outcome else { return };
         if f.kill {
@@ -1028,7 +1121,7 @@ impl Inner {
 
     /// One attempt. `Err` means nothing was handed to the caller yet; once the head went out,
     /// later failures are reported through the channel and this returns `Ok`.
-    async fn stream_inner(&self, id: u64, send: SendReq, peer: SocketAddr, mut marks: Marks, cmd: &ReqCmd) -> Result<(), Fail> {
+    async fn stream_inner(&self, id: u64, send: SendReq, peer: SocketAddr, (mut marks, check): (Marks, Option<&Check>), cmd: &ReqCmd) -> Result<(), Fail> {
         let send = send.ready().await;
         let mut send = send.map_err(|e| Fail::before_send(&e))?;
         let req = build_request(&cmd.req).map_err(Fail::never)?;
@@ -1086,6 +1179,9 @@ impl Inner {
         // stream if the body was not sent in full.
         let _out = out;
         marks.first_byte = Some(Instant::now());
+        if let Some(c) = check {
+            c.heard.store(true, Ordering::SeqCst);
+        }
         let (parts, mut recv) = resp.into_parts();
         let headers = header_list(&parts.headers, usize::MAX);
         let mut flow = recv.flow_control().clone();

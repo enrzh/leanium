@@ -232,6 +232,9 @@ pub struct ClientConfig {
     pub http2: bool,
     /// An HTTP/2 connection without open streams is closed after this long. Default 60 s.
     pub h2_idle_timeout: Duration,
+    /// The same for the last few connections that carried a document ([`Priority::Document`]), so
+    /// that the next page of a site needs no new one. Default 5 minutes. Each holds about 44 KiB.
+    pub h2_site_idle_timeout: Duration,
     /// Use HTTP/3 for origins that announced it with `Alt-Svc`. Default `true`, but it only has an
     /// effect in builds with the `http3` feature, with [`http2`](Self::http2) on (the two share
     /// their thread), without a proxy in between, and more than one connection allowed per host.
@@ -277,6 +280,7 @@ impl Default for ClientConfig {
             idle_connection_timeout: Duration::from_secs(30),
             http2: true,
             h2_idle_timeout: Duration::from_secs(60),
+            h2_site_idle_timeout: Duration::from_secs(300),
             http3: true,
             proxy: None,
             doh: None,
@@ -844,6 +848,7 @@ impl Client {
                 http2: config.http2,
                 http3: config.http3,
                 h2_idle_timeout: config.h2_idle_timeout,
+                h2_site_idle_timeout: config.h2_site_idle_timeout,
                 extra_roots: config.test_root_certs.clone(),
                 spaces: spaces.clone(),
                 test_resolver: config.test_resolver.clone(),
