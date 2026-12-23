@@ -480,8 +480,19 @@ impl DiskTier {
             return None;
         }
         let path = self.path(hash);
-        let data = match self.read_entry(&path) {
-            Some(d) => d,
+        let loaded = if self.seal.is_none() {
+            // Head first, then the body straight into its own pages: a body stored as it is
+            // stays where the file was read to, without being moved up past the head.
+            read_split(&path, self.max_entry as u64 + READ_SLACK).map(|(head, body)| (head, Payload::Body(body)))
+        } else {
+            self.read_entry(&path).and_then(|data| {
+                let p = parse_entry(&data)?;
+                let (head, at) = (p.head, p.body_at);
+                Some((head, Payload::Whole(data, at)))
+            })
+        };
+        let (head, payload) = match loaded {
+            Some(l) => l,
             None => {
                 if !path.exists() {
                     // Deleted behind our back (or by another process): forget it.
@@ -493,12 +504,7 @@ impl DiskTier {
                 return None;
             }
         };
-        let Some(parsed) = parse_entry(&data) else {
-            self.drop_corrupt(hash);
-            self.counters.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        let head = &parsed.head;
+        let head = &head;
         if head.raw_len > self.max_entry as u64 {
             // Larger than this profile allows (the cap was lowered, or the file lies): never decode it.
             self.drop_corrupt(hash);
@@ -515,8 +521,7 @@ impl DiskTier {
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let (head, body_at) = (parsed.head, parsed.body_at);
-        let Some(body) = take_body(&head, body_at, data) else {
+        let Some(body) = payload.into_body(head) else {
             self.drop_corrupt(hash);
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -1076,6 +1081,56 @@ fn parse_entry(data: &[u8]) -> Option<Parsed<'_>> {
 
 /// The decoded body of the entry `data` holds. One stored as it is stays in the buffer it was
 /// read into.
+/// What was read of an entry file.
+enum Payload {
+    /// The stored body alone (the head was read before it).
+    Body(PageVec<u8>),
+    /// The whole file and where the body starts in it.
+    Whole(PageVec<u8>, usize),
+}
+
+impl Payload {
+    fn into_body(self, head: &Head) -> Option<PageVec<u8>> {
+        match self {
+            Payload::Whole(data, at) => take_body(head, at, data),
+            Payload::Body(b) if head.codec != Codec::Stored => decode_body(head, &b),
+            Payload::Body(b) => (crc32fast::hash(&b) == head.body_crc && head.raw_len == b.len() as u64).then_some(b),
+        }
+    }
+}
+
+/// Reads an unsealed entry file in two steps: the head (checked), then the body into pages of its own.
+fn read_split(path: &Path, max: u64) -> Option<(Head, PageVec<u8>)> {
+    let mut f = File::open(path).ok()?;
+    let total = f.metadata().ok()?.len();
+    if total > max || total < PREFIX as u64 {
+        return None;
+    }
+    let mut pre = [0u8; PREFIX];
+    f.read_exact(&mut pre).ok()?;
+    if &pre[..4] != ENTRY_MAGIC {
+        return None;
+    }
+    let head_len = u32::from_le_bytes([pre[4], pre[5], pre[6], pre[7]]) as usize;
+    let crc = u32::from_le_bytes([pre[8], pre[9], pre[10], pre[11]]);
+    if head_len > MAX_HEAD || (PREFIX + head_len) as u64 > total {
+        return None;
+    }
+    let mut h = vec![0u8; head_len];
+    f.read_exact(&mut h).ok()?;
+    if crc32fast::hash(&h) != crc {
+        return None;
+    }
+    let head = read_head(&h)?;
+    let body_len = usize::try_from(total - (PREFIX + head_len) as u64).ok()?;
+    if body_len as u64 != head.stored_len {
+        return None;
+    }
+    let mut body = PageVec::<u8>::zeroed(body_len);
+    f.read_exact(&mut body).ok()?;
+    Some((head, body))
+}
+
 fn take_body(head: &Head, body_at: usize, mut data: PageVec<u8>) -> Option<PageVec<u8>> {
     if head.codec != Codec::Stored {
         return decode_body(head, &data[body_at..]);

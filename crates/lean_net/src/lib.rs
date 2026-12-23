@@ -283,6 +283,7 @@ mod timing;
 mod upload;
 mod ws;
 
+pub use body::{SharedBody, SharedFetched};
 pub use address::{AddressPolicy, AddressSpace};
 pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 pub use conn::{NetStats, TestResolver};

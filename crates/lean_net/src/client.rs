@@ -17,7 +17,7 @@ use crate::ctl::{CancelHandle, EarlyHints};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::{CookieContext, CookiePartition};
 use crate::h2conn::{H2Body, H2Outcome, H2Request, H2Response};
-use crate::body::{Stored, CHUNK};
+use crate::body::{SharedBody, SharedFetched, Stored, CHUNK};
 use crate::decode::{read_chunks, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::conn::literal_space;
@@ -521,6 +521,8 @@ pub struct Fetched {
 /// Largest response head accepted on HTTP/1.1 (status line and all header lines). HTTP/2 has its
 /// own, in `h2conn::MAX_HEADER_LIST`. At most 128 header lines are parsed (`ureq-proto`).
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+/// Most space reserved for a body from its announced length (address space, not memory).
+const MAX_PRESIZE: usize = 64 << 20;
 const INPUT_BUFFER: usize = 32 * 1024;
 const OUTPUT_BUFFER: usize = 16 * 1024;
 
@@ -672,17 +674,59 @@ struct Sink<'a> {
     /// Gets the size of the body too, 0 if unknown.
     head: &'a mut dyn FnMut(&Response, Option<AddressSpace>, usize) -> bool,
     data: &'a mut dyn FnMut(&[u8]) -> bool,
+    /// The body is collected (`body`, and the same buffer the cache holds) and `data` is not called.
+    keep: bool,
+    body: Option<Arc<PageVec<u8>>>,
+    /// Where a local body is built in `keep` mode.
+    scratch: PageVec<u8>,
 }
 
 fn go_on(wanted: bool) -> Result<(), NetError> {
     if wanted { Ok(()) } else { Err(NetError::Cancelled) }
 }
 
-impl Sink<'_> {
+impl<'a> Sink<'a> {
+    fn new(head: &'a mut dyn FnMut(&Response, Option<AddressSpace>, usize) -> bool, data: &'a mut dyn FnMut(&[u8]) -> bool) -> Self {
+        Sink { head, data, keep: false, body: None, scratch: PageVec::new() }
+    }
+
     /// Hands over a response that is there in full.
     fn whole(&mut self, head: &Response, space: Option<AddressSpace>, body: &[u8]) -> Result<(), NetError> {
         go_on((self.head)(head, space, body.len()))?;
+        if self.keep {
+            self.body = Some(Arc::new(PageVec::from(body)));
+            return Ok(());
+        }
         body.chunks(CHUNK).try_for_each(|d| go_on((self.data)(d)))
+    }
+
+    /// Hands over a response from a cache: in `keep` mode the buffer itself, without a copy.
+    fn whole_shared(&mut self, head: &Response, space: Option<AddressSpace>, body: &Arc<PageVec<u8>>) -> Result<(), NetError> {
+        go_on((self.head)(head, space, body.len()))?;
+        if self.keep {
+            self.body = Some(body.clone());
+            return Ok(());
+        }
+        body.chunks(CHUNK).try_for_each(|d| go_on((self.data)(d)))
+    }
+
+    /// A piece of a local body (a file) as it is read.
+    fn piece(&mut self, d: &[u8]) -> Result<(), NetError> {
+        if self.keep {
+            self.scratch.extend_from_slice(d);
+            Ok(())
+        } else {
+            go_on((self.data)(d))
+        }
+    }
+
+    /// The end of a local body.
+    fn seal(&mut self) {
+        if self.keep && self.body.is_none() {
+            let mut b = std::mem::take(&mut self.scratch);
+            b.shrink_to_fit();
+            self.body = Some(Arc::new(b));
+        }
     }
 }
 
@@ -1035,18 +1079,49 @@ impl Client {
     /// bytes, and whether the cache answered.
     pub fn fetch_detailed(&self, req: &Request) -> Result<Fetched, NetError> {
         let body = std::cell::RefCell::new(Vec::new());
-        let mut fetched = self.fetch_into(req, &mut Sink {
-            head: &mut |_, _, size| {
+        let mut fetched = self.fetch_into(req, &mut Sink::new(
+            &mut |_, _, size| {
                 body.borrow_mut().reserve_exact(size);
                 true
             },
-            data: &mut |d| {
+            &mut |d| {
                 body.borrow_mut().extend_from_slice(d);
                 true
             },
-        })?;
+        ))?;
         fetched.response.body = body.into_inner();
         Ok(fetched)
+    }
+
+    /// [`fetch_detailed`](Self::fetch_detailed) with the body in one shared, read-only buffer of
+    /// pages instead of a `Vec` copied out of the cache. The buffer is the one the decoder wrote
+    /// into and, when the response is cacheable, the one the memory cache keeps and the disk
+    /// cache was told to write; a cache hit hands the cached buffer over (a reference count, no
+    /// copy), and a body read from the disk cache is the buffer the file was read into. Nothing
+    /// in `lean_net` copies the body between the socket and this call except decoding it.
+    ///
+    /// `fetched.response.body` is empty; the body is [`SharedFetched::body`]. Everything else
+    /// (limits, redirects, timeouts, cookies, caching, errors) is as for `fetch_detailed`. The
+    /// space a body takes while it arrives is sized from `Content-Length` when the body is not
+    /// compressed (bounded by the size limit, and the pages are only used as they are written, so
+    /// a server that lies costs nothing); compressed bodies grow in pages without copying.
+    pub fn fetch_shared(&self, req: &Request) -> Result<SharedFetched, NetError> {
+        let mut head = |_: &Response, _: Option<AddressSpace>, _: usize| true;
+        let mut data = |_: &[u8]| true;
+        let mut sink = Sink::new(&mut head, &mut data);
+        sink.keep = true;
+        let fetched = self.fetch_into(req, &mut sink)?;
+        let body = sink.body.take().map_or_else(SharedBody::new, SharedBody::from_arc);
+        Ok(SharedFetched { fetched, body })
+    }
+
+    /// [`fetch_many`](Self::fetch_many) with shared bodies ([`fetch_shared`](Self::fetch_shared)).
+    pub fn fetch_many_shared(&self, requests: &[Request], max_parallel: usize) -> Vec<Result<SharedFetched, NetError>> {
+        let mut out: Vec<Option<Result<SharedFetched, NetError>>> = (0..requests.len()).map(|_| None).collect();
+        self.run_many(requests, max_parallel, |r| self.fetch_shared(r), |i, r| out[i] = Some(r));
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(NetError::Protocol("fetch worker failed".into()))))
+            .collect()
     }
 
     /// Fetch a resource and hand its decoded body over while it arrives.
@@ -1071,7 +1146,7 @@ impl Client {
         mut on_head: impl FnMut(&Response, Option<AddressSpace>) -> bool,
         mut on_data: impl FnMut(&[u8]) -> bool,
     ) -> Result<Fetched, NetError> {
-        self.fetch_into(req, &mut Sink { head: &mut |r, space, _| on_head(r, space), data: &mut on_data })
+        self.fetch_into(req, &mut Sink::new(&mut |r, space, _| on_head(r, space), &mut on_data))
     }
 
     /// [`fetch_streaming`](Self::fetch_streaming) that also tells `on_head` how long the body will
@@ -1082,7 +1157,7 @@ impl Client {
         mut on_head: impl FnMut(&Response, Option<AddressSpace>, Option<u64>) -> bool,
         mut on_data: impl FnMut(&[u8]) -> bool,
     ) -> Result<Fetched, NetError> {
-        self.fetch_into(req, &mut Sink { head: &mut |r, space, n| on_head(r, space, (n > 0).then_some(n as u64)), data: &mut on_data })
+        self.fetch_into(req, &mut Sink::new(&mut |r, space, n| on_head(r, space, (n > 0).then_some(n as u64)), &mut on_data))
     }
 
     pub(crate) fn read_timeout(&self) -> Option<Duration> {
@@ -1163,10 +1238,21 @@ impl Client {
 
     /// Like [`fetch_many`](Self::fetch_many), but calls `on_done(index, result)` on the
     /// calling thread as each request finishes, so the caller can start parsing early.
-    pub fn fetch_many_streaming<F>(&self, requests: &[Request], max_parallel: usize, mut on_done: F)
+    pub fn fetch_many_streaming<F>(&self, requests: &[Request], max_parallel: usize, on_done: F)
     where
         F: FnMut(usize, Result<Response, NetError>),
     {
+        self.run_many(requests, max_parallel, |r| self.fetch(r), on_done);
+    }
+
+    /// The scheduler of the `fetch_many` family: `fetch` runs on worker threads, `on_done` on the caller's.
+    fn run_many<T: Send>(
+        &self,
+        requests: &[Request],
+        max_parallel: usize,
+        fetch: impl Fn(&Request) -> Result<T, NetError> + Sync,
+        mut on_done: impl FnMut(usize, Result<T, NetError>),
+    ) {
         let n = requests.len();
         if n == 0 {
             return;
@@ -1189,12 +1275,12 @@ impl Client {
         let limit = self.config.max_connections_per_host.max(1);
         let sched = Mutex::new(Sched { pending: (0..n).collect(), inflight: HashMap::new() });
         let wake = Condvar::new();
-        let (tx, rx) = mpsc::channel::<(usize, Result<Response, NetError>)>();
+        let (tx, rx) = mpsc::channel::<(usize, Result<T, NetError>)>();
         let workers = max_parallel.clamp(1, 64).min(n);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let tx = tx.clone();
-                let (sched, wake, keys) = (&sched, &wake, &keys);
+                let (sched, wake, keys, fetch) = (&sched, &wake, &keys, &fetch);
                 scope.spawn(move || loop {
                     // Take the first pending request whose origin has a free slot.
                     let idx = {
@@ -1216,7 +1302,7 @@ impl Client {
                             s = wake.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let result = self.fetch(&requests[idx]);
+                    let result = fetch(&requests[idx]);
                     {
                         let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(c) = s.inflight.get_mut(&keys[idx]) {
@@ -1279,6 +1365,9 @@ impl Client {
         let mut begin = |first: &[u8], sink: &mut Sink<'_>| {
             let (mime, charset) = resolve_mime(None, first, url.path());
             let r = head.insert(Response { status: 200, headers: Vec::new(), body: Vec::new(), final_url: url.to_string(), mime, charset });
+            if sink.keep {
+                sink.scratch.reserve(meta.len() as usize);
+            }
             go_on((sink.head)(r, None, meta.len() as usize))
         };
         let mut begun = false;
@@ -1286,12 +1375,13 @@ impl Client {
             if !std::mem::replace(&mut begun, true) {
                 begin(d, sink)?;
             }
-            go_on((sink.data)(d))
+            sink.piece(d)
         })
         .map_err(|e| if let NetError::Protocol(m) = e { NetError::Io(m) } else { e })?;
         if !begun {
             begin(&[], sink)?;
         }
+        sink.seal();
         head.map(|r| (r, size)).ok_or_else(|| NetError::Io("no response".into()))
     }
 
@@ -1299,7 +1389,7 @@ impl Client {
     fn serve_cached(&self, sink: &mut Sink<'_>, mut r: Stored, start: &Url, space: Option<AddressSpace>, timer: &Timer) -> Result<Fetched, NetError> {
         r.head.final_url = with_fragment_of(&r.head.final_url, start);
         add(&self.net.counters.cache_hits, 1);
-        sink.whole(&r.head, space, &r.body)?;
+        sink.whole_shared(&r.head, space, &r.body)?;
         let size = r.body.len() as u64;
         Ok(Fetched { decoded_bytes: size, response: r.head, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space, timing: timer.finish((0, size, size)) })
     }
@@ -1479,7 +1569,7 @@ impl Client {
                     add(&self.net.counters.cache_revalidated, 1);
                     let (space, head_bytes, size) = (hop.space, hop.wire_bytes, r.body.len() as u64);
                     drop(hop);
-                    sink.whole(&r.head, space, &r.body)?;
+                    sink.whole_shared(&r.head, space, &r.body)?;
                     let timing = timer.finish((head_bytes, size, size));
                     return Ok(Fetched { decoded_bytes: size, response: r.head, wire_bytes, cache: CacheOutcome::Revalidated, protocol, address_space: space, timing });
                 }
@@ -1534,7 +1624,13 @@ impl Client {
             let allow_sc = self.config.cache_set_cookie_responses;
             let policy = if cacheable_req && mode.stores() && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
             let room = policy.map_or(0, |_| (if req.disk_cache { self.profile.disk_limit(hop.space) } else { 0 }).max(self.config.cache_budget_bytes / 2));
-            let mut kept = (room > 0).then(PageVec::<u8>::new);
+            // The body is kept for the cache (what fits `room`) and for the caller when it wants the
+            // pages (`sink.keep`). It is sized from `Content-Length` (only for a body that is not
+            // compressed), never beyond the size limit or `MAX_PRESIZE`: pages that are never written cost
+            // nothing, and a body that turns out shorter gives its tail back at the end.
+            let want = sink.keep;
+            let keep_up_to = if want { limit } else { room };
+            let mut kept = (keep_up_to > 0).then(|| PageVec::<u8>::with_capacity(hop.announced.min(keep_up_to).min(MAX_PRESIZE)));
 
             let mut begun = !hop.head.mime.is_empty();
             if begun {
@@ -1550,10 +1646,10 @@ impl Client {
                         go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
                     }
                     match &mut kept {
-                        Some(k) if d.len() <= room - k.len() => k.extend_from_slice(d),
+                        Some(k) if d.len() <= keep_up_to - k.len() => k.extend_from_slice(d),
                         k => *k = None,
                     }
-                    go_on((sink.data)(d))
+                    if want { Ok(()) } else { go_on((sink.data)(d)) }
                 });
                 encoded = counted.load(Ordering::Relaxed);
                 wire_bytes += encoded;
@@ -1573,9 +1669,12 @@ impl Client {
             }
             let timing = timer.finish((hop.wire_bytes + encoded, encoded, size as u64));
             let (resp, space) = (hop.head, hop.space);
-            if let (Some(p), Some(mut body)) = (policy, kept) {
-                body.shrink_to_fit();
-                let mut stored = Stored { head: resp.clone(), body: Arc::new(body) };
+            let body = kept.map(|mut k| {
+                k.shrink_to_fit();
+                Arc::new(k)
+            });
+            if let (Some(p), Some(body)) = (policy, body.as_ref().filter(|b| b.len() <= room)) {
+                let mut stored = Stored { head: resp.clone(), body: body.clone() };
                 // What is stored never carries `Set-Cookie`.
                 stored.head.headers.retain(|(k, _)| k != "set-cookie");
                 let vary: Vec<(String, Option<String>)> = vary_names(&resp.headers)
@@ -1592,6 +1691,9 @@ impl Client {
                 let mut cache = self.cache();
                 cache.insert(&cache_key, stored, p, vary, Instant::now());
                 cache.set_space(&cache_key, space);
+            }
+            if want {
+                sink.body = Some(body.unwrap_or_default());
             }
             return Ok(Fetched { decoded_bytes: size as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol, address_space: space, timing });
         }
