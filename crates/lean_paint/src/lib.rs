@@ -37,6 +37,7 @@ mod pack;
 mod raster;
 mod reclaim;
 mod scan;
+mod scratch;
 mod scrollbar;
 mod shade;
 mod shape;
@@ -75,5 +76,6 @@ pub use shape::{visual_order, BaseDirection, Glyph, Orientation, ShapeOptions, S
 pub use shared::{RasterAssets, Rasterizer};
 pub use svg::{InlineSvg, IntrinsicSize};
 pub use canvas::recycle;
+pub use scratch::release_scratch;
 pub use tiny_skia::Pixmap;
 pub use webfont::{parse_unicode_range, unpack_font, FontError, FontFace, FontFaceStyle};

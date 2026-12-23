@@ -22,6 +22,7 @@ use crate::glyphs::{Fonts, GlyphImage, GlyphKey, QuickState, MAX_CACHED_PPEM, SU
 use crate::images::{ImageId, ImageStore, Images, Pixels};
 use crate::nested::{NestedList, MAX_NESTED};
 use crate::pack::{Chunk, Commands, Glyphs};
+use crate::scratch;
 use crate::scan::{add_box, add_polygon, box_arcs, Arc, Outline, Rule, Scanner, SpanMask};
 use crate::shade::{Axis, GradientShade, ImageShade, Map, Period};
 use crate::svg::{Request, PIECE};
@@ -129,7 +130,7 @@ pub(crate) fn paint(
         transforms: Vec::new(),
         layers: Vec::new(),
         alpha: 1.0,
-        scanner: Scanner::default(),
+        scanner: scratch::scanner(),
         needs: image_needs(list, images, ts),
         blurred: None,
         depth: 0,
@@ -155,6 +156,7 @@ pub(crate) fn paint(
         painter.run();
         top = bottom;
     }
+    scratch::put_scanner(painter.scanner);
     if whole == rect {
         return Ok(painter.surface.pixmap);
     }
@@ -810,7 +812,11 @@ impl Painter<'_> {
         };
         let Some(mut part) = (match reach {
             0 => Some(part),
-            _ => part.framed(reach),
+            _ => {
+                let framed = part.framed(reach);
+                part.recycle();
+                framed
+            }
         }) else {
             return;
         };
@@ -819,6 +825,7 @@ impl Painter<'_> {
         self.push_clip(shape.rect, shape.radii);
         let alpha = (b.opacity.min(1.0) * 255.0).round() as u8;
         self.surface.replace(&self.clip, &part, alpha);
+        part.recycle();
         self.pop_clip();
     }
 
@@ -848,7 +855,7 @@ impl Painter<'_> {
             std::mem::replace(&mut self.ts, ts),
             std::mem::replace(&mut self.alpha, 1.0),
         );
-        let mut cover = vec![0u8; group.pixmap.data().len() / 4];
+        let mut cover = scratch::zeros(group.pixmap.data().len() / 4);
         let parts = self.list.mask_parts(mask);
         for (i, part) in parts.iter().enumerate().rev() {
             let Some(layer) = Surface::new(area) else {
@@ -871,14 +878,16 @@ impl Painter<'_> {
                     _ => v + (*c - both),
                 };
             }
+            layer.recycle();
         }
         (self.clip, self.ts, self.alpha) = outer;
         let pixels = group.pixmap.data_mut().as_chunks_mut::<4>().0;
-        for (p, c) in pixels.iter_mut().zip(cover) {
+        for (p, c) in pixels.iter_mut().zip(cover.iter().copied()) {
             if c < 255 {
                 *p = p.map(|v| div255(u32::from(v) * u32::from(c)));
             }
         }
+        scratch::put(cover);
     }
 
     /// Finds the end of a group (the place after its `PopLayer`), the device
@@ -959,6 +968,7 @@ impl Painter<'_> {
                     Effect::Blend(mode) => {
                         let alpha = (alpha * 255.0).round() as u8;
                         self.surface.mix(&self.clip, &group, alpha, mode);
+                        group.recycle();
                         return;
                     }
                 };
@@ -969,6 +979,7 @@ impl Painter<'_> {
                     &group.rect,
                     (opacity * alpha * 255.0).round() as u8,
                 );
+                group.recycle();
             }
         }
     }
@@ -1886,7 +1897,8 @@ pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &
                 sigma,
                 color,
             } => {
-                let mut cover: Vec<u8> = pixels.iter().map(|p| p[3]).collect();
+                let mut cover = scratch::zeros(pixels.len());
+                cover.iter_mut().zip(pixels.iter()).for_each(|(c, p)| *c = p[3]);
                 let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
                 blur(&mut cover, w, h, &boxes);
                 let Some(color) = visible(color) else {
@@ -1911,6 +1923,7 @@ pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &
                         *p = below;
                     }
                 }
+                scratch::put(cover);
             }
             _ => {}
         }
@@ -2066,7 +2079,7 @@ fn blurred_box(
         return None;
     }
     let (w, h) = (area.width() as usize, area.height() as usize);
-    let mut data = vec![0u8; w * h];
+    let mut data = scratch::zeros(w * h);
     scanner.begin(ts, area);
     add_box(scanner, rect, radii);
     scanner.scan(area, Rule::NonZero, |y, l, r, cover| {
@@ -2074,7 +2087,9 @@ fn blurred_box(
         data[row + (l - area.l) as usize..row + (r - area.l) as usize].fill(cover);
     });
     blur(&mut data, w, h, boxes);
-    Some(data.into())
+    let blurred = data.as_slice().into();
+    scratch::put(data);
+    Some(blurred)
 }
 
 /// The painted parts of a border side, as fractions of its width from outside.
@@ -2223,7 +2238,7 @@ pub(crate) fn blur_boxes(sigma: f32) -> [(usize, usize); 3] {
 
 /// Blurs the four channels of premultiplied pixels.
 fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usize); 3]) {
-    let mut plane = vec![0u8; pixels.len()];
+    let mut plane = scratch::zeros(pixels.len());
     for i in 0..4 {
         for (v, p) in plane.iter_mut().zip(pixels.iter()) {
             *v = p[i];
@@ -2233,6 +2248,7 @@ fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usiz
             p[i] = *v;
         }
     }
+    scratch::put(plane);
     // Every channel is rounded on its own.
     for p in pixels {
         let a = p[3];
@@ -2244,7 +2260,7 @@ pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize
     if boxes.iter().all(|b| *b == (0, 0)) || width == 0 {
         return;
     }
-    let mut line = vec![0u8; width.max(height)];
+    let mut line = scratch::zeros(width.max(height));
     for row in data.chunks_exact_mut(width) {
         // Around small shapes most is empty.
         if row.iter().all(|v| *v == 0) {
@@ -2255,7 +2271,7 @@ pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize
             box_filter(&line[..width], *b, |i, v| row[i] = v);
         }
     }
-    let mut column = vec![0u8; height];
+    let mut column = scratch::zeros(height);
     for x in 0..width {
         let mut any = 0;
         for (y, c) in column.iter_mut().enumerate() {
@@ -2273,6 +2289,8 @@ pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize
             data[y * width + x] = *c;
         }
     }
+    scratch::put(line);
+    scratch::put(column);
 }
 
 /// Running average over `i - left ..= i + right`; outside counts as zero.

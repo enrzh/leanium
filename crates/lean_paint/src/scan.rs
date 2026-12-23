@@ -8,6 +8,7 @@
 
 use crate::geometry::{Affine, CornerRadii, IRect, Point, Rect};
 use crate::glyphs::{flatten_cubic, flatten_quad};
+use crate::scratch;
 use tiny_skia::{Path, PathBuilder, PathSegment};
 
 const ONE: i32 = 256;
@@ -129,6 +130,8 @@ impl<F: FnMut(i32, i32, i32, u8)> Sink for Joined<F> {
 #[derive(Default)]
 pub(crate) struct Scanner {
     edges: Vec<Edge>,
+    /// Numbers of the edges from top to bottom.
+    order: Vec<u32>,
     /// Edges that go on below the current band.
     active: Vec<Edge>,
     band: Band,
@@ -200,7 +203,31 @@ impl Outline for Scanner {
     }
 }
 
+/// Bytes per buffer that are kept between pictures.
+const MAX_KEPT: usize = 128 << 10;
+
 impl Scanner {
+    /// Frees buffers that were needed for something unusual.
+    pub fn shrink(&mut self) {
+        fn limit<T>(v: &mut Vec<T>) {
+            if v.capacity() * size_of::<T>() > MAX_KEPT {
+                *v = Vec::new();
+            }
+        }
+        limit(&mut self.edges);
+        limit(&mut self.order);
+        limit(&mut self.active);
+        limit(&mut self.band.changes);
+        limit(&mut self.band.marks);
+    }
+
+    pub fn bytes(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        bytes(&self.edges) + bytes(&self.order) + bytes(&self.active) + bytes(&self.band.changes) + bytes(&self.band.marks)
+    }
+
     /// Starts a new shape whose points are mapped by `ts`. Parts outside of
     /// `area`, the clip for the next scan, may be left out.
     pub fn begin(&mut self, ts: &Affine, area: &IRect) {
@@ -334,14 +361,16 @@ impl Scanner {
             }
             return band.sweep(rule, sink);
         }
-        let mut sorted: Vec<&Edge> = edges.iter().filter(|e| e.y1 > t * ONE).collect();
-        sorted.sort_unstable_by_key(|e| e.y0);
+        self.order.clear();
+        self.order.extend((0..).zip(edges).filter(|e| e.1.y1 > t * ONE).map(|e| e.0));
+        self.order.sort_unstable_by_key(|i| edges[*i as usize].y0);
+        let sorted = |i: usize| self.order.get(i).map(|i| &edges[*i as usize]);
         self.active.clear();
         let (mut top, mut next) = (t, 0);
         while top < b {
             if self.active.is_empty() {
                 // Jump over rows without edges.
-                match sorted.get(next) {
+                match sorted(next) {
                     Some(e) => top = top.max(e.y0 >> 8),
                     None => return,
                 }
@@ -355,10 +384,10 @@ impl Scanner {
                 band.add(e);
                 e.y1 > bottom * ONE
             });
-            while let Some(e) = sorted.get(next).filter(|e| e.y0 < bottom * ONE) {
+            while let Some(e) = sorted(next).filter(|e| e.y0 < bottom * ONE) {
                 band.add(e);
                 if e.y1 > bottom * ONE {
-                    self.active.push(**e);
+                    self.active.push(*e);
                 }
                 next += 1;
             }
@@ -582,15 +611,17 @@ pub(crate) struct SpanMask {
     spans: Vec<Span>,
 }
 
+impl Drop for SpanMask {
+    fn drop(&mut self) {
+        scratch::put_spans(std::mem::take(&mut self.rows), std::mem::take(&mut self.spans));
+    }
+}
+
 impl SpanMask {
     /// Collects the shape in `scanner`, limited to `area` and multiplied by
     /// `outer`, which must cover the rows of `area`.
     pub fn new(scanner: &mut Scanner, area: &IRect, rule: Rule, outer: Option<&Self>) -> Self {
-        let mut out = Self {
-            top: area.t,
-            rows: Vec::with_capacity(area.height() as usize + 1),
-            spans: Vec::new(),
-        };
+        let mut out = Self::empty(area);
         scanner.scan(area, rule, |y, l, r, cover| {
             out.start_row(y);
             match outer {
@@ -604,8 +635,21 @@ impl SpanMask {
             }
         });
         out.start_row(area.b);
-        out.spans.shrink_to_fit();
+        out.limit();
         out
+    }
+
+    fn empty(area: &IRect) -> Self {
+        let (mut rows, spans) = scratch::spans();
+        rows.reserve(area.height() as usize + 1);
+        Self { top: area.t, rows, spans }
+    }
+
+    /// Large ones are not used again, so they need no room to grow.
+    fn limit(&mut self) {
+        if self.spans.capacity() > scratch::MAX_SPANS {
+            self.spans.shrink_to_fit();
+        }
     }
 
     fn start_row(&mut self, y: i32) {
@@ -645,17 +689,13 @@ impl SpanMask {
 
     /// The rows of `area` made anew: `row` pushes the spans of one.
     fn build(area: &IRect, mut row: impl FnMut(i32, &mut Vec<Span>)) -> Self {
-        let mut out = Self {
-            top: area.t,
-            rows: Vec::with_capacity(area.height() as usize + 1),
-            spans: Vec::new(),
-        };
+        let mut out = Self::empty(area);
         for y in area.rows() {
             out.start_row(y);
             row(y, &mut out.spans);
         }
         out.start_row(area.b);
-        out.spans.shrink_to_fit();
+        out.limit();
         out
     }
 
