@@ -133,6 +133,12 @@ impl Boxes {
         let styled = self.styles.is_some() && self.style_version == version;
         (styled, self.layout.is_some() && self.layout_version == version)
     }
+
+    /// An element has another picture, which the layout has to know.
+    fn arrived(&mut self, node: NodeId) {
+        self.look.arrived(node);
+        self.layout_version = u64::MAX;
+    }
 }
 
 /// Lives in both the host and the script driver.
@@ -214,6 +220,8 @@ pub(crate) struct Services {
     pub touched: Option<Instant>,
     /// What scripts draw on, with all pictures of the page.
     pub canvases: SharedCanvases,
+    /// The limit for its pictures.
+    decoded: usize,
     /// The pictures that they may draw.
     pub pictures: Pictures,
     /// The files that the user has chosen for its forms.
@@ -263,19 +271,19 @@ impl Services {
     }
 
     /// Script has put these files into a control.
-    pub fn set_files(&mut self, control: NodeId, files: Vec<InputFile>) {
+    pub fn set_files(&mut self, view: &DomView, control: NodeId, files: Vec<InputFile>) {
         let desk = &mut *self.frames.desk.borrow_mut();
+        self.files.tidy(view);
         self.files.set(&mut desk.lent, self.page.security.origin(), control, files);
     }
 
     /// Drops what is known about nodes that are gone, as others get their names.
     pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
-        if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.files.is_empty() && self.states.memory_usage() == 0 {
+        if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.states.memory_usage() == 0 {
             return;
         }
         for record in &news.records {
             if let lean_js::MutationRecord::Freed { node } = record {
-                self.files.forget(*node);
                 self.states.remove(*node);
                 self.pictures.forget(*node);
                 self.canvases.borrow_mut().forget(*node);
@@ -320,6 +328,7 @@ impl Services {
             cx,
             clock,
             budget,
+            decoded: self.decoded,
         }
     }
 
@@ -371,6 +380,7 @@ impl Services {
         Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
+            decoded,
             pictures: Pictures::default(),
             files: Chosen::default(),
             tried: Tried::default(),
@@ -699,7 +709,7 @@ impl Services {
             && crate::fonts::needed(doc, styles, &[doc.root()]).into_iter().any(|i| is_new(&faces[i]));
         let base = self.page.security.base(doc);
         if opts.load_images {
-            let mut without = self.without.take();
+            let mut without = self.without.borrow().clone();
             if self.boxes.layout.is_none() {
                 without.extend(crate::shadow::below(doc, doc.root()).filter(|n| doc.tag(*n) == Some(lean_dom::atoms::IMG)));
             }
@@ -708,7 +718,11 @@ impl Services {
                 let is_px = |s: &lean_style::Size| matches!(s, lean_style::Size::Length(lean_style::LengthPercentage::Px(_)));
                 let l = &style.layout;
                 let lazy = doc.attr(node, lean_dom::atoms::LOADING).is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
-                if l.display == lean_style::Display::None || is_px(&l.width) && is_px(&l.height) || lazy {
+                // What the attributes say is what most pictures are. Test suites
+                // look at the others.
+                let sides = usize::from(is_px(&l.width)) + usize::from(is_px(&l.height));
+                let has_ratio = style.rare.aspect_ratio.ratio.is_some() && !self.asks_for_fonts;
+                if l.display == lean_style::Display::None || sides + usize::from(has_ratio && sides > 0) >= 2 || lazy {
                     return false;
                 }
                 images::shown(doc, node, &base, cx).is_some_and(|(url, _)| {
@@ -727,7 +741,7 @@ impl Services {
             &page,
             doc,
             styles,
-            self.boxes.layout.take(),
+            self.boxes.layout.as_ref(),
             &base,
             cx,
             &opts,
@@ -737,15 +751,30 @@ impl Services {
             (self.canvases.clone(), std::mem::take(&mut self.pictures.by_url)),
             &mut self.tried,
         );
+        let has_fonts = !loaded.fonts.borrow().is_empty();
         loaded.register_fonts(&origin, self.fonts.get_or_insert_with(FontContext::new));
         self.pictures.by_url = loaded.by_url;
-        true
+        if has_fonts {
+            // They change every line.
+            self.boxes.layout = None;
+        }
+        if self.boxes.layout.is_none() {
+            return true;
+        }
+        let without = std::mem::take(&mut *self.without.borrow_mut());
+        let (here, still): (HashSet<_>, HashSet<_>) = without.into_iter().partition(|&node| {
+            let shown = images::shown(doc, node, &base, cx).filter(|_| crate::shadow::is_connected(doc, node));
+            shown.is_some_and(|(url, _)| self.pictures.by_url.contains_key(url.as_str()) || self.pictures.by_url.contains_key(&canvas::key(url.as_str(), true)))
+        });
+        *self.without.borrow_mut() = still;
+        here.iter().for_each(|node| self.boxes.arrived(*node));
+        !here.is_empty()
     }
 
     /// The picture of an element has arrived otherwise.
     pub fn show_picture(&mut self, node: NodeId) {
         if self.without.borrow_mut().remove(&node) {
-            self.boxes.layout = None;
+            self.boxes.arrived(node);
         }
     }
 
@@ -1301,8 +1330,10 @@ impl JsHost for ShellHost {
         })
     }
 
-    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
-        self.services.borrow().files.told(input)
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        let files = &mut self.services.borrow_mut().files;
+        files.tidy(view);
+        files.told(input)
     }
 
     fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
@@ -1311,11 +1342,12 @@ impl JsHost for ShellHost {
         desk.lent.read(services.page.security.origin(), id, start, into)
     }
 
-    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
-        self.services.borrow_mut().set_files(input, files);
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.services.borrow_mut().set_files(view, input, files);
     }
 
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        self.services.borrow_mut().files.tidy(view);
         let services = &*self.services.borrow();
         let (doc, page) = (view.document, &services.page.security);
         if page.is_sandboxed("allow-forms") {

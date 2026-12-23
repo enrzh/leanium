@@ -298,7 +298,7 @@ impl PageLoader {
             &security,
             &document,
             &styles,
-            laid,
+            laid.as_ref(),
             &base_url,
             &cx,
             opts,
@@ -308,6 +308,7 @@ impl PageLoader {
             pictures,
             &mut tried,
         );
+        drop(laid);
         timings.fetch_images = t.elapsed();
         timings.to_first_paint_ready = started.elapsed();
 

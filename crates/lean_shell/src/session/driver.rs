@@ -168,7 +168,7 @@ pub(crate) fn drive(client: &Arc<Client>, url: &str, options: SessionOptions) ->
     let mut arrived = Arrived::fetch(client, &Navigation { url: url.to_owned(), ..Navigation::default() }, options).map_err(|e| e.to_string())?;
     let picture = {
         let cancel = Cancel::default();
-        let mut s = PageSession::make(&mut arrived, None, None, true, &cancel).ok_or("the page could not be shown")?;
+        let mut s = PageSession::make(&mut arrived, None, None, true, &cancel, None).ok_or("the page could not be shown")?;
         s.inputs = Some(Vec::new());
         let end = Instant::now() + scripts.budget;
         let words = match scripts.until {

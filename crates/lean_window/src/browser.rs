@@ -123,6 +123,8 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// Contact this machine only, for measurements.
+    pub local_only: bool,
 }
 
 impl Default for Options {
@@ -140,9 +142,14 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            local_only: false,
         }
     }
 }
+
+/// A window that nobody sees draws no frames. Its page moves on after this
+/// time, so that it arrives.
+const UNSEEN: Duration = Duration::from_millis(100);
 
 /// How long the end of the process waits for the last messages of pages.
 const LAST_WORDS: Duration = Duration::from_millis(200);
@@ -507,6 +514,10 @@ pub struct Browser {
     composing: Option<Option<std::ops::Range<usize>>>,
     /// It has taken its text back, and may commit it now.
     uncomposed: bool,
+    /// When the page was moved for a frame that is not drawn yet.
+    ticked: Option<Instant>,
+    /// How often the page was moved.
+    ticks: usize,
     /// The button went down on one of the page.
     on_bar: bool,
     /// When the oldest input came whose effect on the page is not shown yet.
@@ -581,6 +592,7 @@ impl Browser {
             // Some sites set a cookie with every file.
             cache_set_cookie_responses: true,
             profile: Some(profile),
+            test_resolver: options.local_only.then(|| lean_shell::resolver(Vec::new(), true)),
             ..ClientConfig::default()
         });
         let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
@@ -630,6 +642,8 @@ impl Browser {
             bars_at: None,
             composing: None,
             uncomposed: false,
+            ticked: None,
+            ticks: 0,
             on_bar: false,
             acted_at: None,
             updates: VecDeque::new(),
@@ -734,6 +748,11 @@ impl Browser {
         self.shown().is_some_and(|s| s.scroll.moving())
     }
 
+    /// How often the page was moved, which is once per frame.
+    pub fn ticks(&self) -> usize {
+        self.ticks
+    }
+
     /// Whether the user is just changing the size of the window.
     pub fn resizing(&self, now: Instant) -> bool {
         self.resized_at.is_some_and(|t| now.saturating_duration_since(t) < RESIZING)
@@ -742,7 +761,7 @@ impl Browser {
     /// When [`update`](Self::update) should run even without input.
     pub fn next_wakeup(&self, now: Instant) -> Option<Instant> {
         [
-            self.moving().then_some(now),
+            self.moving().then(|| self.ticked.map_or(now, |t| t + UNSEEN)),
             self.resize_at,
             self.tidy_at,
             self.clear_until,
@@ -1367,8 +1386,15 @@ impl Browser {
             self.hover_at = None;
             self.send_pointer(MouseKind::Move, Mods::default());
         }
-        if self.shown_mut().is_some_and(|s| s.scroll.tick(now)) {
-            self.after_move(now);
+        if self.moving() && self.ticked.is_none_or(|t| now >= t + UNSEEN) {
+            self.ticked = Some(now);
+            self.ticks += 1;
+            if self.shown_mut().is_some_and(|s| s.scroll.tick(now)) {
+                self.after_move(now);
+            } else {
+                // No frame comes of this.
+                self.ticked = None;
+            }
         }
         if self.bars_at.is_some_and(|t| now >= t) {
             self.bars_at = None;
@@ -2626,6 +2652,7 @@ impl Browser {
         if pixels.len() != w as usize * h as usize {
             return;
         }
+        self.ticked = None;
         if std::mem::take(&mut self.toolbar_dirty) {
             let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
@@ -2737,6 +2764,7 @@ impl Browser {
     #[cfg(feature = "gpu")]
     pub fn draw_gpu(&mut self, gpu: &mut crate::gpu::Gpu, now: Instant) -> Result<(), String> {
         self.packs = true;
+        self.ticked = None;
         let area = self.page_area();
         let (w, h) = self.size;
         gpu.resize(w, h);

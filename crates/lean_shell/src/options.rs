@@ -357,3 +357,20 @@ mod tests {
         );
     }
 }
+
+/// Finds the hosts that are given, and no others with `only`: this machine
+/// apart.
+pub fn resolver(hosts: Vec<(String, std::net::IpAddr)>, only: bool) -> lean_net::TestResolver {
+    std::sync::Arc::new(move |host, port| {
+        let known: Vec<_> = hosts.iter().filter(|h| h.0.eq_ignore_ascii_case(host)).map(|h| std::net::SocketAddr::new(h.1, port)).collect();
+        if !known.is_empty() {
+            return Some(known);
+        }
+        if !only {
+            return None;
+        }
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let local = host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: std::net::IpAddr| ip.is_loopback());
+        (!local).then(Vec::new)
+    })
+}

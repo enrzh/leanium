@@ -1,6 +1,6 @@
 //! Custom properties and `var()` substitution.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -9,7 +9,7 @@ use cssparser::{ParseError, Parser, Token};
 
 use crate::map::NONE;
 use crate::parse::Res;
-use crate::rules::{FastMap, Mix};
+use crate::rules::{FastMap, Mix, PageMap, PageSet};
 use crate::values::Field;
 
 /// Longest text a substitution may produce ("billion laughs" protection).
@@ -186,7 +186,7 @@ pub(crate) struct Registered {
     pub initial: Option<Rc<str>>,
 }
 
-pub(crate) type Registry = HashMap<Rc<str>, Registered>;
+pub(crate) type Registry = PageMap<Rc<str>, Registered>;
 
 impl CustomProperties {
     /// The initial values of registered properties, which everything starts
@@ -415,7 +415,7 @@ pub(crate) enum CustomValue {
 /// Computes an element's custom properties from the winning declarations.
 pub(crate) fn resolve(
     inherited: Option<&Rc<CustomProperties>>,
-    declared: &HashMap<&str, &CustomValue>,
+    declared: &PageMap<&str, &CustomValue>,
     registry: &Registry,
     names: &mut Names,
 ) -> Option<Rc<CustomProperties>> {
@@ -424,9 +424,9 @@ pub(crate) fn resolve(
         registry,
         inherited,
         declared,
-        done: HashMap::new(),
+        done: PageMap::default(),
         stack: Vec::new(),
-        cyclic: HashSet::new(),
+        cyclic: PageSet::default(),
         names,
     };
     let (mut own, mut local) = (Vec::new(), Vec::new());
@@ -463,10 +463,10 @@ pub(crate) fn resolve(
 struct Resolver<'a> {
     registry: &'a Registry,
     inherited: Option<&'a Rc<CustomProperties>>,
-    declared: &'a HashMap<&'a str, &'a CustomValue>,
-    done: HashMap<&'a str, Option<Rc<str>>>,
+    declared: &'a PageMap<&'a str, &'a CustomValue>,
+    done: PageMap<&'a str, Option<Rc<str>>>,
     stack: Vec<&'a str>,
-    cyclic: HashSet<&'a str>,
+    cyclic: PageSet<&'a str>,
     /// All names that were looked up.
     names: &'a mut Names,
 }

@@ -13,7 +13,7 @@ use lean_dom::{atoms as a, Atom, Document, NodeId};
 use lean_net::UploadBody;
 use lean_style::Url;
 
-use super::files::{Chosen, Held, PickedFile};
+use super::files::{Chosen, Held, Made, PickedFile};
 use crate::shadow::{above, around, below};
 use crate::urls::encode;
 
@@ -71,7 +71,7 @@ struct Upload {
 
 enum Content {
     Picked(PickedFile),
-    Made(Rc<[u8]>),
+    Made(Rc<Made>),
 }
 
 impl Entry {
@@ -293,7 +293,7 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chos
             for file in chosen {
                 let (value, mime, content) = match file {
                     Held::Picked(f) => (f.name(), known_type(&f.name()).unwrap_or_default().to_owned(), Content::Picked(f.clone())),
-                    Held::Made { name, mime, bytes } => (name.clone(), mime.clone(), Content::Made(bytes.clone())),
+                    Held::Made(m) => (m.name.clone(), m.mime.clone(), Content::Made(m.clone())),
                 };
                 out.push(Entry { name: name.clone(), value, file: Some(Some(Upload { mime, content })) });
             }
@@ -354,7 +354,7 @@ fn multipart(entries: &[Entry], encoding: &'static Encoding) -> FormBody {
             out.extend_from_slice(format!("\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
             match file.as_ref().map(|f| &f.content) {
                 Some(Content::Picked(file)) => files.push((out.len(), file.clone())),
-                Some(Content::Made(bytes)) => out.extend_from_slice(bytes),
+                Some(Content::Made(file)) => out.extend_from_slice(&file.bytes),
                 None => {}
             }
         } else {

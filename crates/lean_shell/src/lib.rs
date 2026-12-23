@@ -69,7 +69,7 @@ pub use databases::{new_key, open_profile};
 pub use images::pick_image_source;
 pub use json::JsonObject;
 pub use loader::{style, PageLoader};
-pub use options::{LoadOptions, ScriptOptions, Until, Viewport};
+pub use options::{resolver, LoadOptions, ScriptOptions, Until, Viewport};
 pub use page::{
     LoadCounts, LoadedImage, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind,
     Timings,

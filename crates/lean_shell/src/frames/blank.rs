@@ -3,13 +3,12 @@
 //! Once there is something, it gets one: see [`Frames::adopt`](super::Frames::adopt).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasFont, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
+    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
@@ -17,11 +16,10 @@ use lean_style::StyleContext;
 use super::relay::Relay;
 use super::windows::Desk;
 use super::Whom;
+use crate::canvas::SharedCanvases;
 use crate::script_host::{Services, ShellHost};
 use crate::security::PageSecurity;
-
-/// Pixels of its pictures; nobody loads any.
-const DECODED: usize = 1 << 20;
+use crate::session::files::Chosen;
 
 /// What the document takes from the one around it.
 pub(crate) struct Origin {
@@ -29,6 +27,8 @@ pub(crate) struct Origin {
     pub cx: StyleContext<'static>,
     pub clock: crate::clock::Clock,
     pub budget: std::time::Duration,
+    /// Bytes of decoded pictures.
+    pub decoded: usize,
 }
 
 /// The host. What leads it elsewhere is for the document around it. Styles and layout are made when script first asks for them.
@@ -41,25 +41,46 @@ pub(crate) struct Blank {
     legacy: Option<Rc<RefCell<Legacy>>>,
 }
 
-/// Forms with the buttons that submit them.
-pub(crate) type Forms = Vec<(NodeId, Option<NodeId>)>;
+/// What script has done in a document that its session does.
+#[derive(Default)]
+pub(crate) struct Left {
+    /// The forms that were submitted, with the buttons for it.
+    pub forms: Vec<(NodeId, Option<NodeId>)>,
+    /// What is in file controls.
+    pub files: Chosen,
+    /// The version of the document that the forms are about.
+    seen: u64,
+}
 
-/// What script has put into file controls.
-pub(crate) type Files = BTreeMap<NodeId, Vec<InputFile>>;
+impl Left {
+    /// Drops what is about nodes that are gone, as others get their names.
+    pub fn tidy(&mut self, view: &DomView) {
+        self.files.tidy(view);
+        let seen = std::mem::replace(&mut self.seen, view.version);
+        if self.forms.is_empty() {
+            return;
+        }
+        let gone: Vec<NodeId> = match view.changes_since(seen) {
+            Some(changes) => changes.filter_map(|c| if let DomChange::Freed { node } = c { Some(*node) } else { None }).collect(),
+            None => self.forms.iter().flat_map(|f| [Some(f.0), f.1]).flatten().filter(|n| !view.document.is_alive(*n)).collect(),
+        };
+        self.forms.retain(|(form, by)| !gone.contains(form) && !by.is_some_and(|b| gone.contains(&b)));
+    }
+}
 
 /// What an empty document leaves to its session.
 pub(super) struct Legacy {
     /// Its policies, with those that script has written into it.
     pub page: Arc<PageSecurity>,
-    /// The forms that script has submitted.
-    pub forms: Forms,
-    pub files: Files,
+    pub left: Left,
+    /// What script has drawn on, if it has.
+    pub canvases: Option<SharedCanvases>,
 }
 
 impl Blank {
     fn shell(&mut self) -> Option<&mut ShellHost> {
-        if let Some(Origin { page, cx, clock, budget }) = self.origin.take() {
-            let services = Rc::new(RefCell::new(Services::new(page, DECODED)));
+        if let Some(Origin { page, cx, clock, budget, decoded }) = self.origin.take() {
+            let services = Rc::new(RefCell::new(Services::new(page, decoded)));
             self.shell = Some(ShellHost::new(services, clock, cx, false, budget));
         }
         self.shell.as_mut()
@@ -72,11 +93,11 @@ impl Blank {
 pub(crate) fn blank(origin: Option<Origin>, desk: Rc<RefCell<Desk>>, me: Whom) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
     let page = origin.as_ref().map(|o| o.page.security.clone());
-    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), forms: Forms::new(), files: Files::new() })));
+    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), left: Left::default(), canvases: None })));
     let host: Box<dyn JsHost> = Box::new(Blank { origin, shell: None, desk: desk.clone(), me, legacy: legacy.clone() });
     let host = Rc::new(RefCell::new(host));
     if let Some(legacy) = legacy {
-        desk.borrow_mut().note_blank(me, &host, legacy);
+        desk.borrow_mut().note_blank(me, &host, &legacy);
     }
     let host = Relay(host);
     let document = lean_dom::parse_html(b"", None);
@@ -96,9 +117,11 @@ impl JsHost for Blank {
         true
     }
 
-    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
-        let by_script = self.legacy.as_ref().is_some_and(|l| l.borrow().files.contains_key(&input));
-        (!by_script).then(Vec::new)
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        let Some(legacy) = &self.legacy else { return Some(Vec::new()) };
+        let left = &mut legacy.borrow_mut().left;
+        left.tidy(view);
+        left.files.told(input)
     }
 
     fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
@@ -106,15 +129,19 @@ impl JsHost for Blank {
         self.desk.borrow().lent.read(legacy.borrow().page.origin(), id, start, into)
     }
 
-    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
         if let Some(legacy) = &self.legacy {
-            legacy.borrow_mut().files.insert(input, files);
+            let Legacy { page, left, .. } = &mut *legacy.borrow_mut();
+            left.tidy(view);
+            left.files.set(&mut self.desk.borrow_mut().lent, page.origin(), input, files);
         }
     }
 
-    fn submit_form(&mut self, _: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+    fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
         let Some(legacy) = &self.legacy else { return true };
-        let forms = &mut legacy.borrow_mut().forms;
+        let left = &mut legacy.borrow_mut().left;
+        left.tidy(view);
+        let forms = &mut left.forms;
         // Only the last one of a task counts anyway.
         if forms.len() < 10 {
             forms.push((form, submitter));
@@ -192,6 +219,52 @@ impl JsHost for Blank {
 
     fn match_media(&mut self, query: &str) -> bool {
         self.shell().is_some_and(|s| s.match_media(query))
+    }
+
+    // ----- canvases, which the session takes over as they are -----
+
+    fn draws_canvas(&mut self) -> bool {
+        self.legacy.is_some()
+    }
+
+    fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
+        let Some(shell) = self.shell() else { return false };
+        let opened = shell.canvas_open(id, node, width, height);
+        let canvases = shell.services.borrow().canvases.clone();
+        if let Some(legacy) = &self.legacy {
+            legacy.borrow_mut().canvases = Some(canvases);
+        }
+        opened
+    }
+
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        if let Some(shell) = &mut self.shell {
+            shell.canvas_draw(id, commands);
+        }
+    }
+
+    fn canvas_close(&mut self, id: CanvasId) {
+        if let Some(shell) = &mut self.shell {
+            shell.canvas_close(id);
+        }
+    }
+
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        self.shell.as_mut()?.canvas_read(id, area)
+    }
+
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        if let Some(shell) = &mut self.shell {
+            shell.canvas_write(id, area, pixels);
+        }
+    }
+
+    fn canvas_encode(&mut self, id: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
+        self.shell.as_mut()?.canvas_encode(id, kind, quality)
+    }
+
+    fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
+        self.shell.as_mut()?.canvas_decode(id, file, max_pixels)
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
