@@ -168,7 +168,6 @@ impl Bench {
 
 /// "A page may start one download for each click or key press."
 #[test]
-#[ignore = "review19: a page and its frame save files in turn after one click"]
 fn one_click_in_a_frame_saves_no_heap_of_files() {
     let (base, mut t) = (serve(), Bench::new("r19-turns"));
     t.open(&format!("{base}/turns"));
