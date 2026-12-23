@@ -410,6 +410,13 @@ impl TextCache {
         fonts.shape_with(text, &self.requests[i.request as usize], size, &options)
     }
 
+    /// Text that was shaped not long ago.
+    #[inline]
+    pub fn known(&self, info: u32, rtl: bool, text: &str) -> Option<&[ShapedRun]> {
+        let e = self.young.get(&hash(info, rtl, text))?;
+        (e.info == info && e.rtl == rtl && *e.text == *text).then_some(&*e.runs)
+    }
+
     /// Shapes text of one style and direction.
     pub fn shape(&mut self, info: u32, rtl: bool, text: &str, fonts: &FontContext) -> Shaped {
         let key = hash(info, rtl, text);

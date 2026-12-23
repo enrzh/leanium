@@ -4,7 +4,7 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    Affine, BlendMode, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext,
+    Affine, BlendMode, BorderSide, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext,
     LineStyle, Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
@@ -24,6 +24,16 @@ use crate::{LayoutResult, StickyBox, View};
 
 /// Lines are looked up by position; glyphs may stick out by this much.
 const LINE_SLACK: f32 = 64.0;
+
+/// A border and what it was made from.
+pub struct LastBorder {
+    pub style: u32,
+    /// The style and the side of it that each side has its look from.
+    pub from: [(u32, u8); 4],
+    pub widths: [f32; 4],
+    /// Unless none can be seen.
+    pub sides: Option<[BorderSide; 4]>,
+}
 
 /// Records what is visible of a page.
 pub struct Painter<'a> {
@@ -46,6 +56,10 @@ pub struct Painter<'a> {
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
     glyphs: Vec<PositionedGlyph>,
+    /// Boxes with the same border often follow each other.
+    pub last_border: Option<LastBorder>,
+    /// The last style found to have square corners.
+    pub square: u32,
 }
 
 pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayList {
@@ -118,6 +132,8 @@ pub fn painter<'a>(
         fonts,
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
+        last_border: None,
+        square: NONE,
     }
 }
 
@@ -1134,7 +1150,7 @@ impl<'a> Painter<'a> {
             return;
         };
         let info = self.texts.index(b.style, &self.r.styles, self.fonts);
-        let font = self.font(b.style);
+        let font = self.texts.of(info);
         let flips = t.turns && Turn::inside(st) == Turn::LeftRight;
         if self.probe.is_some() {
             let above = if flips { font.descent } else { font.ascent };
@@ -1157,13 +1173,18 @@ impl<'a> Painter<'a> {
             ink = dim(self.behind(f.id).unwrap_or(ink));
         }
         // Innermost decoration first.
-        let mut lines: Vec<Decoration> = Vec::new();
-        let mut d = b.deco();
-        while let Some(k) = t.decos.get(d as usize) {
-            d = k.parent;
-            lines.push(decoration(&self.r.styles[k.style as usize], &dim));
-            if lines.len() > 16 {
-                break;
+        let deco = |d: u32| {
+            let k = t.decos.get(d as usize)?;
+            let line = decoration(&self.r.styles[k.style as usize], &dim);
+            Some((line, k.parent))
+        };
+        let (mut first, mut more) = (None, Vec::new());
+        if let Some((line, mut next)) = deco(b.deco()) {
+            first = Some(line);
+            // Seldom there is more than one.
+            while let Some((line, d)) = deco(next).filter(|_| more.len() < 16) {
+                more.push(line);
+                next = d;
             }
         }
         for s in st.text.text_shadow.iter().rev() {
@@ -1190,13 +1211,13 @@ impl<'a> Painter<'a> {
                 let first = l.split(['-', '_']).next().unwrap_or("");
                 first.eq_ignore_ascii_case("ja") || first.eq_ignore_ascii_case("ko")
             });
-            for d in lines.iter().rev() {
+            for d in more.iter().rev().chain(&first) {
                 for line in [Lines::UNDERLINE, Lines::OVERLINE] {
                     self.vertical_line(&font, middle, f.w, d, line, japanese);
                 }
             }
             let end = self.runs(info, text, f, x, y, ink, None);
-            for d in lines.iter().rev() {
+            for d in more.iter().rev().chain(&first) {
                 self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, japanese);
             }
             self.after(info, f, end, y, ink);
@@ -1206,7 +1227,7 @@ impl<'a> Painter<'a> {
             return;
         }
         // Under- and overlines go below the text, line-through on top.
-        for d in lines.iter().skip(1).rev() {
+        for d in more.iter().rev() {
             let first = text.chars().next().unwrap_or(' ');
             let first = self
                 .texts
@@ -1217,7 +1238,7 @@ impl<'a> Painter<'a> {
             self.list
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
-        let end = self.runs(info, text, f, x, y, ink, lines.first().copied());
+        let end = self.runs(info, text, f, x, y, ink, first);
         self.after(info, f, end, y, ink);
         if flips {
             self.list.pop_transform();
@@ -1444,28 +1465,40 @@ impl<'a> Painter<'a> {
         // Start of the run that is being collected, and the end of the text.
         let (mut from, mut pen) = (0.0f32, 0.0f32);
         let mut font: Option<(lean_paint::FontId, f32)> = None;
-        let mut before = None;
-        let mut rest = text;
-        while !rest.is_empty() {
-            let word = match rest.find(' ') {
-                Some(0) => {
-                    rest = &rest[1..];
-                    pen += self
-                        .texts
-                        .gap(info, before, rest.chars().next(), self.fonts)
-                        + extra;
-                    before = Some(' ');
-                    if font.is_none() && d.is_some() {
-                        let r = self.texts.shape(info, false, " ", self.fonts);
-                        font = r.first().map(|r| (r.font_id, r.size_px));
-                    }
-                    continue;
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while let Some(b) = bytes.get(i) {
+            if *b == b' ' {
+                // Next to a space are other characters, or parts of them.
+                let char_at = |b: Option<&u8>, last: bool| match b {
+                    None => None,
+                    Some(b) if b.is_ascii() => Some(char::from(*b)),
+                    _ if last => text[..i].chars().next_back(),
+                    _ => text[i + 1..].chars().next(),
+                };
+                let before = char_at(i.checked_sub(1).and_then(|i| bytes.get(i)), true);
+                let after = char_at(bytes.get(i + 1), false);
+                pen += self.texts.gap(info, before, after, self.fonts) + extra;
+                if font.is_none() && d.is_some() {
+                    let r = self.texts.shape(info, false, " ", self.fonts);
+                    font = r.first().map(|r| (r.font_id, r.size_px));
                 }
-                n => &rest[..n.unwrap_or(rest.len())],
+                i += 1;
+                continue;
+            }
+            let end = bytes[i..].iter().position(|b| *b == b' ');
+            let end = end.map_or(bytes.len(), |n| i + n);
+            let word = &text[i..end];
+            i = end;
+            let new;
+            let runs = match self.texts.known(info, false, word) {
+                Some(runs) => runs,
+                None => {
+                    new = self.texts.shape(info, false, word, self.fonts);
+                    &*new
+                }
             };
-            rest = &rest[word.len()..];
-            before = word.chars().next_back();
-            for r in self.texts.shape(info, false, word, self.fonts).iter() {
+            for r in runs {
                 let new = (r.font_id, r.size_px);
                 if let Some((id, size)) = font.filter(|f| *f != new) {
                     let origin = Point::new(at.x + from, at.y);
@@ -1474,14 +1507,15 @@ impl<'a> Painter<'a> {
                     from = pen;
                 }
                 font = Some(new);
-                for g in &r.glyphs {
-                    glyphs.push(PositionedGlyph {
-                        x: pen - from + g.x_offset,
+                glyphs.extend(r.glyphs.iter().map(|g| {
+                    let x = pen - from + g.x_offset;
+                    pen += g.x_advance;
+                    PositionedGlyph {
+                        x,
                         y: g.y_offset,
                         id: g.id,
-                    });
-                    pen += g.x_advance;
-                }
+                    }
+                }));
             }
         }
         if let Some((id, size)) = font {

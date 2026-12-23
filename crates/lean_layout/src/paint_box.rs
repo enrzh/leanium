@@ -9,7 +9,7 @@ use lean_style::{
 use crate::background::{nth, sampling};
 use crate::boxes::*;
 use crate::engine::{finite, Edges};
-use crate::paint::Painter;
+use crate::paint::{LastBorder, Painter};
 use crate::turn::Turn;
 
 const GRAY: Color = Color::rgb(140, 144, 151);
@@ -176,7 +176,13 @@ impl Painter<'_> {
         let r = Rect::new(r.x, r.y + top, r.width, (r.height - top).max(0.0));
         let v = &st.visual;
         let mut e = self.edges(id);
-        let mut corners = radii(st, r);
+        let mut corners = CornerRadii::ZERO;
+        if self.square != b.style {
+            corners = radii(st, r);
+            if corners.is_zero() && r.width > 0.0 && r.height > 0.0 {
+                self.square = b.style;
+            }
+        }
         if !ends.start {
             (e.border[3], e.padding[3]) = (0.0, 0.0);
             (corners.top_left, corners.bottom_left) = ((0.0, 0.0), (0.0, 0.0));
@@ -361,15 +367,43 @@ impl Painter<'_> {
         if e.border == [0.0; 4] {
             return;
         }
-        let collapsed = match self.t.b(id).has(COLLAPSED) {
-            true => self.t.collapsed_border(id).copied(),
-            false => None,
+        let b = self.t.b(id);
+        let mut from = [0u8, 1, 2, 3].map(|i| (b.style, i));
+        if b.has(COLLAPSED) {
+            if let Some(c) = self.t.collapsed_border(id) {
+                from = c.from.map(|(id, side)| (self.t.b(id).style, side));
+            }
+        }
+        let same = |l: &&LastBorder| l.style == b.style && l.from == from && l.widths == e.border;
+        let sides = match self.last_border.iter().find(same) {
+            Some(last) => last.sides,
+            None => {
+                let sides = self.border_sides(b.style, &from, e);
+                self.last_border = Some(LastBorder {
+                    style: b.style,
+                    from,
+                    widths: e.border,
+                    sides,
+                });
+                sides
+            }
         };
-        let st = self.st(id);
+        if let Some(sides) = sides {
+            self.list.border(Border {
+                rect: r,
+                radii: corners,
+                sides,
+            });
+        }
+    }
+
+    /// The sides of a border, each from a side of a style, if any can be seen.
+    fn border_sides(&self, own: u32, from: &[(u32, u8); 4], e: &Edges) -> Option<[BorderSide; 4]> {
+        let st = &self.r.styles[own as usize];
         let thin = st.rare.appearance != Appearance::None && untouched(st);
-        let sides = [0u8, 1, 2, 3].map(|i| {
-            let (from, side) = collapsed.map_or((id, i), |c| c.from[i as usize]);
-            let st = self.st(from);
+        let side = |i: usize| {
+            let (from, side) = from[i];
+            let st = &self.r.styles[from as usize];
             let v = &st.visual;
             let (style, c) = match side {
                 0 => (v.border_top_style, v.border_top_color),
@@ -377,18 +411,12 @@ impl Painter<'_> {
                 2 => (v.border_bottom_style, v.border_bottom_color),
                 _ => (v.border_left_style, v.border_left_color),
             };
-            let w = e.border[i as usize];
-            let w = if thin { w.min(1.0) } else { w };
-            let i = Turn::around(st).side(usize::from(i));
-            border_side(w, style, color(c, st), i as u8)
-        });
-        if sides.iter().any(|s| s.width > 0.0 && s.color.a > 0) {
-            self.list.border(Border {
-                rect: r,
-                radii: corners,
-                sides,
-            });
-        }
+            let w = if thin { e.border[i].min(1.0) } else { e.border[i] };
+            border_side(w, style, color(c, st), Turn::around(st).side(i) as u8)
+        };
+        let sides = [side(0), side(1), side(2), side(3)];
+        let seen = sides.iter().any(|s| s.width > 0.0 && s.color.a > 0);
+        seen.then_some(sides)
     }
 
     pub fn outline(&mut self, id: u32, r: Rect) {
