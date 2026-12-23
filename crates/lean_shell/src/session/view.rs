@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue, NavigationKind, NavigationRequest};
+use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -19,7 +19,7 @@ use lean_style::{
 
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
-use crate::computed::computed_value;
+use crate::computed::{computed_value, tracks};
 use crate::frames::{Whom, TOP};
 use crate::incremental::Look;
 use crate::page::LoadedImage;
@@ -628,6 +628,18 @@ impl JsHost for LiveHost {
     }
 
     /// What `bridge.js` and the scripts of all pages have to say.
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        self.shell.chosen_files(view, input)
+    }
+
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        self.shell.read_file(id, start, into)
+    }
+
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.shell.files_set(view, input, files)
+    }
+
     fn told(&mut self, dom: &DomView, name: &str, values: &[HostArg]) -> JsValue {
         if name.starts_with("storage ") {
             return self.shell.told(dom, name, values);
@@ -729,7 +741,15 @@ impl JsHost for LiveHost {
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
         let sized = matches!(property, "width" | "height");
-        self.update(dom, sized);
+        let tracks = tracks(property);
+        self.update(dom, sized || tracks.is_some());
+        if let Some(rows) = tracks {
+            let view = self.view.borrow();
+            let value = view.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut view.index.borrow_mut()));
+            if value.is_some() {
+                return value;
+            }
+        }
         let border_box = if sized {
             self.view.borrow().look(dom.document, |p| p.size(node)).flatten()
         } else {
@@ -741,6 +761,10 @@ impl JsHost for LiveHost {
 
     fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {
         self.shell.databases()
+    }
+
+    fn empty_frame_inserted(&mut self, view: &DomView, element: NodeId) -> bool {
+        self.shell.empty_frame_inserted(view, element)
     }
 
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {

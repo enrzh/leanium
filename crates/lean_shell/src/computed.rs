@@ -68,6 +68,16 @@ fn sides(values: [Option<String>; 4]) -> Option<String> {
     })
 }
 
+/// Whether a property has the sizes of the tracks as its value if the element
+/// is a grid; if so, whether it is about the rows.
+pub(crate) fn tracks(property: &str) -> Option<bool> {
+    match property {
+        "grid-template-columns" => Some(false),
+        "grid-template-rows" => Some(true),
+        _ => None,
+    }
+}
+
 /// The value of `property`. `border_box` is the element's size, if layout is
 /// known; it turns `width: auto` into px.
 pub(crate) fn computed_value(
@@ -251,7 +261,7 @@ pub(crate) fn computed_value(
         "transition-property" => "all".into(),
         "animation-name" => "none".into(),
         "pointer-events" | "user-select" => "auto".into(),
-        _ => return None,
+        _ => return lean_style::grid_value(s, property),
     })
 }
 

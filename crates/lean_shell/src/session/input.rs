@@ -804,7 +804,11 @@ impl PageSession<'_> {
         if !multiple {
             paths.truncate(1);
         }
-        self.services.borrow_mut().files.insert(control, paths);
+        {
+            let services = &mut *self.services.borrow_mut();
+            let lent = &mut services.frames.desk.borrow_mut().lent;
+            services.files.choose(lent, self.security.origin(), control, paths);
+        }
         self.fire_plain(control, "input", true);
         self.fire_plain(control, "change", true);
     }
@@ -823,7 +827,7 @@ impl PageSession<'_> {
 
     pub(super) fn reset_form(&mut self, form: NodeId) {
         let mut nodes = self.engine.doc(|d| forms::controls(d, form));
-        self.services.borrow_mut().files.retain(|n, _| !nodes.contains(n));
+        self.services.borrow_mut().files.reset(&nodes);
         nodes.extend(nodes.clone().into_iter().flat_map(|n| self.engine.doc(|d| forms::options(d, n))));
         for (node, (value, checked, selected)) in self.defaults.clone() {
             if !nodes.contains(&node) {

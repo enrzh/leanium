@@ -598,3 +598,18 @@ fn what_is_removed_has_no_focus() {
         assert!(!height.contains("70"), "{ask}: {height}");
     }
 }
+
+/// The tracks of a grid are those of its layout; other values as written.
+#[test]
+fn grids_as_computed_styles() {
+    let page = load(
+        "<style>#g{display:grid;width:300px;grid-template-columns:[a] 50px 1fr;grid-template-areas:'x y';grid-auto-flow:dense}
+         #n{grid-template-columns:[a] 50px 1fr}</style><div id=g><p id=c style='height:20px;margin:0;grid-row:1 / span 2'></div><div id=n></div>
+         <p id=out><script>const s = (n, p) => getComputedStyle(n)[p];
+         const t = [s(g, 'gridTemplateColumns'), s(g, 'gridTemplateAreas'), s(g, 'gridAutoFlow'), s(c, 'gridRow'), s(n, 'gridTemplateColumns')];
+         g.style.width = '150px'; t.push(s(g, 'gridTemplateColumns')); out.textContent = t.join('|')</script>",
+        vec![],
+    );
+    let want = "[a] 50px 250px|\"x y\"|dense|1 / span 2|[a] 50px 1fr|[a] 50px 100px";
+    assert_eq!(text(&page, "out"), want);
+}

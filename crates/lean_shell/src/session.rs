@@ -25,6 +25,7 @@
 
 mod driver;
 mod edit;
+pub(crate) mod files;
 pub(crate) mod forms;
 mod frames;
 mod freeze;
@@ -54,6 +55,7 @@ use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleCon
 
 pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
+pub use files::PickedFile;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
@@ -558,6 +560,11 @@ impl Arrived {
             seat: Seat::default(),
             referrer: frame.referrer(),
         }
+    }
+
+    /// It has these policies, whatever the element says by now.
+    pub(crate) fn confine(&mut self, page: &PageSecurity) {
+        self.security = page.clone();
     }
 
     pub(crate) fn security(&self) -> &PageSecurity {
@@ -1168,10 +1175,16 @@ impl<'a> PageSession<'a> {
 
     /// For a frame in the engine of the document around it, `around`. Does not
     /// wait for anything: all comes with [`run`](Self::run) and
-    /// [`refresh`](Self::refresh).
-    pub(crate) fn open_guest(mut arrived: Arrived, fragment: Option<&str>, visible: bool, around: &Js) -> Option<PageSession<'static>> {
+    /// [`refresh`](Self::refresh). `adopts` says that the document is there
+    /// already, and complete.
+    pub(crate) fn open_guest(mut arrived: Arrived, fragment: Option<&str>, visible: bool, around: &Js, adopts: bool) -> Option<PageSession<'static>> {
         let mut s = PageSession::make(&mut arrived, fragment, None, visible, &Cancel::default())?.free();
-        s.go_live_in(Some(around));
+        if adopts {
+            // There is nothing to parse.
+            while s.advance(Duration::ZERO).is_some_and(|a| a != Advance::Done) {}
+            s.view.borrow_mut().opened = true;
+        }
+        s.go_live_in(Some(around), adopts);
         if s.no_engine {
             return None;
         }
@@ -1182,6 +1195,13 @@ impl<'a> PageSession<'a> {
         s.run(Instant::now());
         s.autofocus();
         s.refresh();
+        let (forms, files) = {
+            let frames = &s.services.borrow().frames;
+            let left = frames.desk.borrow_mut().left.remove(&frames.seat.me);
+            left.unwrap_or_default()
+        };
+        files.into_iter().for_each(|(control, files)| s.services.borrow_mut().set_files(control, files));
+        forms.into_iter().for_each(|(form, by)| s.submit(form, by));
         Some(s)
     }
 
@@ -1301,11 +1321,11 @@ impl<'a> PageSession<'a> {
 
     /// Starts a script engine around the document.
     fn go_live(&mut self) {
-        self.go_live_in(None);
+        self.go_live_in(None, false);
     }
 
     /// The same, in the engine of the document around it if there is one.
-    fn go_live_in(&mut self, around: Option<&Js>) {
+    fn go_live_in(&mut self, around: Option<&Js>, adopts: bool) {
         self.absorb_edits();
         let Some(loading) = self.loading.take() else { return };
         let document = match &mut self.engine {
@@ -1339,6 +1359,7 @@ impl<'a> PageSession<'a> {
             clock,
             host,
             around: around_js,
+            adopts,
             hooks,
         };
         let mut live = match Live::new(input) {
@@ -1362,7 +1383,9 @@ impl<'a> PageSession<'a> {
         live.js().with_document(|d| before.put_tree(d, d.root()));
         self.known.extend(before.handlers.drain());
         self.before = Some(before);
-        live.begin_document();
+        if !adopts {
+            live.begin_document();
+        }
         self.engine = Engine::Live(live);
         self.restate();
         self.update_listens();

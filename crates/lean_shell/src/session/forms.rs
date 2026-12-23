@@ -5,16 +5,15 @@
 //! `value` attribute, `checked` and `selected` say what is chosen, and the
 //! value of a `<textarea>` is its text.
 
-use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::rc::Rc;
 
 use encoding_rs::Encoding;
 use lean_dom::{atoms as a, Atom, Document, NodeId};
 use lean_net::UploadBody;
 use lean_style::Url;
 
+use super::files::{Chosen, Held, PickedFile};
 use crate::urls::encode;
 
 /// What a form sends with POST.
@@ -26,19 +25,18 @@ pub struct FormBody {
     pub bytes: Vec<u8>,
     /// Files that belong in between: before which byte each comes. They are read
     /// while they are sent.
-    pub files: Vec<(usize, PathBuf)>,
+    pub files: Vec<(usize, PickedFile)>,
 }
 
 impl FormBody {
-    /// The body with its files, as large as they are now.
+    /// The body with its files. It fails if one is not the one any more that
+    /// was chosen, also while it is sent.
     pub(crate) fn upload(&self) -> Result<UploadBody, String> {
         let mut total = self.bytes.len() as u64;
         let mut parts = Vec::with_capacity(self.files.len());
-        for (at, path) in &self.files {
-            let size = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
-            let size = size.ok_or_else(|| format!("cannot read the file {}", path.display()))?;
-            total += size;
-            parts.push((*at, path.clone(), size));
+        for (at, file) in &self.files {
+            total += file.size().map_err(|e| format!("cannot read a file: {e}"))?;
+            parts.push((*at, file.clone()));
         }
         let bytes: std::sync::Arc<[u8]> = self.bytes.as_slice().into();
         Ok(UploadBody::from_opener(Some(total), move || {
@@ -48,8 +46,8 @@ impl FormBody {
                 piece.take((to - from) as u64)
             };
             let (mut all, mut from): (Box<dyn Read + Send>, _) = (Box::new(io::empty()), 0);
-            for (at, path, size) in &parts {
-                all = Box::new(all.chain(piece(from, *at)).chain(File::open(path)?.take(*size)));
+            for (at, file) in &parts {
+                all = Box::new(all.chain(piece(from, *at)).chain(file.reader()?));
                 from = *at;
             }
             Ok(Box::new(all.chain(piece(from, bytes.len()))))
@@ -57,15 +55,22 @@ impl FormBody {
     }
 }
 
-/// The files that the user has chosen in controls.
-pub(crate) type Chosen = HashMap<NodeId, Vec<PathBuf>>;
-
 /// What one control sends under its name.
 pub(crate) struct Entry {
     name: String,
     value: String,
     /// It is a file, or none if nothing was chosen.
-    file: Option<Option<PathBuf>>,
+    file: Option<Option<Upload>>,
+}
+
+struct Upload {
+    mime: String,
+    content: Content,
+}
+
+enum Content {
+    Picked(PickedFile),
+    Made(Rc<[u8]>),
 }
 
 impl Entry {
@@ -272,10 +277,13 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chos
             continue;
         }
         if kind.as_deref() == Some("file") {
-            let chosen = files.get(&n).map_or(&[][..], Vec::as_slice);
-            for path in chosen {
-                let value = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                out.push(Entry { name: name.clone(), value, file: Some(Some(path.clone())) });
+            let chosen = files.of(n);
+            for file in chosen {
+                let (value, mime, content) = match file {
+                    Held::Picked(f) => (f.name(), known_type(&f.name()).unwrap_or_default().to_owned(), Content::Picked(f.clone())),
+                    Held::Made { name, mime, bytes } => (name.clone(), mime.clone(), Content::Made(bytes.clone())),
+                };
+                out.push(Entry { name: name.clone(), value, file: Some(Some(Upload { mime, content })) });
             }
             if chosen.is_empty() {
                 out.push(Entry { name, value: String::new(), file: Some(None) });
@@ -315,7 +323,7 @@ fn urlencoded(entries: &[Entry], encoding: &'static Encoding) -> String {
     pairs.join("&")
 }
 
-/// `multipart/form-data`. Files are only named here.
+/// `multipart/form-data`. Files that the user has chosen are only named here.
 fn multipart(entries: &[Entry], encoding: &'static Encoding) -> FormBody {
     let bytes = |text: &str| encode(text, encoding, |c| format!("&#{};", c as u32)).into_owned();
     // Whatever begins a line in what is sent, the random part does not.
@@ -325,11 +333,18 @@ fn multipart(entries: &[Entry], encoding: &'static Encoding) -> FormBody {
     for Entry { name, value, file } in entries {
         out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").as_bytes());
         out.extend(quote(name));
-        if let Some(path) = file {
+        if let Some(file) = file {
+            // Script may have named the type.
+            let mime = file.as_ref().map(|f| f.mime.as_str()).filter(|m| !m.is_empty() && m.bytes().all(|b| (b' '..=b'~').contains(&b)));
+            let mime = mime.unwrap_or("application/octet-stream");
             out.extend_from_slice(b"\"; filename=\"");
             out.extend(quote(value));
-            out.extend_from_slice(format!("\"\r\nContent-Type: {}\r\n\r\n", type_of(value)).as_bytes());
-            files.extend(path.iter().map(|p| (out.len(), p.clone())));
+            out.extend_from_slice(format!("\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+            match file.as_ref().map(|f| &f.content) {
+                Some(Content::Picked(file)) => files.push((out.len(), file.clone())),
+                Some(Content::Made(bytes)) => out.extend_from_slice(bytes),
+                None => {}
+            }
         } else {
             out.extend_from_slice(b"\"\r\n\r\n");
             out.extend(bytes(value));
@@ -341,8 +356,8 @@ fn multipart(entries: &[Entry], encoding: &'static Encoding) -> FormBody {
 }
 
 /// The type of a file, by its name.
-fn type_of(name: &str) -> &'static str {
-    match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+pub(super) fn known_type(name: &str) -> Option<&'static str> {
+    Some(match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
         Some("css") => "text/css",
         Some("csv") => "text/csv",
         Some("gif") => "image/gif",
@@ -358,8 +373,8 @@ fn type_of(name: &str) -> &'static str {
         Some("webp") => "image/webp",
         Some("xml") => "text/xml",
         Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
+        _ => return None,
+    })
 }
 
 /// Where a form goes and what it sends there. `None` if it stays, as with
@@ -474,7 +489,7 @@ mod tests {
         let form = by_id(&doc, doc.root(), "f").unwrap();
         let page = Url::parse("https://a.test/dir/page?x#y").unwrap();
         let Submission { url, body, window: tab } =
-            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, UTF_8, &Chosen::new()).unwrap();
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, UTF_8, &Chosen::default()).unwrap();
         assert_eq!(
             url.as_str(),
             "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
@@ -488,7 +503,7 @@ mod tests {
         let of = |html: &str| {
             let doc = parse(html);
             let form = by_id(&doc, doc.root(), "f").unwrap();
-            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, encoding_rs::EUC_JP, &Chosen::new())
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, encoding_rs::EUC_JP, &Chosen::default())
         };
         let sent = |html: &str| {
             let Submission { url, body, .. } = of(html).unwrap();

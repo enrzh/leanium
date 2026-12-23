@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue};
+use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
@@ -25,15 +25,16 @@ use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
-use crate::computed::computed_value;
+use crate::computed::{computed_value, tracks};
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::web_storage::{WebStorage, Whose};
 use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
+use crate::session::files::Chosen;
 use crate::session::forms::{self, Submission};
 use crate::session::Navigation;
 use crate::frames::{windows, Frames, Place};
-use crate::images::{body_of, font_job, Asset};
+use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::page::ResourceError;
 use crate::pool::{fetch_one, Wake};
@@ -216,7 +217,18 @@ pub(crate) struct Services {
     /// The pictures that they may draw.
     pub pictures: Pictures,
     /// The files that the user has chosen for its forms.
-    pub files: forms::Chosen,
+    pub files: Chosen,
+    /// What was fetched for the layout that script sees, see
+    /// [`Services::fetch_shown`].
+    pub tried: Tried,
+    /// Elements that had no picture when they were laid out.
+    without: RefCell<HashSet<NodeId>>,
+    /// Whether layout for scripts waits for all pictures and fonts, as `load`
+    /// has come, and whether it does so for fonts in any case.
+    pub is_loaded: bool,
+    pub asks_for_fonts: bool,
+    /// The version of the document that was last looked through for them.
+    looked_through: Option<u64>,
     /// The fonts that they draw with.
     pub canvas_fonts: CanvasFonts,
     /// The documents in this one.
@@ -250,6 +262,12 @@ impl Services {
         self.touched.filter(|at| at.elapsed() < crate::frames::ACTIVATION)
     }
 
+    /// Script has put these files into a control.
+    pub fn set_files(&mut self, control: NodeId, files: Vec<InputFile>) {
+        let desk = &mut *self.frames.desk.borrow_mut();
+        self.files.set(&mut desk.lent, self.page.security.origin(), control, files);
+    }
+
     /// Drops what is known about nodes that are gone, as others get their names.
     pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
         if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.files.is_empty() && self.states.memory_usage() == 0 {
@@ -257,7 +275,7 @@ impl Services {
         }
         for record in &news.records {
             if let lean_js::MutationRecord::Freed { node } = record {
-                self.files.remove(node);
+                self.files.forget(*node);
                 self.states.remove(*node);
                 self.pictures.forget(*node);
                 self.canvases.borrow_mut().forget(*node);
@@ -354,7 +372,12 @@ impl Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             pictures: Pictures::default(),
-            files: forms::Chosen::new(),
+            files: Chosen::default(),
+            tried: Tried::default(),
+            without: RefCell::default(),
+            is_loaded: false,
+            asks_for_fonts: false,
+            looked_through: None,
             canvas_fonts: CanvasFonts::default(),
             frames: Frames::default(),
             web: WebStorage::default(),
@@ -576,6 +599,13 @@ impl Services {
             self.boxes.look = look;
             self.follow_focus(doc);
         }
+        let shown = Shown {
+            pictures: &self.pictures,
+            store: self.canvases.borrow().images.clone(),
+            base: std::cell::LazyCell::new(|| self.page.security.base(doc)),
+            cx,
+            without: &self.without,
+        };
         let boxes = &mut self.boxes;
         let defined = |n: NodeId| view.is_defined(n);
         let sheets = Sheets { document: &self.sheets, scoped: &self.scoped.sheets, defined: &defined };
@@ -600,14 +630,14 @@ impl Services {
         }
         let rebuilt = match (changes, &mut boxes.layout) {
             (Some(changes), Some(layout)) => {
-                let new = layout.update(doc, styles, fonts, &NoImages, &changes) == Updated::Rebuilt;
+                let new = layout.update(doc, styles, fonts, &shown, &changes) == Updated::Rebuilt;
                 layout.rebuilt_because().filter(|_| new)
             }
             (changes, layout) => {
                 let why = if layout.is_none() { "first layout" } else { "too many changes to tell" };
                 debug_assert!(layout.is_none() || changes.is_none());
                 let size = Size { width: cx.viewport.0, height: cx.viewport.1 };
-                let mut new = lean_layout::layout_document(doc, styles, fonts, &NoImages, size);
+                let mut new = lean_layout::layout_document(doc, styles, fonts, &shown, size);
                 self.scrolls.retain(|node, at| {
                     *at = new.scroll_to(*node, *at);
                     *at != Point::new(0.0, 0.0)
@@ -629,7 +659,7 @@ impl Services {
                 fonts,
                 |styles, sizes| styles.resize_containers(doc, &cx, &self.sheets, sizes),
                 |layout, styles, changes| {
-                    layout.update(doc, styles, fonts, &NoImages, changes);
+                    layout.update(doc, styles, fonts, &shown, changes);
                 },
             );
         }
@@ -637,6 +667,79 @@ impl Services {
         boxes.index.get_mut().clear();
         boxes.layout_version = view.version;
         self.layouts += 1;
+    }
+
+    /// Whether script that asks for a layout waits for what it shows.
+    fn waits_for_shown(&self) -> bool {
+        self.pictures.loader.is_some() && (self.is_loaded || self.asks_for_fonts)
+    }
+
+    /// Fetches the web fonts and, after `load`, the pictures that the layout
+    /// depends on, and waits. A captured page has them fetched only once its
+    /// scripts are done otherwise, but these see that `load` has come, or that
+    /// `document.fonts` is ready. Returns whether something has arrived.
+    fn fetch_shown(&mut self, doc: &Document, cx: &StyleContext<'static>) -> bool {
+        let (Some(loader), Some(styles)) = (&self.pictures.loader, &self.boxes.styles) else { return false };
+        let mut opts = loader.opts.clone();
+        opts.load_images &= self.is_loaded;
+        let faces = styles.font_faces();
+        let origin = self.page.security.url().origin().ascii_serialization();
+        let is_new = |face: &lean_style::FontFace| {
+            !self.tried.faces.contains(face)
+                && !self.fonts.as_ref().is_some_and(|c| crate::fonts::is_here(c, &origin, face))
+        };
+        opts.load_fonts &= faces.iter().any(is_new)
+            && crate::fonts::needed(doc, styles, &[doc.root()]).into_iter().any(|i| is_new(&faces[i]));
+        let base = self.page.security.base(doc);
+        if opts.load_images {
+            let mut without = self.without.take();
+            if self.boxes.layout.is_none() {
+                without.extend(crate::shadow::below(doc, doc.root()).filter(|n| doc.tag(*n) == Some(lean_dom::atoms::IMG)));
+            }
+            opts.load_images = without.into_iter().any(|node| {
+                let Some(style) = styles.get(node).filter(|_| crate::shadow::is_connected(doc, node)) else { return false };
+                let is_px = |s: &lean_style::Size| matches!(s, lean_style::Size::Length(lean_style::LengthPercentage::Px(_)));
+                let l = &style.layout;
+                let lazy = doc.attr(node, lean_dom::atoms::LOADING).is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
+                if l.display == lean_style::Display::None || is_px(&l.width) && is_px(&l.height) || lazy {
+                    return false;
+                }
+                images::shown(doc, node, &base, cx).is_some_and(|(url, _)| {
+                    url.scheme() != "blob" && !self.tried.urls.contains(url.as_str()) && !self.pictures.by_url.contains_key(url.as_str())
+                })
+            });
+        }
+        if !opts.load_images && !opts.load_fonts {
+            return false;
+        }
+        opts.overall_deadline = opts.overall_deadline.min(DRAW_WAIT);
+        opts.font_deadline = opts.font_deadline.min(DRAW_WAIT);
+        let page = self.page.security.clone();
+        let loaded = images::load_images(
+            &loader.client,
+            &page,
+            doc,
+            styles,
+            self.boxes.layout.take(),
+            &base,
+            cx,
+            &opts,
+            &loader.budget,
+            &mut self.fonts,
+            &mut self.errors,
+            (self.canvases.clone(), std::mem::take(&mut self.pictures.by_url)),
+            &mut self.tried,
+        );
+        loaded.register_fonts(&origin, self.fonts.get_or_insert_with(FontContext::new));
+        self.pictures.by_url = loaded.by_url;
+        true
+    }
+
+    /// The picture of an element has arrived otherwise.
+    pub fn show_picture(&mut self, node: NodeId) {
+        if self.without.borrow_mut().remove(&node) {
+            self.boxes.layout = None;
+        }
     }
 
     /// Counts an error. Returns whether it is new.
@@ -688,28 +791,39 @@ impl ShellHost {
         Ref::map(self.services.borrow(), |s| &*s.page.security)
     }
 
-    /// Brings the styles up to date with the document, if there is time.
-    fn update_styles(&mut self, view: &DomView) {
-        self.update(view, false);
-    }
-
     fn update_layout(&mut self, view: &DomView) {
         self.update(view, true);
     }
 
+    /// Brings the styles, and the layout if asked for, up to date with the
+    /// document, if there is time.
     fn update(&mut self, view: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let (styled, laid) = services.boxes.are_of(view.version);
-        if styled && (laid || !layout) {
+        let waits = layout && services.waits_for_shown() && services.looked_through != Some(view.version);
+        if styled && (laid && !waits || !layout) {
             return;
         }
         let answer = services.boxes.styles.is_some() && (services.boxes.layout.is_some() || !layout);
         if (answer && services.layout_time >= self.layout_budget) || too_deep(view.document) {
             return;
         }
-        let t = Instant::now();
-        services.bring_up(view, &self.cx, if layout { Need::Layout } else { Need::Styles });
-        services.layout_time += t.elapsed();
+        // Waiting for the network does not count.
+        let bring_up = |services: &mut Services, need| {
+            let t = Instant::now();
+            services.bring_up(view, &self.cx, need);
+            services.layout_time += t.elapsed();
+        };
+        if waits {
+            bring_up(services, Need::Styles);
+            services.looked_through = Some(view.version);
+            services.fetch_shown(view.document, &self.cx);
+        }
+        bring_up(services, if layout { Need::Layout } else { Need::Styles });
+        // That was the first to ask for some of the pictures.
+        if waits && !services.without.borrow().is_empty() && services.fetch_shown(view.document, &self.cx) {
+            bring_up(services, Need::Layout);
+        }
     }
 
     /// Asks the layout of the document as it is now.
@@ -751,16 +865,34 @@ impl Scrolls for Services {
     }
 }
 
-/// Pictures are fetched after scripts, so layout for a script knows only the
-/// sizes given in the markup and in style sheets.
-struct NoImages;
+/// The pictures that layout for a script knows: those that have arrived for it,
+/// see [`Services::fetch_shown`]. It notes which elements have none.
+struct Shown<'a, F> {
+    pictures: &'a Pictures,
+    store: Rc<ImageStore>,
+    base: std::cell::LazyCell<Url, F>,
+    cx: &'a StyleContext<'static>,
+    without: &'a RefCell<HashSet<NodeId>>,
+}
 
-impl lean_layout::ImageResolver for NoImages {
-    fn element_image(&self, _: &Document, _: NodeId) -> Option<lean_layout::ResolvedImage> {
-        None
+impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
+    fn element_image(&self, doc: &Document, node: NodeId) -> Option<lean_layout::ResolvedImage> {
+        self.pictures.loader.as_ref()?;
+        let (url, density) = images::shown(doc, node, &self.base, self.cx)?;
+        let known = &self.pictures.by_url;
+        let image = known.get(url.as_str()).or_else(|| known.get(&canvas::key(url.as_str(), true)));
+        if image.is_none() {
+            self.without.borrow_mut().insert(node);
+        }
+        image.map(|i| crate::render::resolved(i, density))
     }
-    fn url_image(&self, _: &str) -> Option<lean_layout::ResolvedImage> {
-        None
+
+    fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
+        self.pictures.by_url.get(url).map(|i| crate::render::resolved(i, 1.0))
+    }
+
+    fn intrinsic_size(&self, id: lean_paint::ImageId) -> Option<lean_paint::IntrinsicSize> {
+        self.store.intrinsic_size(id)
     }
 }
 
@@ -1109,7 +1241,15 @@ impl JsHost for ShellHost {
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
-        self.update_styles(view);
+        let tracks = tracks(property);
+        self.update(view, tracks.is_some());
+        if let Some(rows) = tracks {
+            let services = self.services.borrow();
+            let value = services.boxes.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut services.boxes.index.borrow_mut()));
+            if value.is_some() {
+                return value;
+            }
+        }
         let border_box = if matches!(property, "width" | "height") {
             self.ask(view, |p| p.size(node))
         } else {
@@ -1125,6 +1265,12 @@ impl JsHost for ShellHost {
         Some(crate::databases::of(profile, &security.origin().to_string(), &security.cache_site()))
     }
 
+    fn empty_frame_inserted(&mut self, _: &DomView, element: NodeId) -> bool {
+        let frames = &mut self.services.borrow_mut().frames;
+        frames.stale = true;
+        frames.tell_empty(element)
+    }
+
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
         // Those of the shell show up with the next look at the document.
         self.services.borrow_mut().frames.stale = true;
@@ -1137,6 +1283,20 @@ impl JsHost for ShellHost {
             desk.borrow_mut().open(&self.services);
             blank(Some(origin()), desk, Whom::Within(me, element))
         })
+    }
+
+    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        self.services.borrow().files.told(input)
+    }
+
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        let services = &*self.services.borrow();
+        let desk = services.frames.desk.borrow();
+        desk.lent.read(services.page.security.origin(), id, start, into)
+    }
+
+    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.services.borrow_mut().set_files(input, files);
     }
 
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
