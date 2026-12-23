@@ -855,7 +855,13 @@ impl Engine<'_> {
         loop {
             let (a, z) = fl.floats.space(y, mh.max(1.0));
             (l, r) = (cx.max(a), (cx + cw).min(z));
-            if mw <= r - l + 0.01 || (l <= cx && r >= cx + cw) {
+            // Without a float before it, it may stick out of the block, but
+            // not into one that is on the other side.
+            let out = match st.layout.float != Float::Right {
+                true => a == f32::NEG_INFINITY && cx + mw <= z + 0.01,
+                false => z == f32::INFINITY && cx + cw - mw >= a - 0.01,
+            };
+            if mw <= r - l + 0.01 || out || (a, z) == (f32::NEG_INFINITY, f32::INFINITY) {
                 break;
             }
             match fl.floats.below(y) {

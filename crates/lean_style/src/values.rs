@@ -389,6 +389,14 @@ impl Display {
         }
     }
 
+    pub(crate) fn is_in_line(self) -> bool {
+        use Display::*;
+        matches!(
+            self,
+            Inline | InlineBlock | InlineFlex | InlineGrid | InlineGridLanes | InlineTable
+        )
+    }
+
     pub(crate) fn blockifies_children(self) -> bool {
         use Display::*;
         matches!(

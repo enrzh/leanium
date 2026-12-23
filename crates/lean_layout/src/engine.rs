@@ -965,7 +965,10 @@ impl<'a> Engine<'a> {
                     // It fills the room there is, and asks for none.
                     (None, None, Some(_)) => match basis {
                         Some(_) if room < 1e6 => room,
-                        b => b.map_or(0.0, |b| (b - e.x()).max(0.0)),
+                        Some(b) => (b - e.x()).max(0.0),
+                        // As if there was no ratio, if it wants a part.
+                        None if matches!(&l.width, Dim::Length(v) if v.has_percent()) => 300.0,
+                        None => 0.0,
                     },
                     _ => 300.0,
                 };

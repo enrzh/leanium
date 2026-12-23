@@ -1460,7 +1460,13 @@ impl<'a> Engine<'a> {
                     false => None,
                 };
                 if self.t.b(id).kind == Kind::Replaced {
-                    self.ignore = u8::from(!own);
+                    let across = input.axis == RequestedAxis::Horizontal;
+                    self.ignore = u8::from(!own && across);
+                    // Without a natural size it is as wide as its container.
+                    let avail = match input.available_space.width {
+                        AvailableSpace::Definite(_) => avail,
+                        _ => basis.map_or(avail, |b| (b - m[1] - m[3]).max(0.0)),
+                    };
                     let (rw, rh) = self.replaced_size(id, basis, cb.h, avail);
                     match known.height {
                         // The natural ratio carries over a given height.

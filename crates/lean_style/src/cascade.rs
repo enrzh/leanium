@@ -637,8 +637,12 @@ fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
         Display::Inline if s.text.writing_mode != parent.text.writing_mode => Display::InlineBlock,
         d => d,
     };
+    let from_line = out_of_flow && l.display.is_in_line();
     if display != l.display {
         s.set(&Value::Display(display));
+    }
+    if from_line {
+        s.set(&Value::FromLine(true));
     }
     // `visible` and `clip` cannot be combined with a scrolling axis.
     let (x, y) = (s.layout.overflow_x, s.layout.overflow_y);

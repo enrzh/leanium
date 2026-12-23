@@ -314,6 +314,9 @@ longhands! {
         "-lean-quirky-margins" quirky_margins: u16 = 0, QuirkyMargins, p::ua_number;
         /// For `display: contents`: its children are flex or grid items.
         "-lean-holds-items" holds_items: bool = false, HoldsItems, internal;
+        /// An absolutely positioned box that would be in a line if it was not
+        /// taken out of the flow.
+        "-lean-from-line" from_line: bool = false, FromLine, internal;
         /// The element is in the top layer, or this is its `::backdrop`; what
         /// `overlay: auto` stands for in CSS. Only the built-in sheet sets it.
         "-lean-overlay" overlay: bool = false, Overlay, p::ua_flag;

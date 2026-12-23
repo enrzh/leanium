@@ -2452,3 +2452,29 @@ fn natural_sizes_of_svg() {
         [160.0, 40.0]
     );
 }
+
+/// Blocks that are taken out of a line would have been below it, floats only
+/// stick out of their block where nothing is in the way.
+#[test]
+fn blocks_out_of_lines_and_wide_floats() {
+    let page = |body: &str| page(&format!("<style>body{{margin:0}}</style>{body}"));
+    let out = |tag: &str| {
+        page(&format!(
+            "<div style='width:200px;font:10px/20px serif'>ab\
+             <{tag} id=x style='position:absolute;width:5px;height:5px'></{tag}></div>"
+        ))
+    };
+    out("div").at("x", [0.0, 20.0, 5.0, 5.0]);
+    let r = out("span").rect("x");
+    assert!(r.x > 0.0 && r.y == 0.0, "{r:?}");
+    for side in ["left", "right"] {
+        let p = page(&format!(
+            "<div style='display:flow-root;width:500px'>\
+             <div style='float:{side};width:50px;height:30px'></div>\
+             <div style='margin-{side}:100px'>\
+             <div id=x style='float:left;width:475px;height:10px'></div></div></div>"
+        ));
+        let left = if side == "left" { 100.0 } else { 0.0 };
+        p.at("x", [left, 30.0, 475.0, 10.0]);
+    }
+}

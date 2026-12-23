@@ -231,6 +231,7 @@ enum End {
 struct Lines {
     id: u32,
     px: f32,
+    cx: f32,
     cw: f32,
     top: f32,
     root: Open,
@@ -1069,6 +1070,7 @@ impl Engine<'_> {
         let mut cx_lines = Lines {
             id,
             px,
+            cx,
             cw,
             top: fl.top(),
             root: Open {
@@ -1699,7 +1701,13 @@ impl Engine<'_> {
             // Only empty inline boxes are left.
             for e in s.entries.iter().filter(|e| e.fresh || e.part == Part::Abs) {
                 let b = self.t.m(e.id);
-                let x = if s.rtl { r } else { l };
+                let block = e.part == Part::Abs && !self.styles[b.style as usize].layout.from_line;
+                let x = match (s.rtl, block) {
+                    (true, false) => r,
+                    (false, false) => l,
+                    (true, true) => cx.cx + cx.cw,
+                    (false, true) => cx.cx,
+                };
                 (b.x, b.y) = (x - cx.px, fl.y - cx.top);
                 if e.part == Part::Box {
                     (b.w, b.h) = (0.0, 0.0);
@@ -1793,7 +1801,10 @@ impl Engine<'_> {
                 hyphen: false,
             });
         }
+        // Whether there is something on the line before a box.
+        let mut begun = false;
         for e in &s.entries {
+            begun |= matches!(e.part, Part::Text | Part::Atom);
             let x = x0 + e.x + e.dx - cx.px;
             let mut y = group_y(e.group, &s.groups) + e.y;
             if flips {
@@ -1837,8 +1848,16 @@ impl Engine<'_> {
                     self.place_box(e, x, y, cx.cw, &mut s.frags);
                 }
                 Part::Abs => {
+                    // A block would be on a line of its own.
+                    let block = !self.st(e.id).layout.from_line;
+                    let x = match (block, s.rtl) {
+                        (false, _) => x,
+                        (true, true) => cx.cx + cx.cw - cx.px,
+                        (true, false) => cx.cx - cx.px,
+                    };
+                    let below = if block && begun { height } else { 0.0 };
                     let b = self.t.m(e.id);
-                    (b.x, b.y) = (x, fl.y - cx.top);
+                    (b.x, b.y) = (x, fl.y + below - cx.top);
                 }
                 Part::Space | Part::Edge | Part::Skip => {}
             }
