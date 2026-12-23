@@ -922,6 +922,13 @@ const BARS: &str = "<style>div{overflow:scroll} [style*=float]{overflow:auto;scr
     li{overflow:hidden scroll;scrollbar-width:thin} [style*=flex]{overflow:hidden;scrollbar-gutter:stable both-edges}\
     </style>";
 
+/// Boxes in areas of a grid, and where they would be without insets.
+const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1fr [a] 2fr 30px;gap:3px;\
+    justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
+    ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
+    li+li{position:absolute;grid-column:2;align-self:center;inset:auto 0} span{position:absolute;grid-row:2/3}\
+    [style*=flex]{justify-content:space-between;align-items:center;position:relative}</style>";
+
 fn room(html: &str) -> f32 {
     if html.contains(BARS) {
         14.5
@@ -1010,8 +1017,10 @@ fn random_updates(interrupted: bool) {
             };
             let raises = seed % 4 == 2 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let bars = seed % 4 == 0 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
+            let grids = seed % 9 == 4 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let mut live = Live::new(&format!(
-                "{doctype}{sheet}{counters}{}{}{}<body>{html}",
+                "{doctype}{sheet}{counters}{}{}{}{}<body>{html}",
+                if grids { GRIDS } else { "" },
                 sized(seed),
                 if raises { BACKDROPS } else { "" },
                 if bars { BARS } else { "" }

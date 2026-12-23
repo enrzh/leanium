@@ -1,11 +1,13 @@
 //! Absolutely positioned boxes (CSS 2.2 sections 10.3.7 and 10.6.4).
 
-use lean_style::{Align, Direction, FlexDirection, LengthOrAuto, Position, Size as Dim};
+use lean_style::{
+    Align, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto, Position, Size as Dim,
+};
 
 use lean_paint::{Affine, Rect};
 
 use crate::boxes::*;
-use crate::engine::{Cb, Engine};
+use crate::engine::{finite, Cb, Engine};
 use crate::finish::page_transform;
 use crate::turn::{around_middle, is_inner};
 
@@ -16,6 +18,31 @@ pub struct Area {
     y: f32,
     w: f32,
     h: f32,
+    /// Its lines begin on the right.
+    rtl: bool,
+    /// The grid container it belongs to, or [`NONE`].
+    grid: u32,
+    /// The box is a child of that grid.
+    child: bool,
+}
+
+/// How far to the right or down a box goes in the free room: 0 is the start
+/// of it, 1 the end. The other arguments are the same for `start`,
+/// `flex-start` and `self-start`; `left` and `right` have a meaning only along
+/// horizontal axes.
+fn share(a: Align, start: f32, flex: f32, own: f32, across: bool) -> f32 {
+    match a {
+        Align::Center | Align::SpaceAround | Align::SpaceEvenly => 0.5,
+        Align::Start | Align::Baseline => start,
+        Align::End | Align::LastBaseline => 1.0 - start,
+        Align::FlexEnd => 1.0 - flex,
+        Align::SelfStart => own,
+        Align::SelfEnd => 1.0 - own,
+        Align::Left if across => 0.0,
+        Align::Right if across => 1.0,
+        Align::Left | Align::Right => start,
+        _ => flex,
+    }
 }
 
 impl Engine<'_> {
@@ -32,7 +59,8 @@ impl Engine<'_> {
             if parent == NONE {
                 continue;
             }
-            let area = self.containing_area(id);
+            let mut area = self.containing_area(id);
+            self.grid_area(id, &mut area);
             self.place_absolute(id, &area);
             if self.stopped {
                 // Back to where it was before.
@@ -57,8 +85,19 @@ impl Engine<'_> {
             }
             c = self.t.b(c).parent;
         }
+        let rtl = c != NONE && self.st(c).text.direction == Direction::Rtl;
+        let grid = match c != NONE && self.t.b(c).kind == Kind::Grid {
+            true => c,
+            false => NONE,
+        };
+        let child = grid != NONE && self.t.b(id).parent == grid;
         if self.t.turns {
-            return self.turned_area(frame, c);
+            return Area {
+                rtl,
+                grid,
+                child,
+                ..self.turned_area(frame, c)
+            };
         }
         if c == NONE {
             let (x, y) = self.t.offset_to(frame, NONE);
@@ -67,6 +106,9 @@ impl Engine<'_> {
                 y: -y,
                 w: self.viewport.width,
                 h: self.viewport.height,
+                rtl,
+                grid,
+                child,
             };
         }
         let b = self.t.b(c);
@@ -77,6 +119,9 @@ impl Engine<'_> {
                 y: b.y - y,
                 w: b.w,
                 h: b.h,
+                rtl,
+                grid,
+                child,
             };
         }
         let (x, y) = self.t.offset_to(frame, c);
@@ -86,7 +131,45 @@ impl Engine<'_> {
             y: e[0] - y,
             w: (b.w - e[1] - e[3]).max(0.0),
             h: (b.h - e[0] - e[2]).max(0.0),
+            rtl,
+            grid,
+            child,
         }
+    }
+
+    /// In a grid container the containing block is the area that the
+    /// placement of the box stands for (CSS Grid 2 section 9.1).
+    fn grid_area(&self, id: u32, area: &mut Area) {
+        let r = &self.st(id).rare;
+        let lines = [
+            &r.grid_row_start,
+            &r.grid_row_end,
+            &r.grid_column_start,
+            &r.grid_column_end,
+        ];
+        if area.grid == NONE || lines.iter().all(|l| **l == GridLine::Auto) {
+            return;
+        }
+        let Some(tracks) = self.t.grids.get(&area.grid) else {
+            return;
+        };
+        let [top, bottom, left, right] = lines.map(crate::flex::placement);
+        let direction = match self.st(area.grid).text.direction {
+            Direction::Ltr => taffy::Direction::Ltr,
+            Direction::Rtl => taffy::Direction::Rtl,
+        };
+        let around = taffy::Rect {
+            left: area.x,
+            right: area.x + area.w,
+            top: area.y,
+            bottom: area.y + area.h,
+        };
+        let line = |start, end| taffy::Line { start, end };
+        let (rows, columns) = (line(top, bottom), line(left, right));
+        let a = tracks.resolve_absolute_grid_area(rows, columns, direction, around);
+        (area.x, area.y) = (finite(a.left), finite(a.top));
+        area.w = finite(a.right - a.left).max(0.0);
+        area.h = finite(a.bottom - a.top).max(0.0);
     }
 
     /// The containing block `c` as it is among the lines in `frame`.
@@ -127,6 +210,9 @@ impl Engine<'_> {
             y: r.y,
             w: r.width,
             h: r.height,
+            rtl: false,
+            grid: NONE,
+            child: false,
         }
     }
 
@@ -142,6 +228,7 @@ impl Engine<'_> {
         let overlay = st.layout.overlay && b.parent == 0;
         let (static_x, static_y) = match overlay {
             true => (0.0, 0.0),
+            false if area.child => (0.0, 0.0),
             false => (b.x - area.x, b.y - area.y),
         };
         let cb = Cb {
@@ -151,9 +238,17 @@ impl Engine<'_> {
         let own_size =
             matches!(b.kind, Kind::Replaced | Kind::Control | Kind::Table) || b.has(BUTTON);
 
+        // Between two insets it is aligned if it does not fill the room.
+        let own_rtl = f32::from(st.text.direction == Direction::Rtl);
+        let from = f32::from(area.rtl);
+        let given = |a: Align| !matches!(a, Align::Auto | Align::Normal | Align::Stretch);
+        let (jself, aself) = (st.rare.justify_self, st.rare.align_self);
+        let between_x = given(jself).then(|| share(jself, from, from, own_rtl, true));
+        let between_y = given(aself).then(|| share(aself, 0.0, 0.0, 0.0, false));
+
         let auto_h = st.layout.height == Dim::Auto;
         let mut fixed = match (t, bottom) {
-            (Some(t), Some(q)) if auto_h && !own_size => {
+            (Some(t), Some(q)) if auto_h && !own_size && between_y.is_none() => {
                 let h = (area.h - t - q - m[0] - m[2]).max(0.0);
                 let (_, min, max) = self.heights(id, Some(area.h), &e);
                 Some(h.min(max).max(min))
@@ -174,7 +269,9 @@ impl Engine<'_> {
 
         let w = match (l, r) {
             _ if by_ratio.is_some() => by_ratio.unwrap_or(0.0),
-            (Some(l), Some(r)) if st.layout.width == Dim::Auto && !own_size => {
+            (Some(l), Some(r))
+                if st.layout.width == Dim::Auto && !own_size && between_x.is_none() =>
+            {
                 let w = area.w - l - r - m[1] - m[3];
                 self.clamp_width(id, w.max(0.0), Some(area.w), w, &e)
             }
@@ -203,7 +300,7 @@ impl Engine<'_> {
 
         let (jx, jy) = match overlay {
             true => (None, None),
-            false => self.static_alignment(id),
+            false => self.static_alignment(id, area),
         };
         let g = st.margin();
         let x = match (l, r) {
@@ -211,9 +308,11 @@ impl Engine<'_> {
                 let slack = area.w - l - r - w - m[1] - m[3];
                 l + m[3]
                     + match (auto(g.left), auto(g.right)) {
-                        (true, true) => (slack / 2.0).max(0.0),
+                        (true, true) if slack < 0.0 => slack * from,
+                        (true, true) => slack / 2.0,
                         (true, false) => slack,
-                        _ => 0.0,
+                        (false, true) => 0.0,
+                        _ => slack * between_x.unwrap_or(from),
                     }
             }
             (Some(l), None) => l + m[3],
@@ -227,7 +326,8 @@ impl Engine<'_> {
                     + match (auto(g.top), auto(g.bottom)) {
                         (true, true) => slack / 2.0,
                         (true, false) => slack,
-                        _ => 0.0,
+                        (false, true) => 0.0,
+                        _ => slack * between_y.unwrap_or(0.0),
                     }
             }
             (Some(t), None) => t + m[0],
@@ -239,36 +339,53 @@ impl Engine<'_> {
     }
 
     /// In a flex or grid container the static position follows the alignment
-    /// properties: a factor for the free space, and the container's size.
+    /// properties, as if the box were the only item: a factor for the free
+    /// space, and the size of the area.
     #[allow(clippy::type_complexity)]
-    fn static_alignment(&self, id: u32) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    fn static_alignment(&self, id: u32, area: &Area) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
         let p = self.t.frame_of(id);
         let b = self.t.b(p);
+        let start = f32::from(self.st(p).text.direction == Direction::Rtl);
         if !matches!(b.kind, Kind::Flex | Kind::Grid) {
             // It ends there where lines begin on the right.
-            let rtl = self.st(p).text.direction == Direction::Rtl;
-            return (rtl.then_some((1.0, 0.0)), None);
+            return ((start > 0.0).then_some((1.0, 0.0)), None);
         }
         let e = self.edges(p, 0.0);
-        let (w, h) = (b.w - e.x(), b.h - e.y());
-        let factor = |a: Align| match a {
-            Align::Center | Align::SpaceAround | Align::SpaceEvenly => 0.5,
-            Align::End | Align::FlexEnd | Align::SelfEnd | Align::Right => 1.0,
-            _ => 0.0,
+        let (w, h) = match area.child {
+            true => (area.w, area.h),
+            false => (b.w - e.x(), b.h - e.y()),
         };
+        let own_start = f32::from(self.st(id).text.direction == Direction::Rtl);
         let (c, own) = (&self.st(p).rare, &self.st(id).rare);
         let or = |a: Align, b: Align| if a == Align::Auto { b } else { a };
-        let cross = factor(or(own.align_self, c.align_items));
+        let cross = or(own.align_self, c.align_items);
         if b.kind == Kind::Grid {
-            let main = factor(or(own.justify_self, c.justify_items));
-            return (Some((main, w)), Some((cross, h)));
+            let main = or(own.justify_self, c.justify_items);
+            return (
+                Some((share(main, start, start, own_start, true), w)),
+                Some((share(cross, 0.0, 0.0, 0.0, false), h)),
+            );
         }
-        let main = factor(c.justify_content);
+        let main = c.justify_content;
+        let turn = |v: f32, turned: bool| if turned { 1.0 - v } else { v };
+        let back = c.flex_wrap == FlexWrap::WrapReverse;
+        let row = |reverse| {
+            (
+                Some((share(main, start, turn(start, reverse), start, true), w)),
+                Some((share(cross, 0.0, turn(0.0, back), 0.0, false), h)),
+            )
+        };
+        let column = |reverse| {
+            (
+                Some((share(cross, start, turn(start, back), own_start, true), w)),
+                Some((share(main, 0.0, turn(0.0, reverse), 0.0, false), h)),
+            )
+        };
         match c.flex_direction {
-            FlexDirection::Row => (Some((main, w)), Some((cross, h))),
-            FlexDirection::RowReverse => (Some((1.0 - main, w)), Some((cross, h))),
-            FlexDirection::Column => (Some((cross, w)), Some((main, h))),
-            FlexDirection::ColumnReverse => (Some((cross, w)), Some((1.0 - main, h))),
+            FlexDirection::Row => row(false),
+            FlexDirection::RowReverse => row(true),
+            FlexDirection::Column => column(false),
+            FlexDirection::ColumnReverse => column(true),
         }
     }
 }

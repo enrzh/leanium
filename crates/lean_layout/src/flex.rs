@@ -158,6 +158,8 @@ impl Items {
 /// container, node `i + 1` is item `i`.
 struct Container<'e, 'a> {
     engine: &'e mut Engine<'a>,
+    /// The box of the container.
+    id: u32,
     style: Style,
     items: Items,
 }
@@ -257,6 +259,15 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
         = &'a Style
     where
         Self: 'a;
+    fn set_detailed_grid_info(&mut self, _: NodeId, mut info: Tracks) {
+        if !self.engine.dry {
+            info.items = Vec::new();
+            info.rows.positions.shrink_to_fit();
+            info.columns.positions.shrink_to_fit();
+            self.engine.t.grids.insert(self.id, Rc::new(info));
+        }
+    }
+
     fn get_grid_container_style(&self, id: NodeId) -> &Style {
         self.style_of(id)
     }
@@ -418,7 +429,7 @@ fn template(
     (tracks, names)
 }
 
-fn placement(l: &GridLine) -> GridPlacement<Name> {
+pub fn placement(l: &GridLine) -> GridPlacement<Name> {
     let line = |n: i32| n.clamp(-MAX_LINE, MAX_LINE) as i16;
     let span = |n: u32| n.clamp(1, MAX_LINE as u32) as u16;
     match l {
@@ -753,7 +764,7 @@ impl<'a> Engine<'a> {
             },
         };
         let dry = std::mem::replace(&mut self.dry, !full);
-        let out = self.run_taffy(style, items, grid, input);
+        let out = self.run_taffy(id, style, items, grid, input);
         self.dry = dry;
         if full {
             let cb = Cb { w: cw, h: ch };
@@ -771,6 +782,7 @@ impl<'a> Engine<'a> {
 
     fn run_taffy(
         &mut self,
+        id: u32,
         style: Style,
         items: Items,
         grid: bool,
@@ -779,6 +791,7 @@ impl<'a> Engine<'a> {
         self.probing += 1;
         let mut c = Container {
             engine: self,
+            id,
             style,
             items,
         };
@@ -886,7 +899,7 @@ impl<'a> Engine<'a> {
                     },
                     ..LayoutInput::HIDDEN
                 };
-                self.run_taffy(style.clone(), items.clone(), true, input)
+                self.run_taffy(id, style.clone(), items.clone(), true, input)
                     .size
                     .width
             };

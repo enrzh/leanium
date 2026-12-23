@@ -1,5 +1,8 @@
 //! The box tree: one arena of small records addressed by `u32`.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use lean_dom::NodeId;
 use lean_paint::ImageId;
 use lean_sys::{PageString, PageVec};
@@ -340,6 +343,14 @@ pub struct Chunk {
     pub bottom: f32,
 }
 
+/// Where the tracks of a grid are, and the names of its lines.
+pub type Tracks = taffy::DetailedGridInfo<Rc<str>>;
+
+fn track_bytes(t: &Tracks) -> usize {
+    let lines = t.rows.positions.capacity() + t.columns.positions.capacity();
+    size_of::<Tracks>() + 32 + lines * 8
+}
+
 /// Everything layout produces, in flat vectors of plain records. The long ones
 /// own their pages, so that dropping a page gives its memory back.
 #[derive(Clone, Default)]
@@ -388,6 +399,8 @@ pub struct Tree {
     pub bars: f32,
     /// The top layer, topmost last.
     pub tops: Vec<Top>,
+    /// The tracks of grid containers, by box.
+    pub grids: HashMap<u32, Rc<Tracks>>,
 }
 
 /// Appends and returns the position.
@@ -512,6 +525,7 @@ impl Tree {
             + bytes(&self.loose)
             + self.skips.memory()
             + self.tops.capacity() * size_of::<Top>()
+            + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
     }
 
     pub fn shrink(&mut self) {

@@ -2406,6 +2406,9 @@ impl<'a> Update<'a> {
             let b = self.r.tree.m(id);
             b.extra |= DEAD;
             let b = *b;
+            if b.kind == Kind::Grid {
+                self.r.tree.grids.remove(&id);
+            }
             out |= b.has(ABS);
             if b.has(INLINE_KIDS) {
                 if let Some(i) = self.r.tree.ifcs.get_mut(b.aux as usize) {

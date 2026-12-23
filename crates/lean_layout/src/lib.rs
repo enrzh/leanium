@@ -35,6 +35,8 @@ mod engine;
 mod finish;
 mod flex;
 mod flow;
+#[cfg(test)]
+mod grid_tests;
 mod hit;
 #[cfg(test)]
 mod hit_tests;

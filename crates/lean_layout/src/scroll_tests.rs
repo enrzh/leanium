@@ -7,12 +7,12 @@ use lean_style::StyleContext;
 use crate::tests::{fonts, Pictures};
 use crate::*;
 
-struct Page {
+pub struct Page {
     doc: Document,
     out: LayoutResult,
 }
 
-fn page(html: &str, bars: f32) -> Page {
+pub fn page(html: &str, bars: f32) -> Page {
     let head = "<!DOCTYPE html><style>body{margin:0}</style>";
     let doc = lean_dom::parse_html(format!("{head}{html}").as_bytes(), None);
     let mut cx = StyleContext::new(800.0, 600.0);
@@ -41,7 +41,7 @@ impl Page {
         self.out.snap(None, p(from), p(to)).y
     }
 
-    fn at(&self, id: &str) -> [f32; 4] {
+    pub fn at(&self, id: &str) -> [f32; 4] {
         let r = self.out.node_rect(self.find(id)).unwrap();
         [r.x, r.y, r.width, r.height]
     }
