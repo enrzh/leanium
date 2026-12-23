@@ -76,10 +76,37 @@
     slots = [];
     return taken;
   };
-  apply(listen, window, [probe, (e) => {
-    slots.push(e.target);
-    e.stopImmediatePropagation();
-  }, true]);
+  // Closed shadow roots by host: from outside no path leads into them.
+  const closed = new WeakMap();
+  const path = window.Event.prototype.composedPath;
+  const pointed = (e) => {
+    const node = apply(path, e, [])[0];
+    if (e.currentTarget === window) slots.push(node);
+    else slots[slots.length - 1] = node;
+    if (!closed.has(node)) e.stopImmediatePropagation();
+  };
+  apply(listen, window, [probe, pointed, true]);
+  const attach = window.Element.prototype.attachShadow;
+  method(window.Element.prototype, 'attachShadow', function attachShadow(init) {
+    const root = apply(attach, this, [init]);
+    if (root.mode === 'closed') {
+      closed.set(this, root);
+      apply(listen, root, [probe, pointed, true]);
+    }
+    return root;
+  });
+  // What a listener at `current` may see of a node: it, or the host around it.
+  const rootOf = window.Node.prototype.getRootNode;
+  const seenFrom = (node, current) => {
+    const isShadow = (r) => r instanceof window.ShadowRoot;
+    let root = apply(rootOf, node, []);
+    if (!isShadow(root)) return node;
+    const roots = [document];
+    let at = current instanceof window.Node ? apply(rootOf, current, []) : document;
+    for (; isShadow(at); at = apply(rootOf, at.host, [])) roots.push(at);
+    for (; isShadow(root) && !roots.includes(root); root = apply(rootOf, node, [])) node = root.host;
+    return node;
+  };
   // The browser can only dispatch plain events. The first listener of all turns
   // one into the event it stands for.
   let next = null;
@@ -89,18 +116,37 @@
     next = null;
     setPrototypeOf(e, window[kind].prototype);
     for (const key of keys(fields)) defineProperty(e, key, { value: fields[key], enumerable: true, configurable: true });
+    const other = fields.relatedTarget;
+    if (other) defineProperty(e, 'relatedTarget', { get() { return seenFrom(other, this.currentTarget); } });
   };
   for (const type of ('pointerover pointerout pointerenter pointerleave pointermove pointerdown pointerup '
     + 'mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu '
     + 'wheel keydown keypress keyup beforeinput input copy cut paste toggle').split(' ')) {
     apply(listen, window, [type, dress, true]);
   }
+  // The element with the focus, also in shadow trees.
+  const inside = (e) => {
+    for (let next = e; next; next = (closed.get(e) ?? e.shadowRoot)?.activeElement) e = next;
+    return e;
+  };
+  let focused = null;
+  const focus = (e) => { focused = e; post('focus'); tell(e); };
   apply(listen, window, ['focus', (e) => {
-    if (e.isTrusted && e.target !== window && e.target !== document) { post('focus'); tell(e.target); }
+    if (e.isTrusted && e.target !== window && e.target !== document) focus(inside(e.target));
   }, true]);
   apply(listen, window, ['blur', (e) => {
-    if (e.isTrusted && e.target !== window && e.target !== document) post('blur');
+    if (e.isTrusted && e.target !== window && e.target !== document) { focused = null; post('blur'); }
   }, true]);
+  // If the focus moves within a shadow tree, nobody outside gets the event.
+  for (const type of ['HTMLElement', 'SVGElement']) {
+    const p = window[type].prototype;
+    const old = p.focus;
+    method(p, 'focus', function (options) {
+      apply(old, this, [options]);
+      const now = inside(document.activeElement);
+      if (now && now !== focused && now !== document.body) focus(now);
+    });
+  }
 
   // Clicks made by script follow links and submit forms too.
   const activate = (element) => { post('activate'); tell(element); };
@@ -128,7 +174,7 @@
       end = Math.min(end >>> 0, max);
       start = Math.min(start >>> 0, end);
       apply(range, this, [start, end, direction]);
-      if (document.activeElement === this) post('select', start, end);
+      if (inside(document.activeElement) === this) post('select', start, end);
     });
     method(p, 'select', function select() { this.setSelectionRange(0, this.value.length); });
     method(p, 'setRangeText', function setRangeText(text, start = this.selectionStart, end = this.selectionEnd) {
@@ -301,7 +347,7 @@
   // ----- what the browser calls -----
 
   const editable = () => {
-    const e = document.activeElement;
+    const e = inside(document.activeElement);
     return e && /^(input|textarea)$/.test(e.localName) ? e : null;
   };
   const api = {
@@ -321,7 +367,7 @@
       next = { type, kind, fields };
     },
     focus() { take()[0]?.focus(); },
-    blur() { document.activeElement?.blur?.(); },
+    blur() { inside(document.activeElement)?.blur?.(); },
     submit() {
       const [form, by] = take();
       form?.requestSubmit(by ?? null);

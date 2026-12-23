@@ -16,19 +16,19 @@ use lean_js::{
 use lean_layout::{LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::FontContext;
-use lean_style::{MediaQueryList, SheetSet, StyleContext, StyleMap};
+use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap};
 
 use crate::clock::Clock;
 use crate::codestore::SiteCode;
 use crate::computed::computed_value;
-use crate::css::{sheet_signature, sheets_from_cache, CssCache};
+use crate::css::{sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::incremental::Look;
 use crate::page::ResourceError;
 use crate::pool::Wake;
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
-use crate::shadow::SHADOW_RENDERING;
+use crate::shadow::{Scoped, Sheets};
 
 /// A page is not finished while it waits for the answer to a request, but no
 /// longer than this for one made by `fetch` or `XMLHttpRequest`: some are
@@ -130,8 +130,14 @@ pub(crate) struct Services {
     pub sheets: SheetSet,
     /// What `sheets` was made from, see [`Services::refresh_sheets`].
     pub signature: u64,
+    /// What it was parsed from.
+    parsed: SheetCache,
     /// Whether everything that `sheets` need was there.
     complete: bool,
+    /// The sheets of shadow trees, see [`Services::follow_scopes`], and
+    /// whether everything that they need was there.
+    pub scoped: Scoped,
+    scopes_complete: bool,
     /// What a page that is only captured looks like, without pictures. A page
     /// that stays open has a view of its own.
     pub boxes: Boxes,
@@ -147,8 +153,8 @@ pub(crate) struct Services {
     pub guessed: HashSet<String>,
     /// Counts style sheets that have arrived for elements of the document.
     pub arrivals: u64,
-    /// See [`Services::note_adopted`].
-    adopted: u64,
+    /// Those of them that `scoped` knows.
+    scoped_arrivals: u64,
     /// The parser, while the document is not complete.
     pub feed: Option<Box<Feed>>,
     /// Sub-resources that failed.
@@ -192,14 +198,17 @@ impl Services {
             page,
             sheets: SheetSet::default(),
             signature: 0,
+            parsed: SheetCache::default(),
             complete: true,
+            scoped: Scoped::default(),
+            scopes_complete: true,
             boxes: Boxes::default(),
             rebuilt: BTreeMap::new(),
             css: CssCache::new(),
             packed: Vec::new(),
             guessed: HashSet::new(),
             arrivals: 0,
-            adopted: 0,
+            scoped_arrivals: 0,
             feed: None,
             errors: Vec::new(),
             failure: None,
@@ -221,17 +230,56 @@ impl Services {
         }
     }
 
-    /// Collects the style sheets again if the document has others now, or if
-    /// one has arrived. Returns whether they changed.
+    /// Collects the style sheets of the document again if it has others now, or
+    /// if one has arrived or others apply. Returns whether that was so.
     pub fn refresh_sheets(&mut self, cx: &StyleContext<'static>, doc: &Document) -> bool {
         let signature = self.sign(doc);
-        if signature == self.signature {
+        if signature == self.signature && self.sheets.fits(cx) {
             return false;
         }
         self.unpack_sheets();
-        (self.sheets, self.complete) = sheets_from_cache(doc, cx, &self.css, doc.scripting_enabled());
+        (self.sheets, self.complete) =
+            sheets_from_cache(doc, cx, &self.css, &mut self.parsed, doc.scripting_enabled());
         self.signature = signature;
         true
+    }
+
+    /// Brings the sheets of shadow trees up to date with the document after
+    /// some changes, `None` if they are not known. `view` is there if the page
+    /// has scripts.
+    pub fn follow_scopes(
+        &mut self,
+        cx: &StyleContext<'static>,
+        doc: &Document,
+        view: Option<&DomView>,
+        changes: Option<&[StyleChange]>,
+    ) {
+        if !doc.has_shadow_roots() {
+            return;
+        }
+        if std::mem::replace(&mut self.scoped_arrivals, self.arrivals) != self.arrivals {
+            self.scoped.expire();
+        }
+        self.unpack_sheets();
+        let collects = self.scoped.counts.collects;
+        let loader = FromCache::new(&self.css);
+        let sheets = |root: NodeId, f: &mut dyn FnMut(u32, &str)| {
+            view.into_iter().flat_map(|v| v.adopted_sheets(root)).for_each(|(number, text)| f(number, text));
+        };
+        let adopted = view.map(|v| Adopted { version: v.adopted_version(), sheets: &sheets });
+        self.scoped.follow(doc, cx, &loader, changes, adopted.as_ref());
+        let anew = self.scoped.counts.collects != collects;
+        self.scopes_complete = loader.complete.get() && (anew || self.scopes_complete);
+    }
+
+    /// Whether another size of the window can need other sheets.
+    pub fn depend_on_media(&self) -> bool {
+        self.sheets.depends_on_media() || self.scoped.sheets.depends_on_media()
+    }
+
+    /// All sheets, for styling.
+    pub fn sheets<'a>(&'a self, defined: &'a dyn Fn(NodeId) -> bool) -> Sheets<'a> {
+        Sheets { document: &self.sheets, scoped: &self.scoped.sheets, defined }
     }
 
     /// Drops the style sheets and compresses their texts, from which
@@ -239,6 +287,8 @@ impl Services {
     /// not be brought up to date without calling that before.
     pub fn pack_sheets(&mut self) {
         self.sheets = SheetSet::default();
+        self.parsed = SheetCache::default();
+        self.scoped.clear();
         self.signature = 0;
         for (url, css) in &mut self.css {
             if let Some(css) = css.as_mut().filter(|c| !c.text.is_empty()) {
@@ -259,25 +309,24 @@ impl Services {
         }
     }
 
+    /// Bytes of the parsed style sheets.
+    pub fn parsed_sheets(&self) -> usize {
+        self.sheets.memory_usage() + self.parsed.memory_usage() + self.scoped.sheets.total_memory()
+    }
+
     /// Bytes of the texts of style sheets.
     pub fn sheet_texts(&self) -> usize {
         self.css.values().flatten().map(|c| c.text.capacity()).sum::<usize>() + self.packed.iter().map(|p| p.1.compressed_bytes()).sum::<usize>()
     }
 
-    /// Notes the version of the sheets that shadow roots have adopted. Call it
-    /// before [`refresh_sheets`](Self::refresh_sheets).
-    pub fn note_adopted(&mut self, view: &DomView) {
-        self.adopted = if SHADOW_RENDERING { view.adopted_version() } else { 0 };
-    }
-
     fn sign(&self, doc: &Document) -> u64 {
-        let news = [self.arrivals + 1, self.adopted].map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        sheet_signature(doc) ^ news[0] ^ news[1].rotate_left(32)
+        sheet_signature(doc) ^ (self.arrivals + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
-    /// Whether `sheets` are those of the document as it is, and complete.
+    /// Whether `sheets` are those of the document as it is, and complete, as are
+    /// those of shadow trees after [`bring_up`](Self::bring_up).
     pub fn is_fresh(&self, doc: &Document) -> bool {
-        self.complete && self.sign(doc) == self.signature
+        self.complete && self.scopes_complete && (self.scoped_arrivals == self.arrivals || !doc.has_shadow_roots()) && self.sign(doc) == self.signature
     }
 
     /// Brings styles and, if asked for, layout up to date with the document.
@@ -285,15 +334,21 @@ impl Services {
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
         let (t, doc) = (Instant::now(), view.document);
         let (is_styled, is_laid) = self.boxes.are_of(view.version);
-        self.note_adopted(view);
         if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare {
             // Nobody asks what is different, and this is faster then.
             self.boxes = Boxes::default();
         }
-        let boxes = &mut self.boxes;
         if !is_styled {
-            boxes.look.gather(view);
-            boxes.look.restyle(&mut boxes.styles, doc, cx, &self.sheets, Vec::new());
+            self.boxes.look.gather(view, &mut self.scoped);
+            let look = std::mem::take(&mut self.boxes.look);
+            self.follow_scopes(cx, doc, Some(view), look.told());
+            self.boxes.look = look;
+        }
+        let boxes = &mut self.boxes;
+        let defined = |n: NodeId| view.is_defined(n);
+        let sheets = Sheets { document: &self.sheets, scoped: &self.scoped.sheets, defined: &defined };
+        if !is_styled {
+            boxes.look.restyle(&mut boxes.styles, doc, &sheets.dress(cx, None), &self.sheets, Vec::new());
             boxes.style_version = view.version;
         }
         let styled = Instant::now();
@@ -324,11 +379,12 @@ impl Services {
         let laid = Instant::now();
         self.cost.layout += laid - styled;
         if let Some(layout) = &mut boxes.layout {
+            let cx = sheets.dress(cx, None);
             lean_layout::settle_containers(
                 layout,
                 styles,
                 fonts,
-                |styles, sizes| styles.resize_containers(doc, cx, &self.sheets, sizes),
+                |styles, sizes| styles.resize_containers(doc, &cx, &self.sheets, sizes),
                 |layout, styles, changes| {
                     layout.update(doc, styles, fonts, &NoImages, changes);
                 },
@@ -408,8 +464,10 @@ impl ShellHost {
         services.layout_time += t.elapsed();
     }
 
-    fn rect(&self, node: NodeId) -> Option<[f64; 4]> {
-        let r = self.services.borrow().boxes.layout.as_ref()?.node_rect(node)?;
+    fn rect(&self, doc: &Document, node: NodeId) -> Option<[f64; 4]> {
+        let services = self.services.borrow();
+        let (boxes, fonts) = (&services.boxes, services.fonts.as_ref()?);
+        let r = boxes.layout.as_ref()?.element_rect(doc, boxes.styles.as_ref()?, fonts, node)?;
         Some([r.x, r.y, r.width, r.height].map(f64::from))
     }
 }
@@ -435,6 +493,17 @@ pub(crate) fn too_deep(doc: &Document) -> bool {
         0 => return false,
         limit => limit,
     };
+    if doc.has_shadow_roots() {
+        // What is slotted is as deep as its slot.
+        let mut open = vec![(doc.root(), 0usize)];
+        while let Some((at, depth)) = open.pop() {
+            if depth > limit {
+                return true;
+            }
+            open.extend(doc.flat_children(at).map(|c| (c, depth + 1)));
+        }
+        return false;
+    }
     let (mut depth, mut at) = (0usize, doc.root());
     loop {
         if let Some(child) = doc.first_child(at) {
@@ -471,7 +540,7 @@ fn is_prefetch(request: &FetchRequest) -> bool {
 
 impl JsHost for ShellHost {
     fn styles_shadow_trees(&mut self) -> bool {
-        SHADOW_RENDERING
+        true
     }
 
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
@@ -620,14 +689,14 @@ impl JsHost for ShellHost {
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
         self.update_layout(view);
-        self.rect(node)
+        self.rect(view.document, node)
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         self.update_styles(view);
         let border_box = if matches!(property, "width" | "height") {
             self.update_layout(view);
-            self.rect(node).map(|r| (r[2] as f32, r[3] as f32))
+            self.rect(view.document, node).map(|r| (r[2] as f32, r[3] as f32))
         } else {
             None
         };

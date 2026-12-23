@@ -14,6 +14,7 @@ use super::forms::{self, TextKind};
 use super::hit::{Gesture, Selection};
 use super::{connected, displayed, js_string, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
 use crate::security::ReferrerPolicy;
+use crate::shadow::{around, below};
 use std::time::{Duration, Instant};
 
 /// Two clicks within this time and distance are a double click.
@@ -114,7 +115,7 @@ enum Action {
 
 /// The closest element around `node`, itself included, that does something.
 fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
-    for n in std::iter::once(node).chain(doc.ancestors(node)) {
+    for n in std::iter::once(node).chain(around(doc, node)) {
         if !doc.is_html_element(n) {
             continue;
         }
@@ -146,8 +147,8 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
 
 /// The innermost element that contains both.
 fn common(doc: &Document, x: NodeId, y: NodeId) -> Option<NodeId> {
-    let around: Vec<NodeId> = std::iter::once(x).chain(doc.ancestors(x)).collect();
-    std::iter::once(y).chain(doc.ancestors(y)).find(|n| around.contains(n) && doc.is_element(*n))
+    let all: Vec<NodeId> = std::iter::once(x).chain(around(doc, x)).collect();
+    std::iter::once(y).chain(around(doc, y)).find(|n| all.contains(n) && doc.is_element(*n))
 }
 
 /// Where the text of a control starts and ends, inside border and padding.
@@ -313,7 +314,7 @@ impl PageSession<'_> {
             return;
         }
         let chain = |d: &Document, n: Option<NodeId>| -> Vec<NodeId> {
-            std::iter::successors(n, |&n| d.parent_element(n)).collect()
+            n.into_iter().chain(n.into_iter().flat_map(|n| around(d, n))).filter(|n| d.is_element(*n)).collect()
         };
         let (left, entered) = self.engine.doc(|d| {
             let (from, to) = (chain(d, old), chain(d, new));
@@ -383,8 +384,8 @@ impl PageSession<'_> {
         let go = self.fire_mouse(target, "down", i32::from(button), self.input.clicks, mods);
         if go && button == 0 {
             let to = self.engine.doc(|d| {
-                let mut around = std::iter::once(target).chain(d.ancestors(target));
-                around.find(|&n| forms::is_focusable(d, n))
+                let mut all = std::iter::once(target).chain(around(d, target));
+                all.find(|&n| forms::is_focusable(d, n))
             });
             // A press on a label moves the focus when the click arrives.
             let label = self.engine.doc(|d| matches!(action_of(d, target), Some(Action::Label(_))));
@@ -492,7 +493,7 @@ impl PageSession<'_> {
         let action = self.engine.doc(|d| action_of(d, target));
         // Disabled controls get no clicks.
         let dead = self.engine.doc(|d| {
-            std::iter::once(target).chain(d.ancestors(target)).any(|n| forms::is_disabled(d, n))
+            std::iter::once(target).chain(around(d, target)).any(|n| forms::is_disabled(d, n))
         });
         if dead {
             return;
@@ -553,7 +554,7 @@ impl PageSession<'_> {
             }
             Action::Label(label) => {
                 let Some(control) = self.engine.doc(|d| forms::label_target(d, label)) else { return };
-                let inside = self.engine.doc(|d| target == control || d.ancestors(target).any(|n| n == control));
+                let inside = self.engine.doc(|d| target == control || around(d, target).any(|n| n == control));
                 if !inside && !self.engine.doc(|d| forms::is_disabled(d, control)) {
                     self.input.by_key = false;
                     self.set_focus(Some(control));
@@ -718,7 +719,7 @@ impl PageSession<'_> {
             return;
         }
         let wanted = self.engine.doc(|d| {
-            let mut all = d.descendants(d.root()).filter(|&n| d.is_element(n));
+            let mut all = below(d, d.root()).filter(|&n| d.is_element(n));
             all.find(|&n| d.attr_by_name(n, "autofocus").is_some() && forms::is_focusable(d, n))
         });
         if wanted.is_some() {
@@ -779,8 +780,7 @@ impl PageSession<'_> {
             let v = self.view.borrow();
             let Some(styles) = &v.styles else { return };
             self.engine.doc(|d| {
-                let mut all: Vec<(bool, i32, NodeId)> = d
-                    .descendants(d.root())
+                let mut all: Vec<(bool, i32, NodeId)> = below(d, d.root())
                     .filter_map(|n| forms::tab_index(d, n).map(|i| (i == 0, i, n)))
                     .filter(|&(_, _, n)| displayed(d, styles, n))
                     .collect();

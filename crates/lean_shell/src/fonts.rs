@@ -18,7 +18,6 @@ use lean_style::{
 };
 
 use crate::security::{Destination, PageSecurity, SubresourceRequest};
-use crate::shadow::SHADOW_RENDERING;
 
 pub(crate) const ACCEPT_FONT: &str = "font/woff2,font/woff;q=0.9,*/*;q=0.8";
 /// Unpacked fonts that stay registered from one page of a site to the next.
@@ -32,7 +31,7 @@ pub(crate) fn walk_displayed<'a>(
     root: NodeId,
     mut visit: impl FnMut(NodeId, Option<&'a Rc<ComputedStyle>>),
 ) {
-    if SHADOW_RENDERING && doc.has_shadow_roots() {
+    if doc.has_shadow_roots() {
         let mut open = vec![root];
         while let Some(node) = open.pop() {
             let style = if doc.is_element(node) { styles.get(node) } else { None };

@@ -20,6 +20,7 @@ use crate::script_host::Services;
 use crate::scripts::loading::{Advance, Loading, Start};
 use crate::scripts::run_scripts;
 use crate::security::{PageSecurity, ScriptContext};
+use crate::shadow::Sheets;
 use crate::urls::parse_input_url;
 
 /// Loads pages. Sub-resources are fetched on a bounded pool of threads.
@@ -192,14 +193,17 @@ impl PageLoader {
         }
         let mut late_fetches = 0;
         let (styled, laid) = outcome.as_mut().map_or((None, None), |done| (done.styles.take(), done.layout.take()));
-        let sheets = match &mut outcome {
-            Some(done) if done.fresh => std::mem::take(&mut done.sheets),
+        let adopted = outcome.as_mut().map(|done| std::mem::take(&mut done.adopted)).unwrap_or_default();
+        let undefined = outcome.as_mut().map(|done| std::mem::take(&mut done.undefined));
+        document.update_slots();
+        let (sheets, scoped) = match &mut outcome {
+            Some(done) if done.fresh => (std::mem::take(&mut done.sheets), std::mem::take(&mut done.scoped)),
             _ => {
                 let client = &self.client;
                 let css =
-                    load_sheets(client, &security, &document, &base_url, &cx, opts, &budget, &mut errors, &mut cache, false);
+                    load_sheets(client, &security, &document, &base_url, &cx, opts, &budget, &mut errors, &mut cache, &adopted);
                 late_fetches = css.late_fetches;
-                css.sheets
+                (css.sheets, css.scoped)
             }
         };
         drop(cache);
@@ -219,14 +223,17 @@ impl PageLoader {
 
         // Styles, needed here to find `background-image` URLs.
         let t = Instant::now();
+        let defined = |n| undefined.as_ref().is_some_and(|u| !u.contains(&n));
+        let all = Sheets { document: &sheets, scoped: &scoped, defined: &defined };
+        let dressed = all.dress(&cx, None);
         let styles = match styled {
             Some(mut styles) => {
                 if !changes.is_empty() {
-                    styles.restyle(&document, &cx, &sheets, &changes);
+                    styles.restyle(&document, &dressed, &sheets, &changes);
                 }
                 styles
             }
-            None => compute_styles_with(&document, &cx, &sheets),
+            None => compute_styles_with(&document, &dressed, &sheets),
         };
         timings.style = t.elapsed();
 
@@ -262,6 +269,8 @@ impl PageLoader {
             document,
             base_url,
             sheets,
+            scoped,
+            undefined,
             images,
             timings,
             counts,
@@ -307,7 +316,9 @@ pub fn style(page: &LoadedPage, viewport: Viewport) -> StyleMap {
             return map;
         }
     }
-    compute_styles_with(&page.document, &context(&page.url, viewport), &page.sheets)
+    let defined = |n| page.is_defined(n);
+    let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), None);
+    compute_styles_with(&page.document, &cx, &page.sheets)
 }
 
 /// What styles depend on besides the document and its sheets.

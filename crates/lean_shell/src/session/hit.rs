@@ -8,7 +8,7 @@ use lean_layout::{HitResult, ScrollBox, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
 use lean_style::{Display, UserSelect};
 
-use super::{connected, PageSession, Update};
+use super::{around, connected, walk_shown, PageSession, Update};
 
 /// Wheel events closer together than this belong to one movement.
 const GESTURE: Duration = Duration::from_millis(200);
@@ -79,7 +79,7 @@ impl PageSession<'_> {
             return Vec::new();
         }
         self.engine.doc(|doc| {
-            let around = std::iter::once(node).chain(doc.ancestors(node));
+            let around = std::iter::once(node).chain(around(doc, node));
             around.filter_map(|n| all.iter().find(|b| b.node == n).copied()).collect()
         })
     }
@@ -257,29 +257,33 @@ impl PageSession<'_> {
             // What came first is known when the walk meets it.
             let mut open: Option<TextPosition> = None;
             let mut gap = false;
-            let mut walk = doc.descendants(doc.root());
-            while let Some(n) = walk.next() {
+            let mut done = false;
+            walk_shown(doc, doc.root(), |n| {
+                if done {
+                    return false;
+                }
                 let Some(text) = doc.text(n).filter(|_| doc.is_text(n)) else {
-                    let Some(style) = styles.get(n) else { continue };
+                    let Some(style) = styles.get(n) else { return true };
                     if style.layout.display == Display::None {
-                        walk.skip_subtree(n);
-                    } else if style.layout.display != Display::Inline || doc.tag(n) == Some(a::BR) {
+                        return false;
+                    }
+                    if !matches!(style.layout.display, Display::Inline | Display::Contents) || doc.tag(n) == Some(a::BR) {
                         gap = true;
                     }
-                    continue;
+                    return true;
                 };
                 let (mut start, mut end) = (0, text.len());
                 let mut last = false;
                 if open.is_none() {
                     let first = [s.from, s.to].into_iter().filter(|p| p.node == n);
-                    let Some(p) = first.min_by_key(|p| p.offset) else { continue };
+                    let Some(p) = first.min_by_key(|p| p.offset) else { return true };
                     start = p.offset;
                     open = Some(if p == s.from { s.to } else { s.from });
                 }
                 if let Some(p) = open.filter(|p| p.node == n) {
                     (end, last) = (p.offset, true);
                 }
-                let style = doc.parent(n).and_then(|p| styles.get(p));
+                let style = doc.flat_parent(n).and_then(|p| styles.get(p));
                 if style.is_none_or(|s| s.text.user_select != UserSelect::None) {
                     if std::mem::take(&mut gap) && !out.is_empty() && !out.ends_with('\n') {
                         out.truncate(out.trim_end_matches(' ').len());
@@ -296,10 +300,9 @@ impl PageSession<'_> {
                         }
                     }
                 }
-                if last {
-                    break;
-                }
-            }
+                done = last;
+                true
+            });
             Some(out)
         })
     }

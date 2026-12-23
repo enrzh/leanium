@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{Activity, BroadcastGroup, InterruptHandle, MutationRecord, Mutations, Waker};
+use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, MutationRecord, Mutations, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
@@ -71,7 +71,7 @@ use crate::scripts::{DriverInput, Step};
 use crate::security::{
     Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
-use crate::shadow::{above, around, below, is_connected as connected, SHADOW_RENDERING};
+use crate::shadow::{above, around, below, is_connected as connected, walk_shown};
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
@@ -417,6 +417,14 @@ impl Engine<'_> {
         }
     }
 
+    /// The document, with what script has to say about it if there is any.
+    fn view<R>(&mut self, f: impl FnOnce(&Document, Option<&DomView>) -> R) -> R {
+        match self {
+            Engine::Live(l) => l.js_mut().with_view(|v| f(v.document, Some(v))),
+            Engine::Still(d) => f(d, None),
+        }
+    }
+
     /// Changes the document without script noticing.
     fn edit<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
         match self {
@@ -507,6 +515,8 @@ struct Pending {
     changes: Vec<StyleChange>,
     /// The changes are not known; style everything.
     all: bool,
+    /// The window has another size.
+    size: bool,
     /// The page has to be laid out from scratch.
     layout: bool,
     /// Pictures of elements have arrived.
@@ -520,7 +530,7 @@ struct Pending {
 
 impl Pending {
     fn any(&self) -> bool {
-        self.all || self.sheets || self.layout || self.images || self.title || !self.changes.is_empty() || self.arrived
+        self.all || self.size || self.sheets || self.layout || self.images || self.title || !self.changes.is_empty() || self.arrived
     }
 }
 
@@ -723,7 +733,8 @@ pub struct PageSession<'a> {
     bridge: Option<Bridge>,
     before: Option<Before>,
     pending: Pending,
-    /// Version of the sheets of shadow roots that the frames know.
+    /// Version of the sheets that shadow roots have adopted, as far as frames
+    /// know it.
     adopted: u64,
     /// The layout that was reported last.
     seen: u64,
@@ -1017,7 +1028,11 @@ impl<'a> PageSession<'a> {
         if !self.visible {
             live.set_activity(self.hidden_activity());
         }
-        let bridge = Bridge { name: random_name(), probe: random_name() };
+        let bridge = Bridge {
+            name: random_name(),
+            // Events of this kind come out of shadow trees.
+            probe: format!("key{}", random_name()),
+        };
         let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\")", bridge.name, self.view.borrow().secret, bridge.probe);
         self.bridge = live.eval(&source).is_ok().then_some(bridge);
         let mut before = Before::default();
@@ -1041,6 +1056,11 @@ impl<'a> PageSession<'a> {
             p.title = true;
             return;
         }
+        self.engine.edit(|doc| {
+            // Nobody waits for `slotchange` here.
+            doc.update_slots();
+            doc.take_slot_changes();
+        });
         self.engine.doc(|doc| {
             for (parent, node) in edits.inserted {
                 p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD | a::HTML)) || parent == doc.root();
@@ -1100,13 +1120,17 @@ impl<'a> PageSession<'a> {
         {
             let services = &mut *self.services.borrow_mut();
             let v = &mut *self.view.borrow_mut();
-            self.engine.doc(|doc| {
+            self.engine.view(|doc, view| {
                 if !too_deep(doc) {
                     services.refresh_sheets(&v.cx, doc);
+                    services.scoped.news(doc, view);
+                    services.follow_scopes(&v.cx, doc, view, v.look.told().filter(|_| followed));
+                    let defined = |n| view.is_some_and(|v| v.is_defined(n));
+                    let sheets = services.sheets(&defined);
                     if followed {
-                        v.follow(doc, &services.sheets);
+                        v.follow(doc, sheets);
                     } else {
-                        v.style_all(doc, &services.sheets);
+                        v.style_all(doc, sheets);
                     }
                 }
             });
@@ -1152,7 +1176,7 @@ impl<'a> PageSession<'a> {
             let has = |&n: &NodeId| {
                 d.attr(n, a::HREF).is_some_and(|h| h.contains(text)) || d.text_content(n).contains(text)
             };
-            d.descendants(d.root()).filter(link).filter(has).collect::<Vec<_>>()
+            below(d, d.root()).filter(link).filter(has).collect::<Vec<_>>()
         });
         links.into_iter().filter_map(|n| self.rect_of(n)).map(|r| r.0).find(|r| r.width > 0.0 && r.height > 0.0)
     }
@@ -1199,7 +1223,7 @@ impl<'a> PageSession<'a> {
         }
         let shown = |n: &NodeId| styles.get(*n).is_some_and(|s| is_fixed(s) && s.layout.display != Display::None);
         self.engine.doc(|doc| {
-            let nodes = doc.descendants(doc.root()).filter(shown);
+            let nodes = below(doc, doc.root()).filter(shown);
             nodes.filter_map(|n| layout.node_rect(n)).collect()
         })
     }
@@ -1218,7 +1242,7 @@ impl<'a> PageSession<'a> {
         self.engine.doc(|doc| match fragment_target(doc, fragment) {
             // An empty or hidden anchor has no box: use what is around it.
             Some(n) => std::iter::once(n)
-                .chain(doc.ancestors(n))
+                .chain(around(doc, n))
                 .find_map(|n| layout.node_rect(n))
                 .map(|r| r.y),
             None => decode(fragment, false).eq_ignore_ascii_case("top").then_some(0.0),
@@ -1377,6 +1401,11 @@ impl<'a> PageSession<'a> {
         std::mem::take(&mut self.updates)
     }
 
+    /// How often the style sheets of shadow trees were looked for so far.
+    pub fn scope_counts(&self) -> crate::ScopeCounts {
+        self.services.borrow().scoped.counts
+    }
+
     /// Why the whole page was laid out instead of what had changed, with counts.
     pub fn rebuilt(&self) -> Vec<(&'static str, usize)> {
         self.view.borrow().rebuilt.iter().map(|(why, n)| (*why, *n)).collect()
@@ -1394,7 +1423,10 @@ impl<'a> PageSession<'a> {
         let dom = self.engine.doc(|d| d.memory_usage().total());
         let v = self.view.borrow();
         let images = v.images.store.memory_usage();
-        let css = self.services.borrow().sheet_texts();
+        let css = {
+            let services = self.services.borrow();
+            services.sheet_texts() + services.parsed_sheets()
+        };
         SessionMemory {
             dom,
             styles: v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + css + v.look.memory_usage(),
@@ -1655,7 +1687,7 @@ impl<'a> PageSession<'a> {
         }
         let found: HashSet<String> = self.engine.doc(|doc| {
             let mut found = HashSet::new();
-            for n in doc.descendants(doc.root()).filter(|&n| doc.is_element(n)) {
+            for n in below(doc, doc.root()).filter(|&n| doc.is_element(n)) {
                 for attr in doc.attrs(n) {
                     if let Some(event) = doc.atom_str(attr.name).strip_prefix("on") {
                         found.insert(event.to_ascii_lowercase());
@@ -1670,13 +1702,19 @@ impl<'a> PageSession<'a> {
 
     /// Turns what `lean_js` recorded into what `lean_style` wants to know.
     fn absorb(&mut self, m: Mutations) {
-        if let (true, Engine::Live(l)) = (SHADOW_RENDERING, &mut self.engine) {
+        if let Engine::Live(l) = &mut self.engine {
             // No record tells of these.
-            let version = l.js_mut().with_view(|dom| {
-                self.services.borrow_mut().note_adopted(dom);
-                dom.adopted_version()
+            let (services, view) = (&self.services, &self.view);
+            let (version, news) = l.js_mut().with_view(|dom| {
+                let news = services.borrow_mut().scoped.news(dom.document, Some(dom));
+                news.iter().for_each(|n| view.borrow_mut().look.tell(n.clone()));
+                (dom.adopted_version(), news)
             });
             self.pending.sheets |= std::mem::replace(&mut self.adopted, version) != version;
+            if !news.is_empty() {
+                self.pending.changes.extend(news);
+                self.restate();
+            }
         }
         if m.overflowed {
             self.pending.all = true;
@@ -1820,9 +1858,10 @@ impl<'a> PageSession<'a> {
     fn version(&mut self, why: Probe) -> Option<u64> {
         let Engine::Live(l) = &mut self.engine else { return None };
         let look = &mut self.view.borrow_mut().look;
+        let (services, changes) = (&self.services, &mut self.pending.changes);
         Some(l.js_mut().with_view(|dom| {
             match why {
-                Probe::Gather => look.gather(dom),
+                Probe::Gather => changes.extend(look.gather(dom, &mut services.borrow_mut().scoped)),
                 Probe::Edited => look.goes_to(dom.version),
                 Probe::Fresh => look.note(dom.version),
             }
@@ -1864,23 +1903,27 @@ impl<'a> PageSession<'a> {
             if !roots.is_empty() {
                 self.find_assets(&roots);
             }
-            let sheets = &self.services.borrow().sheets;
+            let services = self.services.borrow();
             let v = &mut *self.view.borrow_mut();
             v.computed = false;
             let full = pending.all || pending.layout || v.layout.is_none();
-            self.engine.doc(|doc| match changes {
-                _ if scripted => {
-                    if full {
-                        v.look.relayout();
+            self.engine.view(|doc, view| {
+                let defined = |n| view.is_some_and(|v| v.is_defined(n));
+                let sheets = services.sheets(&defined);
+                match changes {
+                    _ if scripted => {
+                        if full {
+                            v.look.relayout();
+                        }
+                        v.catch_up(doc, sheets);
                     }
-                    v.catch_up(doc, sheets);
-                }
-                Some(changes) if !full => {
-                    if !changes.is_empty() {
-                        v.update(doc, sheets, &changes);
+                    Some(changes) if !full => {
+                        if !changes.is_empty() {
+                            v.update(doc, sheets, &changes);
+                        }
                     }
+                    _ => v.lay_out(doc, sheets),
                 }
-                _ => v.lay_out(doc, sheets),
             });
         }
         if pending.title {
@@ -1919,35 +1962,51 @@ impl<'a> PageSession<'a> {
         let v = &mut *self.view.borrow_mut();
         let live = matches!(self.engine, Engine::Live(_));
         let look = live || !std::mem::replace(&mut self.sheets_done, self.loading.is_none());
-        self.engine.doc(|doc| {
-            let sheets_changed = look && services.refresh_sheets(&v.cx, doc);
-            if self.sheets_done && !live {
+        let done = self.sheets_done && !live;
+        self.engine.view(|doc, view| {
+            let sheets_changed = (look || pending.size) && services.refresh_sheets(&v.cx, doc);
+            // Scripts had this computed, perhaps before the last change.
+            let stale = version.is_none() || v.style_version != version || sheets_changed;
+            let mut news = Vec::new();
+            if !v.computed {
+                if view.is_none() {
+                    news = services.scoped.news(doc, None);
+                    news.extend(pending.changes.iter().cloned());
+                }
+                let changes = if view.is_none() { &news } else { &pending.changes };
+                services.follow_scopes(&v.cx, doc, view, Some(&changes[..]).filter(|_| !pending.all));
+            } else if stale {
+                services.follow_scopes(&v.cx, doc, view, v.look.told());
+            }
+            let changes = if view.is_none() { &news } else { &pending.changes };
+            if done && !services.depend_on_media() {
                 // Nobody will ask for the texts again.
                 services.css = Default::default();
             }
+            let defined = |n| view.is_some_and(|v| v.is_defined(n));
+            let sheets = services.sheets(&defined);
             if sheets_changed {
                 v.style_version = None;
             }
             if v.computed {
-                // Scripts had this computed, perhaps before the last change.
-                if version.is_none() || v.style_version != version {
-                    v.follow(doc, &services.sheets);
+                if stale {
+                    v.follow(doc, sheets);
                 }
                 return v.touched.replace(Vec::new());
             }
             let cx = v.cx.clone();
-            let cx = cx.with_states(&v.states);
+            let cx = sheets.dress(&cx, Some(&v.states));
             let Some(styles) = v.styles.as_mut().filter(|_| !pending.all) else {
-                v.style_all(doc, &services.sheets);
+                v.style_all(doc, sheets);
                 return None;
             };
             v.states_changed.clear();
             v.touched = Some(Vec::new());
-            if pending.changes.is_empty() && !sheets_changed {
+            if changes.is_empty() && !sheets_changed && !pending.size && !pending.sheets {
                 return Some(v.arrived.iter().map(|n| Change::Content(*n)).collect());
             }
-            let result = styles.restyle(doc, &cx, &services.sheets, &pending.changes);
-            for_layout(doc, &pending.changes, &result, &v.arrived)
+            let result = styles.restyle(doc, &cx, sheets.document, changes);
+            for_layout(doc, changes, &result, &v.arrived)
         })
     }
 
@@ -1969,6 +2028,7 @@ impl<'a> PageSession<'a> {
                 _ => None,
             })
             .filter_map(|n| if doc.is_element(n) { Some(n) } else { doc.parent(n) })
+            .map(|n| doc.shadow_host(n).unwrap_or(n))
             // A `<source>` decides about its neighbour.
             .map(|n| if doc.tag(n) == Some(a::SOURCE) { doc.parent(n).unwrap_or(n) } else { n })
             .collect();
@@ -1997,24 +2057,23 @@ impl<'a> PageSession<'a> {
         let Some(styles) = &v.styles else { return String::new() };
         let raw = self.engine.doc(|doc| {
             let mut out = String::new();
-            let mut walk = doc.descendants(doc.root());
-            while let Some(n) = walk.next() {
+            walk_shown(doc, doc.root(), |n| {
                 if let Some(t) = doc.text(n).filter(|_| doc.is_text(n)) {
                     out.push_str(t);
-                    continue;
+                    return true;
                 }
-                let Some(st) = styles.get(n) else { continue };
+                let Some(st) = styles.get(n) else { return true };
                 if st.layout.display == Display::None {
-                    walk.skip_subtree(n);
-                } else {
-                    if st.layout.display != Display::Inline {
-                        out.push(' ');
-                    }
-                    if doc.tag(n) == Some(a::INPUT) {
-                        out.push_str(doc.attr(n, a::VALUE).unwrap_or(""));
-                    }
+                    return false;
                 }
-            }
+                if !matches!(st.layout.display, Display::Inline | Display::Contents) {
+                    out.push(' ');
+                }
+                if doc.tag(n) == Some(a::INPUT) {
+                    out.push_str(doc.attr(n, a::VALUE).unwrap_or(""));
+                }
+                true
+            });
             out
         });
         raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2244,7 +2303,8 @@ impl<'a> PageSession<'a> {
             v.cx.viewport = (to.width, to.height);
             v.cx.device_pixel_ratio = to.device_pixel_ratio;
         }
-        self.pending.all = true;
+        self.pending.size = true;
+        self.pending.layout = true;
         self.pending.images = true;
         self.view.borrow_mut().look.relayout();
         self.restate();

@@ -87,7 +87,8 @@ pub fn layout_renderer(
     let doc = &page.document;
     let mut result = lean_layout::layout_document(doc, styles, fonts, &PageImages(page, styles), size);
     if styles.has_containers() {
-        let cx = context(&page.url, viewport);
+        let defined = |n: NodeId| page.is_defined(n);
+        let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), None);
         lean_layout::settle_containers(
             &mut result,
             styles,

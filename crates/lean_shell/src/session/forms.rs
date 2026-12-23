@@ -95,22 +95,28 @@ pub(crate) fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
     selected.or_else(|| all.iter().find(|&&o| !is_disabled(doc, o))).copied()
 }
 
-pub(crate) fn by_id(doc: &Document, id: &str) -> Option<NodeId> {
+/// The root of the tree a node is in: the document or a shadow root.
+fn tree_of(doc: &Document, node: NodeId) -> NodeId {
+    doc.containing_shadow_root(node).unwrap_or(doc.root())
+}
+
+/// The element with an id in the tree of `node`.
+fn by_id(doc: &Document, node: NodeId, id: &str) -> Option<NodeId> {
     let id = doc.atom(id)?;
-    doc.descendants(doc.root()).find(|&n| doc.id(n) == Some(id))
+    doc.descendants(tree_of(doc, node)).find(|&n| doc.id(n) == Some(id))
 }
 
 /// The form a control belongs to.
 pub(crate) fn form_of(doc: &Document, node: NodeId) -> Option<NodeId> {
     match doc.attr_by_name(node, "form") {
-        Some(id) => by_id(doc, id).filter(|&n| html(doc, n) == Some(a::FORM)),
+        Some(id) => by_id(doc, node, id).filter(|&n| html(doc, n) == Some(a::FORM)),
         None => std::iter::once(node).chain(doc.ancestors(node)).find(|&n| html(doc, n) == Some(a::FORM)),
     }
 }
 
 /// The controls of a form in document order.
 pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
-    doc.descendants(doc.root())
+    doc.descendants(tree_of(doc, form))
         .filter(|&n| matches!(html(doc, n), Some(a::INPUT | a::BUTTON | a::SELECT | a::TEXTAREA)))
         .filter(|&n| form_of(doc, n) == Some(form))
         .collect()
@@ -143,7 +149,7 @@ pub(crate) fn label_target(doc: &Document, label: NodeId) -> Option<NodeId> {
         _ => false,
     };
     match doc.attr_by_name(label, "for") {
-        Some(id) => by_id(doc, id).filter(labelable),
+        Some(id) => by_id(doc, label, id).filter(labelable),
         None => doc.descendants(label).find(labelable),
     }
 }
@@ -154,7 +160,7 @@ pub(crate) fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
         return vec![node];
     };
     let form = form_of(doc, node);
-    doc.descendants(doc.root())
+    doc.descendants(tree_of(doc, node))
         .filter(|&n| {
             input_type(doc, n).as_deref() == Some("radio")
                 && doc.attr(n, a::NAME) == Some(name)
@@ -301,9 +307,9 @@ mod tests {
              <button name=b value=go id=b>Go</button><input type=submit name=other></form>\
              <input name=outside form=f value=yes>",
         );
-        let form = by_id(&doc, "f").unwrap();
+        let form = by_id(&doc, doc.root(), "f").unwrap();
         let page = Url::parse("https://a.test/dir/page?x#y").unwrap();
-        let (url, body, tab) = submission(&doc, form, by_id(&doc, "b"), &page, &page).unwrap();
+        let (url, body, tab) = submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page).unwrap();
         assert_eq!(
             url.as_str(),
             "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
@@ -316,8 +322,8 @@ mod tests {
         let page = Url::parse("https://a.test/p").unwrap();
         let of = |html: &str| {
             let doc = parse(html);
-            let form = by_id(&doc, "f").unwrap();
-            submission(&doc, form, by_id(&doc, "b"), &page, &page)
+            let form = by_id(&doc, doc.root(), "f").unwrap();
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page)
         };
         let (url, body, _) = of("<form id=f method=POST><input name=a value=1></form>").unwrap();
         assert_eq!((url.as_str(), body.as_deref()), ("https://a.test/p", Some(&b"a=1"[..])));
@@ -333,7 +339,7 @@ mod tests {
             "<label id=l><span>x</span><input id=i></label><label id=m for=t>y</label><textarea id=t></textarea>\
              <a id=a>no link</a><a id=h href=x>link</a><div id=d tabindex=-1></div><fieldset disabled><button id=b></button></fieldset>",
         );
-        let id = |i| by_id(&doc, i).unwrap();
+        let id = |i| by_id(&doc, doc.root(), i).unwrap();
         assert_eq!(label_target(&doc, id("l")), Some(id("i")));
         assert_eq!(label_target(&doc, id("m")), Some(id("t")));
         assert!(!is_focusable(&doc, id("a")) && is_focusable(&doc, id("h")));

@@ -14,7 +14,6 @@ use lean_js::{script_kind, ScriptKind, WriteOutcome};
 
 use crate::scan::Cutter;
 use crate::security::PageSecurity;
-use crate::shadow::SHADOW_RENDERING;
 
 /// Text goes to the parser in pieces of about this size.
 const PIECE: usize = 64 << 10;
@@ -103,7 +102,7 @@ fn way(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
     let mut next = vec![doc.root()];
     std::iter::from_fn(move || {
         let node = next.pop()?;
-        next.extend(doc.shadow_root(node).filter(|_| SHADOW_RENDERING));
+        next.extend(doc.shadow_root(node));
         next.extend(doc.last_child(node));
         Some(node)
     })

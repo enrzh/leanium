@@ -6,10 +6,9 @@
 //! sheets give (`fill` and the like), and the symbols elsewhere in the document
 //! that `<use>` refers to.
 //!
-//! `lean_style` does not know the paint properties of SVG. [`expose`] repeats
-//! them in the text of a style sheet as custom properties, which cascade,
+//! `lean_style` does not interpret the paint properties of SVG. In style sheets
+//! they are the custom properties of [`PAINT_PROPERTIES`] for it, which cascade,
 //! inherit and resolve `var()` the same way.
-//! SEAM: goes away once `lean_style` has `fill`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -19,28 +18,11 @@ use std::sync::Arc;
 use lean_dom::{atoms as a, Atom, Document, Namespace, NodeId};
 use lean_layout::{ResolvedImage, Size};
 use lean_paint::ImageStore;
-use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Visibility};
+use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Visibility, PAINT_PROPERTIES};
 
 use crate::security::PageSecurity;
+use crate::shadow::below;
 
-/// Paint properties and the custom properties that carry them. The last ones
-/// are not inherited, but those only matter on elements without children.
-const PAINT: [(&str, &str); 14] = [
-    ("clip-rule", "--lean-clip-rule"),
-    ("fill", "--lean-fill"),
-    ("fill-opacity", "--lean-fill-opacity"),
-    ("fill-rule", "--lean-fill-rule"),
-    ("stroke", "--lean-stroke"),
-    ("stroke-dasharray", "--lean-stroke-dasharray"),
-    ("stroke-linecap", "--lean-stroke-linecap"),
-    ("stroke-linejoin", "--lean-stroke-linejoin"),
-    ("stroke-opacity", "--lean-stroke-opacity"),
-    ("stroke-width", "--lean-stroke-width"),
-    ("stroke-dashoffset", "--lean-stroke-dashoffset"),
-    ("stroke-miterlimit", "--lean-stroke-miterlimit"),
-    ("stop-color", "--lean-stop-color"),
-    ("stop-opacity", "--lean-stop-opacity"),
-];
 /// Bytes of drawings kept that the last layout did not use.
 const BUDGET: usize = 2 << 20;
 /// Largest element that is drawn, as text.
@@ -50,7 +32,7 @@ const MAX_DEPTH: u32 = 120;
 /// Elements inlined for one drawing.
 const MAX_REFERENCES: usize = 200;
 
-// ----- style sheets -----
+// ----- values -----
 
 /// The end of what starts at `i`: a comment, a string, an escape, a group in
 /// parentheses, or one byte.
@@ -97,55 +79,6 @@ fn skip(b: &[u8], i: usize) -> usize {
         }
         _ => i + 1,
     }
-}
-
-/// Whether a style sheet may have paint properties.
-pub(crate) fn has_paint(css: &str) -> bool {
-    ["fill", "stroke", "stop-", "clip-rule"].iter().any(|p| css.contains(p))
-}
-
-/// Repeats the paint properties of a style sheet as custom properties.
-pub(crate) fn expose(css: String) -> String {
-    if !has_paint(&css) {
-        return css;
-    }
-    let b = css.as_bytes();
-    let mut out = String::new();
-    let (mut copied, mut i) = (0, 0);
-    // At the start of a declaration.
-    let mut fresh = true;
-    while i < b.len() {
-        let c = b[i];
-        match c {
-            b'{' | b'}' | b';' => (fresh, i) = (true, i + 1),
-            c if c.is_ascii_whitespace() => i += 1,
-            b'/' if b.get(i + 1) == Some(&b'*') => i = skip(b, i),
-            b'c' | b'f' | b's' if fresh => {
-                fresh = false;
-                let len = b[i..].iter().take_while(|c| c.is_ascii_lowercase() || **c == b'-').count();
-                let known = PAINT.iter().find(|p| p.0.as_bytes() == &b[i..i + len]);
-                let colon = i + len + b[i + len..].iter().take_while(|c| c.is_ascii_whitespace()).count();
-                let Some((_, name)) = known.filter(|_| b.get(colon) == Some(&b':')) else {
-                    i += len;
-                    continue;
-                };
-                let mut end = colon + 1;
-                while end < b.len() && !matches!(b[end], b';' | b'{' | b'}') {
-                    end = skip(b, end);
-                }
-                // With a block behind it, it was a selector.
-                if b.get(end) != Some(&b'{') {
-                    out.push_str(&css[copied..i]);
-                    let _ = write!(out, "{name}:{};", &css[colon + 1..end]);
-                    copied = i;
-                }
-                i = end;
-            }
-            _ => (fresh, i) = (false, skip(b, i)),
-        }
-    }
-    out.push_str(&css[copied..]);
-    out
 }
 
 // ----- elements -----
@@ -362,7 +295,7 @@ impl Writer<'_> {
             {
                 css.push_str("visibility:hidden;");
             }
-            for (property, custom) in PAINT {
+            for (property, custom) in PAINT_PROPERTIES {
                 let Some(value) = s.custom_property(custom) else { continue };
                 // The same value as around it is inherited, and an attribute
                 // of the element wins over that.
@@ -404,7 +337,7 @@ impl Writer<'_> {
                         self.wanted.extend(value.strip_prefix('#').map(str::to_owned));
                     }
                     let name = if attr.namespace == Namespace::XLink { &*format!("xlink:{name}") } else { name };
-                    let value = if PAINT.iter().any(|p| p.0 == name) {
+                    let value = if PAINT_PROPERTIES.iter().any(|p| p.0 == name) {
                         self.paint(name, attr.value, style)
                     } else {
                         substitute(attr.value, style)
@@ -493,13 +426,14 @@ fn size_of(doc: &Document, style: Option<&ComputedStyle>, svg: NodeId) -> (f32, 
     }
 }
 
-type Ids = HashMap<Atom, NodeId>;
+/// Elements by shadow root and id.
+type Ids = HashMap<(Option<NodeId>, Atom), NodeId>;
 
 fn ids_of(doc: &Document) -> Ids {
     let mut ids = Ids::new();
-    for n in doc.descendants(doc.root()) {
+    for n in below(doc, doc.root()) {
         if let Some(id) = doc.id(n) {
-            ids.entry(id).or_insert(n);
+            ids.entry((doc.containing_shadow_root(n), id)).or_insert(n);
         }
     }
     ids
@@ -518,13 +452,14 @@ fn serialize(
     let mut w =
         Writer { doc, styles, shared, images, out: String::new(), written: HashSet::new(), wanted: Vec::new(), failed: false };
     w.element(svg, Some(size), 0);
+    let tree = doc.containing_shadow_root(svg);
     let mut inlined = 0;
     while let Some(id) = w.wanted.pop() {
         if w.failed || inlined >= MAX_REFERENCES || w.written.contains(&id) {
             continue;
         }
         let ids = w.shared.ids.get_or_insert_with(|| ids_of(doc));
-        let target = doc.atom(&id).and_then(|id| ids.get(&id)).copied();
+        let target = doc.atom(&id).and_then(|id| ids.get(&(tree, id))).copied();
         // An element around this one would contain itself.
         if let Some(target) = target.filter(|&t| t != svg && !doc.ancestors(svg).any(|n| n == t)) {
             inlined += 1;
@@ -634,34 +569,12 @@ mod tests {
     fn draw(html: &str) -> (String, (f32, f32)) {
         let doc = lean_dom::parse_html(html.as_bytes(), None);
         let cx = StyleContext::new(400.0, 300.0);
-        let sheets = crate::css::sheets_from_cache(&doc, &cx, &Default::default(), false).0;
+        let sheets = lean_style::collect_sheets(&doc, &cx);
         let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
         let svg = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::SVG)).last().unwrap();
         let out = serialize(&doc, &styles, svg, true, &mut Shared::default()).unwrap();
         assert!(add(&ImageStore::new(1 << 20), out.0.clone()).is_some(), "{}", out.0);
         out
-    }
-
-    #[test]
-    fn paint_properties_are_repeated() {
-        let e = |s: &str| expose(s.to_owned());
-        assert_eq!(e("a{color:red}"), "a{color:red}");
-        assert_eq!(e("a{fill:red}"), "a{--lean-fill:red;fill:red}");
-        assert_eq!(e("a{x:y;stroke : var(--a, b)!important;}"), "a{x:y;--lean-stroke: var(--a, b)!important;stroke : var(--a, b)!important;}");
-        // Not declarations of these.
-        for s in [
-            "a{object-fit:fill;background:url(data:x;fill:red)}",
-            "a{content:';fill:red'}",
-            "/*;fill:red*/ a{}",
-            ".fill{} fill:hover{color:red}",
-            "a{-webkit-text-fill-color:red;fills:1}",
-        ] {
-            assert_eq!(e(s), s);
-        }
-        // Damaged text must not hang or panic.
-        for s in ["a{fill:", "a{fill:(((", "fill", "a{fill:url(", "a{fill:'\\", "\u{e9};stroke:\u{e9}", "a{fill:/*"] {
-            e(s);
-        }
     }
 
     #[test]

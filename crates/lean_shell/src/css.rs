@@ -6,14 +6,14 @@ use std::collections::{HashMap, HashSet};
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_net::{Client, Response};
 use lean_style::{
-    collect_sheets, LoadedCss, MediaQueryList, SheetOptions, SheetSet, StyleContext, Stylesheet,
-    Url,
+    Adopted, LoadedCss, MediaQueryList, ScopedSheets, SheetCache, SheetOptions, SheetSet, StyleContext, Stylesheet,
+    StylesheetLoader, Url,
 };
 
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{fetch_all, fetch_one, Job};
-use crate::shadow::{below, SHADOW_RENDERING};
+use crate::shadow::{below, AdoptedTexts, Scoped};
 use crate::security::{Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting};
 
 pub(crate) const ACCEPT_CSS: &str = "text/css,*/*;q=0.1";
@@ -164,7 +164,7 @@ pub(crate) fn decode_css(url: &str, res: Result<Response, String>) -> Result<Loa
     // `decode` honours a byte order mark over the label, as CSS asks.
     let (text, _, _) = encoding.decode(&resp.body);
     let final_url = (resp.final_url != url).then_some(resp.final_url);
-    let mut text = crate::svg::expose(text.into_owned());
+    let mut text = text.into_owned();
     text.shrink_to_fit();
     Ok(LoadedCss {
         text,
@@ -174,6 +174,7 @@ pub(crate) fn decode_css(url: &str, res: Result<Response, String>) -> Result<Loa
 
 pub(crate) struct CssOutcome {
     pub sheets: SheetSet,
+    pub scoped: ScopedSheets,
     pub late_fetches: usize,
 }
 
@@ -182,8 +183,8 @@ pub(crate) type CssCache = HashMap<String, Option<LoadedCss>>;
 
 /// Fetches the sheets of `doc` in parallel waves (links first, then the
 /// `@import`s found in what came back) and builds the cascade's sheet set.
-/// Sheets already in `cache` are not fetched again. With `keep`, the texts
-/// stay there for another call after scripts have run.
+/// Sheets already in `cache` are not fetched again, but taken out of it.
+/// `adopted` are the sheets that script gave to shadow roots.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_sheets(
     client: &Client,
@@ -195,7 +196,7 @@ pub(crate) fn load_sheets(
     budget: &Budget,
     errors: &mut Vec<ResourceError>,
     cache: &mut CssCache,
-    keep: bool,
+    adopted: &AdoptedTexts,
 ) -> CssOutcome {
     let quirks = doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
     let job = |mut request: SubresourceRequest| {
@@ -273,12 +274,7 @@ pub(crate) fn load_sheets(
     let late_errors = RefCell::new(Vec::new());
     let loader = |url: &str| -> Option<LoadedCss> {
         let mut cache = cache.borrow_mut();
-        let found = if keep {
-            cache.get(url).cloned()
-        } else {
-            cache.remove(url)
-        };
-        if let Some(found) = found {
+        if let Some(found) = cache.remove(url) {
             return found;
         }
         late.set(late.get() + 1);
@@ -297,27 +293,69 @@ pub(crate) fn load_sheets(
             }
         }
     };
-    let sheets = collect(doc, &cx.clone().with_loader(&loader), false);
+    // A sheet in several trees is asked for once per run.
+    let mut scoped = Scoped::default();
+    let sheets = {
+        let served = RefCell::new(HashMap::new());
+        let loader = |url: &str| -> Option<LoadedCss> {
+            let known = served.borrow().get(url).cloned();
+            known.unwrap_or_else(|| {
+                let css = loader(url);
+                if doc.has_shadow_roots() {
+                    served.borrow_mut().insert(url.to_owned(), css.clone());
+                }
+                css
+            })
+        };
+        let sheets = |root: NodeId, f: &mut dyn FnMut(u32, &str)| {
+            adopted.get(&root).into_iter().flatten().for_each(|(number, text)| f(*number, text));
+        };
+        scoped.follow(doc, cx, &loader, None, Some(&Adopted { version: 1, sheets: &sheets }));
+        collect(doc, &cx.clone().with_loader(&loader), &mut SheetCache::default(), false)
+    };
     errors.extend(late_errors.into_inner());
     CssOutcome {
         sheets,
+        scoped: scoped.sheets,
         late_fetches: late.get(),
     }
 }
 
-/// Collects the sheets of `doc` from texts that are already here. For layout
-/// questions of a running script, which must not wait for the network.
-/// With `hide`, `<noscript>` is not displayed. Also returns whether nothing was
-/// missing; what could not be loaded is not.
-pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache, hide: bool) -> (SheetSet, bool) {
-    let complete = Cell::new(true);
-    let loader = |url: &str| -> Option<LoadedCss> {
-        let known = cache.get(url);
-        complete.set(complete.get() && known.is_some());
+/// Finds the texts of sheets that are already here: nobody waits for the
+/// network.
+pub(crate) struct FromCache<'a> {
+    cache: &'a CssCache,
+    /// Whether nothing was missing so far; what could not be loaded is not.
+    pub complete: Cell<bool>,
+}
+
+impl<'a> FromCache<'a> {
+    pub fn new(cache: &'a CssCache) -> Self {
+        FromCache { cache, complete: Cell::new(true) }
+    }
+}
+
+impl StylesheetLoader for FromCache<'_> {
+    fn load(&self, url: &str) -> Option<LoadedCss> {
+        let known = self.cache.get(url);
+        self.complete.set(self.complete.get() && known.is_some());
         known.cloned().flatten()
-    };
-    let sheets = collect(doc, &cx.clone().with_loader(&loader), hide);
-    (sheets, complete.get())
+    }
+}
+
+/// Collects the sheets of the tree of `doc` from texts that are already here,
+/// for layout questions of a running script. With `hide`, `<noscript>` is not
+/// displayed. Also returns whether nothing was missing.
+pub(crate) fn sheets_from_cache(
+    doc: &Document,
+    cx: &StyleContext,
+    cache: &CssCache,
+    known: &mut SheetCache,
+    hide: bool,
+) -> (SheetSet, bool) {
+    let loader = FromCache::new(cache);
+    let sheets = collect(doc, &cx.clone().with_loader(&loader), known, hide);
+    (sheets, loader.complete.get())
 }
 
 /// Whether there is an element whose content is only for pages without
@@ -326,62 +364,19 @@ pub(crate) fn has_noscript(doc: &Document) -> bool {
     doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::NOSCRIPT))
 }
 
-/// `collect_sheets`, with the paint properties of SVG in `<style>` elements
-/// repeated like those in linked sheets. The document stays as it is, for
-/// scripts can read it: a small one with the same sheets takes its place.
-fn collect(doc: &Document, cx: &StyleContext, hide: bool) -> SheetSet {
-    let ours = |id: &NodeId| matches!(doc.tag(*id), Some(a::STYLE | a::LINK | a::BASE));
-    let paints = |id: NodeId| {
-        doc.tag(id) == Some(a::STYLE) && doc.children(id).filter_map(|c| doc.text(c)).any(crate::svg::has_paint)
-    };
-    let hide = hide && has_noscript(doc);
-    if !hide && !doc.descendants(doc.root()).any(paints) {
-        return collect_sheets(doc, cx);
-    }
-    let mut copy = lean_dom::parse_html(b"<!doctype html><head></head>", None);
-    copy.set_quirks_mode(doc.quirks_mode());
-    let Some(head) = copy.descendants(copy.root()).find(|&n| copy.tag(n) == Some(a::HEAD)) else {
-        return collect_sheets(doc, cx);
-    };
-    for id in doc.descendants(doc.root()).filter(ours) {
-        let tag = doc.tag(id);
-        // Only HTML elements count, and `<style>` in a drawing.
-        if tag != Some(a::STYLE) && !doc.is_html_element(id) {
-            continue;
-        }
-        let new = copy.create_element(doc.tag_name(id).unwrap_or(""));
-        for name in [a::TYPE, a::MEDIA, a::REL, a::HREF, a::DISABLED] {
-            if let Some(value) = doc.attr(id, name) {
-                let _ = copy.set_attr(new, doc.atom_str(name), value);
-            }
-        }
-        if tag == Some(a::STYLE) {
-            let css: String =
-                doc.children(id).filter(|&c| doc.kind(c) == Some(NodeKind::Text)).filter_map(|c| doc.text(c)).collect();
-            let text = copy.create_text(&crate::svg::expose(css));
-            let _ = copy.append_child(new, text);
-        }
-        let _ = copy.append_child(head, new);
-    }
-    if hide {
-        let new = copy.create_element("style");
-        let text = copy.create_text("noscript{display:none!important}");
-        let _ = copy.append_child(new, text);
-        let _ = copy.append_child(head, new);
-    }
-    collect_sheets(&copy, cx)
+/// `collect_sheets`. With `hide`, `<noscript>` is not displayed.
+fn collect(doc: &Document, cx: &StyleContext, known: &mut SheetCache, hide: bool) -> SheetSet {
+    const HIDE: &str = "noscript{display:none!important}";
+    known.collect(doc, cx, (hide && has_noscript(doc)).then_some(HIDE))
 }
 
 /// A hash over everything `collect_sheets` reads: if it stays the same, the
-/// sheet set does too.
+/// sheet set does too. Those of shadow trees are in [`Scoped`] instead.
 pub(crate) fn sheet_signature(doc: &Document) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for id in below(doc, doc.root()) {
+    for id in doc.descendants(doc.root()) {
         let tag = doc.tag(id);
-        if SHADOW_RENDERING && doc.is_shadow_root(id) {
-            id.hash(&mut h);
-        }
         if tag != Some(a::STYLE) && tag != Some(a::LINK) && tag != Some(a::BASE) {
             continue;
         }

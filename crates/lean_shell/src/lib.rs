@@ -65,6 +65,7 @@ pub use relief::{relieve, relieve_with, Relief, Reliever};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
 pub use script_host::LayoutCost;
 pub use scripts::{ScriptReport, SettleReport, SettleRequest};
+pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
 pub use urls::{
     parse_input_url, parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor,

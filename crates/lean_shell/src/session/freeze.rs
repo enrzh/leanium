@@ -9,7 +9,7 @@
 use lean_dom::{atoms as a, Document, NodeId};
 
 use super::forms::{self, TextKind};
-use super::{Before, Engine, PageSession, Update};
+use super::{above, below, Before, Engine, PageSession, Update};
 
 /// Why a page must not be frozen or dropped now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ fn name_of(doc: &Document, node: NodeId) -> [String; 4] {
 }
 
 fn all_controls(doc: &Document) -> Vec<NodeId> {
-    doc.descendants(doc.root())
+    below(doc, doc.root())
         .filter(|&n| doc.is_html_element(n) && matches!(doc.tag(n), Some(a::INPUT | a::SELECT | a::TEXTAREA)))
         .collect()
 }
@@ -105,7 +105,7 @@ impl PageSession<'_> {
             return Some(Hold::Edited);
         }
         let media = |doc: &Document| {
-            doc.descendants(doc.root()).any(|n| matches!(doc.tag_name(n), Some("audio" | "video")))
+            below(doc, doc.root()).any(|n| matches!(doc.tag_name(n), Some("audio" | "video")))
         };
         let media = self.engine.doc(media);
         match &mut self.engine {
@@ -175,7 +175,7 @@ impl PageSession<'_> {
         self.engine.doc(|doc| {
             let changed = |node: &NodeId| {
                 self.defaults.iter().any(|(n, _)| {
-                    n == node || doc.is_alive(*n) && doc.ancestors(*n).any(|above| above == *node)
+                    n == node || doc.is_alive(*n) && above(doc, *n).any(|a| a == *node)
                 })
             };
             let all = all_controls(doc).into_iter().enumerate();

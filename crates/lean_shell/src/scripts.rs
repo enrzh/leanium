@@ -28,7 +28,7 @@ use lean_js::{
 use lean_layout::LayoutResult;
 use lean_net::{CacheMode, Client};
 use lean_paint::FontContext;
-use lean_style::{SheetSet, StyleContext, StyleMap, Url};
+use lean_style::{ScopedSheets, SheetSet, StyleContext, StyleMap, Url};
 
 use crate::clock::Clock;
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
@@ -45,6 +45,7 @@ use crate::security::{
 #[path = "loading.rs"]
 pub(crate) mod loading;
 
+use crate::shadow::{adopted_texts, undefined, AdoptedTexts, ScopeCounts};
 use loading::{Loading, Orders};
 
 /// Looks after the workers of a page.
@@ -168,6 +169,8 @@ pub struct ScriptReport {
     pub layout_time: Duration,
     /// Why the whole page was laid out for scripts, with counts.
     pub rebuilt: Vec<(&'static str, usize)>,
+    /// How often the style sheets of shadow trees were looked for.
+    pub scopes: ScopeCounts,
     /// Full style computations and layouts of the page itself after scripts.
     pub restyles: usize,
     /// Whether the time was up before the page came to rest.
@@ -356,6 +359,11 @@ impl Drop for Watchdog {
 pub(crate) struct ScriptOutcome {
     pub document: Document,
     pub sheets: SheetSet,
+    pub scoped: ScopedSheets,
+    /// Custom elements that have no definition.
+    pub undefined: HashSet<NodeId>,
+    /// The sheets that shadow roots have adopted, unless `fresh`.
+    pub adopted: AdoptedTexts,
     /// Whether `sheets` are those of the document as it is now.
     pub fresh: bool,
     pub report: ScriptReport,
@@ -1219,6 +1227,11 @@ impl<'a> Driver<'a> {
                 services.boxes.are_of(view.version)
             });
         }
+        let (undefined, adopted) = self.js.with_view(|view| {
+            let doc = view.document;
+            let lacking = doc.has_shadow_roots() && !self.services.borrow().is_fresh(doc);
+            (undefined(doc, view), if lacking { adopted_texts(doc, view) } else { AdoptedTexts::new() })
+        });
         // The host inside holds the other reference to the services.
         let mut document = self.js.into_document();
         if max_depth > 0 {
@@ -1234,6 +1247,7 @@ impl<'a> Driver<'a> {
         report.workers = services.workers;
         report.errors = std::mem::take(&mut services.messages).into_iter().collect();
         report.errors.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        report.scopes = services.scoped.counts;
         report.rebuilt = std::mem::take(&mut services.rebuilt).into_iter().collect();
         let fresh = services.is_fresh(&document);
         let boxes = std::mem::take(&mut services.boxes);
@@ -1241,6 +1255,9 @@ impl<'a> Driver<'a> {
             document,
             fresh,
             sheets: std::mem::take(&mut services.sheets),
+            scoped: std::mem::take(&mut services.scoped.sheets),
+            undefined,
+            adopted,
             report,
             mutations: self.mutations,
             loaded: self.loaded,

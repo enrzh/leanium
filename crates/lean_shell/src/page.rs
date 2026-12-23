@@ -1,17 +1,18 @@
 //! The loaded page and the types around it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
 use lean_dom::{atoms, Document, NodeId};
 use lean_paint::{FontContext, ImageId, ImageStore};
-use lean_style::{FontFace, SheetSet, StyleMap, Url};
+use lean_style::{FontFace, ScopedSheets, SheetSet, StyleMap, Url};
 
 use crate::options::Viewport;
 use crate::scripts::ScriptReport;
 use crate::security::{Initiator, PageSecurity};
+use crate::shadow::Sheets;
 use crate::svg::Drawings;
 
 /// What kind of resource an error is about.
@@ -216,6 +217,10 @@ pub struct LoadedPage {
     pub base_url: Url,
     /// The author style sheets in cascade order.
     pub sheets: SheetSet,
+    /// Those of shadow trees.
+    pub(crate) scoped: ScopedSheets,
+    /// The custom elements without a definition; `None` if none has one.
+    pub(crate) undefined: Option<HashSet<NodeId>>,
     /// The images.
     pub images: LoadedImages,
     /// Stage times of the load.
@@ -236,6 +241,14 @@ pub struct LoadedPage {
 }
 
 impl LoadedPage {
+    pub(crate) fn is_defined(&self, node: NodeId) -> bool {
+        self.undefined.as_ref().is_some_and(|u| !u.contains(&node))
+    }
+
+    pub(crate) fn sheets_of_trees<'a>(&'a self, defined: &'a dyn Fn(NodeId) -> bool) -> Sheets<'a> {
+        Sheets { document: &self.sheets, scoped: &self.scoped, defined }
+    }
+
     /// For [`LoadOptions::initiator`](crate::LoadOptions::initiator) of a load that a link on this page starts.
     pub fn as_initiator(&self) -> Initiator {
         self.security.as_initiator()

@@ -73,6 +73,8 @@ pub fn stats_json(s: &StatsInput) -> String {
             "sub_resources_requested",
             p.counts.resources_requested as u64,
         )
+        .uint("shadow_roots", p.scoped.count().0 as u64)
+        .uint("scopes", p.scoped.count().1 as u64)
         .uint("css_late_fetches", p.counts.css_late_fetches as u64)
         .uint("resource_errors", p.errors.len() as u64)
         .uint("security_warnings", p.security.warnings().len() as u64);
@@ -113,6 +115,7 @@ pub fn stats_json(s: &StatsInput) -> String {
                 .uint("glyph_cache", mem.fonts.glyph_cache_bytes as u64)
                 .uint("lookup", mem.fonts.lookup_bytes as u64),
         )
+        .uint("sheets", (p.sheets.memory_usage() + p.scoped.total_memory()) as u64)
         .uint("display_list", mem.display_list as u64)
         .uint("net_cache", s.client.memory_usage() as u64)
         .opt_uint("rss", s.process.rss_bytes)
@@ -206,6 +209,13 @@ pub fn stats_json(s: &StatsInput) -> String {
                 .float("restyle_for_script_ms", ms(js.layout_cost.restyle))
                 .float("containers_for_script_ms", ms(js.layout_cost.containers))
                 .object("rebuilt", js.rebuilt.iter().fold(JsonObject::new(), |o, (why, n)| o.uint(why, *n as u64)))
+                .object(
+                    "scopes",
+                    JsonObject::new()
+                        .uint("collects", js.scopes.collects as u64)
+                        .uint("updates", js.scopes.updates as u64)
+                        .uint("changed", js.scopes.changed as u64),
+                )
                 .object("settle", settle)
                 .uint("restyles", js.restyles as u64)
                 .boolean("timed_out", js.timed_out)

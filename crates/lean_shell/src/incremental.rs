@@ -14,7 +14,7 @@ use lean_js::{DomChange, DomView};
 use lean_layout::Change;
 use lean_style::{compute_styles_with, Damage, RestyleResult, SheetSet, StyleChange, StyleContext, StyleMap};
 
-use crate::shadow::{above, below, is_connected};
+use crate::shadow::{above, below, is_connected, Scoped};
 
 /// More new or changed boxes than this are laid out faster together.
 pub(crate) const MANY_CHANGES: usize = 500;
@@ -172,8 +172,16 @@ pub(crate) struct Look {
 }
 
 impl Look {
-    /// Notes what script did since the last time.
-    pub fn gather(&mut self, view: &DomView) {
+    /// Notes what script did since the last time. `scoped` knows what happened
+    /// to shadow trees. Returns that.
+    pub fn gather(&mut self, view: &DomView, scoped: &mut Scoped) -> Vec<StyleChange> {
+        let news = scoped.news(view.document, Some(view));
+        self.gather_records(view);
+        news.iter().for_each(|n| self.tell(n.clone()));
+        news
+    }
+
+    fn gather_records(&mut self, view: &DomView) {
         let Some(at) = self.at.replace(view.version) else {
             self.told = None;
             return;
@@ -196,6 +204,12 @@ impl Look {
         if let Some(told) = &mut self.told {
             told.push(change);
         }
+    }
+
+    /// What happened to the document since it was styled, `None` if that is not
+    /// known.
+    pub fn told(&self) -> Option<&[StyleChange]> {
+        self.told.as_deref()
     }
 
     /// The document has this version after the changes that were told.
@@ -282,7 +296,8 @@ mod tests {
     use lean_js::{JsConfig, JsHost, JsRuntime, LogLevel};
     use lean_layout::{layout_document, LayoutResult, NoImages, Size};
     use lean_paint::FontContext;
-    use lean_style::collect_sheets;
+    use lean_style::{collect_sheets, Adopted, LoadedCss, ScopedSheets};
+    use crate::shadow::Sheets;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -303,7 +318,9 @@ mod tests {
             return Number(state >> 33n) % Math.max(n, 1);
         };
         const root = document.querySelector('main');
-        const all = () => [...root.querySelectorAll('*')];
+        const roots = [], sheet = new CSSStyleSheet();
+        // Those in shadow trees too.
+        const all = () => [root, ...roots].flatMap(r => [...r.querySelectorAll('*')]);
         const element = () => { const e = [root, ...all()]; return e[roll(e.length)]; };
         const any = () => { const e = element(); return e.childNodes[roll(e.childNodes.length)] ?? e; };
         const kept = [];
@@ -313,7 +330,7 @@ mod tests {
             return e;
         };
         const change = () => {
-            switch (roll(13)) {
+            switch (roll(17)) {
                 case 0: case 1: element().className = ['a', 'b', 'c', 'd', 'e', 'f', 'box', 'a b', 'c box', ''][roll(10)]; break;
                 case 2: {
                     const [e, name] = [element(), ['id', 'title', 'style'][roll(3)]];
@@ -331,12 +348,36 @@ mod tests {
                 case 9: { const e = make(); element().append(e); e.append(make()); e.className = 'c'; e.firstChild.remove(); break; }
                 case 10: { const e = kept[0]; if (e?.nodeType === 1) { e.append(make()); e.className = 'a'; e.firstChild?.remove(); } break; }
                 case 11: { const e = element(); if (e !== root) e.replaceWith(make()); break; }
+                case 12: {
+                    const e = element();
+                    if (e === root || e.shadowRoot || !['DIV', 'P', 'SECTION', 'SPAN'].includes(e.tagName)) break;
+                    const r = e.attachShadow({ mode: 'open' });
+                    r.innerHTML = '<style>:host{padding:3px} :host(.a){margin:2px} ::slotted(.b){height:9px} p{color:red;width:70px}</style><p class=a><slot></slot></p><slot name=x>else <b>this</b></slot>';
+                    roots.push(r);
+                    break;
+                }
+                case 13: { const e = element(); if (e !== root) e.slot = ['', 'x', 'y'][roll(3)]; break; }
+                case 14: {
+                    const r = roots[roll(roots.length)];
+                    if (!r) break;
+                    if (roll(2)) r.append(make());
+                    else (r.querySelector('slot') ?? r.lastChild)?.remove();
+                    break;
+                }
+                case 15: {
+                    const r = roots[roll(roots.length)];
+                    if (!r) break;
+                    if (roll(2)) r.adoptedStyleSheets = roll(2) ? [sheet] : [];
+                    else sheet.replaceSync(`p{height:${roll(30)}px}`);
+                    break;
+                }
                 default: element().appendChild(make());
             }
         };
         for (let step = 0; step < 40; step++) {
             if (roll(3)) root.offsetWidth; else getComputedStyle(root).color;
-            for (let i = roll(5); i >= 0; i--) change();
+            // A host cannot be moved into its own tree.
+            for (let i = roll(5); i >= 0; i--) try { change(); } catch (e) { if (e.name !== 'HierarchyRequestError') throw e; }
         }
     })";
 
@@ -351,6 +392,9 @@ mod tests {
     /// time to compare.
     struct Check {
         look: Look,
+        scoped: Scoped,
+        /// Shadow trees and changed slots that were told.
+        news: Rc<RefCell<(usize, usize)>>,
         styles: Option<StyleMap>,
         layout: Option<LayoutResult>,
         fonts: FontContext,
@@ -367,6 +411,22 @@ mod tests {
             let size = Size::new(500.0, 400.0);
             let cx = StyleContext::new(500.0, 400.0);
             let sheets = collect_sheets(doc, &cx);
+            let news = self.look.gather(view, &mut self.scoped);
+            for n in &news {
+                let mut count = self.news.borrow_mut();
+                count.0 += usize::from(matches!(n, StyleChange::ShadowAttached { .. }));
+                count.1 += usize::from(matches!(n, StyleChange::SlotChanged { .. }));
+            }
+            let texts = |root: NodeId, f: &mut dyn FnMut(u32, &str)| view.adopted_sheets(root).for_each(|(n, t)| f(n, t));
+            let adopted = Adopted { version: view.adopted_version(), sheets: &texts };
+            let none = |_: &str| -> Option<LoadedCss> { None };
+            self.scoped.follow(doc, &cx, &none, self.look.told(), Some(&adopted));
+            let defined = |n: NodeId| view.is_defined(n);
+            let mut anew = ScopedSheets::new();
+            anew.collect(doc, &cx, Some(&adopted));
+            let bare = cx;
+            let cx = Sheets { document: &sheets, scoped: &self.scoped.sheets, defined: &defined }.dress(&bare, None);
+            let fresh_cx = Sheets { document: &sheets, scoped: &anew, defined: &defined }.dress(&bare, None);
             let settle = |styles: &mut StyleMap, layout: &mut LayoutResult| {
                 lean_layout::settle_containers(
                     layout,
@@ -378,7 +438,6 @@ mod tests {
                     },
                 );
             };
-            self.look.gather(view);
             let mut counts = self.counts.borrow_mut();
             counts.0 += 1;
             counts.1 += usize::from(self.look.told.is_some());
@@ -395,10 +454,10 @@ mod tests {
             }
             let l = self.layout.as_mut().unwrap();
             settle(map, l);
-            let mut new = compute_styles_with(doc, &cx, &sheets);
+            let mut new = compute_styles_with(doc, &fresh_cx, &sheets);
             let mut page = layout_document(doc, &new, fonts, &NoImages, size);
             settle(&mut new, &mut page);
-            for n in doc.descendants(doc.root()).filter(|&n| doc.is_element(n)) {
+            for n in below(doc, doc.root()).filter(|&n| doc.is_element(n)) {
                 let at = format!("{:?} {n:?}, seed {}, question {}", doc.tag_name(n), self.seed, counts.0);
                 let mut wrong = self.wrong.borrow_mut();
                 if plain(map, n) != plain(&new, n) {
@@ -435,10 +494,15 @@ mod tests {
     #[test]
     fn following_equals_starting_over() {
         let (counts, wrong) = (Rc::new(RefCell::new((0, 0))), Rc::new(RefCell::new(Vec::new())));
-        for seed in 0..60 {
+        let news = Rc::new(RefCell::new((0, 0)));
+        // More on request.
+        let runs = std::env::var("LEANIUM_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+        for seed in 0..runs {
             let doc = lean_dom::parse_html(PAGE.as_bytes(), None);
             let host = Check {
                 look: Look::default(),
+                scoped: Scoped::default(),
+                news: news.clone(),
                 styles: None,
                 layout: None,
                 fonts: FontContext::new(),
@@ -451,6 +515,8 @@ mod tests {
             assert!(wrong.borrow().is_empty(), "{:#?}", wrong.borrow());
         }
         let (all, followed) = *counts.borrow();
-        assert!(all >= 60 * 30 && followed >= all - 60, "{followed} of {all}");
+        assert!(all >= runs * 30 && followed >= all - runs, "{followed} of {all}");
+        let (trees, slots) = *news.borrow();
+        assert!(trees > runs && slots > runs / 2, "{trees} shadow trees, {slots} slots");
     }
 }
