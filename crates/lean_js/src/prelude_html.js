@@ -22,7 +22,7 @@
     get labels() {
       const byId = this.id ? [...document.querySelectorAll(`label[for="${CSS.escape(this.id)}"]`)] : [];
       const around = this.closest('label');
-      return around && !byId.includes(around) ? [...byId, around] : byId;
+      return native.nodeList(this, around && !byId.includes(around) ? [...byId, around] : byId);
     },
   };
   const textControl = {

@@ -854,8 +854,9 @@ impl State {
             None => name,
         });
         self.before_attribute(el, atom);
+        let lists = self.lists_with(el, atom);
         self.doc.set_attr_qualified(el, uri, name, value)?;
-        self.attribute_changed(el, atom, self.doc.id(el), 0);
+        self.attribute_changed(el, atom, self.doc.id(el), lists);
         Ok(())
     }
 
@@ -871,8 +872,9 @@ impl State {
         }
         self.index.ensure(&self.doc, &mut self.wrappers);
         self.before_attribute(el, name);
+        let lists = self.lists_with(el, name);
         if self.doc.remove_attr_ns(el, ns, name)? {
-            self.attribute_changed(el, name, self.doc.id(el), 0);
+            self.attribute_changed(el, name, self.doc.id(el), lists);
         }
         Ok(())
     }
@@ -909,11 +911,11 @@ impl State {
         self.observers.attribute(&self.doc, el, name, old);
     }
 
-    /// Which collections by class name an element is in, before its attribute
+    /// Which collections an element is in for its attribute, before that
     /// changes.
     fn lists_with(&self, el: NodeId, name: Atom) -> u32 {
-        if name == atoms::CLASS {
-            self.collections.with_class(&self.doc, el)
+        if matches!(name, atoms::CLASS | atoms::HREF | atoms::NAME) {
+            self.collections.with_attribute(&self.doc, el, name)
         } else {
             0
         }
@@ -931,6 +933,9 @@ impl State {
             if let Some(new) = self.doc.id(el) {
                 self.index.add_id(new, el);
             }
+        }
+        if name == atoms::HREF || name == atoms::NAME {
+            self.collections.attribute_changed(&self.doc, name, el, lists);
         }
         if (name == atoms::SRC || name == atoms::HREF)
             && matches!(self.doc.tag(el), Some(atoms::SCRIPT | atoms::LINK))

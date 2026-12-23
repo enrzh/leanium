@@ -403,6 +403,7 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
     let known = state.index.known_connected(state.doc.root()).is_some();
     state.index.tree_version += 1;
     state.index.class_version += 1;
+    state.collections.attributes_came();
     if known {
         for &(parent, first) in &runs {
             if !state.is_connected(parent) {

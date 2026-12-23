@@ -66,6 +66,26 @@ pub(crate) fn record_indexed(
     });
 }
 
+/// Notes the callbacks of a named property handler.
+pub(crate) fn record_named(
+    getter: impl v8::MapFnTo<v8::NamedPropertyGetterCallback>,
+    setter: impl v8::MapFnTo<v8::NamedPropertySetterCallback>,
+    query: impl v8::MapFnTo<v8::NamedPropertyQueryCallback>,
+    deleter: impl v8::MapFnTo<v8::NamedPropertyDeleterCallback>,
+    enumerator: impl v8::MapFnTo<v8::NamedPropertyEnumeratorCallback>,
+    definer: impl v8::MapFnTo<v8::NamedPropertyDefinerCallback>,
+) {
+    let all = [
+        v8::ExternalReference { named_getter: getter.map_fn_to() },
+        v8::ExternalReference { named_setter: setter.map_fn_to() },
+        v8::ExternalReference { named_query: query.map_fn_to() },
+        v8::ExternalReference { named_deleter: deleter.map_fn_to() },
+        v8::ExternalReference { enumerator: enumerator.map_fn_to() },
+        v8::ExternalReference { named_definer: definer.map_fn_to() },
+    ];
+    all.into_iter().for_each(record);
+}
+
 /// Notes the getter of a lazily resolved global.
 pub(crate) fn record_lazy(getter: impl v8::MapFnTo<v8::AccessorNameGetterCallback>) {
     record(v8::ExternalReference {
