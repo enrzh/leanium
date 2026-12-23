@@ -22,7 +22,7 @@ use crate::map::PSEUDOS;
 use crate::rules::{AtomCache, FastMap, Rank, Rule, RuleSet};
 use crate::scope::{Shadows, CONTEXT, MAX_CONTEXTS, OWN, OWN_CONTEXT};
 use crate::selector::{ElementRef, Kids, PseudoElement, Selectors, Tree};
-use crate::within::{self, Scopes, Within};
+use crate::within::{self, RootCache, Scopes, Within};
 
 /// Numbered lists of blocks in cascade order. Number 0 is the empty list.
 /// If rules of several trees apply, [`CONTEXT`] or [`OWN_CONTEXT`] stands
@@ -98,6 +98,7 @@ pub(crate) struct Matcher<'a> {
     /// Which conditions of rules are met. Not needed if all rules apply.
     pub conditions: &'a [bool],
     scopes: Scopes,
+    scope_roots: RootCache,
     pub atoms: AtomCache,
     pub lists: Lists,
     caches: SelectorCaches,
@@ -135,6 +136,7 @@ impl<'a> Matcher<'a> {
             link,
             conditions: &[],
             scopes,
+            scope_roots: RootCache::default(),
             atoms,
             lists,
             caches: SelectorCaches::default(),
@@ -272,6 +274,7 @@ impl<'a> Matcher<'a> {
             context: if self.shadows.is_some() { OWN } else { 0 },
             conditions: self.conditions,
             scopes: &self.scopes,
+            roots: &mut self.scope_roots,
             ranks: &mut self.ranks,
         };
         search.run(rules.for_any(self.attrs), &self.buckets, &rules.buckets);
@@ -296,6 +299,7 @@ impl<'a> Matcher<'a> {
             context,
             conditions: self.conditions,
             scopes: &self.scopes,
+            roots: &mut self.scope_roots,
             ranks: &mut self.ranks,
         };
         search.run(rules, &[], &[]);
@@ -418,6 +422,7 @@ struct Search<'m, 'a, const FLAT: bool> {
     context: u16,
     conditions: &'m [bool],
     scopes: &'m [Within],
+    roots: &'m mut RootCache,
     ranks: &'m mut [Vec<Rank>; 1 + PSEUDOS],
 }
 
@@ -458,7 +463,7 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                         let hashes = Some(&rule.hashes);
                         matches_selector(&rule.selector, 0, hashes, self.element, &mut cx)
                     } else {
-                        let all = (self.conditions, self.scopes);
+                        let all = (self.conditions, self.scopes, &mut *self.roots);
                         matches_if(all, rule, self.element, &mut rank, &mut cx)
                     };
                     if is_match {
@@ -488,7 +493,7 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
 /// Matches a rule in an `@media` or `@scope`.
 #[inline(never)]
 fn matches_if<const FLAT: bool>(
-    (conditions, scopes): (&[bool], &[Within]),
+    (conditions, scopes, roots): (&[bool], &[Within], &mut RootCache),
     rule: &Rule,
     element: ElementRef<FLAT>,
     rank: &mut Rank,
@@ -500,7 +505,7 @@ fn matches_if<const FLAT: bool>(
     if rule.scope == 0 {
         return matches_selector(&rule.selector, 0, Some(&rule.hashes), element, cx);
     }
-    let hops = within::match_rule(scopes, rule, element, cx);
+    let hops = within::match_rule(scopes, roots, rule, element, cx);
     *rank = rank.near(hops.unwrap_or(0));
     hops.is_some()
 }

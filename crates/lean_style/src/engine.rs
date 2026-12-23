@@ -1061,6 +1061,7 @@ impl Styler {
                     pseudo,
                     condition,
                     needs: crate::rules::needs(selector),
+                    by_root: rule.scope != 0 && crate::selector::asks_for_scope(selector),
                     scope: match rule.scope {
                         0 => 0,
                         s => scopes + s as u32,

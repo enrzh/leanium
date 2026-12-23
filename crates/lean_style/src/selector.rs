@@ -741,6 +741,20 @@ pub(crate) fn uses(s: &Selector<Selectors>) -> (bool, bool) {
     all
 }
 
+/// Whether the selector depends on what `:scope` stands for.
+pub(crate) fn asks_for_scope(s: &Selector<Selectors>) -> bool {
+    let any = |l: &[Selector<Selectors>]| l.iter().any(asks_for_scope);
+    s.iter_raw_match_order().any(|c| match c {
+        Component::Scope | Component::ImplicitScope => true,
+        Component::Has(l) => l.iter().any(|r| asks_for_scope(&r.selector)),
+        Component::Is(l) | Component::Where(l) | Component::Negation(l) => any(l.slice()),
+        Component::NthOf(n) => any(n.selectors()),
+        Component::Host(Some(s)) | Component::Slotted(s) => asks_for_scope(s),
+        Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => any(l.slice()),
+        _ => false,
+    })
+}
+
 // ----- matching -----
 
 /// A document prepared for matching.
@@ -857,7 +871,7 @@ impl Kids<'_> {
 /// trees: matching does not have to ask then.
 #[derive(Clone, Copy)]
 pub(crate) struct ElementRef<'a, const FLAT: bool> {
-    tree: &'a Tree<'a>,
+    pub tree: &'a Tree<'a>,
     pub id: NodeId,
 }
 
