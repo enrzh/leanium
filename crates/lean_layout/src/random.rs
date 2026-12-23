@@ -675,7 +675,8 @@ impl Live {
             }
         }
         if got.len() != want.len() {
-            return Some("boxes of missing nodes".into());
+            let more: Vec<_> = got.keys().filter(|n| !want.contains_key(n)).collect();
+            return Some(format!("boxes of missing nodes {more:?}{}", trees()));
         }
         if (a.width - b.width).abs() > 0.1 || (a.height - b.height).abs() > 0.1 {
             return Some(format!("size {a:?}, want {b:?}{}", trees()));
@@ -1226,7 +1227,9 @@ fn shadow_updates_equal_full_layout() {
     let (rounds, first) = (number("ROUNDS").unwrap_or(400), number("SEED").unwrap_or(1));
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
-    for seed in first..first + rounds {
+    // These went wrong once: slots and hosts that enter the top layer while
+    // what is in them changes.
+    for seed in (first..first + rounds).chain([5_058_511, 23_074_300]) {
         let start = seed.wrapping_mul(0x9E37_79B9);
         let mut rng = Random(start);
         let props = if seed % 3 > 0 { &PROPS[..12] } else { PROPS };

@@ -547,7 +547,7 @@ impl<'a> Update<'a> {
                 work.push((0, Some((parent, id)), *c));
             }
         }
-        let (left, moved) = self.raise(changes, &mut work);
+        let (left, moved) = self.raise(changes, first, &mut work);
         // Nothing is known yet about nodes that are new here.
         for c in changes {
             let (Change::Inserted(node) | Change::Children(node)) = *c else {
@@ -702,7 +702,12 @@ impl<'a> Update<'a> {
     /// get new boxes are `done`, see [`settle_tops`](Self::settle_tops).
     /// Returns those that left it, and if any did or are new, whether numbers
     /// and counters may be different.
-    fn raise(&mut self, changes: &[Change], work: &mut Work) -> (Vec<NodeId>, Option<bool>) {
+    fn raise(
+        &mut self,
+        changes: &[Change],
+        first: bool,
+        work: &mut Work,
+    ) -> (Vec<NodeId>, Option<bool>) {
         self.tops = build::raised(self.nodes, self.map, self.images, &self.r.tree.skips);
         let was = std::mem::take(&mut self.r.tree.tops);
         let (mut left, mut moved) = (Vec::new(), None);
@@ -779,8 +784,13 @@ impl<'a> Update<'a> {
                 let gone = Change::Removed { node, parent };
                 work.push((0, Some((parent, id)), gone));
             } else if self.index().nodes.get(node.index()) == Some(&HOLLOW)
-                // Its former children are not known as such any more.
+                // Its former children are not known as such any more, nor are
+                // those of what is in it if nothing was known until now.
                 || fresh.contains(&node)
+                || first && changes.iter().any(|c| match c {
+                    Change::Children(n) => nodes.ancestors(*n).any(|n| n == node),
+                    _ => false,
+                })
                 || work.iter().filter_map(|w| w.1).any(|(p, id)| {
                     let up = nodes.ancestors(p).chain([p]);
                     id != NONE && up.into_iter().any(|n| n == node)
