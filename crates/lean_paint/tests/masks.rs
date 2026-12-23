@@ -341,7 +341,288 @@ fn changed_areas_are_found() {
     let area = a.changed_area(&c).unwrap();
     assert!(area.x >= 10.0 && area.right() <= 48.0, "{area:?}");
     // Another transform moves everything inside.
-    assert!(a.changed_area(&list(&[RED; 4], 1.0)).unwrap().width > 1e6);
+    assert_eq!(a.changed_area(&list(&[RED; 4], 1.0)), Some(Rect::new(0.0, 5.0, 39.0, 8.0)));
     c.push_opacity(0.5);
     assert!(a.changed_area(&c).unwrap().width > 1e6);
+}
+
+/// Random lists, the same in every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % sides
+    }
+
+    fn rect(&mut self) -> [u8; 4] {
+        [self.roll(50) as u8, self.roll(50) as u8, 1 + self.roll(14) as u8, 1 + self.roll(14) as u8]
+    }
+}
+
+/// One call of a [`DisplayList`]. Lists of these can also be wrong.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Op {
+    Fill([u8; 4], u8),
+    Round([u8; 4], u8),
+    Backdrop([u8; 4], u8),
+    Clip([u8; 4]),
+    RoundClip([u8; 4]),
+    PathClip([u8; 4]),
+    Opacity(u8),
+    Blur(u8),
+    Shadow([u8; 4]),
+    Blend(u8),
+    Mask([u8; 4]),
+    Move([u8; 4]),
+    Scale([u8; 4]),
+    Turn([u8; 4]),
+    PopClip,
+    PopLayer,
+    PopTransform,
+}
+
+impl Op {
+    fn drawing(dice: &mut Dice) -> Self {
+        let (rect, color) = (dice.rect(), dice.roll(4) as u8);
+        match dice.roll(8) {
+            0 => Self::Backdrop(rect, color),
+            1 | 2 => Self::Round(rect, color),
+            _ => Self::Fill(rect, color),
+        }
+    }
+
+    fn opening(dice: &mut Dice) -> Self {
+        let (rect, number) = (dice.rect(), dice.roll(16) as u8);
+        match dice.roll(11) {
+            0 => Self::Clip(rect),
+            1 => Self::RoundClip(rect),
+            2 => Self::PathClip(rect),
+            3 => Self::Opacity(number),
+            4 => Self::Blur(number % 4),
+            5 => Self::Shadow(rect),
+            6 => Self::Blend(number),
+            7 => Self::Mask(rect),
+            8 => Self::Move(rect),
+            9 => Self::Scale(rect),
+            _ => Self::Turn(rect),
+        }
+    }
+
+    /// What ends it.
+    fn end(self) -> Option<Self> {
+        match self {
+            Self::Clip(_) | Self::RoundClip(_) | Self::PathClip(_) => Some(Self::PopClip),
+            Self::Opacity(_) | Self::Blur(_) | Self::Shadow(_) | Self::Blend(_) | Self::Mask(_) => Some(Self::PopLayer),
+            Self::Move(_) | Self::Scale(_) | Self::Turn(_) => Some(Self::PopTransform),
+            _ => None,
+        }
+    }
+
+    fn call(self, l: &mut DisplayList) {
+        let rect = |r: [u8; 4]| Rect::new(r[0].into(), r[1].into(), r[2].into(), r[3].into());
+        let wide = |r: [u8; 4]| Rect::new(r[0].into(), r[1].into(), 34.0, 34.0);
+        let color = |c: u8| [RED, BLUE, Color::rgba(0, 0, 0, 128), Color::rgb(0, 200, 90)][usize::from(c)];
+        match self {
+            Self::Fill(r, c) => l.fill_rect(rect(r), color(c)),
+            Self::Round(r, c) => l.fill_rounded_rect(rect(r), CornerRadii::uniform(3.0), color(c)),
+            Self::Backdrop(r, c) => {
+                let filters = [[Filter::Blur(2.0)], [Filter::Invert(1.0)]][usize::from(c % 2)];
+                l.backdrop(rect(r), CornerRadii::uniform(2.0), 1.0, &filters);
+            }
+            Self::Clip(r) => l.push_clip_rect(wide(r)),
+            Self::RoundClip(r) => l.push_clip_rounded_rect(wide(r), CornerRadii::uniform(6.0)),
+            Self::PathClip(r) => {
+                let (r, w) = (rect(r), wide(r));
+                let corners = [Point::new(r.x, r.y), Point::new(w.right(), r.bottom()), Point::new(r.x, w.bottom())];
+                l.push_clip_path(ClipPath::polygon(&corners, false));
+            }
+            Self::Opacity(n) => l.push_opacity(f32::from(n) / 15.0),
+            Self::Blur(n) => l.push_filter(&[Filter::Blur(f32::from(n))]),
+            Self::Shadow(r) => l.push_filter(&[Filter::DropShadow {
+                offset: Point::new(f32::from(r[0] % 13) - 6.0, f32::from(r[1] % 13) - 6.0),
+                sigma: f32::from(r[2] % 3),
+                color: Color::BLACK,
+            }]),
+            Self::Blend(n) => l.push_blend([BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen][usize::from(n % 3)]),
+            Self::Mask(r) => {
+                let stops = [stop(0.0, Color::BLACK), stop(1.0, Color::rgba(0, 0, 0, 0))];
+                let (start, end) = linear_gradient_line(wide(r), 90.0);
+                let kind = GradientKind::Linear { start, end };
+                let image = MaskImage::Gradient { kind, repeating: false, stops: &stops };
+                l.push_mask(image, wide(r), once(wide(r)), MaskMode::Alpha);
+            }
+            Self::Move(r) => l.push_transform(Affine::translate(f32::from(r[2]) - 7.0, f32::from(r[3]) - 7.0)),
+            Self::Scale(r) => l.push_transform(Affine::scale(f32::from(r[2]) / 7.0, f32::from(r[3]) / 7.0)),
+            Self::Turn(r) => {
+                let (sin, cos) = f32::from(r[2]).sin_cos();
+                let (x, y) = (f32::from(r[0]), f32::from(r[1]));
+                let turn = Affine { a: cos, b: sin, c: -sin, d: cos, e: 0.0, f: 0.0 };
+                l.push_transform(Affine::translate(x, y).concat(&turn).concat(&Affine::translate(-x, -y)));
+            }
+            Self::PopClip => l.pop_clip(),
+            Self::PopLayer => l.pop_layer(),
+            Self::PopTransform => l.pop_transform(),
+        }
+    }
+}
+
+impl Dice {
+    /// Well nested ones.
+    fn ops(&mut self, depth: u32, out: &mut Vec<Op>) {
+        for _ in 0..1 + self.roll(4) {
+            if depth == 0 || self.roll(2) == 0 {
+                out.push(Op::drawing(self));
+                continue;
+            }
+            let open = Op::opening(self);
+            out.push(open);
+            self.ops(depth - 1, out);
+            out.extend(open.end());
+        }
+    }
+
+    /// Makes another list. Unless `crossed`, all stays well nested.
+    fn change_ops(&mut self, ops: &mut Vec<Op>, crossed: bool) {
+        let at = self.roll(ops.len() as u64 + 1) as usize;
+        let old = ops.get(at).copied();
+        let ends = |op: Op| matches!(op, Op::PopClip | Op::PopLayer | Op::PopTransform);
+        match (self.roll(6), old) {
+            (0, _) if crossed => {
+                let op = Op::opening(self);
+                let ops_now = [op, op.end().unwrap_or(op)];
+                ops.insert(at, ops_now[self.roll(2) as usize]);
+            }
+            (1, Some(_)) if crossed => drop(ops.remove(at)),
+            (2, Some(op)) if op.end().is_none() && !ends(op) => drop(ops.remove(at)),
+            (3, _) | (_, None) => {
+                let mut more = Vec::new();
+                self.ops(2, &mut more);
+                ops.splice(at..at, more);
+            }
+            (_, Some(op)) if op.end().is_some() => {
+                // One of the same kind, with other numbers.
+                let other = std::iter::repeat_with(|| Op::opening(self)).find(|o| o.end() == op.end());
+                ops[at] = other.unwrap_or(op);
+            }
+            (_, Some(op)) if !ends(op) => ops[at] = Op::drawing(self),
+            _ => ops.insert(at, Op::drawing(self)),
+        }
+    }
+}
+
+/// Paints a change twice: all of the new picture, and only the changed area
+/// of it over the old one. Returns that area.
+#[track_caller]
+fn paint_change(old: &[Op], new: &[Op], scale: f32) -> Option<Rect> {
+    const SIZE: u32 = 72;
+    let images = ImageStore::default();
+    let fonts = FontContext::without_system_fonts(FontBudget::default());
+    let list = |ops: &[Op]| {
+        let mut l = DisplayList::new();
+        ops.iter().for_each(|o| o.call(&mut l));
+        l
+    };
+    let (a, b) = (list(old), list(new));
+    let area = a.changed_area(&b);
+    // The same in both directions, but for rounding.
+    let edges = |r: Rect| [r.x, r.y, r.right(), r.bottom()];
+    let alike = match (area, b.changed_area(&a)) {
+        (Some(r), Some(s)) => edges(r).iter().zip(edges(s)).all(|(x, y)| (x - y).abs() < 0.01),
+        (r, s) => r == s,
+    };
+    assert!(alike, "{old:?}\n{new:?}");
+    let all = |l: &DisplayList| render(l, &images, &fonts, SIZE, SIZE, scale, Color::WHITE).unwrap();
+    let (mut shown, want) = (all(&a), all(&b));
+    if let Some(r) = area {
+        // A pixel more on each side for smooth edges, as in the window.
+        let low = |v: f32| (v * scale - 1.0).floor().clamp(0.0, SIZE as f32) as u32;
+        let high = |v: f32| (v * scale + 1.0).ceil().clamp(0.0, SIZE as f32) as u32;
+        let (x, y) = (low(r.x), low(r.y));
+        let (width, height) = (high(r.right()).saturating_sub(x), high(r.bottom()).saturating_sub(y));
+        if width > 0 && height > 0 {
+            let region = DeviceRect { x: x as i32, y: y as i32, width, height };
+            let part = render_region(&b, &images, &fonts, scale, Color::WHITE, region).unwrap();
+            for (row, line) in part.data().chunks_exact(width as usize * 4).enumerate() {
+                let to = ((y as usize + row) * SIZE as usize + x as usize) * 4;
+                shown.data_mut()[to..to + line.len()].copy_from_slice(line);
+            }
+        }
+    }
+    // A group of one box is painted without a surface, which rounds once less.
+    let wrong = shown.data().iter().zip(want.data()).position(|(s, w)| s.abs_diff(*w) > 1);
+    if let Some(i) = wrong {
+        let (x, y) = (i as u32 / 4 % SIZE, i as u32 / 4 / SIZE);
+        let (is, want) = (px(&shown, x, y), px(&want, x, y));
+        panic!("{x},{y} at {scale} is {is:?}, not {want:?}; {area:?}\n{old:?}\n{new:?}");
+    }
+    area
+}
+
+fn random_changes(seed: u64, rounds: usize, crossed: bool) {
+    let mut dice = Dice(seed);
+    let mut parts = 0;
+    for _ in 0..rounds {
+        let mut old = Vec::new();
+        dice.ops(3, &mut old);
+        if crossed {
+            for _ in 0..1 + dice.roll(4) {
+                let (i, j) = (dice.roll(old.len() as u64), dice.roll(old.len() as u64));
+                old.swap(i as usize, j as usize);
+            }
+        }
+        let mut new = old.clone();
+        for _ in 0..1 + dice.roll(2) {
+            dice.change_ops(&mut new, crossed);
+        }
+        let area = paint_change(&old, &new, 1.0 + dice.roll(2) as f32);
+        assert!(crossed || area.is_none_or(|r| r.width < 1e6), "{old:?}\n{new:?}");
+        parts += usize::from(area.is_some_and(|r| r.width < 30.0));
+    }
+    assert!(crossed || parts > rounds / 8, "{parts}");
+}
+
+#[test]
+fn a_change_can_be_painted_alone() {
+    random_changes(1, 4000, false);
+}
+
+#[test]
+fn a_change_in_crossed_ranges_can_be_painted_alone() {
+    random_changes(2, 4000, true);
+    // The clip ends before the transform that starts in it.
+    let list = |x| [Op::Clip([0, 0, 1, 1]), Op::Move([0, 0, x, 7]), Op::PopClip, Op::Fill([9, 9, 9, 9], 0), Op::PopTransform];
+    assert!(paint_change(&list(7), &list(14), 1.0).is_some_and(|r| r.width > 1e6));
+}
+
+/// Cases that once were wrong.
+#[test]
+fn groups_and_filters_do_not_depend_on_the_rest() {
+    let around = |open: &[Op], inner: &[Op]| -> Vec<Op> {
+        let ends = open.iter().rev().filter_map(|o| o.end());
+        open.iter().chain(inner).copied().chain(ends).collect()
+    };
+    let one = Op::Fill([26, 26, 10, 10], 1);
+    let blurred = [Op::Blur(3), one, Op::PopLayer];
+    let black = Op::Fill([26, 26, 10, 10], 2);
+    let far = Op::Fill([2, 2, 3, 3], 0);
+    for (open, inner) in [
+        // The blur goes on outside of the box.
+        (vec![Op::Opacity(13)], &blurred[..]),
+        (vec![Op::Blend(1)], &blurred),
+        // What a group with one box in it shows of the page below.
+        (vec![Op::Opacity(13)], &[Op::Backdrop([20, 20, 20, 20], 1)]),
+        (vec![Op::Opacity(13), Op::Blend(2)], &[black]),
+        // Shadows further away than either offset, and than the mean scale.
+        (vec![Op::Turn([20, 20, 4, 0]), Op::Shadow([12, 12, 0, 0])], &[one]),
+        (vec![Op::Scale([0, 0, 3, 14]), Op::Shadow([6, 12, 0, 0])], &[one]),
+    ] {
+        let below = Op::Fill([10, 10, 30, 30], 3);
+        let old: Vec<Op> = [below].into_iter().chain(around(&open, inner)).collect();
+        let more: Vec<Op> = inner.iter().copied().chain([far]).collect();
+        let new: Vec<Op> = [below].into_iter().chain(around(&open, &more)).collect();
+        for scale in [1.0, 2.0] {
+            paint_change(&old, &new, scale);
+        }
+    }
 }

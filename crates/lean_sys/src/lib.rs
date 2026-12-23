@@ -9,6 +9,7 @@
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
+//! - [`fallback_font`] asks the font service of the system.
 //! - [`available_parallelism`] is a thread-count helper.
 //!
 //! Every `unsafe` block carries a `SAFETY` comment and is exercised by the
@@ -17,10 +18,12 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod fonts;
 mod frozen;
 mod pages;
 mod pressure;
 mod watch;
+pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};

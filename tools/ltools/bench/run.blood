@@ -265,7 +265,11 @@ pub fn run_all(o: Options) needs { ltools.proc.Machine } fails { ltools.Failure 
     }
     // Pairing B: Chrome's screenshot is taken right after `load`, so Leanium's is too.
     let at_load = able.has("--screenshot-at") && mode != "nojs"
-    let local_only = able.has("--local-only")
+    // Chrome runs with every other host blocked; without the same, scripts of a snapshot fetch from
+    // the internet and that is what gets measured. An empty list can also mean that `--help` took too long.
+    if !o.live && !able.has("--local-only") {
+        fail ltools.Failure { why: "`leanium --help` does not list --local-only: snapshots would load from the internet (run it again, or use --live)" }
+    }
     let cpus = ltools.engine.cpus()
 
     let meta = ltools.js.obj()
@@ -286,12 +290,6 @@ pub fn run_all(o: Options) needs { ltools.proc.Machine } fails { ltools.Failure 
     ltools.js.set(mut meta, "wait_idle", ltools.js.f(o.wait_idle))
     ltools.js.set(mut meta, "pairing_b_at_load", ltools.js.b(at_load))
     let warnings: Vec<str> = []
-    // Chrome runs with every other host blocked; without the same, scripts of a snapshot fetch from
-    // the internet and that is what gets measured.
-    if !o.live && !local_only {
-        warnings.push("this leanium has no --local-only: scripts in snapshots may have used the real network (Chrome's cannot)")
-    }
-
     // the floor: a page with nothing in it
     let floor: Vec<f64> = []
     for k in 0..o.runs + 1 {
@@ -314,7 +312,7 @@ pub fn run_all(o: Options) needs { ltools.proc.Machine } fails { ltools.Failure 
         if mode == "nojs" { engines.push(Mode { key: "leanium", extra: ["--no-js"], scripts: false }) }
         if mode == "both" { engines.push(Mode { key: "leanium_nojs", extra: ["--no-js"], scripts: false }) }
         if at_load && page.kind != "scaling" { engines.push(Mode { key: "leanium_load", extra: ["--screenshot-at", "load"], scripts: true }) }
-        if local_only && !o.live {
+        if !o.live {
             for k in 0..engines.len() { engines[k].extra.push("--local-only") }
         }
         let references: Vec<Mode> = [Mode { key: "chrome", extra: [], scripts: o.chrome_js != "off" }]
