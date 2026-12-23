@@ -48,7 +48,7 @@
   const steer = (id, to, kind) => {
     const url = native.resolveFor(`${to}`);
     if (url === null) throw new DOMException(`'${to}' is not a valid URL`, 'SyntaxError');
-    if (url.startsWith('file:') && !href.startsWith('file:')) {
+    if (begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
     if (!native.navigate(id, url, kind)) native.log(3, `navigation from script is not supported here: ${url}`);

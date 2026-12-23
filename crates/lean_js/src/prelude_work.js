@@ -107,12 +107,12 @@
             count(v.source.length * 2);
             return keep(v, new RegExp(v.source, v.flags));
           case MAP: {
-            const c = keep(v, new Map());
+            const c = keep(v, new PageMap());
             for (const [k, x] of [...v]) c.set(copy(k), copy(x));
             return c;
           }
           case SET: {
-            const c = keep(v, new Set());
+            const c = keep(v, new PageSet());
             for (const x of [...v]) c.add(copy(x));
             return c;
           }

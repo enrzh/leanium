@@ -9,7 +9,7 @@ use std::rc::Rc;
 use common::{check, page, run};
 use lean_dom::NodeId;
 use lean_js::{
-    DomView, FrameId, FrameInit, ImageRequest, ImageState, JsConfig, JsHost, JsRuntime, JsValue, LogLevel, MediaControl,
+    DomView, FrameId, FrameInit, HostArg, ImageRequest, ImageState, JsConfig, JsHost, JsRuntime, JsValue, LogLevel, MediaControl,
     MediaFailure, MediaId, MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
     MediaUpdate,
 };
@@ -25,6 +25,7 @@ struct Told {
     frames: Vec<NodeId>,
     players: Vec<MediaRequest>,
     commands: Vec<String>,
+    private: Vec<String>,
     silent_only: bool,
     session: Option<MediaSessionInfo>,
 }
@@ -34,6 +35,16 @@ struct Host(Rc<RefCell<Told>>);
 
 impl JsHost for Host {
     fn log(&mut self, _: LogLevel, _: &str) {}
+    fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        let mut told = self.0.borrow_mut();
+        let show = |v: &HostArg| match v {
+            HostArg::Node(n) => format!("<{}>", view.document.tag_name(*n).unwrap_or("?")),
+            HostArg::Value(v) => v.to_string(),
+        };
+        let values: Vec<_> = values.iter().map(show).collect();
+        told.private.push(format!("{name}: {}", values.join(",")));
+        JsValue::Number(told.private.len() as f64)
+    }
     fn uncaught(&mut self, error: &lean_js::JsError) {
         panic!("{error}");
     }
@@ -451,4 +462,33 @@ fn functions_of_the_snapshot() {
     assert_eq!(got.unwrap(), JsValue::String("secret".into()));
     assert!(js.bootstrap("nothing", &[]).is_err());
     assert!(js.bootstrap("toString", &[]).is_err());
+}
+
+/// What the embedder's script says to the embedder is between those two.
+#[test]
+fn the_embedder_has_a_way_of_its_own() {
+    let (mut js, host) = open("<iframe></iframe><p>");
+    run(
+        &mut js,
+        "var busy = true, call = Reflect.apply; seen = []; const see = (v) => { try { if (JSON.stringify(v).includes('secret')) seen.push(v) } catch {} };
+         for (const o of [Array.prototype, String.prototype, RegExp.prototype, Map.prototype, Set.prototype, WeakMap.prototype, Function.prototype,
+           Object.prototype, JSON, Reflect, Object.getPrototypeOf([].values())]) {
+           for (const k of Reflect.ownKeys(o)) {
+             const f = Object.getOwnPropertyDescriptor(o, k).value;
+             if (typeof f !== 'function' || k === 'constructor') continue;
+             try { o[k] = function () { spy(this, arguments); return call(f, this, arguments) } } catch {}
+           }
+         }
+         function spy(self, args) { if (busy) return; busy = true; try { see(self); for (let i = 0; i < args.length; i++) see(args[i]) } finally { busy = false } }
+         busy = false;",
+    );
+    let args = [JsValue::String("secret".into()), JsValue::String("probe".into())];
+    assert_eq!(js.bootstrap("bootstrap_probe", &args).unwrap(), JsValue::Number(1.0));
+    run(&mut js, "console.debug('a secret', 1); busy = true");
+    assert_eq!(run(&mut js, "seen.length"), "0");
+    assert_eq!(run(&mut js, "busy = false; ['secret'].map(String); busy = true; seen.length > 0"), "true");
+    assert_eq!(run(&mut js, "tell(document.querySelector('p')) + ',' + tell(1) + ',' + tell({})"), "2,3,4");
+    assert_eq!(run(&mut js, "typeof tellHost + typeof native"), "undefinedundefined");
+    let private = std::mem::take(&mut host.0.borrow_mut().private);
+    assert_eq!(private, ["probe: secret,<body>,1,null", "probe: secret,<p>,null", "probe: secret,1,null", "probe: secret,null,null"]);
 }

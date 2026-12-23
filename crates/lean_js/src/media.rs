@@ -10,6 +10,7 @@ use lean_dom::{atoms, Atom, NodeId};
 use crate::bindings::{add_native, node_arg, Args, Ret, Scope};
 use crate::events::{Arg, Call};
 use crate::ffi;
+use crate::host::HostArg;
 use crate::runtime::{JsRuntime, JsValue};
 use crate::state::Shared;
 use crate::strings::{js_str, to_text};
@@ -433,27 +434,64 @@ impl JsRuntime {
         }
         self.with_scope(|scope| {
             let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
-            let mut list: Vec<v8::Local<v8::Value>> = vec![
+            let which = [
                 v8::Integer::new(scope, Call::Bootstrap as i32).into(),
                 js_str(scope, name).into(),
             ];
-            for arg in args {
-                list.push(match arg {
-                    JsValue::Undefined => v8::undefined(scope).into(),
-                    JsValue::Null => v8::null(scope).into(),
-                    JsValue::Bool(b) => v8::Boolean::new(scope, *b).into(),
-                    JsValue::Number(n) => v8::Number::new(scope, *n).into(),
-                    JsValue::String(s) | JsValue::Other(s) => js_str(scope, s).into(),
-                });
-            }
+            let list: Vec<_> = args.iter().map(|a| from_value(scope, a)).collect();
             v8::tc_scope!(let tc, scope);
             let this = v8::undefined(tc).into();
-            let result = hook.and_then(|hook| v8::Local::new(tc, hook).call(tc, this, &list));
+            // Called from here, as nobody else has to see the arguments.
+            let result = hook
+                .and_then(|hook| v8::Local::new(tc, hook).call(tc, this, &which))
+                .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+                .and_then(|f| f.call(tc, this, &list));
             match result {
                 Some(value) => Ok(crate::runtime::to_value(tc, value)),
                 None => Err(crate::event_loop::caught(tc).error),
             }
         })
+    }
+}
+
+/// The value for script. One that is no primitive is given as its text.
+fn from_value<'s>(scope: &v8::PinScope<'s, '_>, value: &JsValue) -> v8::Local<'s, v8::Value> {
+    match value {
+        JsValue::Undefined => v8::undefined(scope).into(),
+        JsValue::Null => v8::null(scope).into(),
+        JsValue::Bool(b) => v8::Boolean::new(scope, *b).into(),
+        JsValue::Number(n) => v8::Number::new(scope, *n).into(),
+        JsValue::String(s) | JsValue::Other(s) => js_str(scope, s).into(),
+    }
+}
+
+/// `tellHost(name, ...values)`, for the functions of `bootstrap.list`: see
+/// [`JsHost::told`](crate::JsHost::told). It is about the document of the first
+/// node among the values, which script may have taken from another one.
+pub(crate) fn tell_host(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(name) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let values: Vec<_> = (1..args.length()).map(|i| args.get(i)).collect();
+    let tell = |scope: &mut v8::PinScope| {
+        let told: Vec<HostArg> = values
+            .iter()
+            .map(|&value| match node_arg(scope, value) {
+                Some(node) => HostArg::Node(node),
+                None => match crate::runtime::to_value(scope, value) {
+                    // A node of a third document, or no node at all.
+                    JsValue::Other(_) => HostArg::Value(JsValue::Null),
+                    value => HostArg::Value(value),
+                },
+            })
+            .collect();
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
+        shared.host.borrow_mut().told(&state.view(), &name, &told)
+    };
+    let answer = crate::frames::about_node(scope, &values, tell);
+    if let Some(answer) = answer {
+        rv.set(from_value(scope, &answer));
     }
 }
 

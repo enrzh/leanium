@@ -745,6 +745,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "setAttributeNS", set_attribute_ns);
     add(s, natives, "attributeUri", attribute_uri);
     add(s, natives, "log", log);
+    add(s, natives, "tellHost", crate::media::tell_host);
     add(s, natives, "report", report_error);
     add(s, natives, "fetch", start_fetch);
     add(s, natives, "environment", environment);
@@ -2666,6 +2667,10 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
             .filter(|v| v.is_string())?;
         to_text(scope, value)
     };
+    // The prelude refuses them too, but script can change what that relies on.
+    if ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
+        return rv.set(js_name(scope, "the method is not allowed").into());
+    }
     let mut headers = Vec::new();
     let flat = list(args.get(2));
     for i in 0..flat.map_or(0, |f| f.length() / 2) {

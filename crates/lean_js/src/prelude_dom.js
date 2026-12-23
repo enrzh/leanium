@@ -1606,7 +1606,7 @@
         // For the browser, of those that are in a form.
         internals.formState = (i) => (definitions.get(i.#element.localName)?.formAssociated ? [i.#flags, i.#message, i.#value] : undefined);
       }
-      states = new Set();
+      states = new PageSet();
       #inForm() {
         if (definitions.get(this.#element.localName)?.formAssociated) return this.#element;
         throw new DOMException('the element is not form-associated', 'NotSupportedError');

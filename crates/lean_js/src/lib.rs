@@ -65,7 +65,10 @@
 //! startup snapshot, instead: each holds a function, which
 //! [`JsRuntime::bootstrap`] calls with what differs from page to page, such as
 //! a secret. It runs in strict mode and in the scope of the built-in
-//! JavaScript, so it should take what it needs from `globalThis`.
+//! JavaScript, so it should take what it needs from `globalThis`, before a page
+//! can change it. There, `tellHost(name, ...values)` calls [`JsHost::told`]:
+//! what the embedder has to know should go that way, not through `console`,
+//! which belongs to the page.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
@@ -136,7 +139,7 @@ pub use events::{
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,
-    FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
+    HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
     FetchWorker, JsHost, LogLevel, NavigationKind, NavigationRequest, ResponseInfo, ResponseKind,
     ScrollAlign, ScrollBehavior, ScrollBox, ScrollIntoView, WriteOutcome,
 };

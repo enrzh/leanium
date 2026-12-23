@@ -1021,6 +1021,21 @@ pub(crate) fn routed<'s>(
     }
 }
 
+/// Runs `f` in the document of the first node in the list, which is of another
+/// one if script has taken it from there; without a node, in the current one.
+pub(crate) fn about_node<R>(
+    scope: &mut v8::PinScope,
+    values: &[v8::Local<v8::Value>],
+    f: impl FnOnce(&mut v8::PinScope) -> R,
+) -> Option<R> {
+    let Some((frames, home)) = here(scope).filter(|_| ffi::shared(scope).multi.get()) else {
+        return Some(f(scope));
+    };
+    let target = values.iter().find_map(|&v| owner(&frames, scope, &home, v));
+    let target = target.unwrap_or_else(|| home.clone());
+    may_touch(scope, &home, &target).then(|| enter(scope, &target, |scope| f(scope)))
+}
+
 /// The same for what V8 asks about a collection.
 pub(crate) fn about<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -1669,6 +1684,9 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
         }
         return rv.set_bool(true);
     }
+    if leads_to_files(&home, &url) {
+        return rv.set_bool(true);
+    }
     let request = NavigationRequest {
         url: &url,
         kind,
@@ -1683,6 +1701,18 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
             host.navigate_remote(FrameId(id), &request)
         }
     });
+}
+
+/// Whether a document from elsewhere wants to go to a local file. The prelude
+/// says so too, but script can change what that relies on.
+fn leads_to_files(from: &Shared, url: &str) -> bool {
+    let is_file = |url: &str| url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+    let refused = is_file(url) && !is_file(&from.state.borrow().url);
+    if refused {
+        let message = format!("Not allowed to load local resource: {url}");
+        from.host.borrow_mut().log(LogLevel::Error, &message);
+    }
+    refused
 }
 
 /// `writeClipboard(text)`: whether the host took it.
@@ -1711,6 +1741,9 @@ fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     if shared.place.sandbox.get().is_some_and(|s| !s.popups) {
         let message = "a sandboxed document may not open windows";
         return shared.host.borrow_mut().log(LogLevel::Error, message);
+    }
+    if leads_to_files(&shared, &url) {
+        return rv.set_bool(true);
     }
     rv.set_bool(shared.host.borrow_mut().open_window(&url, &name, &features));
 }

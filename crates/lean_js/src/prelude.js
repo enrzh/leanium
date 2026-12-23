@@ -14,6 +14,34 @@
   const { apply, ownKeys } = Reflect;
   const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
+  // A page may replace the methods of every built-in, for its own document and
+  // for others of its origin. So nothing that the page must not see, and no
+  // decision that it must not change, may go through them: not through a method
+  // of an array, a string or a regular expression, and neither through `...` or
+  // a pattern like `[a, b]`, which ask the array for its iterator.
+  const { startsWith, includes, indexOf, slice: cut } = String.prototype;
+  const { slice } = Array.prototype;
+  const { stringify } = JSON;
+  const asText = String;
+  const begins = (text, start) => apply(startsWith, text, [start]);
+  const beforeHash = (url) => {
+    const at = apply(indexOf, url, ['#']);
+    return at < 0 ? url : apply(cut, url, [0, at]);
+  };
+  // Collections with methods of their own. What a page gets is a `PageMap`.
+  const { Map: PageMap, Set: PageSet } = window;
+  const keepOwn = (Base) => {
+    const Own = class extends Base {};
+    for (const key of ownKeys(Base.prototype)) {
+      if (key !== 'constructor') defineProperty(Own.prototype, key, Object.getOwnPropertyDescriptor(Base.prototype, key));
+    }
+    setPrototypeOf(Own.prototype, null);
+    return Own;
+  };
+  const [Map, Set, WeakMap, WeakSet] = [PageMap, PageSet, window.WeakMap, window.WeakSet].map(keepOwn);
+  // For the files in `bootstrap.list`: a way to the embedder that script cannot
+  // see, see `JsHost::told`.
+  const { tellHost } = native;
   const {
     EventTarget, Node, Document, DocumentFragment, CharacterData, Text, Comment,
     Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType, ShadowRoot,
@@ -872,10 +900,11 @@
   // which may belong to another document.
   const navigate = (to, kind = 0) => {
     const url = native.resolveFor(`${to}`);
-    const here = url !== null && url !== href && url.includes('#') && url.split('#')[0] === href.split('#')[0];
-    if (here || url?.startsWith('javascript:')) native.maySteer();
-    if (url !== null && url.startsWith('javascript:')) return native.runUrl(url);
-    if (url !== null && url.startsWith('file:') && !href.startsWith('file:')) {
+    const here = url !== null && url !== href && apply(includes, url, ['#']) && beforeHash(url) === beforeHash(href);
+    const code = url !== null && begins(url, 'javascript:');
+    if (here || code) native.maySteer();
+    if (code) return native.runUrl(url);
+    if (url !== null && begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
     if (here) {

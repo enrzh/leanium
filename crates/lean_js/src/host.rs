@@ -16,6 +16,7 @@ use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
 use crate::remotes::WindowMessage;
+use crate::runtime::JsValue;
 use crate::shadow::AdoptedSheets;
 use crate::sockets::{SocketMessage, SocketRequest};
 use crate::workers::WorkerRequest;
@@ -644,6 +645,23 @@ pub trait JsHost {
         let _ = (key, bytes);
     }
 
+    /// A function of `bootstrap.list` has called `tellHost(name, ...values)`:
+    /// a way from the embedder's own script to the embedder that no script of a
+    /// page can see, call or change, unlike `console`. `tellHost` is a variable
+    /// in the scope of these functions. It returns what this method returns.
+    ///
+    /// Nodes keep their identity; `view` is the document they are in, which is
+    /// another one of the origin if script has borrowed a function, and then
+    /// the host of that document is told. What is neither a node nor a
+    /// primitive value comes as `Null`. Script waits, so nothing that runs
+    /// script may be called from here.
+    ///
+    /// See [the crate's documentation](crate#bootstrap).
+    fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        let _ = (view, name, values);
+        JsValue::Undefined
+    }
+
     /// Receives `console` output.
     fn log(&mut self, level: LogLevel, message: &str);
 
@@ -1138,6 +1156,15 @@ pub trait JsHost {
     fn unix_time_origin(&mut self) -> Option<f64> {
         None
     }
+}
+
+/// What a function of the embedder has told: see [`JsHost::told`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostArg {
+    /// A node of the document that [`JsHost::told`] gets.
+    Node(NodeId),
+    /// A primitive value.
+    Value(JsValue),
 }
 
 /// A host that prints console output to standard error.

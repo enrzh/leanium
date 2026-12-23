@@ -5,22 +5,27 @@
 
   const show = (v) => {
     if (typeof v === 'string') return v;
-    if (typeof v === 'symbol' || typeof v === 'function') return String(v);
+    if (typeof v === 'symbol' || typeof v === 'function') return asText(v);
     if (typeof v !== 'object' || v === null) return `${v}`;
     try {
       if (v instanceof Error) return `${v.stack || v}`;
       if (isNode(v)) return isElement(v) ? v.cloneNode(false).outerHTML : v.nodeName;
-      return JSON.stringify(v) ?? String(v);
+      return stringify(v) ?? asText(v);
     } catch {
       return Object.prototype.toString.call(v);
     }
   };
-  const print = (level) => (...args) => native.log(level, args.map(show).join(' '));
+  const shown = (args, from) => {
+    let text = '';
+    for (let i = from; i < args.length; i++) text += (i > from ? ' ' : '') + show(args[i]);
+    return text;
+  };
+  const print = (level) => function () { native.log(level, shown(arguments, 0)); };
   const console = {
     debug: print(0), log: print(1), info: print(2), warn: print(3), error: print(4),
     trace: print(0), dir: print(1), table: print(1), group: print(1), groupCollapsed: print(1),
     groupEnd() {}, time() {}, timeEnd() {}, timeLog() {}, count() {}, countReset() {}, clear() {},
-    assert(ok, ...args) { if (!ok) native.log(4, `Assertion failed: ${args.map(show).join(' ')}`); },
+    assert(ok) { if (!ok) native.log(4, `Assertion failed: ${shown(arguments, 1)}`); },
   };
 
   section('MediaQueryList', () => {
@@ -169,7 +174,7 @@
     (name, message) => new DOMException(message, name),
     (target, type, bubbles, cancelable) => dispatch(target,
       new Event(type, { bubbles, cancelable, composed: composedTypes.test(type) }), true),
-    (...args) => values.fetchParts?.fetchDone(...args),
+    function () { return values.fetchParts && apply(values.fetchParts.fetchDone, undefined, arguments); },
     () => internals.deliver?.(),
     reactions,
     decorate,
@@ -180,7 +185,7 @@
       new (the('ErrorEvent'))('error', { cancelable: true, message, filename, lineno, colno, error }), true),
     (promise, reason) => !dispatch(window,
       new (the('PromiseRejectionEvent'))('unhandledrejection', { cancelable: true, promise, reason }), true),
-    (...args) => work().receive(...args),
+    function () { return apply(work().receive, undefined, arguments); },
     (url, worker, type, bytes) => {
       if (worker === undefined) {
         const blob = objectUrls.get(withoutFragment(url));
@@ -201,8 +206,12 @@
     recorded,
     the,
     kin,
-    // 12 is a function of `bootstrap.list`; those from 6 are made when needed.
-    (call, ...args) => (call === 12 ? bootstraps[args.shift()] : onHost[call] ?? media().host[call - 6])(...args),
+    // 12 asks for a function of `bootstrap.list`; those from 6 are made when
+    // needed.
+    function (call, name) {
+      if (call === 12) return bootstraps[name];
+      return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
+    },
   );
   if (startUrl !== 'about:snapshot') finish();
 })
