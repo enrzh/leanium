@@ -195,9 +195,17 @@
       viewIds.set(view, id);
       return view;
     };
+    let prune = 64;
     return (id) => {
       let view = views.get(id);
-      if (view === undefined) views.set(id, (view = make(id)));
+      if (view === undefined) {
+        if (views.size >= prune) {
+          // Nobody gets a window that is gone from here any more.
+          for (const old of views.keys()) if (native.frameParent(old) === undefined) views.delete(old);
+          prune = 2 * views.size + 64;
+        }
+        views.set(id, (view = make(id)));
+      }
       return view;
     };
   };

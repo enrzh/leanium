@@ -266,6 +266,12 @@ pub(crate) struct Packet {
     bytes: usize,
 }
 
+impl Packet {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Drop for Packet {
     fn drop(&mut self) {
         self.count.waiting.fetch_sub(1, Ordering::Relaxed);

@@ -15,6 +15,7 @@ use crate::media::{ImageRequest, ImageState, MediaId, MediaRequest, MediaSession
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
+use crate::remotes::WindowMessage;
 use crate::shadow::AdoptedSheets;
 use crate::sockets::{SocketMessage, SocketRequest};
 use crate::workers::WorkerRequest;
@@ -1040,6 +1041,23 @@ pub trait JsHost {
     /// when the task is over.
     fn navigate(&mut self, request: &NavigationRequest) -> bool {
         let _ = request;
+        false
+    }
+
+    /// Script of this document posts a message to a window that lives in
+    /// another runtime, see
+    /// [`JsRuntime::create_remote_frame`](crate::JsRuntime::create_remote_frame).
+    /// The host takes it there, to
+    /// [`JsRuntime::deliver_message`](crate::JsRuntime::deliver_message).
+    fn post_to_remote(&mut self, frame: FrameId, message: WindowMessage) {
+        let _ = (frame, message);
+    }
+
+    /// Like [`JsHost::navigate`] for a window that lives in another runtime.
+    /// Whether the document may navigate it has been checked. Called for the
+    /// document whose script it is.
+    fn navigate_remote(&mut self, frame: FrameId, request: &NavigationRequest) -> bool {
+        let _ = (frame, request);
         false
     }
 

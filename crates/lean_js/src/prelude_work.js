@@ -464,7 +464,7 @@
           if (posted === undefined) return;
           const [value, ids, origin, source] = posted;
           const ports = portsOf(ids);
-          fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: viewOf(source) });
+          fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: source === null ? null : viewOf(source) });
           return;
         }
         case 8: return internals.idbWork !== undefined && internals.idbWork();

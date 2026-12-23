@@ -40,6 +40,7 @@ use crate::event_loop;
 use crate::ffi;
 use crate::host::{JsHost, LogLevel, NavigationKind, NavigationRequest};
 use crate::messages::{self, Mail, Packet, Waker};
+use crate::remotes::{self, Remote, Remotes, WindowMessage};
 use crate::runtime::JsConfig;
 use crate::state::{Heap, Shared};
 use crate::strings::{js_name, js_str, to_text};
@@ -252,13 +253,13 @@ pub(crate) struct Place {
     /// Stands for all documents that are gone.
     dead: bool,
     /// Messages of other windows, for the tasks that deliver them.
-    posted: RefCell<std::collections::VecDeque<Posted>>,
+    pub posted: RefCell<std::collections::VecDeque<Posted>>,
 }
 
-struct Posted {
-    packet: Packet,
-    origin: String,
-    source: u32,
+pub(crate) struct Posted {
+    pub packet: Packet,
+    pub origin: String,
+    pub source: Option<u32>,
 }
 
 impl Place {
@@ -293,11 +294,11 @@ impl Shared {
             .clone()
     }
 
-    fn same_origin(&self, other: &Shared) -> bool {
+    pub fn same_origin(&self, other: &Shared) -> bool {
         std::ptr::eq(self, other) || self.origin() == other.origin()
     }
 
-    fn is_realised(&self) -> bool {
+    pub fn is_realised(&self) -> bool {
         self.context.borrow().is_some()
     }
 }
@@ -312,6 +313,8 @@ pub(crate) struct Frames {
     turn: Cell<u32>,
     dead: RefCell<Option<Rc<Shared>>>,
     config: JsConfig,
+    /// Windows in other runtimes. Their numbers are not those of frames.
+    pub remotes: Remotes,
 }
 
 impl Frames {
@@ -323,6 +326,7 @@ impl Frames {
             turn: Cell::new(0),
             dead: RefCell::default(),
             config: config.clone(),
+            remotes: Remotes::default(),
         });
         let _ = main.place.frames.set(frames);
     }
@@ -348,6 +352,7 @@ impl Frames {
 
     pub fn clear(&self) -> Vec<Rc<Shared>> {
         *self.dead.borrow_mut() = None;
+        self.remotes.clear();
         std::mem::take(&mut *self.all.borrow_mut())
             .into_values()
             .collect()
@@ -376,28 +381,40 @@ impl Frames {
     }
 
     /// The frames in a document, in the order of their elements.
-    fn children(&self, parent: &Shared) -> Vec<Rc<Shared>> {
+    fn children(&self, parent: &Shared) -> Vec<u32> {
         let id = parent.place.id;
-        let mut found: Vec<Rc<Shared>> = {
+        let mut found: Vec<(u32, NodeId)> = {
             let all = self.all.borrow();
-            let below = all.range(id + 1..).map(|(_, s)| s);
-            below.filter(|s| s.place.parent == id).cloned().collect()
+            let below = all.range(id + 1..);
+            let below = below.filter(|(_, s)| s.place.parent == id);
+            below
+                .filter_map(|(&n, s)| Some((n, s.place.element?)))
+                .collect()
         };
+        found.extend(self.remotes.children(id));
         if found.is_empty() {
-            return found;
+            return Vec::new();
         }
         let state = parent.state.borrow();
         let doc = &state.doc;
         let mut ordered = Vec::new();
         for n in doc.descendants(doc.root()) {
-            if let Some(i) = found.iter().position(|s| s.place.element == Some(n)) {
-                ordered.push(found.swap_remove(i));
+            if let Some(i) = found.iter().position(|f| f.1 == n) {
+                ordered.push(found.swap_remove(i).0);
                 if found.is_empty() {
                     break;
                 }
             }
         }
         ordered
+    }
+
+    /// Adds a stand-in. Returns its number.
+    pub fn add_remote(&self, remote: Remote) -> u32 {
+        let id = self.last.get() + 1;
+        self.last.set(id);
+        self.remotes.add(id, remote);
+        id
     }
 
     fn dead(self: &Rc<Self>) -> Rc<Shared> {
@@ -464,10 +481,10 @@ impl Frames {
             return refuse("there is no such parent frame");
         };
         // The page itself is one of them.
-        if self.len() > above.limits.frames {
+        if self.len() + self.remotes.len() > above.limits.frames {
             return refuse("the page has too many frames");
         }
-        if self.of(parent, element).is_some() {
+        if self.of(parent, element).is_some() || self.remotes.of(parent, element).is_some() {
             return refuse("the element has a frame already");
         }
         let base = {
@@ -931,13 +948,30 @@ fn post(scope: Scope, args: Args, _rv: Ret) {
     let Some((frames, home)) = here(scope).filter(|(_, home)| !home.place.dead) else {
         return;
     };
-    let Some(target) = frame_arg(scope, &frames, args.get(0)) else {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let remote = frames.remotes.look(&frames, id).is_some();
+    let target = frame_arg(scope, &frames, args.get(0));
+    if target.is_none() && !remote {
         return;
-    };
+    }
     let Some(wanted) = to_text(scope, args.get(4)) else {
         return;
     };
     let Some(packet) = messages::pack(scope, args.get(1), args.get(2), args.get(3)) else {
+        return;
+    };
+    let Some(target) = target else {
+        let origin = home.origin().text().to_owned();
+        let target = if wanted == "/" { origin.clone() } else { wanted };
+        // An opaque origin, or one that is none, is equal to no other.
+        if target != "null" && !target.is_empty() {
+            let message = WindowMessage {
+                packet,
+                origin,
+                target,
+            };
+            home.host.borrow_mut().post_to_remote(FrameId(id), message);
+        }
         return;
     };
     // Decided now, so that a document that comes meanwhile gets nothing meant
@@ -951,22 +985,14 @@ fn post(scope: Scope, args: Args, _rv: Ret) {
     if !fits || !target.is_realised() {
         return;
     }
-    let hook = target.state.borrow().hooks.receive.clone();
-    let Some(function) = hook else { return };
-    let queues = &mut *target.queues.borrow_mut();
-    if queues.tasks.len() >= target.limits.timers {
-        return throw_dom(scope, "QuotaExceededError", "too many tasks are waiting");
-    }
-    let event: v8::Local<v8::Value> = v8::Integer::new(scope, messages::Event::Window as i32).into();
-    queues.tasks.push_back(event_loop::Call {
-        function,
-        args: vec![v8::Global::new(scope, event)],
-    });
-    target.place.posted.borrow_mut().push_back(Posted {
+    let message = Posted {
         packet,
         origin: home.origin().text().to_owned(),
-        source: home.place.id,
-    });
+        source: Some(home.place.id),
+    };
+    if !remotes::queue(scope, &target, message) {
+        throw_dom(scope, "QuotaExceededError", "too many tasks are waiting");
+    }
 }
 
 /// `posted()`: the next message from another window: `[value, ports, origin,
@@ -987,7 +1013,10 @@ fn posted(scope: Scope, _args: Args, mut rv: Ret) {
             value,
             ports,
             js_str(scope, &origin).into(),
-            v8::Integer::new_from_unsigned(scope, source).into(),
+            match source {
+                Some(id) => v8::Integer::new_from_unsigned(scope, id).into(),
+                None => v8::null(scope).into(),
+            },
         ];
         rv.set(v8::Array::new_with_elements(scope, &list).into());
     }
@@ -1005,8 +1034,20 @@ fn frame_arg(
     is_shown(frames, &found).then_some(found)
 }
 
+/// The parent and the number of frames of a window in another runtime.
+fn remote_arg(
+    scope: &v8::PinScope,
+    frames: &Frames,
+    value: v8::Local<v8::Value>,
+) -> Option<(u32, u32)> {
+    if frames.remotes.is_empty() {
+        return None;
+    }
+    frames.remotes.look(frames, value.uint32_value(scope)?)
+}
+
 /// Whether the element of a frame is still in the document of its parent.
-fn is_shown(frames: &Frames, shared: &Shared) -> bool {
+pub(crate) fn is_shown(frames: &Frames, shared: &Shared) -> bool {
     let Some(element) = shared.place.element else {
         return true;
     };
@@ -1024,6 +1065,9 @@ fn peer(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let Some(target) = frame_arg(scope, &frames, args.get(0)) else {
+        if remote_arg(scope, &frames, args.get(0)).is_some() {
+            rv.set_null();
+        }
         return;
     };
     if !home.same_origin(&target) {
@@ -1070,6 +1114,9 @@ fn find_or_open(scope: &mut v8::PinScope, node: NodeId) -> Option<u32> {
     if let Some(found) = frames.of(shared.place.id, node) {
         return Some(found.place.id);
     }
+    if let Some(remote) = frames.remotes.of(shared.place.id, node) {
+        return Some(remote);
+    }
     if frames.len() > shared.limits.frames {
         return None;
     }
@@ -1087,7 +1134,7 @@ fn frame_at(scope: Scope, args: Args, mut rv: Ret) {
     let Some((frames, _)) = here(scope) else {
         return;
     };
-    if frames.len() < 2 {
+    if frames.len() < 2 && frames.remotes.is_empty() {
         return;
     }
     let Some(parent) = frame_arg(scope, &frames, args.get(0)) else {
@@ -1101,28 +1148,42 @@ fn frame_at(scope: Scope, args: Args, mut rv: Ret) {
         let Some(name) = to_text(scope, args.get(1)) else {
             return;
         };
-        let named = |s: &&Rc<Shared>| !name.is_empty() && *s.place.name.borrow() == name;
+        let named = |&&id: &&u32| {
+            !name.is_empty()
+                && match frames.get(id) {
+                    Some(s) => *s.place.name.borrow() == name,
+                    None => frames.remotes.is_named(id, &name),
+                }
+        };
         children.iter().find(named)
     };
     if let Some(found) = found {
-        rv.set_uint32(found.place.id);
+        rv.set_uint32(*found);
     }
 }
 
 /// `frameCount(id)`: `window.length`
 fn frame_count(scope: Scope, args: Args, mut rv: Ret) {
     let count = here(scope).and_then(|(frames, _)| {
+        if let Some((_, length)) = remote_arg(scope, &frames, args.get(0)) {
+            return Some(length);
+        }
         let parent = frame_arg(scope, &frames, args.get(0))?;
-        Some(frames.children(&parent).len())
+        Some(frames.children(&parent).len() as u32)
     });
-    rv.set_uint32(count.unwrap_or(0) as u32);
+    rv.set_uint32(count.unwrap_or(0));
 }
 
 /// `frameParent(id)`: the number of the parent; that of the page is its own.
 fn frame_parent(scope: Scope, args: Args, mut rv: Ret) {
-    let found = here(scope).and_then(|(frames, _)| frame_arg(scope, &frames, args.get(0)));
-    if let Some(found) = found {
-        rv.set_uint32(found.place.parent);
+    let Some((frames, _)) = here(scope) else {
+        return;
+    };
+    if let Some(found) = frame_arg(scope, &frames, args.get(0)) {
+        let above = frames.remotes.above().filter(|_| found.place.is_main());
+        rv.set_uint32(above.unwrap_or(found.place.parent));
+    } else if let Some((parent, _)) = remote_arg(scope, &frames, args.get(0)) {
+        rv.set_uint32(parent);
     }
 }
 
@@ -1375,23 +1436,30 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
     let Some((frames, home)) = here(scope).filter(|(_, home)| !home.place.dead) else {
         return;
     };
-    let Some(target) = frame_arg(scope, &frames, args.get(0)) else {
-        return;
-    };
     let Some(url) = to_text(scope, args.get(1)) else {
         return;
     };
+    let target = frame_arg(scope, &frames, args.get(0));
     let kind = match args.get(2).uint32_value(scope) {
         Some(0) => NavigationKind::Push,
         Some(1) => NavigationKind::Replace,
         _ => NavigationKind::Reload,
     };
-    let Ok(needs_activation) = may_navigate(&frames, &home, &target) else {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let allowed = match &target {
+        Some(target) => may_navigate(&frames, &home, target),
+        None if remote_arg(scope, &frames, args.get(0)).is_none() => return,
+        None => remotes::may_navigate(&frames, &home, id),
+    };
+    let Ok(needs_activation) = allowed else {
         let message = "the document may not navigate this window";
         return throw_dom(scope, "SecurityError", message);
     };
     if url.starts_with("javascript:") {
         // It would run with the origin of the target.
+        let Some(target) = target else {
+            return rv.set_bool(true);
+        };
         if home.same_origin(&target) && target.place.allows_scripts() {
             let done = enter(scope, &target, |scope| {
                 crate::scripts::queue_javascript_url(scope, &url)
@@ -1407,7 +1475,13 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
         initiator_url: &home.state.borrow().url.clone(),
         needs_activation,
     };
-    rv.set_bool(target.host.borrow_mut().navigate(&request));
+    rv.set_bool(match target {
+        Some(target) => target.host.borrow_mut().navigate(&request),
+        None => {
+            let mut host = home.host.borrow_mut();
+            host.navigate_remote(FrameId(id), &request)
+        }
+    });
 }
 
 /// `openWindow(url, name, features)`: `window.open` for another window.

@@ -102,6 +102,7 @@ mod platform;
 mod policy;
 mod quick;
 mod ranges;
+mod remotes;
 mod runtime;
 mod scripts;
 mod selector;
@@ -148,6 +149,7 @@ pub use messages::{BroadcastGroup, Waker};
 pub use modules::ModuleScript;
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};
 pub use platform::{use_lean_malloc, JsMode};
+pub use remotes::WindowMessage;
 pub use runtime::{InterruptHandle, JsConfig, JsMemory, JsRuntime, JsValue, MemoryPressure};
 pub use scripts::{script_kind, ResourceKind, ResourceRequest, ScriptKind};
 #[doc(hidden)]

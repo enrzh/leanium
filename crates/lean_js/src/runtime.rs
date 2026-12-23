@@ -604,7 +604,11 @@ impl JsRuntime {
         }
     }
 
-    fn with_shared<R>(&mut self, shared: Rc<Shared>, f: impl FnOnce(&mut JsRuntime) -> R) -> R {
+    pub(crate) fn current(&self) -> Rc<Shared> {
+        self.shared.clone()
+    }
+
+    pub(crate) fn with_shared<R>(&mut self, shared: Rc<Shared>, f: impl FnOnce(&mut JsRuntime) -> R) -> R {
         struct Back<'a>(&'a mut JsRuntime, Rc<Shared>);
         impl Drop for Back<'_> {
             fn drop(&mut self) {
@@ -1264,13 +1268,16 @@ impl JsRuntime {
         self.shared.place.name.borrow().clone()
     }
 
-    fn frames(&self) -> Rc<Frames> {
+    pub(crate) fn frames(&self) -> Rc<Frames> {
         // Set in `build`; without it, there are none.
         self.shared.place.frames.get().cloned().unwrap_or_default()
     }
 
     fn drop_children(&mut self, id: u32) {
         // The innermost first.
+        for (remote, _) in self.frames().remotes.children(id) {
+            self.drop_remote_frame(FrameId(remote));
+        }
         for id in self.frames().below(id).into_iter().skip(1).rev() {
             self.drop_frame(FrameId(id));
         }
