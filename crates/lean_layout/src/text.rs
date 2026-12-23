@@ -125,8 +125,12 @@ pub fn hash(info: u32, rtl: bool, text: &str) -> u64 {
         let v = u64::from_le_bytes(*c);
         h = (h.rotate_left(23) ^ v).wrapping_mul(K);
     }
-    for b in rest {
-        h = (h.rotate_left(9) ^ u64::from(*b)).wrapping_mul(K);
+    if !rest.is_empty() {
+        let mut last = [0; 8];
+        for (to, b) in last.iter_mut().zip(rest) {
+            *to = *b;
+        }
+        h = (h.rotate_left(23) ^ u64::from_le_bytes(last)).wrapping_mul(K);
     }
     h ^ (h >> 29)
 }

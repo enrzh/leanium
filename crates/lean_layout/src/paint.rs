@@ -59,6 +59,8 @@ pub struct Painter<'a> {
     glyphs: Vec<PositionedGlyph>,
     /// Boxes with the same border often follow each other.
     pub last_border: Option<LastBorder>,
+    /// By style: whether its boxes have nothing to paint, if that is known.
+    pub blank: Vec<Option<bool>>,
     /// The last style found to have square corners.
     pub square: u32,
 }
@@ -134,6 +136,7 @@ pub fn painter<'a>(
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
         last_border: None,
+        blank: vec![None; r.styles.len()],
         square: NONE,
     }
 }

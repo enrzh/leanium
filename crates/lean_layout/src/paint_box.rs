@@ -158,6 +158,9 @@ impl Painter<'_> {
             return;
         }
         let b = *self.t.b(id);
+        if self.is_blank(b.style) && self.probe.is_none() && !b.has(COLLAPSED) {
+            return;
+        }
         let r = match self.t.tables.get(b.aux as usize) {
             Some(a) if b.kind == Kind::Table => Rect::new(r.x, r.y + a.y, r.width, a.h),
             _ => r,
@@ -285,6 +288,23 @@ impl Painter<'_> {
         self.border(id, r, corners, &e);
         if b.kind == Kind::Block && crate::update::has_columns(st) {
             self.column_rules(id, r, &e);
+        }
+    }
+
+    /// Whether most boxes of this style have nothing to paint themselves.
+    #[inline]
+    fn is_blank(&mut self, style: u32) -> bool {
+        match self.blank.get(style as usize) {
+            Some(Some(known)) => *known,
+            Some(None) => {
+                let st = &self.r.styles[style as usize];
+                let blank = crate::inline::plain(st)
+                    && st.rare.mask_image.is_empty()
+                    && !crate::update::has_columns(st);
+                self.blank[style as usize] = Some(blank);
+                blank
+            }
+            None => false,
         }
     }
 
