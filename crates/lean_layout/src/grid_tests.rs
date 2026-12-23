@@ -226,6 +226,16 @@ fn lanes_put_items_where_there_is_room() {
     assert_eq!(at(html), [55.0, 15.0, 60.0, 7.0]);
 }
 
+/// Whether there are vertical lines elsewhere makes no difference.
+#[test]
+fn areas_of_boxes_deeper_in_a_grid() {
+    let html = "<div style='display:grid;position:relative;grid:20px 30px/40px 50px;width:200px'>\
+         <div style='padding:3px'><b id=x style='position:absolute;grid-area:2/2/3/3;inset:0'></b></div></div>";
+    let plain = at(html);
+    assert_eq!(plain, [40.0, 20.0, 50.0, 30.0]);
+    assert_eq!(at(&format!("{html}<p style='writing-mode:vertical-rl'>")), plain);
+}
+
 #[test]
 fn lanes_run_backwards() {
     let of = |more: &str, item: &str| {

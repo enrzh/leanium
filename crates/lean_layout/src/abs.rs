@@ -121,12 +121,24 @@ impl Engine<'_> {
                     _ => NONE,
                 };
             }
-            // Of another box, its lines may run in another direction.
-            grid = if grid == frame { grid } else { NONE };
+            // Lines of boxes between them may run in another direction.
+            let mut at = frame;
+            while grid != NONE && at != grid {
+                if at == NONE || is_inner(self.st(at)) {
+                    grid = NONE;
+                } else {
+                    at = self.t.frame_of(at);
+                }
+            }
+            let (x, y) = match grid {
+                NONE => (0.0, 0.0),
+                _ => self.t.offset_to(frame, grid),
+            };
             return Area {
                 rtl,
                 grid,
                 child: grid != NONE && self.t.b(id).parent == grid,
+                origin: (-x, -y),
                 ..self.turned_area(frame, c)
             };
         }
