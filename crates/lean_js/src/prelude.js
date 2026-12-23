@@ -1295,7 +1295,7 @@
       constructor(key) { guard(key); }
       async estimate() {
         const usage = [localStorage, sessionStorage].reduce((n, s) => n + areaOf(s).length * 2, 0);
-        const [used, most] = native.idbUsage(0);
+        const [used, most] = native.part(0).idbUsage(0);
         return { usage: usage + used, quota: 20_000_000 + most };
       }
       async persist() { return false; }

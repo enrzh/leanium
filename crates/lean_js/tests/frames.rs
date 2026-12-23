@@ -1122,3 +1122,33 @@ fn an_empty_frame_is_complete() {
     });
     check(&mut js, &[("frames[0].document.readyState", "complete")]);
 }
+
+/// Blobs, files and buffers of another window of this origin are what they are.
+#[test]
+fn files_of_other_windows() {
+    let (mut js, _, _) = framed(HOME, "<input type=file id=u>");
+    js.eval("var w = frames[0], t = async (p) => { out = await new Blob(p).text() }, out", "a").unwrap();
+    let parts = [
+        "new w.File(['ab'], 'n')",
+        "new w.Blob(['ab'])",
+        "new w.Uint8Array([97, 98]).buffer",
+        "new w.Uint8Array([97, 98])",
+        "new w.DataView(new w.Uint8Array([97, 98]).buffer)",
+    ];
+    for part in parts {
+        js.eval(&format!("t([{part}, 'c'])"), "a").unwrap();
+        check(&mut js, &[("out", "abc")]);
+        js.eval(&format!("t([{part}])"), "a").unwrap();
+        check(&mut js, &[("out", "ab")]);
+    }
+    check(&mut js, &[
+        ("var f = new w.File(['ab'], 'n', { type: 'a/b' }), dt = new DataTransfer(); dt.items.add(f); dt.files.length + dt.files[0].name", "1n"),
+        ("dt.files[0] === f", "true"),
+        ("var u = document.createElement('input'); u.type = 'file'; var wt = new w.DataTransfer(); wt.items.add(f); u.files = wt.files; u.files[0].name", "n"),
+        ("w.u.files = dt.files; w.u.files.length", "1"),
+        ("var fd = new FormData(); fd.append('a', f); fd.get('a') === f", "true"),
+        ("(() => { try { u.files = [f] } catch (e) { return e.name } })()", "TypeError"),
+        ("(() => { try { u.files = Object.assign(Object.create(FileList.prototype), { length: 1, 0: { name: 'x' } }) } catch (e) { return e.name } })()", "TypeError"),
+        ("new File([{ name: 'x' }], 'y').size", "15"),
+    ]);
+}

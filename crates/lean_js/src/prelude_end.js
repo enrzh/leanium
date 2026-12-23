@@ -189,7 +189,7 @@
     (url, worker, type, bytes) => {
       if (worker === undefined) {
         const blob = objectUrls.get(withoutFragment(url));
-        return isA('Blob', blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
+        return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
       }
       if (bytes !== undefined) {
         const blob = new (the('Blob'))(only, { bytes, type });

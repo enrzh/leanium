@@ -60,7 +60,7 @@
       };
       const special = (v, name) => {
         const entry = portable[name];
-        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob?.(v)) refuse(v);
+        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
         const made = entry[0](v);
         if (mode === OUT) {
           const c = keep(v, {});

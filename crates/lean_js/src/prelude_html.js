@@ -58,6 +58,7 @@
     const parts = [];
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
+      if (!internals.isFile(file)) throw new TypeError('the list has something that is not a File');
       const id = internals.fileId(file);
       if (id === undefined) parts.push(file.name, file.type, internals.blobBytes(file));
       else parts.push(id);
@@ -355,7 +356,8 @@
         get files() { return this.type === 'file' ? filesOf(this) : null; },
         set files(list) {
           if (list === null || list === undefined) return;
-          if (!isA('FileList', list)) throw new TypeError('the value is not a FileList');
+          const other = native.kinOf(0, list)?.the('FileList');
+          if (!isA('FileList', list) && !(other && list instanceof other)) throw new TypeError('the value is not a FileList');
           if (this.type === 'file') setFiles(this, list);
         },
         get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },

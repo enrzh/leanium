@@ -407,7 +407,7 @@
       get currentSrc() { return stateOf(this).src; },
       get srcObject() { return stateOf(this).object; },
       set srcObject(v) {
-        if (v !== null && v !== undefined && !isA('Blob', v)) throw new TypeError('the object cannot be played');
+        if (v !== null && v !== undefined && !internals.isBlob(v)) throw new TypeError('the object cannot be played');
         const s = stateOf(this, false);
         s.object = v ?? null;
         load(this, s);

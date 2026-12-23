@@ -420,7 +420,7 @@
         const hidden = (name, value) => defineProperty(list, name, { value });
         hidden('add', (data, type) => {
           if (this.#access !== 2) return null;
-          if (isA('File', data)) this.#setFiles([...this.#files, data]);
+          if (internals.isFile(data)) this.#setFiles([...this.#files, data]);
           else {
             if (type === undefined) throw new TypeError('the data is not a File, and has no type');
             type = DataTransfer.#type(type);
@@ -428,7 +428,7 @@
             this.#data.set(type, `${data}`);
           }
           renew();
-          return list.find((item) => (isA('File', data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
+          return list.find((item) => (internals.isFile(data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
         });
         hidden('remove', (i) => {
           if (this.#access !== 2) throw new DOMException('the data cannot be changed', 'InvalidStateError');

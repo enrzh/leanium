@@ -278,8 +278,8 @@
       for (const name of path.split('.')) {
         if (value === undefined || value === null) return undefined;
         if (hasOwn(value, name)) value = value[name];
-        else if ((isA('Blob', value) && (name === 'size' || name === 'type'))
-          || (isA('File', value) && (name === 'name' || name === 'lastModified'))) value = value[name];
+        else if ((internals.isBlob(value) && (name === 'size' || name === 'type'))
+          || (internals.isFile(value) && (name === 'name' || name === 'lastModified'))) value = value[name];
         else return undefined;
       }
       return value;

@@ -287,7 +287,7 @@
       const [flags, message, value] = parts;
       const out = [!Object.values(flags).some(Boolean), message];
       const add = (name, v) => {
-        if (isA('Blob', v)) out.push(name, internals.blobBytes(v), v.name ?? 'blob', v.type);
+        if (internals.isBlob(v)) out.push(name, internals.blobBytes(v), v.name ?? 'blob', v.type);
         else out.push(name, `${v}`);
       };
       if (isA('FormData', value)) for (const [name, v] of value) add(name, v);

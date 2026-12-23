@@ -235,7 +235,7 @@
           if (id === 0) throw new DOMException('there is no canvas', 'InvalidStateError');
           return { element: null, id, width, height };
         };
-        if (isA('Blob', source)) {
+        if (internals.isBlob(source)) {
           image = open(0, 0);
           const size = lent.canvasDecode(image.id, internals.blobBytes(source));
           if (size === undefined) throw new DOMException('the picture cannot be decoded', 'InvalidStateError');
