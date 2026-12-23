@@ -8,6 +8,7 @@ use std::rc::Rc;
 use lean_dom::{atoms as a, Document, NodeId, NodeKind, QuirksMode};
 use url::Url;
 
+use crate::counter_style::CounterStyle;
 use crate::media::MediaQueryList;
 use crate::parse::Env;
 use crate::stylesheet::{FontFace, Keyframes, LayerPath, Stylesheet, ANONYMOUS};
@@ -472,6 +473,12 @@ impl SheetSet {
     /// `@font-face` rules whose `@media` matches.
     pub fn font_faces(&self, cx: &StyleContext) -> Vec<FontFace> {
         self.active(cx, |s| &s.font_faces)
+    }
+
+    /// `@counter-style` rules whose `@media` matches; the last one with a name
+    /// counts.
+    pub fn counter_styles(&self, cx: &StyleContext) -> Vec<CounterStyle> {
+        self.active(cx, |s| &s.counter_styles)
     }
 
     /// `@keyframes` rules whose `@media` matches. Later ones with the same

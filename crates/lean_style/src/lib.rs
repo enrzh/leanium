@@ -25,6 +25,7 @@
 mod cascade;
 mod collect;
 mod containers;
+mod counter_style;
 mod declarations;
 mod dropped;
 mod engine;
@@ -50,6 +51,7 @@ mod within;
 
 pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
+pub use counter_style::{CounterStyle, CounterSystem};
 pub use declarations::PAINT_PROPERTIES;
 pub use dropped::DroppedCss;
 pub use engine::{compute_styles, compute_styles_with};

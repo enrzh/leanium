@@ -60,6 +60,19 @@ pub fn compute_styles(doc: &Document, cx: &StyleContext) -> StyleMap {
     compute_styles_with(doc, &cx.clone().with_shadow(&scoped), &sheets)
 }
 
+/// All `@counter-style` rules that apply.
+pub(crate) fn counter_styles(
+    cx: &StyleContext,
+    sheets: &SheetSet,
+    shadow: Option<&ScopedSheets>,
+) -> crate::List<crate::CounterStyle> {
+    let mut all = sheets.counter_styles(cx);
+    for (_, s) in shadow.into_iter().flat_map(|s| s.scopes()) {
+        all.extend(s.set.counter_styles(cx));
+    }
+    all.into()
+}
+
 /// The room for scrollbars, as a number to compute with.
 pub(crate) fn room(cx: &StyleContext) -> f32 {
     match cx.scrollbar_room {
@@ -134,6 +147,7 @@ pub(crate) fn compute_in(
 ) -> (StyleMap, Questions) {
     let mut map = StyleMap {
         font_faces: sheets.font_faces(cx),
+        counter_styles: counter_styles(cx, sheets, cx.shadow.filter(|_| doc.has_shadow_roots())),
         basis: Basis::new(doc, cx, sheets),
         top: cx.states.map_or(&[][..], |s| s.top_layer()).into(),
         scrollbar_room: room(cx),

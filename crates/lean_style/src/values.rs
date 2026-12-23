@@ -71,6 +71,12 @@ impl<T: Field> Field for Option<T> {
 #[derive(Debug, PartialEq)]
 pub struct List<T>(Option<Rc<[T]>>);
 
+impl<T> Default for List<T> {
+    fn default() -> Self {
+        List(None)
+    }
+}
+
 impl<T> Clone for List<T> {
     fn clone(&self) -> Self {
         List(self.0.clone())

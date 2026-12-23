@@ -1122,6 +1122,13 @@ pub(crate) fn is_css_wide(s: &str) -> bool {
     .any(|k| s.eq_ignore_ascii_case(k))
 }
 
+impl ListStyleType {
+    /// The style of this name.
+    pub fn from_name(name: &str) -> ListStyleType {
+        counter_style(name).unwrap_or(ListStyleType::Decimal)
+    }
+}
+
 fn counter_style(s: &str) -> Option<ListStyleType> {
     if is_css_wide(s) {
         return None;

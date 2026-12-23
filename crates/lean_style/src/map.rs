@@ -9,11 +9,13 @@ use lean_dom::NodeId;
 use lean_sys::PageVec;
 
 use crate::containers::Containers;
+use crate::counter_style::CounterStyle;
 use crate::dropped::{Counter, DroppedCss};
 use crate::engine::{Basis, Engine};
 use crate::properties::ComputedStyle;
 use crate::scope::Roots;
 use crate::stylesheet::FontFace;
+use crate::values::List;
 use crate::values::{Field, Rgba};
 use crate::vars::NamesUsed;
 
@@ -38,6 +40,7 @@ pub struct StyleMap {
     /// See [`StyleContext::scrollbar_room`](crate::StyleContext).
     pub(crate) scrollbar_room: f32,
     pub(crate) font_faces: Vec<FontFace>,
+    pub(crate) counter_styles: List<CounterStyle>,
     pub(crate) elements: usize,
     pub(crate) root: Option<NodeId>,
     /// What the styles were computed from.
@@ -271,6 +274,13 @@ impl StyleMap {
         &self.font_faces
     }
 
+    /// The `@counter-style` rules in effect; the last one with a name counts.
+    /// Those of shadow trees come last. After a change, update the layout even
+    /// if no style is different.
+    pub fn counter_styles(&self) -> &List<CounterStyle> {
+        &self.counter_styles
+    }
+
     /// Whether shadow trees were styled as well: then styles are inherited
     /// along the flat tree, and only elements in that have one.
     pub fn is_flat(&self) -> bool {
@@ -324,6 +334,7 @@ impl StyleMap {
             other_bytes: self.pseudo.bytes()
                 + size_of_val(&*self.top)
                 + self.font_faces.capacity() * size_of::<FontFace>()
+                + self.counter_styles.len() * size_of::<CounterStyle>()
                 + self.revealed.capacity() * 4
                 + self.basis.bytes()
                 + self.containers.bytes()

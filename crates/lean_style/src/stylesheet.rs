@@ -10,6 +10,7 @@ use cssparser::{
 use selectors::SelectorList;
 use url::Url;
 
+use crate::counter_style::CounterStyle;
 use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
 use crate::media::{parse_list, supports_condition, MediaQueryList, StyleQuery};
@@ -42,6 +43,8 @@ pub struct Stylesheet {
     pub(crate) scopes: Vec<ScopeCondition>,
     pub(crate) imports: Vec<ImportRule>,
     pub(crate) font_faces: Vec<(u32, FontFace)>,
+    /// `@counter-style` rules.
+    pub(crate) counter_styles: Vec<(u32, CounterStyle)>,
     pub(crate) keyframes: Vec<(u32, Keyframes)>,
     /// `@property` rules.
     pub(crate) properties: Vec<(u32, Registered)>,
@@ -206,6 +209,7 @@ impl Stylesheet {
             + self.scopes.capacity() * size_of::<ScopeCondition>()
             + self.imports.capacity() * size_of::<ImportRule>()
             + self.font_faces.capacity() * size_of::<(u32, FontFace)>()
+            + self.counter_styles.capacity() * size_of::<(u32, CounterStyle)>()
             + self.keyframes.capacity() * size_of::<(u32, Keyframes)>()
             + self.properties.capacity() * size_of::<(u32, Registered)>()
     }
@@ -282,6 +286,7 @@ enum AtRule {
     Layers(Vec<LayerPath>),
     Import(ImportRule, bool),
     FontFace,
+    CounterStyle(Rc<str>),
     Keyframes(Rc<str>),
     Property(Rc<str>),
     /// `None` if the rules inside never apply.
@@ -528,6 +533,12 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 }
                 self.sheet.font_faces.push((self.condition, face));
             }
+            AtRule::CounterStyle(name) => {
+                let Some(style) = CounterStyle::parse(name, input) else {
+                    return err();
+                };
+                self.sheet.counter_styles.push((self.condition, style));
+            }
             AtRule::Keyframes(name) => {
                 let mut frames = KeyframesParser {
                     frames: vec![],
@@ -596,6 +607,9 @@ impl SheetParser<'_> {
         if is("font-face") {
             return Ok(AtRule::FontFace);
         }
+        if is("counter-style") {
+            return Ok(AtRule::CounterStyle(CounterStyle::parse_name(input)?));
+        }
         if is("property") {
             let name = input.expect_ident_cloned()?;
             if !name.starts_with("--") {
@@ -613,6 +627,7 @@ impl SheetParser<'_> {
             let first = self.sheet.rules.is_empty()
                 && self.sheet.font_faces.is_empty()
                 && self.sheet.keyframes.is_empty()
+                && self.sheet.counter_styles.is_empty()
                 && self.sheet.conditions.len() == 1
                 && !self.nested;
             if !first {
@@ -630,6 +645,7 @@ impl SheetParser<'_> {
             let first = self.sheet.rules.is_empty()
                 && self.sheet.font_faces.is_empty()
                 && self.sheet.keyframes.is_empty()
+                && self.sheet.counter_styles.is_empty()
                 && self.sheet.conditions.len() == 1
                 && self.namespaces.default.is_none()
                 && self.namespaces.prefixes.is_empty()

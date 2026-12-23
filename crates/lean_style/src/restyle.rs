@@ -10,8 +10,8 @@ use lean_dom::{Document, NodeId, NodeKind};
 use crate::collect::SheetSet;
 use crate::containers::{ContainerSize, Questions};
 use crate::engine::{
-    compute_in, depth_below, find_undefined, matched_by, room, Basis, Engine, Styled, Styler,
-    IDLE_BUDGET,
+    compute_in, counter_styles, depth_below, find_undefined, matched_by, room, Basis, Engine,
+    Styled, Styler, IDLE_BUDGET,
 };
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks, OtherTrees};
@@ -477,6 +477,7 @@ impl StyleMap {
             self.font_faces = sheets.font_faces(cx);
             self.font_faces
                 .extend(scoped.into_iter().flat_map(|s| s.font_faces(cx)));
+            self.counter_styles = counter_styles(cx, sheets, scoped);
         }
         let kept = self.engine.take().filter(|e| !e.is_worn());
         let is_new = kept.is_none();
@@ -509,6 +510,7 @@ impl StyleMap {
         if let (Some(scoped), false) = (scoped, moved.is_empty()) {
             self.font_faces = sheets.font_faces(cx);
             self.font_faces.extend(scoped.font_faces(cx));
+            self.counter_styles = counter_styles(cx, sheets, Some(scoped));
         }
         if let Some(scoped) = scoped {
             self.roots = Some(scoped.roots.clone());
