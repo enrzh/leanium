@@ -65,7 +65,7 @@ pub use pipeline::{capture, Capture, CaptureError, CaptureOptions, CaptureTiming
 pub use relief::{relieve, relieve_with, Relief, Reliever};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
 pub use script_host::LayoutCost;
-pub use scripts::{ScriptReport, SettleReport, SettleRequest};
+pub use scripts::{left_behind, ScriptReport, SettleReport, SettleRequest};
 pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
 pub use urls::{

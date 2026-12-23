@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use encoding_rs::{Decoder, Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
 use lean_dom::atoms as a;
-use lean_net::{AddressSpace, CacheMode, Client, Response};
+use lean_net::{AddressSpace, CacheMode, CancelHandle, Client, Response};
 use lean_style::Url;
 
 use crate::pool::Wake;
@@ -49,6 +49,7 @@ pub(crate) struct Incoming {
     end: Option<Result<(), String>>,
     wake: Wake,
     thread: Option<JoinHandle<()>>,
+    cancel: CancelHandle,
 }
 
 impl Incoming {
@@ -59,6 +60,8 @@ impl Incoming {
         let (client, theirs) = (client.clone(), wake.clone());
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.map(<[u8]>::to_vec));
         let limits = (ask.timeout, ask.max_bytes, ask.cache_mode);
+        let cancel = CancelHandle::new();
+        let theirs_to_end = cancel.clone();
         let thread = std::thread::spawn(move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
@@ -71,11 +74,11 @@ impl Incoming {
                     Piece::Data(data) => Message::Data(data.to_vec()),
                 })
             };
-            let end = fetch_document(&client, &url, initiator.as_ref(), post.as_deref(), limits, &mut sink);
+            let end = fetch_document(&client, &url, initiator.as_ref(), post.as_deref(), limits, &theirs_to_end, &mut sink);
             send(Message::End(end));
         });
         match messages.recv() {
-            Ok(Message::Head(head, space)) => Ok((*head, space, Incoming { messages, bytes: Vec::new(), end: None, wake, thread: Some(thread) })),
+            Ok(Message::Head(head, space)) => Ok((*head, space, Incoming { messages, bytes: Vec::new(), end: None, wake, thread: Some(thread), cancel })),
             Ok(Message::End(Err(e))) => {
                 let _ = thread.join();
                 Err(e)
@@ -143,6 +146,8 @@ impl Drop for Incoming {
     fn drop(&mut self) {
         if self.end.is_some() {
             let _ = self.thread.take().map(JoinHandle::join);
+        } else {
+            self.cancel.cancel();
         }
     }
 }

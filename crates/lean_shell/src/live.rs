@@ -117,6 +117,8 @@ impl<'a> Live<'a> {
     /// Runs the last script of the page.
     pub fn leave(&mut self, source: &str) {
         self.renew();
+        // Whoever wanted another script to stop has got what he wanted.
+        self.d.js.clear_interrupt();
         self.d.enter_for(LEAVE, |js| js.eval(source, "leanium:session").map(drop));
     }
 

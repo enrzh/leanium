@@ -770,7 +770,7 @@ fn strict_cookies_stay_behind_on_links_from_other_sites() {
         t.settle();
     }
     assert_eq!(last(), ("/link".into(), lax));
-    t.b.reload(Instant::now());
+    t.b.reload(false, Instant::now());
     t.settle();
     assert_eq!(last(), ("/link".into(), all.clone()));
     // Scripts share the cookies with the network.
@@ -964,9 +964,12 @@ fn a_profile_outlives_the_browser() {
     let mut w = bench(true);
     w.open(&url);
     assert_eq!(took(), [], "all from the disk");
-    w.b.reload(Instant::now());
+    w.b.reload(false, Instant::now());
     w.settle();
-    assert_eq!(took(), both(true), "reloading asks the server, with the cookie of the last run");
+    assert_eq!(took(), both(true)[..1], "reloading asks for the document, with the cookie of the last run");
+    w.b.reload(true, Instant::now());
+    w.settle();
+    assert_eq!(took(), both(true), "a hard reload goes past the cache");
     drop(w);
 
     // Without a profile nothing is known, and nothing is kept.
@@ -987,7 +990,7 @@ fn a_page_does_not_lead_to_this_machine() {
     t.click(50.0, HEIGHT + 100.0);
     t.settle();
     assert_eq!((t.b.title(), t.b.url()), ("Cannot open page", &*format!("{url}/")));
-    t.b.reload(Instant::now());
+    t.b.reload(false, Instant::now());
     t.settle();
     assert_eq!(t.b.title(), "Cannot open page", "loading it again is no way around");
     assert!(log.lock().unwrap().is_empty());
@@ -1111,4 +1114,42 @@ fn a_budget_takes_the_oldest_tabs_first() {
     t.until("discarded", |b| states(b) == ["frozen", "active", "discarded"]);
     t.until("both discarded", |b| states(b) == ["discarded", "active", "discarded"]);
     t.shows("x");
+}
+
+/// The process may end right after `close`, so what pages send last has to be
+/// under way by then, and arrive if the server is quick.
+#[test]
+fn closing_leaves_time_for_last_words() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut chunk = [0; 4096];
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            let path = String::from_utf8_lossy(&chunk[..n]).split(' ').nth(1).unwrap_or("").to_owned();
+            let body = match path.as_str() {
+                "/" => "<!doctype html><title>x</title><script>addEventListener('pagehide', () => navigator.sendBeacon('/bye'));\
+                        addEventListener('click', () => { for (;;); })</script>",
+                _ => "",
+            };
+            std::thread::sleep(Duration::from_millis(30));
+            seen.lock().unwrap().push(path);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    for busy in [false, true] {
+        let mut t = Bench::new(1.0);
+        t.open(&url);
+        if busy {
+            t.click(20.0, HEIGHT + 50.0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        log.lock().unwrap().clear();
+        let started = Instant::now();
+        t.b.close();
+        assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+        assert_eq!(*log.lock().unwrap(), ["/bye"], "busy: {busy}");
+    }
 }

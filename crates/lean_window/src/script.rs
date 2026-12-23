@@ -26,7 +26,7 @@
 //! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
 //! | `key NAME` | presses a key: `PageDown`, `cmd+l`, `shift+Space` |
 //! | `type TEXT` | types text |
-//! | `back`, `forward`, `reload` | navigates |
+//! | `back`, `forward`, `reload`, `reload hard` | navigates |
 //! | `resize W H` | changes the size of the window |
 //! | `drag-size W H W2 H2 MS` | changes it from one size to the other, a step per frame |
 //! | `screenshot FILE` | writes the composed frame as PNG |
@@ -86,7 +86,7 @@ pub enum Command {
     Type(String),
     Back,
     Forward,
-    Reload,
+    Reload(bool),
     Resize(u32, u32),
     DragSize([f32; 5]),
     Screenshot(String),
@@ -161,7 +161,7 @@ fn parse_line(line: &str) -> Option<Command> {
         "type" => Command::Type(text()?),
         "back" => Command::Back,
         "forward" => Command::Forward,
-        "reload" => Command::Reload,
+        "reload" => Command::Reload(rest == "hard"),
         "resize" => pair()
             .filter(|p| p.0 >= 1.0 && p.1 >= 1.0)
             .map(|(a, b)| Command::Resize(a as u32, b as u32))?,
@@ -364,7 +364,7 @@ impl Runner {
             Command::WaitFor(text) => b.ask_contains(text),
             Command::Back => b.traverse(-1, now),
             Command::Forward => b.traverse(1, now),
-            Command::Reload => b.reload(now),
+            Command::Reload(hard) => b.reload(*hard, now),
             Command::Idle(s) => {
                 self.idle = Some(Idle {
                     since: now,

@@ -14,13 +14,38 @@
 //! nobody waits for them.
 
 use super::*;
-use crate::security::{stream_subresource, Part};
+use crate::security::{stream_subresource, Carriage, Part};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::script_host::Bell;
+
+/// The requests that go on although their pages may be gone.
+static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+
+/// How many `keepalive` requests are under way in this process. Before it ends
+/// it should give them a moment.
+pub fn left_behind() -> usize {
+    LEFT_BEHIND.load(Ordering::Acquire)
+}
+
+/// Counts one of them.
+struct Left;
+
+impl Left {
+    fn new() -> Left {
+        LEFT_BEHIND.fetch_add(1, Ordering::AcqRel);
+        Left
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        LEFT_BEHIND.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Bytes that may wait for script, and as many for the page.
 pub(super) const ENOUGH: usize = 1 << 20;
@@ -45,6 +70,7 @@ struct Stream {
     /// The page has taken something, or wants no more.
     room: Condvar,
     cancelled: AtomicBool,
+    how: Carriage,
 }
 
 #[derive(Default)]
@@ -147,7 +173,11 @@ impl Streams {
     fn send(&mut self, id: u32, mut job: Job, page: &Arc<PageSecurity>, flight: u64, keepalive: bool) -> Result<(), String> {
         job.max_bytes = job.max_bytes.max(self.max_bytes);
         let events = job.request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/event-stream"));
-        let stream = Arc::<Stream>::default();
+        // On a page that stays open a stream may be quiet for as long as it
+        // likes. What nobody waits for has its time.
+        let patient = self.max_bytes > 0 && !keepalive;
+        let how = Carriage { patient, unhurried: keepalive, ..Carriage::default() };
+        let stream = Arc::new(Stream { how, ..Stream::default() });
         let order = Order { stream: stream.clone(), job, page: page.clone() };
         if keepalive {
             self.leave_behind(order)?;
@@ -169,8 +199,9 @@ impl Streams {
         }
         bytes.fetch_add(size, Ordering::Relaxed);
         number.fetch_add(1, Ordering::Relaxed);
-        let (common, kept) = (self.common.clone(), self.kept.clone());
+        let (common, kept, left) = (self.common.clone(), self.kept.clone(), Left::new());
         std::thread::spawn(move || {
+            let _left = left;
             common.fetch(order);
             kept.0.fetch_sub(size, Ordering::Relaxed);
             kept.1.fetch_sub(1, Ordering::Relaxed);
@@ -277,10 +308,13 @@ impl Drop for Streams {
 
 impl Stream {
     fn cancel(&self) {
-        // Under the lock, so that the thread does not miss it.
-        let _state = lock(&self.state);
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.room.notify_all();
+        {
+            // Under the lock, so that the thread does not miss it.
+            let _state = lock(&self.state);
+            self.cancelled.store(true, Ordering::Relaxed);
+            self.room.notify_all();
+        }
+        self.how.cancel.cancel();
     }
 
     fn is_cancelled(&self) -> bool {
@@ -353,7 +387,7 @@ impl Common {
         let grant = if local { self.budget.grant_local(job.timeout, job.max_bytes) } else { self.budget.grant(job.timeout, job.max_bytes) };
         let grant = grant.map_err(|r| r.message().to_owned())?;
         let mut size = 0;
-        let result = stream_subresource(&self.client, page, &job.request, grant.timeout, grant.max_bytes, &mut |part| {
+        let result = stream_subresource(&self.client, page, &job.request, (grant.timeout, grant.max_bytes), &stream.how, &mut |part| {
             size += match &part {
                 Part::Head(response) => response.body_len(),
                 Part::Data(data) => data.len(),

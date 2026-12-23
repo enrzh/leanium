@@ -148,8 +148,9 @@ pub struct Navigation {
     /// The page that leads there; `None` if the user asked for it. See
     /// [`LoadOptions::initiator`].
     pub initiator: Option<Initiator>,
-    /// Past the cache, as [`LoadOptions::cache_mode`] with `Reload`.
-    pub fresh: bool,
+    /// How the cache is used if not in the ordinary way; see
+    /// [`LoadOptions::cache_mode`].
+    pub cache_mode: CacheMode,
 }
 
 impl Navigation {
@@ -357,8 +358,8 @@ impl Arrived {
     pub fn fetch(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions) -> Result<Arrived, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
-        if to.fresh {
-            options.load.cache_mode = CacheMode::Reload;
+        if to.cache_mode != CacheMode::Default {
+            options.load.cache_mode = to.cache_mode;
         }
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
@@ -1443,9 +1444,10 @@ impl<'a> PageSession<'a> {
 
     /// Ends the page and gives the fonts back for the next one. Script hears of
     /// it and has a moment to send a last message with `navigator.sendBeacon`
-    /// or `keepalive`; these go on without the page, nothing else does.
+    /// or `keepalive`; these go on without the page, nothing else does. That
+    /// holds for a page that was [cancelled](Cancel) after it was opened, too.
     pub fn close(mut self) -> Option<FontContext> {
-        if let (Engine::Live(l), Some(b), false) = (&mut self.engine, &self.bridge, self.frozen || self.cancel.is_cancelled()) {
+        if let (Engine::Live(l), Some(b), false) = (&mut self.engine, &self.bridge, self.frozen) {
             l.leave(&format!("{}.leave()", b.name));
         }
         if self.options.load.scripts.console {
@@ -2496,7 +2498,7 @@ impl<'a> PageSession<'a> {
         let mut initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
         initiator.url = self.url.clone();
         initiator.referrer_policy = referrer.unwrap_or(initiator.referrer_policy);
-        let to = Navigation { url: to.into(), post, initiator: Some(initiator), fresh: false };
+        let to = Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() };
         self.updates.push(Update::Navigate { to, new_tab, replace });
     }
 

@@ -10,7 +10,7 @@
 use super::streams::{ENOUGH, LULL};
 use super::*;
 use lean_js::{SocketClose, SocketMessage, SocketRequest};
-use lean_net::{WebSocket, WsEvent};
+use lean_net::{WebSocket, WsEvent, WsFlushed};
 
 /// A captured page is not finished while a socket connects, or while there is
 /// something going on, but no longer than this after it was opened: the same as
@@ -97,7 +97,12 @@ impl Driver<'_> {
         let page = self.rules_of(request.worker.as_ref());
         let bell = self.services.borrow().bell.clone();
         let wake = Arc::new(move || bell.ring());
-        let net = page.socket_request(&request.url, request.protocols);
+        // `bufferedAmount` falls when something has left.
+        let left = wake.clone();
+        let net = page.socket_request(&request.url, request.protocols).map(|mut r| {
+            r.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
+            r
+        });
         let net = net.and_then(|r| self.orders.client.websocket(r, Some(wake)).map_err(|e| e.to_string()));
         match net {
             Ok(net) => {

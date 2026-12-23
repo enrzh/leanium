@@ -69,7 +69,7 @@ pub use fetch::{
 };
 pub use integrity::integrity_matches;
 pub use navigate::{FormRules, Initiator};
-pub(crate) use fetch::{preconnect, stream_subresource, Part};
+pub(crate) use fetch::{preconnect, stream_subresource, Carriage, Part};
 pub(crate) use navigate::{fetch_document, Piece};
 pub use origin::{Origin, ReferrerPolicy};
 pub(crate) use page::element_nonce;

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{FetchCache, FetchOptions, FetchRedirect};
 use lean_net::{
-    AddressPolicy, CacheMode, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS,
+    AddressPolicy, CacheMode, CancelHandle, Client, CookieContext, IdleTimeout, NetError, Priority, RedirectMode, Request,
+    RequestCookies, Response, MAX_REDIRECTS,
 };
 use lean_style::Url;
 
@@ -47,6 +48,17 @@ pub enum Destination {
 }
 
 impl Destination {
+    /// What is told to the server about how soon it is needed.
+    fn priority(self) -> Priority {
+        match self {
+            Destination::Script | Destination::Module | Destination::Worker | Destination::WorkerImport => Priority::Script,
+            Destination::Style => Priority::Style,
+            Destination::Font => Priority::Font,
+            Destination::Image => Priority::Image,
+            Destination::Object | Destination::Connect => Priority::Default,
+        }
+    }
+
     fn csp(self) -> CspUse {
         match self {
             Destination::Script | Destination::Module | Destination::WorkerImport => CspUse::Script,
@@ -241,7 +253,7 @@ fn is_safelisted_response_header(name: &str) -> bool {
 /// the address must not be less public than the page. Nothing is sent, so there
 /// are no cookies and nothing that a content security policy covers.
 pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url) {
-    client.preconnect_within(url.as_str(), AddressPolicy::AtLeast(page.space));
+    client.preconnect_for(url.as_str(), Some(&page.origin.site()), AddressPolicy::AtLeast(page.space));
 }
 
 enum Failure {
@@ -276,6 +288,18 @@ pub fn fetch_subresource(
     run(client, page, request, timeout, max_bytes, None).map_err(|failure| failure.tell(page, request))
 }
 
+/// How an answer is taken that is used while it arrives.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Carriage {
+    /// Ends the request, also while nothing arrives.
+    pub cancel: CancelHandle,
+    /// Whether the server may be silent for as long as it likes once it has
+    /// begun to answer.
+    pub patient: bool,
+    /// Nobody waits for the answer.
+    pub unhurried: bool,
+}
+
 /// A part of a response that passed all checks.
 pub(crate) enum Part<'a> {
     /// The response, with the first part of its body or none.
@@ -291,11 +315,11 @@ pub(crate) fn stream_subresource(
     client: &Client,
     page: &PageSecurity,
     request: &SubresourceRequest,
-    timeout: Duration,
-    max_bytes: usize,
+    (timeout, max_bytes): (Duration, usize),
+    how: &Carriage,
     sink: &mut dyn FnMut(Part) -> bool,
 ) -> Result<(), String> {
-    run(client, page, request, timeout, max_bytes, Some(sink)).map(drop).map_err(|failure| failure.tell(page, request))
+    run(client, page, request, timeout, max_bytes, Some((how, sink))).map(drop).map_err(|failure| failure.tell(page, request))
 }
 
 impl Failure {
@@ -317,8 +341,9 @@ fn run(
     request: &SubresourceRequest,
     timeout: Duration,
     max_bytes: usize,
-    mut sink: Option<&mut dyn FnMut(Part) -> bool>,
+    sink: Option<(&Carriage, &mut dyn FnMut(Part) -> bool)>,
 ) -> Result<SubresourceResponse, Failure> {
+    let (how, mut sink) = sink.unzip();
     let deadline = Instant::now() + timeout;
     let own = &page.origin;
     let mut request = request.clone();
@@ -446,6 +471,16 @@ fn run(
         // Nobody finds what is kept for an origin that ends with the page.
         req.disk_cache = !own.is_opaque();
         req.cache_mode = cache_mode;
+        req.priority = request.destination.priority();
+        if let Some(how) = how {
+            req.cancel = Some(how.cancel.clone());
+            if how.patient {
+                req.idle_timeout = IdleTimeout::Never;
+            }
+            if how.unhurried {
+                req.priority = Priority::Low;
+            }
+        }
 
         // Decides by the status and the headers.
         let judge = |response: &Response| {

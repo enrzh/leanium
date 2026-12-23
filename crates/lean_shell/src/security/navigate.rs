@@ -1,12 +1,19 @@
 //! Fetching the document itself.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_net::{AddressPolicy, AddressSpace, CacheMode, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
+use lean_net::{
+    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, EarlyHints, NetError, Priority, RedirectMode,
+    Request, RequestCookies, Response, MAX_REDIRECTS,
+};
 use lean_style::Url;
 
 use super::csp::Policy;
 use super::origin::{Origin, ReferrerPolicy};
+
+/// Most hosts connected to before the document is here.
+const MAX_EARLY_HOSTS: usize = 4;
 
 /// The page whose link or script starts a load.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,11 +61,12 @@ pub(crate) enum Piece<'a> {
 /// The document goes to `sink` while it arrives: first its head, then the
 /// pieces of its body. `false` from there ends the request.
 pub(crate) fn fetch_document(
-    client: &Client,
+    client: &Arc<Client>,
     url: &Url,
     initiator: Option<&Initiator>,
     mut post: Option<&[u8]>,
     (timeout, max_bytes, cache_mode): (Duration, usize, CacheMode),
+    cancel: &CancelHandle,
     sink: &mut dyn FnMut(Piece) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -82,6 +90,11 @@ pub(crate) fn fetch_document(
         request.timeout = Some(deadline.saturating_duration_since(Instant::now()));
         request.max_response_bytes = Some(max_bytes);
         request.cache_mode = cache_mode;
+        request.priority = Priority::Document;
+        request.cancel = Some(cancel.clone());
+        if web(&current) {
+            request.early_hints = Some(connect_early(client, &current));
+        }
         request.redirects = RedirectMode::Manual;
         request.addresses = initiator.map_or(AddressPolicy::Any, |i| AddressPolicy::AtLeast(i.space));
         // Its own top-level site. The copy fetched for a link on another site
@@ -141,6 +154,41 @@ pub(crate) fn fetch_document(
     Err(NetError::TooManyRedirects.to_string())
 }
 
+/// Connects to the hosts that the server names while it prepares the document.
+/// The files themselves wait for the document, as its policies are not known.
+/// Neither is the address it comes from, so only public ones are contacted.
+fn connect_early(client: &Arc<Client>, page: &Url) -> EarlyHints {
+    let (client, page) = (Arc::downgrade(client), page.clone());
+    EarlyHints(Arc::new(move |fields| {
+        let Some(client) = client.upgrade() else { return };
+        let site = Origin::of(&page).site();
+        for to in announced(fields, &page) {
+            client.preconnect_for(to.as_str(), Some(&site), AddressPolicy::AtLeast(AddressSpace::Public));
+        }
+    }))
+}
+
+/// The other hosts that `Link` fields announce something from.
+fn announced(fields: &[(String, String)], page: &Url) -> Vec<Url> {
+    let mut hosts: Vec<Url> = Vec::new();
+    for (_, value) in fields.iter().filter(|(name, _)| name.eq_ignore_ascii_case("link")) {
+        for link in value.split('<').skip(1) {
+            let Some((target, params)) = link.split_once('>') else { continue };
+            let params = params.to_ascii_lowercase();
+            let useful = params.split(';').filter_map(|p| p.split_once('=')).any(|(k, v)| {
+                let v = v.trim_matches([' ', '"', ',']);
+                k.trim() == "rel" && v.split(' ').any(|r| matches!(r, "preconnect" | "preload" | "modulepreload"))
+            });
+            let Some(url) = page.join(target.trim()).ok().filter(|_| useful) else { continue };
+            let new = url.origin() != page.origin() && hosts.iter().all(|h| h.origin() != url.origin());
+            if new && url.scheme() == "https" && hosts.len() < MAX_EARLY_HOSTS {
+                hosts.push(url);
+            }
+        }
+    }
+    hosts
+}
+
 /// Where a response redirects to, with the fragment carried over. `None` if it does not.
 pub(super) fn redirect_target(status: u16, location: Option<&str>, current: &Url) -> Option<Result<Url, String>> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -153,4 +201,25 @@ pub(super) fn redirect_target(status: u16, location: Option<&str>, current: &Url
         next
     });
     Some(target.map_err(|e| format!("invalid redirect target: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_hints_name_hosts() {
+        let page = Url::parse("https://example.com/a/").unwrap();
+        let fields = [
+            ("link".to_owned(), "<https://cdn.example.net/a.css>; rel=preload; as=style, </b.css>; rel=preload".to_owned()),
+            ("link".to_owned(), "<https://fonts.example.net>; crossorigin; rel=\"dns-prefetch preconnect\"".to_owned()),
+            ("link".to_owned(), "<https://cdn.example.net>; rel=preconnect, <https://x.example>; rel=next, <nonsense".to_owned()),
+            ("link".to_owned(), "<http://plain.example>; rel=preconnect, >; rel=preload <>".to_owned()),
+            ("x-link".to_owned(), "<https://y.example>; rel=preconnect".to_owned()),
+        ];
+        let hosts: Vec<String> = announced(&fields, &page).iter().map(|u| u.host_str().unwrap_or("").to_owned()).collect();
+        assert_eq!(hosts, ["cdn.example.net", "fonts.example.net"]);
+        let many: String = (0..50).map(|i| format!("<https://h{i}.example>; rel=preconnect,")).collect();
+        assert_eq!(announced(&[("Link".into(), many)], &page).len(), MAX_EARLY_HOSTS);
+    }
 }

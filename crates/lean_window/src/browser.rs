@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_mem::{MemoryPressure, PageVec};
-use lean_net::{AddressSpace, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
+use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::Rect;
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::security::Initiator;
@@ -97,6 +97,9 @@ impl Default for Options {
         }
     }
 }
+
+/// How long the end of the process waits for the last messages of pages.
+const LAST_WORDS: Duration = Duration::from_millis(200);
 
 /// How a load changes the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,13 +378,13 @@ pub struct TabMemory {
     pub state: TabState,
 }
 
-/// Loads an address again, past the cache. A page cannot lead to a more private
+/// Loads an address again. A page cannot lead to a more private
 /// network by having the user do that: `space` is where the page came from that
 /// led to the address, if one did.
-fn again(url: String, space: Option<AddressSpace>) -> Navigation {
+fn again(url: String, space: Option<AddressSpace>, cache_mode: CacheMode) -> Navigation {
     let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
     let initiator = target.zip(space).map(|(u, s)| Initiator::again(u, s));
-    Navigation { url, initiator, fresh: true, post: None }
+    Navigation { url, initiator, cache_mode, post: None }
 }
 
 /// What a frame shows of the page.
@@ -473,8 +476,7 @@ pub struct Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // Pages on other threads may hold the profile until the process ends.
-        self.flush();
+        self.close();
     }
 }
 
@@ -504,7 +506,7 @@ impl Browser {
             ..OsPressureConfig::default()
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, pages: Arc::default() };
         let mut b = Browser {
             options,
             shared: Arc::new(shared),
@@ -934,7 +936,7 @@ impl Browser {
             }
             if let (None, None, Some(r)) = (&t.shown, &t.loading, &t.rest) {
                 let initiator = t.history.current().and_then(|e| e.initiator.clone());
-                let to = Navigation { url: r.url.clone(), initiator, ..Navigation::default() };
+                let to = Navigation { url: r.url.clone(), initiator, cache_mode: CacheMode::ForceCache, post: None };
                 self.load(self.active, to, Kind::Reload, now);
             }
         }
@@ -994,7 +996,8 @@ impl Browser {
             (Kind::Traverse(i), _) => t.history.get(i).map_or((0.0, 0.0), |e| e.scroll),
         };
         // A page that was discarded gets back what the user has entered.
-        let forms = t.rest.as_ref().filter(|r| kind == Kind::Reload && r.url == to.url && !to.fresh).map(|r| r.forms.clone());
+        let back = kind == Kind::Reload && to.cache_mode == CacheMode::ForceCache;
+        let forms = t.rest.as_ref().filter(|r| back && r.url == to.url).map(|r| r.forms.clone());
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
             url: to.url.clone(),
@@ -1051,24 +1054,42 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             _ => {
-                let back = Navigation { url: entry.url, initiator: entry.initiator, ..Navigation::default() };
+                let back = Navigation { url: entry.url, initiator: entry.initiator, cache_mode: CacheMode::ForceCache, post: None };
                 self.load(self.active, back, Kind::Traverse(to), now);
             }
         }
     }
 
-    /// Loads the current page again, past the cache.
-    pub fn reload(&mut self, now: Instant) {
+    /// Loads the current page again. The server is asked whether the document
+    /// is still the same; `hard` goes past the cache for everything.
+    pub fn reload(&mut self, hard: bool, now: Instant) {
         let Some(t) = self.tab() else { return };
         let url = t.url().to_owned();
         let initiator = match &t.loading {
             Some(l) => l.initiator.as_ref(),
             None => t.history.current().and_then(|e| e.initiator.as_ref()),
         };
-        let to = again(url, initiator.map(|i| i.space));
+        let mode = if hard { CacheMode::Reload } else { CacheMode::NoCache };
+        let to = again(url, initiator.map(|i| i.space), mode);
         if !to.url.is_empty() {
             self.load(self.active, to, Kind::Reload, now);
         }
+    }
+
+    /// Closes all tabs before the process ends. Their pages may send a last
+    /// message, for which there is a moment. Blocks.
+    pub fn close(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+        let end = Instant::now() + LAST_WORDS;
+        while Arc::strong_count(&self.shared.pages) > 1 || lean_shell::left_behind() > 0 {
+            if Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Pages that are still busy may hold the profile until the end.
+        self.flush();
     }
 
     /// Writes what is to be kept to the profile. Blocks.
@@ -1364,7 +1385,7 @@ impl Browser {
             }
             Update::Reload(space) => {
                 if let Some(s) = t.shown.as_ref().filter(|_| !from_loading) {
-                    let to = again(s.info.url.clone(), Some(space));
+                    let to = again(s.info.url.clone(), Some(space), CacheMode::NoCache);
                     self.load(index, to, Kind::Reload, now);
                 }
             }
@@ -1880,7 +1901,7 @@ impl Browser {
             Some(Zone::Back) => self.traverse(-1, now),
             Some(Zone::Forward) => self.traverse(1, now),
             Some(Zone::Reload) if self.loading() => self.stop(),
-            Some(Zone::Reload) => self.reload(now),
+            Some(Zone::Reload) => self.reload(mods.shift, now),
             Some(Zone::UrlBar) if self.focused => {
                 let at = self.toolbar.offset_at(&self.edit, x);
                 self.edit.place(at, mods.shift);
@@ -2009,7 +2030,7 @@ impl Browser {
         // In a text field these move by words.
         let editing = self.focused || self.shown().is_some_and(|s| s.live.listens.editing);
         match key {
-            Key::F(5) => self.reload(now),
+            Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
             Key::F(12) => {
                 self.panel_on = !self.panel_on;
                 self.panel = None;
@@ -2030,7 +2051,7 @@ impl Browser {
                 "l" => self.focus_address(),
                 "t" => self.open_tab("about:newtab", false, now),
                 "w" => return Some(self.close_tab(self.active, now)),
-                "r" => self.reload(now),
+                "r" => self.reload(mods.shift, now),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
                 "d" => return self.shortcut(&Key::F(12), Mods::default(), now),

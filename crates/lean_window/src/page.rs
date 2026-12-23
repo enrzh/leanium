@@ -83,6 +83,8 @@ pub struct Shared {
     pub raster: Raster,
     /// How pages behave; the viewport is that of the window at the time.
     pub session: SessionOptions,
+    /// How many pages have not ended yet.
+    pub pages: Arc<()>,
 }
 
 /// Called on another thread after it has posted events or tiles.
@@ -193,8 +195,9 @@ pub struct PageHandle {
 
 impl Drop for PageHandle {
     fn drop(&mut self) {
-        *self.mailbox.lock() = State { quit: true, ..State::default() };
+        // In this order, so that it does not stop the page from saying goodbye.
         self.cancel.cancel();
+        *self.mailbox.lock() = State { quit: true, ..State::default() };
         self.mailbox.wake.notify_one();
     }
 }
@@ -387,6 +390,7 @@ fn run(
     let Some(session) = PageSession::open(&mut arrived, fragment, fonts.take(), visible, cancel) else {
         return;
     };
+    let _open = shared.pages.clone();
     let mut session = session;
     let bell = mailbox.clone();
     // Workers and other pages have sent something.
