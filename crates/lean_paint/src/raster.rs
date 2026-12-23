@@ -265,7 +265,7 @@ fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usiz
                     continue;
                 };
                 let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
-                let reach = (reach * ts.mean_scale()).min(MAX_SIGMA * 3.0).ceil();
+                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil();
                 if reach > 0.0 && ts.is_finite() {
                     let r = ts.map_rect(&b.shape.rect).round_out();
                     if !r.intersect(&region).is_empty() {
@@ -451,6 +451,12 @@ impl<'a> Skipping<'a> {
         }
         self.commands.next()
     }
+}
+
+/// How many pixels a filter spreads its input at a scale. Offsets may be
+/// turned, so that they count in all directions.
+fn filter_reach(filter: &Filter, scale: f32) -> i32 {
+    (filter.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32
 }
 
 impl Painter<'_> {
@@ -751,13 +757,12 @@ impl Painter<'_> {
     fn push_filter(&mut self, start: u32, filters: u32) -> u32 {
         let steps = self.list.filters(filters);
         let (end, bounds, _) = self.measure_group(start);
-        let k = self.ts.mean_scale();
+        let k = self.ts.max_scale();
         // The result, and what goes into the visible part of it.
         let mut all = bounds;
         let mut reach = 0;
         for f in steps {
-            // Offsets may be turned, so that they count in all directions.
-            let r = (f.reach() * k).min(MAX_SIGMA * 6.0).ceil() as i32;
+            let r = filter_reach(f, k);
             all = all.inflate(r);
             reach += r;
         }
@@ -795,7 +800,7 @@ impl Painter<'_> {
     /// Filters what is below a box.
     fn backdrop(&mut self, b: &Backdrop) {
         let shape = &b.shape;
-        let k = self.ts.mean_scale();
+        let k = self.ts.max_scale();
         let steps = self.list.filters(b.filters);
         let reach: f32 = steps.iter().map(|f| f.reach() * k).sum();
         let reach = reach.min(MAX_SIGMA * 3.0).ceil() as i32;
@@ -894,7 +899,13 @@ impl Painter<'_> {
     /// area it can touch, and how many drawing commands it has.
     fn measure_group(&self, start: u32) -> (u32, IRect, usize) {
         let mut area = IRect::EMPTY;
-        let (mut depth, mut draws) = (0usize, 0);
+        let mut draws = 0;
+        // For each group inside, the area before it, and how far it spreads.
+        let mut groups: Vec<(IRect, i32)> = Vec::new();
+        let with = |(before, reach): (IRect, i32), area: IRect| match area.is_empty() {
+            true => before,
+            false => before.union(&area.inflate(reach)),
+        };
         let mut ts = self.ts;
         let mut stack = Vec::new();
         let mut commands = Skipping::new(self.list, self.list.packed_at(start));
@@ -911,12 +922,21 @@ impl Painter<'_> {
             });
             let Some(command) = command else { break };
             match command {
-                Command::PushOpacity(_)
-                | Command::PushMask(_)
-                | Command::PushFilter(_)
-                | Command::PushBlend(_) => depth += 1,
-                Command::PopLayer if depth == 0 => return (commands.place(), area, draws),
-                Command::PopLayer => depth -= 1,
+                Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => {
+                    // Blending must not see what is below the group, either.
+                    let blends = matches!(command, Command::PushBlend(m) if m != BlendMode::Normal);
+                    draws += usize::from(blends);
+                    groups.push((std::mem::replace(&mut area, IRect::EMPTY), 0));
+                }
+                Command::PushFilter(n) => {
+                    let steps = self.list.filters(n).iter();
+                    let reach = steps.map(|f| filter_reach(f, ts.max_scale())).sum();
+                    groups.push((std::mem::replace(&mut area, IRect::EMPTY), reach));
+                }
+                Command::PopLayer => match groups.pop() {
+                    None => return (commands.place(), area, draws),
+                    Some(group) => area = with(group, area),
+                },
                 Command::PushTransform(n) => {
                     stack.push(ts);
                     if let Some(t) = self.list.transforms().get(n as usize) {
@@ -928,13 +948,18 @@ impl Painter<'_> {
                     let Some(b) = self.list.bounds(&command) else {
                         continue;
                     };
-                    // Another list may draw things on top of each other.
-                    draws += if matches!(command, Command::List(_)) { 2 } else { 1 };
+                    // Another list may draw things on top of each other, and
+                    // a backdrop must not see what is below the group.
+                    let several = matches!(command, Command::List(_) | Command::Backdrop(_));
+                    draws += if several { 2 } else { 1 };
                     if !b.is_empty() && ts.is_finite() {
                         area = area.union(&ts.map_rect(&b).round_out().inflate(1));
                     }
                 }
             }
+        }
+        while let Some(group) = groups.pop() {
+            area = with(group, area);
         }
         (commands.place(), area, draws)
     }
