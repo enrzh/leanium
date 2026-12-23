@@ -227,6 +227,25 @@ fn lanes_put_items_where_there_is_room() {
 }
 
 #[test]
+fn lanes_run_backwards() {
+    let of = |more: &str, item: &str| {
+        at(&format!(
+            "<div style='display:grid-lanes;grid-template-columns:50px 60px;width:200px;height:100px;\
+             padding:1px 2px 3px 4px;grid-lanes-direction:column {more}'>\
+             <div id=x style='height:20px;margin:5px 6px 7px 8px;{item}'></div></div>"
+        ))
+    };
+    assert_eq!(of("", ""), [12.0, 6.0, 36.0, 20.0]);
+    // From the lower edge up.
+    assert_eq!(of("fill-reverse", ""), [12.0, 74.0, 36.0, 20.0]);
+    // The last track comes first. All are where they were, and so is `start`.
+    assert_eq!(of("track-reverse", ""), [62.0, 6.0, 46.0, 20.0]);
+    assert_eq!(of("track-reverse", "width:10px;justify-self:start"), [62.0, 6.0, 10.0, 20.0]);
+    assert_eq!(of("track-reverse", "width:10px;justify-self:flow-start"), [98.0, 6.0, 10.0, 20.0]);
+    assert_eq!(of("track-reverse", "grid-column:1"), [12.0, 6.0, 36.0, 20.0]);
+}
+
+#[test]
 fn last_baselines_and_those_along_rows() {
     let line = "<i style='display:inline-block;width:10px;height:10px'></i>";
     let two = format!("{line}<br>{line}");

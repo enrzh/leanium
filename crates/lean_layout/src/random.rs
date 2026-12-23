@@ -943,8 +943,9 @@ const SUBGRIDS: &str = "<style>div{display:grid;grid:auto 20px/1fr [a] 2fr auto 
 
 /// Lanes, and subgrids with them.
 const LANES: &str = "<style>div{display:grid-lanes;grid-template-columns:repeat(auto-fill,90px);gap:4px} \
-    div>div{grid-template-columns:subgrid;grid-column:span 2} p+p{grid-column:2;position:relative} \
-    ul{display:inline-grid-lanes;grid-template-rows:20px auto 30px;fit-tolerance:infinite} li+li{grid-row:span 2} \
+    div>div{grid-template-columns:subgrid;grid-column:span 2} body>div{grid-lanes-direction:column fill-reverse} p+p{grid-column:2;position:relative} \
+    ul{display:inline-grid-lanes;grid-template-rows:20px auto 30px;fit-tolerance:infinite;
+    grid-lanes-direction:row track-reverse;padding:0 5px} li+li{grid-row:span 2} \
     div>div>div{display:grid;grid-template-rows:1fr 2fr} b{display:grid;grid:subgrid/subgrid} \
     [style*=flex]{flex-wrap:balance} span span{display:table-cell}</style>";
 

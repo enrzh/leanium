@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use lean_style::{Align, ComputedStyle, Direction, Display, GridLine, GridRepeat, GridTrack, TrackBreadth, TrackSize};
-use taffy::{Line, LayoutInput};
+use taffy::{GridPlacement, Line, LayoutInput};
 
 use crate::boxes::*;
 use crate::engine::{finite, Engine};
@@ -244,6 +244,70 @@ pub fn lanes_are_rows(st: &ComputedStyle) -> bool {
     r.grid_lanes_direction
         .rows
         .unwrap_or(none(&r.grid_template_columns) && !none(&r.grid_template_rows))
+}
+
+/// Along which axes lanes run from the end to the start: `track-reverse` and
+/// `fill-reverse`. They are laid out as if they did not, and then mirrored, with
+/// the box and its items.
+pub fn mirrored(st: &ComputedStyle) -> [bool; 2] {
+    let mut out = [false; 2];
+    if is_lanes(st) {
+        let (rows, d) = (lanes_are_rows(st), &st.rare.grid_lanes_direction);
+        out[rows as usize] = d.track_reverse;
+        out[!rows as usize] = d.fill_reverse;
+    }
+    out
+}
+
+/// The axis of tracks that are laid out from the last to the first. Only the
+/// order in which items take them is another one: numbers and names of lines
+/// are still those of `grid-template-*`.
+pub fn reversed_tracks(st: &ComputedStyle) -> Option<usize> {
+    let yes = is_lanes(st) && st.rare.grid_lanes_direction.track_reverse;
+    yes.then(|| lanes_are_rows(st) as usize)
+}
+
+/// A list of tracks from the end to the start.
+pub fn reverse_tracks(list: &[GridTrack]) -> Vec<GridTrack> {
+    let turn = |t: &GridTrack| match t {
+        GridTrack::Repeat(n, inner) => GridTrack::Repeat(*n, reverse_tracks(inner).into()),
+        t => t.clone(),
+    };
+    list.iter().rev().map(turn).collect()
+}
+
+/// Lines counted from the other end.
+pub fn reverse_lines(l: Line<GridPlacement<Name>>) -> Line<GridPlacement<Name>> {
+    let turn = |p| match p {
+        GridPlacement::Line(n) => GridPlacement::Line((-n.as_i16()).into()),
+        GridPlacement::NamedLine(name, n) => GridPlacement::NamedLine(name, -n),
+        p => p,
+    };
+    Line { start: turn(l.end), end: turn(l.start) }
+}
+
+/// Whether tracks take all the room there is if nothing else is asked for.
+pub fn may_stretch(list: &[GridTrack]) -> bool {
+    let auto = |b: &TrackBreadth| matches!(b, TrackBreadth::Auto | TrackBreadth::Fr(_));
+    list.iter().all(|t| matches!(t, GridTrack::LineNames(_)))
+        || list.iter().any(|t| match t {
+            GridTrack::Size(TrackSize::Breadth(b) | TrackSize::MinMax(_, b)) => auto(b),
+            GridTrack::Repeat(_, inner) => may_stretch(inner),
+            _ => false,
+        })
+}
+
+/// What an alignment is in the mirror. `flex-start` and `normal` go with the
+/// direction of the lanes and stay.
+pub fn mirror_align(a: Align, yes: bool) -> Align {
+    let (to, safe) = a.safety();
+    let (plain, with) = match to {
+        _ if !yes => return a,
+        Align::Start | Align::SelfStart | Align::Left => (Align::End, Align::SafeEnd),
+        Align::End | Align::SelfEnd | Align::Right => (Align::Start, Align::SafeStart),
+        _ => return a,
+    };
+    if safe { with } else { plain }
 }
 
 /// The names that a subgrid gives to its `n + 1` lines.

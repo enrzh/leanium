@@ -100,12 +100,26 @@ impl LayoutResult {
             }
         }
         let tracks = self.tree.grids.get(&id)?;
-        Some(match (&**tracks, rows) {
+        let text = match (&**tracks, rows) {
             (Tracks::Grid(t), true) => t.grid_template_rows(1.0),
             (Tracks::Grid(t), false) => t.grid_template_columns(1.0),
             (Tracks::Lanes(t), true) => t.grid_template_rows(1.0),
             (Tracks::Lanes(t), false) => t.grid_template_columns(1.0),
-        })
+        };
+        let st = &self.styles[self.tree.b(id).style as usize];
+        if crate::subgrid::reversed_tracks(st) != Some(rows as usize) {
+            return Some(text);
+        }
+        // Names of one line stay together.
+        let mut inside = false;
+        let mut parts: Vec<&str> = text
+            .split(|c| {
+                inside = c == '[' || inside && c != ']';
+                c == ' ' && !inside
+            })
+            .collect();
+        parts.reverse();
+        Some(parts.join(" "))
     }
 
     fn around(&self, boxes: impl Iterator<Item = u32>) -> Option<Rect> {

@@ -21,7 +21,9 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
-use crate::subgrid::{Found, Ghost, Shared};
+use crate::subgrid::{
+    may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found, Ghost, Shared,
+};
 
 pub type Name = Rc<str>;
 pub type Style = taffy::Style<Name>;
@@ -351,6 +353,16 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
     }
 }
 
+/// Swaps left and right, and top and bottom.
+fn swap_sides(v: &mut [f32; 4], [x, y]: [bool; 2]) {
+    if x {
+        v.swap(1, 3);
+    }
+    if y {
+        v.swap(0, 2);
+    }
+}
+
 /// A percentage stays one; `calc()` with a percentage is resolved right away
 /// against the container (`taffy` would need a callback).
 fn length(l: &LengthPercentage, basis: Option<f32>) -> (bool, f32) {
@@ -577,11 +589,15 @@ impl<'a> Engine<'a> {
     ) -> Style {
         let st = self.st(id);
         let r = &st.rare;
-        let px = |v: [f32; 4]| taffy::Rect {
+        let [mx, my] = mirrored(st);
+        let px = |mut v: [f32; 4]| {
+            swap_sides(&mut v, [mx, my]);
+            taffy::Rect {
             top: Lp::length(v[0]),
             right: Lp::length(v[1]),
             bottom: Lp::length(v[2]),
             left: Lp::length(v[3]),
+            }
         };
         let mut s = Style {
             padding: px(e.padding),
@@ -590,10 +606,10 @@ impl<'a> Engine<'a> {
                 Direction::Ltr => taffy::Direction::Ltr,
                 Direction::Rtl => taffy::Direction::Rtl,
             },
-            align_items: items(r.align_items),
-            justify_items: items(r.justify_items),
-            align_content: content(r.align_content),
-            justify_content: content(r.justify_content),
+            align_items: items(mirror_align(r.align_items, my)),
+            justify_items: items(mirror_align(r.justify_items, mx)),
+            align_content: content(mirror_align(r.align_content, my)),
+            justify_content: content(mirror_align(r.justify_content, mx)),
             gap: taffy::Size {
                 width: lp(&r.column_gap, w),
                 height: lp(&r.row_gap, h),
@@ -615,9 +631,24 @@ impl<'a> Engine<'a> {
         };
         if self.t.b(id).kind == Kind::Grid {
             s.display = taffy::Display::Grid;
-            let (columns, names) = template(&r.grid_template_columns, w);
+            let back = reversed_tracks(st);
+            let (mut columns, mut rows) = (&*r.grid_template_columns, &*r.grid_template_rows);
+            let turned;
+            if let Some(axis) = back {
+                let list = if axis == 0 { &mut columns } else { &mut rows };
+                if !may_stretch(list) {
+                    // Tracks that do not stretch are at the start.
+                    let to = if axis == 0 { &mut s.justify_content } else { &mut s.align_content };
+                    if *to == AlignContent::NORMAL {
+                        *to = AlignContent::END;
+                    }
+                }
+                turned = reverse_tracks(list);
+                *list = &turned;
+            }
+            let (columns, names) = template(columns, w);
             (s.grid_template_columns, s.grid_template_column_names) = (columns, names);
-            let (rows, names) = template(&r.grid_template_rows, h);
+            let (rows, names) = template(rows, h);
             (s.grid_template_rows, s.grid_template_row_names) = (rows, names);
             s.grid_auto_columns = r.grid_auto_columns.iter().map(|t| track(t, w)).collect();
             s.grid_auto_rows = r.grid_auto_rows.iter().map(|t| track(t, h)).collect();
@@ -659,6 +690,16 @@ impl<'a> Engine<'a> {
                 row_count: cut(a.rows),
                 column_count: cut(a.columns),
             });
+            if let (Some(axis), Some(a)) = (back, &mut s.grid_template_areas) {
+                let last = 2 + if axis == 0 { a.column_count } else { a.row_count };
+                for k in &mut a.areas {
+                    if axis == 0 {
+                        (k.column_start, k.column_end) = (last - k.column_end, last - k.column_start);
+                    } else {
+                        (k.row_start, k.row_end) = (last - k.row_end, last - k.row_start);
+                    }
+                }
+            }
             if let Some(shared) = shared {
                 if let Some(a) = &mut s.grid_template_areas {
                     // No more than there are tracks.
@@ -837,6 +878,18 @@ impl<'a> Engine<'a> {
             ..Style::DEFAULT
         };
         if grid {
+            let [mx, my] = match b.parent {
+                NONE => [false; 2],
+                p => mirrored(self.st(p)),
+            };
+            if mx {
+                std::mem::swap(&mut s.margin.left, &mut s.margin.right);
+                s.justify_self = align(mirror_align(r.justify_self, true));
+            }
+            if my {
+                std::mem::swap(&mut s.margin.top, &mut s.margin.bottom);
+                s.align_self = align(mirror_align(r.align_self, true));
+            }
             s.grid_row = Line {
                 start: placement(&r.grid_row_start),
                 end: placement(&r.grid_row_end),
@@ -845,6 +898,13 @@ impl<'a> Engine<'a> {
                 start: placement(&r.grid_column_start),
                 end: placement(&r.grid_column_end),
             };
+            if mx || my {
+                match reversed_tracks(self.st(b.parent)) {
+                    Some(0) => s.grid_column = reverse_lines(s.grid_column),
+                    Some(_) => s.grid_row = reverse_lines(s.grid_row),
+                    None => {}
+                }
+            }
         } else {
             s.flex_basis = match &r.flex_basis {
                 FlexBasis::Auto => Dimension::auto(),
@@ -974,8 +1034,15 @@ impl<'a> Engine<'a> {
         if let Some((c, distance)) = lead {
             first = Some(self.t.b(c).y + distance);
         }
+        let [mx, my] = mirrored(self.st(id));
         if full {
             let cb = Cb { w: cw, h: ch };
+            let high = finite(out.size.height);
+            for &c in list.iter().filter(|_| mx || my) {
+                let b = self.t.m(c);
+                b.x = if mx { w - b.x - b.w } else { b.x };
+                b.y = if my { high - b.y - b.h } else { b.y };
+            }
             for c in list {
                 self.offset_relative(c, cb);
             }

@@ -200,12 +200,27 @@ impl Engine<'_> {
             top: area.y - y,
             bottom: area.y - y + area.h,
         };
+        // The lines are where they were before that.
+        let [mx, my] = crate::subgrid::mirrored(self.st(area.grid));
+        let (w, h) = (self.t.b(area.grid).w, self.t.b(area.grid).h);
+        let turn = |r: taffy::Rect<f32>| {
+            let (left, right) = if mx { (w - r.right, w - r.left) } else { (r.left, r.right) };
+            let (top, bottom) = if my { (h - r.bottom, h - r.top) } else { (r.top, r.bottom) };
+            taffy::Rect { left, right, top, bottom }
+        };
+        let around = turn(around);
         let line = |start, end| taffy::Line { start, end };
-        let (rows, columns) = (line(top, bottom), line(left, right));
+        let (mut rows, mut columns) = (line(top, bottom), line(left, right));
+        match crate::subgrid::reversed_tracks(self.st(area.grid)) {
+            Some(0) => columns = crate::subgrid::reverse_lines(columns),
+            Some(_) => rows = crate::subgrid::reverse_lines(rows),
+            None => {}
+        }
         let a = match &**tracks {
             Tracks::Grid(t) => t.resolve_absolute_grid_area(rows, columns, direction, around),
             Tracks::Lanes(t) => t.resolve_absolute_grid_area(rows, columns, direction, around),
         };
+        let a = turn(a);
         (area.x, area.y) = (x + finite(a.left), y + finite(a.top));
         area.w = finite(a.right - a.left).max(0.0);
         area.h = finite(a.bottom - a.top).max(0.0);
@@ -409,9 +424,11 @@ impl Engine<'_> {
         let cross = or(own.align_self, c.align_items);
         if b.kind == Kind::Grid {
             let main = or(own.justify_self, c.justify_items);
+            let [mx, my] = crate::subgrid::mirrored(self.st(p));
+            let from = if mx { 1.0 - start } else { start };
             return (
-                Some((share(main, start, start, own_start, true), w)),
-                Some((share(cross, 0.0, 0.0, 0.0, false), h)),
+                Some((share(main, start, from, own_start, true), w)),
+                Some((share(cross, 0.0, f32::from(my), 0.0, false), h)),
             );
         }
         let main = c.justify_content;

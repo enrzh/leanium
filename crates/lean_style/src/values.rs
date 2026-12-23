@@ -265,7 +265,7 @@ keywords! {
     /// for `*-self`, the `Space*` values only for `*-content`.
     Align {
         Auto = "auto", Normal = "normal", Stretch = "stretch", Start = "start", End = "end",
-        FlexStart = "flex-start", FlexEnd = "flex-end", SelfStart = "self-start", SelfEnd = "self-end",
+        FlexStart = "flex-start" | "flow-start", FlexEnd = "flex-end" | "flow-end", SelfStart = "self-start", SelfEnd = "self-end",
         Center = "center", Left = "left", Right = "right", Baseline = "baseline", LastBaseline = "last baseline",
         SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
         SafeStart = "safe start", SafeEnd = "safe end", SafeFlexStart = "safe flex-start",
