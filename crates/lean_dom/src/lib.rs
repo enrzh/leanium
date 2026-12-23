@@ -161,6 +161,7 @@ mod shadow;
 mod simple;
 mod sink;
 mod storage;
+mod tokenizer;
 
 pub use atom::{atoms, Atom};
 pub use document::{
@@ -177,3 +178,5 @@ pub use shadow::{
     EventPath, EventPathEntry, FlatChildren, FlatDescendants, ShadowRootInfo, ShadowRootInit,
     ShadowRootMode, SlotAssignment,
 };
+#[doc(hidden)]
+pub use tokenizer::{tokenize_for_tests, TestToken};

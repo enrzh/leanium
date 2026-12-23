@@ -1,31 +1,26 @@
 //! Keeps hostile markup from blocking the parser.
 //!
-//! `html5ever` follows the specification's algorithms literally. Some of them
-//! walk the stack of open elements or the list of active formatting elements
-//! for every tag, and the check for duplicate attributes walks the attributes
-//! of the tag, so all three are quadratic if the page makes those lists long.
-//! Nothing in the parser bounds them, and it cannot be interrupted while it
-//! works on a chunk. This module bounds them from outside:
-//!
-//! - [`Guard`] sits between the tokenizer and the tree builder. It closes
-//!   elements when the stack grows past the depth limit, adds up an estimate of
-//!   the work done, and drops all further tokens once a limit is hit.
-//! - [`TagScan`] follows a tag that is longer than a chunk and finds the place
-//!   from which its attributes are too many to pass on.
+//! `html5ever`'s tree builder follows the specification's algorithms literally.
+//! Some of them walk the stack of open elements or the list of active
+//! formatting elements for every tag, so they are quadratic if the page makes
+//! those lists long. Nothing in the tree builder bounds them. [`Guard`] sits
+//! between it and the tokenizer: it closes elements when the stack grows past
+//! the depth limit, adds up an estimate of the work done, and drops all further
+//! tokens once a limit is hit.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use html5ever::tokenizer::{BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult};
+use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 use html5ever::tree_builder::{Tracer, TreeBuilder};
 use html5ever::{local_name, LocalName};
 
 use crate::document::NodeId;
 use crate::parse::{LimitHit, ParseLimits};
 use crate::sink::{Handle, Sink, TOO_MANY_NODES};
+use crate::tokenizer::Receiver;
 
 /// Start tags between two looks at the tree builder's lists and the clock.
 const CHECK_EVERY: u32 = 128;
@@ -45,12 +40,6 @@ pub(crate) fn work_budget(limits: &ParseLimits, bytes: usize) -> u64 {
 
 pub(crate) struct Guard {
     pub builder: TreeBuilder<Handle, Sink>,
-    /// The tokenizer's input, to see how far it has read.
-    queue: Rc<BufferQueue>,
-    /// Tokens seen, not counting parse errors.
-    tokens: Cell<u64>,
-    /// Bytes of the current chunk that were unread at the last such token.
-    unread: Cell<usize>,
     until_check: Cell<u32>,
     /// About how many active formatting elements there are.
     formatting: Cell<u32>,
@@ -64,6 +53,9 @@ pub(crate) struct Guard {
     /// Whether elements were closed for that. At which depth they were depends
     /// on how many start tags came before.
     pub flattened: Cell<bool>,
+    /// Whether the context element is a `<select>`, in which `<input>` is
+    /// ignored.
+    pub select_context: bool,
     budget: Cell<u64>,
     stopped: Cell<Option<LimitHit>>,
     limits: ParseLimits,
@@ -73,20 +65,17 @@ pub(crate) struct Guard {
 impl Guard {
     pub fn new(
         builder: TreeBuilder<Handle, Sink>,
-        queue: Rc<BufferQueue>,
         limits: ParseLimits,
     ) -> Guard {
         let guard = Guard {
             builder,
-            queue,
-            tokens: Cell::new(0),
-            unread: Cell::new(0),
             until_check: Cell::new(CHECK_EVERY),
             formatting: Cell::new(0),
             formatting_attributes: Cell::new(0),
             measured: Cell::new(0),
             closed: RefCell::default(),
             flattened: Cell::new(false),
+            select_context: false,
             budget: Cell::new(0),
             stopped: Cell::new(None),
             limits,
@@ -109,14 +98,6 @@ impl Guard {
         if self.stopped.get().is_none() {
             self.stopped.set(Some(why));
         }
-    }
-
-    pub fn tokens(&self) -> u64 {
-        self.tokens.get()
-    }
-
-    pub fn unread(&self) -> usize {
-        self.unread.get()
     }
 
     fn used(&self) -> u64 {
@@ -332,19 +313,18 @@ impl TokenSink for Guard {
             };
         }
         match &token {
-            Token::ParseError(_) => {
-                // The tokenizer formats a message for each.
-                self.charge(64);
-                return self.builder.process_token(token, line);
+            Token::TagToken(tag) if tag.kind == TagKind::StartTag => {
+                if self.select_context
+                    && tag.name == local_name!("input")
+                    && !self.adjusted_current_node_present_but_not_in_html_namespace()
+                {
+                    return TokenSinkResult::Continue;
+                }
+                self.start_tag(tag, line)
             }
-            Token::TagToken(tag) if tag.kind == TagKind::StartTag => self.start_tag(tag, line),
-            Token::TagToken(tag) if self.end_tag(tag) => {
-                self.note_position();
-                return TokenSinkResult::Continue;
-            }
+            Token::TagToken(tag) if self.end_tag(tag) => return TokenSinkResult::Continue,
             _ => {}
         }
-        self.note_position();
         let sink = &self.builder.sink;
         if sink.context.is_none() {
             return self.builder.process_token(token, line);
@@ -371,199 +351,10 @@ impl TokenSink for Guard {
     }
 }
 
-impl Guard {
-    #[inline]
-    fn note_position(&self) {
-        self.tokens.set(self.tokens.get() + 1);
-        let front = self.queue.peek_front_chunk_mut();
-        self.unread.set(front.map_or(0, |b| b.len()));
-    }
-}
-
-/// Where in a tag a [`TagScan`] is; the tokenizer states of the specification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum At {
-    /// After `<`.
-    Open,
-    /// After `</`.
-    EndOpen,
-    TagName,
-    BeforeName,
-    Name,
-    AfterName,
-    BeforeValue,
-    Quoted(u8),
-    Unquoted,
-    AfterValue,
-}
-
-/// What to do with the next piece of input inside a long tag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    /// Give this many bytes to the tokenizer.
-    Feed(usize),
-    /// Leave this many bytes out.
-    Skip(usize),
-}
-
-/// Follows a tag that did not end in the chunk in which it began, to stop
-/// attributes from piling up: the tokenizer does not report them before the
-/// tag ends, and compares each new one with all others.
-#[derive(Debug)]
-pub(crate) struct TagScan {
-    at: At,
-    attributes: usize,
-    max: usize,
-    ended: bool,
-}
-
-impl TagScan {
-    /// Starts at `tail`, the input since the last token. `None` if that is not
-    /// the beginning of a tag.
-    pub fn begin(tail: &str, max: usize) -> Option<TagScan> {
-        let rest = tail.strip_prefix('<')?;
-        let mut scan = TagScan {
-            at: At::Open,
-            attributes: 0,
-            max: if max == 0 { usize::MAX } else { max },
-            ended: false,
-        };
-        // What the tokenizer has already read cannot be left out any more.
-        scan.run(rest.as_bytes(), usize::MAX);
-        // Cut before the next attribute at the earliest, never inside one.
-        scan.attributes = scan.attributes.min(scan.max);
-        (!scan.ended).then_some(scan)
-    }
-
-    fn in_name(&self) -> bool {
-        matches!(self.at, At::Open | At::EndOpen | At::TagName)
-    }
-
-    /// Whether attributes of this tag are being left out.
-    pub fn is_skipping(&self) -> bool {
-        self.attributes > self.max
-    }
-
-    /// Decides about the beginning of `input` and moves past it.
-    pub fn step(&mut self, input: &str) -> Step {
-        let bytes = input.as_bytes();
-        if self.ended || bytes.is_empty() {
-            return Step::Feed(bytes.len());
-        }
-        if self.in_name() {
-            // Inside `<textarea>` and the like, `</x` may turn out to be text.
-            // Let the tokenizer decide before anything is counted.
-            let end = bytes
-                .iter()
-                .position(|b| matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ' | b'/' | b'>'))
-                .map_or(bytes.len(), |i| i + 1);
-            self.run(&bytes[..end], usize::MAX);
-            return Step::Feed(end);
-        }
-        let skipping = self.is_skipping();
-        let n = self.run(bytes, self.max);
-        if skipping {
-            Step::Skip(n)
-        } else if self.ended {
-            Step::Feed(bytes.len())
-        } else {
-            Step::Feed(n)
-        }
-    }
-
-    /// Moves over `bytes` up to the `>` that ends the tag, or up to the first
-    /// attribute that is more than `max`. Returns how far it came.
-    fn run(&mut self, bytes: &[u8], max: usize) -> usize {
-        let counting = self.attributes <= max;
-        let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
-            let space = matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ');
-            self.at = match (self.at, b) {
-                (At::Open, b'/') => At::EndOpen,
-                (At::Open | At::EndOpen, _) if b.is_ascii_alphabetic() => At::TagName,
-                (At::Open | At::EndOpen, _) => {
-                    // A comment, a doctype or text.
-                    self.ended = true;
-                    return i;
-                }
-                (At::Quoted(q), _) => {
-                    let Some(n) = bytes[i..].iter().position(|&b| b == q) else {
-                        return bytes.len();
-                    };
-                    i += n;
-                    At::AfterValue
-                }
-                (At::BeforeValue, b'"' | b'\'') => At::Quoted(b),
-                (_, b'>') => {
-                    self.ended = true;
-                    return i;
-                }
-                (At::BeforeValue, _) if space => At::BeforeValue,
-                (At::BeforeValue, _) => At::Unquoted,
-                (At::Name | At::AfterName, b'=') => At::BeforeValue,
-                (At::Name, _) if space => At::AfterName,
-                (At::AfterName, _) if space => At::AfterName,
-                (At::Unquoted, _) if !space => At::Unquoted,
-                (At::TagName | At::Name, _) if !space && b != b'/' => self.at,
-                (_, b'/') => At::BeforeName,
-                _ if space => At::BeforeName,
-                (At::BeforeName | At::AfterName | At::AfterValue, _) => {
-                    self.attributes += 1;
-                    if counting && self.attributes > max {
-                        // The state stays, to resume with this very byte.
-                        return i;
-                    }
-                    At::Name
-                }
-                (at, _) => at,
-            };
-            i += 1;
-        }
-        i
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Runs `input` in pieces of `size` bytes and returns what is kept.
-    fn kept(input: &str, size: usize, max: usize) -> String {
-        let mut scan = TagScan::begin("<", max).unwrap();
-        let mut out = String::new();
-        for piece in input.as_bytes().chunks(size) {
-            let mut piece = std::str::from_utf8(piece).unwrap();
-            while !piece.is_empty() {
-                match scan.step(piece) {
-                    Step::Feed(n) => {
-                        out.push_str(&piece[..n]);
-                        piece = &piece[n..];
-                    }
-                    Step::Skip(n) => piece = &piece[n..],
-                }
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn excess_attributes_are_cut_out() {
-        for size in [1, 2, 3, 7, 1000] {
-            for (input, expected) in [
-                ("p a b c d>x<q e f g>", "p a b >x<q e f g>"),
-                ("p a=1 b='c d e f>' g h=\">\" i>x", "p a=1 b='c d e f>' >x"),
-                ("p a=x/y=z>b c d", "p a=x/y=z>b c d"),
-                ("p a/b/c/>", "p a/b/>"),
-                ("p a = b c = d e = >", "p a = b c = d >"),
-                ("p a=\"1\"b=\"2\"c=\"3\">", "p a=\"1\"b=\"2\">"),
-                ("/p a b c>d", "/p a b >d"),
-                ("!-- a b c d e", "!-- a b c d e"),
-                // The second `=` gives the attribute `=a` a value.
-                ("p =a =b =c =d>", "p =a =b =c =d>"),
-                ("p a=1 =b c>", "p a=1 =b >"),
-            ] {
-                assert_eq!(kept(input, size, 2), expected, "{input} by {size}");
-            }
+impl Receiver for Guard {
+    fn processing_instruction(&self, target: &str) {
+        if self.stopped.get().is_none() {
+            self.builder.sink.target.replace(Some(target.to_owned()));
         }
     }
 }

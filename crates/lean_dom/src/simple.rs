@@ -679,7 +679,11 @@ impl Parser<'_, '_> {
         if tag == Atom::EMPTY {
             return Err(GiveUp);
         }
-        let kind = kind_of(tag);
+        let mut kind = kind_of(tag);
+        // Filled when an option ends.
+        if kind == Kind::Ordinary && self.doc.atom_str(tag) == "selectedcontent" {
+            kind = Kind::Odd;
+        }
         self.place(kind)?;
         let self_closing = self.attributes(end, false)?;
 

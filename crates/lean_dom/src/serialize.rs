@@ -149,9 +149,19 @@ fn open(doc: &Document, id: NodeId, out: &mut String) {
             }
         }
         Some(NodeKind::Comment) => {
-            out.push_str("<!--");
-            out.push_str(doc.text(id).unwrap_or(""));
-            out.push_str("-->");
+            let data = doc.text(id).unwrap_or("");
+            match doc.instruction_target(id) {
+                Some(target) => {
+                    for s in ["<?", target, " ", data, ">"] {
+                        out.push_str(s);
+                    }
+                }
+                None => {
+                    for s in ["<!--", data, "-->"] {
+                        out.push_str(s);
+                    }
+                }
+            }
         }
         Some(NodeKind::Doctype) => {
             out.push_str("<!DOCTYPE ");

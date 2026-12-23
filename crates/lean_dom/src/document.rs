@@ -207,6 +207,10 @@ pub(crate) const SHADOW_ROOT: u16 = 16;
 /// The node is a `<slot>` or there is, or was, one below it. If a node has
 /// this, all its ancestors do.
 pub(crate) const MAY_SLOT: u16 = 32;
+/// The comment is a processing instruction, with an entry in `targets`.
+const INSTRUCTION: u16 = 64;
+/// The text is a CDATA section.
+const CDATA: u16 = 128;
 
 /// The fixed part of a node.
 ///
@@ -345,6 +349,8 @@ pub struct Document {
     interner: Interner,
     doctypes: HashMap<NodeId, Doctype>,
     templates: HashMap<NodeId, NodeId>,
+    /// The targets of processing instructions.
+    targets: HashMap<NodeId, Atom>,
     /// Made with the first shadow root.
     pub(crate) shadow: Option<Box<ShadowStore>>,
     quirks: QuirksMode,
@@ -387,6 +393,7 @@ impl Document {
             interner: Interner::default(),
             doctypes: HashMap::new(),
             templates: HashMap::new(),
+            targets: HashMap::new(),
             shadow: None,
             quirks: QuirksMode::NoQuirks,
             html: true,
@@ -755,6 +762,38 @@ impl Document {
         self.create_chardata(NodeKind::Comment, text)
     }
 
+    /// Creates a detached processing instruction, `<?target data?>`. It is a
+    /// node of kind [`NodeKind::Comment`], with [`Document::text`] as its data;
+    /// [`Document::instruction_target`] tells it from comments.
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        let target = self.intern(target);
+        let id = self.create_chardata(NodeKind::Comment, data);
+        self.node_mut(id).flags |= INSTRUCTION;
+        self.targets.insert(id, target);
+        id
+    }
+
+    /// The target of a processing instruction; `None` for all other nodes.
+    pub fn instruction_target(&self, id: NodeId) -> Option<&str> {
+        if self.node(id).flags & INSTRUCTION == 0 {
+            return None;
+        }
+        self.targets.get(&id).map(|&t| self.atom_str(t))
+    }
+
+    /// Creates a detached CDATA section: a node of kind [`NodeKind::Text`] for
+    /// which [`Document::is_cdata`] is true.
+    pub fn create_cdata(&mut self, text: &str) -> NodeId {
+        let id = self.create_chardata(NodeKind::Text, text);
+        self.node_mut(id).flags |= CDATA;
+        id
+    }
+
+    /// Whether the node is a CDATA section, which only XML documents have.
+    pub fn is_cdata(&self, id: NodeId) -> bool {
+        self.node(id).flags & CDATA != 0
+    }
+
     fn create_chardata(&mut self, kind: NodeKind, text: &str) -> NodeId {
         let s = self.text.push(text);
         self.alloc(Node {
@@ -930,7 +969,12 @@ impl Document {
             }
             Some(kind @ (NodeKind::Text | NodeKind::Comment)) => {
                 let text = self.text.get(n.span()).to_owned();
-                self.create_chardata(kind, &text)
+                let copy = self.create_chardata(kind, &text);
+                self.node_mut(copy).flags |= n.flags & (CDATA | INSTRUCTION);
+                if let Some(&target) = self.targets.get(&src) {
+                    self.targets.insert(copy, target);
+                }
+                copy
             }
             Some(NodeKind::Doctype) => {
                 let d = self.doctypes.get(&src).cloned().unwrap_or_default();
@@ -1739,6 +1783,9 @@ impl Document {
             None => return,
             Some(NodeKind::Text | NodeKind::Comment) => {
                 self.text.release(n.span(), n.flags & PADDED != 0);
+                if n.flags & INSTRUCTION != 0 {
+                    self.targets.remove(&id);
+                }
             }
             Some(NodeKind::Doctype) => {
                 self.doctypes.remove(&id);
@@ -1790,6 +1837,7 @@ impl Document {
             interner: self.interner.bytes(),
             rare: entry(self.doctypes.capacity(), size_of::<(NodeId, Doctype)>())
                 + entry(self.templates.capacity(), size_of::<(NodeId, NodeId)>())
+                + entry(self.targets.capacity(), size_of::<(NodeId, Atom)>())
                 + self.shadow.as_ref().map_or(0, |s| s.bytes()),
         }
     }
@@ -1824,6 +1872,7 @@ impl Document {
         self.interner.shrink();
         self.doctypes.shrink_to_fit();
         self.templates.shrink_to_fit();
+        self.targets.shrink_to_fit();
         if let Some(shadow) = &mut self.shadow {
             shadow.shrink();
         }

@@ -1103,8 +1103,17 @@ impl Document {
                     }
                     copy
                 }
+                Some(NodeKind::Text) if from.is_cdata(src) => {
+                    self.create_cdata(from.text(src).unwrap_or(""))
+                }
                 Some(NodeKind::Text) => self.create_text(from.text(src).unwrap_or("")),
-                Some(NodeKind::Comment) => self.create_comment(from.text(src).unwrap_or("")),
+                Some(NodeKind::Comment) => {
+                    let data = from.text(src).unwrap_or("");
+                    match from.instruction_target(src) {
+                        Some(target) => self.create_processing_instruction(target, data),
+                        None => self.create_comment(data),
+                    }
+                }
                 Some(NodeKind::Doctype) => {
                     self.create_doctype(from.doctype(src).cloned().unwrap_or_default())
                 }

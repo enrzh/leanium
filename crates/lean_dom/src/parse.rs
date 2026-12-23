@@ -1,7 +1,7 @@
-//! HTML parsing: feeds decoded text to `html5ever` and builds a [`Document`].
+//! HTML parsing: decodes the input, feeds it to the tokenizer and that to the
+//! tree builder of `html5ever`, and builds a [`Document`].
 
 use std::cell::Ref;
-use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,17 +9,18 @@ use std::time::Instant;
 use encoding_rs::{CoderResult, Decoder};
 use html5ever::interface::{QuirksMode as ParserQuirks, TreeSink};
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerOpts};
+use html5ever::tokenizer::states;
 use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
-use html5ever::{LocalName, TokenizerResult};
+use html5ever::LocalName;
 use lean_sys::PageVec;
 
 use crate::atom::atoms;
-use crate::document::{Document, NodeId, NodeKind, QuirksMode, DEFAULT_MAX_DEPTH};
+use crate::document::{Document, Namespace, NodeId, NodeKind, QuirksMode, DEFAULT_MAX_DEPTH};
 use crate::encoding;
-use crate::guard::{work_budget, Guard, Step, TagScan};
+use crate::guard::{work_budget, Guard};
 use crate::simple;
 use crate::sink::{Handle, Sink};
+use crate::tokenizer::{State, Tokenizer};
 
 /// Bytes of decoded text handed to the parser at a time. Limits and the
 /// caller's clock are looked at in between; 16 KB of ordinary markup take
@@ -226,13 +227,8 @@ impl HtmlParser {
                 ..Default::default()
             },
         );
-        let tokenizer = TokenizerOpts {
-            // The byte order mark is skipped here, before decoding.
-            discard_bom: false,
-            ..Default::default()
-        };
         HtmlParser {
-            text: TextParser::new(builder, tokenizer, limits),
+            text: TextParser::new(builder, State::Data, limits),
             decoder: None,
             hint: options.encoding_hint.map(str::to_owned),
             pending: PageVec::new(),
@@ -537,7 +533,6 @@ impl Source {
 /// fragments.
 struct TextParser {
     tokenizer: Tokenizer<Guard>,
-    queue: Rc<BufferQueue>,
     /// Decoded text of the document.
     main: Source,
     /// Inserted text. It comes before what is left of `main`.
@@ -548,47 +543,29 @@ struct TextParser {
     points: Vec<usize>,
     /// The same for text that was inserted while no script was running.
     loose: Option<usize>,
-    /// The chunk that the tokenizer works on ends at `at` of its source and
-    /// starts here.
-    chunk: usize,
-    /// Whether that source is `inserted`.
+    /// Whether the chunk that the tokenizer works on is from `inserted`. It
+    /// ends at `at` of its source.
     chunk_inserted: bool,
-    /// Tokens seen before that chunk.
-    tokens: u64,
     /// Whether the tokenizer has a chunk that is not finished.
     busy: bool,
-    /// Whether nothing was read since the start, a pause or the last token, so
-    /// that the next chunk begins a new construct.
-    fresh: bool,
-    /// Follows a tag that began in an earlier chunk.
-    scan: Option<TagScan>,
-    skipped: bool,
-    max_attributes: usize,
 }
 
 impl TextParser {
     fn new(
         builder: TreeBuilder<Handle, Sink>,
-        options: TokenizerOpts,
+        state: State,
         limits: &ParseLimits,
     ) -> TextParser {
-        let queue = Rc::new(BufferQueue::default());
-        let guard = Guard::new(builder, queue.clone(), *limits);
+        let mut tokenizer = Tokenizer::new(Guard::new(builder, *limits), limits.max_attributes);
+        tokenizer.set_state(state);
         TextParser {
-            tokenizer: Tokenizer::new(guard, options),
-            queue,
+            tokenizer,
             main: Source::default(),
             inserted: Source::default(),
             points: Vec::new(),
             loose: None,
-            chunk: 0,
             chunk_inserted: false,
-            tokens: 0,
             busy: false,
-            fresh: true,
-            scan: None,
-            skipped: false,
-            max_attributes: limits.max_attributes,
         }
     }
 
@@ -624,12 +601,9 @@ impl TextParser {
         if !self.busy {
             return;
         }
-        let mut unread = 0;
-        while let Some(part) = self.queue.pop_front() {
-            unread += part.len();
-        }
+        let unread = self.tokenizer.take_back();
         self.source().at -= unread;
-        (self.busy, self.fresh, self.scan) = (false, true, None);
+        self.busy = false;
     }
 
     /// Puts `text` in front of everything the tokenizer has not read yet.
@@ -699,19 +673,14 @@ impl TextParser {
     ) -> Progress {
         loop {
             if self.busy {
-                if let TokenizerResult::Script(script) = self.tokenizer.feed(&self.queue) {
+                if let Some(script) = self.tokenizer.resume() {
                     // The next call goes on with the rest of the chunk.
                     if pause_at_scripts && self.guard().stopped().is_none() {
                         return Progress::Script(script.id);
                     }
                     continue;
                 }
-                if !self.queue.is_empty() {
-                    // Stopped at a `<meta charset>`; the encoding stays.
-                    continue;
-                }
                 self.busy = false;
-                self.follow_tag();
             }
             self.guard().check_clock();
             if let Some(why) = self.guard().stopped() {
@@ -742,57 +711,25 @@ impl TextParser {
             // Cannot happen: insertion points are between characters.
             end = source.text.len();
         }
-        let part = &source.text[source.at..end];
-        let n = match self.scan.as_mut().map(|s| s.step(part)) {
-            Some(Step::Skip(n)) => {
-                self.skipped = true;
-                source.at += n;
-                return;
-            }
-            Some(Step::Feed(n)) => n,
-            None => part.len(),
-        };
-        self.chunk = source.at;
-        source.at += n;
-        self.tokens = self.tokenizer.sink.tokens();
-        if n > 0 {
-            self.queue.push_back(StrTendril::from_slice(&part[..n]));
+        let chunk = StrTendril::from_slice(&source.text[source.at..end]);
+        source.at = end;
+        if !chunk.is_empty() {
+            self.tokenizer.set_chunk(chunk);
             self.busy = true;
         }
     }
 
-    /// Finds out whether the chunk ended inside a tag.
-    fn follow_tag(&mut self) {
-        let fresh = std::mem::take(&mut self.fresh);
-        let guard = &self.tokenizer.sink;
-        let source = if self.chunk_inserted { &self.inserted } else { &self.main };
-        let part = &source.text[self.chunk..source.at];
-        if guard.tokens() == self.tokens {
-            // Still the same construct as before the chunk.
-            if fresh {
-                self.scan = TagScan::begin(part, self.max_attributes);
-            }
-            return;
-        }
-        let tail = part
-            .len()
-            .checked_sub(guard.unread())
-            .and_then(|i| part.get(i..))
-            .unwrap_or("");
-        self.scan = TagScan::begin(tail, self.max_attributes);
-        self.fresh = tail.is_empty();
-    }
-
     /// Ends the input.
-    fn end(self) -> (Sink, ParseReport) {
+    fn end(mut self) -> (Sink, ParseReport) {
         self.tokenizer.end();
+        let dropped = self.tokenizer.dropped;
         let guard = self.tokenizer.sink;
         let stopped = guard.stopped();
         let work = guard.work();
         let sink = guard.builder.sink;
         let report = ParseReport {
             stopped,
-            attributes_dropped: self.skipped || sink.dropped.get(),
+            attributes_dropped: dropped || sink.dropped.get(),
             work,
         };
         (sink, report)
@@ -954,13 +891,13 @@ impl Document {
                 ..Default::default()
             },
         );
-        let options = TokenizerOpts {
-            initial_state: Some(builder.tokenizer_state_for_context_elem(scripting)),
-            // A string has no byte order mark, U+FEFF is text in it.
-            discard_bom: false,
-            ..Default::default()
+        let state = match builder.tokenizer_state_for_context_elem(scripting) {
+            states::RawData(kind) => State::Raw(kind.into()),
+            states::Plaintext => State::Plaintext,
+            _ => State::Data,
         };
-        let mut parser = TextParser::new(builder, options, limits);
+        let mut parser = TextParser::new(builder, state, limits);
+        parser.guard_mut().select_context = ns == Namespace::Html && tag == atoms::SELECT;
         let max_bytes = match limits.max_bytes {
             0 => usize::MAX,
             n => n,

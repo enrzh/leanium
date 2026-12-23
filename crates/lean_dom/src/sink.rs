@@ -68,6 +68,10 @@ pub(crate) struct Sink {
     /// open. Such templates are not in the tree.
     declared: RefCell<HashMap<NodeId, Option<NodeId>>>,
     names: NameCache,
+    /// The next comment is a processing instruction with this target.
+    pub target: RefCell<Option<String>>,
+    /// Whether there was a `<selectedcontent>`.
+    selected_content: Cell<bool>,
 }
 
 /// Remembers the atoms of the names seen last, which are few in any document.
@@ -120,6 +124,8 @@ impl Sink {
             replaced: Cell::new(None),
             shadow_roots: false,
             declared: RefCell::default(),
+            target: RefCell::default(),
+            selected_content: Cell::new(false),
             names: NameCache(RefCell::new(std::array::from_fn(|_| Default::default()))),
         }
     }
@@ -228,6 +234,9 @@ impl TreeSink for Sink {
         if !attrs.is_empty() {
             self.limit_attributes(&mut attrs);
         }
+        if name.local.len() == 15 && &*name.local == "selectedcontent" {
+            self.selected_content.set(true);
+        }
         let doc = &mut *self.doc.borrow_mut();
         let tag = self.names.atom(doc, &name.local);
         let id = doc.create_element_ns(namespace(&name.ns), tag);
@@ -250,17 +259,16 @@ impl TreeSink for Sink {
 
     fn create_comment(&self, text: StrTendril) -> Handle {
         self.count_node();
-        Handle::unnamed(self.doc.borrow_mut().create_comment(&text))
+        let doc = &mut *self.doc.borrow_mut();
+        Handle::unnamed(match self.target.borrow_mut().take() {
+            Some(target) => doc.create_processing_instruction(&target, &text),
+            None => doc.create_comment(&text),
+        })
     }
 
-    /// The HTML parser never produces processing instructions; keep the data
-    /// as a comment, as HTML does for `<?...>`.
+    /// Not called: the tree builder does not know them. See `target`.
     fn create_pi(&self, target: StrTendril, data: StrTendril) -> Handle {
-        Handle::unnamed(
-            self.doc
-                .borrow_mut()
-                .create_comment(&format!("?{target} {data}")),
-        )
+        Handle::unnamed(self.doc.borrow_mut().create_processing_instruction(&target, &data))
     }
 
     fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
@@ -363,6 +371,34 @@ impl TreeSink for Sink {
         self.doc.borrow().is_integration_point(target.id)
     }
 
+    /// The standard fills `<selectedcontent>` when an option is popped off the
+    /// stack; the tree builder only calls the method made for it at an end tag.
+    fn pop(&self, option: &Handle) {
+        if !self.selected_content.get()
+            || option.local != html5ever::local_name!("option")
+            || option.ns != html5ever::ns!(html)
+        {
+            return;
+        }
+        let doc = &mut *self.doc.borrow_mut();
+        let (to, steps) = doc.selected_content_for(option.id);
+        self.charge(steps);
+        let Some(to) = to else { return };
+        while let Some(old) = doc.first_child(to) {
+            // The parser may still refer to what is in it.
+            doc.unlink(old);
+        }
+        let children: Vec<NodeId> = doc.children(option.id).collect();
+        for child in children {
+            let before = doc.node_count();
+            let copy = doc.clone_node(child, true);
+            for _ in before..doc.node_count() {
+                self.count_node();
+            }
+            doc.link(to, copy, None);
+        }
+    }
+
     fn allow_declarative_shadow_roots(&self, _intended_parent: &Handle) -> bool {
         self.shadow_roots
     }
@@ -392,5 +428,45 @@ impl TreeSink for Sink {
         // If there is none, the parser makes another template and inserts it.
         self.declared.borrow_mut().insert(template.id, root);
         root.is_some()
+    }
+}
+
+impl Document {
+    /// The `<selectedcontent>` that shows the contents of `option` when the
+    /// parser has read it, if it is selected in a `<select>` that has one, and
+    /// how many nodes were looked at.
+    fn selected_content_for(&self, option: NodeId) -> (Option<NodeId>, u64) {
+        let is = |n: NodeId, name: &str| self.is_html_element(n) && self.tag_name(n) == Some(name);
+        let mut steps = 0;
+        let mut counted = |n: NodeId| {
+            steps += 1;
+            n
+        };
+        let select = self.ancestors(option).map(&mut counted).find(|&n| is(n, "select"));
+        let Some(select) = select else { return (None, steps) };
+        if self.attr_by_name(select, "multiple").is_some() {
+            return (None, steps);
+        }
+        let mut nodes = self.descendants(select).map(&mut counted);
+        let content = nodes.find(|&n| is(n, "selectedcontent"));
+        drop(nodes);
+        let Some(content) = content else { return (None, steps) };
+        let disabled = |n: NodeId| is(n, "option") || is(n, "selectedcontent");
+        if self.ancestors(content).take_while(|&n| n != select).any(disabled) {
+            return (None, steps);
+        }
+        // It is the last option so far, so `selected` decides at once.
+        let chosen = self.attr_by_name(option, "selected").is_some() || {
+            let mut first = None;
+            let mut other = false;
+            for n in self.descendants(select).map(&mut counted).filter(|&n| is(n, "option")) {
+                other |= self.attr_by_name(n, "selected").is_some();
+                if first.is_none() && self.attr_by_name(n, "disabled").is_none() {
+                    first = Some(n);
+                }
+            }
+            !other && first == Some(option)
+        };
+        (Some(content).filter(|_| chosen), steps)
     }
 }
