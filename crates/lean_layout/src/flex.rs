@@ -1150,6 +1150,14 @@ impl<'a> Engine<'a> {
                 std::mem::swap(&mut s.margin.top, &mut s.margin.bottom);
                 s.align_self = align(mirror_align(own, true));
             }
+            // Such margins take the room there is; an item that is too large
+            // sticks out at the end.
+            if s.margin.left.is_auto() || s.margin.right.is_auto() {
+                s.justify_self = Some(AlignItems::START);
+            }
+            if s.margin.top.is_auto() || s.margin.bottom.is_auto() {
+                s.align_self = Some(AlignItems::START);
+            }
             s.grid_row = Line {
                 start: placement(&r.grid_row_start),
                 end: placement(&r.grid_row_end),
@@ -1468,7 +1476,10 @@ impl<'a> Engine<'a> {
                         _ => basis.map_or(avail, |b| (b - m[1] - m[3]).max(0.0)),
                     };
                     let (rw, rh) = self.replaced_size(id, basis, cb.h, avail);
-                    match known.height {
+                    let ratio = self.st(id).rare.aspect_ratio.ratio.is_some()
+                        || (self.t.replaced.get(self.t.b(id).aux as usize))
+                            .is_some_and(|r| r.ratio.is_some());
+                    match known.height.filter(|_| ratio) {
                         // The natural ratio carries over a given height.
                         Some(h) if w.is_none() && rh > e.y() => {
                             (finite(h) - e.y()).max(0.0) * (rw - e.x()) / (rh - e.y()) + e.x()

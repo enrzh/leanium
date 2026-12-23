@@ -173,10 +173,10 @@ impl Engine<'_> {
         Turn::around(st) != Turn::None || self.crosses(id)
     }
 
-    /// Where the first or last baseline of an item is along an axis: the
+    /// Where the first or last baseline in an item is along an axis: the
     /// distance from the start or end of its border box, and whether it is
     /// the start of the grid's axis.
-    fn baseline_of(&mut self, id: u32, axis: usize, last: bool) -> (f32, bool) {
+    fn line_of(&mut self, id: u32, axis: usize, last: bool) -> Option<(f32, bool)> {
         let e = self.edges(id, 0.0);
         let b = *self.t.b(id);
         let (around, inside) = (Turn::around(self.st(id)), Turn::inside(self.st(id)));
@@ -198,16 +198,9 @@ impl Engine<'_> {
                 let v = if last { laid.h - v } else { v };
                 let start = forward != last;
                 let edge = if start { e.left() } else { e.right() };
-                return (v + edge, start);
+                return Some((v + edge, start));
             }
         }
-        let size = match axis {
-            0 => match self.st(id).layout.width {
-                Size::Length(_) => self.outer_sizes(id).1,
-                _ => self.contribution(id).1 - self.margins(id, 0.0)[1] - self.margins(id, 0.0)[3],
-            },
-            _ => b.h,
-        };
         let turned = crate::build::turned_content(&b, self.styles);
         if axis == 1 && !crossing && turned && b.first != NONE {
             let (w, h) = ((b.w - e.x()).max(0.0), (b.h - e.y()).max(0.0));
@@ -217,7 +210,7 @@ impl Engine<'_> {
             if let Some(v) = if last { laid.last } else { laid.first } {
                 let v = if last { h - v } else { v };
                 let start = forward != last;
-                return (v + if start { e.top() } else { e.bottom() }, start);
+                return Some((v + if start { e.top() } else { e.bottom() }, start));
             }
         } else if axis == 1 && !crossing {
             // The height of a table is that without its captions.
@@ -236,9 +229,26 @@ impl Engine<'_> {
                 } else {
                     v
                 };
-                return (if last { b.h - v } else { v }, !last);
+                return Some((if last { b.h - v } else { v }, !last));
             }
         }
+        None
+    }
+
+    /// The same, or what counts as its baseline if there is none in it.
+    fn baseline_of(&mut self, id: u32, axis: usize, last: bool) -> (f32, bool) {
+        if let Some(found) = self.line_of(id, axis, last) {
+            return found;
+        }
+        let b = *self.t.b(id);
+        let around = Turn::around(self.st(id));
+        let size = match axis {
+            0 => match self.st(id).layout.width {
+                Size::Length(_) => self.outer_sizes(id).1,
+                _ => self.contribution(id).1 - self.margins(id, 0.0)[1] - self.margins(id, 0.0)[3],
+            },
+            _ => b.h,
+        };
         // Without one it is an edge of the box, or its middle where the lines
         // of the container are vertical and hold upright text.
         let outer = self.st(b.parent);
@@ -259,15 +269,28 @@ impl Engine<'_> {
         }
         let list = self.flex_items(id);
         if is_lanes(self.st(id)) {
-            // Lanes end anywhere: the lowest line there is.
-            let mut low: Option<f32> = None;
-            for c in list {
-                let (v, start) = self.baseline_of(c, 1, true);
+            // Lanes end anywhere: the lowest line of the items at their ends,
+            // or else what stands for one.
+            let rows = lanes_are_rows(self.st(id));
+            let ends = |c: &u32| {
+                let b = self.t.b(*c);
+                let under = |o: &u32| {
+                    let o = self.t.b(*o);
+                    o.y >= b.y + b.h && o.x < b.x + b.w && b.x < o.x + o.w
+                };
+                rows || !list.iter().any(under)
+            };
+            let ends: Vec<u32> = list.iter().copied().filter(ends).collect();
+            let (mut low, mut edge) = (None::<f32>, None::<f32>);
+            for c in ends {
+                let line = self.line_of(c, 1, true);
+                let (v, start) = line.unwrap_or_else(|| self.baseline_of(c, 1, true));
                 let b = self.t.b(c);
                 let v = b.y + if start { v } else { b.h - v };
-                low = Some(low.map_or(v, |l| l.max(v)));
+                let to = if line.is_some() { &mut low } else { &mut edge };
+                *to = Some(to.map_or(v, |l| l.max(v)));
             }
-            return low;
+            return low.or(edge);
         }
         let mut items = Items::default();
         for &c in &list {

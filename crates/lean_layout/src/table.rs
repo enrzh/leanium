@@ -313,7 +313,11 @@ impl Engine<'_> {
             }
         }
         let plain: f32 = g.columns.iter().map(|k| k.max).sum();
-        if percent >= 1.0 && others > 0.0 {
+        let parent = self.t.b(id).parent;
+        if parent != NONE && matches!(self.t.b(parent).kind, Kind::Flex | Kind::Grid) {
+            // There it would ask for all the room, whatever it needs.
+            max = 0.0;
+        } else if percent >= 1.0 && others > 0.0 {
             max = 1e6;
         } else if percent > 0.0 && percent < 1.0 {
             max = max.max(others / (1.0 - percent));

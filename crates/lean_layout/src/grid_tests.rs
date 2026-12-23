@@ -429,3 +429,53 @@ fn small_fractions_of_the_height() {
         32.0
     );
 }
+
+/// Its own sizes do not matter in an axis in which a subgrid takes tracks.
+#[test]
+fn subgrids_fill_their_tracks() {
+    for css in [
+        "width:50px",
+        "width:150px",
+        "max-width:50px",
+        "min-width:150px",
+    ] {
+        for lanes in ["", "-lanes"] {
+            let html = format!(
+                "<div style='display:inline-grid;grid-template:100px/100px'><div id=x \
+                 style='display:grid{lanes};grid-template-columns:subgrid;{css};\
+                 justify-self:baseline'></div></div>"
+            );
+            assert_eq!(at(&html), [0.0, 0.0, 100.0, 100.0], "{css} {lanes}");
+        }
+    }
+}
+
+/// Automatic margins do not become negative.
+#[test]
+fn large_items_with_automatic_margins() {
+    for css in [
+        "margin-left:auto;justify-self:end",
+        "margin-top:auto;align-self:end",
+    ] {
+        let html = format!(
+            "<div style='display:grid;grid-template:50px/50px'>\
+             <div id=x style='width:100px;height:100px;{css}'></div></div>"
+        );
+        assert_eq!(at(&html), [0.0, 0.0, 100.0, 100.0], "{css}");
+    }
+}
+
+/// The last baseline of lanes is one of those at their ends, if they have one.
+#[test]
+fn last_baselines_of_lanes() {
+    let at = |last: &str| {
+        at(&format!(
+            "<style>p{{margin:0;font:10px/20px serif}}</style>\
+             <div style='display:flex;align-items:last baseline'><p id=x>a</p>\
+             <div style='display:grid-lanes;grid-template-columns:50px 50px'>\
+             <p style='height:30px'>a</p><p style='height:80px'>a</p>\
+             <p style='height:60px'>{last}</p></div></div>"
+        ))[1]
+    };
+    assert_eq!((at("a"), at("")), (30.0, 0.0));
+}
