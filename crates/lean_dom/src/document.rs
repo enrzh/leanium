@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 use lean_sys::PageVec;
 
 use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
+use crate::live::LiveStore;
 use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
 use crate::mutation::{Mutation, MutationKind};
 use crate::parse::ParseReport;
@@ -169,6 +170,15 @@ pub struct AttrRef<'a> {
     pub value: &'a str,
 }
 
+/// What a [`Namespace`] and a local name do not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RareName {
+    /// Of elements only: attributes have it in their name.
+    prefix: Atom,
+    /// `EMPTY` if the namespace is one of [`Namespace`].
+    uri: Atom,
+}
+
 /// Bytes held by a document, by category. Counts heap blocks and pages in use,
 /// not just live data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,6 +221,11 @@ pub(crate) const MAY_SLOT: u16 = 32;
 const INSTRUCTION: u16 = 64;
 /// The text is a CDATA section.
 const CDATA: u16 = 128;
+/// A boundary point of a range or a node iterator is, or was, in the node or
+/// below it. If a node has this, all its ancestors do.
+pub(crate) const MAY_POINT: u16 = 256;
+/// The element or one of its attributes has an entry in `names`.
+const NAMED: u16 = 512;
 
 /// The fixed part of a node.
 ///
@@ -353,6 +368,12 @@ pub struct Document {
     targets: HashMap<NodeId, Atom>,
     /// Made with the first shadow root.
     pub(crate) shadow: Option<Box<ShadowStore>>,
+    /// Made with the first range or iterator.
+    pub(crate) followers: Option<Box<LiveStore>>,
+    /// Prefixes and unusual namespaces, which only XML and scripts make. The
+    /// atom is [`Atom::EMPTY`] for the element itself, else the name of an
+    /// attribute without a [`Namespace`].
+    names: HashMap<(NodeId, Atom), RareName>,
     quirks: QuirksMode,
     html: bool,
     scripting: bool,
@@ -395,6 +416,8 @@ impl Document {
             templates: HashMap::new(),
             targets: HashMap::new(),
             shadow: None,
+            followers: None,
+            names: HashMap::new(),
             quirks: QuirksMode::NoQuirks,
             html: true,
             scripting: false,
@@ -965,6 +988,7 @@ impl Document {
                     // Cannot fail: `copy` is a live element.
                     let _ = self.put_attr(copy, ns, name, &value);
                 }
+                self.copy_names(None, src, copy);
                 copy
             }
             Some(kind @ (NodeKind::Text | NodeKind::Comment)) => {
@@ -1127,6 +1151,114 @@ impl Document {
         self.namespace(id) == Some(Namespace::Html)
     }
 
+    /// Creates a detached element by namespace URL and qualified name, as
+    /// `createElementNS` does. Namespaces other than those of [`Namespace`]
+    /// are kept, too: [`Document::namespace`] is [`Namespace::None`] for them
+    /// and [`Document::namespace_uri`] has the URL. An empty `uri` stands for
+    /// no namespace. Names are not checked.
+    pub fn create_element_qualified(&mut self, uri: &str, qualified: &str) -> NodeId {
+        let (prefix, local) = qualified.split_once(':').unwrap_or(("", qualified));
+        let known = Namespace::from_url(uri);
+        let local = self.intern(local);
+        let id = self.create_element_ns(known.unwrap_or_default(), local);
+        if known.is_none() || !prefix.is_empty() {
+            let uri = if known.is_none() { self.intern(uri) } else { Atom::EMPTY };
+            let prefix = self.intern(prefix);
+            self.names.insert((id, Atom::EMPTY), RareName { prefix, uri });
+            self.node_mut(id).flags |= NAMED;
+        }
+        id
+    }
+
+    fn rare_name(&self, id: NodeId, attribute: Atom) -> Option<RareName> {
+        if self.node(id).flags & NAMED == 0 {
+            return None;
+        }
+        self.names.get(&(id, attribute)).copied()
+    }
+
+    /// `element.namespaceURI`; `None` for no namespace and other kinds of
+    /// nodes.
+    pub fn namespace_uri(&self, id: NodeId) -> Option<&str> {
+        match self.namespace(id)? {
+            Namespace::None => {
+                let uri = self.rare_name(id, Atom::EMPTY)?.uri;
+                Some(self.atom_str(uri)).filter(|u| !u.is_empty())
+            }
+            known => Some(known.url()),
+        }
+    }
+
+    /// `element.prefix`
+    pub fn prefix(&self, id: NodeId) -> Option<&str> {
+        let prefix = self.rare_name(id, Atom::EMPTY)?.prefix;
+        Some(self.atom_str(prefix)).filter(|p| !p.is_empty())
+    }
+
+    /// Sets an attribute by namespace URL and qualified name, as
+    /// `setAttributeNS` does. Those of [`Namespace`] are stored with their
+    /// local name, like [`Document::set_attr_ns`] does. Others have no
+    /// [`Namespace`] and the qualified name as their name, so that
+    /// `getAttribute` finds them as it should;
+    /// [`Document::attr_namespace_uri`] has the URL. An empty `uri` stands for
+    /// no namespace.
+    pub fn set_attr_qualified(
+        &mut self,
+        id: NodeId,
+        uri: &str,
+        qualified: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let local = qualified.split_once(':').map_or(qualified, |(_, l)| l);
+        match Namespace::from_url(uri) {
+            Some(Namespace::None) => {
+                let name = self.intern(qualified);
+                self.set_attr_ns(id, Namespace::None, name, value)
+            }
+            Some(known) => {
+                let name = self.intern(local);
+                self.set_attr_ns(id, known, name, value)
+            }
+            None => {
+                let (name, uri) = (self.intern(qualified), self.intern(uri));
+                self.set_attr_ns(id, Namespace::None, name, value)?;
+                self.names.insert((id, name), RareName { prefix: Atom::EMPTY, uri });
+                self.node_mut(id).flags |= NAMED;
+                Ok(())
+            }
+        }
+    }
+
+    /// The namespace URL of an attribute, given as [`Document::attrs`] has it;
+    /// `None` for no namespace.
+    pub fn attr_namespace_uri(&self, id: NodeId, namespace: Namespace, name: Atom) -> Option<&str> {
+        match namespace {
+            Namespace::None => self.rare_name(id, name).map(|n| self.atom_str(n.uri)),
+            known => Some(known.url()),
+        }
+    }
+
+    /// Gives `to` the prefixes and unusual namespaces of `from`, a node of
+    /// `doc` or, if that is `None`, of this document.
+    pub(crate) fn copy_names(&mut self, doc: Option<&Document>, from: NodeId, to: NodeId) {
+        let source = doc.unwrap_or(self);
+        if source.node(from).flags & NAMED == 0 {
+            return;
+        }
+        let names = std::iter::once(Atom::EMPTY).chain(source.attrs(from).map(|a| a.name));
+        let found: Vec<[String; 3]> = names
+            .filter_map(|n| {
+                let rare = source.names.get(&(from, n))?;
+                Some([n, rare.prefix, rare.uri].map(|a| source.atom_str(a).to_owned()))
+            })
+            .collect();
+        for [name, prefix, uri] in found {
+            let [name, prefix, uri] = [name, prefix, uri].map(|s| self.intern(&s));
+            self.names.insert((to, name), RareName { prefix, uri });
+        }
+        self.node_mut(to).flags |= NAMED;
+    }
+
     fn element(&self, id: NodeId) -> ElementData {
         let n = self.node(id);
         if n.kind == Some(NodeKind::Element) {
@@ -1245,7 +1377,19 @@ impl Document {
     }
 
     /// Replaces the data of a text or comment node.
+    ///
+    /// Boundary points in it go to its start; [`Document::replace_data`]
+    /// changes a part and keeps the others.
     pub fn set_text(&mut self, id: NodeId, text: &str) -> Result<(), DomError> {
+        self.put_text(id, text)?;
+        if self.node(id).flags & MAY_POINT != 0 {
+            self.live_replace(id, 0, usize::MAX, 0);
+        }
+        Ok(())
+    }
+
+    /// `set_text` without moving points.
+    pub(crate) fn put_text(&mut self, id: NodeId, text: &str) -> Result<(), DomError> {
         self.release_text(id)?;
         let span = self.text.push(text);
         let n = self.node_mut(id);
@@ -1453,6 +1597,9 @@ impl Document {
         let e = n.a as usize;
         let data = self.elements[e];
         let old = self.slots(id)[index];
+        if n.flags & NAMED != 0 {
+            self.names.remove(&(id, name));
+        }
         let noted = self.shadow.is_some()
             && [atoms::SLOT.0, atoms::NAME.0].contains(&key)
             && !self.value(old).is_empty();
@@ -1617,7 +1764,7 @@ impl Document {
         child: NodeId,
         reference: Option<NodeId>,
     ) -> Result<(), DomError> {
-        let parent_kind = self.live_node(parent)?.kind;
+        self.live_node(parent)?;
         let node = *self.live_node(child)?;
         if let Some(r) = reference {
             self.live_node(r)?;
@@ -1625,17 +1772,8 @@ impl Document {
                 return Err(DomError::NotAChild);
             }
         }
-        let fragment = node.kind == Some(NodeKind::DocumentFragment);
-        let allowed = if fragment {
-            self.children(child)
-                .all(|c| Self::may_contain(parent_kind, self.kind(c)))
-        } else {
-            Self::may_contain(parent_kind, node.kind)
-        };
-        if !allowed || self.contains_inclusive(child, parent) {
-            return Err(DomError::Hierarchy);
-        }
-        if fragment {
+        self.check_insertion(parent, child)?;
+        if node.kind == Some(NodeKind::DocumentFragment) {
             while let Some(c) = self.first_child(child) {
                 self.unlink(c);
                 self.link(parent, c, reference);
@@ -1650,6 +1788,23 @@ impl Document {
         self.unlink(child);
         self.link(parent, child, reference);
         self.log(MutationKind::ChildInserted, parent, Some(child), Atom::EMPTY);
+        Ok(())
+    }
+
+    /// Whether the kinds allow inserting `child`, or what is in it, into
+    /// `parent`, and no cycle arises.
+    pub(crate) fn check_insertion(&self, parent: NodeId, child: NodeId) -> Result<(), DomError> {
+        let parent_kind = self.live_node(parent)?.kind;
+        let kind = self.live_node(child)?.kind;
+        let allowed = if kind == Some(NodeKind::DocumentFragment) {
+            self.children(child)
+                .all(|c| Self::may_contain(parent_kind, self.kind(c)))
+        } else {
+            Self::may_contain(parent_kind, kind)
+        };
+        if !allowed || self.contains_inclusive(child, parent) {
+            return Err(DomError::Hierarchy);
+        }
         Ok(())
     }
 
@@ -1685,6 +1840,11 @@ impl Document {
     /// Links a detached node. No checks: callers guarantee that `child` is
     /// detached, `reference` is a child of `parent`, and no cycle arises.
     pub(crate) fn link(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        if let Some(r) = reference {
+            if self.node(parent).flags & MAY_POINT != 0 {
+                self.live_insert(parent, child, r);
+            }
+        }
         let prev = match reference {
             Some(r) => self.node_mut(r).prev.replace(child),
             None => self.node_mut(parent).last.replace(child),
@@ -1695,8 +1855,12 @@ impl Document {
         }
         let c = self.node_mut(child);
         (c.parent, c.prev, c.next) = (Some(parent), prev, reference);
-        if c.flags & MAY_SLOT != 0 {
+        let flags = c.flags;
+        if flags & MAY_SLOT != 0 {
             self.mark_may_slot(parent);
+        }
+        if flags & MAY_POINT != 0 {
+            self.mark_may_point(parent);
         }
         if self.shadow.is_some() {
             self.note_child(parent, child);
@@ -1707,6 +1871,9 @@ impl Document {
     pub(crate) fn unlink(&mut self, id: NodeId) {
         let n = *self.node(id);
         let Some(parent) = n.parent else { return };
+        if self.node(parent).flags & MAY_POINT != 0 {
+            self.live_remove(parent, id);
+        }
         if self.shadow.is_some() {
             self.note_child(parent, id);
         }
@@ -1779,6 +1946,9 @@ impl Document {
 
     fn free_node(&mut self, id: NodeId) {
         let n = *self.node(id);
+        if n.flags & NAMED != 0 {
+            self.forget_names(id);
+        }
         match n.kind {
             None => return,
             Some(NodeKind::Text | NodeKind::Comment) => {
@@ -1802,6 +1972,9 @@ impl Document {
             }
             _ => {}
         }
+        if n.flags & MAY_POINT != 0 {
+            self.live_free(id);
+        }
         if let Some(shadow) = &mut self.shadow {
             shadow.forget(id, n.flags);
         }
@@ -1811,6 +1984,14 @@ impl Document {
         };
         self.free = Some(id);
         self.live -= 1;
+    }
+
+    fn forget_names(&mut self, id: NodeId) {
+        self.names.remove(&(id, Atom::EMPTY));
+        let list: Vec<Atom> = self.attrs(id).map(|a| a.name).collect();
+        for name in list {
+            self.names.remove(&(id, name));
+        }
     }
 
     /// Moves all children of `from` to the end of `to`. O(children moved).
@@ -1838,6 +2019,8 @@ impl Document {
             rare: entry(self.doctypes.capacity(), size_of::<(NodeId, Doctype)>())
                 + entry(self.templates.capacity(), size_of::<(NodeId, NodeId)>())
                 + entry(self.targets.capacity(), size_of::<(NodeId, Atom)>())
+                + entry(self.names.capacity(), size_of::<((NodeId, Atom), RareName)>())
+                + self.followers.as_ref().map_or(0, |l| l.bytes())
                 + self.shadow.as_ref().map_or(0, |s| s.bytes()),
         }
     }
@@ -1873,6 +2056,7 @@ impl Document {
         self.doctypes.shrink_to_fit();
         self.templates.shrink_to_fit();
         self.targets.shrink_to_fit();
+        self.names.shrink_to_fit();
         if let Some(shadow) = &mut self.shadow {
             shadow.shrink();
         }

@@ -154,6 +154,7 @@ mod document;
 mod encoding;
 mod guard;
 mod iter;
+mod live;
 mod mutation;
 mod parse;
 mod serialize;
@@ -162,12 +163,16 @@ mod simple;
 mod sink;
 mod storage;
 mod tokenizer;
+mod walk;
 
 pub use atom::{atoms, Atom};
 pub use document::{
     Node as NodeRecord, DEFAULT_MAX_DEPTH, AttrRef, Doctype, Document, DomError, MemoryReport, Namespace, NodeId, NodeKind, QuirksMode,
 };
 pub use iter::{Ancestors, Children, Descendants, SiblingIndexer};
+pub use live::{
+    Boundary, IteratorId, IteratorWalk, RangeError, RangeId, Selection, SelectionDirection, StaticRange,
+};
 pub use mutation::{Mutation, MutationKind};
 pub use parse::{
     parse_html, parse_html_limited, parse_html_with, Fragment, HtmlParser, LimitHit, ParseLimits,
@@ -178,5 +183,6 @@ pub use shadow::{
     EventPath, EventPathEntry, FlatChildren, FlatDescendants, ShadowRootInfo, ShadowRootInit,
     ShadowRootMode, SlotAssignment,
 };
+pub use walk::{position, Filter, Go, Step, TreeWalk};
 #[doc(hidden)]
 pub use tokenizer::{tokenize_for_tests, TestToken};

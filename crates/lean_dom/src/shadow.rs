@@ -1098,6 +1098,7 @@ impl Document {
                         // Cannot fail: `copy` is a live element.
                         let _ = self.put_attr(copy, a.namespace, name, a.value);
                     }
+                    self.copy_names(Some(from), src, copy);
                     if from.is_integration_point(src) {
                         self.mark_integration_point(copy);
                     }
