@@ -998,7 +998,13 @@ impl Driver {
         let new = self.js.take_mutations();
         let changed = !new.is_empty();
         self.report.mutations += new.records.len();
-        self.services.borrow_mut().forget_nodes(&new);
+        {
+            let services = &mut *self.services.borrow_mut();
+            services.forget_nodes(&new);
+            if !services.files.is_empty() {
+                self.js.with_view(|view| services.files.tidy(view));
+            }
+        }
         // The session looks for itself, as it also has pages without scripts.
         if changed && self.clock.skips() {
             self.services.borrow_mut().frames.stale = true;

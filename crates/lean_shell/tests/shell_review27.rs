@@ -475,7 +475,6 @@ fn a_policy_that_comes_before_the_session_counts() {
 
 /// Files made by script in an empty frame have the limit that others have.
 #[test]
-#[ignore = "review27: controls of an empty frame hold files without a limit"]
 fn files_in_an_empty_frame_have_a_limit() {
     let w = filled("", "<iframe id=f></iframe>");
     at(&w.client, |p| {
@@ -669,5 +668,46 @@ fn a_filled_frame_is_complete() {
         p.eval("f.contentDocument.body.innerHTML = '<p>x'; 0");
         p.linger();
         assert_eq!(p.eval("f.contentDocument.readyState"), "complete");
+    });
+}
+
+/// All documents of an engine have one limit, and what is gone gives its share
+/// back.
+#[test]
+fn files_of_script_have_one_limit() {
+    let w = framing("", "<iframe id=f></iframe><iframe id=g srcdoc='<p>x'></iframe>
+        <form id=s method=post enctype=multipart/form-data action=/post target=t><input type=file id=u name=u></form><iframe name=t></iframe>", |_| html("", "x"));
+    at(&w.client, |p| {
+        // Different ones, as equal ones are there once.
+        p.eval("var last = 0;
+            var put = (W, u) => { const t = new W.DataTransfer(); t.items.add(new W.File([W.part ??= new W.File([new W.Uint8Array(40 << 20).fill(7)], 'n')], 'n' + ++last)); u.files = t.files; return u };
+            var fill = (W, n) => { W.keep ??= []; for (let i = 0; i < n; i++) { const u = W.document.createElement('input'); u.type = 'file'; W.keep.push(put(W, u)) } }; 0");
+        let fits = |p: &mut Page| {
+            w.outside.take();
+            p.eval("put(window, u); s.submit(); 0");
+            p.linger();
+            p.eval("u.files = new DataTransfer().files; 0");
+            w.outside.take().iter().any(|r| r.method == "POST" && r.body.len() > 40 << 20)
+        };
+        p.eval("fill(window, 2); fill(f.contentWindow, 2); 0");
+        assert!(fits(p), "a fifth");
+        p.eval("fill(g.contentWindow, 1); fill(window, 1); 0");
+        assert!(!fits(p), "a seventh");
+        // A frame that is gone.
+        p.eval("f.remove(); f = null; 0");
+        p.s.low_memory(lean_mem::MemoryPressure::Critical);
+        p.linger();
+        assert!(fits(p), "after the empty frame");
+        p.eval("fill(window, 2); 0");
+        assert!(!fits(p));
+        p.eval("keep = null; 0");
+        p.s.low_memory(lean_mem::MemoryPressure::Critical);
+        p.linger();
+        assert!(fits(p), "after the controls");
+        p.eval("fill(g.contentWindow, 5); 0");
+        assert!(!fits(p));
+        p.eval("g.srcdoc = '<p>y'; 0");
+        p.linger();
+        assert!(fits(p), "after the document");
     });
 }

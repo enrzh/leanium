@@ -804,6 +804,7 @@ impl PageSession<'_> {
         if !multiple {
             paths.truncate(1);
         }
+        self.tidy_files();
         {
             let services = &mut *self.services.borrow_mut();
             let lent = &mut services.frames.desk.borrow_mut().lent;

@@ -3,13 +3,12 @@
 //! Once there is something, it gets one: see [`Frames::adopt`](super::Frames::adopt).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasFont, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
+    CanvasFont, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
@@ -19,6 +18,7 @@ use super::windows::Desk;
 use super::Whom;
 use crate::script_host::{Services, ShellHost};
 use crate::security::PageSecurity;
+use crate::session::files::Chosen;
 
 /// Pixels of its pictures; nobody loads any.
 const DECODED: usize = 1 << 20;
@@ -41,19 +41,38 @@ pub(crate) struct Blank {
     legacy: Option<Rc<RefCell<Legacy>>>,
 }
 
-/// Forms with the buttons that submit them.
-pub(crate) type Forms = Vec<(NodeId, Option<NodeId>)>;
+/// What script has done in a document that its session does.
+#[derive(Default)]
+pub(crate) struct Left {
+    /// The forms that were submitted, with the buttons for it.
+    pub forms: Vec<(NodeId, Option<NodeId>)>,
+    /// What is in file controls.
+    pub files: Chosen,
+    /// The version of the document that the forms are about.
+    seen: u64,
+}
 
-/// What script has put into file controls.
-pub(crate) type Files = BTreeMap<NodeId, Vec<InputFile>>;
+impl Left {
+    /// Drops what is about nodes that are gone, as others get their names.
+    pub fn tidy(&mut self, view: &DomView) {
+        self.files.tidy(view);
+        let seen = std::mem::replace(&mut self.seen, view.version);
+        if self.forms.is_empty() {
+            return;
+        }
+        let gone: Vec<NodeId> = match view.changes_since(seen) {
+            Some(changes) => changes.filter_map(|c| if let DomChange::Freed { node } = c { Some(*node) } else { None }).collect(),
+            None => self.forms.iter().flat_map(|f| [Some(f.0), f.1]).flatten().filter(|n| !view.document.is_alive(*n)).collect(),
+        };
+        self.forms.retain(|(form, by)| !gone.contains(form) && !by.is_some_and(|b| gone.contains(&b)));
+    }
+}
 
 /// What an empty document leaves to its session.
 pub(super) struct Legacy {
     /// Its policies, with those that script has written into it.
     pub page: Arc<PageSecurity>,
-    /// The forms that script has submitted.
-    pub forms: Forms,
-    pub files: Files,
+    pub left: Left,
 }
 
 impl Blank {
@@ -72,11 +91,11 @@ impl Blank {
 pub(crate) fn blank(origin: Option<Origin>, desk: Rc<RefCell<Desk>>, me: Whom) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
     let page = origin.as_ref().map(|o| o.page.security.clone());
-    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), forms: Forms::new(), files: Files::new() })));
+    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), left: Left::default() })));
     let host: Box<dyn JsHost> = Box::new(Blank { origin, shell: None, desk: desk.clone(), me, legacy: legacy.clone() });
     let host = Rc::new(RefCell::new(host));
     if let Some(legacy) = legacy {
-        desk.borrow_mut().note_blank(me, &host, legacy);
+        desk.borrow_mut().note_blank(me, &host, &legacy);
     }
     let host = Relay(host);
     let document = lean_dom::parse_html(b"", None);
@@ -96,9 +115,11 @@ impl JsHost for Blank {
         true
     }
 
-    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
-        let by_script = self.legacy.as_ref().is_some_and(|l| l.borrow().files.contains_key(&input));
-        (!by_script).then(Vec::new)
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        let Some(legacy) = &self.legacy else { return Some(Vec::new()) };
+        let left = &mut legacy.borrow_mut().left;
+        left.tidy(view);
+        left.files.told(input)
     }
 
     fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
@@ -106,15 +127,19 @@ impl JsHost for Blank {
         self.desk.borrow().lent.read(legacy.borrow().page.origin(), id, start, into)
     }
 
-    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
         if let Some(legacy) = &self.legacy {
-            legacy.borrow_mut().files.insert(input, files);
+            let Legacy { page, left } = &mut *legacy.borrow_mut();
+            left.tidy(view);
+            left.files.set(&mut self.desk.borrow_mut().lent, page.origin(), input, files);
         }
     }
 
-    fn submit_form(&mut self, _: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+    fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
         let Some(legacy) = &self.legacy else { return true };
-        let forms = &mut legacy.borrow_mut().forms;
+        let left = &mut legacy.borrow_mut().left;
+        left.tidy(view);
+        let forms = &mut left.forms;
         // Only the last one of a task counts anyway.
         if forms.len() < 10 {
             forms.push((form, submitter));

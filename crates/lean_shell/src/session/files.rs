@@ -7,24 +7,30 @@
 //! a `File` on to them; nobody else can, and no number is used twice. All of
 //! them end with their document.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lean_dom::NodeId;
-use lean_js::{ChosenFile, InputFile};
+use lean_js::{ChosenFile, DomChange, DomView, InputFile};
+use nix::fcntl::OFlag;
 
-use super::forms::known_type;
+use super::forms::{input_type, known_type};
 use crate::security::Origin;
 
-/// Bytes of files made by script that the controls of a document hold.
+/// Bytes of files made by script that the controls of all documents of an
+/// engine hold.
 const MAX_MADE: usize = 256 << 20;
+/// What each of them counts on top.
+const EACH: usize = 128;
+/// Files from this size on are kept once for all controls that have the same.
+const SHARED: usize = 4 << 10;
 
 /// A file as it was when the user chose it. It can only be read as long as it
 /// is that one.
@@ -77,9 +83,17 @@ impl PickedFile {
     }
 
     fn open(&self) -> io::Result<File> {
-        // Opening what is no file could wait forever.
+        // Opening a device can do something already.
         self.size()?;
-        File::open(&self.path)
+        self.open_now()
+    }
+
+    fn open_now(&self) -> io::Result<File> {
+        // Another one may have come since that was looked at. Nobody waits for the other end
+        // of a pipe, and what was opened is looked at before it is read.
+        let file = File::options().read(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(&self.path)?;
+        self.check(file.metadata())?;
+        Ok(file)
     }
 
     fn read_at(&self, start: u64, into: &mut [u8]) -> io::Result<()> {
@@ -119,8 +133,62 @@ impl Read for Reader {
 #[derive(Clone, Debug)]
 pub(crate) enum Held {
     Picked(PickedFile),
-    /// Made by script.
-    Made { name: String, mime: String, bytes: Rc<[u8]> },
+    Made(Rc<Made>),
+}
+
+/// A file made by script.
+#[derive(Debug)]
+pub(crate) struct Made {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    /// Gives back what it counts when it goes, wherever that is.
+    used: Rc<Cell<usize>>,
+}
+
+impl Made {
+    fn weight(&self) -> usize {
+        self.bytes.len() + self.name.len() + self.mime.len() + EACH
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        self.used.set(self.used.get() - self.weight());
+    }
+}
+
+/// The files made by script that the controls of an engine hold.
+#[derive(Default)]
+struct Shelf {
+    used: Rc<Cell<usize>>,
+    /// The larger ones.
+    known: Vec<Weak<Made>>,
+}
+
+impl Shelf {
+    /// `None` if there is no room for it.
+    fn put(&mut self, name: String, mime: String, bytes: Vec<u8>) -> Option<Rc<Made>> {
+        let new = Made { name, mime, bytes, used: self.used.clone() };
+        let large = new.bytes.len() >= SHARED;
+        // Counted before anything else, as it takes that back when it goes.
+        self.used.set(self.used.get() + new.weight());
+        if large {
+            self.known.retain(|m| m.strong_count() > 0);
+            let same = |m: &Rc<Made>| m.name == new.name && m.mime == new.mime && m.bytes == new.bytes;
+            if let Some(known) = self.known.iter().filter_map(Weak::upgrade).find(same) {
+                return Some(known);
+            }
+        }
+        if self.used.get() > MAX_MADE {
+            return None;
+        }
+        let new = Rc::new(new);
+        if large {
+            self.known.push(Rc::downgrade(&new));
+        }
+        Some(new)
+    }
 }
 
 #[derive(Default)]
@@ -139,12 +207,15 @@ pub(crate) struct Picks {
 /// The files of the documents of an engine. Those of a document that has ended
 /// are gone.
 #[derive(Default)]
-pub(crate) struct Lent(Vec<Weak<RefCell<Picks>>>);
+pub(crate) struct Lent {
+    picks: Vec<Weak<RefCell<Picks>>>,
+    made: Shelf,
+}
 
 impl Lent {
     /// A file, if a document of this origin has it.
     pub fn find(&self, origin: &Origin, id: u64) -> Option<PickedFile> {
-        let all = self.0.iter().filter_map(Weak::upgrade);
+        let all = self.picks.iter().filter_map(Weak::upgrade);
         all.filter(|p| p.borrow().origin == *origin).find_map(|p| p.borrow().files.get(&id).cloned())
     }
 
@@ -159,6 +230,8 @@ impl Lent {
 pub(crate) struct Chosen {
     controls: HashMap<NodeId, Control>,
     picks: Option<Rc<RefCell<Picks>>>,
+    /// The version of the document that this is about.
+    seen: u64,
 }
 
 impl Chosen {
@@ -192,8 +265,8 @@ impl Chosen {
     fn keep(&mut self, lent: &mut Lent, origin: &Origin, id: u64, file: &PickedFile) {
         let picks = self.picks.get_or_insert_with(|| {
             let new = Rc::new(RefCell::new(Picks { origin: origin.clone(), files: HashMap::new() }));
-            lent.0.retain(|p| p.strong_count() > 0);
-            lent.0.push(Rc::downgrade(&new));
+            lent.picks.retain(|p| p.strong_count() > 0);
+            lent.picks.push(Rc::downgrade(&new));
             new
         });
         picks.borrow_mut().files.insert(id, file.clone());
@@ -203,7 +276,6 @@ impl Chosen {
     /// must not have is left out; what is too much cannot be sent.
     pub fn set(&mut self, lent: &mut Lent, origin: &Origin, control: NodeId, files: Vec<InputFile>) {
         self.controls.remove(&control);
-        let mut made: usize = self.controls.values().flat_map(|c| &c.files).map(Held::len).sum();
         let mut held = Vec::with_capacity(files.len());
         for file in files {
             held.push(match file {
@@ -212,13 +284,10 @@ impl Chosen {
                     self.keep(lent, origin, id, &file);
                     Held::Picked(file)
                 }
-                InputFile::Made { name, bytes, .. } if made.saturating_add(bytes.len()) > MAX_MADE => {
-                    Held::Picked(PickedFile { path: name.into(), stamp: None })
-                }
-                InputFile::Made { name, mime, bytes } => {
-                    made += bytes.len();
-                    Held::Made { name, mime, bytes: bytes.into() }
-                }
+                InputFile::Made { name, mime, bytes } => match lent.made.put(name.clone(), mime, bytes) {
+                    Some(made) => Held::Made(made),
+                    None => Held::Picked(PickedFile { path: name.into(), stamp: None }),
+                },
             });
         }
         self.controls.insert(control, Control { files: held, told: None });
@@ -239,17 +308,38 @@ impl Chosen {
         self.controls.retain(|n, _| !controls.contains(n));
     }
 
-    /// The node is gone, and its name is free.
-    pub fn forget(&mut self, control: NodeId) {
-        self.controls.remove(&control);
+    /// Drops what is about nodes that are gone, as others get their names. Has to
+    /// come before anything else that is about a node.
+    pub fn tidy(&mut self, view: &DomView) {
+        let seen = std::mem::replace(&mut self.seen, view.version);
+        if self.controls.is_empty() {
+            return;
+        }
+        match view.changes_since(seen) {
+            Some(changes) => changes.for_each(|c| {
+                if let DomChange::Freed { node } = c {
+                    self.controls.remove(node);
+                }
+            }),
+            // Nobody knows which ones are others now. Most are what they were.
+            None => {
+                let doc = view.document;
+                self.controls.retain(|n, _| doc.is_alive(*n) && input_type(doc, *n).as_deref() == Some("file"));
+            }
+        }
     }
-}
 
-impl Held {
-    fn len(&self) -> usize {
-        match self {
-            Held::Picked(_) => 0,
-            Held::Made { bytes, .. } => bytes.len(),
+    /// Takes over what an earlier session of the document has known. What is new
+    /// counts.
+    pub fn inherit(&mut self, old: Chosen) {
+        for (node, control) in old.controls {
+            self.controls.entry(node).or_insert(control);
+        }
+        if let Some(old) = old.picks {
+            match &self.picks {
+                Some(new) => new.borrow_mut().files.extend(old.borrow_mut().files.drain()),
+                None => self.picks = Some(old),
+            }
         }
     }
 }
@@ -340,14 +430,42 @@ mod tests {
     }
 
     #[test]
+    fn nobody_waits_for_a_pipe() {
+        let path = scratch("pipe", "text");
+        let file = PickedFile::new(path.clone());
+        assert!(file.open_now().is_ok());
+        fs::remove_file(&path).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        // As if it had come after the first look.
+        assert!(file.open_now().is_err() && file.reader().is_err());
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn made_files_have_a_limit() {
         let (origin, mut lent, mut c) = (Origin::Opaque(1), Lent::default(), Chosen::default());
-        let made = || vec![InputFile::Made { name: "n".into(), mime: String::new(), bytes: vec![0; MAX_MADE / 2 + 1] }];
+        let mut other = Chosen::default();
+        let made = |fill: u8| vec![InputFile::Made { name: "n".into(), mime: String::new(), bytes: vec![fill; MAX_MADE / 2 + 1] }];
         let (one, two) = (NodeId::from_index(1).unwrap(), NodeId::from_index(2).unwrap());
-        c.set(&mut lent, &origin, one, made());
-        c.set(&mut lent, &origin, one, made());
-        assert!(matches!(c.of(one), [Held::Made { .. }]));
-        c.set(&mut lent, &origin, two, made());
-        assert!(matches!(c.of(two), [Held::Picked(f)] if f.reader().is_err()));
+        let is_made = |c: &Chosen, node| matches!(c.of(node), [Held::Made(_)]);
+        c.set(&mut lent, &origin, one, made(1));
+        c.set(&mut lent, &origin, one, made(2));
+        assert!(is_made(&c, one), "the first one is gone");
+        // The same bytes are there once, also for other documents.
+        c.set(&mut lent, &origin, two, made(2));
+        other.set(&mut lent, &Origin::Opaque(2), one, made(2));
+        assert!(is_made(&c, two) && is_made(&other, one));
+        // All documents have one limit.
+        other.set(&mut lent, &Origin::Opaque(2), two, made(3));
+        assert!(matches!(other.of(two), [Held::Picked(f)] if f.reader().is_err()));
+        c.reset(&[one, two]);
+        drop(other);
+        assert_eq!(lent.made.used.get(), 0, "all is given back");
+        c.set(&mut lent, &origin, one, made(3));
+        assert!(is_made(&c, one));
+        // Small ones count too, and so do names.
+        let small = |n: usize| (0..n).map(|i| InputFile::Made { name: i.to_string(), mime: String::new(), bytes: Vec::new() }).collect();
+        c.set(&mut lent, &origin, one, small(1000));
+        assert!((1000 * EACH..2000 * EACH).contains(&lent.made.used.get()));
     }
 }

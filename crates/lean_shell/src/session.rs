@@ -1195,13 +1195,17 @@ impl<'a> PageSession<'a> {
         s.run(Instant::now());
         s.autofocus();
         s.refresh();
-        let (forms, files) = {
+        let left = {
             let frames = &s.services.borrow().frames;
             let left = frames.desk.borrow_mut().left.remove(&frames.seat.me);
-            left.unwrap_or_default()
+            left
         };
-        files.into_iter().for_each(|(control, files)| s.services.borrow_mut().set_files(control, files));
-        forms.into_iter().for_each(|(form, by)| s.submit(form, by));
+        if let (Some(mut left), Engine::Live(l)) = (left, &s.engine) {
+            l.js().with_view(|view| left.tidy(view));
+            s.tidy_files();
+            s.services.borrow_mut().files.inherit(left.files);
+            left.forms.into_iter().for_each(|(form, by)| s.submit(form, by));
+        }
         Some(s)
     }
 
@@ -2191,6 +2195,14 @@ impl<'a> PageSession<'a> {
         }
     }
 
+    /// Drops the files of controls that are gone.
+    fn tidy_files(&self) {
+        let files = &mut self.services.borrow_mut().files;
+        if let Engine::Live(l) = &self.engine {
+            l.js().with_view(|view| files.tidy(view));
+        }
+    }
+
     /// Turns what `lean_js` recorded into what `lean_style` wants to know.
     fn absorb(&mut self, m: Mutations) {
         if let Engine::Live(l) = &mut self.engine {
@@ -2229,6 +2241,9 @@ impl<'a> PageSession<'a> {
         }
         if m.records.is_empty() {
             return;
+        }
+        if !self.services.borrow().files.is_empty() {
+            self.tidy_files();
         }
         let p = &mut self.pending;
         let mut fresh = Before::default();

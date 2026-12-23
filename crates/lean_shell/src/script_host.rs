@@ -263,19 +263,19 @@ impl Services {
     }
 
     /// Script has put these files into a control.
-    pub fn set_files(&mut self, control: NodeId, files: Vec<InputFile>) {
+    pub fn set_files(&mut self, view: &DomView, control: NodeId, files: Vec<InputFile>) {
         let desk = &mut *self.frames.desk.borrow_mut();
+        self.files.tidy(view);
         self.files.set(&mut desk.lent, self.page.security.origin(), control, files);
     }
 
     /// Drops what is known about nodes that are gone, as others get their names.
     pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
-        if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.files.is_empty() && self.states.memory_usage() == 0 {
+        if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.states.memory_usage() == 0 {
             return;
         }
         for record in &news.records {
             if let lean_js::MutationRecord::Freed { node } = record {
-                self.files.forget(*node);
                 self.states.remove(*node);
                 self.pictures.forget(*node);
                 self.canvases.borrow_mut().forget(*node);
@@ -1285,8 +1285,10 @@ impl JsHost for ShellHost {
         })
     }
 
-    fn chosen_files(&mut self, _: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
-        self.services.borrow().files.told(input)
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        let files = &mut self.services.borrow_mut().files;
+        files.tidy(view);
+        files.told(input)
     }
 
     fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
@@ -1295,11 +1297,12 @@ impl JsHost for ShellHost {
         desk.lent.read(services.page.security.origin(), id, start, into)
     }
 
-    fn files_set(&mut self, _: &DomView, input: NodeId, files: Vec<InputFile>) {
-        self.services.borrow_mut().set_files(input, files);
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.services.borrow_mut().set_files(view, input, files);
     }
 
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        self.services.borrow_mut().files.tidy(view);
         let services = &*self.services.borrow();
         let (doc, page) = (view.document, &services.page.security);
         if page.is_sandboxed("allow-forms") {

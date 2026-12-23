@@ -66,7 +66,7 @@ pub(crate) struct Desk {
     pub lent: Lent,
     /// What was submitted and put into file controls in documents before they
     /// had a session.
-    pub left: BTreeMap<u32, (blank::Forms, blank::Files)>,
+    pub left: BTreeMap<u32, blank::Left>,
     /// The empty documents that may be filled.
     waiting: Vec<Waiting>,
 }
@@ -75,7 +75,8 @@ pub(crate) struct Desk {
 struct Waiting {
     whom: Whom,
     host: Weak<RefCell<Box<dyn JsHost>>>,
-    legacy: Rc<RefCell<blank::Legacy>>,
+    /// Ends with the host.
+    legacy: Weak<RefCell<blank::Legacy>>,
 }
 
 /// A document whose script may lead others elsewhere.
@@ -87,9 +88,9 @@ struct Speaker {
 }
 
 impl Desk {
-    pub(super) fn note_blank(&mut self, whom: Whom, host: &Rc<RefCell<Box<dyn JsHost>>>, legacy: Rc<RefCell<blank::Legacy>>) {
+    pub(super) fn note_blank(&mut self, whom: Whom, host: &Rc<RefCell<Box<dyn JsHost>>>, legacy: &Rc<RefCell<blank::Legacy>>) {
         self.waiting.retain(|w| w.host.strong_count() > 0);
-        self.waiting.push(Waiting { whom, host: Rc::downgrade(host), legacy });
+        self.waiting.push(Waiting { whom, host: Rc::downgrade(host), legacy: Rc::downgrade(legacy) });
     }
 
     /// The empty document of a frame, by its number or its element.
@@ -410,7 +411,8 @@ impl Windows {
     /// The policies of the empty document in an element of the document `me`, if
     /// script has put something into it.
     pub fn filled(&self, js: &mut JsRuntime, parent: FrameId, me: u32, id: u32, element: NodeId) -> Option<Arc<PageSecurity>> {
-        let page = self.desk.borrow().find_blank(me, id, element)?.legacy.borrow().page.clone();
+        let legacy = self.desk.borrow().find_blank(me, id, element)?.legacy.upgrade()?;
+        let page = legacy.borrow().page.clone();
         let frame = js.frame_of(parent, element)?;
         js.in_frame(frame, |js| js.with_document(is_filled))?.then_some(page)
     }
@@ -430,8 +432,8 @@ impl Windows {
         let element = self.own.get(&around).and_then(|own| own.iter().find(|o| o.1 == id)).ok_or_else(gone)?.0;
         let frame = js.frame_of(parent, element).ok_or_else(gone)?;
         let place = self.desk.borrow().find_blank(around, id, element).and_then(|w| {
-            let legacy = &mut *w.legacy.borrow_mut();
-            Some((w.host.upgrade()?, (std::mem::take(&mut legacy.forms), std::mem::take(&mut legacy.files))))
+            let left = std::mem::take(&mut w.legacy.upgrade()?.borrow_mut().left);
+            Some((w.host.upgrade()?, left))
         });
         let (place, left) = place.ok_or_else(gone)?;
         self.desk.borrow_mut().left.insert(id, left);
