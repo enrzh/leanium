@@ -1275,14 +1275,14 @@ const GUESSED: &str = "<title>-</title><script src=/slow.js></script><link rel=s
         seen.push(getComputedStyle(p).width === '7px');
         seen.push(await ask('script', { type: 'module', src: '/m.js' }));
         seen.push(await import('/m.js').then(() => 'loaded', e => e.name));
-        seen.push(performance.getEntriesByType?.('resource').length ?? 0);
+        seen.push(performance.getEntriesByType('resource').map(e => e.name.split('/').pop()).join());
         document.title += ' ' + seen.join(' ') };
     </script>";
 const ADD_POLICY: &str = "document.head.append(Object.assign(document.createElement('meta'), { httpEquiv: 'content-security-policy',
     content: \"script-src 'nonce-n'; style-src 'none'\" }));
     const early = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/a.css' });
     early.onload = () => document.title += 'loaded'; early.onerror = () => document.title += 'refused'; document.head.append(early);";
-const GUESSED_RESULT: &str = "-refused false refused false refused TypeError 0";
+const GUESSED_RESULT: &str = "-refused false refused false refused TypeError slow.js";
 
 fn guessed(url: &str) -> (&'static str, &'static str) {
     match url.rsplit('/').next() {

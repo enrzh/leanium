@@ -894,6 +894,7 @@ impl Driver {
                 let known = {
                     let services = &mut *self.services.borrow_mut();
                     if services.guessed.remove(&request.url) {
+                        self.security.guessed(&request.url, false);
                         services.css.remove(&request.url);
                     }
                     services.css.get(&request.url).map(Option::is_some)

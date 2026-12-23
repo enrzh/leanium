@@ -173,11 +173,13 @@ impl Orders {
         match self.ahead.remove(&key) {
             Some(a) if a.request.is_like(request) && page.asks_no_more_than(&a.page) => match a.state {
                 AheadState::Here(result) => {
+                    page.guessed(&key.0, true);
                     self.in_flight += 1;
                     self.ready.push_back((tag, result));
                     return;
                 }
                 AheadState::Flying => {
+                    page.guessed(&key.0, true);
                     if let Some(flight) = self.flights.get_mut(&a.number) {
                         flight.patience = Patience::Endless;
                     }
@@ -187,7 +189,8 @@ impl Orders {
                 // Another element has claimed it.
                 AheadState::Wanted(_) => drop(self.ahead.insert(key, a)),
             },
-            _ => {}
+            Some(_) => page.guessed(&key.0, false),
+            None => {}
         }
         self.send(tag, script_job(request.clone(), opts), page);
     }
@@ -197,6 +200,7 @@ impl Orders {
         if self.ahead.contains_key(&key) {
             return;
         }
+        page.guess(&key.0);
         self.send_with(Tag::Ahead(key.0.clone(), module), script_job(request.clone(), opts), page, Patience::None);
         self.ahead.insert(key, Ahead { number: self.last, request, page: page.clone(), state: AheadState::Flying });
     }
@@ -761,6 +765,10 @@ impl Loading {
             let services = &mut *self.services.borrow_mut();
             services.css.remove(&url);
             services.guessed.remove(&url);
+            page.guessed(&url, false);
+        }
+        if !real {
+            page.guess(&url);
         }
         request.accept = ACCEPT_CSS;
         let job = Job {
@@ -790,6 +798,7 @@ impl Loading {
             let services = &mut *self.services.borrow_mut();
             services.arrivals += u64::from(sheet.here);
             services.guessed.remove(&url);
+            services.page.security.guessed(&url, true);
             if let Some(message) = sheet.error.take() {
                 services.errors.push(ResourceError { url, kind: ResourceKind::Stylesheet, message });
             }

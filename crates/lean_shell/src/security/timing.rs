@@ -1,6 +1,7 @@
 //! When the requests of a document were made and answered, for
 //! `performance.getEntriesByType('resource')` and `'navigation'`.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use lean_js::{PerformanceRecord, RequestTiming};
@@ -35,6 +36,17 @@ pub(crate) struct Timing {
 pub(super) struct Timings {
     navigation: Option<Timing>,
     resources: Vec<Timing>,
+    /// What was sent for on a guess, until the document asks for it. Script is
+    /// not told what the browser has guessed.
+    guesses: HashMap<String, Option<Timing>>,
+}
+
+impl Timings {
+    fn note(&mut self, timing: Timing) {
+        if self.resources.len() < MAX_WAITING {
+            self.resources.push(timing);
+        }
+    }
 }
 
 /// Whether a response lets the page see more than when it was asked for.
@@ -90,8 +102,26 @@ impl PageSecurity {
             detailed,
         };
         let all = &mut *self.timings();
-        if all.resources.len() < MAX_WAITING {
-            all.resources.push(timing);
+        match all.guesses.get_mut(url) {
+            Some(guess) => *guess = Some(timing),
+            None => all.note(timing),
+        }
+    }
+
+    /// The document has not asked for what is at `url`, which is sent for now.
+    pub(crate) fn guess(&self, url: &str) {
+        let all = &mut *self.timings();
+        if all.guesses.len() < MAX_WAITING {
+            all.guesses.insert(url.to_owned(), None);
+        }
+    }
+
+    /// The document asks for it now. `used` is whether it gets the answer to
+    /// the request that was a guess.
+    pub(crate) fn guessed(&self, url: &str, used: bool) {
+        let all = &mut *self.timings();
+        if let Some(timing) = all.guesses.remove(url).flatten().filter(|_| used) {
+            all.note(timing);
         }
     }
 
@@ -121,7 +151,10 @@ impl PageSecurity {
 
     /// Takes what was noted since the last time. `now` is the time of the page.
     pub(crate) fn take_timings(&self, now: f64) -> Vec<PerformanceRecord> {
-        let Timings { navigation, resources } = std::mem::take(&mut *self.timings());
+        let (navigation, resources) = {
+            let all = &mut *self.timings();
+            (all.navigation.take(), std::mem::take(&mut all.resources))
+        };
         let navigation = navigation.map(|t| PerformanceRecord::Navigation(t.record(now)));
         navigation.into_iter().chain(resources.into_iter().map(|t| PerformanceRecord::Resource(t.record(now)))).collect()
     }
