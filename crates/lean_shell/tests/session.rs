@@ -563,6 +563,10 @@ fn async_scripts_run_after_the_ones_in_front() {
     });
 }
 
+fn page_size(p: &Page) -> lean_layout::Size {
+    p.s.paint(|l, _, _| l.content_size()).unwrap()
+}
+
 fn drawn(p: &Page) -> String {
     p.s.paint(|l, f, _| format!("{:?}", l.display_list(f, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0)))).unwrap()
 }
@@ -902,5 +906,99 @@ fn smooth_scrolling_takes_time() {
         p.eval("scrollTo({ top: 0, behavior: 'smooth' }); scrollTo(0, 50)");
         steps(p);
         assert_eq!(p.eval("scrollY"), "50");
+    });
+}
+
+/// Content that is far away is not laid out until someone comes near it or
+/// asks for it, and what is seen stays in its place.
+#[test]
+fn far_content_waits() {
+    let mut html = String::from(
+        "<style>section { content-visibility: auto; contain-intrinsic-height: 50px }
+         h2, p { margin: 0; height: 20px }</style>",
+    );
+    for i in 0..500 {
+        html += &format!("<section><h2 id=h{i}>{i}</h2><p>a<p>b<p>c<p id=p{i}>d</section>");
+    }
+    for script in ["", "<script>0</script>"] {
+        with(&format!("{html}{script}"), |p| {
+            let sections = |p: &mut Page| page_size(p).height;
+            let first = sections(p);
+            assert!((25_000.0..26_000.0).contains(&first), "{first}");
+            let shown = |p: &Page, y: f32| {
+                p.s.paint(|l, f, _| format!("{:?}", l.display_list(f, lean_paint::Rect::new(0.0, y, 600.0, 400.0))).len()).unwrap()
+            };
+            let (empty, full) = (shown(p, 20_000.0), shown(p, 0.0));
+            assert!(empty * 4 < full, "{empty} {full}");
+            p.updates.clear();
+            p.send(Command::Scroll(0.0, 10_010.0));
+            assert!(shown(p, 10_010.0) * 2 > full);
+            // From below, the sections above grow, and the page moves with them.
+            let mut y = 10_010.0;
+            for _ in 0..20 {
+                y -= 100.0;
+                p.send(Command::Scroll(0.0, y));
+                if let Some(Update::ScrollTo(_, to)) = p.updates.iter().rev().find(|u| matches!(u, Update::ScrollTo(..))) {
+                    y = *to;
+                }
+                p.updates.clear();
+                assert!(shown(p, y) * 2 > full, "{y}");
+            }
+            assert!(sections(p) < 27_000.0, "what is far again is left out");
+            assert_eq!(shown(p, 20_000.0), empty);
+        });
+    }
+    with(&format!("{html}<script>0</script>"), |p| {
+        assert_eq!(p.eval("p400.offsetHeight"), "20", "script gets what it asks for");
+        assert_eq!(p.eval("p400.scrollIntoView();const r=p400.getBoundingClientRect();r.y"), "0");
+        assert_eq!(p.eval("document.querySelector('#p400').checkVisibility()"), "true");
+    });
+}
+
+/// A layout for another size that takes longer than a frame stops, and the page
+/// looks as before until it is done.
+#[test]
+fn long_pages_resize_in_steps() {
+    let html = "<p>Some words that need more than one line if there is little room.</p>".repeat(6000);
+    let narrow = Viewport { width: 250.0, height: 400.0, device_pixel_ratio: 1.0 };
+    for script in ["", "<script>0</script>"] {
+        with(&format!("{html}<p id=end>end</p>{script}"), |p| {
+            let before = page_size(p);
+            p.s.command(Command::Resize(narrow), p.now);
+            p.s.refresh_until(Instant::now());
+            assert!(p.s.is_unfinished());
+            assert_eq!(page_size(p), before);
+            // A script that asks does not wait.
+            if !script.is_empty() {
+                assert_eq!(p.eval("innerWidth + ' ' + end.offsetWidth"), "250 250");
+            }
+            let mut steps = 0;
+            while p.s.is_unfinished() {
+                p.s.refresh_until(Instant::now() + Duration::from_micros(200));
+                steps += 1;
+                assert!(steps < 10_000);
+            }
+            assert!(!p.s.is_unfinished());
+            let size = page_size(p);
+            assert!(size.width == 250.0 && size.height > before.height);
+            // As if it had been laid out in one go.
+            p.send(Command::Resize(options().load.viewport));
+            assert_eq!(page_size(p), before);
+        });
+    }
+}
+
+#[test]
+fn vertical_pages_begin_at_the_right() {
+    let html = "<style>html { writing-mode: vertical-rl } div { width: 2000px }</style><div>a</div><p id=p>b</p><script>0</script>";
+    with(html, |p| {
+        let x = p.updates.iter().rev().find_map(|u| match u {
+            Update::ScrollTo(x, _) => Some(*x),
+            _ => None,
+        });
+        assert!(x.is_some_and(|x| x > 1400.0), "{x:?}");
+        assert_eq!(p.eval("scrollX"), "0");
+        assert_eq!(p.eval("scrollTo(-300, 0); scrollX"), "-300");
+        assert_eq!(p.eval("scrollTo(50, 0); scrollX"), "0");
     });
 }

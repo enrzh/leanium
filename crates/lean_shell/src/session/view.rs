@@ -2,7 +2,7 @@
 //! host that answers its scripts.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,10 +12,10 @@ use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
 };
-use lean_layout::{layout_document, BoxIndex, Change, LayoutResult, ResolvedImage, Size, Updated};
-use lean_paint::{FontContext, ImageStore, Point};
+use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
+use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
-    compute_styles_with, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
+    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
 };
 
 use super::glide::Glides;
@@ -23,7 +23,7 @@ use crate::canvas::{self, SharedCanvases};
 use crate::computed::computed_value;
 use crate::incremental::Look;
 use crate::page::LoadedImage;
-use crate::places::{Places, Scrolls};
+use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
 use crate::script_host::{too_deep, Services, ShellHost};
 use crate::shadow::Sheets;
@@ -36,6 +36,8 @@ const LAYOUT_BUDGET: Duration = Duration::from_millis(1000);
 const MAX_CONSOLE: usize = 200;
 /// Milliseconds from one frame to the next.
 const FRAME_MS: f64 = 1000.0 / 60.0;
+/// Nodes that scripts have measured and that stay laid out.
+const MEASURED: usize = 32;
 
 /// The images of a live page.
 pub(crate) struct Images {
@@ -136,8 +138,22 @@ pub(crate) struct View {
     /// What was scrolled by script since the last frame, which fires `scroll`:
     /// elements, or `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
+    /// Where the page begins: at the right for `vertical-rl`.
+    pub start: Point,
     /// Finds boxes in the layout.
     pub index: RefCell<BoxIndex>,
+    /// How long the next layout for another size may take; the rest is for the
+    /// one after that.
+    pub until: Option<Instant>,
+    /// The page has elements with `content-visibility: auto`. Of those that are
+    /// far away, the content is not laid out.
+    pub leaves_out: bool,
+    /// Nodes that are laid out all the same: the focused one and the ends of
+    /// the selection, and those that a script has measured last.
+    pub kept: Vec<NodeId>,
+    pub measured: VecDeque<NodeId>,
+    /// Observers are told where things are. What is left out is nowhere.
+    pub observing: bool,
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
     /// Starts the messages of the bridge.
@@ -198,7 +214,9 @@ impl View {
         self.arrived.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().begin();
-        let mut new = layout_document(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size);
+        let near = near(self.scroll, size);
+        let relevant: Vec<NodeId> = self.kept.iter().chain(&self.measured).copied().filter(|n| doc.is_alive(*n)).collect();
+        let mut new = layout_near(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, near, &relevant);
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
         self.scrolls.retain(|node, at| {
@@ -214,6 +232,73 @@ impl View {
         }
         self.generation += 1;
         self.geometry += 1;
+        self.show_near(doc, sheets);
+    }
+
+    /// Lays out what has come near the viewport, and leaves out what is far
+    /// from it. What is seen stays in its place.
+    pub fn show_near(&mut self, doc: &Document, sheets: Sheets) {
+        let size = self.viewport();
+        // As far from the start as before.
+        let start = self.layout.as_ref().map(LayoutResult::initial_scroll).unwrap_or_default();
+        if start != self.start {
+            let old = std::mem::replace(&mut self.start, start);
+            self.scroll_page((self.scroll.0 + start.x - old.x, self.scroll.1 + start.y - old.y));
+        }
+        let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else { return };
+        let auto = |s: &std::rc::Rc<lean_style::ComputedStyle>| s.rare.content_visibility == ContentVisibility::Auto;
+        self.leaves_out = styles.styles().iter().any(auto);
+        if !self.leaves_out || layout.pending_viewport().is_some() {
+            return;
+        }
+        let fonts = self.fonts.get_or_insert_with(FontContext::new);
+        self.measured.retain(|n| doc.is_alive(*n));
+        let relevant: Vec<NodeId> = self.kept.iter().chain(&self.measured).copied().filter(|n| doc.is_alive(*n)).collect();
+        let visible = Rect::new(self.scroll.0, self.scroll.1, size.width, size.height);
+        let mut points = [1.0, size.height / 4.0, size.height / 2.0].into_iter();
+        let anchor = if self.scroll.1 <= 0.0 {
+            None
+        } else {
+            points.find_map(|y| {
+                let node = layout.hit_test(doc, fonts, visible, Point::new(size.width / 2.0, y))?.node;
+                let fixed = shift(doc, styles, &self.scrolls, node).1;
+                Some((node, layout.node_rect(node).filter(|_| !fixed)?.y))
+            })
+        };
+        let images = Resolver(&self.images, styles, fonts);
+        if layout.show_near(doc, styles, fonts, &images, near(self.scroll, size), &relevant) == Updated::Nothing {
+            return;
+        }
+        settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
+        self.index.get_mut().clear();
+        let by = anchor.and_then(|(node, y)| Some(layout.node_rect(node)?.y - y)).unwrap_or(0.0);
+        if by.abs() >= 0.5 {
+            let most = (layout.content_size().height - size.height).max(0.0);
+            self.scroll_page((self.scroll.0, (self.scroll.1 + by).clamp(0.0, most)));
+        }
+        self.moved();
+    }
+
+    /// Lays out a node that is left out because it is far away.
+    pub fn reveal(&mut self, doc: &Document, sheets: Sheets, node: NodeId) {
+        if !self.leaves_out || self.observing {
+            return;
+        }
+        let (Some(styles), Some(layout)) = (&self.styles, &self.layout) else { return };
+        let out = layout.skipped_by(doc, styles, node).filter(|(_, how)| *how == ContentVisibility::Auto);
+        if out.is_some() {
+            if self.measured.len() >= MEASURED {
+                self.measured.pop_front();
+            }
+            self.measured.push_back(node);
+            self.show_near(doc, sheets);
+        }
+    }
+
+    /// Whether the layout is on its way to another size of the window. Until
+    /// then it is as it was.
+    pub fn is_unfinished(&self) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.pending_viewport().is_some())
     }
 
     /// Whether the layout is for another size of the window.
@@ -232,7 +317,17 @@ impl View {
         self.index.get_mut().clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
-        let updated = layout.resize(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, changes);
+        let resolver = Resolver(&self.images, styles, fonts);
+        let updated = match self.until.take().filter(|_| resized) {
+            Some(until) => {
+                let mut late = || Instant::now() >= until;
+                match layout.resize_until(doc, styles, fonts, &resolver, size, changes, &mut late) {
+                    Progress::Done(updated) => updated,
+                    Progress::Pending => return,
+                }
+            }
+            None => layout.resize(doc, styles, fonts, &resolver, size, changes),
+        };
         if let Some(why) = layout.rebuilt_because().filter(|_| updated == Updated::Rebuilt) {
             *self.rebuilt.entry(why).or_default() += 1;
         }
@@ -248,6 +343,7 @@ impl View {
         } else if updated == Updated::Repainted {
             self.repainted();
         }
+        self.show_near(doc, sheets);
     }
 
     /// The layout looks different now, without being a new one.
@@ -296,6 +392,11 @@ impl View {
             self.messages.push(Message { kind, args, nodes: Vec::new(), missing });
         }
     }
+}
+
+/// The part of the page that is laid out in any case.
+fn near(scroll: (f32, f32), size: Size) -> Rect {
+    Rect::new(scroll.0, scroll.1 - size.height / 2.0, size.width, size.height * 2.0)
 }
 
 /// Applies `@container` rules. Returns whether anything changed.
@@ -366,6 +467,14 @@ impl LiveHost {
         services.layout_time += t.elapsed();
     }
 
+    /// Has the box of a node made, wherever it is.
+    fn reveal(&mut self, dom: &DomView, node: NodeId) {
+        self.update(dom, true);
+        let services = &mut *self.services.borrow_mut();
+        let defined = |n: NodeId| dom.is_defined(n);
+        self.view.borrow_mut().reveal(dom.document, services.sheets(&defined), node);
+    }
+
     /// Asks the layout of the document as it is now.
     fn ask<R>(&mut self, dom: &DomView, f: impl FnOnce(&Places) -> Option<R>) -> Option<R> {
         self.update(dom, true);
@@ -382,6 +491,7 @@ impl Scrolls for View {
             fonts: self.fonts.as_ref()?,
             index: &self.index,
             scroll: self.scroll,
+            start: self.start,
             scrolls: &self.scrolls,
         }))
     }
@@ -544,6 +654,7 @@ impl JsHost for LiveHost {
                 return None;
             }
         }
+        self.reveal(dom, node);
         self.ask(dom, |p| p.bounds(node))
     }
 
@@ -552,6 +663,7 @@ impl JsHost for LiveHost {
     }
 
     fn element_layout(&mut self, dom: &DomView, node: NodeId) -> Option<ElementLayout> {
+        self.reveal(dom, node);
         self.ask(dom, |p| p.layout_of(node))
     }
 
@@ -576,6 +688,7 @@ impl JsHost for LiveHost {
 
     fn scroll_into_view(&mut self, dom: &DomView, node: NodeId, how: ScrollIntoView) {
         self.update(dom, true);
+        self.reveal(dom, node);
         let smooth = how.behavior == ScrollBehavior::Smooth;
         self.view.borrow_mut().scroll_how(smooth, |v| v.show(dom.document, node, how));
     }

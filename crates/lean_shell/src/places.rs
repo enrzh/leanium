@@ -22,6 +22,8 @@ pub(crate) struct Places<'a> {
     pub index: &'a RefCell<BoxIndex>,
     /// How far the page is scrolled, and its elements.
     pub scroll: (f32, f32),
+    /// Where the page begins, which is 0 for script.
+    pub start: Point,
     pub scrolls: &'a HashMap<NodeId, Point>,
 }
 
@@ -128,7 +130,7 @@ impl Places<'_> {
 
     fn clips(&self, node: NodeId, s: &ComputedStyle) -> bool {
         let cut = [s.layout.overflow_x, s.layout.overflow_y] != [Overflow::Visible; 2] && !self.gives_overflow_away(node);
-        s.layout.display != Display::Inline && (cut || s.rare.clip_path.is_some() || s.rare.contain.has(Contain::PAINT))
+        s.layout.display != Display::Inline && (cut || s.rare.clip_path.is_some() || s.contains().has(Contain::PAINT))
     }
 
     /// See [`JsHost::clipping_ancestor`](lean_js::JsHost::clipping_ancestor).
@@ -163,7 +165,7 @@ impl Places<'_> {
         let Some(node) = node else {
             let (view, content) = (self.layout.viewport(), self.layout.content_size());
             return Some(ScrollBox {
-                offset: [self.scroll.0, self.scroll.1].map(f64::from),
+                offset: [self.scroll.0 - self.start.x, self.scroll.1 - self.start.y].map(f64::from),
                 content: [content.width.max(view.width), content.height.max(view.height)].map(f64::from),
                 client: [0.0, 0.0, view.width, view.height].map(f64::from),
             });
@@ -217,7 +219,7 @@ pub(crate) trait Scrolls {
         match node {
             Some(node) => self.scroll_element(node, Point::new(to[0], to[1])),
             None => {
-                if let Some(to) = self.look(doc, |p| p.limit((to[0], to[1]))) {
+                if let Some(to) = self.look(doc, |p| p.limit((to[0] + p.start.x, to[1] + p.start.y))) {
                     self.scroll_page(to);
                 }
             }

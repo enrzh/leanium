@@ -44,6 +44,9 @@ use crate::tiles::TILE;
 
 /// Shortest time between two frames of a page.
 const FRAME: Duration = Duration::from_micros(16_667);
+/// A layout for another size of the window looks for something more urgent
+/// after this time.
+const RESIZING: Duration = Duration::from_millis(6);
 /// A layout that the window has not shown after this time holds up the next
 /// one no longer.
 const UNSHOWN: Duration = Duration::from_millis(250);
@@ -429,6 +432,7 @@ fn run(
         command: 0,
         unfilled: false,
         direction: 1,
+        prepared: false,
         report: true,
         forms,
         spent: now - started,
@@ -499,6 +503,8 @@ struct Worker<'a, 'p> {
     unfilled: bool,
     /// Where the page was scrolled last: 1 is down.
     direction: i8,
+    /// The styles are ready for changes. See [`PageSession::prepare`].
+    prepared: bool,
     /// Memory figures changed since they were last sent.
     report: bool,
     /// What is still to be filled in.
@@ -549,6 +555,19 @@ impl Worker<'_, '_> {
                 continue;
             }
             let now = Instant::now();
+            if self.visible && self.session.is_unfinished() {
+                // The window has another size. Until the layout for it is there,
+                // the old one stays, and a newer size or input comes first.
+                self.session.refresh_until(now + RESIZING);
+                self.spent += now.elapsed();
+                self.flush(false);
+                if !rows.is_empty() {
+                    self.record(rows);
+                    self.laid.scene.announce();
+                    (self.post.waker)();
+                }
+                continue;
+            }
             let behind = shown != self.laid.id || self.laid.scene.is_behind();
             let blocked = behind && now < self.published + UNSHOWN;
             let animates = self.session.wants_animation();
@@ -561,7 +580,7 @@ impl Worker<'_, '_> {
                 self.frame_at = if next > now { next } else { now + FRAME };
                 self.framed = true;
                 self.session.animate();
-                self.session.refresh();
+                self.session.refresh_until(now + RESIZING);
                 self.spent = now.elapsed();
                 self.flush(false);
                 continue;
@@ -638,6 +657,9 @@ impl Worker<'_, '_> {
 
     /// Before sleeping: sends memory figures.
     fn rest(&mut self) {
+        if self.visible && !std::mem::replace(&mut self.prepared, true) {
+            self.session.prepare();
+        }
         if std::mem::take(&mut self.report) {
             let memory = self.session.memory();
             self.post.send(PageEvent::Memory(memory));

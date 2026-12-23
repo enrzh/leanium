@@ -917,7 +917,13 @@ impl<'a> PageSession<'a> {
             page_moved: false,
             glides: glide::Glides::new(visible),
             scrolled: Vec::new(),
+            start: Default::default(),
             index: RefCell::default(),
+            until: None,
+            leaves_out: false,
+            kept: Vec::new(),
+            measured: Default::default(),
+            observing: false,
             framed_at: None,
             console: Vec::new(),
         }));
@@ -1333,13 +1339,17 @@ impl<'a> PageSession<'a> {
     }
 
     /// Where the fragment of the URL leads, as a vertical offset.
-    pub fn anchor(&self) -> Option<f32> {
-        self.anchor_of(self.url.fragment()?)
+    pub fn anchor(&mut self) -> Option<f32> {
+        let fragment = self.url.fragment()?.to_owned();
+        self.anchor_of(&fragment)
     }
 
-    fn anchor_of(&self, fragment: &str) -> Option<f32> {
+    fn anchor_of(&mut self, fragment: &str) -> Option<f32> {
         if fragment.is_empty() {
             return Some(0.0);
+        }
+        if let Some(n) = self.engine.doc(|doc| fragment_target(doc, fragment)) {
+            self.reveal(n);
         }
         let v = self.view.borrow();
         let layout = v.layout.as_ref()?;
@@ -1391,7 +1401,7 @@ impl<'a> PageSession<'a> {
 
     fn is_outdated(&self) -> bool {
         let v = self.view.borrow();
-        self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen
+        self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished()
     }
 
     /// Whether a script waits for [`animate`](Self::animate).
@@ -1712,7 +1722,9 @@ impl<'a> PageSession<'a> {
         }
         if self.wants_observers() {
             if let Engine::Live(l) = &mut self.engine {
+                self.view.borrow_mut().observing = true;
                 l.deliver_layout();
+                self.view.borrow_mut().observing = false;
             }
             self.observed = self.place();
             self.after_script();
@@ -2073,12 +2085,77 @@ impl<'a> PageSession<'a> {
         !self.is_held(Instant::now()) && self.refresh_now()
     }
 
+    /// The same, but a layout for another size of the window stops at `until`.
+    /// The page [is unfinished](Self::is_unfinished) then and looks as before;
+    /// the next call goes on.
+    pub fn refresh_until(&mut self, until: Instant) -> bool {
+        self.view.borrow_mut().until = Some(until);
+        let new = self.refresh();
+        self.view.borrow_mut().until = None;
+        new
+    }
+
+    /// For when there is time: finds out what makes the next change of styles
+    /// fast, such as the first `:hover`.
+    pub fn prepare(&mut self) {
+        if self.is_outdated() || self.frozen {
+            return;
+        }
+        let services = self.services.borrow();
+        let v = &mut *self.view.borrow_mut();
+        let Some(styles) = &mut v.styles else { return };
+        self.engine.view(|doc, view| {
+            let defined = |n| view.is_some_and(|v| v.is_defined(n));
+            let sheets = services.sheets(&defined);
+            let cx = v.cx.clone();
+            let result = styles.restyle(doc, &sheets.dress(&cx, Some(&v.states)), sheets.document, &[]);
+            debug_assert!(result.changed.is_empty());
+        });
+    }
+
+    /// Whether [`refresh_until`](Self::refresh_until) has something left to do.
+    pub fn is_unfinished(&self) -> bool {
+        self.view.borrow().is_unfinished()
+    }
+
+    /// Lays out what the user has come near to, if the page has
+    /// `content-visibility: auto`.
+    fn show_near(&mut self) {
+        if !self.view.borrow().leaves_out {
+            return;
+        }
+        self.keep_relevant();
+        let services = self.services.borrow();
+        let v = &mut *self.view.borrow_mut();
+        self.engine.view(|doc, view| {
+            let defined = |n| view.is_some_and(|v| v.is_defined(n));
+            v.show_near(doc, services.sheets(&defined));
+        });
+    }
+
+    /// Has the box of a node made, wherever it is.
+    fn reveal(&mut self, node: NodeId) {
+        let services = self.services.borrow();
+        let v = &mut *self.view.borrow_mut();
+        self.engine.view(|doc, view| {
+            let defined = |n| view.is_some_and(|v| v.is_defined(n));
+            v.reveal(doc, services.sheets(&defined), node);
+        });
+    }
+
+    fn keep_relevant(&self) {
+        let ends = self.input.selection.iter().flat_map(|s| [s.from.node, s.to.node]);
+        self.view.borrow_mut().kept = self.input.focus.into_iter().chain(ends).collect();
+    }
+
     fn refresh_now(&mut self) -> bool {
         if self.frost.bare || !self.is_outdated() {
             return false;
         }
         let started = Instant::now();
         let new = self.update();
+        // The layout has other things above what is seen, or begins elsewhere.
+        self.page_moved();
         if self.is_parsing() {
             let now = Instant::now();
             self.pace.next = now + self.pace.gap.max((now - started) * 10).min(PACE.1);
@@ -2091,6 +2168,7 @@ impl<'a> PageSession<'a> {
     fn update(&mut self) -> bool {
         let version = if self.view.borrow().computed { self.version(Probe::Gather) } else { None };
         let pending = std::mem::take(&mut self.pending);
+        self.keep_relevant();
         let possible = !self.engine.doc(too_deep);
         if possible {
             let scripted = self.view.borrow().computed;
@@ -2142,7 +2220,7 @@ impl<'a> PageSession<'a> {
             if let Some(current) = self.version(if possible { Probe::Fresh } else { Probe::Gather }) {
                 let mut v = self.view.borrow_mut();
                 v.style_version = Some(current);
-                v.layout_version = Some(current);
+                v.layout_version = Some(current).filter(|_| !v.is_unfinished());
             }
         }
         if new {
@@ -2554,10 +2632,13 @@ impl<'a> PageSession<'a> {
     fn scrolled(&mut self, x: f32, y: f32) {
         if self.view.borrow_mut().glides.is_echo(x, y) {
             // The page is further already.
+            self.show_near();
             self.load_near();
             return self.place_frames();
         }
         let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
+        self.show_near();
+        self.page_moved();
         self.load_near();
         self.place_frames();
         if old == (x, y) || self.bridge.is_none() {

@@ -572,6 +572,7 @@ impl Scrolls for Services {
             fonts: self.fonts.as_ref()?,
             index: &self.boxes.index,
             scroll: self.scroll,
+            start: Point::default(),
             scrolls: &self.scrolls,
         }))
     }
