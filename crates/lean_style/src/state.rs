@@ -37,7 +37,13 @@ impl ElementState {
     /// [`ElementStates::set_top_layer`].
     pub const POPOVER_OPEN: Self = Self(1 << 9);
 
-    pub(crate) const COUNT: usize = 10;
+    /// `:user-valid`: valid, and the user has changed it or tried to submit
+    /// it. Set by [`ElementStates::set_user_validity`].
+    pub const USER_VALID: Self = Self(1 << 10);
+    /// `:user-invalid`: the same for one that is not valid.
+    pub const USER_INVALID: Self = Self(1 << 11);
+
+    pub(crate) const COUNT: usize = 12;
 
     /// Whether all states in `other` are set.
     pub fn contains(self, other: Self) -> bool {
@@ -242,6 +248,17 @@ impl ElementStates {
             .get(node)
             .with(ElementState::CHECKED, checked == Some(true))
             .with(ElementState::UNCHECKED, checked == Some(false));
+        self.set(node, state)
+    }
+
+    /// Sets whether the value of a form control is valid, once the user has
+    /// changed it or tried to submit its form; `None` before that, and again
+    /// after the form was reset.
+    pub fn set_user_validity(&mut self, node: NodeId, valid: Option<bool>) -> Option<StyleChange> {
+        let state = self
+            .get(node)
+            .with(ElementState::USER_VALID, valid == Some(true))
+            .with(ElementState::USER_INVALID, valid == Some(false));
         self.set(node, state)
     }
 

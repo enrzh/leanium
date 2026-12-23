@@ -67,6 +67,7 @@ fn compound(r: &mut Rng, depth: usize) -> String {
                     ":focus-within",
                     ":focus-visible",
                     ":target",
+                    ":user-invalid",
                 ])
                 .into(),
             10 => ":checked".into(),
