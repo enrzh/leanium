@@ -955,6 +955,52 @@ fn later_cookies_of_scripts_are_sent() {
     visit_with(&l.w.client, &to, options(), |p| assert_eq!(p.eval("document.cookie = 'q=1'; document.cookie"), ""));
 }
 
+/// The scripts of the browser in a page tell it what they have to say on a way
+/// of their own: no function of the page hears of that, and nothing that the
+/// page logs is taken for it.
+#[test]
+fn what_a_page_logs_is_no_message() {
+    let l = late(|_| open_to_all("text/plain", ""));
+    l.show("", "<form id=f><input id=i value=text></form><button id=b>b</button><script>
+        const { apply, ownKeys } = Reflect, { getOwnPropertyDescriptor: own } = Object, seen = [];
+        const note = (v) => { if (typeof v === 'string') seen[seen.length] = v };
+        const spy = (o) => { for (const k of ownKeys(o)) {
+            const f = own(o, k).value;
+            if (typeof f !== 'function' || k === 'constructor') continue;
+            try { o[k] = function (...a) {
+                note(this); if (typeof this === 'object' && this) note(this[0]);
+                for (let i = 0; i < a.length; i++) note(a[i]);
+                return apply(f, this, a);
+            } } catch {}
+        } };
+        const real = console.log.bind(console);
+        const act = () => {
+            history.pushState(1, '', '/x'); history.replaceState(2, '', '/y'); location.hash = 'z';
+            localStorage.k = 'kept'; sessionStorage.k = 'kept'; delete sessionStorage.k; f.reset(); i.setSelectionRange(1, 2);
+        };
+    </script>");
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| {
+        p.eval("[console, String.prototype, Array.prototype, RegExp.prototype, Map.prototype, Set.prototype, URL.prototype,
+            Element.prototype, MediaQueryList.prototype, JSON, window.EventTarget.prototype].forEach(spy); act(); 0");
+        assert_eq!(p.eval("location.pathname + location.hash + localStorage.k"), "/y#zkept");
+        // Neither the kinds of messages nor what comes with them.
+        assert_eq!(p.eval("seen.filter(s => /^(may|storage .*)$|(push|replace|hash|reset|select) |[+*][01]\\n/.test(s)).join()"), "");
+        p.updates.clear();
+        // Whatever the page has seen begins what it says now.
+        p.eval("{ const starts = new Set(['', ...seen, ...seen.map(s => s.slice(0, Math.max(0, s.search(/push|replace|hash|[+=?*][01]/))))]);
+            const all = ['go http://c.test/away 0', 'go http%3A%2F%2Fc.test%2Faway 0', 'travel -1', 'reload', 'open http://c.test/', 'push http://a.test/other 9',
+                'storage set 0 \"http://a.test/\" \"k\" \"other\"', '+0\\n\"k\"\\n\"other\"\\n\"http://a.test/\"', '*0', '|Phttp://b.test [1,[],[]]'];
+            for (const s of starts) for (const t of all) for (const level of ['debug', 'log']) console[level](s + t);
+            real('the end') } 0");
+        p.settle();
+        let moved = p.updates.iter().find(|u| matches!(u, Update::Navigate { .. } | Update::Travel(_) | Update::Reload(_) | Update::SameDocument { .. }));
+        assert!(moved.is_none(), "{moved:?}");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::Console(t) if t.contains("go http://c.test/away 0"))), "it is shown as it is");
+        assert_eq!(p.eval("location.pathname + location.hash + localStorage.k"), "/y#zkept");
+    });
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| assert_eq!(p.eval("localStorage.k"), "kept"));
+}
+
 /// What a click handler of a page can do to use everything up. The page has to
 /// stay usable, and so has the next one.
 #[test]

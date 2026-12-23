@@ -444,9 +444,8 @@ enum Answer {
     Picture(NodeId, bool),
     /// The document of an `<iframe>` was loaded.
     Frame(NodeId),
-    /// Another page has changed `localStorage`; the secret of the script that
-    /// is told, and what.
-    Stored(String, News),
+    /// Another page has changed `localStorage`.
+    Stored(News),
     /// What brings a message from another frame to its listeners.
     Letter(Letter),
 }
@@ -715,14 +714,13 @@ impl Driver {
             mutations: Mutations::default(),
         };
         {
-            let secret = crate::session::random_name();
             let services = &mut *d.services.borrow_mut();
             let bell = services.bell.clone();
-            services.web = WebStorage::new(secret.clone(), d.js.number(), bell, d.opts.tab.clone());
+            services.web = WebStorage::new(d.js.number(), bell, d.opts.tab.clone());
             let page = &d.security;
             // Files have no origin either, but their own storage as long as the page lives.
             let refused = page.is_sandboxed("allow-same-origin") || page.origin().is_opaque() && page.url().scheme() != "file";
-            hooks.push(("web_storage", vec![JsValue::String(secret), JsValue::Undefined, JsValue::Bool(refused)]));
+            hooks.push(("web_storage", vec![JsValue::Null, JsValue::Bool(refused)]));
         }
         d.hooks = hooks;
         if !is_guest {
@@ -976,8 +974,8 @@ impl Driver {
                     Answer::Worker(id, result) => js.complete_worker_script(id, result),
                     Answer::Picture(node, loaded) => js.image_done(node, loaded),
                     Answer::Frame(node) => drop(js.dispatch_event(node, "load", false)),
-                    Answer::Stored(secret, news) => {
-                        let mut args = vec![JsValue::String(secret), JsValue::Number(news.index as f64)];
+                    Answer::Stored(news) => {
+                        let mut args = vec![JsValue::Number(news.index as f64)];
                         args.extend(news.change.map(JsValue::String));
                         js.bootstrap("web_storage", &args)?;
                     }
@@ -1164,8 +1162,7 @@ impl Driver {
         if !services.web.has_news() {
             return false;
         }
-        let secret = services.web.secret();
-        self.answers.extend(services.web.news().into_iter().map(|n| Answer::Stored(secret.to_owned(), n)));
+        self.answers.extend(services.web.news().into_iter().map(Answer::Stored));
         true
     }
 

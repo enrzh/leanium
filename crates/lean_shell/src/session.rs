@@ -1050,7 +1050,6 @@ impl<'a> PageSession<'a> {
                 drawings: RefCell::new(Drawings::new(&security)),
             },
             scroll: (0.0, 0.0),
-            secret: random_name(),
             may_lead: false,
             messages: Vec::new(),
             page_moved: false,
@@ -1318,7 +1317,7 @@ impl<'a> PageSession<'a> {
             probe: format!("key{}", random_name()),
         };
         let text = |s: &str| lean_js::JsValue::String(s.to_owned());
-        let hooks = vec![("bridge", vec![text(&bridge.name), text(&self.view.borrow().secret), text(&bridge.probe)])];
+        let hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe)])];
         services.borrow_mut().referrer = Some(self.referrer.clone());
         let around_js = around.cloned();
         let input = DriverInput {

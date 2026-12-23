@@ -6,7 +6,7 @@
 # `JsRuntime::bootstrap` finds it by is the name of the file without `.js`. The
 # file has one expression in ASCII, which is a function:
 #
-#     (function (secret, id) { ... })
+#     (function (name, id) { ... })
 #
 # Words after the path are arguments (numbers, `null`,
 # `true`, `false` or text). With them, the function
@@ -17,6 +17,6 @@
 # Make the snapshots again after a change here or in one of the files.
 
 src/bootstrap_probe.js 1
-../lean_shell/src/web_storage.js secret
-../lean_shell/src/session/bridge.js bridge secret probe
+../lean_shell/src/web_storage.js null
+../lean_shell/src/session/bridge.js bridge probe
 ../lean_shell/src/frames.js

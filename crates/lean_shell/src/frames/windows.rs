@@ -27,7 +27,8 @@ use std::sync::Arc;
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
 use lean_js::{
-    DomView, FrameId, FrameInit, FrameOrigin, JsError, JsHost, JsRuntime, LogLevel, NavigationKind, NavigationRequest, Waker,
+    DomView, FrameId, FrameInit, FrameOrigin, HostArg, JsError, JsHost, JsRuntime, JsValue, LogLevel, NavigationKind,
+    NavigationRequest, Waker,
 };
 
 use super::blank::{self, blank};
@@ -37,7 +38,7 @@ use crate::clock::Clock;
 use crate::engine::Js;
 use crate::script_host::Services;
 use crate::security::ReferrerPolicy;
-use crate::session::{decode, js_string, random_name, resolve_link, Navigation};
+use crate::session::{js_string, random_name, resolve_link, Navigation};
 
 /// Empty frames that are made before script asks for them. They show in
 /// `window.length`.
@@ -48,8 +49,6 @@ const MAX_LEADS: usize = 200;
 /// What the stand-ins of an engine have to say.
 #[derive(Default)]
 pub(crate) struct Desk {
-    /// Starts the messages of `frames.js`.
-    secret: String,
     leads: Vec<Lead>,
     /// The real documents of the engine.
     reals: BTreeSet<u32>,
@@ -180,17 +179,19 @@ struct StandIn {
 }
 
 impl JsHost for StandIn {
-    fn log(&mut self, _: LogLevel, message: &str) {
+    /// `frames.js` has a letter for the document that this stands for.
+    fn told(&mut self, _: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        let texts = values.iter().filter_map(|v| match v {
+            HostArg::Value(JsValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        });
         let desk = &mut *self.desk.borrow_mut();
-        let Some(rest) = message.strip_prefix(desk.secret.as_str()) else { return };
         // The path of the window that has written, if it has one.
-        let Some((path, rest)) = rest.split_once('|') else { return };
-        let (Some(kind), Some((name, text))) = (rest.chars().next(), rest.get(1..).and_then(|r| r.split_once(' '))) else {
-            return;
+        let (path, origin, target, port, text) = match (name, &texts.collect::<Vec<_>>()[..]) {
+            ("message", &[path, origin, text]) => (path, origin.to_owned(), self.target.clone(), None, text),
+            ("port", &[port, text]) => ("", String::new(), "*".to_owned(), Some(port.to_owned()), text),
+            _ => return JsValue::Undefined,
         };
-        let name = decode(name, false);
-        let (origin, port) = if kind == 'M' { (String::new(), Some(name)) } else { (name, None) };
-        let target = if port.is_some() { "*".to_owned() } else { self.target.clone() };
         // They all have one origin, so a wrong one of them would be no harm.
         let path = path.split('.').map_while(|i| i.parse().ok());
         let from = Some(()).filter(|()| desk.reals.len() > 1).and_then(|()| self.group.at(path));
@@ -199,7 +200,10 @@ impl JsHost for StandIn {
         if !self.group.post(self.id, letter) {
             desk.notes.push("a message to another frame was lost, as it does not read them".into());
         }
+        JsValue::Undefined
     }
+
+    fn log(&mut self, _: LogLevel, _: &str) {}
 
     fn uncaught(&mut self, _: &JsError) {}
 
@@ -270,7 +274,7 @@ pub(crate) struct Windows {
 
 impl Windows {
     pub fn new(group: Arc<Group>, me: u32) -> Windows {
-        let desk = Desk { secret: random_name(), reals: BTreeSet::from([me]), ..Desk::default() };
+        let desk = Desk { reals: BTreeSet::from([me]), ..Desk::default() };
         Windows {
             group,
             me,
@@ -553,8 +557,7 @@ impl Windows {
     /// Has a stand-in listen.
     fn wake(&mut self, js: &mut JsRuntime, id: u32) {
         let Some(k) = self.known.get_mut(&id).filter(|k| !k.stirs) else { return };
-        let text = |s: String| lean_js::JsValue::String(s);
-        let args = [text(self.desk.borrow().secret.clone()), text(self.api.clone()), text(format!("{}>{id}", self.me))];
+        let args = [self.api.clone(), format!("{}>{id}", self.me)].map(JsValue::String);
         // A sandbox without scripts does not have it; nobody could write.
         let _ = js.in_frame(k.frame, |js| js.bootstrap("frames", &args));
         k.stirs = true;

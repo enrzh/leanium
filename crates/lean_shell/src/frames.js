@@ -2,18 +2,15 @@
 // `frames/windows.rs`. Runs in an empty document that the engine has in its
 // place, and nowhere else.
 //
-// What arrives here goes there as text, in console messages that start with a
-// secret; what comes from there is sent on from here, so that it has the right
+// What arrives here goes there as text, through `tellHost`; what comes from there is sent on from here, so that it has the right
 // `source` and `origin`. `mark` begins the names of ports; no other stand-in
 // has it.
-(function (secret, name, mark) {
+(function (name, mark) {
   'use strict';
   const window = globalThis;
-  const { console, Object, Map, DOMException, MessageChannel, MessagePort, JSON, String } = window;
+  const { Object, Map, DOMException, MessageChannel, MessagePort, JSON, String } = window;
   const { defineProperty, keys } = Object;
   const { apply } = window.Reflect;
-  const debug = console.debug;
-  const escape = window.encodeURIComponent;
 
   // ----- values on their way -----
 
@@ -140,7 +137,7 @@
   let count = 0;
   const relay = (port, key) => {
     open.set(key, port);
-    port.onmessage = (e) => debug(`${secret}|M${escape(key)} ${encode(e.data, [...e.ports])}`);
+    port.onmessage = (e) => tellHost('port', key, encode(e.data, [...e.ports]));
   };
   const extend = (port) => {
     const key = `${mark}.${++count}`;
@@ -154,7 +151,7 @@
   };
 
   window.addEventListener('message', (e) => {
-    debug(`${secret}${place(e.source)}|P${escape(e.origin)} ${encode(e.data, [...e.ports])}`);
+    tellHost('message', place(e.source), e.origin, encode(e.data, [...e.ports]));
   });
   defineProperty(window, name, {
     value: Object.freeze({

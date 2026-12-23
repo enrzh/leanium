@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{Databases, FrameInit, ImageRequest, ImageState, NavigationKind, NavigationRequest};
+use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -92,8 +92,6 @@ pub(crate) struct Message {
     pub kind: String,
     pub args: Vec<String>,
     pub nodes: Vec<NodeId>,
-    /// How many nodes are still to come.
-    missing: usize,
 }
 
 pub(crate) struct View {
@@ -160,8 +158,6 @@ pub(crate) struct View {
     pub observing: bool,
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
-    /// Starts the messages of the bridge.
-    pub secret: String,
     /// Whether the script that has just asked may lead this window; see `may`
     /// in `bridge.js`.
     pub may_lead: bool,
@@ -378,25 +374,9 @@ impl View {
         now
     }
 
-    /// A message without nodes.
-    fn note(&mut self, kind: &str, args: Vec<String>) {
+    fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
         if self.messages.len() < 1000 {
-            self.messages.push(Message { kind: kind.to_owned(), args, nodes: Vec::new(), missing: 0 });
-        }
-    }
-
-    fn message(&mut self, text: &str) {
-        let mut parts = text.split(' ').map(|p| crate::session::decode(p, false));
-        let kind = parts.next().unwrap_or_default();
-        let args: Vec<String> = parts.collect();
-        let missing = match kind.as_str() {
-            "activate" | "reset" | "select" => 1,
-            "submit" if args.first().is_some_and(|a| a == "1") => 2,
-            "submit" => 1,
-            _ => 0,
-        };
-        if self.messages.len() < 1000 {
-            self.messages.push(Message { kind, args, nodes: Vec::new(), missing });
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes });
         }
     }
 }
@@ -639,15 +619,33 @@ impl JsHost for LiveHost {
         self.shell.document_write(document, markup)
     }
 
+    /// What `bridge.js` and the scripts of all pages have to say.
+    fn told(&mut self, dom: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        if name.starts_with("storage ") {
+            return self.shell.told(dom, name, values);
+        }
+        let v = &mut *self.view.borrow_mut();
+        if name == "may" {
+            return JsValue::Bool(std::mem::take(&mut v.may_lead));
+        }
+        let (mut args, mut nodes) = (Vec::new(), Vec::new());
+        for value in values {
+            match value {
+                HostArg::Node(n) => nodes.push(*n),
+                HostArg::Value(JsValue::String(s)) => args.push(s.clone()),
+                HostArg::Value(JsValue::Number(n)) => args.push(n.to_string()),
+                HostArg::Value(_) => {}
+            }
+        }
+        if name != "activate" || nodes.first().is_some_and(|n| dom.document.is_element(*n)) {
+            v.note(name, args, nodes);
+        }
+        JsValue::Undefined
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
         {
             let mut v = self.view.borrow_mut();
-            if let Some(text) = message.strip_prefix(v.secret.as_str()) {
-                return v.message(text);
-            }
-            if self.services.borrow_mut().hear(message) {
-                return;
-            }
             if v.console.len() < MAX_CONSOLE {
                 let text = message.chars().take(2000).collect();
                 v.console.push((level, text));
@@ -667,14 +665,6 @@ impl JsHost for LiveHost {
     }
 
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
-        {
-            let mut v = self.view.borrow_mut();
-            if let Some(m) = v.messages.last_mut().filter(|m| m.missing > 0) {
-                m.missing -= 1;
-                m.nodes.push(node);
-                return None;
-            }
-        }
         self.reveal(dom, node);
         self.ask(dom, |p| p.bounds(node))
     }
@@ -684,7 +674,6 @@ impl JsHost for LiveHost {
             kind: "focus".into(),
             args: Vec::new(),
             nodes: element.into_iter().collect(),
-            missing: 0,
         });
     }
 
@@ -780,23 +769,19 @@ impl JsHost for LiveHost {
                 return true;
             }
         }
-        self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()]);
+        self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()], Vec::new());
         true
     }
 
     fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {
         if !url.is_empty() {
-            self.view.borrow_mut().note("open", vec![url.to_owned()]);
+            self.view.borrow_mut().note("open", vec![url.to_owned()], Vec::new());
         }
         true
     }
 
     fn match_media(&mut self, query: &str) -> bool {
-        let v = &mut *self.view.borrow_mut();
-        if query == v.secret {
-            return std::mem::take(&mut v.may_lead);
-        }
-        MediaQueryList::parse(query).matches(&v.cx)
+        MediaQueryList::parse(query).matches(&self.view.borrow().cx)
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{ImageRequest, ImageState, Databases, FrameInit};
+use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue};
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
@@ -262,11 +262,11 @@ impl Services {
         }
     }
 
-    /// Takes a message of the scripts that the shell adds to a page. Returns
-    /// whether it is one.
-    pub fn hear(&mut self, message: &str) -> bool {
+    /// Takes what the scripts tell that the shell adds to every page.
+    pub fn told(&mut self, name: &str, values: &[HostArg]) -> JsValue {
+        let Some(what) = name.strip_prefix("storage ") else { return JsValue::Undefined };
         let (profile, page) = (&self.profile, &self.page);
-        self.web.hear(message, || whose(profile, &page.security))
+        self.web.told(what, values, || whose(profile, &page.security))
     }
 
     /// What an empty document in an element begins with.
@@ -1024,8 +1024,7 @@ impl JsHost for ShellHost {
     }
 
     fn referrer(&mut self) -> Option<String> {
-        let services = &mut *self.services.borrow_mut();
-        services.web.take_answer().or_else(|| services.referrer.clone())
+        self.services.borrow().referrer.clone()
     }
 
     fn focus_changed(&mut self, view: &DomView, element: Option<NodeId>) {
@@ -1043,11 +1042,12 @@ impl JsHost for ShellHost {
         self.services.borrow().pictures.here(node).is_some_and(|i| i.readable)
     }
 
+    fn told(&mut self, _: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        self.services.borrow_mut().told(name, values)
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
         let services = &mut *self.services.borrow_mut();
-        if services.hear(message) {
-            return;
-        }
         services.last_words.take_if(|w| message.contains(&**w));
         if self.console {
             let text: String = message.chars().take(2000).collect();

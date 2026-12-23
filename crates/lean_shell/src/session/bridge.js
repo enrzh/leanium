@@ -2,31 +2,30 @@
 // selection in controls, navigation, history and forms. Runs before any script
 // of the page.
 //
-// Messages to the browser are console messages that start with a secret, and a
-// node travels as a question about its rectangle (`tell`). What the bridge
-// offers is nothing a page could not do to itself.
-(function (name, secret, probe) {
+// What the browser has to know goes through `tellHost`, which no page sees (see
+// `LiveHost::told`). What the bridge offers is nothing a page could not do to
+// itself.
+//
+// A page can replace every method and every constructor, also for the other
+// documents of its origin. So what is used after the start is taken here, and
+// what decides something does without methods of arrays, strings and regular
+// expressions, and without `[a, b] = list`. `begins`, `beforeHash`, `includes`,
+// `href` and `native` are those of the prelude, and so are `Map` and `WeakMap`,
+// which have methods of their own.
+(function (name, probe) {
   'use strict';
   const window = globalThis;
-  const { document, console, history, location, URL } = window;
-  const { defineProperty, getOwnPropertyDescriptor: own } = Object;
+  const {
+    document, history, location, URL, Event, PointerEvent, PopStateEvent, HashChangeEvent, MediaQueryListEvent,
+    DOMException, WeakRef,
+  } = window;
+  const { defineProperty, getOwnPropertyDescriptor: own, assign, freeze } = Object;
   const { apply } = Reflect;
-  const debug = console.debug;
-  const encode = window.encodeURIComponent;
-  const rect = window.Element.prototype.getBoundingClientRect;
-  const post = (...parts) => {
-    let text = secret;
-    for (let i = 0; i < parts.length; i++) {
-      // Lone surrogates cannot be encoded.
-      try { text += (i ? ' ' : '') + encode(parts[i]); } catch { text += ' '; }
-    }
-    debug(text);
-  };
-  const tell = (node) => { if (node) apply(rect, node, []); };
+  const { min } = Math;
   const method = (target, key, value) =>
-    defineProperty(target, key, { value, writable: true, configurable: true, enumerable: true });
+    defineProperty(target, key, { __proto__: null, value, writable: true, configurable: true, enumerable: true });
   const getter = (target, key, get, set) =>
-    defineProperty(target, key, { get, set, configurable: true, enumerable: true });
+    defineProperty(target, key, { __proto__: null, get, set, configurable: true, enumerable: true });
 
   // ----- events -----
 
@@ -34,21 +33,26 @@
   const listen = targets.addEventListener;
   const send = targets.dispatchEvent;
 
-  // Nodes the browser pointed at, for the next call.
-  let slots = [];
+  // Nodes the browser pointed at, for the next call: at most two.
+  let first;
+  let second;
+  let count = 0;
   const take = () => {
-    const taken = slots;
-    slots = [];
+    const taken = { __proto__: null, first, second };
+    first = second = undefined;
+    count = 0;
     return taken;
   };
   // Closed shadow roots by host: from outside no path leads into them.
   const closed = new WeakMap();
-  const path = window.Event.prototype.composedPath;
+  const { composedPath: path, stopImmediatePropagation: stop } = Event.prototype;
+  const { get: listener } = own(Event.prototype, 'currentTarget');
   const pointed = (e) => {
     const node = apply(path, e, [])[0];
-    if (e.currentTarget === window) slots.push(node);
-    else slots[slots.length - 1] = node;
-    if (!closed.has(node)) e.stopImmediatePropagation();
+    if (apply(listener, e, []) === window) count++;
+    if (count < 2) first = node;
+    else second = node;
+    if (!closed.has(node)) apply(stop, e, []);
   };
   apply(listen, window, [probe, pointed, true]);
   const attach = window.Element.prototype.attachShadow;
@@ -61,18 +65,18 @@
     return root;
   });
   // Clicks made by script follow links and submit forms too.
-  const activate = (element) => { post('activate'); tell(element); };
   method(targets, 'dispatchEvent', function dispatchEvent(event) {
     const go = apply(send, this ?? window, [event]);
-    if (go && event.type === 'click' && this instanceof window.Element) activate(this);
+    if (go && event.type === 'click') tellHost('activate', this);
     return go;
   });
   const click = window.HTMLElement.prototype.click;
   method(window.HTMLElement.prototype, 'click', function () {
     if (this.disabled) return;
-    if (this.localName === 'input' && /^(checkbox|radio)$/.test(this.type)) return void apply(click, this, []);
-    const event = new window.PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
-    if (apply(send, this, [event])) activate(this);
+    const kind = this.localName === 'input' && this.type;
+    if (kind === 'checkbox' || kind === 'radio') return void apply(click, this, []);
+    const event = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
+    if (apply(send, this, [event])) tellHost('activate', this);
   });
 
   // ----- text selection in controls -----
@@ -81,68 +85,70 @@
   for (const type of ['HTMLInputElement', 'HTMLTextAreaElement']) {
     const p = window[type].prototype;
     range = p.setSelectionRange;
-    method(p, 'setSelectionRange', function setSelectionRange(start, end, direction = 'none') {
+    const select = function setSelectionRange(start, end, direction = 'none') {
       const max = this.value.length;
-      end = Math.min(end >>> 0, max);
-      start = Math.min(start >>> 0, end);
+      end = min(end >>> 0, max);
+      start = min(start >>> 0, end);
       apply(range, this, [start, end, direction]);
-      post('select', start, end);
-      tell(this);
-    });
-    method(p, 'select', function select() { this.setSelectionRange(0, this.value.length); });
+      tellHost('select', start, end, this);
+    };
+    method(p, 'setSelectionRange', select);
+    method(p, 'select', function () { apply(select, this, [0, this.value.length]); });
     method(p, 'setRangeText', function setRangeText(text, start = this.selectionStart, end = this.selectionEnd) {
       const old = this.value;
       this.value = old.slice(0, start) + text + old.slice(end);
-      this.setSelectionRange(start + text.length, start + text.length);
+      apply(select, this, [start + text.length, start + text.length]);
     });
   }
 
   // ----- navigation -----
 
-  const fail = (message, kind) => { throw new window.DOMException(message, kind); };
   const L = window.Location.prototype;
   const { assign: lead, replace: leadAndReplace } = L;
   const media = window.matchMedia;
-  const { get: matches } = own(window.MediaQueryList.prototype, 'matches');
   // Whether the script that calls may lead this window: the functions here can
   // be called by other documents, and only the engine knows whose script it is.
   // It asks the host, as for a real URL, or throws if a sandbox forbids it.
   const may = () => {
+    // What someone else has asked is no answer for this.
+    tellHost('may');
     apply(lead, location, ['leanium-ask:']);
-    return apply(matches, media(secret), []);
+    return tellHost('may') === true;
   };
   const go = (to, replace) => {
-    let url;
     const text = `${to}`;
-    try { url = new URL(text, document.baseURI).href; } catch { fail(`'${text}' is not a valid URL`, 'SyntaxError'); }
-    const here = location.href;
-    if (url.includes('#') && url.split('#')[0] === here.split('#')[0]) {
+    // A reference is relative to the document that calls.
+    const url = native.resolveFor(text);
+    if (url === null) throw new DOMException(`'${text}' is not a valid URL`, 'SyntaxError');
+    const here = href;
+    if (apply(includes, url, ['#']) && beforeHash(url) === beforeHash(here)) {
       if (!may()) return;
       if (url !== here) later(moved(url, !replace));
-      post('hash', url, replace || url === here ? 1 : 0, current);
-    } else if (url.startsWith('javascript:')) {
-      if (may()) post('go', url, replace ? 1 : 0);
+      tellHost('hash', url, replace || url === here ? 1 : 0, current);
+    } else if (begins(url, 'javascript:')) {
+      if (may()) tellHost('go', url, replace ? 1 : 0);
     } else {
-      // A reference is relative to the document that calls.
-      apply(replace ? leadAndReplace : lead, location, [text]);
+      apply(replace ? leadAndReplace : lead, location, [url]);
     }
   };
   method(L, 'assign', function (to) { go(to, false); });
   method(L, 'replace', function (to) { go(to, true); });
-  method(L, 'reload', function () { post('reload'); });
+  method(L, 'reload', function () { tellHost('reload'); });
+  const { get: whole } = own(URL.prototype, 'href');
   for (const key of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
-    const d = own(L, key);
-    getter(L, key, d.get, (value) => {
+    const { set } = own(URL.prototype, key);
+    getter(L, key, own(L, key).get, (value) => {
       if (key === 'href') return go(value, false);
-      const url = new URL(location.href);
-      url[key] = value;
-      go(url.href, false);
+      const url = new URL(href);
+      apply(set, url, [value]);
+      go(apply(whole, url, []), false);
     });
   }
   for (const target of [window, document]) getter(target, 'location', () => location, (v) => go(v, false));
 
   const H = window.History.prototype;
   const { pushState, replaceState } = H;
+  const { get: stateOf } = own(H, 'state');
   // States of the entries of this document, by the number the browser keeps.
   const states = new Map([[0, null]]);
   let current = 0;
@@ -150,34 +156,34 @@
   const later = window.setTimeout;
   // Moves to a fragment of this document. Returns what fires the events.
   const moved = (url, push) => {
-    const old = location.href;
+    const old = href;
     if (push) { states.set(++last, null); current = last; }
     apply(replaceState, history, [states.get(current) ?? null, '', url]);
     return () => {
-      apply(send, window, [new window.PopStateEvent('popstate', { state: history.state })]);
-      apply(send, window, [new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
+      apply(send, window, [new PopStateEvent('popstate', { state: apply(stateOf, history, []) })]);
+      apply(send, window, [new HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
     };
   };
   method(H, 'pushState', function (state, title, url) {
     apply(pushState, history, [state, title, url]);
     states.set(++last, state);
     current = last;
-    post('push', location.href, current);
+    tellHost('push', href, current);
   });
   method(H, 'replaceState', function (state, title, url) {
     apply(replaceState, history, [state, title, url]);
     states.set(current, state);
-    post('replace', location.href, current);
+    tellHost('replace', href, current);
   });
   const travel = (by) => {
     let ok = false;
     // Whoever may not, is not told.
     try { ok = may(); } catch {}
-    if (ok) post('travel', by);
+    if (ok) tellHost('travel', by);
   };
   method(H, 'back', () => travel(-1));
   method(H, 'forward', () => travel(1));
-  method(H, 'go', (n = 0) => (n | 0 ? travel(n | 0) : post('reload')));
+  method(H, 'go', (n = 0) => (n | 0 ? travel(n | 0) : tellHost('reload')));
 
   // ----- forms -----
 
@@ -185,20 +191,18 @@
   const request = F.requestSubmit;
   let submitter = null;
   method(F, 'submit', function submit() {
-    post('submit', submitter ? 1 : 0);
-    tell(this);
-    tell(submitter);
+    tellHost('submit', this, submitter);
   });
-  method(F, 'requestSubmit', function requestSubmit(by = null) {
+  // A control of the form can have the name of one of these.
+  const submitBy = function requestSubmit(by = null) {
     submitter = by;
     try { apply(request, this, [by]); } finally { submitter = null; }
-  });
-  method(F, 'reset', function reset() {
-    if (apply(send, this, [new window.Event('reset', { bubbles: true, cancelable: true })])) {
-      post('reset');
-      tell(this);
-    }
-  });
+  };
+  method(F, 'requestSubmit', submitBy);
+  const reset = function reset() {
+    if (apply(send, this, [new Event('reset', { bubbles: true, cancelable: true })])) tellHost('reset', this);
+  };
+  method(F, 'reset', reset);
 
   // ----- viewport, visibility -----
 
@@ -206,10 +210,11 @@
   const D = window.Document.prototype;
   getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
   getter(D, 'hidden', () => !visible);
-  let lists = [];
+  const lists = new Set();
+  const { deref } = WeakRef.prototype;
   method(window, 'matchMedia', (query) => {
     const list = media(query);
-    lists.push({ list: new WeakRef(list), matches: list.matches });
+    lists.add({ list: new WeakRef(list), matches: list.matches });
     return list;
   });
 
@@ -217,52 +222,54 @@
 
   const api = {
     submit() {
-      const [form, by] = take();
-      form?.requestSubmit(by ?? null);
+      const { first: form, second: by } = take();
+      if (form) apply(submitBy, form, [by ?? null]);
     },
-    reset() { take()[0]?.reset(); },
+    reset() {
+      const { first: form } = take();
+      if (form) apply(reset, form, []);
+    },
     caret(start, end) {
-      const e = take()[0];
+      const { first: e } = take();
       if (e) apply(range, e, [start, end]);
     },
-    fire(type) { apply(send, window, [new window.Event(type)]); },
+    fire(type) { apply(send, window, [new Event(type)]); },
     resized(width, height, ratio) {
-      Object.assign(window, { innerWidth: width, innerHeight: height, outerWidth: width, outerHeight: height,
+      assign(window, { innerWidth: width, innerHeight: height, outerWidth: width, outerHeight: height,
         devicePixelRatio: ratio });
-      Object.assign(window.visualViewport ?? {}, { width, height });
+      assign(window.visualViewport ?? {}, { width, height });
       api.fire('resize');
-      lists = lists.filter((l) => {
-        const list = l.list.deref();
-        if (list && list.matches !== l.matches) {
-          l.matches = list.matches;
-          apply(send, list, [new window.MediaQueryListEvent('change', { media: list.media, matches: l.matches })]);
-        }
-        return !!list;
+      lists.forEach((l) => {
+        const list = apply(deref, l.list, []);
+        if (!list) return void lists.delete(l);
+        if (list.matches === l.matches) return;
+        l.matches = list.matches;
+        apply(send, list, [new MediaQueryListEvent('change', { media: list.media, matches: l.matches })]);
       });
     },
     seen(on) { visible = on; },
     leave() {
-      const event = new window.Event('pagehide');
-      defineProperty(event, 'persisted', { value: false });
+      const event = new Event('pagehide');
+      defineProperty(event, 'persisted', { __proto__: null, value: false });
       apply(send, window, [event]);
       if (visible) {
         visible = false;
-        apply(send, document, [new window.Event('visibilitychange', { bubbles: true })]);
+        apply(send, document, [new Event('visibilitychange', { bubbles: true })]);
       }
       api.fire('unload');
     },
     travel(url, entry, hash) {
-      const old = location.href;
+      const old = href;
       const state = states.get(entry) ?? null;
       apply(replaceState, history, [state, '', url]);
       current = entry;
-      apply(send, window, [new window.PopStateEvent('popstate', { state })]);
-      if (hash) apply(send, window, [new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
+      apply(send, window, [new PopStateEvent('popstate', { state })]);
+      if (hash) apply(send, window, [new HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
     },
     hash(url, push) {
-      if (location.href !== url) moved(url, push)();
+      if (href !== url) moved(url, push)();
       return current;
     },
   };
-  defineProperty(window, name, { value: Object.freeze(api) });
+  defineProperty(window, name, { __proto__: null, value: freeze(api) });
 })
