@@ -91,6 +91,16 @@ pub(crate) enum Kind {
     Text,
 }
 
+/// The type of a file that begins like HTML, but whose name says XML.
+fn xml_by_name(url: &str) -> Option<&'static str> {
+    let path = url.strip_prefix("file:")?.split(['?', '#']).next()?;
+    match path.rsplit('/').next()?.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "xhtml" | "xht" => Some("application/xhtml+xml"),
+        "xml" => Some("application/xml"),
+        _ => None,
+    }
+}
+
 impl Kind {
     /// The kind for a MIME type. What is neither is read as HTML.
     pub fn of(mime: &str) -> Kind {
@@ -229,6 +239,10 @@ impl Incoming {
         let r = &head.response;
         let from_web = r.final_url.starts_with("http");
         // Elsewhere there is no header, but a name.
+        if let Some(mime) = xml_by_name(&r.final_url) {
+            head.response.mime = mime.to_owned();
+        }
+        let r = &head.response;
         let said = r.header("content-type").or(Some(&*r.mime).filter(|m| !from_web && !m.is_empty())).map(str::to_owned);
         let nosniff = r.header("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
         let plain = said.is_some() && (nosniff || DocumentType::from_mime(&r.mime).is_some());
@@ -576,5 +590,8 @@ mod tests {
         }
         assert_eq!(Kind::of("application/xhtml+xml; charset=x"), Kind::Xml);
         assert_eq!(Kind::of("text/plain"), Kind::Text);
+        assert_eq!(xml_by_name("file:///a.html/b.XHT?c=/d.html#e"), Some("application/xhtml+xml"));
+        assert_eq!(xml_by_name("file:///a.xht/b"), None);
+        assert_eq!(xml_by_name("http://a.test/b.xht"), None);
     }
 }

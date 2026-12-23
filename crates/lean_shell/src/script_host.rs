@@ -232,6 +232,7 @@ pub(crate) struct Services {
     /// scripts may.
     pub states: ElementStates,
     states_changed: Vec<StyleChange>,
+    focused: Option<NodeId>,
 }
 
 /// Whose storage a document sees. Those with an origin of their own have none.
@@ -359,6 +360,7 @@ impl Services {
             last_words: None,
             states: ElementStates::new(),
             states_changed: Vec::new(),
+            focused: None,
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -547,6 +549,13 @@ impl Services {
         self.complete && self.scopes_complete && (self.scoped_arrivals == self.arrivals || !doc.has_shadow_roots()) && self.sign(doc) == self.signature
     }
 
+    /// What is taken out of the document loses the focus, which nobody is told.
+    pub fn follow_focus(&mut self, doc: &Document) {
+        if self.focused.take_if(|n| !doc.is_connected(*n)).is_some() {
+            self.states_changed.extend(self.states.set_focused(doc, None, true));
+        }
+    }
+
     /// Brings styles and, if asked for, layout up to date with the document.
     /// It must not be too deep.
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
@@ -561,6 +570,7 @@ impl Services {
             let look = std::mem::take(&mut self.boxes.look);
             self.follow_scopes(cx, doc, Some(view), look.told());
             self.boxes.look = look;
+            self.follow_focus(doc);
         }
         let boxes = &mut self.boxes;
         let defined = |n: NodeId| view.is_defined(n);
@@ -1021,6 +1031,7 @@ impl JsHost for ShellHost {
     fn focus_changed(&mut self, view: &DomView, element: Option<NodeId>) {
         let services = &mut *self.services.borrow_mut();
         // Nobody has used a pointer, so the focus is to be seen.
+        services.focused = element;
         let changes = services.states.set_focused(view.document, element, true);
         if !changes.is_empty() {
             services.states_changed.extend(changes);

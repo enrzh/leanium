@@ -584,3 +584,17 @@ fn what_script_focuses_looks_like_it() {
     let height = |id: &str| format!("{:?}", styles.get(by_id(&page, id)).unwrap().layout.height);
     assert!(height("d").contains("70"), "{}", height("d"));
 }
+
+#[test]
+fn what_is_removed_has_no_focus() {
+    for ask in ["d.offsetWidth", "0"] {
+        let page = load(
+            &format!("<style>div:focus-within{{height:70px}}</style><div id=d><input id=a></div>
+             <script>a.focus(); d.offsetWidth; a.remove(); {ask}</script>"),
+            vec![],
+        );
+        let styles = lean_shell::style(&page, options().viewport);
+        let height = format!("{:?}", styles.get(by_id(&page, "d")).unwrap().layout.height);
+        assert!(!height.contains("70"), "{ask}: {height}");
+    }
+}

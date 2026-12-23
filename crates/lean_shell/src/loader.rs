@@ -258,6 +258,7 @@ impl PageLoader {
         let t = Instant::now();
         let defined = |n| undefined.as_ref().is_some_and(|u| !u.contains(&n));
         let all = Sheets { document: &sheets, scoped: &scoped, defined: &defined };
+        services.borrow_mut().follow_focus(&document);
         let states = std::mem::take(&mut services.borrow_mut().states);
         let dressed = all.dress(&cx, Some(&states));
         let styles = match styled {
