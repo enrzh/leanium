@@ -13,6 +13,7 @@ use crate::bindings::{wrap, Templates};
 use crate::codecache::{self, CodeCacheStats};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, Activity, IdleState, Pending, Queues};
+use crate::events::EventTarget as Target;
 use crate::ffi::{self, Entered, Slot};
 use crate::frames::{self, FrameId, FrameInit, Frames, Place};
 use crate::host::{DomView, FetchResponse, JsHost, ResponseInfo, ResponseKind};
@@ -43,6 +44,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
         include_str!("prelude_idb.js"),
+        include_str!("prelude_events.js"),
         include_str!("prelude_frames.js"),
         include_str!("prelude_end.js"),
     )
@@ -325,7 +327,7 @@ impl JsRuntime {
 
     /// Runs `f` inside the context, then restores the heap limit if the script
     /// had run into it.
-    fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
+    pub(crate) fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
         self.shared.state.borrow_mut().created = 0;
         let entered = Entered::new(&mut self.isolate);
         if self.shared.multi.get() {
@@ -903,7 +905,7 @@ impl JsRuntime {
     }
 
     /// Fires the `readystatechange` that [`JsRuntime::end_parsing`] owes.
-    fn announce(&mut self) {
+    pub(crate) fn announce(&mut self) {
         if self.shared.unannounced.take() {
             self.mark("domInteractive");
             self.fire(Target::Document, "readystatechange", false, false);
@@ -1011,9 +1013,13 @@ impl JsRuntime {
         })
     }
 
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
     /// Whether an attribute such as `onclick` listens to an event, in a
     /// document in which nothing else can.
-    fn has_handler(&self, target: Target, name: &str) -> bool {
+    pub(crate) fn has_handler(&self, target: Target, name: &str) -> bool {
         if !self.shared.place.allows_scripts() {
             return false;
         }
@@ -1547,6 +1553,11 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.index.reactions.clear();
     state.index.custom.clear();
     state.sheets = Default::default();
+    state.live.clear();
+    shared.pointers.take();
+    if shared.place.is_main() {
+        shared.heap.listened.borrow_mut().clear();
+    }
     shared.caches.borrow_mut().clear();
     *shared.modules.borrow_mut() = Default::default();
     shared.interfaces.borrow_mut().new_context();
@@ -1610,13 +1621,6 @@ impl fmt::Debug for JsRuntime {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Target {
-    Window,
-    Document,
-    Node(NodeId),
-}
-
 /// The state callbacks reach, for a runtime that has just been made.
 pub(crate) fn new_shared(
     config: &JsConfig,
@@ -1662,6 +1666,7 @@ pub(crate) fn shared_parts(
         workers: RefCell::new(Workers::new(config)),
         sockets: RefCell::default(),
         idb: RefCell::default(),
+        pointers: RefCell::default(),
         settle: Cell::new(false),
         inside,
         heap,

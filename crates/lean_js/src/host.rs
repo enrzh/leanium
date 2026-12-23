@@ -9,6 +9,7 @@ use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::databases::Databases;
 use crate::error::JsError;
+use crate::events::{Live, TopLayerKind};
 use crate::frames::{FrameId, FrameInit};
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
@@ -268,9 +269,21 @@ pub struct DomView<'a> {
     pub(crate) log: &'a ChangeLog,
     pub(crate) index: &'a TreeIndex,
     pub(crate) sheets: &'a AdoptedSheets,
+    pub(crate) live: &'a Live,
 }
 
 impl DomView<'_> {
+    /// The elements in the top layer, the last one above all others, see
+    /// [`JsRuntime::top_layer`](crate::JsRuntime::top_layer).
+    pub fn top_layer(&self) -> Vec<(NodeId, TopLayerKind)> {
+        self.live.top()
+    }
+
+    /// The element with the focus.
+    pub fn focused(&self) -> Option<NodeId> {
+        self.live.focused()
+    }
+
     /// Whether an element matches `:defined`: all do but those with the name of
     /// a custom element that has no definition yet. See
     /// [`ShadowChange::Defined`] and [`definitions`](DomView::definitions).
@@ -860,6 +873,20 @@ pub trait JsHost {
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
         let _ = (text, font);
         None
+    }
+
+    /// Another element has the focus, or none. The events for that are still to
+    /// come. Not told if the element was taken out of the document.
+    fn focus_changed(&mut self, view: &DomView, element: Option<NodeId>) {
+        let _ = (view, element);
+    }
+
+    /// A modal dialog or a popover was opened or closed by script or by a
+    /// function of the runtime. These are the elements in the top layer now,
+    /// the last one above all others. Not told if one was taken out of the
+    /// document.
+    fn top_layer_changed(&mut self, view: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let _ = (view, top);
     }
 
     /// The databases (IndexedDB) of the document this host belongs to, asked for

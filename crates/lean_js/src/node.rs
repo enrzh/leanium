@@ -479,6 +479,9 @@ impl State {
         if self.policy.on {
             policy::text_changed(self, parent);
         }
+        if self.has_live() {
+            self.sweep_live();
+        }
     }
 
     /// Frees a detached tree right away if script cannot reach any node of it.

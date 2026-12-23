@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use lean_dom::{Atom, Document, NodeId, QuirksMode};
 
+use crate::events::Live;
 use crate::fastmap::FastSet;
 
 /// Nesting limit for `:not(:is(...))`.
@@ -56,6 +57,7 @@ enum Simple {
     State(State),
     /// `:defined`, with the names of the custom elements at that time.
     Defined(Rc<FastSet<Atom>>),
+    Live(LiveState, Rc<Live>),
     /// Valid, but true of nothing here.
     Never,
 }
@@ -78,6 +80,15 @@ enum State {
     Optional,
     Link,
     PlaceholderShown,
+}
+
+/// What does not show in the document.
+#[derive(Clone, Copy, Debug)]
+enum LiveState {
+    Modal,
+    Popover,
+    Focus,
+    FocusWithin,
 }
 
 #[derive(Debug)]
@@ -107,6 +118,7 @@ struct Parser<'a, 'd> {
     pos: usize,
     doc: &'d mut Document,
     custom: &'d FastSet<Atom>,
+    live: &'d Rc<Live>,
 }
 
 /// Parses a selector list, interning its names in `doc`. `custom` has the names
@@ -116,12 +128,14 @@ pub(crate) fn parse(
     src: &str,
     doc: &mut Document,
     custom: &FastSet<Atom>,
+    live: &Rc<Live>,
 ) -> Result<SelectorList, String> {
     let mut p = Parser {
         src,
         pos: 0,
         doc,
         custom,
+        live,
     };
     match p.list(0) {
         Some(list) if p.pos == src.len() => Ok(list),
@@ -310,9 +324,12 @@ impl Parser<'_, '_> {
             "link" | "any-link" => Simple::State(State::Link),
             "defined" => Simple::Defined(Rc::new(self.custom.clone())),
             "placeholder-shown" => Simple::State(State::PlaceholderShown),
-            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
-            | "target" | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "modal"
-            | "popover-open" | "fullscreen" | "host" | "playing" => Simple::Never,
+            "modal" => Simple::Live(LiveState::Modal, self.live.clone()),
+            "popover-open" => Simple::Live(LiveState::Popover, self.live.clone()),
+            "focus" => Simple::Live(LiveState::Focus, self.live.clone()),
+            "focus-within" => Simple::Live(LiveState::FocusWithin, self.live.clone()),
+            "hover" | "active" | "focus-visible" | "visited" | "target" | "indeterminate"
+            | "invalid" | "user-invalid" | "autofill" | "fullscreen" | "host" | "playing" => Simple::Never,
             _ => return None,
         };
         out.push(simple);
@@ -850,6 +867,12 @@ fn matches_compound(simples: &[Simple], doc: &Document, el: NodeId, scope: NodeI
         Simple::State(state) => state.matches(doc, el),
         Simple::Defined(custom) => is_defined(doc, el, custom),
         Simple::Never => false,
+        Simple::Live(state, live) => match state {
+            LiveState::Modal => live.is_modal(el),
+            LiveState::Popover => live.is_popover(el),
+            LiveState::Focus => live.focused() == Some(el),
+            LiveState::FocusWithin => live.has_focus_within(doc, el),
+        },
     })
 }
 
@@ -914,7 +937,7 @@ mod tests {
 
     fn count(html: &str, selector: &str) -> usize {
         let mut doc = lean_dom::parse_html(html.as_bytes(), None);
-        let list = parse(selector, &mut doc, &FastSet::default()).unwrap();
+        let list = parse(selector, &mut doc, &FastSet::default(), &Rc::default()).unwrap();
         let all = |list: &SelectorList, ids: &dyn Fn(Atom) -> Lookup| {
             let mut found = Vec::new();
             list.search(&doc, doc.root(), ids, |n| {
@@ -1003,7 +1026,7 @@ mod tests {
             ":nth-child(x)",
             "\\",
         ] {
-            assert!(parse(bad, &mut doc, &FastSet::default()).is_err(), "{bad}");
+            assert!(parse(bad, &mut doc, &FastSet::default(), &Rc::default()).is_err(), "{bad}");
         }
     }
 
@@ -1021,6 +1044,7 @@ mod tests {
             "p div div div div div div div div div div",
             &mut doc,
             &FastSet::default(),
+            &Rc::default(),
         )
         .unwrap();
         list.search(&doc, doc.root(), |_| Lookup::Unknown, |_| panic!("a match"));

@@ -966,7 +966,6 @@
     animate() { return finishedAnimation(); },
     getAnimations() { return []; },
     async requestFullscreen() { throw new TypeError('fullscreen is not supported'); },
-    setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },
     requestPointerLock() {},
   });
   reflect.string(Element.prototype, 'slot');
@@ -996,7 +995,6 @@
     return animation;
   };
 
-  let active = null;
   const focusEvents = (target, names, relatedTarget) => {
     for (const name of names) {
       const bubbles = name.startsWith('focus') && name !== 'focus';
@@ -1007,6 +1005,20 @@
     || (/^(input|button|select|textarea)$/.test(e.localName) && !e.disabled)
     || (/^(a|area)$/.test(e.localName) && e.hasAttribute('href'))
     || /^(iframe|summary)$/.test(e.localName);
+  // The element with the focus is known to `events.rs`, as the browser wants to
+  // know too. A listener may move it elsewhere in the middle.
+  const moveFocus = (to) => {
+    const old = native.focused(0);
+    if (old === to) return;
+    native.focused(0, null);
+    if (old !== null) {
+      focusEvents(old, ['blur', 'focusout'], to);
+      if (native.focused(0) !== null || (to !== null && !to.isConnected)) return;
+    }
+    if (to === null) return;
+    native.focused(0, to);
+    focusEvents(to, ['focus', 'focusin'], old);
+  };
   const focusMembers = {
     focus() {
       const root = native.shadowRoot(this, true);
@@ -1015,17 +1027,9 @@
         if (!root.activeElement) [...root.querySelectorAll('*')].find(focusable)?.focus();
         return;
       }
-      if (active === this || !this.isConnected || !focusable(this)) return;
-      const old = active;
-      if (old?.isConnected) old.blur();
-      active = this;
-      focusEvents(this, ['focus', 'focusin'], old);
+      if (this.isConnected && focusable(this)) moveFocus(this);
     },
-    blur() {
-      if (active !== this) return;
-      active = null;
-      focusEvents(this, ['blur', 'focusout'], null);
-    },
+    blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
     get tabIndex() {
       const n = parseInt(this.getAttribute('tabindex'), 10);
@@ -1083,7 +1087,6 @@
     },
     get popover() { return this.getAttribute('popover'); },
     set popover(v) { if (v === null) this.removeAttribute('popover'); else this.setAttribute('popover', v); },
-    showPopover() {}, hidePopover() {}, togglePopover() { return false; },
     get innerText() { return this.textContent; },
     set innerText(text) {
       this.textContent = '';
@@ -1144,6 +1147,8 @@
       static {
         // What goes into a FormData.
         internals.formValue = (i) => i.#value;
+        // For the browser, of those that are in a form.
+        internals.formState = (i) => (definitions.get(i.#element.localName)?.formAssociated ? [i.#flags, i.#message, i.#value] : undefined);
       }
       states = new Set();
       #inForm() {
@@ -1205,7 +1210,8 @@
     setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
     getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     get activeElement() {
-      if (!active?.isConnected) return null;
+      const active = native.focused(0);
+      if (active === null) return null;
       const seen = native.retarget(active, this);
       return seen.getRootNode() === this ? seen : null;
     },
@@ -2187,7 +2193,10 @@
     get fullscreenElement() { return null; },
     get fullscreenEnabled() { return false; },
     get pointerLockElement() { return null; },
-    get activeElement() { return active?.isConnected ? native.retarget(active, document) : this.body; },
+    get activeElement() {
+      const active = native.focused(0);
+      return active === null ? this.body : native.retarget(active, document);
+    },
     get scrollingElement() { return this.documentElement; },
     get dir() { return this.documentElement?.dir ?? ''; },
     set dir(v) { this.documentElement?.setAttribute('dir', v); },

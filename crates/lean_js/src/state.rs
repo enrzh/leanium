@@ -1,7 +1,7 @@
 //! The state shared between the runtime and its V8 callbacks.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -52,6 +52,7 @@ pub(crate) struct Shared {
     pub workers: RefCell<Workers>,
     pub sockets: RefCell<Sockets>,
     pub idb: RefCell<crate::idb::Idb>,
+    pub pointers: RefCell<crate::events::Pointers>,
     /// Whether transactions wait for the end of the microtasks.
     pub settle: Cell<bool>,
     /// Set in the runtime of a worker.
@@ -99,6 +100,9 @@ pub(crate) struct Heap {
     pub buffer_refused: Arc<AtomicBool>,
     /// The heap limit to restore after such a false alarm.
     pub limit_raised: Cell<Option<usize>>,
+    /// The types of events that script has listened to, and whether it could
+    /// prevent something.
+    pub listened: RefCell<HashMap<String, bool>>,
 }
 
 impl Shared {
@@ -176,6 +180,7 @@ pub(crate) struct State {
     pub policy: Policy,
     /// Style sheets that shadow roots have adopted.
     pub sheets: AdoptedSheets,
+    pub live: Rc<crate::events::Live>,
     pub limits: JsLimits,
     /// Nodes made by the running task.
     pub created: usize,
@@ -239,6 +244,8 @@ pub(crate) struct Hooks {
     pub provide: Option<v8::Global<v8::Function>>,
     /// `()`: what documents of one origin share, see `prelude_frames.js`.
     pub kin: Option<v8::Global<v8::Function>>,
+    /// `(call, ...)`: what the browser wants, see `events.rs`.
+    pub host: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -273,6 +280,7 @@ impl Hooks {
             timing: function(17),
             provide: function(18),
             kin: function(19),
+            host: function(20),
         }
     }
 }
@@ -313,6 +321,7 @@ impl State {
             sheets: AdoptedSheets::default(),
             policy: Policy::default(),
             limits: JsLimits::default(),
+            live: Rc::default(),
             created: 0,
             source_bytes: 0,
             scratch: Vec::new(),
@@ -368,6 +377,7 @@ impl State {
             document: &self.doc,
             index: &self.index,
             sheets: &self.sheets,
+            live: &self.live,
             version: self.version,
             log: &self.log,
         }
@@ -489,11 +499,12 @@ impl SelectorCache {
         src: &str,
         doc: &mut Document,
         custom: &FastSet<Atom>,
+        live: &Rc<crate::events::Live>,
     ) -> Result<Rc<SelectorList>, String> {
         if let Some(hit) = self.0.get(src) {
             return Ok(hit.clone());
         }
-        let list = Rc::new(crate::selector::parse(src, doc, custom)?);
+        let list = Rc::new(crate::selector::parse(src, doc, custom, live)?);
         if self.0.len() >= 256 {
             self.0.clear();
         }

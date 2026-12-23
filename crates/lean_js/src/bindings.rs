@@ -511,6 +511,7 @@ impl Templates {
         crate::canvas::natives_into(s, natives);
         crate::frames::natives_into(s, natives);
         crate::idb::natives_into(s, natives);
+        crate::events::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -1804,9 +1805,10 @@ fn with_selector<R>(
             doc,
             selectors,
             index,
+            live,
             ..
         } = state;
-        with_str(scope, source, |s| selectors.get(s, doc, &index.custom))
+        with_str(scope, source, |s| selectors.get(s, doc, &index.custom, live))
             .map(|list| f(state, &list))
     };
     match result {

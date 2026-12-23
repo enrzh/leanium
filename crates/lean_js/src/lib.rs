@@ -33,6 +33,14 @@
 //! the runtime for one of them. Windows of other origins are proxies that show
 //! what the HTML standard lists and nothing else.
 //!
+//! # Input
+//!
+//! [`JsRuntime::pointer`] takes the steps of a pointer and fires what follows
+//! from each, [`JsRuntime::focus`] moves the focus, and
+//! [`JsRuntime::dispatch`] fires any other [`TrustedEvent`] with its fields.
+//! What the browser does by itself afterwards, such as following a link, is up
+//! to the embedder.
+//!
 //! # Databases
 //!
 //! IndexedDB keeps what script stores in a [`Databases`], which an embedder
@@ -53,6 +61,7 @@ mod crypto;
 mod databases;
 mod error;
 mod event_loop;
+mod events;
 mod fastmap;
 mod ffi;
 mod frames;
@@ -94,6 +103,11 @@ pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use databases::{DatabaseBackend, DatabaseStore, Databases, StoreChange, StoreError};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
+pub use events::{
+    EventData, EventOutcome, EventTarget, FormEntry, FormState, FormValue, KeyFields, Listening,
+    Modifiers, MouseFields, PointerAction, PointerFields, PointerInput, PointerKind,
+    PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
+};
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,

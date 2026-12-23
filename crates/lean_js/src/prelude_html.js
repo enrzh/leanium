@@ -462,17 +462,7 @@
     HTMLDetailsElement(p) { bool(p, 'open'); string(p, 'name'); },
     HTMLDialogElement(p) {
       bool(p, 'open');
-      string(p, 'returnValue');
-      define(p, {
-        show() { this.open = true; },
-        showModal() { this.open = true; },
-        close(value) {
-          if (!this.open) return;
-          if (value !== undefined) this.returnValue = value;
-          this.open = false;
-          later(() => dispatch(this, new Event('close'), true));
-        },
-      });
+      define(p, dialogMembers);
     },
     HTMLTableElement(p) {
       define(p, {

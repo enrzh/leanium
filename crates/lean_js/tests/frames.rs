@@ -801,3 +801,44 @@ fn frames_come_and_go_while_script_runs() {
     js.collect_garbage();
     assert_eq!(js.memory_usage().contexts, 1);
 }
+
+#[test]
+fn input_for_a_frame() {
+    use lean_js::{EventData, Listening, MouseFields, PointerFields, TopLayerKind, TrustedEvent};
+    let (mut js, id, _) = framed(HOME, "<input id=i><dialog id=d>x</dialog><input id=k>");
+    check_inside(&mut js, id, &[("var log = []; addEventListener('click', (e) => { log.push(e.clientX, e.target.id, e.view === window, e instanceof PointerEvent); e.preventDefault(); }); i.addEventListener('focus', (e) => log.push(e.relatedTarget)); 1", "1")]);
+    // The wheel is for all frames, so the page is asked for all of them.
+    assert_eq!(js.listening("click"), Listening::Active);
+    let mouse = MouseFields {
+        client: (5.0, 6.0),
+        ..MouseFields::default()
+    };
+    let click = TrustedEvent::new("click", EventData::Pointer(mouse, PointerFields::default()));
+    let (input, dialog) = js
+        .in_frame(id, |js| {
+            let input = elements(js, "input")[0];
+            assert!(js.dispatch(input.into(), &click).default_prevented);
+            assert!(js.focus(Some(input)));
+            (input, elements(js, "dialog")[0])
+        })
+        .unwrap();
+    check_inside(&mut js, id, &[("log.join()", "5,i,true,true,"), ("document.activeElement === i", "true")]);
+    assert_eq!(js.focused(), None);
+    // The page reaches into the frame; both keep what is theirs.
+    check(
+        &mut js,
+        &[
+            ("inner.document.activeElement.id", "i"),
+            ("inner.k.focus(); inner.document.activeElement.id", "k"),
+            ("document.activeElement === document.body", "true"),
+            ("inner.d.showModal(); inner.d.matches(':modal')", "true"),
+            ("document.querySelector(':modal')", "null"),
+        ],
+    );
+    assert_eq!(js.top_layer(), []);
+    js.in_frame(id, |js| {
+        assert_ne!(js.focused(), Some(input));
+        assert_eq!(js.top_layer(), [(dialog, TopLayerKind::Modal)]);
+    })
+    .unwrap();
+}

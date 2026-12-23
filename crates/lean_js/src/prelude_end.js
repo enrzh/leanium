@@ -148,6 +148,7 @@
   };
   const configure = () => {
     hideSharedMemory();
+    heard = create(null);
     [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin] = native.environment();
     href = startUrl;
     splitUrl();
@@ -198,6 +199,7 @@
     recorded,
     the,
     kin,
+    (call, ...args) => onHost[call](...args),
   );
-  if (startUrl !== 'about:blank') finish();
+  if (startUrl !== 'about:snapshot') finish();
 })

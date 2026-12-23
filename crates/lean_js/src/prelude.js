@@ -2,10 +2,11 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of ten parts that runtime.rs joins into one function:
+// This is the first of eleven parts that runtime.rs joins into one function:
 // prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
 // tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
-// (messages, workers), prelude_canvas.js, prelude_frames.js and prelude_end.js. Classes that not every page uses sit
+// (messages, workers), prelude_canvas.js, prelude_idb.js, prelude_events.js,
+// prelude_frames.js and prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
   'use strict';
@@ -199,6 +200,19 @@
   });
   expose('Event', Event);
   expose('CustomEvent', CustomEvent);
+  // Methods of some of them.
+  const modifierState = {
+    getModifierState(key) {
+      return { Control: this.ctrlKey, Shift: this.shiftKey, Alt: this.altKey, Meta: this.metaKey }[key] === true;
+    },
+  };
+  const eventMembers = {
+    __proto__: null,
+    MouseEvent: modifierState,
+    KeyboardEvent: modifierState,
+    PointerEvent: { getCoalescedEvents() { return []; }, getPredictedEvents() { return []; } },
+    InputEvent: { getTargetRanges() { return []; } },
+  };
   // Name -> parent and fields.
   let eventTable;
   const makeEventTable = () => {
@@ -223,7 +237,7 @@
       DragEvent: ['MouseEvent', { dataTransfer: null }],
       KeyboardEvent: ['UIEvent', key],
       FocusEvent: ['UIEvent', { relatedTarget: null }],
-      InputEvent: ['UIEvent', { data: null, inputType: '', isComposing: false }],
+      InputEvent: ['UIEvent', { data: null, inputType: '', isComposing: false, dataTransfer: null }],
       CompositionEvent: ['UIEvent', { data: '' }],
       TouchEvent: ['UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
       AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
@@ -239,6 +253,7 @@
       StorageEvent: ['Event', { key: null, oldValue: null, newValue: null, url: '', storageArea: null }],
       SubmitEvent: ['Event', { submitter: null }],
       FormDataEvent: ['Event', { formData: null }],
+      CommandEvent: ['Event', { command: '', source: null }],
       ToggleEvent: ['Event', { oldState: '', newState: '' }],
       IDBVersionChangeEvent: ['Event', { oldVersion: 0, newVersion: null }],
       CloseEvent: ['Event', { wasClean: false, code: 0, reason: '' }],
@@ -252,9 +267,13 @@
     + 'InputEvent CompositionEvent TouchEvent AnimationEvent TransitionEvent ClipboardEvent '
     + 'ProgressEvent MessageEvent ErrorEvent PromiseRejectionEvent PopStateEvent '
     + 'HashChangeEvent PageTransitionEvent StorageEvent SubmitEvent FormDataEvent ToggleEvent '
-    + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent IDBVersionChangeEvent', (name) => {
+    + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent IDBVersionChangeEvent CommandEvent', (name) => {
     const [parent, fields] = (eventTable ??= makeEventTable())[name];
-    return eventClass(name, the(parent), fields);
+    const cls = eventClass(name, the(parent), fields);
+    if (eventMembers[name] !== undefined) define(cls.prototype, eventMembers[name]);
+    if (name === 'WheelEvent') constants(cls, 'DOM_DELTA_PIXEL DOM_DELTA_LINE DOM_DELTA_PAGE');
+    if (name === 'KeyboardEvent') constants(cls, 'DOM_KEY_LOCATION_STANDARD DOM_KEY_LOCATION_LEFT DOM_KEY_LOCATION_RIGHT DOM_KEY_LOCATION_NUMPAD');
+    return cls;
   });
 
   // Listener lists, by target and type. Entries live exactly as long as their
@@ -270,6 +289,18 @@
     + 'beforeunload hashchange languagechange message messageerror offline online pagehide '
     + 'pageshow popstate rejectionhandled storage unhandledrejection unload').split(' '));
 
+  // The types that someone listens to, for the browser: 1 if none of them can
+  // prevent anything, else 2.
+  let heard = create(null);
+  const hear = (type, passive) => {
+    heard[type] = passive ? 1 : 2;
+    native.listened(0, type, !passive);
+  };
+  // Listeners for these are passive at the root unless they say otherwise.
+  const passiveTypes = { __proto__: null, wheel: true, mousewheel: true, touchstart: true, touchmove: true };
+  const isRoot = (target) => target === window || target === document || target === document.body
+    || target === document.documentElement;
+
   const handlerOf = (target, type) => handlers.get(target)?.[type];
   const setHandler = (target, type, value, source) => {
     let all = handlers.get(target);
@@ -282,7 +313,9 @@
       if (h.entry !== null) unlisten(target, type, h.entry);
       h.entry = null;
     } else if (h.entry === null) {
-      h.entry = { callback: h, handler: true, capture: false, once: false, passive: false, removed: false };
+      const passive = passiveTypes[type] === true && isRoot(target);
+      if (!(heard[type] >= (passive ? 1 : 2))) hear(type, passive);
+      h.entry = { callback: h, handler: true, capture: false, once: false, passive, removed: false };
       let lists = registry.get(target);
       if (lists === undefined) registry.set(target, (lists = create(null)));
       lists[type] = [...lists[type] ?? [], h.entry];
@@ -443,7 +476,9 @@
       if (lists === undefined) registry.set(target, (lists = create(null)));
       const list = lists[type] ?? [];
       for (const l of list) if (l.callback === callback && l.capture === capture) return;
-      const l = { callback, capture, once: !!o.once, passive: !!o.passive, removed: false };
+      const passive = o.passive === undefined ? passiveTypes[type] === true && isRoot(target) : !!o.passive;
+      if (!(heard[type] >= (passive ? 1 : 2))) hear(type, passive);
+      const l = { callback, capture, once: !!o.once, passive, removed: false };
       lists[type] = [...list, l];
       if (signal) {
         signal.addEventListener('abort', () => l.removed || unlisten(target, type, l), { once: true });
@@ -469,7 +504,7 @@
 
   // `on*` properties. One accessor pair per event, shared by all targets.
   const handlerNames = ('abort animationcancel animationend animationiteration animationstart '
-    + 'auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
+    + 'auxclick command beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
     + 'contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
     + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
     + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '

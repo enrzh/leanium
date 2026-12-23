@@ -224,7 +224,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
         &crate::JsConfig::default(),
         Box::new(crate::ConsoleHost),
         lean_dom::Document::new(),
-        "about:blank",
+        "about:snapshot",
         Rc::new(Heap {
             buffer_refused: refused,
             ..Heap::default()
@@ -280,6 +280,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
                 &hooks.timing,
                 &hooks.provide,
                 &hooks.kin,
+                &hooks.host,
             ]
             .iter()
             .map(|h| match h {

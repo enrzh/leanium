@@ -227,7 +227,7 @@ fn expand(r: Rect, by: &[Margin; 4]) -> Rect {
     ]
 }
 
-fn parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+pub(crate) fn parent(doc: &Document, node: NodeId) -> Option<NodeId> {
     doc.parent(node).or_else(|| doc.shadow_host(node))
 }
 

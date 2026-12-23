@@ -1,0 +1,1298 @@
+//! What the browser around a page tells it, and asks about it: typed events of
+//! the user, the pointer with its captures, the focus, the top layer with
+//! dialogs and popovers, and what custom elements add to a form.
+//!
+//! The interfaces are in `prelude_events.js`; one hook, `host`, takes all calls
+//! from here.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use lean_dom::{Document, NodeId};
+
+use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
+use crate::event_loop;
+use crate::ffi;
+use crate::layout::parent;
+use crate::mutation::ShadowChange;
+use crate::runtime::JsRuntime;
+use crate::state::State;
+use crate::strings::{js_str, to_text};
+
+// ----- what an event says -----
+
+/// Whom an event is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventTarget {
+    /// The window.
+    Window,
+    /// The document.
+    Document,
+    /// A node; the event goes along its ancestors, also out of shadow trees.
+    Node(NodeId),
+}
+
+impl From<NodeId> for EventTarget {
+    fn from(node: NodeId) -> EventTarget {
+        EventTarget::Node(node)
+    }
+}
+
+/// The keys held during an event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    /// Control.
+    pub ctrl: bool,
+    /// Shift.
+    pub shift: bool,
+    /// Alt, or Option.
+    pub alt: bool,
+    /// Command, or the Windows key.
+    pub meta: bool,
+}
+
+/// The fields of a `MouseEvent`. `pageX`, `offsetX` and `which` follow from
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MouseFields {
+    /// `clientX` and `clientY`, in CSS pixels from the corner of the viewport.
+    pub client: (f64, f64),
+    /// `screenX` and `screenY`.
+    pub screen: (f64, f64),
+    /// `movementX` and `movementY`.
+    pub movement: (f64, f64),
+    /// The button that changed: 0 is the main one, 1 the middle one, 2 the
+    /// secondary one.
+    pub button: i16,
+    /// The buttons that are down, as bits: 1, 2 for the secondary one, 4.
+    pub buttons: u16,
+    /// Which click in a row this is.
+    pub detail: u32,
+    /// Keys.
+    pub modifiers: Modifiers,
+}
+
+/// What points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerKind {
+    /// A mouse or a trackpad.
+    #[default]
+    Mouse,
+    /// A pen.
+    Pen,
+    /// A finger. No mouse events follow from it.
+    Touch,
+}
+
+/// What a `PointerEvent` has on top of a `MouseEvent`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerFields {
+    /// `pointerId`. That of the mouse is 1 in other browsers.
+    pub id: i32,
+    /// `pointerType`.
+    pub kind: PointerKind,
+    /// `isPrimary`: whether it is the only or first one of its kind.
+    pub primary: bool,
+    /// Width and height of the contact.
+    pub size: (f64, f64),
+    /// `pressure`, from 0 to 1.
+    pub pressure: f64,
+    /// `tiltX` and `tiltY`, in degrees.
+    pub tilt: (i32, i32),
+}
+
+impl Default for PointerFields {
+    fn default() -> Self {
+        PointerFields {
+            id: 1,
+            kind: PointerKind::Mouse,
+            primary: true,
+            size: (1.0, 1.0),
+            pressure: 0.0,
+            tilt: (0, 0),
+        }
+    }
+}
+
+/// The fields of a `KeyboardEvent`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyFields {
+    /// `key`: `a`, `Enter`.
+    pub key: String,
+    /// `code`: `KeyA`.
+    pub code: String,
+    /// `location`: 1 for the left one of two, 2 for the right one, 3 for the
+    /// number pad.
+    pub location: u32,
+    /// Whether the key is held.
+    pub repeat: bool,
+    /// Whether an input method is at work.
+    pub is_composing: bool,
+    /// `keyCode`.
+    pub key_code: u32,
+    /// `charCode`, for `keypress`.
+    pub char_code: u32,
+    /// Keys.
+    pub modifiers: Modifiers,
+}
+
+/// What script may do with the content of a [`Transfer`] during an event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferAccess {
+    /// See the types only, as in `dragenter`, `dragover`, `dragleave` and
+    /// `dragend`.
+    #[default]
+    Types,
+    /// Read it, as in `drop` and `paste`.
+    Read,
+    /// Change it, as in `dragstart`, `copy` and `cut`.
+    Write,
+}
+
+/// The content of a `DataTransfer`: what is dragged or in the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    /// Types and texts.
+    pub items: Vec<(String, String)>,
+    /// `effectAllowed`.
+    pub effect_allowed: String,
+    /// `dropEffect`: what script chose in `dragover`.
+    pub drop_effect: String,
+}
+
+impl Default for Transfer {
+    fn default() -> Self {
+        Transfer {
+            items: Vec::new(),
+            effect_allowed: "uninitialized".to_owned(),
+            drop_effect: "none".to_owned(),
+        }
+    }
+}
+
+/// The interface of an event, with its fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum EventData {
+    /// `Event`
+    #[default]
+    Plain,
+    /// `MouseEvent`
+    Mouse(MouseFields),
+    /// `PointerEvent`, such as `click`. For the way of a pointer over the page,
+    /// use [`JsRuntime::pointer`].
+    Pointer(MouseFields, PointerFields),
+    /// `WheelEvent`
+    Wheel {
+        /// Where, and which keys.
+        mouse: MouseFields,
+        /// `deltaX`, `deltaY`, `deltaZ`.
+        delta: (f64, f64, f64),
+        /// `deltaMode`: 0 for pixels, 1 for lines, 2 for pages.
+        mode: u8,
+    },
+    /// `DragEvent`
+    Drag(MouseFields, Transfer, TransferAccess),
+    /// `KeyboardEvent`
+    Key(KeyFields),
+    /// `FocusEvent`. [`JsRuntime::focus`] fires all four when it moves.
+    Focus,
+    /// `InputEvent`, for `beforeinput` and `input`.
+    Input {
+        /// `inputType`: `insertText`, `deleteContentBackward`.
+        input_type: String,
+        /// `data`: the new text.
+        data: Option<String>,
+        /// Whether an input method is at work.
+        is_composing: bool,
+    },
+    /// `CompositionEvent`
+    Composition {
+        /// `data`: the text so far.
+        data: String,
+    },
+    /// `ClipboardEvent`
+    Clipboard(Transfer, TransferAccess),
+    /// `ToggleEvent`, as for `<details>`.
+    Toggle {
+        /// `oldState`: `open` or `closed`.
+        old_state: String,
+        /// `newState`
+        new_state: String,
+    },
+}
+
+/// A trusted event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustedEvent {
+    /// The type: `click`.
+    pub name: String,
+    /// The interface.
+    pub data: EventData,
+    /// `relatedTarget`. Script sees it as far as it may look into shadow trees,
+    /// and nothing happens where it would be the target too.
+    pub related: Option<NodeId>,
+    /// Whether it bubbles.
+    pub bubbles: bool,
+    /// Whether script can prevent what follows.
+    pub cancelable: bool,
+    /// Whether it leaves shadow trees.
+    pub composed: bool,
+}
+
+impl TrustedEvent {
+    /// An event that bubbles, can be prevented and leaves shadow trees as the
+    /// standards say for its type; for one they do not know, it does all of
+    /// that.
+    pub fn new(name: &str, data: EventData) -> TrustedEvent {
+        let enters = matches!(
+            name,
+            "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave"
+        );
+        let own = matches!(
+            name,
+            "load"
+                | "error"
+                | "toggle"
+                | "beforetoggle"
+                | "close"
+                | "cancel"
+                | "resize"
+                | "invalid"
+        );
+        let bubbles = !enters && !own && !matches!(name, "focus" | "blur");
+        let fixed = matches!(
+            name,
+            "focus"
+                | "blur"
+                | "focusin"
+                | "focusout"
+                | "input"
+                | "change"
+                | "select"
+                | "selectionchange"
+                | "compositionupdate"
+                | "compositionend"
+                | "pointercancel"
+                | "gotpointercapture"
+                | "lostpointercapture"
+                | "dragleave"
+                | "dragend"
+                | "scroll"
+                | "scrollend"
+                | "load"
+                | "error"
+                | "close"
+                | "toggle"
+                | "resize"
+        );
+        let inside = matches!(
+            name,
+            "change" | "select" | "reset" | "submit" | "scroll" | "scrollend"
+        );
+        TrustedEvent {
+            name: name.to_owned(),
+            data,
+            related: None,
+            bubbles,
+            cancelable: !enters && !fixed,
+            composed: !enters && !own && !inside,
+        }
+    }
+
+    /// The same with a `relatedTarget`.
+    pub fn related(mut self, node: Option<NodeId>) -> TrustedEvent {
+        self.related = node;
+        self
+    }
+}
+
+/// What came of an event.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventOutcome {
+    /// Whether script has called `preventDefault()`.
+    pub default_prevented: bool,
+    /// The `DataTransfer` of a [`EventData::Drag`] or [`EventData::Clipboard`],
+    /// as script left it.
+    pub transfer: Option<Transfer>,
+}
+
+/// Whether a page listens to a type of event, see [`JsRuntime::listening`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Listening {
+    /// Nobody does.
+    No,
+    /// Someone does, but cannot prevent anything: scrolling need not wait.
+    Passive,
+    /// Someone may prevent what follows.
+    Active,
+}
+
+// ----- the pointer -----
+
+/// What a pointer does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerAction {
+    /// It moves, or what is under it does.
+    Move,
+    /// A button goes down, or a finger touches the page.
+    Down,
+    /// A button goes up, or the finger leaves the page.
+    Up,
+    /// The browser takes over, as for scrolling with a finger.
+    Cancel,
+    /// It leaves the viewport.
+    Leave,
+}
+
+/// A step of a pointer, see [`JsRuntime::pointer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerInput {
+    /// What it does.
+    pub action: PointerAction,
+    /// The element under it, wherever its events go.
+    pub target: Option<NodeId>,
+    /// Where, and which buttons.
+    pub mouse: MouseFields,
+    /// Which pointer.
+    pub pointer: PointerFields,
+}
+
+/// What came of a [`PointerInput`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerOutcome {
+    /// Whether script prevented what follows from the button, such as moving
+    /// the focus or selecting text.
+    pub default_prevented: bool,
+    /// Where the events went: to the element under the pointer or the one that
+    /// has captured it.
+    pub target: Option<NodeId>,
+    /// After [`PointerAction::Up`]: the element to click. The host dispatches
+    /// `click`, `auxclick` or `contextmenu`, as it knows what is one.
+    pub click: Option<NodeId>,
+    /// The element that has captured the pointer.
+    pub capture: Option<NodeId>,
+}
+
+#[derive(Default)]
+struct Pointer {
+    over: Option<NodeId>,
+    /// Where each button went down.
+    down: [Option<NodeId>; 5],
+    capture: Option<NodeId>,
+    /// What script wants to become the one.
+    pending: Option<NodeId>,
+    pressed: bool,
+    /// `pointerdown` was prevented, so mouse events are not sent.
+    silent: bool,
+}
+
+/// The pointers of a page, by number.
+#[derive(Default)]
+pub(crate) struct Pointers(HashMap<i32, Pointer>);
+
+// ----- what selectors and the host see -----
+
+/// How an element is in the top layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TopLayerKind {
+    /// A `<dialog>` that blocks the rest of the page: `:modal`.
+    Modal = 1,
+    /// A popover that a click elsewhere closes: `:popover-open`.
+    AutoPopover = 2,
+    /// One that only script closes.
+    ManualPopover = 3,
+}
+
+/// What changes without the document.
+#[derive(Debug, Default)]
+pub(crate) struct Live {
+    top: RefCell<Vec<(NodeId, TopLayerKind)>>,
+    focused: Cell<Option<NodeId>>,
+}
+
+impl Live {
+    pub fn top(&self) -> Vec<(NodeId, TopLayerKind)> {
+        self.top.borrow().clone()
+    }
+
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused.get()
+    }
+
+    pub fn is_modal(&self, element: NodeId) -> bool {
+        let top = self.top.borrow();
+        top.iter()
+            .any(|&(n, kind)| n == element && kind == TopLayerKind::Modal)
+    }
+
+    pub fn is_popover(&self, element: NodeId) -> bool {
+        let top = self.top.borrow();
+        top.iter()
+            .any(|&(n, kind)| n == element && kind != TopLayerKind::Modal)
+    }
+
+    pub fn has_focus_within(&self, doc: &Document, element: NodeId) -> bool {
+        std::iter::successors(self.focused.get(), |&n| parent(doc, n)).any(|n| n == element)
+    }
+
+    pub fn clear(&self) {
+        self.top.borrow_mut().clear();
+        self.focused.set(None);
+    }
+}
+
+impl State {
+    /// Something was taken out of the document, and with it perhaps elements of
+    /// the top layer or the one with the focus.
+    pub fn sweep_live(&mut self) {
+        let live = self.live.clone();
+        let root = self.doc.root();
+        let doc = &self.doc;
+        let is_gone = |n: NodeId| doc.composed_root_node(n) != root;
+        if live.focused.get().is_some_and(is_gone) {
+            live.focused.set(None);
+        }
+        let gone: Vec<_> = live.top().into_iter().filter(|e| is_gone(e.0)).collect();
+        for (element, _) in gone {
+            self.set_top(element, None);
+        }
+    }
+
+    /// Whether [`State::sweep_live`] has anything to look for.
+    #[inline]
+    pub fn has_live(&self) -> bool {
+        self.live.focused.get().is_some() || !self.live.top.borrow().is_empty()
+    }
+
+    fn set_top(&mut self, element: NodeId, kind: Option<TopLayerKind>) {
+        {
+            let top = &mut *self.live.top.borrow_mut();
+            top.retain(|&(n, _)| n != element);
+            top.extend(kind.map(|kind| (element, kind)));
+        }
+        let open = kind.is_some();
+        self.record_shadow(ShadowChange::TopLayer { element, open });
+    }
+}
+
+// ----- forms -----
+
+/// What a form-associated custom element adds to its form, see
+/// [`JsRuntime::form_state`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormState {
+    /// What it submits. A text without a name goes under that of the element,
+    /// and not at all if it has none.
+    pub entries: Vec<FormEntry>,
+    /// Whether nothing is wrong with it.
+    pub valid: bool,
+    /// What is, for the user.
+    pub message: String,
+}
+
+/// An entry of a [`FormState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormEntry {
+    /// The name; `None` for that of the element.
+    pub name: Option<String>,
+    /// The value.
+    pub value: FormValue,
+}
+
+/// The value of a [`FormEntry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormValue {
+    /// A text.
+    Text(String),
+    /// A file.
+    File {
+        /// Its name.
+        name: String,
+        /// Its type, may be empty.
+        mime: String,
+        /// What is in it.
+        bytes: Vec<u8>,
+    },
+}
+
+// ----- calls of the prelude -----
+
+enum Arg<'a> {
+    Nothing,
+    Window,
+    Node(NodeId),
+    Text(&'a str),
+    Number(f64),
+    Flag(bool),
+    List(Vec<Arg<'a>>),
+}
+
+impl Arg<'_> {
+    fn node(node: Option<NodeId>) -> Self {
+        node.map_or(Arg::Nothing, Arg::Node)
+    }
+
+    fn make<'s>(&self, scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+        match self {
+            Arg::Nothing => v8::null(scope).into(),
+            Arg::Window => {
+                let context = scope.get_current_context();
+                context.global(scope).into()
+            }
+            Arg::Node(node) => {
+                let state = &mut *ffi::shared(scope).state.borrow_mut();
+                match wrap(scope, state, *node) {
+                    Some(object) => object.into(),
+                    None => v8::null(scope).into(),
+                }
+            }
+            Arg::Text(s) => js_str(scope, s).into(),
+            Arg::Number(n) => v8::Number::new(scope, *n).into(),
+            Arg::Flag(b) => v8::Boolean::new(scope, *b).into(),
+            Arg::List(list) => {
+                let list: Vec<_> = list.iter().map(|a| a.make(scope)).collect();
+                v8::Array::new_with_elements(scope, &list).into()
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Answer {
+    Nothing,
+    Flag(bool),
+    Text(String),
+    Bytes(Vec<u8>),
+    List(Vec<Answer>),
+}
+
+impl Answer {
+    /// The prelude makes no lists in lists.
+    fn read(scope: &mut v8::PinScope, value: v8::Local<v8::Value>, lists: bool) -> Answer {
+        if value.is_boolean() {
+            Answer::Flag(value.is_true())
+        } else if value.is_string() {
+            Answer::Text(value.to_rust_string_lossy(scope))
+        } else if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+            let mut bytes = vec![0; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            Answer::Bytes(bytes)
+        } else if let Some(list) = v8::Local::<v8::Array>::try_from(value)
+            .ok()
+            .filter(|_| lists)
+        {
+            let mut out = Vec::new();
+            for i in 0..list.length() {
+                let Some(item) = list.get_index(scope, i) else {
+                    break;
+                };
+                out.push(Answer::read(scope, item, false));
+            }
+            Answer::List(out)
+        } else {
+            Answer::Nothing
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Answer::Text(s) => s,
+            _ => String::new(),
+        }
+    }
+
+    fn is_true(&self) -> bool {
+        matches!(self, Answer::Flag(true))
+    }
+}
+
+/// The functions in `onHost` of `prelude_events.js`.
+#[derive(Clone, Copy)]
+enum Call {
+    Event = 0,
+    Focus = 1,
+    FormState = 2,
+    CloseRequest = 3,
+    LightDismiss = 4,
+    Activate = 5,
+}
+
+fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
+    let numbers = [
+        m.client.0,
+        m.client.1,
+        m.screen.0,
+        m.screen.1,
+        m.movement.0,
+        m.movement.1,
+        f64::from(m.button),
+        f64::from(m.buttons),
+        f64::from(m.detail),
+    ];
+    out.extend(numbers.map(Arg::Number));
+    modifier_args(m.modifiers, out);
+}
+
+fn modifier_args(m: Modifiers, out: &mut Vec<Arg>) {
+    out.extend([m.ctrl, m.shift, m.alt, m.meta].map(Arg::Flag));
+}
+
+fn transfer_args<'a>(t: &'a Transfer, access: TransferAccess, out: &mut Vec<Arg<'a>>) {
+    let mut list = vec![
+        Arg::Number(f64::from(access as u8)),
+        Arg::Text(&t.effect_allowed),
+        Arg::Text(&t.drop_effect),
+    ];
+    for (kind, text) in &t.items {
+        list.extend([Arg::Text(kind), Arg::Text(text)]);
+    }
+    out.push(Arg::List(list));
+}
+
+impl EventData {
+    /// The number of the interface in `eventKinds` of the prelude, and its
+    /// fields in the order there.
+    fn args(&self) -> (u8, Vec<Arg<'_>>) {
+        let mut out = Vec::new();
+        let kind = match self {
+            EventData::Plain => 0,
+            EventData::Mouse(m) => {
+                mouse_args(m, &mut out);
+                1
+            }
+            EventData::Pointer(m, p) => {
+                mouse_args(m, &mut out);
+                let kind = match p.kind {
+                    PointerKind::Mouse => "mouse",
+                    PointerKind::Pen => "pen",
+                    PointerKind::Touch => "touch",
+                };
+                out.extend([
+                    Arg::Number(p.id.into()),
+                    Arg::Text(kind),
+                    Arg::Flag(p.primary),
+                    Arg::Number(p.size.0),
+                    Arg::Number(p.size.1),
+                    Arg::Number(p.pressure),
+                    Arg::Number(p.tilt.0.into()),
+                    Arg::Number(p.tilt.1.into()),
+                ]);
+                2
+            }
+            EventData::Wheel { mouse, delta, mode } => {
+                mouse_args(mouse, &mut out);
+                let numbers = [delta.0, delta.1, delta.2, f64::from(*mode)];
+                out.extend(numbers.map(Arg::Number));
+                3
+            }
+            EventData::Drag(m, transfer, access) => {
+                mouse_args(m, &mut out);
+                transfer_args(transfer, *access, &mut out);
+                4
+            }
+            EventData::Key(k) => {
+                modifier_args(k.modifiers, &mut out);
+                out.extend([
+                    Arg::Text(&k.key),
+                    Arg::Text(&k.code),
+                    Arg::Number(k.location.into()),
+                    Arg::Flag(k.repeat),
+                    Arg::Flag(k.is_composing),
+                    Arg::Number(k.key_code.into()),
+                    Arg::Number(k.char_code.into()),
+                ]);
+                5
+            }
+            EventData::Focus => 6,
+            EventData::Input {
+                input_type,
+                data,
+                is_composing,
+            } => {
+                out.push(Arg::Text(input_type));
+                out.push(data.as_deref().map_or(Arg::Nothing, Arg::Text));
+                out.push(Arg::Flag(*is_composing));
+                7
+            }
+            EventData::Composition { data } => {
+                out.push(Arg::Text(data));
+                8
+            }
+            EventData::Clipboard(transfer, access) => {
+                transfer_args(transfer, *access, &mut out);
+                9
+            }
+            EventData::Toggle {
+                old_state,
+                new_state,
+            } => {
+                out.extend([Arg::Text(old_state), Arg::Text(new_state)]);
+                10
+            }
+        };
+        (kind, out)
+    }
+
+    fn transfer(&self) -> Option<&Transfer> {
+        match self {
+            EventData::Drag(_, t, _) | EventData::Clipboard(t, _) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+impl JsRuntime {
+    fn call_host(&mut self, call: Call, args: &[Arg]) -> Answer {
+        self.with_scope(|scope| {
+            crate::html::complete(scope);
+            let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
+            let Some(hook) = hook else {
+                return Answer::Nothing;
+            };
+            let mut list = vec![v8::Integer::new(scope, call as i32).into()];
+            list.extend(args.iter().map(|a| a.make(scope)));
+            let answer = {
+                v8::tc_scope!(let tc, scope);
+                let hook = v8::Local::new(tc, &hook);
+                let this = v8::undefined(tc).into();
+                match hook.call(tc, this, &list) {
+                    Some(value) => Answer::read(tc, value, true),
+                    None => {
+                        let thrown = event_loop::caught(tc);
+                        event_loop::report(tc, thrown);
+                        Answer::Nothing
+                    }
+                }
+            };
+            event_loop::checkpoint(scope);
+            answer
+        })
+    }
+
+    /// Whether script anywhere on the page has asked for events of a type with
+    /// `addEventListener` or a property such as `onwheel`. Attributes with a
+    /// handler do not count, nor does it matter if the listener is gone again.
+    pub fn listening(&self, name: &str) -> Listening {
+        match self.shared().heap.listened.borrow().get(name) {
+            None => Listening::No,
+            Some(false) => Listening::Passive,
+            Some(true) => Listening::Active,
+        }
+    }
+
+    fn is_heard(&self, target: EventTarget, name: &str) -> bool {
+        self.listening(name) != Listening::No || self.has_handler(target, name)
+    }
+
+    /// Dispatches a trusted event, then runs microtasks. Costs next to nothing if nobody
+    /// listens. What the browser does by itself afterwards is up to the host.
+    pub fn dispatch(&mut self, target: EventTarget, event: &TrustedEvent) -> EventOutcome {
+        self.announce();
+        let transfer = event.data.transfer();
+        if !self.is_heard(target, &event.name) {
+            return EventOutcome {
+                default_prevented: false,
+                transfer: transfer.cloned(),
+            };
+        }
+        let (kind, fields) = event.data.args();
+        let target = match target {
+            EventTarget::Window => Arg::Window,
+            EventTarget::Document => Arg::Node(self.with_document(Document::root)),
+            EventTarget::Node(node) => Arg::Node(node),
+        };
+        let args = [
+            target,
+            Arg::Text(&event.name),
+            Arg::Number(kind.into()),
+            Arg::List(fields),
+            Arg::Flag(event.bubbles),
+            Arg::Flag(event.cancelable),
+            Arg::Flag(event.composed),
+            Arg::node(event.related),
+        ];
+        let mut outcome = EventOutcome {
+            default_prevented: false,
+            transfer: transfer.cloned(),
+        };
+        match self.call_host(Call::Event, &args) {
+            Answer::Flag(go) => outcome.default_prevented = !go,
+            Answer::List(list) => {
+                let mut list = list.into_iter();
+                let mut next = || list.next().unwrap_or(Answer::Nothing);
+                outcome.default_prevented = !next().is_true();
+                let (effect_allowed, drop_effect) = (next().text(), next().text());
+                let mut items = Vec::new();
+                while let (Some(kind), Some(text)) = (list.next(), list.next()) {
+                    items.push((kind.text(), text.text()));
+                }
+                outcome.transfer = Some(Transfer {
+                    items,
+                    effect_allowed,
+                    drop_effect,
+                });
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    // ----- the pointer -----
+
+    /// Tells the page what a pointer does. This fires all that follows from it:
+    /// `pointerover`, `pointerenter`, `pointerout` and `pointerleave` where it
+    /// comes and goes, `pointermove`, `pointerdown`, `pointerup` and
+    /// `pointercancel`, `gotpointercapture` and `lostpointercapture`, and for a
+    /// mouse or a pen the mouse events that go with them. Clicks are left to
+    /// the host.
+    ///
+    /// Elements that have captured the pointer get its events instead of the
+    /// one under it. A finger is captured by what it touches.
+    pub fn pointer(&mut self, input: &PointerInput) -> PointerOutcome {
+        let id = input.pointer.id;
+        let hit = input.target.filter(|&n| self.is_connected(n));
+        self.settle_capture(input);
+        let target = self.with_pointer(id, |p| p.capture).or(hit);
+        let mut outcome = PointerOutcome {
+            target,
+            ..PointerOutcome::default()
+        };
+        let compatible = input.pointer.kind != PointerKind::Touch;
+        let button = usize::try_from(input.mouse.button).unwrap_or(usize::MAX);
+        match input.action {
+            PointerAction::Move => {
+                self.point_at(input, target);
+                self.send_pointer(input, "pointermove", target);
+                if compatible && !self.with_pointer(id, |p| p.silent) {
+                    self.send_mouse(input, "mousemove", target);
+                }
+            }
+            PointerAction::Down => {
+                self.point_at(input, target);
+                // Further buttons are only moves.
+                let first = !self.with_pointer(id, |p| std::mem::replace(&mut p.pressed, true));
+                let mut prevented = false;
+                if first {
+                    prevented = self.send_pointer(input, "pointerdown", target);
+                    self.with_pointer(id, |p| {
+                        p.silent = prevented;
+                        if !compatible && p.pending.is_none() {
+                            p.pending = target;
+                        }
+                    });
+                } else {
+                    self.send_pointer(input, "pointermove", target);
+                }
+                if compatible && !self.with_pointer(id, |p| p.silent) {
+                    prevented |= self.send_mouse(input, "mousedown", target);
+                }
+                self.with_pointer(id, |p| {
+                    if let Some(down) = p.down.get_mut(button) {
+                        *down = target;
+                    }
+                });
+                outcome.default_prevented = prevented;
+            }
+            PointerAction::Up => {
+                self.point_at(input, target);
+                let last = input.mouse.buttons == 0;
+                let name = if last { "pointerup" } else { "pointermove" };
+                self.send_pointer(input, name, target);
+                if compatible && !self.with_pointer(id, |p| p.silent) {
+                    outcome.default_prevented = self.send_mouse(input, "mouseup", target);
+                }
+                let down = self.with_pointer(id, |p| p.down.get_mut(button)?.take());
+                outcome.click = self.common_ancestor(down, target);
+                if last {
+                    self.release(input);
+                    let to = hit.filter(|&n| compatible && self.is_connected(n));
+                    self.point_at(input, to);
+                }
+            }
+            PointerAction::Cancel => {
+                self.send_pointer(input, "pointercancel", target);
+                self.release(input);
+                self.point_at(input, None);
+            }
+            PointerAction::Leave => {
+                if self.with_pointer(id, |p| p.capture).is_none() {
+                    self.point_at(input, None);
+                }
+            }
+        }
+        outcome.capture = self.with_pointer(id, |p| p.pending.or(p.capture));
+        let touch_over =
+            !compatible && matches!(input.action, PointerAction::Up | PointerAction::Cancel);
+        if touch_over {
+            self.shared().pointers.borrow_mut().0.remove(&id);
+        }
+        outcome
+    }
+
+    fn with_pointer<R>(&self, id: i32, f: impl FnOnce(&mut Pointer) -> R) -> R {
+        f(self.shared().pointers.borrow_mut().0.entry(id).or_default())
+    }
+
+    fn is_connected(&self, node: NodeId) -> bool {
+        self.with_document(|doc| doc.composed_root_node(node) == doc.root())
+    }
+
+    fn release(&mut self, input: &PointerInput) {
+        self.with_pointer(input.pointer.id, |p| {
+            p.pending = None;
+            (p.pressed, p.silent) = (false, false);
+            p.down = Default::default();
+        });
+        self.settle_capture(input);
+    }
+
+    /// Makes the capture that script asked for happen.
+    fn settle_capture(&mut self, input: &PointerInput) {
+        let id = input.pointer.id;
+        let (old, mut new) = self.with_pointer(id, |p| (p.capture, p.pending));
+        if new.is_some_and(|n| !self.is_connected(n)) {
+            new = None;
+            self.with_pointer(id, |p| p.pending = None);
+        }
+        if old == new {
+            return;
+        }
+        self.with_pointer(id, |p| p.capture = new);
+        let data = EventData::Pointer(input.mouse, input.pointer);
+        if let Some(old) = old {
+            let target = if self.is_connected(old) {
+                EventTarget::Node(old)
+            } else {
+                EventTarget::Document
+            };
+            self.dispatch(
+                target,
+                &TrustedEvent::new("lostpointercapture", data.clone()),
+            );
+        }
+        if let Some(new) = new {
+            self.dispatch(new.into(), &TrustedEvent::new("gotpointercapture", data));
+        }
+    }
+
+    /// Fires what the way from one element to another brings.
+    fn point_at(&mut self, input: &PointerInput, target: Option<NodeId>) {
+        let id = input.pointer.id;
+        let old = self.with_pointer(id, |p| std::mem::replace(&mut p.over, target));
+        if old == target {
+            return;
+        }
+        let old = old.filter(|&n| self.is_connected(n));
+        // From the inside to the outside, without what both are in.
+        let (left, entered) = self.with_document(|doc| {
+            let path = |node: Option<NodeId>| -> Vec<NodeId> {
+                let nodes = std::iter::successors(node, |&n| parent(doc, n));
+                nodes.filter(|&n| doc.is_element(n)).collect()
+            };
+            let (mut a, mut b) = (path(old), path(target));
+            while a.last().is_some() && a.last() == b.last() {
+                a.pop();
+                b.pop();
+            }
+            (a, b)
+        });
+        type Send = fn(&mut JsRuntime, &PointerInput, &str, NodeId, Option<NodeId>);
+        let pointer: Send = |js, input, name, node, related| {
+            js.send(
+                name,
+                EventData::Pointer(plain(input.mouse, -1), input.pointer),
+                node,
+                related,
+            );
+        };
+        let mouse: Send = |js, input, name, node, related| {
+            js.send(name, EventData::Mouse(plain(input.mouse, 0)), node, related);
+        };
+        let families: [(Send, [&str; 4]); 2] = [
+            (
+                pointer,
+                ["pointerout", "pointerleave", "pointerover", "pointerenter"],
+            ),
+            (mouse, ["mouseout", "mouseleave", "mouseover", "mouseenter"]),
+        ];
+        let compatible = input.pointer.kind != PointerKind::Touch;
+        for (send, [out, leave, over, enter]) in
+            families.into_iter().take(if compatible { 2 } else { 1 })
+        {
+            if let Some(old) = old {
+                send(self, input, out, old, target);
+                for &n in &left {
+                    send(self, input, leave, n, target);
+                }
+            }
+            if let Some(new) = target {
+                send(self, input, over, new, old);
+                for &n in entered.iter().rev() {
+                    send(self, input, enter, n, old);
+                }
+            }
+        }
+    }
+
+    /// Returns whether it was prevented.
+    fn send(&mut self, name: &str, data: EventData, node: NodeId, related: Option<NodeId>) -> bool {
+        // A listener may have taken it out.
+        if !self.is_heard(node.into(), name) || !self.is_connected(node) {
+            return false;
+        }
+        let event = TrustedEvent::new(name, data).related(related);
+        self.dispatch(node.into(), &event).default_prevented
+    }
+
+    fn send_pointer(&mut self, input: &PointerInput, name: &str, node: Option<NodeId>) -> bool {
+        let mouse = match name {
+            "pointermove" if input.action == PointerAction::Move => plain(input.mouse, -1),
+            "pointercancel" => plain(input.mouse, -1),
+            _ => MouseFields {
+                detail: 0,
+                ..input.mouse
+            },
+        };
+        node.is_some_and(|n| self.send(name, EventData::Pointer(mouse, input.pointer), n, None))
+    }
+
+    fn send_mouse(&mut self, input: &PointerInput, name: &str, node: Option<NodeId>) -> bool {
+        let mouse = match name {
+            "mousemove" => plain(input.mouse, 0),
+            _ => input.mouse,
+        };
+        node.is_some_and(|n| self.send(name, EventData::Mouse(mouse), n, None))
+    }
+
+    fn common_ancestor(&self, a: Option<NodeId>, b: Option<NodeId>) -> Option<NodeId> {
+        let (a, b) = (a?, b?);
+        if !self.is_connected(a) || !self.is_connected(b) {
+            return None;
+        }
+        self.with_document(|doc| {
+            let path: Vec<_> = std::iter::successors(Some(a), |&n| parent(doc, n)).collect();
+            let mut own = std::iter::successors(Some(b), |&n| parent(doc, n));
+            own.find(|n| path.contains(n))
+                .filter(|&n| doc.is_element(n))
+        })
+    }
+
+    // ----- the focus -----
+
+    /// Moves the focus to an element, as after a click or the tab key, or takes
+    /// it away. Fires `blur`, `focusout`, `focus` and `focusin`, each with the
+    /// other element as `relatedTarget`. Returns whether the focus is there
+    /// now: listeners may have moved it on, and not every element takes it.
+    pub fn focus(&mut self, element: Option<NodeId>) -> bool {
+        if self.focused() == element {
+            return true;
+        }
+        self.call_host(Call::Focus, &[Arg::node(element)]);
+        self.focused() == element
+    }
+
+    /// The element with the focus, which may be in a shadow tree.
+    /// [`JsHost::focus_changed`](crate::JsHost::focus_changed) tells when it is
+    /// another one.
+    pub fn focused(&self) -> Option<NodeId> {
+        self.shared().state.borrow().live.focused()
+    }
+
+    // ----- forms and the top layer -----
+
+    /// What a custom element has told its `ElementInternals` about its form.
+    /// `None` for all other elements.
+    pub fn form_state(&mut self, element: NodeId) -> Option<FormState> {
+        if self.shared().context.borrow().is_none() {
+            return None;
+        }
+        let Answer::List(list) = self.call_host(Call::FormState, &[Arg::Node(element)]) else {
+            return None;
+        };
+        let mut list = list.into_iter();
+        let mut state = FormState {
+            valid: list.next()?.is_true(),
+            message: list.next()?.text(),
+            entries: Vec::new(),
+        };
+        // Name, value, and of a file its name and type.
+        while let (Some(name), Some(value)) = (list.next(), list.next()) {
+            let name = match name {
+                Answer::Text(name) => Some(name),
+                _ => None,
+            };
+            let value = match value {
+                Answer::Bytes(bytes) => FormValue::File {
+                    bytes,
+                    name: list.next()?.text(),
+                    mime: list.next()?.text(),
+                },
+                other => FormValue::Text(other.text()),
+            };
+            state.entries.push(FormEntry { name, value });
+        }
+        Some(state)
+    }
+
+    /// The elements in the top layer, the last one above all others: modal
+    /// dialogs and open popovers. With a modal dialog, only what is in it or
+    /// above it can be used. See
+    /// [`JsHost::top_layer_changed`](crate::JsHost::top_layer_changed).
+    pub fn top_layer(&self) -> Vec<(NodeId, TopLayerKind)> {
+        self.shared().state.borrow().live.top()
+    }
+
+    /// The user wants to close something, as with the escape key: this closes
+    /// the topmost popover or modal dialog, unless a listener for `cancel`
+    /// prevents it. Returns whether there was one.
+    pub fn close_request(&mut self) -> bool {
+        self.top_layer()
+            .iter()
+            .any(|t| t.1 != TopLayerKind::ManualPopover)
+            && self.call_host(Call::CloseRequest, &[]).is_true()
+    }
+
+    /// The user has clicked an element, or nothing: closes the popovers that
+    /// this is outside of. Call it after `pointerup`, if the pointer went down
+    /// at the same place.
+    pub fn light_dismiss(&mut self, target: Option<NodeId>) {
+        let open = self.top_layer();
+        if open.iter().any(|t| t.1 == TopLayerKind::AutoPopover) {
+            self.call_host(Call::LightDismiss, &[Arg::node(target)]);
+        }
+    }
+
+    /// Does what a click on a button with `popovertarget` or `commandfor`
+    /// brings, if nobody has prevented it. Returns whether the element is such
+    /// a button; everything else is up to the host.
+    pub fn activate(&mut self, element: NodeId) -> bool {
+        let is_one = self.with_document(|doc| {
+            let attribute = |name| {
+                let name = doc.atom(name)?;
+                doc.attr(element, name)
+            };
+            attribute("popovertarget").is_some() || attribute("commandfor").is_some()
+        });
+        is_one
+            && self
+                .call_host(Call::Activate, &[Arg::Node(element)])
+                .is_true()
+    }
+}
+
+/// The fields for an event that is about no button.
+fn plain(mouse: MouseFields, button: i16) -> MouseFields {
+    MouseFields {
+        button,
+        detail: 0,
+        ..mouse
+    }
+}
+
+// ----- for the prelude -----
+
+/// `listened(0, type, active)`: someone listens to a type of event.
+fn listened(scope: Scope, args: Args, _rv: Ret) {
+    let Some(name) = to_text(scope, args.get(1)) else {
+        return;
+    };
+    let active = args.get(2).is_true();
+    let all = &mut *ffi::shared(scope).heap.listened.borrow_mut();
+    // More than there are types: script makes them up.
+    if all.len() < 4096 || all.contains_key(&name) {
+        *all.entry(name).or_default() |= active;
+    }
+}
+
+/// `pointer(element, id, what)`: whether the element has captured the pointer
+/// (0), or lets it do so (1) or stop (2).
+fn pointer(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let id = args.get(1).int32_value(scope).unwrap_or(0);
+    let what = args.get(2).uint32_value(scope).unwrap_or(0);
+    let shared = ffi::shared(scope);
+    let all = &mut *shared.pointers.borrow_mut();
+    let unused = all.0.is_empty();
+    let Some(p) = all.0.get_mut(&id) else {
+        // A host that does not tell about pointers has none to name.
+        if what != 0 && !unused {
+            throw_dom(scope, "NotFoundError", "there is no such pointer");
+        }
+        return rv.set_bool(false);
+    };
+    match what {
+        0 => rv.set_bool(p.pending == Some(node)),
+        1 => {
+            let state = shared.state.borrow();
+            if state.doc.composed_root_node(node) != state.doc.root() {
+                throw_dom(
+                    scope,
+                    "InvalidStateError",
+                    "the element is not in the document",
+                );
+            } else if p.pressed {
+                p.pending = Some(node);
+            }
+        }
+        _ if p.pending == Some(node) => p.pending = None,
+        _ => {}
+    }
+}
+
+/// `topLayer(0)`: elements and kinds, one after the other.
+fn top_layer(scope: Scope, _args: Args, mut rv: Ret) {
+    let top = ffi::shared(scope).state.borrow().live.top();
+    let mut list = Vec::new();
+    for (node, kind) in top {
+        list.push(Arg::Node(node).make(scope));
+        list.push(v8::Integer::new(scope, kind as i32).into());
+    }
+    rv.set(v8::Array::new_with_elements(scope, &list).into());
+}
+
+/// `setTop(element, kind)`: puts it at the top, or with 0 takes it out.
+fn set_top(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let kind = match args.get(1).uint32_value(scope) {
+        Some(1) => Some(TopLayerKind::Modal),
+        Some(2) => Some(TopLayerKind::AutoPopover),
+        Some(3) => Some(TopLayerKind::ManualPopover),
+        _ => None,
+    };
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    state.set_top(node, kind);
+    let top = state.live.top();
+    shared
+        .host
+        .borrow_mut()
+        .top_layer_changed(&state.view(), &top);
+}
+
+/// `focused(0)`: the element with the focus or `null`; `focused(0, element)`
+/// or `focused(0, null)` changes it.
+fn focused(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    if args.length() < 2 {
+        let node = shared.state.borrow().live.focused();
+        return rv.set(Arg::node(node).make(scope));
+    }
+    let node = node_arg(scope, args.get(1));
+    let state = &mut *shared.state.borrow_mut();
+    if state.live.focused.replace(node) != node {
+        shared.host.borrow_mut().focus_changed(&state.view(), node);
+    }
+}
+
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+    add_native(s, natives, "listened", listened);
+    add_native(s, natives, "pointer", pointer);
+    add_native(s, natives, "topLayer", top_layer);
+    add_native(s, natives, "setTop", set_top);
+    add_native(s, natives, "focused", focused);
+}

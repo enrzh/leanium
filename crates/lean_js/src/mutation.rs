@@ -141,6 +141,15 @@ pub enum ShadowChange {
         /// The `<slot>`.
         slot: NodeId,
     },
+    /// An element is in the top layer now, or not any more: `:modal` and
+    /// `:popover-open` match others, see
+    /// [`DomView::top_layer`](crate::DomView::top_layer).
+    TopLayer {
+        /// The dialog or popover.
+        element: NodeId,
+        /// Whether it is in there.
+        open: bool,
+    },
     /// Elements with this name are defined now, which `:defined` matches.
     Defined {
         /// The local name.

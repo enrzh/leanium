@@ -335,17 +335,36 @@
   lazy('DataTransfer', () => {
     class DataTransfer {
       #data = new Map();
+      // 0: only the types can be seen, 1: all can be read, 2: and changed.
+      #access = 2;
       dropEffect = 'none'; effectAllowed = 'none';
+      static {
+        internals.makeTransfer = ([access, allowed, effect, ...items]) => {
+          const t = new DataTransfer();
+          t.effectAllowed = allowed;
+          t.dropEffect = effect;
+          for (let i = 0; i < items.length; i += 2) t.#data.set(items[i], items[i + 1]);
+          t.#access = access;
+          return t;
+        };
+        // After the event, nothing in it can be seen any more.
+        internals.endTransfer = (t) => {
+          const all = [`${t.effectAllowed}`, `${t.dropEffect}`, ...[...t.#data].flat()];
+          t.#data = new Map();
+          t.#access = 0;
+          return all;
+        };
+      }
       get types() { return Object.freeze([...this.#data.keys()]); }
       get files() { return asList('FileList', []); }
-      get items() { return [...this.#data].map(([type, text]) => ({ kind: 'string', type, getAsString: (f) => later(() => f(text)), getAsFile: () => null })); }
+      get items() { return [...this.#data].map(([type, text]) => ({ kind: 'string', type, getAsString: (f) => { if (this.#access > 0) later(() => f(text)); }, getAsFile: () => null })); }
       static #type(type) {
         type = `${type}`.toLowerCase();
         return type === 'text' ? 'text/plain' : type === 'url' ? 'text/uri-list' : type;
       }
-      getData(type) { return this.#data.get(DataTransfer.#type(type)) ?? ''; }
-      setData(type, text) { this.#data.set(DataTransfer.#type(type), `${text}`); }
-      clearData(type) { if (type === undefined) this.#data.clear(); else this.#data.delete(DataTransfer.#type(type)); }
+      getData(type) { return this.#access === 0 ? '' : this.#data.get(DataTransfer.#type(type)) ?? ''; }
+      setData(type, text) { if (this.#access === 2) this.#data.set(DataTransfer.#type(type), `${text}`); }
+      clearData(type) { if (this.#access !== 2) return; if (type === undefined) this.#data.clear(); else this.#data.delete(DataTransfer.#type(type)); }
       setDragImage() {}
     }
     tag(DataTransfer);
