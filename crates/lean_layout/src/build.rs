@@ -636,7 +636,7 @@ impl<'a> Builder<'a> {
             if !root_clips && self.body != NONE {
                 let body = self.tree.m(self.body);
                 body.flags &= !CLIP;
-                if body.kind == Kind::Block && body.in_flow() {
+                if body.in_flow() && !keeps_inside(body.kind, &st) {
                     body.flags &= !BFC;
                 }
             }
@@ -1760,6 +1760,9 @@ impl<'a> Builder<'a> {
         let variant = match &t.list_style_type {
             ListStyleType::DisclosureOpen => Some(OPENED),
             ListStyleType::DisclosureClosed => Some(CLOSED),
+            ListStyleType::Disc => Some(DISC),
+            ListStyleType::Circle => Some(CIRCLE),
+            ListStyleType::Square => Some(SQUARE),
             _ => None,
         };
         let plain = !matches!(content, Some(Content::None | Content::Items(_)));
@@ -1809,7 +1812,14 @@ impl<'a> Builder<'a> {
         };
         let kind = match text {
             Some(s) if inside => {
-                self.text(&s, ink, deco, None);
+                // A box of its own makes the line as high as its font needs.
+                if own.is_some() {
+                    self.open(Kind::Inline, Class::Inline, ink, None, 0);
+                    self.text(&s, ink, deco, None);
+                    self.close_ctx();
+                } else {
+                    self.text(&s, ink, deco, None);
+                }
                 return;
             }
             Some(s) => {
@@ -1896,6 +1906,10 @@ const OPENED: u8 = 7;
 /// Content with vertical lines, turned to the right or to the left.
 const TURNED: u8 = 8;
 const TURNED_LEFT: u8 = 9;
+/// Markers that are a part of the line.
+const DISC: u8 = 10;
+const CIRCLE: u8 = 11;
+const SQUARE: u8 = 12;
 
 /// The box with the content of one whose lines are turned; see `turns`.
 pub fn turned_content(b: &BoxRec, styles: &[Rc<ComputedStyle>]) -> bool {
@@ -1946,6 +1960,21 @@ pub fn class_of(st: &ComputedStyle) -> Class {
     }
 }
 
+/// Whether a box is a formatting context of its own for other reasons than
+/// `overflow` and its position.
+pub fn keeps_inside(kind: Kind, st: &ComputedStyle) -> bool {
+    let d = st.layout.display;
+    !matches!(kind, Kind::Block | Kind::RowGroup | Kind::Row)
+        || matches!(d, Display::FlowRoot | Display::TableCaption)
+        || (d.is_inline_level() && d != Display::Inline)
+        || st.rare.column_count.is_some()
+        || st.rare.column_width.is_some()
+        || st.contains().has(Contain::LAYOUT)
+        || (kind == Kind::Block && content_shift(st).is_some())
+        || st.contains().has(Contain::PAINT)
+        || st.rare.container_type != ContainerType::Normal
+}
+
 /// The flags of a box that come from its own style.
 pub fn flags_of(kind: Kind, st: &ComputedStyle) -> u16 {
     let l = &*st.layout;
@@ -1970,16 +1999,7 @@ pub fn flags_of(kind: Kind, st: &ComputedStyle) -> u16 {
             flags |= BFC;
         }
     }
-    if !matches!(kind, Kind::Block | Kind::RowGroup | Kind::Row)
-        || matches!(l.display, Display::FlowRoot | Display::TableCaption)
-        || (l.display.is_inline_level() && l.display != Display::Inline)
-        || st.rare.column_count.is_some()
-        || st.rare.column_width.is_some()
-        || st.contains().has(Contain::LAYOUT)
-        || (kind == Kind::Block && content_shift(st).is_some())
-        || st.contains().has(Contain::PAINT)
-        || st.rare.container_type != ContainerType::Normal
-    {
+    if keeps_inside(kind, st) {
         flags |= BFC;
     }
     if l.position != Position::Static || st.is_isolated() {
@@ -2155,7 +2175,58 @@ pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
     special.unwrap_or_else(|| value.to_string())
 }
 
-/// The style of an anonymous box, or of placeholder text.
+/// The shape in front of a list item, for a font with this ascent: how far
+/// from the text its place begins (without a fixed part), its size, and how far
+/// above the baseline its upper edge is.
+pub fn bullet(ascent: f32) -> (f32, f32, f32) {
+    let a = ascent.round().clamp(1.0, 1e4) as i32;
+    let off = a * 2 / 3;
+    (off as f32, ((off + 1) / 2) as f32, (a - 3 * (a - off) / 2) as f32)
+}
+
+/// Makes such a shape from the background or border of an empty box.
+fn inside_bullet(st: &mut ComputedStyle, variant: u8) {
+    let em = st.text.font_size;
+    // About what the ascent of most fonts is.
+    let (_, mut d, mut up) = bullet(em * 0.905);
+    let px = LengthPercentage::Px;
+    let mut gap = em + 1.0;
+    // The line of a circle is around it.
+    let mut before = 0.0;
+    if variant == CIRCLE {
+        (d, up, gap, before) = (d + 2.0, up + 1.0, gap - 1.0, -1.0);
+    }
+    let [gap, before] = [gap, before].map(|v| LengthOrAuto::Length(px(v)));
+    let l = Rc::make_mut(&mut st.layout);
+    let v = Rc::make_mut(&mut st.visual);
+    match st.text.direction {
+        Direction::Rtl => (l.margin_left, l.margin_right) = (gap, before),
+        Direction::Ltr => (l.margin_right, l.margin_left) = (gap, before),
+    }
+    (l.width, l.height) = (Size::Length(px(d)), Size::Length(px(d)));
+    l.vertical_align = VerticalAlign::Length(px(up - d));
+    let ink = lean_style::Color::Current;
+    if variant == CIRCLE {
+        (v.border_top_width, v.border_top_style) = (1.0, BorderStyle::Solid);
+        (v.border_right_width, v.border_right_style) = (1.0, BorderStyle::Solid);
+        (v.border_bottom_width, v.border_bottom_style) = (1.0, BorderStyle::Solid);
+        (v.border_left_width, v.border_left_style) = (1.0, BorderStyle::Solid);
+        l.box_sizing = lean_style::BoxSizing::BorderBox;
+    } else {
+        v.background_color = ink;
+    }
+    if variant != SQUARE {
+        let half = lean_style::CornerRadius {
+            x: LengthPercentage::Percent(0.5),
+            y: LengthPercentage::Percent(0.5),
+        };
+        v.border_top_left_radius = half.clone();
+        v.border_top_right_radius = half.clone();
+        v.border_bottom_right_radius = half.clone();
+        v.border_bottom_left_radius = half;
+    }
+}
+
 /// Makes a triangle in the color of the text from the borders of an empty box.
 fn triangle(st: &mut ComputedStyle, down: bool) {
     let em = st.text.font_size;
@@ -2163,7 +2234,7 @@ fn triangle(st: &mut ComputedStyle, down: bool) {
     let rtl = st.text.direction == Direction::Rtl;
     let l = Rc::make_mut(&mut st.layout);
     let v = Rc::make_mut(&mut st.visual);
-    let room = em * 0.84 - if down { half * 2.0 } else { long };
+    let room = em * 1.0594 - if down { half * 2.0 } else { long };
     let room = LengthOrAuto::Length(LengthPercentage::Px(room));
     let clear = lean_style::Color::Rgba(Rgba::TRANSPARENT);
     match rtl {
@@ -2195,6 +2266,7 @@ fn triangle(st: &mut ComputedStyle, down: bool) {
     v.border_left_style = BorderStyle::Solid;
 }
 
+/// The style of an anonymous box, or of placeholder text.
 pub fn derive(
     styles: &mut Vec<Rc<ComputedStyle>>,
     derived: &mut Derived,
@@ -2206,7 +2278,7 @@ pub fn derive(
     }
     let parent = &styles[style as usize];
     let mut st = parent.anonymous_child(match variant {
-        CLOSED | OPENED => Display::InlineBlock,
+        CLOSED | OPENED | DISC | CIRCLE | SQUARE => Display::InlineBlock,
         TABLE => Display::Table,
         ROW => Display::TableRow,
         CELL => Display::TableCell,
@@ -2222,6 +2294,9 @@ pub fn derive(
     }
     if matches!(variant, CLOSED | OPENED) {
         triangle(&mut st, variant == OPENED);
+    }
+    if matches!(variant, DISC | CIRCLE | SQUARE) {
+        inside_bullet(&mut st, variant);
     }
     let i = push_style(styles, Rc::new(st));
     derived.insert((style, variant), i);

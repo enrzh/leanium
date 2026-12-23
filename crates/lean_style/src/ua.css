@@ -31,8 +31,8 @@ h6 { font-size: .67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: b
 dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em }
 :is(dir, dl, menu, ol, ul) dir, :is(dir, dl, menu, ol, ul) dl, :is(dir, dl, menu, ol, ul) menu,
 :is(dir, dl, menu, ol, ul) ol, :is(dir, dl, menu, ol, ul) ul { margin-top: 0; margin-bottom: 0 }
-dd { margin-left: 40px }
-dir, menu, ol, ul { padding-left: 40px }
+dd { margin-inline-start: 40px }
+dir, menu, ol, ul { padding-inline-start: 40px }
 ol { list-style-type: decimal }
 dir, menu, ul { list-style-type: disc }
 :is(dir, menu, ol, ul) dir, :is(dir, menu, ol, ul) menu, :is(dir, menu, ol, ul) ul { list-style-type: circle }

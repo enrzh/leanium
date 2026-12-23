@@ -2489,7 +2489,7 @@ impl<'a> Update<'a> {
         }
         if id == body && root != NONE && !build::clips(self.st(root)) {
             flags &= !CLIP;
-            if b.kind == Kind::Block && b.in_flow() {
+            if b.in_flow() && !build::keeps_inside(b.kind, st) {
                 flags &= !BFC;
             }
         }

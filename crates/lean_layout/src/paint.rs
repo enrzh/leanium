@@ -1273,14 +1273,11 @@ impl<'a> Painter<'a> {
         let style = if m.style == NONE { b.style } else { m.style };
         let font = self.font(style);
         let ink = color(lean_style::Color::Current, &self.r.styles[style as usize]);
-        // Shapes are nearly a third of an em wide; small ones keep more of a
-        // distance from the text.
-        let d = (font.size * 0.31).round().max(3.0);
-        let gap = font.size * 0.31 + 3.2;
+        let (off, d, up) = crate::build::bullet(font.ascent);
         let beside = |w: f32, gap: f32| if rtl { x + b.w + gap } else { x - gap - w };
         let shape = Rect::new(
-            snap(beside(d, gap)),
-            snap(base - font.x_height / 2.0 - d / 2.0),
+            snap(beside(d, off + 7.0 - d)),
+            base - up,
             d,
             d,
         );
@@ -1291,8 +1288,8 @@ impl<'a> Painter<'a> {
             MarkerKind::Circle => {
                 let side = lean_paint::BorderSide::new(1.0, ink, LineStyle::Solid);
                 self.list.border(lean_paint::Border {
-                    rect: shape,
-                    radii: round,
+                    rect: Rect::new(shape.x - 1.0, shape.y - 1.0, d + 2.0, d + 2.0),
+                    radii: lean_paint::CornerRadii::uniform(d / 2.0 + 1.0),
                     sides: [side; 4],
                 });
             }
@@ -1303,8 +1300,16 @@ impl<'a> Painter<'a> {
                 let info = self.texts.index(style, &self.r.styles, self.fonts);
                 let runs = self.texts.shape(info, false, text, self.fonts);
                 let w: f32 = runs.iter().map(|r| r.advance).sum();
-                let gap = if rtl { 4.0 } else { 0.0 };
-                self.plain_text(style, text, Point::new(beside(w, gap), base));
+                let at = Point::new(beside(w, 0.0), base);
+                // What follows the number is on its left then.
+                let number = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+                if rtl && number.len() < text.len() {
+                    let rest = text[number.len()..].chars().rev();
+                    let turned: String = rest.chain(number.chars()).collect();
+                    self.plain_text(style, &turned, at);
+                } else {
+                    self.plain_text(style, text, at);
+                }
             }
             MarkerKind::Image(image, w, h) => {
                 let r = Rect::new(beside(w, 7.0), base - h, w, h);

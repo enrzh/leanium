@@ -1408,6 +1408,16 @@ impl Engine<'_> {
                 &mut empty,
             );
         }
+        if start == 0 && self.t.b(cx.id).has(MARKER) {
+            // The line also has room for a marker with a font of its own.
+            let marks = &self.t.markers;
+            let own = marks.binary_search_by_key(&cx.id, |m| m.id);
+            let own = own.map_or(NONE, |i| marks[i].style);
+            if own != NONE {
+                let f = self.font(own);
+                add(&mut s.groups, 0, -f.above, f.below, &mut empty);
+            }
+        }
         let mut pen = 0.0f32;
         // Boxes that continue from the line above.
         for i in 0..s.open.len() {
