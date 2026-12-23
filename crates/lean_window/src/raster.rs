@@ -32,6 +32,9 @@ use crate::tiles::{Tile, TileKey};
 pub const DEFAULT_THREADS: usize = 1;
 /// How long threads wait for more work before they end.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// Threads while the window changes its size, when every frame needs all tiles
+/// of the view anew.
+const HURRY: usize = 4;
 /// Glyph images that each thread keeps.
 const GLYPHS: usize = 1 << 20;
 
@@ -59,6 +62,7 @@ struct State {
     /// Those whose images are here now.
     again: VecDeque<Job>,
     quit: bool,
+    hurry: bool,
     threads: usize,
     idle: usize,
     /// There is a thread that decodes.
@@ -87,10 +91,14 @@ struct Pool {
 }
 
 impl Pool {
+    fn limit(&self, s: &State) -> usize {
+        if s.hurry { self.limit.max(HURRY) } else { self.limit }
+    }
+
     /// Starts as many threads as there is work for.
     fn staff(self: &Arc<Self>, s: &mut State) {
         let count = s.wanted.len() + s.again.len();
-        while s.idle < count && s.threads < self.limit {
+        while s.idle < count && s.threads < self.limit(s) {
             let pool = self.clone();
             let thread = std::thread::Builder::new().name("raster".into()).spawn(move || work(&pool));
             if thread.is_err() {
@@ -164,11 +172,22 @@ impl Raster {
         let old = std::mem::replace(&mut s.wanted, new);
         let count = s.wanted.len();
         self.pool.staff(&mut s);
+        let limit = self.pool.limit(&s);
         drop(s);
         // Dropping display lists takes a while; not under the lock.
         drop(old);
-        for _ in 0..count.min(self.pool.limit) {
+        for _ in 0..count.min(limit) {
             self.pool.work.notify_one();
+        }
+    }
+
+    /// Allows more threads for a while, or ends those.
+    pub fn hurry(&self, on: bool) {
+        let mut s = self.pool.lock();
+        if s.hurry != on {
+            s.hurry = on;
+            drop(s);
+            self.pool.work.notify_all();
         }
     }
 
@@ -230,6 +249,9 @@ fn work(pool: &Arc<Pool>) {
     let mut s = pool.lock();
     loop {
         if s.quit {
+            break;
+        }
+        if s.threads > pool.limit(&s) {
             break;
         }
         let Some((job, draft)) = s.next() else {

@@ -159,6 +159,10 @@ struct Shown {
     posted: bool,
     /// The viewport last asked for.
     asked: Viewport,
+    /// That of the newest layout, shown or not.
+    laid: Viewport,
+    /// A layout was replaced before it could be shown; the next one is not.
+    skipped: bool,
     scroll: Scroll,
     live: Live,
     /// Wheel movements the page looks at first: number of the command, how
@@ -592,6 +596,8 @@ impl Browser {
         self.resized.0.get_or_insert(now);
         self.resized_at = Some(now);
         self.settling = Some(now);
+        self.shared.raster.hurry(true);
+        self.tidy_at = Some(now + TIDY_DELAY);
         self.refresh_tiles();
     }
 
@@ -1162,9 +1168,11 @@ impl Browser {
             self.resize_at = None;
             let viewport = self.viewport();
             if let Some(s) = self.shown_mut() {
-                // While it is still at the last size, the layout for that one
-                // has the next size sent as soon as it is shown.
-                if s.asked == s.info.viewport && s.asked != viewport {
+                // The page lays out for one size while the tiles of the last
+                // one are painted. While it is busy, sizes pass by; its layout
+                // has the latest one sent.
+                let ready = s.laid == s.asked && !(s.skipped && s.next.is_some());
+                if ready && s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
                     let since = self.resized.0.take();
@@ -1204,6 +1212,7 @@ impl Browser {
         if self.tidy_at.is_some_and(|t| now >= t) {
             self.tidy_at = None;
             self.prefetch = false;
+            self.shared.raster.hurry(false);
             self.refresh_tiles();
             lean_sys::release_free_memory();
         }
@@ -1290,7 +1299,7 @@ impl Browser {
     }
 
     fn on_event(&mut self, index: usize, id: u64, event: PageEvent, now: Instant) {
-        let active = index == self.active;
+        let (active, viewport) = (index == self.active, self.viewport());
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
@@ -1317,6 +1326,11 @@ impl Browser {
             }
             PageEvent::Layout(info) => {
                 if let Some(s) = &mut t.shown {
+                    s.laid = info.viewport;
+                    if active && s.laid != viewport {
+                        self.resize_at.get_or_insert(now);
+                    }
+                    s.skipped = s.next.is_some();
                     s.next = Some(info);
                     s.next_scroll = s.next_scroll.or(s.target);
                 }
@@ -1592,6 +1606,8 @@ impl Browser {
             target: Some(target).filter(|t| *t != scroll),
             posted,
             asked,
+            laid: asked,
+            skipped: false,
             scroll: Scroll::at(scroll.0, scroll.1, limit),
             live,
             wheel: VecDeque::new(),
@@ -1619,6 +1635,7 @@ impl Browser {
             return;
         };
         let Some(mut next) = s.next.take() else { return };
+        s.skipped = false;
         let (x, y) = s.scroll_after(&next);
         s.next_scroll = None;
         s.scroll.set_limits(limits(&next));
