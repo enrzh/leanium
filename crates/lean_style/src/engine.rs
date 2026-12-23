@@ -177,39 +177,32 @@ pub(crate) fn compute_in(
 pub(crate) struct Basis {
     /// Weak, so that a map does not keep replaced sheets alive. The addresses
     /// stay taken as long as this exists, so equal means the same sheet.
-    sheets: Vec<Weak<Stylesheet>>,
+    /// With a hash of where their layers are.
+    sheets: Vec<(Weak<Stylesheet>, u64)>,
     base: Option<Rc<Url>>,
     viewport: (f32, f32),
-    /// Hash of the layer order and the plain settings.
+    /// Hash of the order of all layers and the plain settings.
     settings: u64,
 }
 
 impl PartialEq for Basis {
     fn eq(&self, other: &Self) -> bool {
-        self.viewport == other.viewport && self.same_but_viewport(other)
+        self.viewport == other.viewport
+            && self.settings == other.settings
+            && self.base == other.base
+            && self.sheets.len() == other.sheets.len()
+            && self.common_start(other) == self.sheets.len()
     }
 }
 
-impl Basis {
-    fn same_but_viewport(&self, other: &Self) -> bool {
-        self.settings == other.settings
-            && self.base == other.base
-            && self.sheets.len() == other.sheets.len()
-            && self
-                .sheets
-                .iter()
-                .zip(&other.sheets)
-                .all(|(a, b)| a.ptr_eq(b))
-    }
-}
+/// Rules of a sheet that apply now and did not before, or the other way round:
+/// those with these conditions.
+pub(crate) type News = (Rc<Stylesheet>, Vec<bool>);
 
 impl Basis {
     pub fn new(doc: &Document, cx: &StyleContext, sheets: &SheetSet) -> Self {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sheets.layers.ranks().hash(&mut h);
-        for e in &sheets.entries {
-            e.layers.hash(&mut h);
-        }
         for v in [
             cx.device_pixel_ratio,
             cx.default_font_size,
@@ -226,7 +219,11 @@ impl Basis {
             sheets: sheets
                 .entries
                 .iter()
-                .map(|e| Rc::downgrade(&e.sheet))
+                .map(|e| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    e.layers.hash(&mut h);
+                    (Rc::downgrade(&e.sheet), h.finish())
+                })
                 .collect(),
             base: sheets.base.clone(),
             viewport: cx.viewport,
@@ -234,25 +231,145 @@ impl Basis {
         }
     }
 
-    /// Whether only the size of the viewport is another one, and no `@media`
-    /// rule has another answer because of that.
-    pub fn only_resized(&self, new: &Self, cx: &StyleContext, sheets: &SheetSet) -> bool {
-        if !self.same_but_viewport(new) {
-            return false;
+    /// How many sheets are the same at the start.
+    fn common_start(&self, other: &Self) -> usize {
+        let pairs = self.sheets.iter().zip(&other.sheets);
+        pairs.take_while(|(a, b)| same_sheet(a, b)).count()
+    }
+
+    /// Which rules are different for `new`, which `cx` and `sheets` lead to.
+    /// `None` if that is not all, or if it cannot be told; with `changed`, the
+    /// document is another one than before, and nobody knows any more what
+    /// rules that are gone did there.
+    pub fn news(
+        &self,
+        new: &Self,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        changed: bool,
+    ) -> Option<Vec<News>> {
+        if self.settings != new.settings || self.base != new.base {
+            return None;
         }
-        let old = StyleContext { viewport: self.viewport, ..cx.clone() };
-        let scopes = cx.shadow.into_iter().flat_map(|s| s.scopes());
-        let mut all = scopes.map(|(_, s)| &s.set).chain([sheets]).flat_map(|s| &s.entries);
-        all.all(|e| e.sheet.active_conditions(&old) == e.sheet.active_conditions(cx))
+        let old = StyleContext {
+            viewport: self.viewport,
+            ..cx.clone()
+        };
+        let resized = self.viewport != new.viewport;
+        let flips = |s: &Stylesheet| s.active_conditions(&old) != s.active_conditions(cx);
+        let mut inner = cx.shadow.into_iter().flat_map(|s| s.scopes());
+        if resized && inner.any(|(_, s)| s.set.entries.iter().any(|e| flips(&e.sheet))) {
+            return None;
+        }
+
+        let start = self.common_start(new);
+        let (a, b) = (&self.sheets[start..], &new.sheets[start..]);
+        let pairs = a.iter().rev().zip(b.iter().rev());
+        let end = pairs.take_while(|(a, b)| same_sheet(a, b)).count();
+        let mut out = Vec::new();
+        for (sheet, _) in &a[..a.len() - end] {
+            let sheet = sheet.upgrade()?;
+            let active = sheet.active_conditions(&old);
+            out.push((sheet, active));
+        }
+        let entries = &sheets.entries;
+        for e in &entries[start..entries.len() - end] {
+            out.push((e.sheet.clone(), e.sheet.active_conditions(cx)));
+        }
+        // The answers to `@container` rules have places by number.
+        let asks = |n: &News| n.0.rules.iter().any(|r| r.block.query.is_some());
+        if out.iter().any(asks) {
+            return None;
+        }
+        let gone = a.len() > end;
+        if resized {
+            for e in entries[..start].iter().chain(&entries[entries.len() - end..]) {
+                let (was, is) = (e.sheet.active_conditions(&old), e.sheet.active_conditions(cx));
+                if was != is {
+                    if changed {
+                        return None;
+                    }
+                    let differ = was.iter().zip(&is).map(|(a, b)| a != b);
+                    out.push((e.sheet.clone(), differ.collect()));
+                }
+            }
+        }
+        let registers = |n: &News| n.0.properties.iter().any(|p| n.1[p.0 as usize]);
+        let parts = |n: &News| {
+            let mut all = n.0.rules.iter().flat_map(|r| r.selectors.slice());
+            cx.shadow.is_some() && all.any(|s| s.is_part())
+        };
+        let hard = gone && changed || out.iter().any(|n| registers(n) || parts(n));
+        (!hard).then_some(out)
+    }
+
+    pub fn is_resized(&self, new: &Self) -> bool {
+        self.viewport != new.viewport
     }
 
     pub fn same_sheets(&self, other: &Self) -> bool {
         let pairs = self.sheets.iter().zip(&other.sheets);
-        self.sheets.len() == other.sheets.len() && pairs.into_iter().all(|(a, b)| a.ptr_eq(b))
+        self.sheets.len() == other.sheets.len() && pairs.into_iter().all(|(a, b)| a.0.ptr_eq(&b.0))
     }
 
     pub fn bytes(&self) -> usize {
-        self.sheets.capacity() * size_of::<Weak<Stylesheet>>()
+        self.sheets.capacity() * size_of::<(Weak<Stylesheet>, u64)>()
+    }
+}
+
+fn same_sheet(a: &(Weak<Stylesheet>, u64), b: &(Weak<Stylesheet>, u64)) -> bool {
+    a.0.ptr_eq(&b.0) && a.1 == b.1
+}
+
+/// Calls `visit` for the elements outside of shadow trees that some of these
+/// rules match, or have a pseudo-element that they match.
+pub(crate) fn matched_by(
+    tree: &Tree,
+    cx: &StyleContext,
+    sheets: &SheetSet,
+    news: &[News],
+    root: NodeId,
+    mut visit: impl FnMut(NodeId),
+) {
+    let mut rules = RuleSet::new(tree);
+    let mut styler = Styler::new(tree, cx, sheets);
+    let mut order = 0;
+    for (sheet, active) in news {
+        let mut add = |rule: Rule| rules.insert(rule, Some(tree));
+        styler.add_rules(sheet, active, Origin::Author, &|_| 0, &mut order, &mut add);
+    }
+    if order == 0 {
+        return;
+    }
+    let doc = tree.doc;
+    let (atoms, lists) = (AtomCache::default(), Lists::default());
+    let mut matcher = Matcher::new(tree, &rules, None, false, atoms, lists);
+    let mut open: Vec<(NodeId, usize)> = Vec::new();
+    let mut cur = root;
+    loop {
+        let found = matcher.find(cur);
+        if found.element != 0 || found.pseudo != [0; 3] {
+            visit(cur);
+        }
+        if let Some(child) = doc.first_element_child(cur) {
+            open.push((cur, matcher.open(cur)));
+            cur = child;
+            continue;
+        }
+        loop {
+            if cur == root {
+                return;
+            }
+            if let Some(next) = doc.next_element_sibling(cur) {
+                cur = next;
+                break;
+            }
+            let Some((up, mark)) = open.pop() else {
+                return;
+            };
+            matcher.close(mark);
+            cur = up;
+        }
     }
 }
 
@@ -810,6 +927,19 @@ impl Styler {
         for q in sheet.rules.iter().filter_map(|r| r.block.query.as_ref()) {
             self.questions.add(q);
         }
+        self.add_rules(sheet, &active, origin, layer, order, add);
+    }
+
+    /// Adds the rules with an active condition.
+    fn add_rules(
+        &mut self,
+        sheet: &Stylesheet,
+        active: &[bool],
+        origin: Origin,
+        layer: &dyn Fn(u32) -> u32,
+        order: &mut u32,
+        add: &mut dyn FnMut(Rule) -> bool,
+    ) {
         let mode = match self.quirks {
             true => selectors::context::QuirksMode::Quirks,
             false => selectors::context::QuirksMode::NoQuirks,

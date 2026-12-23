@@ -10,7 +10,7 @@ use lean_dom::{Document, NodeId, NodeKind};
 use crate::collect::SheetSet;
 use crate::containers::{ContainerSize, Questions};
 use crate::engine::{
-    compute_in, depth_below, find_undefined, Basis, Engine, Styled, Styler, IDLE_BUDGET,
+    compute_in, depth_below, find_undefined, matched_by, Basis, Engine, Styled, Styler, IDLE_BUDGET,
 };
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks, OtherTrees};
@@ -413,10 +413,15 @@ impl StyleMap {
         self.forget_removed(doc, changes);
         let root = doc.document_element();
         let basis = Basis::new(doc, cx, sheets);
-        let resized = self.basis != basis;
-        let (Some(root), true) = (
+        let same = self.basis == basis;
+        let news = match same {
+            true => Some(Vec::new()),
+            false => self.basis.news(&basis, cx, sheets, !changes.is_empty()),
+        };
+        let resized = !same && self.basis.is_resized(&basis);
+        let (Some(root), Some(news)) = (
             root.filter(|r| self.style_index(*r).is_some() && self.root == root),
-            !resized || self.basis.only_resized(&basis, cx, sheets),
+            news,
         ) else {
             return self.restyle_all(doc, cx, sheets);
         };
@@ -430,6 +435,11 @@ impl StyleMap {
             // The first shadow root. Nothing else was different without it.
             self.engine = None;
             self.roots = Some(Roots::default());
+        }
+        if !news.is_empty() {
+            self.engine = None;
+            self.font_faces = sheets.font_faces(cx);
+            self.font_faces.extend(scoped.into_iter().flat_map(|s| s.font_faces(cx)));
         }
         let kept = self.engine.take().filter(|e| !e.is_worn());
         let is_new = kept.is_none();
@@ -481,8 +491,8 @@ impl StyleMap {
         engine.styler.trim_caches(IDLE_BUDGET);
         if resized {
             engine.styler.set_viewport(cx.viewport);
-            self.basis = basis;
         }
+        self.basis = basis;
         if engine.lists.bytes() > LISTS_BUDGET {
             engine.lists = Lists::default();
             engine.styler.forget_results();
@@ -520,6 +530,13 @@ impl StyleMap {
                     marks.mark(doc, n);
                 }
             }
+        }
+        if !news.is_empty() {
+            // The document's rules only reach elements outside of shadow
+            // trees; what those inside inherit from them is seen to anyway.
+            let mut light = Tree::new(doc, cx.states);
+            light.undefined = undefined.as_deref();
+            matched_by(&light, cx, sheets, &news, root, |n| marks.mark(doc, n));
         }
         // Restyling runs on one thread, a full run on several.
         let nodes = doc.node_count();

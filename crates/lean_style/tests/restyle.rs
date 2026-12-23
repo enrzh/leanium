@@ -479,7 +479,18 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
         threads: 1,
         ..StyleContext::new(800.0, 600.0)
     };
-    let sheets = collect_sheets(&page.doc, &base);
+    let mut cache = SheetCache::default();
+    let mut sheets = cache.collect(&page.doc, &base, None);
+    // In others, sheets come and go.
+    let extra: Vec<String> = (0..if seed % 3 == 2 { 4 } else { 0 })
+        .map(|i| {
+            let rule = |r: &mut Rng| format!("{} {{ {} }}\n", list(r, 0), declarations(r));
+            let layer = if i == 3 { "@layer x { p { top: 1px } }" } else { "" };
+            let media = format!("@media (width > 1px) {{ {} }}", rule(&mut sizer));
+            format!("{}{}{media}{layer}", rule(&mut sizer), rule(&mut sizer))
+        })
+        .collect();
+    let mut kept = Vec::new();
     let mut map = compute_styles_with(&page.doc, &base.clone().with_states(&page.states), &sheets);
     let (mut matched, mut full) = (0, 0);
     let mut sizes: Vec<ContainerSize> = Vec::new();
@@ -491,6 +502,10 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
         }
         let count = if r.chance(5) { 30 } else { 1 + r.below(3) };
         let changes: Vec<_> = (0..count).flat_map(|_| page.mutate(&mut r)).collect();
+        if !extra.is_empty() && sizer.chance(40) {
+            let last = extra.get(sizer.below(5)).map(|s| &**s);
+            kept.push(std::mem::replace(&mut sheets, cache.collect(&page.doc, &base, last)));
+        }
         let cx = base.clone().with_states(&page.states);
         let result = map.restyle(&page.doc, &cx, &sheets, &changes);
         let parallel = StyleContext {
@@ -663,6 +678,37 @@ fn context() -> StyleContext<'static> {
 }
 
 #[test]
+fn another_sheet_only_reaches_what_it_matches() {
+    let list = "<p class=plain><b></b></p>".repeat(300);
+    let base = "<style>.plain { color: red } #user { color: blue }</style>";
+    let html = format!("{base}<style id=late></style><style>#user {{ top: 3px }}</style>{list}<p id=user><b></b></p>");
+    let mut doc = parse_html(html.as_bytes(), None);
+    let cx = context();
+    let mut cache = SheetCache::default();
+    let sheets = cache.collect(&doc, &cx, None);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let late = doc.descendants(doc.root()).find(|n| doc.attr_by_name(*n, "id") == Some("late")).unwrap();
+    let text = doc.create_text("");
+    doc.append_child(late, text).unwrap();
+    let mut kept = vec![sheets];
+    let mut go = |css: &str| {
+        doc.set_text(text, css).unwrap();
+        kept.push(cache.collect(&doc, &cx, None));
+        let sheets = kept.last().unwrap();
+        let r = map.restyle(&doc, &cx, sheets, &[]);
+        check_resized(&doc, &cx, sheets, &map);
+        (r.restyled, r.changed.len(), r.full)
+    };
+    assert_eq!(go("#user { height: 5px; color: green }"), (2, 2, false));
+    assert_eq!(go("#user > b { width: 5px } #nobody { width: 9px }"), (2, 2, false));
+    assert_eq!(go("p b { width: 5px } @media print { * { height: 1px } }"), (301, 300, false));
+    assert_eq!(go(""), (301, 301, false));
+    // Too much to look at one by one, or something for everybody.
+    assert!(go("@layer base { p { top: 1px } }").2);
+    assert!(go("@property --x { syntax: '*'; inherits: false; initial-value: 1px }").2);
+}
+
+#[test]
 fn another_window_only_reaches_what_refers_to_it() {
     let list = "<p class=plain><b></b></p>".repeat(300);
     let css = ".plain { color: red } #user { width: 10vw } #user::before { content: 'x'; top: 5vh }
@@ -683,7 +729,7 @@ fn another_window_only_reaches_what_refers_to_it() {
     assert_eq!(go((900.0, 700.0)), (3, 3, false));
     assert_eq!(go((900.0, 700.0)), (0, 0, false));
     // The media query says something else.
-    assert!(go((400.0, 700.0)).2);
+    assert_eq!(go((400.0, 700.0)), (302, 301, false));
     assert_eq!(go((450.0, 700.0)), (2, 1, false));
 }
 
