@@ -4,8 +4,10 @@
 //! multiple of what a small page needs for everything else. So this module
 //! only reads the names in the files of the font directories, on a few
 //! threads; what a family has to offer is found out when a page names it.
-//! Families in other places, such as those activated by a program, are asked
-//! for by name. Other systems have their own index.
+//! Families in other places, such as those activated by a program, are not
+//! found: asking CoreText for a name may make it look for a download, which
+//! can take minutes, and pages must not cause that. Other systems have their
+//! own index.
 
 use fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, FamilyInfo, GenericFamily};
 
@@ -75,8 +77,6 @@ mod index {
     /// Most faces of a file, and most bytes of the names of a face.
     const MAX_FACES: u32 = 1024;
     const MAX_NAMES: usize = 1 << 20;
-    /// Names that are not installed, kept before starting over.
-    const MAX_MISSING: usize = 1024;
 
     /// A family in the font directories.
     struct Family {
@@ -99,8 +99,6 @@ mod index {
         families: Vec<Family>,
         /// Families by all of their names, in lower case.
         names: HashMap<Box<str>, u16>,
-        /// Those not in the font directories, by lowercase name.
-        elsewhere: HashMap<Box<str>, Option<FamilyId>>,
         opened: HashMap<FamilyId, FamilyInfo, QuickState>,
         fallbacks: HashMap<FallbackKey, Option<FamilyId>>,
     }
@@ -153,7 +151,6 @@ mod index {
                 files,
                 families,
                 names,
-                elsewhere: HashMap::new(),
                 opened: HashMap::default(),
                 fallbacks: HashMap::new(),
             }
@@ -161,19 +158,8 @@ mod index {
 
         /// The family with a name, whatever its case.
         pub fn by_name(&mut self, name: &str) -> Option<FamilyId> {
-            let key = lower(name);
-            if let Some(family) = self.names.get(&key) {
-                return self.open(usize::from(*family));
-            }
-            if let Some(known) = self.elsewhere.get(&key) {
-                return *known;
-            }
-            let found = self.from_files(&lean_sys::font_files(name), name);
-            if self.elsewhere.len() >= MAX_MISSING {
-                self.elsewhere.retain(|_, id| id.is_some());
-            }
-            self.elsewhere.insert(key, found);
-            found
+            let family = *self.names.get(&lower(name))?;
+            self.open(usize::from(family))
         }
 
         fn open(&mut self, family: usize) -> Option<FamilyId> {
@@ -196,20 +182,6 @@ mod index {
             id
         }
 
-        /// A family of which the system told the files. They may call it
-        /// something else first.
-        fn from_files(&mut self, files: &[PathBuf], name: &str) -> Option<FamilyId> {
-            if files.is_empty() {
-                return None;
-            }
-            let info = load(files, name).or_else(|| {
-                let there = Self::of(files.to_vec());
-                let family = there.names.get(&lower(name))?;
-                load(files, &there.families.get(usize::from(*family))?.name)
-            })?;
-            Some(self.keep(info))
-        }
-
         pub fn family(&self, id: FamilyId) -> Option<FamilyInfo> {
             self.opened.get(&id).cloned()
         }
@@ -226,10 +198,7 @@ mod index {
                 GenericFamily::Math => &["STIX Two Math"],
                 _ => &[],
             };
-            // These are in the font directories, or not there at all.
-            let known = names.iter().filter_map(|n| self.names.get(&lower(n)).copied());
-            let known: Vec<u16> = known.collect();
-            known.into_iter().filter_map(|f| self.open(usize::from(f))).collect()
+            names.iter().filter_map(|n| self.by_name(n)).collect()
         }
 
         /// The family that the system uses for a script.
@@ -247,10 +216,8 @@ mod index {
 
         fn fallback(&mut self, key: &FallbackKey) -> Option<FamilyId> {
             let script = key.script();
-            let (name, files) = lean_sys::fallback_font(script.sample()?, key.locale_str())?;
-            let known = self.names.get(&lower(&name)).copied();
-            let found = known.and_then(|f| self.open(usize::from(f)));
-            if let Some(id) = found.or_else(|| self.from_files(&files, &name)) {
+            let name = lean_sys::fallback_font(script.sample()?, key.locale_str())?;
+            if let Some(id) = self.by_name(&name) {
                 return Some(id);
             }
             // PingFang has outlines that nothing here can draw.
@@ -394,7 +361,7 @@ mod index {
         if !matches!(directory.get(..4)?, [0, 1, 0, 0] | b"OTTO" | b"true") {
             return None;
         }
-        let tables = usize::from(u16::from_be_bytes([directory[4], *directory.get(5)?]));
+        let tables = usize::from(u16::from_be_bytes([*directory.get(4)?, *directory.get(5)?]));
         let mut place = None;
         for record in directory.get(12..)?.chunks_exact(16).take(tables) {
             match &record[..4] {
