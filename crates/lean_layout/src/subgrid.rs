@@ -1063,13 +1063,25 @@ impl Engine<'_> {
         let own = self.ends(id, axis);
         let more = self.wider(id, axis);
         let mirrored = self.mirrored(id, axis);
+        // The most room that an item without a place needs beside it.
+        let most = |span: usize, whole: (usize, usize)| {
+            let last = (whole.1 - whole.0).max(1).saturating_sub(span);
+            (0..=last)
+                .map(|p| {
+                    let start = if p == 0 { own.0 + ends.0 } else { more };
+                    let end = if p == last { own.1 + ends.1 } else { more };
+                    Ends(start, end)
+                })
+                .reduce(|a, b| if b.0 + b.1 > a.0 + a.1 { b } else { a })
+        };
+        let along = lanes && lanes_are_rows(self.st(id)) == (axis == 1);
         let mut out = Vec::new();
         let mut all: Vec<_> = list
             .iter()
             .copied()
             .zip(found.slots.iter().copied())
             .collect();
-        if lanes && lanes_are_rows(self.st(id)) == (axis == 1) {
+        if along {
             // Where lanes put an item is only known when all have a size.
             for (&c, slot) in list.iter().zip(&found.slots) {
                 let own = if axis == 0 { slot.columns } else { slot.rows };
@@ -1107,6 +1119,9 @@ impl Engine<'_> {
             }
             beside.0 += if a == 0 { ends.0 } else { 0.0 };
             beside.1 += if z == n { ends.1 } else { 0.0 };
+            if along && self.is_free(c, axis) {
+                beside = most(z - a, whole).unwrap_or(beside);
+            }
             *mine = (whole.0 + a, whole.0 + z);
             // Along the other axis only how many tracks there are matters.
             let (other, whole, before) = match axis {
@@ -1128,10 +1143,19 @@ impl Engine<'_> {
     /// the last track. Its gaps are only beside items (CSS Grid 2 section 9).
     fn bare(&self, id: u32, at: (usize, usize), ends: Ends, axis: usize, to: &mut Ghosts) {
         let own = self.ends(id, axis);
+        let around = self.st(self.t.b(id).parent);
+        // In lanes that it may be anywhere in, gaps count for all tracks.
+        let anywhere =
+            is_lanes(around) && lanes_are_rows(around) == (axis == 1) && self.is_free(id, axis);
+        let more = if anywhere { self.wider(id, axis) } else { 0.0 };
+        let need = |i: usize| {
+            let first = if i == at.0 { own.0 + ends.0 } else { more };
+            let last = if i + 1 == at.1 { own.1 + ends.1 } else { more };
+            first + last
+        };
+        let most = (at.0..at.1).map(need).fold(0.0, f32::max);
         for i in at.0..at.1 {
-            let first = if i == at.0 { own.0 + ends.0 } else { 0.0 };
-            let last = if i + 1 == at.1 { own.1 + ends.1 } else { 0.0 };
-            let v = first + last;
+            let v = if anywhere { most } else { need(i) };
             let ghost = match axis {
                 0 => Ghost {
                     min: v,
