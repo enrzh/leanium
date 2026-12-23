@@ -12,17 +12,22 @@ use lean_style::{compute_styles_with, StyleChange, StyleContext, StyleMap, Url};
 use crate::arrive::{Ask, Incoming};
 use crate::codestore::SiteCode;
 use crate::css::{document_base, load_sheets};
+use crate::frames::{Frames, Launch};
 use crate::images::load_images;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{
     LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
 };
-use crate::script_host::Services;
+use crate::script_host::{too_deep, Services};
 use crate::scripts::loading::{Advance, Loading, Start};
 use crate::scripts::run_scripts;
 use crate::security::{PageSecurity, ScriptContext};
+use crate::session::SessionOptions;
 use crate::shadow::Sheets;
 use crate::urls::parse_input_url;
+
+/// A captured page waits for its frames this long after everything else.
+const FRAME_PATIENCE: Duration = Duration::from_secs(4);
 
 /// Loads pages. Sub-resources are fetched on a bounded pool of threads.
 pub struct PageLoader {
@@ -95,6 +100,8 @@ impl PageLoader {
         let ask = Ask {
             url: &url,
             initiator: opts.initiator.as_ref(),
+            frame: None,
+            cancel: lean_net::CancelHandle::new(),
             post: None,
             timeout: opts.overall_deadline,
             max_bytes: opts.max_document_bytes,
@@ -119,6 +126,14 @@ impl PageLoader {
         let cx = context(&final_url, vp);
         let mut services = Services::new(page, opts.image_decoded_budget);
         services.code = SiteCode::open(self.client.profile(), services.page.security.origin());
+        services.frames.launch = Some(Launch {
+            client: self.client.clone(),
+            options: SessionOptions {
+                load: LoadOptions { initiator: None, ..opts.clone() },
+                script_cookies: self.cookies.clone(),
+                ..SessionOptions::default()
+            },
+        });
         let services = Rc::new(RefCell::new(services));
         let start = Start {
             client: &self.client,
@@ -271,7 +286,7 @@ impl PageLoader {
             css_late_fetches: late_fetches,
             images: images.len(),
         };
-        Ok(LoadedPage {
+        let page = LoadedPage {
             url: final_url,
             status,
             document,
@@ -289,8 +304,40 @@ impl PageLoader {
             fonts: RefCell::new(fonts),
             scroll: Cell::new(scroll),
             scrolls,
-        })
+        };
+        show_frames(&services, &page, opts, budget.time_left());
+        Ok(page)
     }
+}
+
+/// Waits until the frames of a page have come to rest, and ends them. Their
+/// pictures stay.
+fn show_frames(services: &RefCell<Services>, page: &LoadedPage, opts: &LoadOptions, left: Duration) {
+    let services = &mut *services.borrow_mut();
+    if !too_deep(&page.document) {
+        services.follow_frames(&page.document);
+    }
+    if services.frames.is_empty() {
+        return;
+    }
+    let vp = opts.viewport;
+    let mut styles = style(page, vp);
+    let mut fonts = page.fonts.take().unwrap_or_default();
+    let layout = crate::render::lay_out(page, &mut styles, &mut fonts, vp);
+    services.place_frames(&layout, &styles, vp.device_pixel_ratio, vp.height * (1.0 + opts.lazy_margin));
+    page.fonts.replace(Some(fonts));
+    page.styles.replace(Some((vp, styles)));
+    let end = Instant::now() + left.min(FRAME_PATIENCE);
+    // At rest twice in a row, as an order may be on its way.
+    let mut rests = 0;
+    while rests < 2 && Instant::now() < end {
+        services.receive_frames();
+        rests = if services.frames.is_busy() || services.frames.is_loading() { 0 } else { rests + 1 };
+        services.frames.take_loads();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    services.receive_frames();
+    services.frames = Frames::default();
 }
 
 /// Empties `<noscript>`. With scripting on, its content is one piece of text

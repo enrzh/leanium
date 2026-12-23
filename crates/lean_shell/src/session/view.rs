@@ -68,7 +68,7 @@ impl lean_layout::ImageResolver for Resolver<'_> {
         if doc.tag(element) == Some(atoms::SVG) {
             return self.0.drawings.borrow_mut().picture(doc, self.1, &self.0.store, self.2, element);
         }
-        if doc.tag(element) == Some(atoms::CANVAS) {
+        if matches!(doc.tag(element), Some(atoms::CANVAS | atoms::IFRAME)) {
             return self.0.canvases.borrow().picture(doc, element);
         }
         let (url, density) = self.0.by_node.get(&element)?;
@@ -492,7 +492,7 @@ impl JsHost for LiveHost {
             if let Some(text) = message.strip_prefix(v.secret.as_str()) {
                 return v.message(text);
             }
-            if self.services.borrow_mut().pictures.hear(message) {
+            if self.services.borrow_mut().hear(message) {
                 return;
             }
             if v.console.len() < MAX_CONSOLE {
@@ -521,6 +521,9 @@ impl JsHost for LiveHost {
                 m.nodes.push(node);
                 return None;
             }
+        }
+        if let Some(answer) = self.services.borrow_mut().answer_frames(dom.document, node) {
+            return Some(answer);
         }
         self.ask(dom, |p| p.bounds(node))
     }

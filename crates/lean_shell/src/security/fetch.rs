@@ -253,7 +253,7 @@ fn is_safelisted_response_header(name: &str) -> bool {
 /// the address must not be less public than the page. Nothing is sent, so there
 /// are no cookies and nothing that a content security policy covers.
 pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url) {
-    client.preconnect_for(url.as_str(), Some(&page.origin.site()), AddressPolicy::AtLeast(page.space));
+    client.preconnect_for(url.as_str(), Some(&page.cache_site()), AddressPolicy::AtLeast(page.space));
 }
 
 enum Failure {
@@ -464,10 +464,20 @@ fn run(
             (true, false) => RequestCookies::Send(CookieContext::SameSite),
             (true, true) => RequestCookies::Send(CookieContext::CrossSiteSubresource),
         };
+        let third = page.partition();
+        if let Some(third) = &third {
+            third.apply(&mut req, &url);
+        }
+        // Where cookies take part, those that are set are kept.
+        let keep = |response: &Response| {
+            if let Some(third) = third.as_ref().filter(|_| include) {
+                third.keep(&url, response);
+            }
+        };
         req.addresses = AddressPolicy::AtLeast(page.space);
         // A copy fetched for one site, origin or credentials mode is not for another.
         let asker = if cors { origin.as_str() } else { "-" };
-        req.cache_partition = Some(format!("{}|{asker}|{include}", own.site()));
+        req.cache_partition = Some(format!("{}|{asker}|{include}", page.cache_site()));
         // Nobody finds what is kept for an origin that ends with the page.
         req.disk_cache = !own.is_opaque();
         req.cache_mode = cache_mode;
@@ -484,6 +494,7 @@ fn run(
 
         // Decides by the status and the headers.
         let judge = |response: &Response| {
+            keep(response);
             if cors {
                 cors_check(response, &origin, include).map_err(Failure::Refused)?;
             } else if tainting == Tainting::Opaque {

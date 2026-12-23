@@ -11,6 +11,7 @@ use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign,
 
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, TextKind};
+use super::frames::Goal;
 use super::hit::{Gesture, Selection};
 use super::{connected, displayed, js_string, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
 use crate::security::ReferrerPolicy;
@@ -82,7 +83,7 @@ pub(super) struct Input {
     by_key: bool,
     hover: Option<NodeId>,
     told: Option<(Cursor, Option<String>)>,
-    point: (f32, f32),
+    pub(super) point: (f32, f32),
     pressed: Option<(NodeId, u8)>,
     buttons: u8,
     /// Text is being selected with the pointer.
@@ -90,6 +91,11 @@ pub(super) struct Input {
     clicks: u32,
     last_click: Option<(Instant, (f32, f32))>,
     popup: Option<NodeId>,
+    /// The frame that has a list open.
+    pub(super) popup_frame: Option<NodeId>,
+    /// The frame that the pointer is over, and how many buttons were pressed there.
+    pub(super) frame: Option<NodeId>,
+    pub(super) frame_buttons: u32,
     /// Text of the page that is selected, and whether the pointer still does.
     pub(super) selection: Option<Selection>,
     pub(super) selecting_page: bool,
@@ -152,7 +158,7 @@ fn common(doc: &Document, x: NodeId, y: NodeId) -> Option<NodeId> {
 }
 
 /// Where the text of a control starts and ends, inside border and padding.
-fn content_box(r: Rect, st: &ComputedStyle) -> Rect {
+pub(crate) fn content_box(r: Rect, st: &ComputedStyle) -> Rect {
     let px = |l: &LengthPercentage| match l {
         LengthPercentage::Px(v) => *v,
         LengthPercentage::Percent(p) => p * r.width,
@@ -264,12 +270,19 @@ impl PageSession<'_> {
         let moved = self.input.point != point;
         self.input.point = point;
         let hit = if kind == MouseKind::Leave { None } else { self.hit(point) };
-        let over = hit.is_some_and(|h| h.scroll_node.is_some());
+        // In a frame, the wheel may be for that.
+        let over = hit.is_some_and(|h| h.scroll_node.is_some() || self.frame(h.node).is_some());
         if over != self.input.over_scroller {
             self.input.over_scroller = over;
             self.update_listens();
         }
         self.hover(hit, mods);
+        if self.mouse_in_frame(kind, hit, mods, now) {
+            return;
+        }
+        if matches!(kind, MouseKind::Down(_)) {
+            self.touched = Some(now);
+        }
         let Some(hit) = hit else { return };
         let target = hit.node;
         match kind {
@@ -462,6 +475,9 @@ impl PageSession<'_> {
     pub(super) fn wheel(&mut self, point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool, now: Instant) {
         self.input.point = point;
         let target = self.hit(point).map(|h| h.node);
+        if target.is_some_and(|t| self.wheel_in_frame(t, delta, mods, notched, now)) {
+            return;
+        }
         let go = match target {
             Some(target) if self.heard(&["wheel"]) => {
                 let fields = format!(
@@ -585,7 +601,7 @@ impl PageSession<'_> {
     }
 
     fn follow(&mut self, link: NodeId, new_tab: bool) {
-        let (url, blank, referrer) = self.engine.doc(|d| {
+        let (url, name, referrer) = self.engine.doc(|d| {
             let rel = d.attr(link, a::REL).unwrap_or("");
             let referrer = if rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
                 Some(ReferrerPolicy::NoReferrer)
@@ -593,7 +609,7 @@ impl PageSession<'_> {
                 d.attr(link, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse)
             };
             let url = d.attr(link, a::HREF).and_then(|h| resolve_link(self.page_url, &self.base, h));
-            (url, d.attr_by_name(link, "target").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank")), referrer)
+            (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
         let Some(url) = url else { return };
         let bare = |u: &Url| {
@@ -601,7 +617,11 @@ impl PageSession<'_> {
             u.set_fragment(None);
             u
         };
-        if new_tab || blank {
+        let goal = if new_tab { Goal::NewTab } else { self.goal(&name) };
+        if let Goal::Window(id) = goal {
+            let to = self.navigation(url, None, referrer, false);
+            self.lead(id, to);
+        } else if goal == Goal::NewTab {
             self.navigate(url, None, true, false, referrer, false);
         } else if url.fragment().is_some() && bare(&url) == bare(&self.url) {
             self.go_to_fragment(url);
@@ -634,8 +654,15 @@ impl PageSession<'_> {
             let base = &self.base;
             connected(d, form).then(|| forms::submission(d, form, by, &self.url, base)).flatten()
         });
-        if let Some((url, post, new_tab)) = to {
+        if let Some((url, post, name)) = to {
             if self.security.allows_form_action(&url) {
+                let new_tab = match self.goal(&name) {
+                    Goal::Window(id) => {
+                        let to = self.navigation(url, post, None, true);
+                        return self.lead(id, to);
+                    }
+                    goal => goal == Goal::NewTab,
+                };
                 self.navigate(url, post, new_tab, false, None, true);
             }
         }
@@ -687,6 +714,9 @@ impl PageSession<'_> {
     }
 
     pub(super) fn choose(&mut self, option: Option<usize>) {
+        if self.choose_in_frame(option) {
+            return;
+        }
         let Some(select) = self.input.popup.take() else { return };
         self.updates.push(Update::Popup(None));
         if let Some(i) = option {
@@ -728,7 +758,7 @@ impl PageSession<'_> {
     }
 
     /// Moves the focus as the user wants it.
-    fn set_focus(&mut self, to: Option<NodeId>) {
+    pub(super) fn set_focus(&mut self, to: Option<NodeId>) {
         if to == self.input.focus {
             return;
         }
@@ -748,10 +778,19 @@ impl PageSession<'_> {
         }
     }
 
+    /// A frame was pressed.
+    pub(super) fn focus_frame(&mut self, node: NodeId) {
+        self.input.by_key = false;
+        self.set_focus(Some(node));
+    }
+
     /// The focus has moved.
     pub(super) fn focus_moved(&mut self, to: Option<NodeId>) {
         let to = to.filter(|&n| self.engine.doc(|d| connected(d, n)));
-        self.input.focus = to;
+        let old = std::mem::replace(&mut self.input.focus, to);
+        if old != to {
+            self.focus_left(old);
+        }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
         let visible = self.input.ring || kind.is_some();
@@ -775,7 +814,7 @@ impl PageSession<'_> {
     }
 
     /// Moves the focus to the next element in the order of the Tab key.
-    fn focus_next(&mut self, back: bool) {
+    pub(super) fn focus_next(&mut self, back: bool) {
         let order: Vec<NodeId> = {
             let v = self.view.borrow();
             let Some(styles) = &v.styles else { return };
@@ -783,16 +822,26 @@ impl PageSession<'_> {
                 let mut all: Vec<(bool, i32, NodeId)> = below(d, d.root())
                     .filter_map(|n| forms::tab_index(d, n).map(|i| (i == 0, i, n)))
                     .filter(|&(_, _, n)| displayed(d, styles, n))
+                    .filter(|&(_, _, n)| d.tag(n) != Some(a::IFRAME) || self.frame(n).is_some())
                     .collect();
                 // Stable, so elements with the same index stay in order.
                 all.sort_by_key(|&(zero, i, _)| (zero, i));
                 all.into_iter().map(|(_, _, n)| n).collect()
             })
         };
+        let at = self.input.focus.and_then(|f| order.iter().position(|&n| n == f));
+        // From the last one in a frame, the way leads out of it.
+        let last = match at {
+            None => order.is_empty(),
+            Some(i) => i == if back { 0 } else { order.len() - 1 },
+        };
+        if last && self.is_framed() {
+            self.exit = Some(back);
+            return self.set_focus(None);
+        }
         if order.is_empty() {
             return;
         }
-        let at = self.input.focus.and_then(|f| order.iter().position(|&n| n == f));
         let next = match (at, back) {
             (None, false) => 0,
             (None, true) => order.len() - 1,
@@ -803,6 +852,7 @@ impl PageSession<'_> {
         self.set_focus(Some(order[next]));
         self.input.by_key = false;
         self.show = self.input.focus;
+        self.tab_into_frame(back);
     }
 
     // ----- the keyboard -----
@@ -817,6 +867,9 @@ impl PageSession<'_> {
     }
 
     pub(super) fn key(&mut self, key: Key, mods: Mods, down: bool, paste: Option<String>) {
+        if self.key_in_frame(&key, mods, down, &paste) {
+            return;
+        }
         let Some(target) = self.key_target() else {
             if down {
                 self.updates.push(Update::KeyDefault(key, mods));

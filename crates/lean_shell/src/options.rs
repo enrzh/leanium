@@ -213,6 +213,11 @@ impl Budget {
         }
     }
 
+    /// Until the deadline of the load.
+    pub fn time_left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
     /// Keeps requests that were sent ahead of time for the stage that needs
     /// them.
     pub fn keep_early(&self, early: Option<Early>) {

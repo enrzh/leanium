@@ -1,0 +1,280 @@
+//! What a document and the thread of a frame in it tell each other.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use lean_net::CancelHandle;
+use lean_style::Cursor;
+
+use super::group::Group;
+use crate::options::Viewport;
+use crate::security::Embedding;
+use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
+
+/// News kept until the document around takes them.
+const MAX_NEWS: usize = 500;
+
+/// What a frame is to show.
+pub(crate) struct Target {
+    pub to: Navigation,
+    /// The text of the document (`srcdoc`), instead of what is at the URL.
+    pub inline: Option<String>,
+    pub embedding: Embedding,
+}
+
+/// What a frame is told.
+pub(crate) enum Order {
+    /// Input, and what else a page is told.
+    Command(Command),
+    Size(Viewport),
+    /// Whether it is close to what the user sees.
+    Shown(bool),
+    /// The tab went to the back or came to the front.
+    Visible(bool),
+    Freeze,
+    /// The keyboard comes with Tab, and whether backwards; or it leaves.
+    Focus(bool),
+    Blur,
+    /// All pixels are needed again.
+    Again,
+    Go(Box<Target>),
+    /// Another document leads it elsewhere.
+    Lead(Navigation),
+}
+
+/// What a frame tells once.
+pub(crate) enum News {
+    Hover(Cursor, Option<String>),
+    /// In coordinates of its viewport.
+    Popup(Option<Popup>),
+    Clipboard(String),
+    /// A key that nobody wanted.
+    Key(Key, Mods),
+    /// The keyboard leaves it with Tab, and whether backwards.
+    Out(bool),
+    /// A new tab.
+    Open(Navigation),
+    Console(String),
+}
+
+/// How a frame is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Status {
+    /// Documents that were loaded so far, those that failed included.
+    pub loads: u32,
+    /// Something may still change soon.
+    pub busy: bool,
+    pub scroll: (f32, f32),
+    pub most: (f32, f32),
+    /// The wheel may be for something in it.
+    pub wheel: bool,
+    pub editing: bool,
+    /// It must not be thrown away.
+    pub held: bool,
+}
+
+/// Some rows of the picture of a frame, as RGBA that is not premultiplied.
+pub(crate) struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// The first of the rows.
+    pub top: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Box_ {
+    orders: VecDeque<Order>,
+    ended: bool,
+    poked: bool,
+    status: Status,
+    news: Vec<News>,
+    picture: Option<Picture>,
+    /// There was one, and now there is nothing to see.
+    blank: bool,
+}
+
+/// What there is from a frame.
+pub(crate) struct Parcel {
+    pub status: Status,
+    pub news: Vec<News>,
+    pub picture: Option<Picture>,
+    pub blank: bool,
+}
+
+/// Between the document `owner` and one of its frames.
+pub(crate) struct Mailbox {
+    state: Mutex<Box_>,
+    wake: Condvar,
+    /// There is something for the owner.
+    full: AtomicBool,
+    /// Ends the frame, also in the middle of a script or a request.
+    pub cancel: Cancel,
+    pub request: CancelHandle,
+    group: Arc<Group>,
+    owner: u32,
+}
+
+impl Mailbox {
+    pub fn new(group: Arc<Group>, owner: u32) -> Mailbox {
+        let state = Box_ { status: Status { busy: true, ..Status::default() }, ..Box_::default() };
+        Mailbox {
+            state: Mutex::new(state),
+            wake: Condvar::new(),
+            full: AtomicBool::new(false),
+            cancel: Cancel::default(),
+            request: CancelHandle::new(),
+            group,
+            owner,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Box_> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // ----- the document around -----
+
+    pub fn order(&self, order: Order) {
+        let mut s = self.lock();
+        // Only the last place of the pointer and the last size count.
+        let same = |old: &Order| match (old, &order) {
+            (Order::Size(_), Order::Size(_)) | (Order::Shown(_), Order::Shown(_)) => true,
+            (Order::Command(Command::Mouse { kind: a, .. }), Order::Command(Command::Mouse { kind: b, .. })) => {
+                a == b && *a == crate::session::MouseKind::Move
+            }
+            _ => false,
+        };
+        if s.orders.back().is_some_and(same) {
+            s.orders.pop_back();
+        }
+        s.orders.push_back(order);
+        s.status.busy = true;
+        drop(s);
+        self.wake.notify_all();
+    }
+
+    /// Ends the frame.
+    pub fn end(&self) {
+        self.lock().ended = true;
+        self.cancel.cancel();
+        self.request.cancel();
+        self.wake.notify_all();
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.full.load(Ordering::Acquire)
+    }
+
+    pub fn take(&self) -> Option<Parcel> {
+        if !self.full.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let mut s = self.lock();
+        let parcel = Parcel {
+            status: s.status,
+            news: std::mem::take(&mut s.news),
+            picture: s.picture.take(),
+            blank: std::mem::take(&mut s.blank),
+        };
+        drop(s);
+        if parcel.picture.is_some() {
+            // It may paint the next one.
+            self.wake.notify_all();
+        }
+        Some(parcel)
+    }
+
+    /// How the frame is right now.
+    pub fn status(&self) -> Status {
+        self.lock().status
+    }
+
+    // ----- the frame -----
+
+    fn tell(&self, f: impl FnOnce(&mut Box_)) {
+        f(&mut self.lock());
+        self.full.store(true, Ordering::Release);
+        self.group.ring(self.owner);
+    }
+
+    /// Something has arrived for the frame from elsewhere.
+    pub fn poke(&self) {
+        self.lock().poked = true;
+        self.wake.notify_all();
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.lock().ended
+    }
+
+    pub fn next(&self) -> Option<Order> {
+        self.lock().orders.pop_front()
+    }
+
+    /// Takes the last size that was asked for, waiting for one until `until`.
+    pub fn await_size(&self, until: Instant) -> Option<Viewport> {
+        let mut s = self.lock();
+        loop {
+            let size = s.orders.iter().rev().find_map(|o| if let Order::Size(v) = o { Some(*v) } else { None });
+            let left = until.saturating_duration_since(Instant::now());
+            if size.is_some() || s.ended || left.is_zero() {
+                return size;
+            }
+            s = self.wake.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.lock().picture.is_none()
+    }
+
+    pub fn show(&self, picture: Picture) {
+        self.tell(|s| (s.picture, s.blank) = (Some(picture), false));
+    }
+
+    pub fn clear(&self) {
+        self.tell(|s| (s.picture, s.blank) = (None, true));
+    }
+
+    pub fn news(&self, news: News) {
+        self.tell(|s| {
+            if s.news.len() < MAX_NEWS {
+                s.news.push(news);
+            }
+        });
+    }
+
+    pub fn set_status(&self, status: Status) {
+        if self.lock().status != status {
+            self.tell(|s| s.status = status);
+        }
+    }
+
+    /// Waits for something to do. The frame counts as busy after that, until it
+    /// says otherwise.
+    pub fn sleep(&self, until: Option<Instant>) {
+        let mut s = self.lock();
+        while !(s.ended || s.poked || !s.orders.is_empty()) {
+            let Some(until) = until else {
+                s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            s = self.wake.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+            if s.picture.is_none() {
+                // The last one was taken.
+                break;
+            }
+        }
+        if s.poked || !s.orders.is_empty() {
+            s.status.busy = true;
+        }
+        s.poked = false;
+    }
+}

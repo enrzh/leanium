@@ -8,6 +8,7 @@ use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Preflights, SubresourceRequest};
+use super::frame::Framing;
 use super::navigate::{FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
@@ -28,6 +29,8 @@ pub struct PageSecurity {
     /// for the page.
     pub(super) secure: bool,
     pub(super) local: bool,
+    /// What is around the document if it is in a frame.
+    pub(super) framing: Option<Arc<Framing>>,
     /// `content` of the `<meta>` policies already in `policies`.
     seen_meta: Vec<String>,
     shared: Arc<Shared>,
@@ -47,6 +50,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl PageSecurity {
+    /// The URL of the document.
+    pub(crate) fn url(&self) -> &Url {
+        &self.url
+    }
+
     /// For a document with this final URL and these response headers that came
     /// from `space`. `None` (unknown, as behind a proxy) counts as public,
     /// which is the strictest.
@@ -75,9 +83,15 @@ impl PageSecurity {
             space,
             secure: url.scheme() == "https",
             local: url.scheme() == "file",
+            framing: None,
             seen_meta: Vec::new(),
             shared: Arc::default(),
         }
+    }
+
+    /// For another document that is like this one, with notes of its own.
+    pub(super) fn twin(&self) -> PageSecurity {
+        PageSecurity { shared: Arc::default(), ..self.clone() }
     }
 
     /// For the requests that a worker of this page makes with `fetch`,

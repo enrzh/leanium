@@ -237,7 +237,7 @@ pub(crate) fn submission(
     submitter: Option<NodeId>,
     page: &Url,
     base: &Url,
-) -> Option<(Url, Option<Vec<u8>>, bool)> {
+) -> Option<(Url, Option<Vec<u8>>, String)> {
     let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
     let of = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(str::trim);
     let action = of("action").filter(|s| !s.is_empty());
@@ -246,17 +246,17 @@ pub(crate) fn submission(
         None => page.clone(),
     };
     url.set_fragment(None);
-    let new_tab = of("target").is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+    let window = of("target").unwrap_or("").to_owned();
     let data = encode(&entries(doc, form, submitter));
     let method = of("method").unwrap_or("get").to_ascii_lowercase();
     match method.as_str() {
         "dialog" => None,
-        "post" if matches!(url.scheme(), "http" | "https") => Some((url, Some(data.into_bytes()), new_tab)),
+        "post" if matches!(url.scheme(), "http" | "https") => Some((url, Some(data.into_bytes()), window)),
         _ => {
             if matches!(url.scheme(), "http" | "https" | "file") {
                 url.set_query(Some(&data));
             }
-            Some((url, None, new_tab))
+            Some((url, None, window))
         }
     }
 }
@@ -270,7 +270,7 @@ pub(crate) fn is_focusable(doc: &Document, node: NodeId) -> bool {
         return true;
     }
     match html(doc, node) {
-        Some(a::BUTTON | a::SELECT | a::TEXTAREA) => true,
+        Some(a::BUTTON | a::SELECT | a::TEXTAREA | a::IFRAME) => true,
         Some(a::INPUT) => input_type(doc, node).is_some_and(|t| t != "hidden"),
         Some(a::A | a::AREA) => doc.attr(node, a::HREF).is_some(),
         Some(_) => doc.tag_name(node).is_some_and(|t| t == "summary"),
@@ -314,7 +314,7 @@ mod tests {
             url.as_str(),
             "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
         );
-        assert!(body.is_none() && !tab);
+        assert!(body.is_none() && tab.is_empty());
     }
 
     #[test]

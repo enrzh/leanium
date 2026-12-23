@@ -10,7 +10,7 @@ use lean_net::{AddressSpace, CacheMode, CancelHandle, Client, Response};
 use lean_style::Url;
 
 use crate::pool::Wake;
-use crate::security::{fetch_document, Initiator, Piece};
+use crate::security::{fetch_document, Embedding, Initiator, Piece};
 
 /// The encoding may be declared in this many bytes.
 const PRESCAN: usize = 1024;
@@ -33,6 +33,10 @@ enum Message {
 pub(crate) struct Ask<'a> {
     pub url: &'a Url,
     pub initiator: Option<&'a Initiator>,
+    /// The frame that shows it, if it is not a page of its own.
+    pub frame: Option<&'a Embedding>,
+    /// Ends the request from outside.
+    pub cancel: CancelHandle,
     /// The body of a form.
     pub post: Option<&'a [u8]>,
     pub timeout: Duration,
@@ -60,7 +64,7 @@ impl Incoming {
         let (client, theirs) = (client.clone(), wake.clone());
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.map(<[u8]>::to_vec));
         let limits = (ask.timeout, ask.max_bytes, ask.cache_mode);
-        let cancel = CancelHandle::new();
+        let (frame, cancel) = (ask.frame.cloned(), ask.cancel);
         let theirs_to_end = cancel.clone();
         let thread = std::thread::spawn(move || {
             let send = |m| {
@@ -74,7 +78,7 @@ impl Incoming {
                     Piece::Data(data) => Message::Data(data.to_vec()),
                 })
             };
-            let end = fetch_document(&client, &url, initiator.as_ref(), post.as_deref(), limits, &theirs_to_end, &mut sink);
+            let end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_deref(), limits, &theirs_to_end, &mut sink);
             send(Message::End(end));
         });
         match messages.recv() {
@@ -84,6 +88,18 @@ impl Incoming {
                 Err(e)
             }
             _ => Err("the request ended without an answer".into()),
+        }
+    }
+
+    /// A document whose text is here.
+    pub fn of(text: &str) -> Incoming {
+        Incoming {
+            messages: mpsc::channel().1,
+            bytes: text.as_bytes().to_vec(),
+            end: Some(Ok(())),
+            wake: Wake::default(),
+            thread: None,
+            cancel: CancelHandle::new(),
         }
     }
 

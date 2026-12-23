@@ -10,6 +10,7 @@
 //! * `script`: answers for the script engine, and what script says about its
 //!   requests.
 //! * `navigate`: fetching the document.
+//! * `frame`: documents in frames: who may embed whom, `sandbox`, third parties.
 //! * `socket`: WebSockets.
 //!
 //! # Requests ahead of time
@@ -56,6 +57,7 @@
 
 mod csp;
 mod fetch;
+mod frame;
 mod integrity;
 mod navigate;
 mod origin;
@@ -69,6 +71,7 @@ pub use fetch::{
 };
 pub use integrity::integrity_matches;
 pub use navigate::{FormRules, Initiator};
+pub(crate) use frame::Embedding;
 pub(crate) use fetch::{preconnect, stream_subresource, Carriage, Part};
 pub(crate) use navigate::{fetch_document, Piece};
 pub use origin::{Origin, ReferrerPolicy};

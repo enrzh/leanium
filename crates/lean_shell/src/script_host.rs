@@ -26,6 +26,7 @@ use crate::codestore::SiteCode;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
+use crate::frames::{Frames, Place};
 use crate::incremental::Look;
 use crate::page::ResourceError;
 use crate::pool::Wake;
@@ -203,6 +204,8 @@ pub(crate) struct Services {
     pub canvases: SharedCanvases,
     /// The pictures that they may draw.
     pub pictures: Pictures,
+    /// The documents in this one.
+    pub frames: Frames,
 }
 
 impl Services {
@@ -219,12 +222,67 @@ impl Services {
         }
     }
 
+    /// Takes a message of the scripts that the shell adds to a page. Returns
+    /// whether it is one.
+    pub fn hear(&mut self, message: &str) -> bool {
+        self.pictures.hear(message) || self.frames.hear(message, &self.page.security)
+    }
+
+    /// Looks which frames the document has now. Returns whether there are
+    /// others.
+    pub fn follow_frames(&mut self, doc: &Document) -> bool {
+        let security = self.page.security.clone();
+        let own = security.url();
+        let base = crate::css::document_base(doc, own);
+        let base = if security.allows_base(&base) { &base } else { own };
+        self.frames.follow(doc, base, &self.page.security, &mut self.canvases.borrow_mut())
+    }
+
+    /// Tells the frames of a page that is only captured where they are.
+    /// `ratio` are device pixels per CSS px, `far` how far down one that is
+    /// lazy is loaded.
+    pub fn place_frames(&mut self, layout: &lean_layout::LayoutResult, styles: &StyleMap, ratio: f32, far: f32) {
+        let mut index = lean_layout::BoxIndex::default();
+        let places: HashMap<NodeId, Place> = self
+            .frames
+            .nodes()
+            .into_iter()
+            .filter_map(|node| {
+                let rect = layout.node_rect_with(node, &mut index)?;
+                let r = crate::session::content_box(rect, styles.get(node)?);
+                // It may be a capture of the whole page.
+                Some((node, Place { size: (r.width, r.height), ratio, near: r.y < far, shown: true }))
+            })
+            .collect();
+        let find = |node: NodeId| places.get(&node).copied().unwrap_or(Place { ratio, ..Place::default() });
+        self.frames.place(&mut self.canvases.borrow_mut(), find);
+    }
+
+    /// Takes what frames have sent. Returns whether there was anything.
+    pub fn receive_frames(&mut self) -> bool {
+        self.frames.receive(&mut self.canvases.borrow_mut())
+    }
+
+    /// The answer to a question about frames, if the one for the rectangle of
+    /// an element is part of one.
+    pub fn answer_frames(&mut self, doc: &Document, node: NodeId) -> Option<[f64; 4]> {
+        if !self.frames.is_asked() {
+            return None;
+        }
+        // Script may have made the frame just now.
+        if doc.tag(node) == Some(lean_dom::atoms::IFRAME) && !self.frames.nodes().contains(&node) {
+            self.follow_frames(doc);
+        }
+        Some(self.frames.answer(node))
+    }
+
     /// `decoded` limits the bytes of decoded pictures.
     pub fn new(page: ScriptContext, decoded: usize) -> Services {
         Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             pictures: Pictures::default(),
+            frames: Frames::default(),
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -795,7 +853,7 @@ impl JsHost for ShellHost {
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {
-        if self.services.borrow_mut().pictures.hear(message) {
+        if self.services.borrow_mut().hear(message) {
             return;
         }
         if self.console {
@@ -815,6 +873,9 @@ impl JsHost for ShellHost {
     }
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        if let Some(answer) = self.services.borrow_mut().answer_frames(view.document, node) {
+            return Some(answer);
+        }
         self.ask(view, |p| p.bounds(node))
     }
 

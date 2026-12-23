@@ -437,6 +437,10 @@ enum Answer {
     Worker(u32, Result<WorkerSource, String>),
     /// Of an `<img>` that script may draw; whether there is one.
     Picture(NodeId, bool),
+    /// The document of an `<iframe>` was loaded.
+    Frame(NodeId),
+    /// What brings a message from another frame to its listeners.
+    Letter(String),
 }
 
 /// What the driver waits for, for the report.
@@ -622,6 +626,13 @@ impl<'a> Driver<'a> {
         let hook = format!("{}(\"{secret}\")", canvas::HOOK);
         d.services.borrow_mut().pictures.secret = secret;
         d.enter(|js| js.eval(&hook, "leanium:canvas").map(drop));
+        let hook = {
+            let services = &mut *d.services.borrow_mut();
+            services.frames.enter(&services.page.security, &services.bell);
+            services.frames.stale = true;
+            services.frames.hook()
+        };
+        d.enter(|js| js.eval(&hook, "leanium:frames").map(drop));
         for map in &import_maps {
             d.enter(|js| js.set_import_map(map));
         }
@@ -796,6 +807,8 @@ impl<'a> Driver<'a> {
                     Answer::Picture(node, loaded) => {
                         js.dispatch_event(node, if loaded { "load" } else { "error" }, false);
                     }
+                    Answer::Frame(node) => drop(js.dispatch_event(node, "load", false)),
+                    Answer::Letter(source) => return js.eval(&source, "leanium:frames").map(drop),
                 }
                 Ok(())
             });
@@ -807,6 +820,10 @@ impl<'a> Driver<'a> {
         let changed = !new.is_empty();
         self.report.mutations += new.records.len();
         self.services.borrow_mut().forget_nodes(&new);
+        // The session looks for itself, as it also has pages without scripts.
+        if changed && self.clock.skips() {
+            self.services.borrow_mut().frames.stale = true;
+        }
         let all = &mut self.mutations;
         if new.overflowed || all.records.len() + new.records.len() > 1 << 18 {
             all.records = Vec::new();
@@ -820,7 +837,7 @@ impl<'a> Driver<'a> {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
-        if self.read_streams() | self.read_sockets() {
+        if self.read_streams() | self.read_sockets() | self.read_frames() {
             self.received += 1;
             return true;
         }
@@ -918,6 +935,69 @@ impl<'a> Driver<'a> {
             }
         }
         true
+    }
+
+    /// Looks which frames the document has now.
+    fn follow_frames(&mut self) {
+        if !self.services.borrow().frames.stale {
+            return;
+        }
+        let services = &self.services;
+        if self.js.with_document(|doc| services.borrow_mut().follow_frames(doc)) {
+            let sync = format!("{}.sync()", self.services.borrow().frames.api);
+            self.enter(|js| js.eval(&sync, "leanium:frames").map(drop));
+        }
+    }
+
+    /// Takes what other documents of the page have sent to this one. Returns
+    /// whether there was anything.
+    fn read_frames(&mut self) -> bool {
+        let services = &mut *self.services.borrow_mut();
+        let pictures = self.clock.skips() && services.receive_frames();
+        if !services.frames.has_post() {
+            return pictures;
+        }
+        self.answers.extend(services.frames.take_loads().into_iter().map(Answer::Frame));
+        let letters = services.frames.take_letters();
+        self.answers.extend(letters.iter().map(|l| Answer::Letter(services.frames.delivery(l))));
+        true
+    }
+
+    /// For a page that is only captured: says how large its frames are, and does
+    /// what its scripts want of them.
+    fn mind_frames(&mut self) {
+        self.follow_frames();
+        let leads = self.services.borrow_mut().frames.take_leads();
+        for lead in leads {
+            let to = crate::session::Navigation {
+                url: lead.url,
+                initiator: Some(self.security.as_initiator()),
+                ..Default::default()
+            };
+            let services = &mut *self.services.borrow_mut();
+            let me = services.frames.seat.me;
+            // The page itself stays where it is, as with a link.
+            if lead.id != me && services.frames.seat.group.may_lead(me, lead.id) {
+                self.js.with_document(|doc| services.frames.lead(lead.id, to, doc, &self.security));
+            }
+        }
+        if !self.loading.as_ref().is_none_or(Loading::is_parsed) || !self.services.borrow().frames.wants_places() {
+            return;
+        }
+        let (services, cx, opts) = (&self.services, &self.cx, self.opts);
+        self.js.with_view(|view| {
+            let services = &mut *services.borrow_mut();
+            if too_deep(view.document) {
+                return;
+            }
+            services.bring_up(view, cx, Need::Layout);
+            let boxes = std::mem::take(&mut services.boxes);
+            if let (Some(styles), Some(layout)) = (&boxes.styles, &boxes.layout) {
+                let v = opts.viewport;
+                services.place_frames(layout, styles, v.device_pixel_ratio, v.height * (1.0 + opts.lazy_margin));
+            }
+            services.boxes = boxes;
+        });
     }
 
     /// Before `load`, a page with canvases has the pictures of the document.
@@ -1064,6 +1144,7 @@ impl<'a> Driver<'a> {
     /// The whole life of the page.
     fn page(&mut self) {
         self.run_document();
+        self.mind_frames();
 
         // `load` waits for async scripts and for what scripts inserted.
         while self.pending_before_load() && !self.left.is_zero() {
@@ -1177,6 +1258,8 @@ impl<'a> Driver<'a> {
         let waiting = |s: &Script| s.when == When::Async && !matches!(s.source, Source::Done);
         self.loading.as_ref().is_some_and(Loading::is_busy)
             || self.services.borrow().pictures.is_waiting()
+            || self.services.borrow().frames.is_loading()
+            || self.answers.iter().any(|a| matches!(a, Answer::Frame(_)))
             || self.orders.in_flight > 0
             && (self.blocking > 0 || !self.inserted_modules.is_empty() || self.scripts.iter().any(waiting))
     }
@@ -1232,6 +1315,7 @@ impl<'a> Driver<'a> {
     /// first: a timer, the network, or the animation frame at `frame`. Returns
     /// whether nothing is left to do that is worth waiting for.
     fn turn(&mut self, frame: Option<Duration>) -> bool {
+        self.mind_frames();
         self.deliver();
         while self.receive(Duration::ZERO) {}
         self.mind_workers(Some(self.opts.scripts.budget / 2));

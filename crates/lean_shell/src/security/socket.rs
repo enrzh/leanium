@@ -45,8 +45,12 @@ impl PageSecurity {
         let mut request = WsRequest::new(url);
         request.origin = Some(self.origin.to_string());
         request.cookies = RequestCookies::Send(context);
+        if self.is_third_party() {
+            // `WsRequest` takes no cookies of our own.
+            request.cookies = RequestCookies::Omit;
+        }
         request.addresses = AddressPolicy::AtLeast(self.space);
-        request.cache_partition = Some(format!("{}|{}|true", self.origin.site(), self.origin));
+        request.cache_partition = Some(format!("{}|{}|true", self.cache_site(), self.origin));
         Ok(request)
     }
 }

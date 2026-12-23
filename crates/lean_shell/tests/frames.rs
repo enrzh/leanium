@@ -1,0 +1,319 @@
+//! `<iframe>`: documents in documents, in captures and in live pages. Who may
+//! frame what is in `live_security.rs`. Pages come from a local HTTP server.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_paint::{render, Color, FontContext, Pixmap, Rect};
+use lean_shell::session::{
+    Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update,
+};
+use lean_shell::{capture, default_renderer, style, CaptureOptions, LoadOptions, PageLoader, Viewport};
+
+type Routes = Vec<(&'static str, String)>;
+type Hits = Arc<Mutex<HashMap<String, usize>>>;
+
+/// HTML by path; `/` has no margins and `heard`, the messages it got.
+fn serve(top: &str, mut routes: Routes) -> (String, Hits) {
+    let head = "<!doctype html><style>body{margin:0}iframe{display:block;border:0}</style>
+        <script>const heard = []; onmessage = e => heard.push(typeof e.data === 'string' ? e.data : JSON.stringify(e.data))</script>";
+    routes.push(("/", format!("{head}{top}")));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Hits::default();
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            *counter.lock().unwrap().entry(path.clone()).or_default() += 1;
+            let body = routes.iter().find(|r| r.0 == path).map_or("", |r| r.1.as_str());
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close";
+            let _ = write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    (origin, hits)
+}
+
+const VIEWPORT: Viewport = Viewport { width: 400.0, height: 300.0, device_pixel_ratio: 1.0 };
+const RED: (u8, u8, u8) = (255, 0, 0);
+const LIME: (u8, u8, u8) = (0, 255, 0);
+const BLUE: (u8, u8, u8) = (0, 0, 255);
+const WHITE: (u8, u8, u8) = (255, 255, 255);
+
+fn color(p: &Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
+    let p = p.pixel(x, y).unwrap();
+    (p.red(), p.green(), p.blue())
+}
+
+fn shot(top: &str, routes: Routes, scripts: bool) -> (Pixmap, Hits) {
+    let (origin, hits) = serve(top, routes);
+    let mut o = LoadOptions { viewport: VIEWPORT, ..LoadOptions::default() };
+    o.scripts.enabled = scripts;
+    let page = PageLoader::new().load(&format!("{origin}/"), &o).unwrap();
+    let (mut fonts, mut styles) = (FontContext::new(), style(&page, VIEWPORT));
+    let opts = CaptureOptions { viewport: VIEWPORT, full_page: false, background: Color::WHITE };
+    let c = capture(&page, &mut styles, default_renderer(), &mut fonts, &opts).unwrap();
+    (Pixmap::decode_png(&c.png).unwrap(), hits)
+}
+
+const TWO: &str = "<iframe src=/a width=200 height=100 style='border:10px solid blue;padding:5px'></iframe>
+    <iframe srcdoc='<body style=\"margin:0;background:red\"><iframe src=/b style=\"border:0;margin:20px\" width=50 height=20></iframe>' height=80></iframe>
+    <iframe src=/far loading=lazy style='margin-top:9000px'></iframe>";
+
+#[test]
+fn captures_show_frames() {
+    for scripts in [true, false] {
+        let routes = vec![
+            ("/a", "<body bgcolor=lime><script>document.body.style.background = innerWidth == 200 && innerHeight == 100 ? 'red' : 'black'</script>".into()),
+            ("/b", "<body bgcolor=blue>".into()),
+            ("/far", "far".into()),
+        ];
+        let (p, hits) = shot(TWO, routes, scripts);
+        let inside = if scripts { RED } else { LIME };
+        let first = [(5, 5), (12, 12), (17, 17), (212, 112), (217, 117)].map(|(x, y)| color(&p, x, y));
+        assert_eq!(first, [BLUE, WHITE, inside, inside, WHITE], "scripts: {scripts}");
+        // The second one starts at 130, and has one in it.
+        assert_eq!([(5, 135), (25, 155), (65, 165), (75, 165)].map(|(x, y)| color(&p, x, y)), [RED, BLUE, BLUE, RED]);
+        assert_eq!(hits.lock().unwrap().get("/far"), None, "it is lazy");
+    }
+}
+
+struct Page<'a>(PageSession<'a>, Vec<Update>);
+
+fn visit(top: &str, routes: Routes, f: impl FnOnce(&mut Page, &Hits)) {
+    let (origin, hits) = serve(top, routes);
+    let mut o = SessionOptions::default();
+    o.load.viewport = VIEWPORT;
+    let mut arrived = Arrived::fetch(&Arc::new(Client::new(Default::default())), &Navigation::to(format!("{origin}/")), o).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    f(&mut Page(s, Vec::new()), &hits);
+}
+
+impl Page<'_> {
+    fn run(&mut self) {
+        let now = Instant::now();
+        if self.0.wake_at(now).is_some_and(|t| t <= now) {
+            self.0.run(now);
+        }
+        self.0.refresh();
+        self.1.extend(self.0.take_updates());
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.0.command(Command::Eval(js.into()), Instant::now());
+        self.run();
+        let at = self.1.iter().rposition(|u| matches!(u, Update::Evaluated(_))).unwrap();
+        let Update::Evaluated(result) = self.1.remove(at) else { unreachable!() };
+        result.unwrap_or_else(|e| panic!("{js}: {e}"))
+    }
+
+    fn wait(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done(self) {
+            assert!(Instant::now() < end, "{what} does not happen: {}", self.eval("heard.join('; ')"));
+            self.run();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn hears(&mut self, what: &str) {
+        self.wait(what, |p| p.eval("heard.join('; ')").contains(what));
+        self.eval("heard.length = 0");
+    }
+
+    fn color(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        let area = Rect::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height);
+        let paint = self.0.paint(|l, fonts, images| {
+            render(&l.display_list(fonts, area), images, fonts, 400, 300, 1.0, Color::WHITE).unwrap()
+        });
+        paint.map_or((1, 2, 3), |p| color(&p, x, y))
+    }
+
+    fn turns(&mut self, x: u32, y: u32, to: (u8, u8, u8)) {
+        self.wait(&format!("{to:?} at {x} {y}"), |p| p.color(x, y) == to);
+    }
+
+    fn mouse(&mut self, kind: MouseKind, point: (f32, f32)) {
+        self.0.command(Command::Mouse { kind, point, mods: Mods::default() }, Instant::now());
+        self.run();
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            self.mouse(kind, (x, y));
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        for down in [true, false] {
+            self.0.command(Command::Key { key: key.clone(), mods: Mods::default(), down, paste: None }, Instant::now());
+        }
+        self.run();
+    }
+}
+
+const TELL: &str = "<!doctype html><style>body{margin:0}</style><script>const tell = t => parent.postMessage(t, '*')</script>";
+
+#[test]
+fn what_the_user_does_reaches_the_frame() {
+    let a = format!(
+        "{TELL}<body style='background:red'><input id=i autofocus style='position:absolute;left:10px;top:40px;width:100px'>
+         <a id=l href=/b style='position:absolute;left:150px;top:0'>link</a><div style='height:500px'></div>
+         <script>onclick = e => {{ if (e.target !== l) {{ tell('click ' + e.clientX + ' ' + e.clientY); document.body.style.background = 'lime' }} }};
+         onscroll = () => tell('at ' + scrollY); i.oninput = () => tell('value ' + i.value); i.onblur = () => tell('blur');
+         onmousemove = e => tell('move ' + e.clientX); document.documentElement.onmouseleave = () => tell('leave');</script>"
+    );
+    let routes = vec![("/a", a), ("/b", format!("{TELL}<body style='background:blue'><script>tell('second')</script>"))];
+    let top = "<div style='height:50px'></div><iframe id=f src=/a width=200 height=100></iframe><input id=after><div style='height:2000px'></div>";
+    visit(top, routes, |p, _| {
+        p.turns(5, 55, RED);
+        p.click(20.0, 60.0);
+        p.hears("click 20 10");
+        p.turns(5, 55, LIME);
+        p.mouse(MouseKind::Move, (300.0, 10.0));
+        p.hears("leave");
+        // Keys go where the frame has its focus, and Tab leads out again.
+        p.click(20.0, 100.0);
+        p.key(Key::Text("x".into()));
+        p.hears("value x");
+        assert_eq!(p.eval("document.activeElement.id"), "f");
+        p.key(Key::Tab);
+        p.key(Key::Tab);
+        p.wait("Tab", |p| p.eval("document.activeElement.id") == "after");
+        // The wheel: first the frame, at its end the page.
+        p.mouse(MouseKind::Move, (100.0, 100.0));
+        let wheel = |p: &mut Page| {
+            let c = Command::Wheel { point: (100.0, 100.0), delta: (0.0, 1000.0), mods: Mods::default(), notched: true };
+            p.0.command(c, Instant::now());
+            p.run();
+        };
+        wheel(p);
+        p.hears("at 400");
+        assert!(!p.1.iter().any(|u| matches!(u, Update::WheelDefault { .. })));
+        std::thread::sleep(Duration::from_millis(250));
+        p.run();
+        wheel(p);
+        assert!(p.1.iter().any(|u| matches!(u, Update::WheelDefault { .. })), "{:?}", p.1);
+    });
+}
+
+#[test]
+fn links_lead_the_frame_or_the_page() {
+    let a = format!("{TELL}<body><a href=/b style='position:absolute;left:0;top:0;width:50px;height:50px'>a</a>
+        <a href=/c target=_top style='position:absolute;left:100px;top:0;width:50px;height:50px'>b</a>");
+    let routes = vec![("/a", a), ("/b", "<body style='background:blue'>".into()), ("/c", String::new())];
+    let top = "<iframe name=n src=/a width=200 height=100 onload='heard.push(\"load\")'></iframe><a id=l href=/a target=n>l</a>";
+    visit(top, routes, |p, hits| {
+        p.hears("load");
+        p.click(10.0, 10.0);
+        p.turns(5, 60, BLUE);
+        p.hears("load");
+        assert!(!p.1.iter().any(|u| matches!(u, Update::Navigate { .. })));
+        // By name, from outside.
+        p.eval("l.click(), 0");
+        p.hears("load");
+        p.eval("n.location = '/b', 0");
+        p.turns(5, 60, BLUE);
+        assert_eq!(hits.lock().unwrap()["/b"], 2);
+        p.eval("document.querySelector('iframe').src = '/a', 0");
+        p.turns(5, 60, WHITE);
+        p.click(110.0, 10.0);
+        p.wait("leaving", |p| {
+            p.1.iter().any(|u| matches!(u, Update::Navigate { to, new_tab: false, .. } if to.url.ends_with("/c")))
+        });
+    });
+}
+
+#[test]
+fn windows_and_messages() {
+    let a = format!("{TELL}<script>
+        onmessage = e => {{
+          const [port] = e.ports; port.onmessage = m => {{ port.postMessage(m.data * 2) }};
+          const {{ map, date, big, self, bytes, list }} = e.data;
+          tell({{ map: map.get('k'), date: date.getTime(), big: String(big), self: self === e.data, bytes: [...bytes], list, un: 'un' in e.data }});
+        }};
+        tell([parent === top, self === window, frames.length, parent.length, name, frameElement === null, parent.frames.n !== undefined].join());
+        </script>");
+    visit("<iframe name=n id=f src=/a></iframe><iframe id=blank></iframe>", vec![("/a", a)], |p, _| {
+        p.hears("true,true,0,2,n,true,true");
+        assert_eq!(p.eval("[frames.length, n === f.contentWindow, n === frames[0], n.parent === window, n.top === window, n.closed].join()"), "2,true,true,true,true,false");
+        p.eval("const c = new MessageChannel(); c.port1.onmessage = e => heard.push('port ' + e.data);
+            const o = { map: new Map([['k', 1]]), date: new Date(5), big: 7n, bytes: new Uint8Array([1, 2, 255]), list: [, null], un: undefined };
+            o.self = o; n.postMessage(o, '*', [c.port2]); c.port1.postMessage(21); 0");
+        p.wait("both", |p| p.eval("heard.length") == "2");
+        assert_eq!(
+            p.eval("heard.sort().join(' ')"),
+            "port 42 {\"map\":1,\"date\":5,\"big\":\"7\",\"self\":true,\"bytes\":[1,2,255],\"list\":[null,null],\"un\":true}"
+        );
+        let failed = p.eval("(() => { try { n.postMessage(() => 0, '*') } catch (e) { return e.name } })()");
+        assert_eq!(failed, "DataCloneError");
+        // A window that is gone.
+        assert_eq!(p.eval("const w = n; f.remove(); [frames.length, w.closed].join()"), "1,false");
+        p.wait("the end", |p| p.eval("w.closed") == "true");
+    });
+}
+
+#[test]
+fn frames_are_not_free() {
+    let many = "<iframe srcdoc='<script>top.postMessage(1, \"*\")</script>' width=20 height=20></iframe>".repeat(40);
+    visit(&many, vec![], |p, _| {
+        p.wait("32 frames", |p| p.eval("heard.length") == "32");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(p.eval("heard.length"), "32");
+        p.wait("memory", |p| p.0.memory().frames > 0);
+        p.eval("document.body.textContent = '', 0");
+        p.wait("the end of all", |p| p.0.memory().frames == 0);
+    });
+    let nest = format!("{TELL}<script>top.postMessage(1, '*')</script><iframe src=/nest></iframe>");
+    visit("<iframe src=/nest></iframe>", vec![("/nest", nest)], |p, hits| {
+        std::thread::sleep(Duration::from_millis(300));
+        p.run();
+        // One that is in itself is not shown again.
+        assert!((1..=4).contains(&hits.lock().unwrap()["/nest"]));
+    });
+}
+
+#[test]
+fn far_frames_wait_and_hidden_ones_rest() {
+    let spin = format!("{TELL}<body style='background:red'><script>let n = 0; const f = () => {{ n++; requestAnimationFrame(f) }}; f(); onmessage = () => tell('n ' + n);</script>");
+    let top = "<iframe id=f src=/spin></iframe><div style='height:3000px'></div><iframe src=/lazy loading=lazy></iframe>";
+    visit(top, vec![("/spin", spin), ("/lazy", "lazy".into())], |p, hits| {
+        p.turns(5, 5, RED);
+        assert_eq!(hits.lock().unwrap().get("/lazy"), None);
+        let count = |p: &mut Page| {
+            p.eval("heard.length = 0; f.contentWindow.postMessage(1, '*'); 0");
+            p.wait("a count", |p| p.eval("heard.length") == "1");
+            p.eval("heard[0].slice(2)").parse::<u32>().unwrap()
+        };
+        let rate = |p: &mut Page| {
+            let from = count(p);
+            std::thread::sleep(Duration::from_millis(300));
+            count(p) - from
+        };
+        assert!(rate(p) > 5);
+        let bytes = p.0.memory().canvases;
+        p.0.command(Command::Scroll(0.0, 2900.0), Instant::now());
+        p.wait("the lazy one", |_| hits.lock().unwrap().contains_key("/lazy"));
+        assert!(rate(p) <= 2, "it is out of sight");
+        p.0.command(Command::Scroll(0.0, 0.0), Instant::now());
+        assert!(rate(p) > 5);
+        p.0.command(Command::Visible(false), Instant::now());
+        p.0.command(Command::Freeze, Instant::now());
+        assert!(p.0.memory().canvases < bytes / 4, "{} of {bytes}", p.0.memory().canvases);
+        p.0.command(Command::Visible(true), Instant::now());
+        p.turns(5, 5, RED);
+        assert!(rate(p) > 5);
+    });
+}

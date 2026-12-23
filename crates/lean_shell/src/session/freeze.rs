@@ -94,6 +94,9 @@ impl PageSession<'_> {
         if self.updates.iter().any(|u| matches!(u, Update::Navigate { .. } | Update::Reload(_))) {
             return Some(Hold::Leaving);
         }
+        if self.services.borrow().frames.is_held() {
+            return Some(Hold::Edited);
+        }
         let edited = self.engine.doc(|doc| {
             self.defaults.iter().any(|(node, (value, ..))| {
                 doc.is_alive(*node)
@@ -130,6 +133,7 @@ impl PageSession<'_> {
             self.hidden_since = std::time::Instant::now();
             return;
         }
+        self.services.borrow().frames.freeze();
         self.drop_caches();
         self.strip();
         self.view.borrow().images.canvases.borrow_mut().trim();

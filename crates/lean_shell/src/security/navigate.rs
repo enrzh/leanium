@@ -10,6 +10,7 @@ use lean_net::{
 use lean_style::Url;
 
 use super::csp::Policy;
+use super::frame::Embedding;
 use super::origin::{Origin, ReferrerPolicy};
 
 /// Most hosts connected to before the document is here.
@@ -56,7 +57,8 @@ pub(crate) enum Piece<'a> {
 /// go along and no referrer. From another site only `SameSite=Lax` and `None`
 /// cookies do, and a web page cannot open files or `data:` documents. `post`
 /// is the body of a form: it takes only `SameSite=None` cookies to other sites.
-/// The rules of the initiator for addresses and forms hold for redirects too.
+/// The rules of the initiator for addresses and forms hold for redirects too, and
+/// so do those for a document in a `frame`.
 ///
 /// The document goes to `sink` while it arrives: first its head, then the
 /// pieces of its body. `false` from there ends the request.
@@ -64,6 +66,7 @@ pub(crate) fn fetch_document(
     client: &Arc<Client>,
     url: &Url,
     initiator: Option<&Initiator>,
+    frame: Option<&Embedding>,
     mut post: Option<&[u8]>,
     (timeout, max_bytes, cache_mode): (Duration, usize, CacheMode),
     cancel: &CancelHandle,
@@ -72,7 +75,7 @@ pub(crate) fn fetch_document(
     let deadline = Instant::now() + timeout;
     let from = initiator.map(|i| (Origin::of(&i.url), i));
     let web = |u: &Url| matches!(u.scheme(), "http" | "https");
-    if initiator.is_some_and(|i| web(&i.url) || i.url.scheme() == "data") && !web(url) && url.as_str() != "about:blank" {
+    if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || i.url.scheme() == "data") && !web(url) && url.as_str() != "about:blank" {
         return Err(format!("a web page may not open {}: URLs", url.scheme()));
     }
     let mut policy = initiator.map(|i| i.referrer_policy).unwrap_or_default();
@@ -84,6 +87,9 @@ pub(crate) fn fetch_document(
             if !rules.policies.iter().all(|p| p.allows_form_action(&current, &rules.origin, hop > 0)) {
                 return Err("the content security policy of the page forbids sending the form there (form-action)".into());
             }
+        }
+        if let Some(frame) = frame {
+            frame.admit(&mut current, hop > 0)?;
         }
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         let mut request = Request::get(current.as_str());
@@ -106,6 +112,9 @@ pub(crate) fn fetch_document(
             (true, None) => CookieContext::CrossSiteNavigation,
             (true, Some(_)) => CookieContext::CrossSiteSubresource,
         });
+        if let Some(frame) = frame.filter(|_| web(&current)) {
+            frame.prepare(&mut request, &current, initiator.map(|i| i.space));
+        }
         let referer = from.as_ref().and_then(|(_, i)| policy.referer(&i.url, &current));
         if let Some(body) = post {
             request.method = "POST".into();
@@ -122,10 +131,18 @@ pub(crate) fn fetch_document(
         }
         let leads_on = std::cell::Cell::new(false);
         let sink = std::cell::RefCell::new(&mut *sink);
+        let unwanted = std::cell::RefCell::new(None);
         let on_head = |head: &Response, space: Option<AddressSpace>| {
+            if let Some(frame) = frame.filter(|_| web(&current)) {
+                frame.keep_cookies(&current, head);
+            }
             leads_on.set(redirect_target(head.status, head.header("location"), &current).is_some());
             if leads_on.get() {
                 return true;
+            }
+            if let Some(Err(why)) = frame.map(|f| f.accepts(&current, head)) {
+                unwanted.replace(Some(why));
+                return false;
             }
             let mut head = head.clone();
             if let Ok(mut last) = Url::parse(&head.final_url) {
@@ -135,7 +152,11 @@ pub(crate) fn fetch_document(
             (sink.borrow_mut())(Piece::Head(head, space))
         };
         let on_data = |data: &[u8]| leads_on.get() || (sink.borrow_mut())(Piece::Data(data));
-        let response = client.fetch_streaming(&request, on_head, on_data).map_err(|e| e.to_string())?.response;
+        let result = client.fetch_streaming(&request, on_head, on_data);
+        if let Some(why) = unwanted.take() {
+            return Err(why);
+        }
+        let response = result.map_err(|e| e.to_string())?.response;
         let Some(next) = redirect_target(response.status, response.header("location"), &current) else {
             return Ok(());
         };

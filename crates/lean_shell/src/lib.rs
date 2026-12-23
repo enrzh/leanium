@@ -30,6 +30,7 @@ mod computed;
 mod css;
 mod feed;
 mod fonts;
+mod frames;
 mod images;
 mod incremental;
 mod json;

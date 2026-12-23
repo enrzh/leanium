@@ -141,6 +141,24 @@ impl Policy {
         self.sandbox.as_ref().is_some_and(|s| !s.iter().any(|a| a == allowance))
     }
 
+    /// Whether there is a `sandbox` directive.
+    pub(super) fn is_sandbox(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
+    /// The `sandbox` directive alone.
+    pub(super) fn only_sandbox(&self) -> Policy {
+        Policy { sandbox: self.sandbox.clone(), ..Policy::default() }
+    }
+
+    /// Whether the document, whose origin is `own`, may be in one at `url`.
+    /// `None` if the policy does not say (`frame-ancestors`).
+    pub(super) fn allows_ancestor(&self, url: &Url, origin: &Origin, own: &Origin) -> Option<bool> {
+        let (_, sources) = self.list(&["frame-ancestors"])?;
+        // Only the origin is compared, and an opaque one is like no other.
+        Some(!origin.is_opaque() && sources.iter().any(|s| s.matches(url, own, true)))
+    }
+
     fn list(&self, names: &[&str]) -> Option<(&str, &[Source])> {
         names.iter().find_map(|name| {
             let found = self.directives.iter().find(|(n, _)| n == name)?;

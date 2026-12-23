@@ -25,9 +25,11 @@
 
 mod edit;
 mod forms;
+mod frames;
 mod freeze;
 mod hit;
 mod input;
+pub(crate) use input::content_box;
 mod keys;
 pub(crate) mod view;
 
@@ -56,6 +58,7 @@ use crate::arrive::{Ask, Incoming};
 use crate::clock::Clock;
 use crate::css::document_base;
 use crate::feed::Edits;
+use crate::frames::{Launch, Seat};
 use crate::fonts;
 use crate::canvas;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
@@ -70,7 +73,7 @@ use crate::scripts::live::Live;
 use crate::scripts::loading::{Advance, Loading, Start};
 use crate::scripts::{DriverInput, Step};
 use crate::security::{
-    Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
+    Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
 use crate::shadow::{above, around, below, is_connected as connected, walk_shown};
 use crate::svg::Drawings;
@@ -341,6 +344,17 @@ pub struct SessionMemory {
     pub fonts: usize,
     /// The script heap with everything the engine allocated for it.
     pub script: usize,
+    /// Everything that the documents in its frames hold, except for their
+    /// pictures, which are among the canvases.
+    pub frames: usize,
+}
+
+impl SessionMemory {
+    /// All of it.
+    pub fn total(&self) -> usize {
+        let images = self.images_encoded + self.images_decoded + self.canvases;
+        self.dom + self.styles + self.layout + images + self.fonts + self.script + self.frames
+    }
 }
 
 /// A document whose head has arrived; its body may still be on the way. The session borrows
@@ -354,11 +368,23 @@ pub struct Arrived {
     options: SessionOptions,
     client: Arc<Client>,
     errors: Vec<ResourceError>,
+    seat: Seat,
 }
 
 impl Arrived {
     /// Asks for the document of a page and waits until it begins to arrive.
-    pub fn fetch(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions) -> Result<Arrived, PageError> {
+    pub fn fetch(client: &Arc<Client>, to: &Navigation, options: SessionOptions) -> Result<Arrived, PageError> {
+        Self::fetch_for(client, to, options, None, lean_net::CancelHandle::new())
+    }
+
+    /// The same for a frame, if there is one.
+    pub(crate) fn fetch_for(
+        client: &Arc<Client>,
+        to: &Navigation,
+        mut options: SessionOptions,
+        frame: Option<&Embedding>,
+        cancel: lean_net::CancelHandle,
+    ) -> Result<Arrived, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
         if to.cache_mode != CacheMode::Default {
@@ -369,6 +395,8 @@ impl Arrived {
         let ask = Ask {
             url: &url,
             initiator: load.initiator.as_ref(),
+            frame,
+            cancel,
             post: to.post.as_deref(),
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
@@ -377,7 +405,10 @@ impl Arrived {
         let (response, space, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
         incoming.check(response.charset.as_deref()).map_err(failed)?;
         let url = Url::parse(&response.final_url).unwrap_or(url);
-        let security = PageSecurity::new(&url, &response.headers, space);
+        let security = match frame {
+            Some(frame) => frame.document(&url, &response.headers, space),
+            None => PageSecurity::new(&url, &response.headers, space),
+        };
         security.set_cache_mode(load.cache_mode_of_parts());
         Ok(Arrived {
             security,
@@ -387,7 +418,33 @@ impl Arrived {
             options,
             client: client.clone(),
             errors: Vec::new(),
+            seat: Seat::default(),
         })
+    }
+
+    /// The document of a frame that has its text in the page (`srcdoc`).
+    pub(crate) fn inline(client: &Arc<Client>, text: &str, options: SessionOptions, frame: &Embedding) -> Arrived {
+        let security = frame.inline();
+        Arrived {
+            url: security.url().clone(),
+            security,
+            status: 200,
+            // Such a document is never in quirks mode.
+            body: Some((Incoming::of(&format!("<!DOCTYPE html>{text}")), Some("utf-8".into()))),
+            options,
+            client: client.clone(),
+            errors: Vec::new(),
+            seat: Seat::default(),
+        }
+    }
+
+    /// Which frame it is for.
+    pub(crate) fn sit(&mut self, seat: Seat) {
+        self.seat = seat;
+    }
+
+    pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
+        self.options.load.viewport = viewport;
     }
 
     /// The URL after redirects.
@@ -448,6 +505,8 @@ struct Before {
     ids: Vec<u32>,
     texts: Vec<Rc<str>>,
     known: HashMap<Rc<str>, u32>,
+    /// There was an `<iframe>` among them.
+    frames: bool,
 }
 
 impl Before {
@@ -473,6 +532,7 @@ impl Before {
         if !doc.is_element(node) {
             return;
         }
+        self.frames |= doc.tag(node) == Some(a::IFRAME);
         let (class, id) = (self.number(doc.attr(node, a::CLASS)), self.number(doc.attr(node, a::ID)));
         let n = node.index();
         for (table, value) in [(&mut self.classes, class), (&mut self.ids, id)] {
@@ -631,7 +691,7 @@ pub(crate) fn decode(text: &str, plus: bool) -> String {
 }
 
 /// A string literal of JavaScript.
-fn js_string(text: &str) -> String {
+pub(crate) fn js_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -764,6 +824,12 @@ pub struct PageSession<'a> {
     show: Option<NodeId>,
     /// The layout and the scroll offset that observers have been told of.
     observed: (u64, (f32, f32)),
+    /// When the user has last pressed something.
+    touched: Option<Instant>,
+    /// It is in a frame that is far from what the user sees.
+    parked: bool,
+    /// Tab has led out of the frame that it is in, and whether backwards.
+    exit: Option<bool>,
 }
 
 impl<'a> PageSession<'a> {
@@ -779,7 +845,7 @@ impl<'a> PageSession<'a> {
         cancel: &Cancel,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
-        let Arrived { url, body, security, options, client, errors, .. } = arrived;
+        let Arrived { url, body, security, options, client, errors, seat, .. } = arrived;
         let (page_url, options): (&'a Url, &'a SessionOptions) = (url, options);
         let opts = &options.load;
         let (incoming, charset) = body.take()?;
@@ -795,10 +861,16 @@ impl<'a> PageSession<'a> {
         let vp = opts.viewport;
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(page_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
-        let page = ScriptContext { security: security.clone(), cookies: options.script_cookies.clone() };
+        let cookies = security.own_jar().or_else(|| options.script_cookies.clone());
+        let third = security.is_third_party();
+        let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);
-        services.group = options.group.clone();
-        services.code = SiteCode::open(client.profile(), security.origin());
+        services.group = if third { seat.group.strangers.clone() } else { options.group.clone() };
+        services.code = SiteCode::open(client.profile(), security.origin()).filter(|_| !third);
+        services.frames.seat = seat.clone();
+        services.frames.launch = Some(Launch { client: client.clone(), options: options.clone() });
+        services.frames.enter(&security, &services.bell);
+        services.frames.stale = true;
         let canvases = services.canvases.clone();
         let store = canvases.borrow().images.clone();
         let services = Rc::new(RefCell::new(services));
@@ -886,6 +958,9 @@ impl<'a> PageSession<'a> {
             known: HashSet::new(),
             show: None,
             observed: (0, (0.0, 0.0)),
+            touched: None,
+            parked: false,
+            exit: None,
         };
         if !s.load_first(cancel) {
             return None;
@@ -909,6 +984,8 @@ impl<'a> PageSession<'a> {
         if !s.first_frame(cancel) {
             return None;
         }
+        s.follow_frames();
+        s.place_frames();
         s.autofocus();
         s.refresh_now();
         Some(s)
@@ -969,6 +1046,9 @@ impl<'a> PageSession<'a> {
                 break;
             }
         }
+        // Nobody has looked at what was parsed so far.
+        self.services.borrow_mut().frames.stale = true;
+        self.follow_frames();
         if let Engine::Live(live) = &mut self.engine {
             if live.only_deferred() {
                 live.run(|js| js.hide_unslotted());
@@ -1041,7 +1121,8 @@ impl<'a> PageSession<'a> {
             // Events of this kind come out of shadow trees.
             probe: format!("key{}", random_name()),
         };
-        let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\")", bridge.name, self.view.borrow().secret, bridge.probe);
+        let frames = self.services.borrow().frames.api.clone();
+        let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\", {frames})", bridge.name, self.view.borrow().secret, bridge.probe);
         self.bridge = live.eval(&source).is_ok().then_some(bridge);
         let mut before = Before::default();
         live.js().with_document(|d| before.put_tree(d, d.root()));
@@ -1057,6 +1138,7 @@ impl<'a> PageSession<'a> {
         let Some(loading) = &mut self.loading else { return };
         let edits = std::mem::take(&mut loading.edits);
         let p = &mut self.pending;
+        self.services.borrow_mut().frames.stale |= edits.other;
         if edits.other {
             p.all = true;
             p.layout = true;
@@ -1071,6 +1153,9 @@ impl<'a> PageSession<'a> {
         });
         self.engine.doc(|doc| {
             for (parent, node) in edits.inserted {
+                if doc.tag(node) == Some(a::IFRAME) {
+                    self.services.borrow_mut().frames.stale = true;
+                }
                 p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD | a::HTML)) || parent == doc.root();
                 p.changes.push(StyleChange::Inserted { node });
             }
@@ -1274,7 +1359,7 @@ impl<'a> PageSession<'a> {
             Engine::Live(l) => l.in_flight() > 0 || l.is_asking() || !l.loaded(),
             Engine::Still(_) => self.loading.is_some(),
         };
-        scripts || self.assets.waiting()
+        scripts || self.assets.waiting() || self.services.borrow().frames.is_loading()
     }
 
     /// Whether the page is frozen.
@@ -1302,7 +1387,7 @@ impl<'a> PageSession<'a> {
     pub fn wants_animation(&self) -> bool {
         match &self.engine {
             Engine::Live(l) => {
-                self.visible && (l.wants_frame() || !self.view.borrow().scrolled.is_empty() || self.wants_observers())
+                self.visible && !self.parked && (l.wants_frame() || !self.view.borrow().scrolled.is_empty() || self.wants_observers())
             }
             Engine::Still(_) => false,
         }
@@ -1343,7 +1428,7 @@ impl<'a> PageSession<'a> {
         if self.assets.waiting() || self.loading.is_some() {
             add(Some(self.poll_at));
         }
-        if self.unread {
+        if self.unread || self.has_frame_news() {
             add(Some(now));
         }
         if self.visible && self.is_held(now) && self.is_outdated() {
@@ -1474,6 +1559,7 @@ impl<'a> PageSession<'a> {
             images_encoded: images.encoded_bytes,
             images_decoded: images.decoded_bytes,
             canvases,
+            frames: self.services.borrow().frames.bytes(),
             fonts: v.fonts.as_ref().map_or(0, |f| {
                 let m = f.memory_usage();
                 m.registered_font_bytes + m.glyph_cache_bytes + m.lookup_bytes
@@ -1578,6 +1664,7 @@ impl<'a> PageSession<'a> {
             self.after_script();
         }
         self.follow_loading(was_parsing);
+        self.follow_frames();
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
         // The longer nothing comes, the less often it is worth looking.
@@ -1625,13 +1712,7 @@ impl<'a> PageSession<'a> {
             for (level, text) in console {
                 self.updates.push(Update::Console(format!("{level:?}: {text}")));
             }
-            let shown = self.services.borrow().canvases.borrow_mut().take_shown();
-            if !shown.is_empty() {
-                let v = &mut *self.view.borrow_mut();
-                self.engine.doc(|d| v.arrived.extend(shown.into_iter().filter(|n| connected(d, *n))));
-                self.pending.arrived |= !v.arrived.is_empty();
-                v.layout_version = None;
-            }
+            self.show_drawn();
             if messages.is_empty() {
                 break;
             }
@@ -1640,6 +1721,17 @@ impl<'a> PageSession<'a> {
             }
         }
         self.page_moved();
+    }
+
+    /// Notes the elements that have another canvas or picture of a frame.
+    fn show_drawn(&mut self) {
+        let shown = self.services.borrow().canvases.borrow_mut().take_shown();
+        if !shown.is_empty() {
+            let v = &mut *self.view.borrow_mut();
+            self.engine.doc(|d| v.arrived.extend(shown.into_iter().filter(|n| connected(d, *n))));
+            self.pending.arrived |= !v.arrived.is_empty();
+            v.layout_version = None;
+        }
     }
 
     /// Takes over the policies that scripts have added.
@@ -1724,7 +1816,8 @@ impl<'a> PageSession<'a> {
             // Over an element that scrolls, the page decides who moves.
             wheel: has("wheel") || has("mousewheel") || self.input.over_scroller,
             blocking_wheel: self.input.blocking_wheel || self.input.over_scroller,
-            editing: self.input.edit.is_some(),
+            editing: self.input.edit.is_some()
+                || self.input.focus.and_then(|f| self.frame(f)).is_some_and(|s| s.editing),
         };
         let told = self.updates.iter().rev().find_map(|u| match u {
             Update::Listens(l) => Some(*l),
@@ -1787,6 +1880,7 @@ impl<'a> PageSession<'a> {
                 *b = Before::default();
                 self.engine.doc(|d| b.put_tree(d, d.root()));
             }
+            self.services.borrow_mut().frames.stale = true;
             return;
         }
         if m.records.is_empty() {
@@ -1863,6 +1957,11 @@ impl<'a> PageSession<'a> {
             }
         });
         drop(view);
+        {
+            let frames = &mut self.services.borrow_mut().frames;
+            let removed = || m.records.iter().any(|r| matches!(r, MutationRecord::ChildRemoved { .. }));
+            frames.stale |= std::mem::take(&mut before.frames) || !frames.is_empty() && removed();
+        }
         if self.input.focus.is_some_and(|n| !self.engine.doc(|d| connected(d, n))) {
             self.input.focus = None;
             self.input.edit = None;
@@ -2016,6 +2115,7 @@ impl<'a> PageSession<'a> {
                 self.restate();
             }
         }
+        self.place_frames();
         if let Some(node) = self.show.take() {
             self.scroll_into_view(node, ScrollAlign::Nearest);
         }
@@ -2404,7 +2504,7 @@ impl<'a> PageSession<'a> {
         result
     }
 
-    fn limits(&self) -> (f32, f32) {
+    pub(crate) fn limits(&self) -> (f32, f32) {
         let v = self.view.borrow();
         let size = v.viewport();
         v.layout.as_ref().map_or((0.0, 0.0), |l| {
@@ -2416,6 +2516,7 @@ impl<'a> PageSession<'a> {
     fn scrolled(&mut self, x: f32, y: f32) {
         let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
         self.load_near();
+        self.place_frames();
         if old == (x, y) || self.bridge.is_none() {
             return;
         }
@@ -2432,8 +2533,9 @@ impl<'a> PageSession<'a> {
         self.visible = on;
         self.frozen = false;
         self.hidden_since = now;
-        self.set_activity(if on { Activity::Active } else { self.hidden_activity() });
+        self.set_activity(if on && !self.parked { Activity::Active } else { self.hidden_activity() });
         self.view.borrow().images.canvases.borrow_mut().set_hidden(!on);
+        self.services.borrow_mut().frames.set_hidden(!on);
         if !on {
             self.drop_caches();
             if let Engine::Live(l) = &mut self.engine {
@@ -2547,10 +2649,7 @@ impl<'a> PageSession<'a> {
         if new_tab && self.sandboxed("allow-popups") {
             return;
         }
-        let mut initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
-        initiator.url = self.url.clone();
-        initiator.referrer_policy = referrer.unwrap_or(initiator.referrer_policy);
-        let to = Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() };
+        let to = self.navigation(to, post, referrer, form);
         self.updates.push(Update::Navigate { to, new_tab, replace });
     }
 

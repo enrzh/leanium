@@ -1,0 +1,406 @@
+//! Documents inside of others (`<iframe>`): who may embed whom, what `sandbox`
+//! takes away, and what third parties get to see.
+//!
+//! * The page around it decides with `frame-src` and `sandbox`; a secure page
+//!   has no insecure frames, and a public one none from a private network.
+//! * The document decides with `frame-ancestors` or `X-Frame-Options`; all
+//!   documents around it count, not only the innermost.
+//! * A document of another site than the page at the top, or below one, is a
+//!   third party. What it caches and its cookies are its own on this page: they
+//!   are neither those it has as a page itself nor those on other pages. The
+//!   cookies end with the page.
+
+use std::sync::Arc;
+
+use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookieJar, MemoryCookieJar, Request, RequestCookies, Response};
+use lean_style::Url;
+
+use super::csp::{CspSubject, CspUse, Policy};
+use super::origin::{is_trustworthy, Origin};
+use super::page::{short, PageSecurity};
+
+/// A document around another one.
+#[derive(Clone, Debug)]
+struct Around {
+    url: Url,
+    origin: Origin,
+}
+
+/// What is around a document that is in a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct Framing {
+    /// The innermost comes first.
+    around: Vec<Around>,
+    /// One of them is of another site than the page.
+    foreign: bool,
+    /// The site of the page.
+    top: String,
+    /// One of them is secure.
+    secure: bool,
+    space: AddressSpace,
+    /// The cookies of third parties on this page.
+    jar: Arc<MemoryCookieJar>,
+    /// What the frame, and those around it, take away.
+    sandbox: Vec<Policy>,
+}
+
+/// The cookies of a third party, and its site as a key for caches.
+pub(super) struct Partition<'a> {
+    pub key: String,
+    pub jar: &'a MemoryCookieJar,
+}
+
+/// Who asks for the document of a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct Embedding {
+    /// The document that the frame is in.
+    by: PageSecurity,
+    pub framing: Arc<Framing>,
+}
+
+impl Embedding {
+    /// For a frame in the document `by`, with its attributes. `jar` is the same
+    /// for all frames of a page.
+    pub fn new(by: &PageSecurity, sandbox: Option<&str>, jar: &Arc<MemoryCookieJar>) -> Embedding {
+        let own = Around { url: by.url.clone(), origin: by.origin.clone() };
+        let mut framing = match &by.framing {
+            Some(outer) => {
+                let mut f = (**outer).clone();
+                f.foreign |= by.is_third_party();
+                f.around.insert(0, own);
+                f
+            }
+            None => Framing {
+                around: vec![own],
+                foreign: false,
+                top: by.origin.site(),
+                secure: false,
+                space: by.space,
+                jar: jar.clone(),
+                sandbox: Vec::new(),
+            },
+        };
+        framing.secure |= by.secure;
+        framing.space = framing.space.max(by.space);
+        // A sandbox that the document has by its own header holds for what is in
+        // it too, and so do those of all frames around.
+        framing.sandbox = by.policies.iter().filter(|p| p.is_sandbox()).map(Policy::only_sandbox).collect();
+        if let Some(flags) = sandbox {
+            let known = |t: &&str| t.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
+            let flags: Vec<&str> = flags.split_ascii_whitespace().filter(known).collect();
+            framing.sandbox.extend(Policy::parse(&format!("sandbox {}", flags.join(" ")), false, false));
+        }
+        Embedding { by: by.clone(), framing: Arc::new(framing) }
+    }
+
+    /// Notes why the frame stays empty.
+    pub fn warn(&self, url: &str, why: &str) {
+        self.by.warn(format!("a frame with {}: {why}", short(url)));
+    }
+
+    /// Whether the frame may show what is at `url`; it is changed if the page
+    /// has its requests upgraded. Asked again after each redirect.
+    pub(super) fn admit(&self, url: &mut Url, redirected: bool) -> Result<(), String> {
+        let asked = url.clone();
+        self.judge(url, redirected).inspect_err(|why| {
+            self.by.warn(format!("a frame with {}: {why}", short(asked.as_str())));
+        })
+    }
+
+    fn judge(&self, url: &mut Url, redirected: bool) -> Result<(), String> {
+        if url.scheme() == "http" && !is_trustworthy(url) {
+            if self.by.upgrades_requests() {
+                url.set_scheme("https").map_err(|()| "mixed content".to_owned())?;
+            } else if self.framing.secure {
+                return Err("mixed content: the page is secure, the frame is not".into());
+            }
+        }
+        match url.scheme() {
+            "http" | "https" | "data" => {}
+            "file" if self.by.local => {}
+            other => return Err(format!("a frame may not show {other}: URLs")),
+        }
+        // A document in itself in itself, and so on.
+        let bare = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_owned();
+        let own = bare(url);
+        if url.scheme() != "data" && self.framing.around.iter().filter(|a| bare(&a.url) == own).count() > 1 {
+            return Err("the document contains itself".into());
+        }
+        let subject = CspSubject { redirected, ..CspSubject::default() };
+        self.by.check_url(CspUse::Frame, url, subject)
+    }
+
+    /// Whether the document wants to be shown there. `X-Frame-Options` only
+    /// counts without `frame-ancestors`.
+    pub(super) fn accepts(&self, url: &Url, head: &Response) -> Result<(), String> {
+        let refused = |why: String| {
+            self.by.warn(format!("a frame with {}: {why}", short(url.as_str())));
+            Err(why)
+        };
+        let own = Origin::of(url);
+        let policies: Vec<Policy> = head
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+            .flat_map(|(_, v)| Policy::parse(v, false, false))
+            .collect();
+        let mut governed = false;
+        for policy in &policies {
+            for a in &self.framing.around {
+                match policy.allows_ancestor(&a.url, &a.origin, &own) {
+                    None => break,
+                    Some(true) => governed = true,
+                    Some(false) => return refused("it does not want to be shown there (frame-ancestors)".into()),
+                }
+            }
+        }
+        if governed {
+            return Ok(());
+        }
+        let options = head.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-frame-options"));
+        let mut options: Vec<String> =
+            options.flat_map(|(_, v)| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).collect();
+        options.sort();
+        options.dedup();
+        let ok = match options.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => true,
+            ["deny"] => false,
+            ["sameorigin"] => self.framing.around.iter().all(|a| !own.is_opaque() && a.origin == own),
+            [_] => true,
+            // Contradictions count as the strictest, if any of them is known.
+            ref all => !all.iter().any(|o| matches!(*o, "deny" | "sameorigin" | "allowall")),
+        };
+        if ok { Ok(()) } else { refused("it does not want to be shown there (X-Frame-Options)".into()) }
+    }
+
+    /// Fills in what the request may contact, and cookies and cache if the
+    /// document is a third party there.
+    pub(super) fn prepare(&self, request: &mut Request, url: &Url, asker: Option<AddressSpace>) {
+        let space = asker.map_or(self.framing.space, |s| s.max(self.framing.space));
+        request.addresses = AddressPolicy::AtLeast(space);
+        if let Some(p) = self.framing.partition(&Origin::of(url)) {
+            request.cache_partition = Some(format!("{}|document", p.key));
+            p.apply(request, url);
+        }
+    }
+
+    /// Keeps the cookies of a response to such a request.
+    pub(super) fn keep_cookies(&self, url: &Url, response: &Response) {
+        if let Some(p) = self.framing.partition(&Origin::of(url)) {
+            p.keep(url, response);
+        }
+    }
+
+    /// The document at `url` as the frame has it.
+    pub fn document(&self, url: &Url, headers: &[(String, String)], space: Option<AddressSpace>) -> PageSecurity {
+        let space = if url.scheme() == "data" { Some(self.framing.space) } else { space };
+        self.enclose(PageSecurity::new(url, headers, space))
+    }
+
+    /// A document whose text is in the page (`srcdoc`): it is of the same
+    /// origin and under the same policies, apart from the sandbox.
+    pub fn inline(&self) -> PageSecurity {
+        self.enclose(self.by.twin())
+    }
+
+    fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
+        let known: Vec<Policy> = self.framing.sandbox.iter().filter(|s| !page.policies.contains(s)).cloned().collect();
+        page.policies.extend(known);
+        if self.framing.sandbox.iter().any(|p| p.sandboxes("allow-same-origin")) {
+            page.origin = Origin::opaque();
+        }
+        page.secure |= self.framing.secure;
+        page.framing = Some(self.framing.clone());
+        page
+    }
+}
+
+impl Framing {
+    /// The one for a document of this origin, if it is a third party.
+    pub(super) fn partition(&self, own: &Origin) -> Option<Partition<'_>> {
+        let site = own.site();
+        (self.foreign || site != self.top).then(|| Partition { key: format!("{}|{site}", self.top), jar: &self.jar })
+    }
+
+    pub(super) fn jar(&self) -> &Arc<MemoryCookieJar> {
+        &self.jar
+    }
+}
+
+impl Partition<'_> {
+    /// Sends the cookies of the partition instead of those of the profile.
+    /// Requests that go without cookies stay so.
+    pub fn apply(&self, request: &mut Request, url: &Url) {
+        if request.cookies == RequestCookies::Omit {
+            return;
+        }
+        request.cookies = RequestCookies::Omit;
+        if let Some(cookies) = self.jar.cookies_in(url, CookieContext::CrossSiteSubresource) {
+            request.headers.push(("Cookie".into(), cookies));
+        }
+    }
+
+    pub fn keep(&self, url: &Url, response: &Response) {
+        let set = response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
+        let set: Vec<String> = set.map(|(_, v)| v.clone()).collect();
+        if !set.is_empty() {
+            self.jar.store_in(url, &set, CookieContext::CrossSiteSubresource);
+        }
+    }
+}
+
+impl PageSecurity {
+    /// Whether the document is part of a page of another site.
+    pub(crate) fn is_third_party(&self) -> bool {
+        self.partition().is_some()
+    }
+
+    pub(super) fn partition(&self) -> Option<Partition<'_>> {
+        self.framing.as_ref()?.partition(&self.origin)
+    }
+
+    /// Begins the keys of what is cached for this document.
+    pub(crate) fn cache_site(&self) -> String {
+        self.partition().map_or_else(|| self.origin.site(), |p| p.key)
+    }
+
+    /// Where the cookies of a third party are.
+    pub(crate) fn own_jar(&self) -> Option<Arc<MemoryCookieJar>> {
+        self.is_third_party().then(|| self.framing.as_ref().map(|f| f.jar().clone())).flatten()
+    }
+
+    /// Whether a sandbox around or of this document takes something away.
+    pub(crate) fn is_sandboxed(&self, allowance: &str) -> bool {
+        self.policies.iter().any(|p| p.sandboxes(allowance))
+    }
+
+    /// Whether the document may lead the whole page elsewhere. `touched` is
+    /// whether the user has just done something in it.
+    pub(crate) fn may_leave_page(&self, touched: bool) -> bool {
+        let Some(framing) = &self.framing else { return true };
+        let boxed = |a| self.is_sandboxed(a);
+        if boxed("allow-top-navigation") && (boxed("allow-top-navigation-by-user-activation") || !touched) {
+            return false;
+        }
+        touched || framing.around.last().is_some_and(|top| top.origin == self.origin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    fn page(at: &str, csp: &str) -> PageSecurity {
+        let headers = [("content-security-policy".to_owned(), csp.to_owned())];
+        PageSecurity::new(&url(at), &headers, Some(AddressSpace::Public))
+    }
+
+    fn head(headers: &[(&str, &str)]) -> Response {
+        Response {
+            status: 200,
+            headers: headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+            body: Vec::new(),
+            final_url: String::new(),
+            mime: String::new(),
+            charset: None,
+        }
+    }
+
+    #[test]
+    fn who_may_be_in_a_frame() {
+        let jar = Arc::default();
+        let inside = |at: &str, csp: &str, to: &str| {
+            let mut to = url(to);
+            let e = Embedding::new(&page(at, csp), None, &jar);
+            e.admit(&mut to, false).map(|()| to.to_string()).unwrap_or_default()
+        };
+        assert_eq!(inside("https://a.test/", "", "https://b.test/"), "https://b.test/");
+        assert_eq!(inside("https://a.test/", "", "http://b.test/"), "");
+        assert_eq!(inside("https://a.test/", "upgrade-insecure-requests", "http://b.test/"), "https://b.test/");
+        assert_eq!(inside("https://a.test/", "", "file:///etc/passwd"), "");
+        assert_eq!(inside("https://a.test/", "", "javascript:x"), "");
+        assert_eq!(inside("https://a.test/", "frame-src 'self'", "https://b.test/"), "");
+        assert_eq!(inside("https://a.test/", "frame-src 'self'", "https://a.test/x"), "https://a.test/x");
+        assert_eq!(inside("https://a.test/", "default-src 'none'", "https://a.test/x"), "");
+    }
+
+    #[test]
+    fn who_wants_to_be_in_a_frame() {
+        let jar = Arc::default();
+        let outer = page("https://a.test/", "");
+        let middle = Embedding::new(&outer, None, &jar).document(&url("https://b.test/"), &[], None);
+        let shown = |by: &PageSecurity, to: &str, headers: &[(&str, &str)]| {
+            Embedding::new(by, None, &jar).accepts(&url(to), &head(headers)).is_ok()
+        };
+        const XFO: &str = "x-frame-options";
+        const CSP: &str = "content-security-policy";
+        assert!(shown(&outer, "https://b.test/", &[]));
+        assert!(!shown(&outer, "https://a.test/", &[(XFO, "DENY")]));
+        assert!(shown(&outer, "https://a.test/", &[(XFO, "SameOrigin")]));
+        assert!(!shown(&outer, "https://b.test/", &[(XFO, "sameorigin")]));
+        assert!(!shown(&middle, "https://b.test/", &[(XFO, "sameorigin")]), "all around count");
+        assert!(!shown(&outer, "https://b.test/", &[(XFO, "sameorigin"), (XFO, "deny")]));
+        assert!(shown(&outer, "https://b.test/", &[(XFO, "allow-from https://a.test")]), "unknown");
+        assert!(!shown(&outer, "https://b.test/", &[(CSP, "frame-ancestors 'none'")]));
+        assert!(!shown(&outer, "https://b.test/", &[(CSP, "frame-ancestors 'self'")]));
+        assert!(shown(&outer, "https://b.test/", &[(CSP, "frame-ancestors https://a.test"), (XFO, "deny")]));
+        assert!(!shown(&middle, "https://c.test/", &[(CSP, "frame-ancestors https://b.test")]));
+        assert!(shown(&middle, "https://c.test/", &[(CSP, "frame-ancestors https://b.test https://a.test")]));
+        let boxed = Embedding::new(&outer, Some("allow-scripts"), &jar).document(&url("https://b.test/"), &[], None);
+        assert!(!shown(&boxed, "https://c.test/", &[(CSP, "frame-ancestors https:")]), "an opaque origin is nobody");
+    }
+
+    #[test]
+    fn a_sandbox_holds_for_all_inside() {
+        let jar = Arc::default();
+        let outer = page("https://a.test/", "");
+        let frame = |by: &PageSecurity, flags| {
+            Embedding::new(by, flags, &jar).document(&url("https://a.test/in"), &[], None)
+        };
+        let free = frame(&outer, None);
+        assert!(free.allows_scripts() && free.origin() == outer.origin() && !free.is_third_party());
+        let bare = frame(&outer, Some(""));
+        assert!(!bare.allows_scripts() && bare.origin().is_opaque() && bare.is_third_party());
+        let some = frame(&outer, Some("allow-scripts; script-src *, x"));
+        assert!(some.origin().is_opaque() && some.policies().iter().all(|p| p.sandboxes("allow-forms")));
+        let some = frame(&outer, Some("allow-scripts allow-same-origin"));
+        assert!(some.allows_scripts() && !some.origin().is_opaque());
+        let inner = frame(&frame(&outer, Some("allow-scripts")), None);
+        assert!(inner.origin().is_opaque() && inner.is_sandboxed("allow-popups") && inner.allows_scripts());
+        let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin"), &jar).inline();
+        assert!(!doc.allows_embedded_images() && !doc.allows_scripts() && !doc.origin().is_opaque());
+    }
+
+    #[test]
+    fn leaving_the_page() {
+        let jar = Arc::default();
+        let outer = page("https://a.test/", "");
+        let may = |to: &str, flags: Option<&str>| {
+            let d = Embedding::new(&outer, flags, &jar).document(&url(to), &[], None);
+            (d.may_leave_page(false), d.may_leave_page(true))
+        };
+        assert_eq!(may("https://a.test/", None), (true, true));
+        assert_eq!(may("https://b.test/", None), (false, true));
+        assert_eq!(may("https://b.test/", Some("allow-scripts")), (false, false));
+        assert_eq!(may("https://b.test/", Some("allow-top-navigation-by-user-activation")), (false, true));
+        assert_eq!(may("https://a.test/", Some("allow-same-origin allow-top-navigation")), (true, true));
+    }
+
+    #[test]
+    fn third_parties_keep_to_themselves() {
+        let jar = Arc::default();
+        let e = Embedding::new(&page("https://a.test/", ""), None, &jar);
+        let site = |to: &str| e.document(&url(to), &[], None).cache_site();
+        assert_eq!(site("https://www.a.test/"), "https://a.test");
+        assert_eq!(site("https://b.test/"), "https://a.test|https://b.test");
+        // Of the page's site again, but inside of a third party.
+        let b = e.document(&url("https://b.test/"), &[], None);
+        let again = Embedding::new(&b, None, &jar).document(&url("https://a.test/"), &[], None);
+        assert!(again.is_third_party());
+        assert_eq!(again.cache_site(), "https://a.test|https://a.test");
+    }
+}

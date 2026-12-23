@@ -171,7 +171,7 @@ impl<'a> Live<'a> {
         self.d.mind_workers((self.activity != Activity::Active).then_some(minder::HIDDEN_BUSY));
         // Before looking for what has arrived.
         let rung = self.d.services.borrow().bell.hush();
-        if self.d.is_expecting() || !self.d.answers.is_empty() {
+        if self.d.is_expecting() || !self.d.answers.is_empty() || self.d.services.borrow().frames.has_post() {
             self.renew();
             self.d.deliver();
             let end = now + slice;
@@ -195,6 +195,10 @@ impl<'a> Live<'a> {
                     self.d.loading = None;
                 }
             }
+        }
+        if self.course.is_none() && !self.loaded {
+            // `load` waits for the last of them too.
+            self.d.follow_frames();
         }
         if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
@@ -244,7 +248,8 @@ impl<'a> Live<'a> {
             Some(_) => !self.waiting,
             None => !self.loaded && !self.d.pending_before_load(),
         };
-        let mut at = if self.stirred || ready || self.d.services.borrow().bell.has_rung() {
+        let posted = self.d.services.borrow().frames.has_post();
+        let mut at = if self.stirred || ready || posted || self.d.services.borrow().bell.has_rung() {
             Some(self.rest.unwrap_or(now))
         } else {
             self.timer

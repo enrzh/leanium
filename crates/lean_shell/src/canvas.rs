@@ -76,7 +76,8 @@ impl Canvases {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.store.memory().canvases == 0
+        // Those of frames are not drawn by script.
+        self.store.memory().canvases == self.nodes.values().filter(|id| **id >> 31 == 1).count()
     }
 
     /// Pixels held, in bytes.
@@ -98,6 +99,41 @@ impl Canvases {
     pub fn close(&mut self, id: js::CanvasId) {
         self.store.close(id.0, &self.images);
         self.nodes.retain(|_, c| *c != id.0);
+    }
+
+    // ----- pictures of frames, see `frames.rs` -----
+
+    /// An `<iframe>` has a picture of this size from now on.
+    pub fn open_frame(&mut self, node: NodeId, surface: u32, (width, height): (u32, u32), hidden: bool) {
+        self.store.open(surface, width, height, &self.images);
+        // The frame can paint it again.
+        self.store.set_recreatable(surface, true);
+        self.store.set_hidden(surface, hidden);
+        self.nodes.insert(node, surface);
+        self.shown.push(node);
+    }
+
+    pub fn write_frame(&mut self, surface: u32, p: &crate::frames::Picture) {
+        let rows = (p.pixels.len() / 4) as u32 / p.width.max(1);
+        self.store.write(surface, [0, p.top, p.width, rows], &p.pixels);
+        self.drawn = true;
+    }
+
+    pub fn hide_frame(&mut self, surface: u32, hidden: bool) {
+        self.store.set_hidden(surface, hidden);
+    }
+
+    pub fn close_frame(&mut self, node: NodeId, surface: u32) {
+        self.store.close(surface, &self.images);
+        if self.nodes.get(&node) == Some(&surface) {
+            self.nodes.remove(&node);
+            self.shown.push(node);
+        }
+    }
+
+    /// Whether the picture was dropped to save memory since the last call.
+    pub fn has_lost_frame(&mut self, surface: u32) -> bool {
+        self.store.take_lost(surface)
     }
 
     /// The element is gone.
@@ -144,6 +180,9 @@ impl Canvases {
     /// the attributes, as before.
     pub fn picture(&self, doc: &Document, node: NodeId) -> Option<ResolvedImage> {
         let id = self.store.image(*self.nodes.get(&node)?)?;
+        if doc.tag(node) == Some(a::IFRAME) {
+            return Some(ResolvedImage { id, size: Size { width: 300.0, height: 150.0 } });
+        }
         let side = |name, default| {
             let value = doc.attr(node, name).and_then(|v| v.trim().parse::<f32>().ok());
             value.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default)

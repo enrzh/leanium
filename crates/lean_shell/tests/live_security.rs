@@ -1349,3 +1349,246 @@ fn guesses_have_no_more_rights_than_elements() {
     assert_eq!(all, GUESSED_COOKIES);
     assert!(seen.iter().all(|r| r.header("authorization") == "-") && w.inside.take().is_empty());
 }
+
+// ----- frames -----
+
+/// Writes down the messages that a page gets.
+const HEAR: &str = "<script>const heard = []; onmessage = e => heard.push(e.origin + ' ' + e.data)</script>";
+
+/// What a frame sends to the page around it.
+fn tells(what: &str) -> String {
+    format!("<script>const tell = (t) => top.postMessage(t, '*'); {what}</script>")
+}
+
+impl Page<'_> {
+    /// Asks until the answer is `want`, as frames have threads of their own.
+    fn until(&mut self, js: &str, want: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = self.eval(js);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{js}: {got} instead of {want}; {:?}", self.s.security().warnings());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn hears(&mut self, want: &str) {
+        self.until("heard.sort().join('; ')", want);
+    }
+
+    /// Gives frames the time to do what they should not.
+    fn linger(&mut self) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            self.settle();
+        }
+    }
+}
+
+/// A page at `a.test` with `headers` and `body`, and what others answer.
+fn framing(headers: &'static str, body: &str, rest: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> World {
+    let page = format!("{HEAR}{body}");
+    world(move |r| match r.url.as_str() {
+        "http://a.test/" => html(headers, &page),
+        _ => rest(r),
+    })
+}
+
+#[test]
+fn frames_go_only_where_the_policy_lets_them() {
+    let w = framing(
+        "content-security-policy: frame-src b.test",
+        "<iframe src=http://b.test/ok></iframe><iframe src=http://c.test/no></iframe>
+         <iframe src=http://b.test/go></iframe><iframe src='data:text/html,no'></iframe><iframe name=late></iframe>",
+        |r| match r.url.as_str() {
+            "http://b.test/go" => (302, "location: http://c.test/no".into(), String::new()),
+            _ => html("", &tells("tell(location.href)")),
+        },
+    );
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.hears("http://b.test http://b.test/ok");
+        p.eval("late.location = 'http://c.test/no'; 0");
+        p.linger();
+        assert_eq!(w.outside.urls(), ["GET http://a.test/", "GET http://b.test/go", "GET http://b.test/ok"]);
+        assert!(p.warned("frame-src"), "{:?}", p.s.security().warnings());
+        // `load` comes for those too, so that nobody learns which it was.
+        assert_eq!(p.eval("document.readyState"), "complete");
+    });
+}
+
+#[test]
+fn documents_decide_who_may_frame_them() {
+    let frame = |host: &str, header: &str| {
+        let header = header.replace(' ', "%20");
+        format!("<iframe src=\"http://{host}/?{header}\"></iframe>")
+    };
+    let policy = |list: &str| format!("content-security-policy: frame-ancestors {list}");
+    let body = [
+        frame("a.test", "x-frame-options: DENY"),
+        frame("a.test", "x-frame-options: sameorigin"),
+        frame("b.test", "x-frame-options: SAMEORIGIN"),
+        frame("b.test", "x-frame-options: nonsense"),
+        frame("b.test", &policy("'none'")),
+        frame("b.test", &policy("'self'")),
+        frame("b.test", &policy("a.test")),
+        // The policy decides if there is one.
+        frame("c.test", &format!("{}|x-frame-options: DENY", policy("http://a.test"))),
+        frame("c.test", "nest"),
+    ];
+    let w = framing("", &body.concat(), |r| {
+        let query = r.url.split_once('?').map_or("", |q| q.1).replace("%20", " ").replace("%27", "'");
+        let own = tells("tell(decodeURIComponent(location.search.slice(1)))");
+        match query.as_str() {
+            // Everyone around counts, not only the closest.
+            "nest" => html("", "<iframe src='/?content-security-policy: frame-ancestors c.test'></iframe>
+                <iframe src='/?content-security-policy: frame-ancestors c.test a.test'></iframe>"),
+            _ => html(&query.replace('|', "\n"), &own),
+        }
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.hears(
+            "http://a.test x-frame-options: sameorigin; http://b.test content-security-policy: frame-ancestors a.test; \
+             http://b.test x-frame-options: nonsense; \
+             http://c.test content-security-policy: frame-ancestors c.test a.test; \
+             http://c.test content-security-policy: frame-ancestors http://a.test|x-frame-options: DENY",
+        );
+        p.linger();
+        assert_eq!(p.eval("heard.length"), "5");
+    });
+}
+
+#[test]
+fn sandboxed_frames() {
+    let frame = |flags: &str| format!("<iframe sandbox='{flags}' src='/in?{}'></iframe>", flags.replace(' ', "+"));
+    let body = ["", "allow-scripts", "allow-scripts allow-same-origin", "allow-scripts allow-forms"].map(frame).concat();
+    let w = framing("set-cookie: c=1", &body, |r| {
+        let own = "let cookie; try { cookie = document.cookie } catch { cookie = 'refused' }
+            tell(location.search + ' ' + cookie);
+            try { top.location = '/away' } catch {} open('/tab');
+            const f = document.createElement('form'); f.action = '/form'; document.documentElement.append(f); f.submit();";
+        match r.url.as_str() {
+            "http://a.test/form?" => html("", &tells("tell('form')")),
+            _ => html("", &tells(own)),
+        }
+    });
+    let options = SessionOptions { script_cookies: Some(w.jar.clone()), ..SessionOptions::default() };
+    visit_with(&w.client, &Navigation::to("http://a.test/"), options, |p| {
+        p.until("heard.length", "4");
+        let heard = p.eval("heard.sort().join('; ')");
+        // Without an origin of its own, it has no cookies either.
+        assert!(heard.contains("http://a.test ?allow-scripts+allow-same-origin c=1"), "{heard}");
+        assert!(heard.contains("null ?allow-scripts ") && !heard.contains("null ?allow-scripts c=1"), "{heard}");
+        assert!(heard.contains("null form"), "{heard}");
+        p.linger();
+        assert_eq!(p.eval("heard.length"), "4");
+        assert!(p.leaves().is_none(), "neither the page nor a new tab");
+        assert_eq!(w.outside.urls().iter().filter(|u| u.contains("form?")).count(), 1);
+    });
+}
+
+#[test]
+fn frames_and_the_private_network() {
+    let w = framing(
+        "",
+        "<iframe src=http://inside.test/></iframe><iframe src=http://b.test/go></iframe>
+         <iframe src=file:///etc/hosts></iframe><iframe src=http://b.test/ok></iframe>",
+        |r| match r.url.as_str() {
+            "http://b.test/go" => (302, "location: http://inside.test/".into(), String::new()),
+            _ => html("", &tells("tell('here')")),
+        },
+    );
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.hears("http://b.test here");
+        p.linger();
+        assert_eq!(p.eval("heard.length"), "1");
+        assert!(w.inside.take().is_empty());
+        let told = |u: &Update| matches!(u, Update::Console(t) if t.contains("private network"));
+        assert_eq!(p.updates.iter().filter(|u| told(u)).count(), 2, "{:?}", p.updates);
+    });
+}
+
+#[test]
+fn third_parties_have_cookies_of_their_own_for_each_site() {
+    let w = framing("", "<iframe id=f src=http://b.test/frame></iframe>", |r| {
+        let set = "set-cookie: seen=1; SameSite=None; Secure\nset-cookie: plain=1";
+        match r.url.rsplit('/').next() {
+            Some("frame") => html(set, &tells("tell('[' + document.cookie + ']'); fetch('/data')")),
+            Some("top") => html("set-cookie: own=1", ""),
+            _ => open_to_all("text/plain", ""),
+        }
+    });
+    visit(&w.client, &Navigation::to("http://b.test/top"), |_| ());
+    w.outside.take();
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.length", "1");
+        p.eval("f.src = 'http://b.test/frame'; heard.length = 0");
+        p.until("heard.length", "1");
+        p.linger();
+        let seen = w.outside.take();
+        let sent: Vec<_> = seen.iter().filter(|r| r.url.contains("b.test")).map(|r| r.header("cookie")).collect();
+        assert!(sent.len() >= 4 && sent.iter().all(|c| !c.contains("own")), "{sent:?}");
+    });
+    // Nor does the site see later what it has set there.
+    visit(&w.client, &Navigation::to("http://b.test/top"), |_| ());
+    assert_eq!(w.outside.take()[0].header("cookie"), "own=1");
+}
+
+#[test]
+fn frames_and_the_page_around_them() {
+    let w = framing("", "<iframe id=f src=http://b.test/></iframe><button id=b>b</button>", |r| match r.url.as_str() {
+        "http://b.test/" => html(
+            "",
+            &tells(
+                "const refused = [];
+                 for (const [n, f] of Object.entries({
+                   document: () => top.document, href: () => top.location.href, write: () => { top.x = 1 },
+                   key: () => top.heard, proto: () => Object.setPrototypeOf(top, {}),
+                 })) try { if (f() === undefined) refused.push('got ' + n) } catch (e) { refused.push(e.name) }
+                 tell(refused.join());
+                 top.postMessage('for a', 'http://a.test'); top.postMessage('for c', 'http://c.test'); top.postMessage('own', '/');
+                 onmessage = e => { if (e.data === 'go') top.location = 'http://c.test/'; else tell('got ' + e.data + ' of ' + e.origin) };
+                 tell('ready')",
+            ),
+        ),
+        _ => html("", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.includes('http://b.test ready')", "true");
+        let heard = p.eval("heard.join('; ')");
+        assert!(heard.starts_with("http://b.test SecurityError,SecurityError,SecurityError,SecurityError"), "{heard}");
+        assert!(heard.contains("for a") && !heard.contains("for c") && !heard.contains("own"), "{heard}");
+        // The same the other way round.
+        p.eval("heard.length = 0; f.contentWindow.postMessage('x', 'http://c.test'); f.contentWindow.postMessage('y', 'http://b.test'); 0");
+        p.hears("http://b.test got y of http://a.test");
+        assert_eq!(p.eval("String(f.contentDocument)"), "null");
+        // It leads the page elsewhere only if the user does something there.
+        p.eval("f.contentWindow.postMessage('go', '*'); 0");
+        p.linger();
+        assert!(p.leaves().is_none());
+        p.click("f");
+        p.eval("f.contentWindow.postMessage('go', '*'); 0");
+        p.linger();
+        assert_eq!(p.leaves().map(|to| to.url), Some("http://c.test/".into()));
+    });
+}
+
+#[test]
+fn frames_of_secure_pages_are_secure() {
+    let page = format!("{HEAR}<iframe src=http://b.test/></iframe><iframe src=/></iframe>
+        <iframe srcdoc='<iframe src=http://c.test/></iframe>'></iframe><iframe src=/in></iframe>");
+    let (client, secure, plain) = secure_world(move |r| match r.url.rsplit('/').next() {
+        Some("in") => html("", &tells("tell(isSecureContext)")),
+        _ if r.header("sec-fetch-dest") == "iframe" => html("", &tells("tell('itself')")),
+        _ => html("", &page),
+    });
+    visit(&client, &Navigation::to("https://a.test/"), |p| {
+        p.until("heard.length > 0", "true");
+        p.linger();
+        assert!(p.warned("mixed content"), "{:?}", p.s.security().warnings());
+        assert!(plain.take().is_empty(), "nothing went out in the clear");
+        assert!(p.eval("heard.join('; ')").contains("https://a.test true"));
+    });
+    assert!(secure.urls().contains(&"GET https://a.test/in".to_owned()));
+}

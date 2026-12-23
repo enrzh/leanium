@@ -55,7 +55,7 @@ impl lean_layout::ImageResolver for PageImages<'_> {
         if doc.tag(element) == Some(a::SVG) {
             return images.drawings.borrow_mut().picture(doc, self.1, &images.store, self.2, element);
         }
-        if doc.tag(element) == Some(a::CANVAS) {
+        if matches!(doc.tag(element), Some(a::CANVAS | a::IFRAME)) {
             return images.canvases.borrow().picture(doc, element);
         }
         images.for_node(element).map(|i| resolved(i, images.density(element)))
@@ -77,13 +77,13 @@ pub(crate) fn resolved(image: &crate::page::LoadedImage, density: f32) -> lean_l
     }
 }
 
-/// The real renderer: `lean_layout` lays the page out and records it.
-pub fn layout_renderer(
+/// The page laid out with its pictures.
+pub(crate) fn lay_out(
     page: &LoadedPage,
     styles: &mut StyleMap,
     fonts: &mut FontContext,
     viewport: Viewport,
-) -> RenderOutput {
+) -> lean_layout::LayoutResult {
     let size = lean_layout::Size { width: viewport.width, height: viewport.height };
     page.images.register_fonts(&page.url.origin().ascii_serialization(), fonts);
     for (_, image) in page.images.iter() {
@@ -109,6 +109,17 @@ pub fn layout_renderer(
     for (&node, &to) in &page.scrolls {
         result.scroll_to(node, to);
     }
+    result
+}
+
+/// The real renderer: `lean_layout` lays the page out and records it.
+pub fn layout_renderer(
+    page: &LoadedPage,
+    styles: &mut StyleMap,
+    fonts: &mut FontContext,
+    viewport: Viewport,
+) -> RenderOutput {
+    let result = lay_out(page, styles, fonts, viewport);
     let content = result.content_size();
     let width = content.width.max(viewport.width);
     let height = content.height.max(viewport.height);
