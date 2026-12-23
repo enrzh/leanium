@@ -976,7 +976,8 @@ fn random_updates(interrupted: bool) {
     let first: u64 = first.unwrap_or(1);
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
-    let known = FOUND.into_iter().chain(FOUND_LATER);
+    // The last one was about the room for scrollbars.
+    let known = FOUND.into_iter().chain(FOUND_LATER).chain([41_060_964]);
     let known = known.filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
         let start = seed.wrapping_mul(0x9E37_79B9);

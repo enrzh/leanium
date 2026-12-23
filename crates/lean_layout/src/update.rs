@@ -2257,8 +2257,11 @@ impl<'a> Update<'a> {
                         };
                         // Edges count or not, depending on `box-sizing`.
                         let v = &st.visual;
+                        let bars = finish::gutter(&self.r.tree, x, st);
                         let edges = v.border_top_width
                             + v.border_bottom_width
+                            + bars[0]
+                            + bars[2]
                             + st.layout.padding_top.resolve(0.0)
                             + st.layout.padding_bottom.resolve(0.0);
                         let min = own(&l.min_height).map_or(0.0, |v| v + edges);
@@ -2374,7 +2377,8 @@ impl<'a> Update<'a> {
             }
         }
         let st = self.st(x);
-        let below = st.visual.border_bottom_width + st.layout.padding_bottom.resolve(0.0);
+        let bar = finish::gutter(&self.r.tree, x, st)[2];
+        let below = st.visual.border_bottom_width + st.layout.padding_bottom.resolve(0.0) + bar;
         (bottom + margin + below - self.b(x).h).abs() < 0.1
     }
 
