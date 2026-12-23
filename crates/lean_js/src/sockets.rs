@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::bindings::{guarded, Args, Ret, Scope};
+use crate::bindings::{Args, Ret, Scope};
 use crate::event_loop::Call;
 use crate::ffi;
 use crate::host::FetchWorker;
@@ -339,12 +339,7 @@ pub(crate) fn end_all(shared: &Shared) {
 /// Adds the functions of this module to the object only the prelude sees.
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     macro_rules! add {
-        ($($name:literal: $f:expr,)*) => {$({
-            let f = guarded($f);
-            crate::snapshot::record_function(f);
-            let f = v8::FunctionTemplate::new(s, f);
-            natives.set(js_name(s, $name).into(), f.into());
-        })*};
+        ($($name:literal: $f:expr,)*) => {$(crate::bindings::add_native(s, natives, $name, $f);)*};
     }
     add! {
         "openSocket": open,

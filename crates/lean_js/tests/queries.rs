@@ -265,3 +265,18 @@ fn collections_stay_cheap() {
     );
     assert_eq!(result, "600050000,true");
 }
+
+#[test]
+fn methods_need_their_arguments() {
+    let (mut js, _) = page("<p id=p>");
+    let source = "const x = new DOMParser().parseFromString('<a/>', 'text/xml');
+        [[document, 'getElementsByTagNameNS', 'a'], [p, 'getElementsByTagNameNS', 'a'], [x, 'getElementsByTagNameNS', 'a'],
+         [document, 'getElementsByName'], [Document.prototype.getElementsByTagNameNS, 'call', null, 'a', 'b'], [Element.prototype.getElementsByTagNameNS, 'call', null, 'a', 'b'], [Document.prototype.getElementsByName, 'call', null, 'a'], [document, 'getElementsByTagName'], [p, 'getElementsByClassName'],
+         [document, 'querySelector'], [document, 'querySelectorAll'], [p, 'matches'], [p, 'closest'], [p, 'getAttribute'],
+         [p, 'setAttribute', 'a'], [p, 'hasAttribute'], [p, 'appendChild'], [p, 'insertBefore', p], [p, 'contains'],
+         [document.getElementsByTagName('p'), 'item'], [document.getElementsByTagName('p'), 'namedItem'], [p.childNodes, 'item']]
+          .filter(([on, name, ...rest]) => { try { on[name](...rest); return true } catch (e) { return !(e instanceof TypeError) } }).map((c) => c[1]).join()";
+    assert_eq!(js.eval(source, "").unwrap().to_string(), "");
+    let source = "[document.getElementsByTagNameNS.length, p.getElementsByTagNameNS.length, document.getElementsByName.length, p.getAttribute(undefined), p.contains(null)].join()";
+    assert_eq!(js.eval(source, "").unwrap().to_string(), "2,2,1,,false");
+}

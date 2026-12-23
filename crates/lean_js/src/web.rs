@@ -5,7 +5,7 @@ use lean_dom::{Atom, DomError, NodeId, NodeKind, ParseLimits, XmlError};
 use url::Url;
 
 use crate::bindings::{
-    check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
+    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
 };
 use crate::ffi;
 use crate::host::WriteOutcome;
@@ -21,12 +21,7 @@ use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
 /// Adds the functions of this module to the object only the prelude sees.
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     macro_rules! add {
-        ($($name:literal: $f:expr,)*) => {$({
-            let f = guarded($f);
-            crate::snapshot::record_function(f);
-            let f = v8::FunctionTemplate::new(s, f);
-            natives.set(js_name(s, $name).into(), f.into());
-        })*};
+        ($($name:literal: $f:expr,)*) => {$(crate::bindings::add_native(s, natives, $name, $f);)*};
     }
     add! {
         "setMarkup": set_markup,
@@ -34,6 +29,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
         "fragment": markup_fragment,
         "parseDocument": parse_document,
         "documentOf": document_of,
+        "madeBy": made_by,
         "doctype": create_doctype,
         "doctypePart": doctype_part,
         "write": document_write,
@@ -215,6 +211,24 @@ fn document_of(scope: Scope, args: Args, mut rv: Ret) {
     return_node(scope, &mut rv, state, Some(fragment));
 }
 
+/// `madeBy(document, node)`: says which document a detached node belongs to,
+/// which may be the one of the window. Returns the node.
+fn made_by(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set(args.get(1));
+    let (Some(document), Some(node)) = (node_arg(scope, args.get(0)), node_arg(scope, args.get(1))) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    if state.doc.parent(node).is_some() || state.inert.contains_key(&node) {
+        return;
+    }
+    if state.inert.contains_key(&document) {
+        state.made.insert(node, document);
+    } else {
+        state.made.remove(&node);
+    }
+}
+
 /// `doctype(name, public, system)`: a new doctype.
 fn create_doctype(scope: Scope, args: Args, mut rv: Ret) {
     let mut parts = Vec::new();
@@ -273,8 +287,7 @@ fn replace_children(
         Ok(nodes) => nodes,
         Err(e) => return e.into(),
     };
-    state.clear_children(target);
-    Outcome::Done(state.insert_all(target, nodes, None))
+    Outcome::Done(state.replace_all(target, |state| state.insert_all(target, nodes, None)))
 }
 
 /// The markup argument; `null` counts as empty.

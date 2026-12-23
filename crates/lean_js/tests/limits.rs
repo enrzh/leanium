@@ -421,3 +421,32 @@ fn small_arrays_have_a_buffer_when_none_is_left() {
          all.at(-1).byteLength + over";
     assert_eq!(js.eval(source, "").unwrap().to_string(), "60RangeError");
 }
+
+/// V8 has 256 MB of addresses for machine code, and ends the process if a
+/// regular expression finds no room there.
+#[test]
+fn much_machine_code_ends_only_the_script() {
+    let kinds = [
+        // Just over the size from which each takes 256 KB of addresses.
+        "new RegExp('(?:' + '(?:ab|c){1,9}'.repeat(300) + i + ')')",
+        "new RegExp('(?:(?:(?:ab|cd|ef){1,9}x){1,9}y){1,9}' + i)",
+        "new RegExp('(?:' + 'ab|'.repeat(1e4) + i + ')')",
+    ];
+    // Other things in the heap make collections rare.
+    for (kind, others) in kinds.iter().zip([1000, 0, 3000]) {
+        let config = JsConfig {
+            max_old_space: Some(512 << 20),
+            semi_space: Some(2 << 20),
+            ..JsConfig::default()
+        };
+        let (mut js, _) = page_with(config, "");
+        let fill = format!("var a = [], f = []; for (let i = 0; i < {others}; i++) f.push(new Array(1e4).fill(i)); 0");
+        js.eval(&fill, "").unwrap();
+        // Those that nobody needs any more are no reason to stop.
+        let garbage = format!("for (let i = 0; i < 300; i++) {kind}.test('ab'); 1");
+        check(&mut js, &[(&garbage, "1")]);
+        let full = js.eval(&format!("for (let i = 0;; i++) {{ a.push({kind}); a[i].test('ab') }}"), "");
+        assert_eq!(full.unwrap_err().kind, JsErrorKind::OutOfMemory, "{kind}");
+        check(&mut js, &[("a = f = null; /a+/.test('caat')", "true")]);
+    }
+}

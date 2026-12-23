@@ -843,7 +843,9 @@ impl State {
             && node != parent
             && !self.doc.ancestors(parent).any(|n| n == node)
             && !matches!(self.doc.kind(node), None | Some(NodeKind::Document))
-            && !self.doc.is_shadow_root(node);
+            && !self.doc.is_shadow_root(node)
+            && !self.is_document(node)
+            && (self.doc.kind(node) != Some(NodeKind::Doctype) || self.is_document(parent));
         if !fits {
             return Err(DomError::Hierarchy.into());
         }
@@ -854,6 +856,9 @@ impl State {
         };
         if before == Some(node) {
             before = self.doc.next_sibling(node);
+        }
+        if self.is_document(parent) {
+            self.check_document_child(parent, node, before, None)?;
         }
         self.detach(node);
         let count = match self.doc.kind(node) {
@@ -1313,14 +1318,58 @@ fn normalize(scope: Scope, args: Args, _rv: Ret) {
 
 /// `equal(a, b)`: `isEqualNode`
 fn equal(scope: Scope, args: Args, mut rv: Ret) {
-    let (Some(a), Some(b)) = (
-        node_arg(scope, args.get(0)),
-        node_arg(scope, args.get(1)),
-    ) else {
+    let Some(a) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let state = ffi::shared(scope).state.borrow();
-    rv.set_bool(state.doc.is_equal_node(a, b));
+    let b = node_arg(scope, args.get(1));
+    let shared = ffi::shared(scope);
+    if let Some(b) = b {
+        return rv.set_bool(shared.state.borrow().doc.is_equal_node(a, b));
+    }
+    let Some((other, b)) = crate::frames::node_elsewhere(scope, args.get(1)) else {
+        return;
+    };
+    let (here, there) = (shared.state.borrow(), other.state.borrow());
+    rv.set_bool(is_equal(&here.doc, a, &there.doc, b));
+}
+
+/// [`Document::is_equal_node`] for nodes of two documents, which have their
+/// own numbers for most names.
+fn is_equal(here: &Document, a: NodeId, there: &Document, b: NodeId) -> bool {
+    let mut todo = vec![(a, b)];
+    while let Some((a, b)) = todo.pop() {
+        if !is_equal_shallow(here, a, there, b) {
+            return false;
+        }
+        let (mut x, mut y) = (here.first_child(a), there.first_child(b));
+        while let (Some(c), Some(d)) = (x, y) {
+            todo.push((c, d));
+            (x, y) = (here.next_sibling(c), there.next_sibling(d));
+        }
+        if x.is_some() || y.is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_equal_shallow(here: &Document, a: NodeId, there: &Document, b: NodeId) -> bool {
+    fn names(doc: &Document, n: NodeId) -> [Option<&str>; 3] {
+        [doc.tag_name(n), doc.namespace_uri(n), doc.prefix(n)]
+    }
+    fn attributes(doc: &Document, n: NodeId) -> Vec<(Option<&str>, &str, &str)> {
+        let of = |x: lean_dom::AttrRef| doc.attr_namespace_uri(n, x.namespace, x.name);
+        let mut all: Vec<_> = doc.attrs(n).map(|x| (of(x), doc.atom_str(x.name), x.value)).collect();
+        all.sort_unstable();
+        all
+    }
+    here.node_type(a) == there.node_type(b)
+        && names(here, a) == names(there, b)
+        && here.text(a) == there.text(b)
+        && here.instruction_target(a) == there.instruction_target(b)
+        && here.doctype(a) == there.doctype(b)
+        && here.attrs(a).len() == there.attrs(b).len()
+        && attributes(here, a) == attributes(there, b)
 }
 
 /// `moveBefore(parent, node, reference)`

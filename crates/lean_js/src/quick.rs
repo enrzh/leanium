@@ -146,8 +146,9 @@ pub(crate) fn text_content(q: Quick) -> Answer {
 pub(crate) fn set_text_content(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
-    // Not worth a look if the last text was a new one.
-    if !state.strings.same_text {
+    // Not worth a look if the last text was a new one. Others may have to
+    // hear of it.
+    if !state.strings.same_text || state.observers.active() || !state.ranges.is_empty() {
         return None;
     }
     let old = state.doc.text(state.reusable_text(node)?)?;

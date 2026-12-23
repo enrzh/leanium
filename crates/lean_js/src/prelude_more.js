@@ -6,6 +6,16 @@
   const listClass = (name) => {
     const cls = illegal(name, Array);
     define(cls.prototype, { item(i) { return this[i] ?? null; } });
+    if (name === 'RadioNodeList') {
+      const isRadio = (e) => e.localName === 'input' && e.type === 'radio';
+      define(cls.prototype, {
+        get value() { return this.find((e) => isRadio(e) && e.checked)?.value ?? ''; },
+        set value(v) {
+          const radio = this.find((e) => isRadio(e) && e.value === `${v}`);
+          if (radio) radio.checked = true;
+        },
+      });
+    }
     if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return this.includes(`${s}`); } });
     // `map` and the like return plain arrays.
     defineProperty(cls, Symbol.species, { value: Array });
@@ -23,7 +33,7 @@
   values.EventTarget = EventTarget;
   for (const [names, parent] of [
     ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges Touch '
-      + 'UserActivation PerformanceEntry '
+      + 'PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
     ['Animation Screen ScreenOrientation VisualViewport', 'EventTarget'],
     ['PerformanceMark PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
@@ -105,7 +115,8 @@
       });
     },
     SVGAElement(p) {
-      string(p, 'rel download hreflang type ping referrerPolicy');
+      string(p, 'rel download hreflang type ping');
+      keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       define(p, { get target() { return new (the('SVGAnimatedString'))(only, this, 'target'); } });
     },
@@ -114,7 +125,7 @@
     SVGRectElement(p) { lengths(p, `${box} rx ry`); },
     SVGLineElement(p) { lengths(p, 'x1 y1 x2 y2'); },
     SVGUseElement(p) { lengths(p, box); },
-    SVGImageElement(p) { lengths(p, box); nullable(p, 'crossOrigin'); },
+    SVGImageElement(p) { lengths(p, box); keyword(p, 'crossOrigin', shares, null, 'anonymous'); },
     SVGForeignObjectElement(p) { lengths(p, box); },
     SVGMarkerElement(p) { lengths(p, 'refX refY markerWidth markerHeight'); },
     SVGMaskElement(p) { lengths(p, box); },
@@ -223,7 +234,6 @@
   });
   extend('HTMLTrackElement', (p) => {
     constants(p.constructor, 'NONE LOADING LOADED ERROR');
-    bool(p, 'default');
     define(p, { get track() { return trackOf(this); }, get readyState() { return 0; } });
   });
   extend('HTMLDataListElement', (p) => define(p, { get options() { return this.querySelectorAll('option'); } }));
@@ -233,11 +243,6 @@
     deleteTFoot() { this.tFoot?.remove(); },
     deleteCaption() { this.caption?.remove(); },
   }));
-  extend('HTMLFormElement', (p) => define(p, {
-    get encoding() { return this.enctype; },
-    set encoding(v) { this.enctype = v; },
-  }));
-  extend('HTMLModElement', (p) => { links(p, 'cite'); string(p, 'dateTime'); });
   for (const [name, type] of [['HTMLFieldSetElement', 'fieldset'], ['HTMLOutputElement', 'output']]) {
     extend(name, (p) => {
       define(p, validity);
@@ -249,22 +254,12 @@
     define(p, { get contentDocument() { return null; }, get contentWindow() { return null; } });
   });
   extend('HTMLButtonElement', (p) => {
-    string(p, 'popoverTargetAction command formEnctype');
     define(p, {
       get popoverTargetElement() { return document.getElementById(this.getAttribute('popovertarget') ?? ''); },
       get commandForElement() { return document.getElementById(this.getAttribute('commandfor') ?? ''); },
     });
   });
 
-  string(HTMLElement.prototype, 'inputMode enterKeyHint autocapitalize');
-  bool(HTMLElement.prototype, 'autofocus');
-  nullable(Element.prototype, 'ariaAtomic=aria-atomic ariaAutoComplete=aria-autocomplete ariaColCount=aria-colcount '
-    + 'ariaColIndex=aria-colindex ariaColSpan=aria-colspan ariaInvalid=aria-invalid '
-    + 'ariaKeyShortcuts=aria-keyshortcuts ariaMultiLine=aria-multiline '
-    + 'ariaMultiSelectable=aria-multiselectable ariaOrientation=aria-orientation '
-    + 'ariaPlaceholder=aria-placeholder ariaPosInSet=aria-posinset ariaReadOnly=aria-readonly '
-    + 'ariaRequired=aria-required ariaRoleDescription=aria-roledescription ariaRowCount=aria-rowcount '
-    + 'ariaRowIndex=aria-rowindex ariaRowSpan=aria-rowspan ariaSetSize=aria-setsize ariaSort=aria-sort');
   define(Document.prototype, {
     createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, '', ns === '' ? null : ns); },
     queryCommandState() { return false; },
@@ -420,7 +415,7 @@
         const hidden = (name, value) => defineProperty(list, name, { value });
         hidden('add', (data, type) => {
           if (this.#access !== 2) return null;
-          if (isA('File', data)) this.#setFiles([...this.#files, data]);
+          if (internals.isFile(data)) this.#setFiles([...this.#files, data]);
           else {
             if (type === undefined) throw new TypeError('the data is not a File, and has no type');
             type = DataTransfer.#type(type);
@@ -428,7 +423,7 @@
             this.#data.set(type, `${data}`);
           }
           renew();
-          return list.find((item) => (isA('File', data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
+          return list.find((item) => (internals.isFile(data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
         });
         hidden('remove', (i) => {
           if (this.#access !== 2) throw new DOMException('the data cannot be changed', 'InvalidStateError');
@@ -472,16 +467,17 @@
   // Documents without a window are fragments (see `inertDocument`). They keep
   // the functions of one, which look at what they are called on, but are
   // instances of `Document`.
-  const inertPrototypes = new WeakMap();
+  let ofFragments;
   const dressAs = (prototype, doc) => {
-    let inner = inertPrototypes.get(prototype);
-    if (!inner) {
-      const members = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
-      delete members.constructor;
-      delete members[Symbol.toStringTag];
-      inertPrototypes.set(prototype, inner = create(prototype, members));
+    if (!ofFragments) {
+      ofFragments = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
+      delete ofFragments.constructor;
+      delete ofFragments[Symbol.toStringTag];
     }
-    setPrototypeOf(doc, inner);
+    for (const key of ownKeys(ofFragments)) {
+      if (Object.getOwnPropertyDescriptor(doc, key) === undefined) defineProperty(doc, key, ofFragments[key]);
+    }
+    setPrototypeOf(doc, prototype);
   };
   const { HTMLDocument } = window;
   values.HTMLDocument = HTMLDocument;
@@ -495,6 +491,7 @@
   // Digests, HMAC, AES-GCM and the check of ECDSA signatures. Everything is
   // computed at once; the promises are for the look of it.
   const makeCrypto = () => {
+    const lent = native.part(3);
     const HASHES = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
     const CURVES = ['P-256', 'P-384'];
     const USAGES = { HMAC: ['sign', 'verify'], 'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], ECDSA: ['verify'] };
@@ -574,12 +571,12 @@
       if (iv.length !== 12 && iv.length !== 16) fail('NotSupportedError', 'only vectors of 12 or 16 bytes are supported');
       const more = algorithm.additionalData === undefined ? new Uint8Array() : input(algorithm.additionalData);
       const bytes = internals.keyFor(key, 'AES-GCM', encrypt ? 'encrypt' : 'decrypt');
-      return (native.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
+      return (lent.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
     };
 
     class SubtleCrypto {
       constructor(key) { guard(key); }
-      async digest(algorithm, data) { return native.digest(hashOf(algorithm), input(data)).buffer; }
+      async digest(algorithm, data) { return lent.digest(hashOf(algorithm), input(data)).buffer; }
       async importKey(format, data, algorithm, extractable, usages) {
         const name = nameOf(Object.keys(USAGES), algorithm, 'algorithm');
         const all = usagesOf(name, usages);
@@ -606,7 +603,7 @@
         }
         const fits = point.length === 2 * size + 1 && point[0] === 4;
         // `null` for a point that is not on the curve.
-        if (!fits || native.ecdsaVerify(curve, 1, point, point, point) === null) fail('DataError', 'the key is not a point of the curve');
+        if (!fits || lent.ecdsaVerify(curve, 1, point, point, point) === null) fail('DataError', 'the key is not a point of the curve');
         return new CryptoKey(only, 'public', extractable, { name, namedCurve: CURVES[curve] }, all, point);
       }
       async exportKey(format, key) {
@@ -638,16 +635,16 @@
       async sign(algorithm, key, data) {
         nameOf(['HMAC'], algorithm, 'algorithm');
         const bytes = internals.keyFor(key, 'HMAC', 'sign');
-        return native.hmac(hashOf(key.algorithm.hash), bytes, input(data)).buffer;
+        return lent.hmac(hashOf(key.algorithm.hash), bytes, input(data)).buffer;
       }
       async verify(algorithm, key, signature, data) {
         const name = nameOf(['HMAC', 'ECDSA'], algorithm, 'algorithm');
         const bytes = internals.keyFor(key, name, 'verify');
         const given = input(signature);
         if (name === 'ECDSA') {
-          return native.ecdsaVerify(CURVES.indexOf(key.algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
+          return lent.ecdsaVerify(CURVES.indexOf(key.algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
         }
-        const right = native.hmac(hashOf(key.algorithm.hash), bytes, input(data));
+        const right = lent.hmac(hashOf(key.algorithm.hash), bytes, input(data));
         // Takes the same time wherever they differ.
         let different = right.length ^ given.length;
         for (let i = 0; i < right.length; i++) different |= right[i] ^ given[i];

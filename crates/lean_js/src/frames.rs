@@ -554,6 +554,14 @@ pub(crate) fn settle_place(
         (a, b) => a.or(b),
     };
     shared.place.sandbox.set(sandbox);
+    // No parser fills it, so it is complete from the start; see
+    // `begin_parsing` for one that is filled all the same.
+    {
+        let state = &mut *shared.state.borrow_mut();
+        if state.url.split(['#', '?']).next() == Some("about:blank") {
+            state.ready_state = "complete";
+        }
+    }
     let origin = match origin {
         _ if sandbox.is_some_and(|s| !s.same_origin) => Origin::new_opaque(),
         FrameOrigin::Opaque => Origin::new_opaque(),
@@ -950,6 +958,36 @@ fn owner(
     }
     let all = frames.all.borrow();
     all.values().find(|s| has(s)).cloned()
+}
+
+/// The user has done something in a document: see
+/// [`JsRuntime::user_activated`](crate::JsRuntime::user_activated).
+pub(crate) fn activate(frames: &Frames, shared: &Shared, now: f64) {
+    let below = frames.below(shared.place.id);
+    let mut above = Vec::new();
+    let mut id = shared.place.id;
+    while id != 0 {
+        let Some(frame) = frames.get(id) else { break };
+        id = frame.place.parent;
+        above.push(id);
+    }
+    for other in frames.list(false) {
+        let id = other.place.id;
+        if above.contains(&id) || (below.contains(&id) && other.same_origin(shared)) {
+            other.state.borrow().live.activate(now);
+        }
+    }
+}
+
+/// The document of this origin that a node of another frame is in.
+pub(crate) fn node_elsewhere(
+    scope: &v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<(Rc<Shared>, NodeId)> {
+    let (frames, home) = here(scope).filter(|(frames, _)| frames.len() > 1)?;
+    let of = owner(&frames, scope, &home, value)?;
+    let node = ffi::wrapper_node(v8::Local::<v8::Object>::try_from(value).ok()?)?;
+    (!Rc::ptr_eq(&of, &home) && of.same_origin(&home)).then_some((of, node))
 }
 
 /// Whether frames of these two may touch each other's objects; throws if not.

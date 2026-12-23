@@ -39,7 +39,7 @@ const TABLE: &[(&str, &[Atom])] = &[
         &[a::H1, a::H2, a::H3, a::H4, a::H5, a::H6],
     ),
     ("HTMLHRElement", &[a::HR]),
-    ("HTMLPreElement", &[a::PRE]),
+    ("HTMLPreElement", &[a::PRE, a::LISTING, a::XMP]),
     ("HTMLQuoteElement", &[a::BLOCKQUOTE, a::Q]),
     ("HTMLOListElement", &[a::OL]),
     ("HTMLUListElement", &[a::UL]),
@@ -85,6 +85,12 @@ const TABLE: &[(&str, &[Atom])] = &[
     ("HTMLLegendElement", &[a::LEGEND]),
     ("HTMLDetailsElement", &[a::DETAILS]),
     ("HTMLDialogElement", &[a::DIALOG]),
+    ("HTMLParamElement", &[a::PARAM]),
+    ("HTMLFontElement", &[a::FONT]),
+    ("HTMLDirectoryElement", &[a::DIR]),
+    ("HTMLFrameSetElement", &[a::FRAMESET]),
+    ("HTMLFrameElement", &[a::FRAME]),
+    ("HTMLMarqueeElement", &[a::MARQUEE]),
     ("HTMLUnknownElement", &[]),
 ];
 

@@ -60,7 +60,7 @@
       };
       const special = (v, name) => {
         const entry = portable[name];
-        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob?.(v)) refuse(v);
+        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
         const made = entry[0](v);
         if (mode === OUT) {
           const c = keep(v, {});
@@ -494,7 +494,9 @@
       + 'crossOriginIsolated event onerror onmessage onmessageerror onunhandledrejection onrejectionhandled '
       + 'onlanguagechange onoffline ononline indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase '
       + 'IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord '
-      + 'IDBVersionChangeEvent DOMStringList';
+      + 'IDBVersionChangeEvent DOMStringList Observable Subscriber '
+      + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
+      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches';
     const enterWorker = (port, name) => {
       const keep = new Set(workerNames.split(' '));
       for (const key of languageNames) keep.add(key);

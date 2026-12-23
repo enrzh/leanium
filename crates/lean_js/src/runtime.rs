@@ -45,6 +45,8 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
         include_str!("prelude_idb.js"),
+        include_str!("prelude_apis.js"),
+        include_str!("prelude_xpath.js"),
         include_str!("prelude_events.js"),
         include_str!("prelude_media.js"),
         include_str!("prelude_frames.js"),
@@ -299,6 +301,7 @@ impl JsRuntime {
         let _ = shared.heap.interrupt.set(isolate.thread_safe_handle());
         isolate.set_promise_reject_callback(ffi::promise_rejected);
         ffi::watch_heap_limit(&mut isolate, &shared);
+        ffi::watch_code(&mut isolate, &shared);
         isolate.set_modify_code_generation_from_strings_callback(policy::may_generate);
         isolate.set_allow_wasm_code_generation_callback(ffi::allow_wasm);
         // The only thread must not block, nor serve as a clock.
@@ -363,16 +366,17 @@ impl JsRuntime {
             frames::each(scope, crate::canvas::finish);
             result
         };
-        let raised = self.shared.heap.limit_raised.take();
-        let out_of_memory = self.shared.heap.out_of_memory.take();
-        if out_of_memory.is_some() {
+        let heap = &self.shared.heap;
+        if let Some(limit) = heap.out_of_memory.get().or(heap.limit_raised.take()) {
+            // Still marked as full, so that this is not taken for a script that
+            // has filled it once more.
+            entered.0.low_memory_notification();
+            ffi::reset_heap_limit(entered.0, &self.shared, limit);
+        }
+        if self.shared.heap.out_of_memory.take().is_some() {
             // The script may have ended before it noticed; the next one has
             // nothing to do with it.
             entered.0.cancel_terminate_execution();
-        }
-        if let Some(limit) = out_of_memory.or(raised) {
-            entered.0.low_memory_notification();
-            ffi::reset_heap_limit(entered.0, &self.shared, limit);
         }
         result
     }
@@ -976,9 +980,11 @@ impl JsRuntime {
             return;
         }
         self.announce();
-        self.shared.state.borrow_mut().ready_state = "complete";
+        let before = std::mem::replace(&mut self.shared.state.borrow_mut().ready_state, "complete");
         self.mark("domComplete");
-        self.fire(Target::Document, "readystatechange", false, false);
+        if before != "complete" {
+            self.fire(Target::Document, "readystatechange", false, false);
+        }
         self.mark("loadEventStart");
         self.fire(Target::Window, "load", false, false);
         self.mark("loadEventEnd");
@@ -1007,6 +1013,52 @@ impl JsRuntime {
     pub fn dispatch_event(&mut self, node: NodeId, name: &str, bubbles: bool) -> bool {
         self.announce();
         self.fire(Target::Node(node), name, bubbles, true)
+    }
+
+    /// Whether fonts of the page are on their way, for `document.fonts`: its
+    /// `ready` waits until the document has loaded and none is. Call it when
+    /// the first one is asked for, and when the last one is there or has
+    /// failed.
+    pub fn set_fonts_loading(&mut self, loading: bool) {
+        let live = self.shared.state.borrow().live.clone();
+        if live.fonts.replace(loading) != loading && !self.is_bare() {
+            self.call_host(crate::events::Call::Fonts, &[]);
+        }
+    }
+
+    /// The user is about to go to another URL by a click on a link, a form or
+    /// a button of the browser: fires `navigate` at `window.navigation`, if the
+    /// page has asked for that. Returns whether to go on; if not, the page has
+    /// prevented it, or it shows the other URL by itself and
+    /// [`JsHost::push_history`](crate::JsHost::push_history) was called for it.
+    /// `source` is the link or the button. What script starts asks by itself.
+    pub fn navigate_event(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
+        if self.is_bare() {
+            return true;
+        }
+        let args = [
+            crate::events::Arg::Text(url),
+            crate::events::Arg::Flag(replace),
+            crate::events::Arg::node(source),
+        ];
+        // Without an answer, a listener has failed: the user still gets there.
+        !matches!(
+            self.call_host(crate::events::Call::Navigate, &args),
+            crate::events::Answer::Flag(false)
+        )
+    }
+
+    /// The encoding the document came in, by any of its labels, for
+    /// `document.characterSet`. It is UTF-8 until the host says otherwise,
+    /// which it should before the first script runs, and again for each
+    /// document that takes the place of this one. Returns whether the label is
+    /// known.
+    pub fn set_encoding(&mut self, label: &str) -> bool {
+        let found = encoding_rs::Encoding::for_label(label.as_bytes());
+        if let Some(encoding) = found {
+            self.shared.state.borrow_mut().encoding = encoding.name();
+        }
+        found.is_some()
     }
 
     /// Selects from the anchor to the focus, as the user does with the mouse,
@@ -1408,6 +1460,10 @@ impl JsRuntime {
         let state = &mut *self.shared.state.borrow_mut();
         if state.parsing.is_none() {
             state.parsing = Some(Box::new(Parsing::new(&state.doc)));
+            if !self.shared.written.borrow().is_opened() {
+                state.ready_state = "loading";
+    state.encoding = "UTF-8";
+            }
         }
     }
 
@@ -1546,6 +1602,17 @@ impl JsRuntime {
         });
     }
 
+    /// Everything in the V8 heap, as JSON in the format of `.heapsnapshot`
+    /// files, to see what takes the memory.
+    pub fn heap_snapshot(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        Entered::new(&mut self.isolate).0.take_heap_snapshot(|piece| {
+            out.extend_from_slice(piece);
+            true
+        });
+        out
+    }
+
     /// Heap statistics and the size of the binding tables.
     pub fn memory_usage(&mut self) -> JsMemory {
         let (heap, code) = {
@@ -1602,6 +1669,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.memo.clear();
     state.ranges = Default::default();
     state.inert = Default::default();
+    state.made = Default::default();
     state.strings.clear(scope);
     state.index.invalidate();
     state.mutations = Mutations::default();

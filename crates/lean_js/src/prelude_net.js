@@ -159,7 +159,7 @@
         const url = `blob:${ownOrigin}/${the('crypto').randomUUID()}`;
         objectUrls.set(url, blob);
         // The page has to know it too, and forgets it when the worker ends.
-        if (inWorker && isA('Blob', blob)) native.shareBlob(url, blob.type, internals.blobBytes(blob));
+        if (inWorker && internals.isBlob(blob)) native.shareBlob(url, blob.type, internals.blobBytes(blob));
         return url;
       }
       static revokeObjectURL(url) {
@@ -307,6 +307,22 @@
 
   // ----- blobs and forms -----
 
+  {
+    // The internals of the document that a blob comes from: this one, or another
+    // of its origin. A class knows its own by what it has inside.
+    const madeBy = (blob) => {
+      if (typeof blob !== 'object' || blob === null) return undefined;
+      if (internals.ownBlob?.(blob)) return internals;
+      const other = native.kinOf?.(0, blob)?.internals;
+      return other?.ownBlob?.(blob) ? other : undefined;
+    };
+    assign(internals, {
+      isBlob: (v) => madeBy(v) !== undefined,
+      isFile: (v) => madeBy(v)?.ownFile(v) === true,
+      // Not to be changed. Throws if a file cannot be read.
+      blobBytes: (v) => madeBy(v).ownBytes(v),
+    });
+  }
   section('Blob File', () => {
     class Blob {
       // Either the bytes, or `[id, start, size]` of a file that the user has
@@ -321,19 +337,20 @@
           return;
         }
         chunks = [...chunks];
-        if (chunks.length === 1 && chunks[0] instanceof Blob) {
+        // Bytes of other windows of this origin are bytes, too.
+        const isBuffer = (c) => c instanceof ArrayBuffer || (native.kind(c) === 6 && native.kinOf?.(0, c) !== undefined);
+        if (chunks.length === 1 && typeof chunks[0] === 'object' && chunks[0] !== null && #bytes in chunks[0]) {
           this.#bytes = chunks[0].#bytes;
           this.#file = chunks[0].#file;
         } else {
-          this.#bytes = joinBytes(chunks.map((c) => (c instanceof Blob ? c.#all()
-            : ArrayBuffer.isView(c) || c instanceof ArrayBuffer ? bytesOf(c) : native.encode(`${c}`))));
+          this.#bytes = joinBytes(chunks.map((c) => (internals.isBlob(c) ? internals.blobBytes(c)
+            : ArrayBuffer.isView(c) || isBuffer(c) ? bytesOf(c) : native.encode(`${c}`))));
         }
         this.#type = `${options?.type ?? ''}`.toLowerCase();
       }
       static {
-        // Not to be changed. Throws if a file cannot be read.
-        internals.blobBytes = (b) => b.#all();
-        internals.isBlob = (b) => #bytes in b;
+        internals.ownBytes = (b) => b.#all();
+        internals.ownBlob = (b) => #bytes in b;
       }
       #part(from, size) {
         const [id, start] = this.#file;
@@ -381,7 +398,8 @@
       get lastModified() { return this.#modified; }
       static {
         // The host's number of a file that the user has chosen.
-        internals.fileId = (f) => f.#id;
+        internals.fileId = (f) => (#id in f ? f.#id : undefined);
+        internals.ownFile = (f) => #id in f;
       }
     }
     tag(File);
@@ -449,7 +467,7 @@
         if (submitter?.name) this.append(submitter.name, submitter.value);
       }
       append(k, v, name) {
-        this.#list.push([`${k}`, isA('Blob', v) ? (isA('File', v) && name === undefined ? v : new (the('File'))([v], name ?? 'blob', { type: v.type })) : `${v}`]);
+        this.#list.push([`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))([v], name ?? 'blob', { type: v.type })) : `${v}`]);
       }
       set(k, v, name) {
         const at = this.#list.findIndex((p) => p[0] === `${k}`);
@@ -816,7 +834,7 @@
     const makeBody = (body) => {
       if (body === undefined || body === null) return { bytes: null, type: null };
       if (isA('ReadableStream', body)) return { stream: body, type: null };
-      if (isA('Blob', body)) return { bytes: internals.blobBytes(body), type: body.type || null };
+      if (internals.isBlob(body)) return { bytes: internals.blobBytes(body), type: body.type || null };
       if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { bytes: bytesOf(body).slice(), type: null };
       if (isA('URLSearchParams', body)) {
         return { bytes: native.encode(body.toString()), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
@@ -826,7 +844,7 @@
         const quote = (s) => s.replace(/\r\n|\r|\n/g, '%0D%0A').replace(/"/g, '%22');
         const chunks = [];
         for (const [k, v] of body) {
-          const file = isA('File', v);
+          const file = internals.isFile(v);
           chunks.push(native.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${quote(k)}"${
             file ? `; filename="${quote(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}` : ''}\r\n\r\n`),
           file ? internals.blobBytes(v) : native.encode(v), native.encode('\r\n'));
@@ -1006,9 +1024,9 @@
         if (content.type && !this.#headers.has('content-type')) this.#headers.set('content-type', content.type);
       }
       static {
-        internals.received = (status, url, headers, bytes, type, redirected) =>
+        internals.received = (status, url, headers, bytes, type, redirected, text) =>
           new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
-            { status, url, type, redirected, headers: internals.freeze(headers), statusText: /^(data|blob):/.test(url) && status === 200 ? 'OK' : '' });
+            { status, url, type, redirected, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
       }
       get status() { return this.#status; }
       get statusText() { return this.#statusText; }
@@ -1365,12 +1383,14 @@
   });
   // Those that are not closed; they live as long as the connection.
   const sockets = new Map();
+  let socketParts;
   const onSocket = () => {
-    const [id, ...event] = native.socketEvent() ?? [];
+    const [id, ...event] = socketParts?.socketEvent() ?? [];
     const socket = sockets.get(id);
     if (socket) internals.socketEvent(socket, ...event);
   };
   lazy('WebSocket', () => {
+    socketParts = native.part(2);
     const wrong = (message) => { throw new DOMException(message, 'SyntaxError'); };
     class WebSocket extends EventTarget {
       #id = 0; #state = 0; #url; #asked; #protocol = ''; #extensions = ''; #binaryType = 'blob'; #unsent = 0;
@@ -1386,7 +1406,7 @@
         }
         this.#url = href;
         this.#asked = asked;
-        const id = native.openSocket(href, asked);
+        const id = socketParts.openSocket(href, asked);
         if (typeof id === 'string') later(() => this.#fail(0, id));
         else sockets.set(this.#id = id, this);
       }
@@ -1402,7 +1422,7 @@
         if (this.#state !== 0) return;
         if (protocol !== '' && !this.#asked.includes(protocol)) {
           // Nobody asked for it. The end follows as an event.
-          native.closeSocket(this.#id, false);
+          socketParts.closeSocket(this.#id, false);
           return;
         }
         this.#state = 1;
@@ -1434,17 +1454,17 @@
       get readyState() { return this.#state; }
       get protocol() { return this.#protocol; }
       get extensions() { return this.#extensions; }
-      get bufferedAmount() { return this.#unsent + native.unsent(this.#id); }
+      get bufferedAmount() { return this.#unsent + socketParts.unsent(this.#id); }
       get binaryType() { return this.#binaryType; }
       set binaryType(type) { if (type === 'blob' || type === 'arraybuffer') this.#binaryType = type; }
       send(data) {
         if (arguments.length === 0) throw new TypeError('nothing to send');
         if (this.#state === 0) throw new DOMException('the connection is not established yet', 'InvalidStateError');
-        if (isA('Blob', data)) data = internals.blobBytes(data);
+        if (internals.isBlob(data)) data = internals.blobBytes(data);
         else if (data instanceof ArrayBuffer) data = new Uint8Array(data);
         else if (!ArrayBuffer.isView(data)) data = `${data}`;
         const open = this.#state === 1;
-        const size = native.sendSocket(open ? this.#id : 0, data);
+        const size = socketParts.sendSocket(open ? this.#id : 0, data);
         if (!open) this.#unsent += size;
       }
       close(code, reason = '') {
@@ -1455,11 +1475,11 @@
           }
         }
         reason = `${reason}`;
-        if (native.sendSocket(0, reason) > 123) wrong('the reason is too long');
+        if (socketParts.sendSocket(0, reason) > 123) wrong('the reason is too long');
         if (this.#state > 1) return;
         const opened = this.#state === 1;
         this.#state = 2;
-        native.closeSocket(this.#id, opened, code ?? (reason === '' ? undefined : 1000), reason);
+        socketParts.closeSocket(this.#id, opened, code ?? (reason === '' ? undefined : 1000), reason);
       }
     }
     states(WebSocket, 'CONNECTING OPEN CLOSING CLOSED');

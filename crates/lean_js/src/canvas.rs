@@ -823,7 +823,6 @@ fn font<'s>(
 /// Adds the functions of this module to the object only the prelude sees.
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     use add_native as add;
-    add(s, natives, "drawsCanvas", draws_canvas);
     add(s, natives, "canvasOpen", open);
     add(s, natives, "canvasPending", pending);
     add(s, natives, "canvasFlush", flush);
@@ -839,7 +838,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add(s, natives, "canvasHit", hit);
 }
 
-fn draws_canvas(scope: Scope, _args: Args, mut rv: Ret) {
+pub(crate) fn draws_canvas(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set_bool(ffi::shared(scope).host.borrow_mut().draws_canvas());
 }
 
