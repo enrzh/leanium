@@ -96,6 +96,7 @@ mod svg;
 mod svg_depth;
 mod svg_text;
 mod tilestore;
+mod vp8;
 mod webfont;
 
 pub use display_list::{
