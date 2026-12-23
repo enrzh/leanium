@@ -8,11 +8,12 @@ use std::rc::Rc;
 use lean_dom::NodeId;
 use lean_sys::PageVec;
 
+use crate::animate::Animations;
 use crate::containers::Containers;
 use crate::counter_style::CounterStyle;
 use crate::dropped::{Counter, DroppedCss};
 use crate::engine::{Basis, Engine};
-use crate::properties::ComputedStyle;
+use crate::properties::{ComputedStyle, IdSet};
 use crate::scope::Roots;
 use crate::stylesheet::FontFace;
 use crate::values::List;
@@ -30,6 +31,8 @@ pub struct StyleMap {
     /// By style index: whether a declaration inherited something that does
     /// not inherit by itself.
     pub(crate) explicit: Bits,
+    /// The properties this was ever about.
+    pub(crate) explicit_ids: IdSet,
     /// By style index: whether a length refers to the viewport.
     pub(crate) sized: Bits,
     pub(crate) names: NamesUsed,
@@ -58,6 +61,8 @@ pub struct StyleMap {
     pub(crate) undefined: Option<Box<HashSet<NodeId>>>,
     /// In the engine while styles are computed.
     pub(crate) containers: Containers,
+    /// `None` until something moves. In the engine while styles are computed.
+    pub(crate) animations: Option<Box<Animations>>,
 }
 
 impl fmt::Debug for StyleMap {
@@ -371,6 +376,7 @@ impl StyleMap {
                 + self.revealed.capacity() * 4
                 + self.basis.bytes()
                 + self.containers.bytes()
+                + self.animations.as_ref().map_or(0, |a| a.bytes())
                 + self.dropped.bytes()
                 + self.roots.as_ref().map_or(0, |r| 40 + r.capacity() * 12)
                 + self.undefined.as_ref().map_or(0, |u| 48 + u.capacity() * 5),
