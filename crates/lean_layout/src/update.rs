@@ -2125,8 +2125,14 @@ impl<'a> Update<'a> {
             st.rare.aspect_ratio.ratio.is_some()
         };
         let ratios = gone.iter().map(|&id| self.b(id)).filter(ratio).count();
+        // The old one was measured with what is left out now, not then.
+        let left_out = |&id: &u32| {
+            let st = self.st(id);
+            st.rare.content_visibility == lean_style::ContentVisibility::Auto
+        };
         let same_widths = widths
             .is_some_and(|(a, b)| old != NONE && new != NONE && close(a.0, b.0) && close(a.1, b.1))
+            && !gone.iter().any(left_out)
             && self.r.tree.boxes[mark.boxes..].iter().filter(ratio).count() == ratios;
         let lines_before = before.iter().any(|&b| self.has_line(b));
         let fresh = &self.r.tree.boxes[mark.boxes..];

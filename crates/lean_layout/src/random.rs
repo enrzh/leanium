@@ -1035,9 +1035,10 @@ fn random_updates(interrupted: bool) {
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
     // The last ones were about the room for scrollbars, about aligned
-    // content, about last baselines of grids inside of grids and about widths
-    // that depend on the height of the window.
-    let last = [41_060_964, 71_092_858, 2_868_924, 9_258_531];
+    // content, about last baselines of grids inside of grids, about widths
+    // that depend on the height of the window and about content that is left
+    // out from then on.
+    let last = [41_060_964, 71_092_858, 2_868_924, 9_258_531, 14_305_477];
     let known = FOUND.into_iter().chain(FOUND_LATER).chain(last);
     let known = known.filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
