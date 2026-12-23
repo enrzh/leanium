@@ -34,7 +34,7 @@ Known gaps recorded there: empty `<iframe>` frames and canvas.
 | V8 embedded through the `v8` crate | done | `crates/lean_js/Cargo.toml`; `tests/embedder.rs` |
 | DOM core bindings; timers, fetch, events | done | `crates/lean_js/tests/{dom,runtime,web,streams,clock}.rs`; with the shell: `crates/lean_shell/tests/{scripts,streaming}.rs` |
 | More than the milestone asked: modules, workers, WebSocket, EventSource, MutationObserver, ResizeObserver, IntersectionObserver, shadow DOM, `crypto.subtle`, canvas 2D commands | done in `lean_js` | `crates/lean_js/tests/{workers,sockets,shadow,crypto,canvas,layout}.rs` |
-| Per-tab policy: full JIT, or jitless with a heap cap for background tabs | partly | `JsMode::{Jit,Jitless}` and `max_old_space` exist (`lean_js::JsConfig`), `--jitless` works in the headless binary (`tests/jitless.rs`). The window does not switch a background tab to jitless; it freezes and discards tabs instead (`lean_window/src/lifecycle.rs`). |
+| Per-tab policy: full JIT, or jitless with a heap cap for background tabs | partly | `JsMode::{Jit,Jitless}` and `max_old_space` exist (`lean_js::JsConfig`), `--jitless` works in the headless binary (`tests/jitless.rs`). The mode is set once per process (`JsConfig` says the first runtime decides for all), so a per-tab switch is not possible as built. The window freezes and discards background tabs instead (`lean_window/src/lifecycle.rs`). `tests/jitless.rs` tests `lean_js`, not the binary. |
 | Hacker News and Wikipedia stay within the M1 memory limits plus 25 MB | open | `tools/lt bench run` with scripts on; no result recorded. |
 | JS micro-benchmarks within 1.2x of Chrome with JIT on; DOM-heavy benchmarks at least as fast as Chrome | open | The suites exist (`tools/bench/js/micro.html`, `dom.html`; `crates/lean_js/examples/bench.rs`). `bench.py js` still reports Leanium as "not supported yet", so no comparison is recorded. |
 
@@ -78,7 +78,7 @@ Checked against the code on this branch. "No code" means a search of `crates/` f
 | Extensions | No code. |
 | Printing | No code. |
 | Accessibility tree | No code. |
-| Linux and Windows builds | macOS only. `lean_sys` has Linux branches for memory and pressure; the window clipboard and the allocator switch are macOS code; nothing was built or tested elsewhere. |
+| Linux and Windows builds | No build or test elsewhere than macOS is recorded. `lean_sys` has Linux branches for memory and pressure, the window has Linux and Windows data-directory paths; the window clipboard and the allocator switch are macOS code. |
 | Spell check | No code (`spellcheck` is only an attribute name). |
 | Downloads interface | No code; the shell counts bytes downloaded for statistics only. |
 | DevTools | No code. |

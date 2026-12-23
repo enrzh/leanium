@@ -53,7 +53,7 @@ Steps, with where each is:
    parser waits, `scan.rs` reads ahead in the unparsed text for style sheets
    and scripts; its result is used only if the parser finds the same element
    and no policy has appeared that the request was not checked against.
-   Connections and images are warmed early (`warm.rs`, `Client::preconnect`).
+   Connections and images are warmed early (`warm.rs`, `Client::preconnect_for`).
 2. Sub-resources are fetched in parallel on a bounded thread pool (`pool.rs`).
    Scripts run in the page's `JsRuntime`; `document.write` feeds the same parser.
 3. `lean_style::compute_styles` builds the `StyleMap`. Later changes (DOM
@@ -99,9 +99,9 @@ The rules are the target; the notes say what the code does today.
 4. No quadratic work. Insert, remove and style invalidation are O(changed
    nodes). Tests run 100k-node cases (`lean_dom/tests/linear.rs`,
    `lean_style/tests/scale.rs`, `lean_layout/tests/scale.rs`).
-5. Bounded growth. Large vectors grow in chunks (`ChunkedVec`). Caches have
-   explicit byte budgets (`BudgetedCache`; fonts, glyphs, decoded images,
-   canvases, the HTTP cache).
+5. Bounded growth. Caches have explicit byte budgets (`BudgetedCache`; fonts,
+   glyphs, decoded images, canvases, the HTTP cache). `lean_mem::ChunkedVec`
+   (chunked growth) exists; no other crate uses it yet.
 6. Give memory back.
    - Page-backed arenas: `lean_sys::PageVec` and `PageString` own whole pages
      and unmap them when dropped or shrunk. `lean_dom`, the tables of
@@ -143,8 +143,9 @@ pressure information) and the footprint; `--memory-budget MB` adds a limit.
 `lean_shell::relieve` then trims, in order: network (idle connections, DNS,
 in-memory responses when critical), fonts, images, layout caches, script heap,
 allocator. The browser freezes and then discards the tabs unused for longest.
-`lean_mem::PressureController` is the mechanism with the three stages
-(trim caches, compress, freeze).
+`lean_mem::PressureController` (three stages: trim caches, compress, freeze) is
+only named in a comment in `lean_shell`; the window works from `OsPressure`
+and its own tab states.
 
 ## Speed rules (equal in weight to the memory rules)
 
@@ -158,7 +159,7 @@ allocator. The browser freezes and then discards the tabs unused for longest.
 4. GPU compositing exists only as an experiment (`lean_window` feature `gpu`,
    `--compositor gpu`). Software raster is the path in use.
 5. Cache-friendly data: arenas, indices instead of pointers.
-6. Every crate carries benchmarks or timed tests. `tools/lt` compares whole-page
+6. Several crates carry benchmarks (`examples/`) or timed tests. `tools/lt` compares whole-page
    load time and memory against Chrome (`bench`), checks that a change draws
    the same pictures (`refcheck`) and that it is not slower or larger (`stats`).
    A change that slows a tracked benchmark by more than 5% needs a reason in the
@@ -179,7 +180,7 @@ mechanisms. Every request but the document itself goes through one gate
   https instead; other insecure sub-resources are refused.
   `upgrade-insecure-requests` upgrades all of them.
 - CORS with preflights, tainting, MIME type checks, cookie rules (`SameSite`).
-- Private-network rule: every request carries an `AddressPolicy`; a page may
+- Private-network rule: requests of pages and sockets carry an `AddressPolicy`; a page may
   not reach an address on a more private network than its own
   (`AddressSpace`), checked after name resolution and for reused connections.
 - Partitioning: the response cache (memory and disk), the blob store and HSTS
@@ -204,7 +205,9 @@ Nested documents (`<iframe>` is a replaced box of default size with no content;
 them, so `getContext` returns null), audio and video playback (the elements
 exist; `<video poster>` is loaded), WebGL, IndexedDB, service workers,
 persistent `localStorage`, extensions, printing, accessibility tree, DevTools,
-spell check, a downloads interface, Linux and Windows builds (macOS only; the
+spell check, a downloads interface, Linux and Windows builds (the repository
+records builds and tests on macOS only; `lean_sys` has Linux branches for
+memory and pressure, the window has Linux and Windows data-directory paths, the
 clipboard and the allocator switch are macOS code), HTTP/3, process isolation,
 GPU raster. `MILESTONES.md` lists the evidence for each.
 
