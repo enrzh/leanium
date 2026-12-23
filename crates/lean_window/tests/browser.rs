@@ -220,12 +220,14 @@ fn background_tabs_drop_tiles_and_come_back() {
     t.until("memory figures", |b| {
         b.tab_memory().iter().all(|m| m.page.dom > 0)
     });
+    // It is kept as it is until another thread has compressed it.
+    t.until("a compressed picture", |b| b.tab_memory()[0].tiles < 50_000);
     let m = t.b.tab_memory();
     assert_eq!(
         (m[0].tiles, m[0].page.images_decoded, m[0].page.fonts),
         (m[0].tiles, 0, 0)
     );
-    assert!(m[0].tiles < 50_000, "only a compressed picture is kept");
+    assert!((1..50_000).contains(&m[0].tiles), "only a compressed picture is kept");
     assert!(m[1].tiles > 0);
     t.b.select_tab(0, Instant::now());
     t.settle();
@@ -609,6 +611,36 @@ fn canvases_are_painted_as_they_change() {
 }
 
 /// Scrolling goes on while a script keeps the page busy.
+/// Documents in frames are painted by the window itself. Scrolling one paints
+/// only the tiles that it is on.
+#[test]
+fn frames_scroll_and_change() {
+    const INNER: &str = "<body style='margin:0'><div style='height:200px;background:#2040c0'></div><div style='height:2000px;background:#c04020'></div>";
+    const PAGE: &str = "<body style='margin:0'><div style='height:300px;background:#00ff00'>x</div>
+        <iframe id=f src=/in style='position:absolute;left:300px;top:20px;width:250px;height:250px;border:0'></iframe>";
+    let origin = serve(&[("/", PAGE), ("/in", INNER)]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    let looks = |t: &Bench| [(310.0, 30.0), (310.0, 230.0), (290.0, 30.0)].map(|(x, y)| t.color(x, y, 1.0));
+    assert_eq!(looks(&t), [0x2040c0, 0xc04020, 0x00ff00]);
+    t.b.pointer_moved(400.0, HEIGHT + 100.0);
+    t.settle();
+    for _ in 0..30 {
+        t.b.scroll_pixels(0.0, 10.0, Instant::now());
+        t.frame();
+    }
+    t.until("scrolling", |b| b.settled());
+    let end = Instant::now() + Duration::from_secs(5);
+    while looks(&t) != [0xc04020, 0xc04020, 0x00ff00] {
+        assert!(Instant::now() < end, "{:x?}", looks(&t));
+        t.settle();
+    }
+    assert_eq!((t.eval("f.contentWindow.scrollY"), t.y()), ("300".into(), 0.0));
+    t.eval("f.contentDocument.body.innerHTML = '<div style=\"height:250px;background:#000\">'");
+    t.settle();
+    assert_eq!(looks(&t), [0, 0, 0x00ff00]);
+}
+
 #[test]
 fn a_busy_page_scrolls() {
     let origin = serve(&[(
@@ -1056,8 +1088,6 @@ fn tabs_come_back_from_every_state() {
     assert_eq!(states(&t.b), ["hidden", "active"]);
 
     for (state, n) in [(TabState::Hidden, "7"), (TabState::Frozen, "7"), (TabState::Discarded, "1")] {
-        // The picture of a tab is packed on another thread after it is hidden.
-        t.until("the picture", |b| b.tab_memory()[0].tiles > 0);
         t.b.retire(state);
         t.until(state.name(), |b| states(b)[0] == state.name());
         t.b.select_tab(0, Instant::now());
@@ -1079,6 +1109,31 @@ fn tabs_come_back_from_every_state() {
     t.b.traverse(-1, Instant::now());
     t.settle();
     assert!(t.b.url().ends_with("/before"));
+}
+
+/// Who comes back at once finds the tab as it was, not a white one.
+#[test]
+fn a_tab_left_for_a_moment_is_there_at_once() {
+    let origin = serve(&[("/", TALL), ("/x", "x")]);
+    let mut t = Bench::new(2.0);
+    t.open(&origin);
+    let looks = t.pixels.clone();
+    t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
+    t.settle();
+    let from = (HEIGHT as u32 * 2 * t.size.0) as usize;
+    for i in 0..20 {
+        t.b.select_tab(0, Instant::now());
+        t.pixels.fill(0);
+        t.b.draw(&mut t.pixels, Instant::now());
+        assert!(t.pixels[from..] == looks[from..], "{i}");
+        if i % 3 == 0 {
+            t.settle();
+        }
+        t.b.select_tab(1, Instant::now());
+        if i % 2 == 0 {
+            t.frame();
+        }
+    }
 }
 
 #[test]

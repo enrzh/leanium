@@ -21,7 +21,7 @@
 //! answer to a form that was posted is never discarded, as it cannot be loaded
 //! again.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lean_mem::{decompress, Codec, Compressor, PageVec};
@@ -92,33 +92,64 @@ pub(crate) struct Picture {
     size: (i32, i32),
     /// The scroll position in device pixels.
     pub scroll: (i32, i32),
-    /// Compressed strips; empty until that is done, and if it does not help.
-    strips: Arc<OnceLock<Vec<(Codec, PageVec<u8>)>>>,
+    kept: Arc<Mutex<Kept>>,
 }
+
+/// The pixels of a picture.
+enum Kept {
+    /// As they were, until they are compressed: the user may be back at once.
+    Raw(Arc<PageVec<u32>>),
+    /// Compressed strips.
+    Packed(Arc<Vec<Strip>>),
+    /// Compressing does not help.
+    Nothing,
+}
+
+type Strip = (Codec, PageVec<u8>);
 
 impl Picture {
     /// Keeps `pixels`, rows of `size.0`. Another thread compresses them.
     pub fn new(pixels: PageVec<u32>, size: (i32, i32), scroll: (i32, i32)) -> Picture {
-        let strips = Arc::new(OnceLock::new());
-        let done = strips.clone();
+        let pixels = Arc::new(pixels);
+        let kept = Arc::new(Mutex::new(Kept::Raw(pixels.clone())));
+        let done = kept.clone();
         let width = size.0.max(1) as usize;
-        // Without a thread there is no picture.
-        let _ = std::thread::Builder::new().name("picture".into()).spawn(move || {
-            let _ = done.set(pack(&pixels, width).unwrap_or_default());
+        let thread = std::thread::Builder::new().name("picture".into()).spawn(move || {
+            let packed = pack(&pixels, width).map_or(Kept::Nothing, |s| Kept::Packed(Arc::new(s)));
+            *lock(&done) = packed;
         });
-        Picture { size, scroll, strips }
+        if thread.is_err() {
+            // It would take too much for as long as the tab is hidden.
+            *lock(&kept) = Kept::Nothing;
+        }
+        Picture { size, scroll, kept }
     }
 
     /// Heap bytes.
     pub fn bytes(&self) -> usize {
-        self.strips.get().map_or(0, |s| s.iter().map(|(_, p)| p.len()).sum())
+        match &*lock(&self.kept) {
+            Kept::Raw(p) => p.len() * 4,
+            Kept::Packed(s) => s.iter().map(|(_, p)| p.len()).sum(),
+            Kept::Nothing => 0,
+        }
     }
 
     /// Draws it into a part of a frame that has the same size.
     pub fn draw(&self, f: &mut Frame, area: PxRect) -> bool {
-        let Some(strips) = self.strips.get().filter(|s| !s.is_empty() && self.size == (area.w, area.h)) else {
+        if self.size != (area.w, area.h) {
             return false;
+        }
+        // Not drawn under the lock, for which the other thread would wait.
+        let (raw, strips) = match &*lock(&self.kept) {
+            Kept::Raw(p) => (Some(p.clone()), None),
+            Kept::Packed(s) => (None, Some(s.clone())),
+            Kept::Nothing => (None, None),
         };
+        if let Some(pixels) = raw {
+            f.copy(area.x, area.y, &pixels, area.w as u32, area);
+            return true;
+        }
+        let Some(strips) = strips else { return false };
         let (width, height) = (self.size.0 as usize, self.size.1 as usize);
         let mut bytes = Vec::new();
         let mut row = vec![0u32; width];
@@ -140,7 +171,11 @@ impl Picture {
     }
 }
 
-fn pack(pixels: &[u32], width: usize) -> Option<Vec<(Codec, PageVec<u8>)>> {
+fn lock(kept: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn pack(pixels: &[u32], width: usize) -> Option<Vec<Strip>> {
     let mut packer = Compressor::new();
     let (mut bytes, mut out, mut total) = (Vec::new(), Vec::new(), 0);
     let mut strips = Vec::new();
@@ -163,9 +198,13 @@ mod tests {
     use super::*;
 
     fn drawn(p: &Picture, w: i32, h: i32) -> Option<Vec<u32>> {
-        while p.strips.get().is_none() {
+        while matches!(*lock(&p.kept), Kept::Raw(_)) {
             std::thread::yield_now();
         }
+        drawn_now(p, w, h)
+    }
+
+    fn drawn_now(p: &Picture, w: i32, h: i32) -> Option<Vec<u32>> {
         let mut pixels = vec![7; (w * (h + 10)) as usize];
         let mut f = Frame { pixels: &mut pixels, width: w, height: h + 10 };
         p.draw(&mut f, PxRect::new(0, 10, w, h)).then_some(pixels)
@@ -180,6 +219,10 @@ mod tests {
         assert!(out[..(w * 10) as usize].iter().all(|v| *v == 7));
         assert_eq!(out[(w * 10) as usize..], pixels);
         assert!(p.bytes() > 0 && p.bytes() < pixels.len());
+        // Until it is compressed, it is there as it was.
+        *lock(&p.kept) = Kept::Raw(Arc::new(pixels.iter().copied().collect()));
+        assert!(drawn_now(&p, w, h).unwrap() == out);
+        *lock(&p.kept) = Kept::Packed(Arc::new(pack(&pixels, w as usize).unwrap()));
         // A window of another size has no use for it.
         assert!(drawn(&p, w, h - 1).is_none());
     }
