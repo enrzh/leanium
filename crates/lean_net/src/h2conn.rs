@@ -53,6 +53,7 @@ use ureq::http::Uri;
 
 use crate::address::{AddressPolicy, AddressSpace, Spaces};
 use crate::conn::{add, lock, micros, CachingResolver, ConnPermit, Counters, Dialed, LeanTls, Limits};
+use crate::pipe;
 use crate::timing::{Marks, Span};
 use crate::upload::UploadBody;
 use crate::NetError;
@@ -223,7 +224,7 @@ pub(crate) struct ReqCmd {
     pub hints: Option<crate::ctl::EarlyHints>,
     pub req: H2Request,
     pub target: Target,
-    pub tx: mpsc::Sender<Msg>,
+    pub tx: pipe::Sender<Msg>,
     pub cancel: Arc<Cancel>,
     tries: u8,
     /// The request waited for the connection to open.
@@ -253,7 +254,7 @@ impl ReqCmd {
 
 /// The body of an HTTP/2 (or HTTP/3) response as a blocking reader. Dropping it cancels the stream.
 pub(crate) struct H2Body {
-    rx: mpsc::Receiver<Msg>,
+    rx: pipe::Receiver<Msg>,
     cur: Bytes,
     done: bool,
     deadline: Option<Instant>,
@@ -292,13 +293,6 @@ impl Drop for H2Body {
     }
 }
 
-fn wait_for(rx: &mpsc::Receiver<Msg>, limit: Option<Instant>) -> Result<Msg, mpsc::RecvTimeoutError> {
-    match limit {
-        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-        Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
-    }
-}
-
 fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
@@ -317,7 +311,7 @@ impl Read for H2Body {
                 return Ok(0);
             }
             let limit = earliest(self.deadline, self.read_timeout.map(|d| Instant::now() + d));
-            match wait_for(&self.rx, limit) {
+            match self.rx.recv(limit) {
                 Ok(Msg::Data(b, released)) => {
                     let before = self._cancel.0.queued.fetch_sub(b.len(), Ordering::AcqRel);
                     if before > HIGH_WATER && before - b.len() <= HIGH_WATER && self.flow.is_none() {
@@ -484,7 +478,7 @@ impl H2Manager {
 
     /// Gives a request to a transport on the runtime thread and waits for the response head.
     pub(crate) fn exchange(&self, target: &Target, req: H2Request, submit: impl FnOnce(ReqCmd)) -> Result<H2Outcome, NetError> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = pipe::channel();
         let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), notify: Notify::new(), queued: AtomicUsize::new(0), drained: Notify::new() });
         let guard = CancelOnDrop(cancel.clone());
         let (deadline, read_timeout) = (req.deadline, req.read_timeout);
@@ -501,7 +495,7 @@ impl H2Manager {
         let cmd = ReqCmd { hints: crate::ctl::hints(), req, target: target.clone(), tx, cancel, tries: 0, waited: false };
         submit(cmd);
         let msg = loop {
-            match (wait_for(&rx, head_limit), &upload) {
+            match (rx.recv(head_limit), &upload) {
                 (Ok(Msg::WantBody(tx)), Some(u)) => {
                     let mut body = u.open()?;
                     // Ends early if the runtime no longer wants it; the next message says why.
@@ -1056,7 +1050,8 @@ impl Inner {
         };
         let mut early = None;
         if has_body {
-            let mut sending = pin!(async {
+            // Boxed, so that the many streams without a body do not keep room for this.
+            let mut sending = Box::pin(async {
                 match cmd.feed() {
                     Some(feed) => send_feed(&mut out, feed, cmd.req.read_timeout).await,
                     None => send_body(&mut out, &cmd.req.body, true).await.map(drop).map_err(|e| Fail::after_send(&e)),

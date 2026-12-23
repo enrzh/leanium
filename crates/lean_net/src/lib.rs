@@ -275,6 +275,7 @@ mod h3conn;
 #[cfg(feature = "http3")]
 mod h3guard;
 mod mime;
+mod pipe;
 mod profile;
 mod proxy;
 mod sniff;
