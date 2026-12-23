@@ -405,13 +405,11 @@ fn leaves_unasked(url: &str, flag: &str, how: &str) -> bool {
 /// `replace()` and `assign()` are functions of the page, but it is the guest
 /// that calls them.
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_replace_needs_a_click_too() {
     assert!(!leaves_unasked("http://a.test/in", "allow-top-navigation-by-user-activation", "top.location.replace('http://c.test/away')"));
 }
 
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_assign_is_under_the_sandbox_of_the_caller() {
     assert!(!leaves_unasked("http://a.test/in", "", "top.location.assign('http://c.test/away')"));
 }
@@ -441,7 +439,6 @@ const BOXED: &str = "sandbox='allow-scripts allow-same-origin'";
 
 /// `history` of another window is under the sandbox of the caller, too.
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn history_is_moved_under_the_sandbox_of_the_caller() {
     let still = (false, "#here#two".to_owned());
     for how in ["top.history.back()", "top.history.forward()", "top.history.go(-1)", "top.History.prototype.back.call(top.history)"] {
@@ -456,7 +453,6 @@ fn history_is_moved_under_the_sandbox_of_the_caller() {
 
 /// And so is a new fragment, which loads nothing.
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn fragments_are_under_the_sandbox_of_the_caller() {
     let still = (false, "#here#two".to_owned());
     for set in ["location.hash = 'x'", "location = 'http://a.test/PATH#x'", "location.href = 'http://a.test/PATH#x'", "location.replace('http://a.test/PATH#x')"] {
@@ -470,7 +466,6 @@ fn fragments_are_under_the_sandbox_of_the_caller() {
 
 /// With the leave of the user only: not without a click.
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn history_and_fragments_need_a_click_too() {
     let by_user = "sandbox='allow-scripts allow-same-origin allow-top-navigation-by-user-activation'";
     for how in ["top.history.back()", "top.location.hash = 'x'"] {
@@ -500,14 +495,12 @@ fn a_stranger_does_not_replace_the_page() {
 }
 
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_href_is_under_the_sandbox_of_the_caller() {
     assert!(!leaves_unasked("http://a.test/in", "", "top.location.href = 'http://c.test/away'"));
 }
 
 /// The referrer of `replace()` is that of who calls it.
 #[test]
-#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_replace_has_the_referrer_of_the_caller() {
     let w = framing("referrer-policy: no-referrer", "<iframe id=f name=n src=/one></iframe>", |_| html("", &tells("tell('in')")));
     open(&w, "http://a.test/", |p| {
@@ -635,7 +628,6 @@ fn after_two(first: &str, second: &str) -> String {
 }
 
 #[test]
-#[ignore = "review2: lean_js must call frame_source_set for new values too (media.rs, source_set)"]
 fn the_last_wins_src_then_location() {
     assert_eq!(after_two("f.src = '/two'", "n.location = '/three'"), "/three");
 }

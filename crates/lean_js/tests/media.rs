@@ -217,7 +217,9 @@ fn frames_that_load_again() {
     let (mut js, host) = open("<iframe src=x></iframe>");
     let frame = tag(&js, "iframe");
     run(&mut js, "var f = document.querySelector('iframe'); f.src = 'x'; f.setAttribute('src', 'x'); f.src = 'y'; f.name = 'n'; f.name = 'n'; document.createElement('iframe').src = ''");
-    assert_eq!(host.0.borrow().frames, [frame, frame]);
+    // Twice what it was and once something new; not for a name, nor for a
+    // frame that is in no document.
+    assert_eq!(host.0.borrow().frames, [frame, frame, frame]);
 }
 
 #[test]

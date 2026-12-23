@@ -1760,7 +1760,10 @@ impl<'a> PageSession<'a> {
     pub fn close(mut self) -> Option<FontContext> {
         end_guests(&self.services, true);
         if let (Engine::Live(l), Some(b), false) = (&mut self.engine, &self.bridge, self.frozen) {
-            l.leave(&format!("{}.leave()", b.name));
+            // Without scripts, nobody listens, and the bridge is not there.
+            if l.is_primed() {
+                l.leave(&format!("{}.leave()", b.name));
+            }
         }
         if self.options.load.scripts.console {
             for warning in self.security.warnings() {
