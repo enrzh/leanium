@@ -1525,7 +1525,7 @@ impl Driver {
     fn wait(&mut self, time: Duration, why: For) {
         let time = time.min(self.left);
         let from = (Instant::now(), self.report.script_time);
-        let waited = if self.awaits() {
+        let waited = if self.awaits() || self.services.borrow().frames.is_loading() {
             // Workers are looked after in between.
             let most = self.pictures_due.unwrap_or(Duration::from_millis(50));
             self.receive(time.min(most));
@@ -1581,6 +1581,10 @@ impl Driver {
             Ok(())
         });
         self.run_ready_modules();
+        if self.loaded.is_none() && !self.pending_before_load() {
+            // It is time for `load`, whatever timers there are.
+            return false;
+        }
         let timer = match state {
             IdleState::DeadlineReached => return false,
             IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS || matches!(self.opts.scripts.until, Until::Console(_)) => {
