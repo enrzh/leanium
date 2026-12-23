@@ -10,7 +10,9 @@
 //! measured fetch; `heap-peak` = most heap live at once above what was live before; `peak` =
 //! highest process footprint reached during it above what the process held before (heap and pages,
 //! the cache's own copy included; `nan` when the earlier peak of the process was higher);
-//! `ms` = median time of the fetch over `rounds` runs (network rows: a new client each time).
+//! `ms`, `p25`, `min` = median, lower quartile and fastest of the fetch over `rounds` runs (network rows: a
+//! new client each time). Machines that are busy make `ms` noisy; `p25` and `min` less so.
+//! `BODYCOPIES_API=detailed` fetches with `fetch_detailed` instead of `fetch_shared`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -238,8 +240,14 @@ fn request(u: String) -> Request {
     r
 }
 
-// The one place that asks for a whole body; the old tree has only `fetch_detailed`.
+// The one place that asks for a whole body; the old tree has only `fetch_detailed` (and
+// `BODYCOPIES_API=detailed` asks the new one for it too, to compare like with like).
 fn fetch_body(c: &Client, r: &Request) -> usize {
+    if std::env::var_os("BODYCOPIES_API").is_some_and(|v| v == "detailed") {
+        let f = c.fetch_detailed(r).unwrap();
+        assert!(f.response.body.len() == BODY, "{}", f.response.body.len());
+        return f.response.body.len();
+    }
     let f = c.fetch_shared(r).unwrap();
     assert!(f.body.len() == BODY, "{}", f.body.len());
     f.body.len()
@@ -302,7 +310,7 @@ fn row(scenario: &str, p: &Ports, dir: &str, rounds: usize) {
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let per = |b: f64| b / BODY as f64;
-    println!("{scenario:<14} heap {:>5.2}  heap-peak {:>5.2}  peak {:>5.2}  ms {:>7.2}", per(heap as f64), per(heap_peak as f64), per(peak), times[times.len() / 2]);
+    println!("{scenario:<14} heap {:>5.2}  heap-peak {:>5.2}  peak {:>5.2}  ms {:>7.2}  p25 {:>7.2}  min {:>7.2}", per(heap as f64), per(heap_peak as f64), per(peak), times[times.len() / 2], times[times.len() / 4], times[0]);
 }
 
 /// Fills the disk cache (an earlier process than the row that reads it).

@@ -250,8 +250,10 @@ fn a_blocked_host_does_not_hold_back_other_hosts() {
     });
     drop(stop);
     watchdog.join().unwrap();
-    // /b went out only after /a was done with the host.
+    // /b went out only after /a was done with the host, on the same connection, never beside it.
     assert_eq!(finished, vec![2, 0, 1]);
+    assert_eq!(slow.conns.load(Ordering::SeqCst), 1);
+    assert!(c.stats().peak_host_concurrency <= 1, "{:?}", c.stats());
 }
 
 #[test]

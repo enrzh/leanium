@@ -145,3 +145,67 @@ fn disk_hit_is_one_buffer_and_survives_the_memory_tier() {
     assert_eq!(srv.hits(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bodies large enough to be read straight into pages: identity (sized by `Content-Length`), and
+/// compressed ones that expand far beyond the first estimate; kept for the cache or not, handed to a
+/// stream or to the caller, and a body too large for the cache is streamed whole and not cached.
+#[test]
+fn large_bodies_through_the_pages_path() {
+    // 12 KiB of noise repeated: compresses to about 12 KiB, expands 400 times.
+    let mut x = 0x1234_5678u32;
+    let block: Vec<u8> = (0..12 * 1024)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        })
+        .collect();
+    let big: Vec<u8> = block.iter().cycle().take(block.len() * 400).copied().collect();
+    let gz = gzip(&big);
+    assert!(gz.len() > 8 * 1024 && gz.len() < big.len() / 50, "{}", gz.len());
+    let plain = text(700_000);
+    let (b2, p2) = (big.clone(), plain.clone());
+    let srv = serve(move |r| match r.path.as_str() {
+        "/gz" => http(200, &[("Content-Encoding", "gzip"), ("Cache-Control", "max-age=60"), ("Content-Type", "text/plain")], &gz),
+        "/gz-nostore" => http(200, &[("Content-Encoding", "gzip"), ("Cache-Control", "no-store"), ("Content-Type", "text/plain")], &gz),
+        "/plain" => http(200, &[("Cache-Control", "max-age=60"), ("Content-Type", "text/plain")], &p2),
+        "/plain-nostore" => http(200, &[("Cache-Control", "no-store"), ("Content-Type", "text/plain")], &p2),
+        _ => http(404, &[], &b2[..10]),
+    });
+    let c = Client::new(ClientConfig::default());
+    for (path, want) in [("/gz", &big), ("/gz-nostore", &big), ("/plain", &plain), ("/plain-nostore", &plain)] {
+        // Streamed (nobody keeps pages but the cache) and shared agree with each other and the Vec API.
+        let mut streamed = Vec::new();
+        c.clear_cache();
+        c.fetch_streaming(&Request::get(srv.url(path)), |_, _| true, |d| {
+            streamed.extend_from_slice(d);
+            true
+        })
+        .unwrap();
+        assert!(streamed == *want, "{path} streamed");
+        c.clear_cache();
+        let s = c.fetch_shared(&Request::get(srv.url(path))).unwrap();
+        assert!(s.body.as_bytes() == &want[..], "{path} shared");
+        assert_eq!(s.decoded_bytes, want.len() as u64);
+        c.clear_cache();
+        assert!(c.fetch(&Request::get(srv.url(path))).unwrap().body == *want, "{path} fetch");
+    }
+    // A cache too small for the body: all of it arrives, nothing is kept.
+    let small = Client::new(ClientConfig { cache_budget_bytes: 100_000, ..ClientConfig::default() });
+    let mut got = 0;
+    small
+        .fetch_streaming(&Request::get(srv.url("/plain")), |_, _| true, |d| {
+            got += d.len();
+            true
+        })
+        .unwrap();
+    assert_eq!((got, small.memory_usage()), (plain.len(), 0));
+    let again = small.fetch_shared(&Request::get(srv.url("/gz"))).unwrap();
+    assert_eq!((again.cache, again.body.len(), small.memory_usage()), (CacheOutcome::Network, big.len(), 0));
+    // The size limit holds on this path too.
+    let mut r = Request::get(srv.url("/plain-nostore"));
+    r.max_response_bytes = Some(300_000);
+    assert!(matches!(c.fetch_shared(&r), Err(lean_net::NetError::TooLarge { .. })));
+    let mut r = Request::get(srv.url("/gz-nostore"));
+    r.max_response_bytes = Some(1_000_000);
+    assert!(matches!(c.fetch_shared(&r), Err(lean_net::NetError::TooLarge { .. })));
+}

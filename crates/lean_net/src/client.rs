@@ -18,7 +18,7 @@ use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, Sh
 use crate::cookies::{CookieContext, CookiePartition};
 use crate::h2conn::{H2Body, H2Outcome, H2Request, H2Response};
 use crate::body::{SharedBody, SharedFetched, Stored, CHUNK};
-use crate::decode::{read_chunks, wrap_decoders, SNIFF};
+use crate::decode::{read_chunks, read_pages, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::conn::literal_space;
 use crate::doh::{Doh, DohConfig};
@@ -523,6 +523,26 @@ pub struct Fetched {
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Most space reserved for a body from its announced length (address space, not memory).
 const MAX_PRESIZE: usize = 64 << 20;
+/// Bodies announced smaller than this (or compressed ones whose wire size is) are not read into pages
+/// of their own: a heap block does as well, and a mapping costs a system call.
+const DIRECT_MIN: usize = 32 * 1024;
+/// Compressed bodies: the region reserved is this many times the wire size (it costs nothing until
+/// written; a body that expands more makes the region grow).
+const EXPECTED_EXPANSION: usize = 24;
+/// The pages a body is read into, from what is known of its size; `None` for the buffered path.
+fn pages_for(announced: usize, wire_len: usize, keep_up_to: usize, first: usize) -> Option<PageVec<u8>> {
+    if keep_up_to == 0 || keep_up_to < first {
+        return None;
+    }
+    let expect = if announced > 0 {
+        announced
+    } else if wire_len >= 8 * 1024 {
+        wire_len.saturating_mul(EXPECTED_EXPANSION).max(256 * 1024)
+    } else {
+        0
+    };
+    (expect >= DIRECT_MIN).then(|| PageVec::<u8>::zeroed(expect.min(keep_up_to).min(MAX_PRESIZE)))
+}
 const INPUT_BUFFER: usize = 32 * 1024;
 const OUTPUT_BUFFER: usize = 16 * 1024;
 
@@ -654,6 +674,8 @@ struct Hop<'a> {
     counted: Arc<AtomicU64>,
     /// Size of the body as announced, 0 if unknown.
     announced: usize,
+    /// `Content-Length` of the body on the wire (encoded), 0 if unknown.
+    wire_len: usize,
     /// The per-origin slot is held until the response body has been read to its end (and the
     /// connection is back in the idle pool) or dropped. Last, so that it is released after
     /// everything that owns the connection.
@@ -1630,8 +1652,11 @@ impl Client {
             // nothing, and a body that turns out shorter gives its tail back at the end.
             let want = sink.keep;
             let keep_up_to = if want { limit } else { room };
-            let mut kept = (keep_up_to > 0).then(|| PageVec::<u8>::with_capacity(hop.announced.min(keep_up_to).min(MAX_PRESIZE)));
-
+            let first = if hop.head.mime.is_empty() { SNIFF } else { 0 };
+            // A body whose size can be told is read straight into pages of that size (`read_pages`);
+            // a small or unknowable one goes through a buffer into pages that grow.
+            let mut pages = if hop.body.is_some() { pages_for(hop.announced, hop.wire_len, keep_up_to, first) } else { None };
+            let mut kept = (pages.is_none() && keep_up_to > 0).then(|| PageVec::<u8>::with_capacity(hop.announced.min(keep_up_to).min(MAX_PRESIZE)));
             let mut begun = !hop.head.mime.is_empty();
             if begun {
                 go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
@@ -1639,8 +1664,7 @@ impl Client {
             let (mut size, mut encoded) = (0, 0);
             if let Some(mut body) = hop.body.take() {
                 let counted = hop.counted.clone();
-                let first = if begun { 0 } else { SNIFF };
-                let read = read_chunks(&mut *body, limit, Some(&counted), first, &mut |d| {
+                let mut deliver = |d: &[u8]| {
                     if !std::mem::replace(&mut begun, true) {
                         hop.sniffed(d, url.path());
                         go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
@@ -1650,7 +1674,8 @@ impl Client {
                         k => *k = None,
                     }
                     if want { Ok(()) } else { go_on((sink.data)(d)) }
-                });
+                };
+                let read = read_pages(&mut *body, limit, Some(&counted), first, &mut pages, keep_up_to, &mut deliver);
                 encoded = counted.load(Ordering::Relaxed);
                 wire_bytes += encoded;
                 add(&self.net.counters.wire_bytes, encoded);
@@ -1669,7 +1694,7 @@ impl Client {
             }
             let timing = timer.finish((hop.wire_bytes + encoded, encoded, size as u64));
             let (resp, space) = (hop.head, hop.space);
-            let body = kept.map(|mut k| {
+            let body = pages.or(kept).map(|mut k| {
                 k.shrink_to_fit();
                 Arc::new(k)
             });
@@ -1912,6 +1937,7 @@ impl Client {
         let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
         let encoding = get("content-encoding").unwrap_or_default();
         let identity = encoding.trim().is_empty() || encoding.trim().eq_ignore_ascii_case("identity");
+        let wire_len = get("content-length").and_then(|l| l.trim().parse::<usize>().ok()).unwrap_or(0);
         let mut announced = 0;
         if identity {
             if let Some(len) = get("content-length").and_then(|l| l.trim().parse::<u64>().ok()) {
@@ -1951,6 +1977,7 @@ impl Client {
             marks,
             space,
             announced: if decoded.is_some() { announced } else { 0 },
+            wire_len,
             body: decoded,
             counted,
             slot,
