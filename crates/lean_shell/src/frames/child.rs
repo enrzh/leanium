@@ -619,7 +619,13 @@ impl Page {
         // The page draws them over the frame, so they can fade without it.
         let (dx, dy) = self.session.scroll();
         let still = |b: Bar| if b.fixed { b } else { b.moved(-dx, -dy) };
-        self.mail.set_bars(std::mem::take(&mut overlay.bars).into_iter().map(still).collect());
+        let bars = std::mem::take(&mut overlay.bars).into_iter().map(still).collect();
+        self.paint_with(overlay);
+        // After the picture, so that both are seen at once.
+        self.mail.set_bars(bars);
+    }
+
+    fn paint_with(&mut self, mut overlay: Overlay) {
         if !self.focused {
             // With `autofocus`, for example.
             (overlay.caret, overlay.ring) = (None, None);
