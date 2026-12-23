@@ -641,6 +641,94 @@ fn frames_scroll_and_change() {
     assert_eq!(looks(&t), [0, 0, 0x00ff00]);
 }
 
+/// The colour of the page is one of its own, so anything else is a scrollbar.
+fn wait_until(t: &mut Bench, what: &str, done: impl Fn(&Bench) -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done(t) {
+        assert!(Instant::now() < end, "waiting for: {what}");
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+}
+
+#[test]
+fn scrollbars_fade_and_can_be_dragged() {
+    let origin = serve(&[("/", "<body style='margin:0;background:#fff'><div style='height:4000px'>")]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    let height = SIZE.1 as f32 - HEIGHT;
+    let edge = SIZE.0 as f32 - 5.0;
+    let there = |t: &Bench| (0..height as u32).any(|y| t.color(edge, y as f32, 1.0) != 0xffffff);
+    assert!(!there(&t), "none before anything was scrolled");
+    t.b.scroll_pixels(0.0, 40.0, Instant::now());
+    t.settle();
+    assert!(there(&t));
+    wait_until(&mut t, "fading", |t| !there(t));
+    // At rest, nothing is drawn any more, and nobody wants to wake up soon.
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(5));
+        t.b.update(Instant::now());
+        assert!(!t.b.needs_frame());
+    }
+    let now = Instant::now();
+    assert!(t.b.next_wakeup(now).is_none_or(|at| at > now + Duration::from_millis(50)));
+
+    // A press where one was is for the page.
+    t.click(edge, HEIGHT + height - 5.0);
+    t.settle();
+    assert_eq!(t.y(), 40.0);
+    // Dragged to the end, also when the pointer leaves the bar.
+    t.b.scroll_pixels(0.0, -40.0, Instant::now());
+    t.settle();
+    t.b.pointer_moved(edge, HEIGHT + 10.0);
+    t.b.pointer_pressed(Mods::default(), Instant::now());
+    t.b.pointer_moved(100.0, HEIGHT + height * 2.0);
+    t.settle();
+    assert_eq!(t.y(), 4000.0 - height);
+    t.b.pointer_moved(100.0, HEIGHT + 10.0);
+    t.settle();
+    assert_eq!(t.y(), 0.0);
+    t.b.pointer_released(false, Instant::now());
+    // Beside the thumb it goes on by a page.
+    t.b.pointer_moved(edge, HEIGHT + height - 20.0);
+    t.b.pointer_pressed(Mods::default(), Instant::now());
+    t.b.pointer_released(false, Instant::now());
+    t.settle();
+    assert_eq!(t.y(), height * 0.875);
+}
+
+/// The same for a box and for a frame, whose bars are drawn by the window.
+#[test]
+fn scrollbars_inside_the_page() {
+    const PAGE: &str = "<body style='margin:0;background:#fff' onmousedown='n++'><script>n=0</script>
+        <div id=b style='position:absolute;left:0;top:0;width:200px;height:200px;overflow:auto'><div style='height:1000px'></div></div>
+        <iframe id=f src=/in style='position:absolute;left:300px;top:0;width:200px;height:200px;border:0'></iframe>";
+    let origin = serve(&[("/", PAGE), ("/in", "<body style='margin:0;background:#fff'><div style='height:1000px'>")]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    for (right, read) in [(200.0, "b.scrollTop"), (500.0, "f.contentWindow.scrollY")] {
+        let there = |t: &Bench| t.color(right - 5.0, 20.0, 1.0) != 0xffffff;
+        t.b.pointer_moved(right - 100.0, HEIGHT + 100.0);
+        t.settle();
+        assert!(!there(&t));
+        t.b.scroll_pixels(0.0, 5.0, Instant::now());
+        wait_until(&mut t, "the bar", there);
+        wait_until(&mut t, "fading", |t| !there(t));
+        t.b.scroll_pixels(0.0, -5.0, Instant::now());
+        wait_until(&mut t, "the bar again", there);
+        t.b.pointer_moved(right - 5.0, HEIGHT + 10.0);
+        t.b.pointer_pressed(Mods::default(), Instant::now());
+        t.b.pointer_moved(right - 5.0, HEIGHT + 190.0);
+        t.settle();
+        assert_eq!(t.eval(read), "800", "{read}");
+        t.b.pointer_released(false, Instant::now());
+        t.b.pointer_moved(right - 100.0, HEIGHT + 100.0);
+        assert_eq!(t.eval("n"), "0", "script does not see it");
+        wait_until(&mut t, "fading at the end", |t| t.color(right - 5.0, 180.0, 1.0) == 0xffffff);
+        t.settle();
+    }
+}
+
 #[test]
 fn a_busy_page_scrolls() {
     let origin = serve(&[(

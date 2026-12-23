@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use lean_mem::{MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
-use lean_paint::Rect;
+use lean_paint::{Point, Rect};
+use lean_shell::bars::{Bar, Bars, Scrolled};
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, Viewport};
@@ -435,6 +436,12 @@ pub struct Browser {
     pressed: Option<(u8, Mods)>,
     selecting: bool,
     hover_at: Option<Instant>,
+    /// Scrollbars of the page on screen.
+    bars: Bars<()>,
+    /// When a scrollbar, also one inside the page, looks different next.
+    bars_at: Option<Instant>,
+    /// The button went down on one of the page.
+    on_bar: bool,
     /// When the oldest input came whose effect on the page is not shown yet.
     acted_at: Option<Instant>,
     /// Times from input to the frame that shows its effect, in ms.
@@ -536,6 +543,9 @@ impl Browser {
             pressed: None,
             selecting: false,
             hover_at: None,
+            bars: Bars::default(),
+            bars_at: None,
+            on_bar: false,
             acted_at: None,
             updates: VecDeque::new(),
             updated: false,
@@ -651,6 +661,7 @@ impl Browser {
             self.clear_until,
             self.loading_at,
             self.hover_at,
+            self.bars_at,
             self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
             Some(self.tend_at),
         ]
@@ -895,9 +906,6 @@ impl Browser {
         let mut pixels = PageVec::<u32>::zeroed(area.w as usize * area.h as usize);
         let mut f = Frame { pixels: &mut pixels, width: area.w, height: area.h };
         compose(&mut f, area, &mut self.tiles, &s.info, view);
-        if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, self.scale) {
-            f.blend_rect(bar, area, 0x7030_3030);
-        }
         t.picture = Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)));
     }
 
@@ -906,6 +914,8 @@ impl Browser {
         self.adopt_layout(self.active);
         self.take_picture();
         self.entered = None;
+        self.bars.clear();
+        (self.bars_at, self.on_bar) = (None, false);
         // Nobody will paint its tiles now.
         self.shared.raster.want(Vec::new(), &HashSet::new());
         self.tiles.clear();
@@ -1190,6 +1200,10 @@ impl Browser {
         }
         if self.shown_mut().is_some_and(|s| s.scroll.tick(now)) {
             self.after_move(now);
+        }
+        if self.bars_at.is_some_and(|t| now >= t) {
+            self.bars_at = None;
+            self.dirty = true;
         }
         if self.loading_at.is_some_and(|t| now >= t) {
             self.loading_at = self.loading().then(|| now + LOADING_FRAME);
@@ -1622,6 +1636,7 @@ impl Browser {
             }
             self.loading_at = None;
             self.pressed = None;
+            self.bars.clear();
             self.sync_address();
             self.after_move(now);
         }
@@ -1782,6 +1797,9 @@ impl Browser {
             self.hover = zone;
             self.toolbar_dirty = true;
         }
+        if self.point_at_bars(Instant::now()) {
+            return;
+        }
         if let Some(row) = self.popup_row() {
             if let Some(s) = self.shown_mut() {
                 s.live.marked.0 = row;
@@ -1799,8 +1817,12 @@ impl Browser {
 
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
+        if self.bars.is_dragging() {
+            return;
+        }
         self.pointer = (-1.0, -1.0);
         self.hover_at = None;
+        self.point_at_bars(Instant::now());
         self.leave_page();
         if self.hover.take().is_some() {
             self.toolbar_dirty = true;
@@ -1848,6 +1870,9 @@ impl Browser {
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
             let row = self.popup_row();
             return self.choose(row);
+        }
+        if button == 0 && self.press_bar(now) {
+            return;
         }
         self.touch(now);
         self.pressed = Some((button, mods));
@@ -1949,6 +1974,11 @@ impl Browser {
     /// button and for the shortcut modifier.
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
         self.selecting = false;
+        if std::mem::take(&mut self.on_bar) {
+            self.bars.release(now);
+            self.bars_at = Some(now);
+            return;
+        }
         let Some((button, mut mods)) = self.pressed.take_if(|p| p.0 != 2) else { return };
         self.input_at.get_or_insert(now);
         self.touch(now);
@@ -2001,11 +2031,66 @@ impl Browser {
     fn scroll_now(&mut self, (dx, dy): (f32, f32), notched: bool, now: Instant) {
         let Some(s) = self.shown_mut() else { return };
         s.target = None;
+        let moved = !notched && s.scroll.by(dx, dy);
         if notched {
             s.scroll.ease_by(dx, dy, now);
-        } else if s.scroll.by(dx, dy) {
+        }
+        self.show_bars((dx != 0.0, dy != 0.0), now);
+        if moved {
             self.after_move(now);
         }
+    }
+
+    /// The user scrolls the page.
+    fn show_bars(&mut self, ways: (bool, bool), now: Instant) {
+        self.bars.show((), ways, now);
+        self.bars_at = Some(now);
+    }
+
+    /// The pointer relative to the page.
+    fn page_point(&self) -> Point {
+        Point::new(self.pointer.0, self.pointer.1 - ui::HEIGHT)
+    }
+
+    /// The pointer has moved. Returns whether that is only for a scrollbar of
+    /// the page.
+    fn point_at_bars(&mut self, now: Instant) -> bool {
+        if self.bars.is_empty() {
+            return false;
+        }
+        let dragging = self.bars.is_dragging();
+        let at = Some(self.page_point()).filter(|_| self.in_page() || dragging);
+        let Some(s) = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) else { return false };
+        let to = self.bars.point(at, now, |()| Some(scrolled(s)));
+        self.bars_at = Some(now);
+        if let Some(((), to)) = to {
+            self.jump(to, now);
+        }
+        dragging
+    }
+
+    /// The user puts the page somewhere.
+    fn jump(&mut self, (x, y): (f32, f32), now: Instant) {
+        if let Some(s) = self.shown_mut() {
+            s.target = None;
+            s.scroll.jump(x, y);
+            self.after_move(now);
+        }
+    }
+
+    /// The button went down. Returns whether that was on a scrollbar of the
+    /// page.
+    fn press_bar(&mut self, now: Instant) -> bool {
+        let at = self.page_point();
+        let Some(s) = self.tabs.get_mut(self.active).and_then(|t| t.shown.as_mut()) else { return false };
+        let Some(to) = self.bars.press(at, now, |()| Some(scrolled(s))) else { return false };
+        self.on_bar = true;
+        self.bars_at = Some(now);
+        s.target = None;
+        if let Some(((), (x, y))) = to {
+            s.scroll.ease_to(x, y, now);
+        }
+        true
     }
 
     /// Scrolls at a constant speed (CSS px per second), for measurements.
@@ -2184,6 +2269,7 @@ impl Browser {
         // Keep some of the old view in sight.
         let page = (s.info.viewport.height * 0.875).max(LINE);
         let x = s.scroll.offset().0;
+        let sideways = matches!(key, Key::Left | Key::Right);
         match key {
             Key::Text(t) if t == " " => {
                 s.scroll
@@ -2199,8 +2285,9 @@ impl Browser {
             Key::Down => s.scroll.ease_by(0.0, LINE, now),
             Key::Left => s.scroll.ease_by(-LINE, 0.0, now),
             Key::Right => s.scroll.ease_by(LINE, 0.0, now),
-            _ => {}
+            _ => return,
         }
+        self.show_bars((sideways, !sideways), now);
     }
 
     /// Asks where the first link is whose text or address contains `text`;
@@ -2293,9 +2380,7 @@ impl Browser {
             } else if let Some((s, view)) = t.shown.as_ref().zip(view) {
                 self.gaps = compose(&mut f, area, &mut self.tiles, &s.info, view);
                 draw_overlay(&mut f, area, (view.x, view.y), &s.live.overlay, self.scale);
-                if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, self.scale) {
-                    f.blend_rect(bar, area, 0x7030_3030);
-                }
+                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), self.scale, |r, c| f.blend_rect(r, area, c));
             } else {
                 f.fill(area, bounds, 0xffff_ffff);
                 self.showing = Showing::Nothing;
@@ -2394,9 +2479,9 @@ impl Browser {
         for spot in s.info.scene.spots(&visible(view, s.info.content_px)) {
             let (x, y) = (area.x + (spot.col * TILE) as i32 - view.x, area.y + (spot.row * TILE) as i32 - view.y);
             let get = |k: Option<TileKey>| k.and_then(|k| Some((k, self.tiles.cache.get(&k)?)));
-            let now = get(spot.key);
-            gaps.stale += usize::from(now.is_none() || !spot.fresh);
-            match now.or_else(|| get(spot.before)) {
+            let newest = get(spot.key);
+            gaps.stale += usize::from(newest.is_none() || !spot.fresh);
+            match newest.or_else(|| get(spot.before)) {
                 Some((key, tile)) => gpu.tile(key, tile, x, y),
                 None => gaps.missing += 1,
             }
@@ -2410,9 +2495,9 @@ impl Browser {
             }
         }
         overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, |r, color| gpu.rect(r, color));
-        if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, scale) {
-            gpu.rect(bar, 0x7030_3030);
-        }
+        let mut bars = std::mem::take(&mut self.bars);
+        let next = draw_bars(&mut bars, s, now, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
+        (self.bars, self.bars_at) = (bars, next);
         gpu.toolbar(None, bar);
         self.gaps = gaps;
         gpu.present()
@@ -2578,37 +2663,106 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut 
     }
 }
 
-/// The scroll indicator at the right edge.
-fn scrollbar(area: PxRect, top: i32, content: i32, scale: f32) -> Option<PxRect> {
-    if content <= area.h {
-        return None;
+/// The rectangles of a scrollbar in premultiplied colours: rows at the round
+/// ends, whose first and last pixel cover less, and one between them. The
+/// places of `bar` are relative to `origin`.
+fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: impl FnMut(PxRect, u32)) {
+    let Some(thumb) = bar.shape.thumb() else { return };
+    let px = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
+    let (left, top) = (px(bar.clip.x), px(bar.clip.y));
+    let (right, bottom) = (px(bar.clip.right()), px(bar.clip.bottom()));
+    let ink = if bar.shape.dark { 0xd0 } else { 0x30 } as f32;
+    let mut pill = |r: &Rect, alpha: f32| {
+        let (x0, y0, x1, y1) = (px(r.x), px(r.y), px(r.right()), px(r.bottom()));
+        let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32, part: f32| {
+            let (x0, y0, x1, y1) = (x0.max(left), y0.max(top), x1.min(right), y1.min(bottom));
+            let a = (alpha * part).round();
+            if x1 > x0 && y1 > y0 && a >= 1.0 {
+                let c = (ink * a / 255.0).round() as u8;
+                rect(PxRect::new(origin.0 + x0, origin.1 + y0, x1 - x0, y1 - y0), u32::from_be_bytes([a as u8, c, c, c]));
+            }
+        };
+        let radius = (x1 - x0).min(y1 - y0) / 2;
+        for i in 0..radius {
+            let up = radius as f32 - i as f32 - 0.5;
+            let inset = radius as f32 - ((radius * radius) as f32 - up * up).max(0.0).sqrt();
+            let whole = inset.ceil() as i32;
+            for y in [y0 + i, y1 - 1 - i] {
+                let part = whole as f32 - inset;
+                fill(x0 + whole - 1, y, x0 + whole, y + 1, part);
+                fill(x0 + whole, y, x1 - whole, y + 1, 1.0);
+                fill(x1 - whole, y, x1 - whole + 1, y + 1, part);
+            }
+        }
+        fill(x0, y0 + radius, x1, y1 - radius, 1.0);
+    };
+    let opacity = bar.opacity(now);
+    if bar.shape.wide {
+        pill(&bar.shape.track(), 28.0 * opacity);
     }
-    let px = |v: f32| (v * scale).round() as i32;
-    let track = area.h - px(4.0);
-    let len = ((i64::from(track) * i64::from(area.h) / i64::from(content)) as i32)
-        .max(px(28.0))
-        .min(track);
-    let range = i64::from(content - area.h);
-    let at = (i64::from(track - len) * i64::from(top) / range) as i32;
-    Some(PxRect::new(
-        area.w - px(8.0),
-        area.y + px(2.0) + at,
-        px(6.0),
-        len,
-    ))
+    pill(&thumb, if bar.shape.wide { 150.0 } else { 112.0 } * opacity);
+}
+
+/// Draws the scrollbars of the page and those inside it. Returns when they look
+/// different next.
+fn draw_bars(
+    bars: &mut Bars<()>,
+    s: &Shown,
+    now: Instant,
+    area: PxRect,
+    scroll: (i32, i32),
+    scale: f32,
+    mut rect: impl FnMut(PxRect, u32),
+) -> Option<Instant> {
+    let own = bars.all(now, |()| Some(scrolled(s))).into_iter().map(|b| Bar { fixed: true, ..b.1 });
+    let mut next: Option<Instant> = None;
+    for bar in s.live.overlay.bars.iter().copied().chain(own) {
+        let origin = if bar.fixed { (area.x, area.y) } else { (area.x - scroll.0, area.y - scroll.1) };
+        bar_rects(&bar, now, origin, scale, &mut rect);
+        next = [next, bar.changes_at(now)].into_iter().flatten().min();
+    }
+    next
+}
+
+/// What the scrollbars of the page need to know, relative to its area.
+fn scrolled(s: &Shown) -> Scrolled {
+    let (v, (x, y)) = (s.info.viewport, s.scroll.limits());
+    let [_, r, g, b] = s.info.background.to_be_bytes().map(u32::from);
+    Scrolled {
+        area: Rect::new(0.0, 0.0, v.width, v.height),
+        content: (v.width + x, v.height + y),
+        offset: s.scroll.offset(),
+        ways: (x > 0.5, y > 0.5),
+        dark: r * 3 + g * 6 + b < 1000,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use lean_paint::Scrollbar;
+
     use super::*;
 
     #[test]
-    fn scrollbar_spans_the_track() {
-        let area = PxRect::new(0, 74, 1000, 600);
-        assert!(scrollbar(area, 0, 600, 1.0).is_none());
-        let top = scrollbar(area, 0, 60_000, 1.0).unwrap();
-        assert_eq!((top.y, top.h), (76, 28));
-        let end = scrollbar(area, 59_400, 60_000, 1.0).unwrap();
-        assert_eq!(end.y + end.h, 74 + 600 - 2);
+    fn bars_have_round_ends_and_stay_inside() {
+        let now = Instant::now();
+        let shape = Scrollbar::new(Rect::new(0.0, 0.0, 100.0, 100.0), true, 400.0, 300.0);
+        let mut bar = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
+        let painted = |bar: &Bar, now| {
+            let mut pixels = vec![0u32; 220 * 220];
+            let mut f = Frame { pixels: &mut pixels, width: 220, height: 220 };
+            let all = f.bounds();
+            bar_rects(bar, now, (10, 20), 2.0, |r, c| f.blend_rect(r, all, c));
+            let count = pixels.iter().filter(|p| **p != 0).count();
+            (count, pixels)
+        };
+        let (count, pixels) = painted(&bar, now);
+        // 28 px and 6 px wide, and the thumb is at the end.
+        let at = |x: usize, y: usize| pixels[y * 220 + x] >> 24;
+        assert_eq!((at(200, 200), at(200, 214), at(200, 217), at(194, 215)), (112, 112, 0, 0));
+        assert!(count > 12 * 50 && count < 12 * 56, "{count}");
+        bar.clip.height = 80.0;
+        assert!(painted(&bar, now).0 < count);
+        assert_eq!(painted(&bar, now + Duration::from_secs(2)).0, 0);
     }
 }
