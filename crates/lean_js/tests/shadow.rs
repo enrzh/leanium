@@ -79,10 +79,10 @@ fn events_are_retargeted() {
     run(
         &mut js,
         "var e = r.getElementById('e'), main = r.getElementById('m'), log = [];
-         var name = (x) => x === window ? 'window' : x === document ? 'document' : x === r ? 'root' : x?.id || x?.localName || String(x);
-         var listen = (x) => { for (const c of [true, false]) x.addEventListener('t', (ev) => log.push([name(x), name(ev.target), ev.eventPhase, c ? 'c' : 'b'].join(':')), c); };
+         var label = (x) => x === window ? 'window' : x === document ? 'document' : x === r ? 'root' : x?.id || x?.localName || String(x);
+         var listen = (x) => { for (const c of [true, false]) x.addEventListener('t', (ev) => log.push([label(x), label(ev.target), ev.eventPhase, c ? 'c' : 'b'].join(':')), c); };
          [window, document, document.body, h, r, main, e, r.getElementById('s1'), document.getElementById('a')].forEach(listen);
-         var fire = (x, init) => { log = []; const ev = new MouseEvent('t', init); x.dispatchEvent(ev); after = name(ev.target); return log.join(' ') }; var after;",
+         var fire = (x, init) => { log = []; const ev = new MouseEvent('t', init); x.dispatchEvent(ev); after = label(ev.target); return log.join(' ') }; var after;",
     );
     check(
         &mut js,
@@ -97,8 +97,8 @@ fn events_are_retargeted() {
             ("fire(document.getElementById('a'), { bubbles: true })", "window:a:1:c document:a:1:c body:a:1:c h:a:1:c root:a:1:c m:a:1:c s1:a:1:c a:a:2:c a:a:2:b s1:a:3:b m:a:3:b root:a:3:b h:a:3:b body:a:3:b document:a:3:b window:a:3:b"),
             // Between two nodes of the tree, nobody outside hears of it.
             ("fire(e, { bubbles: true, composed: true, relatedTarget: main })", "root:e:1:c e:e:2:c e:e:2:b root:e:3:b"),
-            ("var rel = []; for (const x of [r, h]) x.addEventListener('t', (ev) => rel.push(name(ev.relatedTarget))); fire(e, { bubbles: true, composed: true, relatedTarget: document.getElementById('out') }); rel.join()", "out,out"),
-            ("rel = []; fire(document.getElementById('out'), { bubbles: true, relatedTarget: e }); document.getElementById('out').addEventListener('t', (ev) => rel.push(name(ev.relatedTarget)), { once: true }); fire(document.getElementById('out'), { bubbles: true, relatedTarget: e }); rel.join()", "h"),
+            ("var rel = []; for (const x of [r, h]) x.addEventListener('t', (ev) => rel.push(label(ev.relatedTarget))); fire(e, { bubbles: true, composed: true, relatedTarget: document.getElementById('out') }); rel.join()", "out,out"),
+            ("rel = []; fire(document.getElementById('out'), { bubbles: true, relatedTarget: e }); document.getElementById('out').addEventListener('t', (ev) => rel.push(label(ev.relatedTarget)), { once: true }); fire(document.getElementById('out'), { bubbles: true, relatedTarget: e }); rel.join()", "h"),
             // An unrelated event is as always.
             ("fire(document.body, { bubbles: true })", "window:body:1:c document:body:1:c body:body:2:c body:body:2:b document:body:3:b window:body:3:b"),
             ("log = []; let n = 0; r.addEventListener('stop', (ev) => ev.stopPropagation()); h.addEventListener('stop', () => n++); e.dispatchEvent(new Event('stop', { bubbles: true, composed: true })); n", "0"),
@@ -111,8 +111,8 @@ fn composed_path() {
     let (mut js, _) = page("<section><div id=h></div></section>");
     run(
         &mut js,
-        "var h = document.getElementById('h'), name = (x) => x === window ? 'window' : x === document ? 'document' : x.id || x.localName || x.mode;
-         var path = (at, target, type = 't') => { let p; at.addEventListener(type, (e) => { p = e.composedPath() }, { once: true }); target.dispatchEvent(new Event(type, { bubbles: true, composed: true })); return p?.map(name).join() }",
+        "var h = document.getElementById('h'), label = (x) => x === window ? 'window' : x === document ? 'document' : x.id || x.localName || x.mode;
+         var path = (at, target, type = 't') => { let p; at.addEventListener(type, (e) => { p = e.composedPath() }, { once: true }); target.dispatchEvent(new Event(type, { bubbles: true, composed: true })); return p?.map(label).join() }",
     );
     // Nodes without listeners are in it as well.
     assert_eq!(

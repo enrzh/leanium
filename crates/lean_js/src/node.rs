@@ -513,6 +513,13 @@ impl State {
 
     /// Frees a detached tree whose nodes (`nodes`) have no wrappers.
     pub fn free(&mut self, root: NodeId, nodes: &[NodeId]) {
+        self.let_go(nodes);
+        // Cannot fail: `root` is a live, detached node.
+        let _ = self.doc.remove(root);
+    }
+
+    /// Forgets all about nodes that are about to go.
+    pub fn let_go(&mut self, nodes: &[NodeId]) {
         for &node in nodes {
             self.record(MutationRecord::Freed { node });
             if let Some(parsing) = &mut self.parsing {
@@ -538,8 +545,6 @@ impl State {
         {
             self.forget_freed(nodes);
         }
-        // Cannot fail: `root` is a live, detached node.
-        let _ = self.doc.remove(root);
     }
 
     /// Takes freed nodes out of all lists of nodes to be looked at.

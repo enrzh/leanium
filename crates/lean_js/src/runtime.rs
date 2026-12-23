@@ -7,13 +7,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{atoms, Document, NodeId};
 
 use crate::bindings::{wrap, Templates};
 use crate::codecache::{self, CodeCacheStats};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, Activity, IdleState, Pending, Queues};
 use crate::ffi::{self, Entered, Slot};
+use crate::frames::{self, FrameId, FrameInit, Frames, Place};
 use crate::host::{DomView, FetchResponse, JsHost, ResponseInfo, ResponseKind};
 use crate::limits::{self, JsLimits};
 use crate::messages::{Family, Mailbox, Ports};
@@ -24,7 +25,7 @@ use crate::platform::{self, JsMode};
 use crate::policy::{self, ScriptMeta};
 use crate::scripts::{self, ResourceRequest};
 use crate::sockets::{self, SocketClose, SocketEvent, SocketMessage};
-use crate::state::{Hooks, Shared, State, MIN_COLLECT};
+use crate::state::{Heap, Hooks, Shared, State, MIN_COLLECT};
 use crate::streams::{self, Piece};
 use crate::timing::PerformanceRecord;
 use crate::strings::js_str;
@@ -41,6 +42,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_more.js"),
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
+        include_str!("prelude_frames.js"),
         include_str!("prelude_end.js"),
     )
     .as_bytes(),
@@ -164,6 +166,9 @@ pub struct JsMemory {
     /// What V8 has reserved for the heaps of the page's workers, as of when they
     /// last came to rest.
     pub worker_heaps: usize,
+    /// Contexts of documents: that of the page, those of frames in which script
+    /// ran, and those of documents that are gone but still held by script.
+    pub contexts: usize,
 }
 
 /// How badly memory is needed, for [`JsRuntime::low_memory`].
@@ -194,9 +199,10 @@ impl InterruptHandle {
 /// Several runtimes may live on one thread. The type is not `Send`.
 pub struct JsRuntime {
     // Dropped first: handles become inert once the isolate is gone.
-    context: v8::Global<v8::Context>,
     isolate: v8::OwnedIsolate,
     _tasks: platform::Forget,
+    /// The document the methods are about: that of the page, or for the time of
+    /// [`JsRuntime::in_frame`] that of a frame.
     shared: Rc<Shared>,
 }
 
@@ -268,11 +274,16 @@ impl JsRuntime {
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
-        let shared = new_shared(&config, host, document, url, buffer_refused, inside, link);
+        let heap = Rc::new(Heap {
+            buffer_refused,
+            ..Heap::default()
+        });
+        let shared = new_shared(&config, host, document, url, heap, inside, link);
+        Frames::plant(&shared, &config);
         workers::unpack_port(&shared);
         ffi::set_shared(&mut isolate, &shared);
         // The cells are fresh, so `set` cannot fail.
-        let _ = shared.interrupt.set(isolate.thread_safe_handle());
+        let _ = shared.heap.interrupt.set(isolate.thread_safe_handle());
         isolate.set_promise_reject_callback(ffi::promise_rejected);
         ffi::watch_heap_limit(&mut isolate, &shared);
         isolate.set_modify_code_generation_from_strings_callback(policy::may_generate);
@@ -288,7 +299,7 @@ impl JsRuntime {
                 // The templates come out of the snapshot with the context.
                 shared.from_snapshot.set(true);
             } else {
-                let _ = shared.templates.set(Templates::new(scope));
+                let _ = shared.templates.set(Rc::new(Templates::new(scope)));
             }
             make_context(scope)
         };
@@ -299,12 +310,13 @@ impl JsRuntime {
                 platform::close_tasks(&isolate);
                 ffi::enter_for_drop(&isolate);
                 let document = std::mem::take(&mut shared.state.borrow_mut().doc);
+                forget_frames(&shared);
                 return Err(Box::new((error, document)));
             }
         };
+        *shared.context.borrow_mut() = Some(context);
         Ok(JsRuntime {
             _tasks: platform::Forget::new(&isolate),
-            context,
             isolate,
             shared,
         })
@@ -315,14 +327,27 @@ impl JsRuntime {
     fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
         self.shared.state.borrow_mut().created = 0;
         let entered = Entered::new(&mut self.isolate);
+        if self.shared.multi.get() {
+            ffi::set_current(entered.0, &self.shared);
+        }
+        let context = self.shared.context.borrow().clone();
+        let context = context.unwrap_or_else(|| {
+            v8::scope!(let scope, &mut *entered.0);
+            frames::realise(scope, &self.shared);
+            let context = self.shared.context.borrow().clone();
+            context.unwrap_or_else(|| {
+                let context = v8::Context::new(scope, v8::ContextOptions::default());
+                v8::Global::new(scope, context)
+            })
+        });
         let result = {
-            v8::scope_with_context!(let scope, &mut *entered.0, &self.context);
+            v8::scope_with_context!(let scope, &mut *entered.0, &context);
             let result = f(scope);
-            crate::canvas::finish(scope);
+            frames::each(scope, crate::canvas::finish);
             result
         };
-        let raised = self.shared.limit_raised.take();
-        let out_of_memory = self.shared.out_of_memory.take();
+        let raised = self.shared.heap.limit_raised.take();
+        let out_of_memory = self.shared.heap.out_of_memory.take();
         if out_of_memory.is_some() {
             // The script may have ended before it noticed; the next one has
             // nothing to do with it.
@@ -339,6 +364,9 @@ impl JsRuntime {
     ///
     /// `url` names the script in errors.
     pub fn eval(&mut self, source: &str, url: &str) -> Result<JsValue, JsError> {
+        if !self.shared.place.allows_scripts() {
+            return Err(sandboxed());
+        }
         self.announce();
         self.with_scope(|scope| {
             let result = eval(scope, source, url);
@@ -379,15 +407,35 @@ impl JsRuntime {
     /// knows about requests and
     /// [animation frames](JsRuntime::wants_animation_frame).
     pub fn next_timer_due(&self) -> Option<f64> {
-        let ready = self.shared.modules.borrow().dynamic_ready;
-        let queues = &mut *self.shared.queues.borrow_mut();
-        if queues.activity == Activity::Frozen {
-            return None;
+        let mut first: Option<f64> = None;
+        for shared in self.covered(true) {
+            let ready = shared.modules.borrow().dynamic_ready;
+            let queues = &mut *shared.queues.borrow_mut();
+            if queues.activity == Activity::Frozen {
+                continue;
+            }
+            if ready || queues.has_tasks() || shared.mail.has_mail() {
+                return Some(shared.now());
+            }
+            if let Some(due) = queues.next_due() {
+                first = Some(first.map_or(due, |f| f.min(due)));
+            }
         }
-        if ready || queues.has_tasks() || self.shared.mail.has_mail() {
-            return Some(self.shared.now());
+        first
+    }
+
+    /// The documents a method is about that looks after the whole page unless
+    /// it is called within [`JsRuntime::in_frame`]: all, or those with a context.
+    fn covered(&self, realised: bool) -> Vec<Rc<Shared>> {
+        match self.shared.place.frames.get() {
+            Some(frames) if self.shared.place.is_main() => frames.list(realised),
+            _ => vec![self.shared.clone()],
         }
-        queues.next_due()
+    }
+
+    /// Whether there is no context, and so nothing that could listen or run.
+    fn is_bare(&self) -> bool {
+        self.shared.context.borrow().is_none()
     }
 
     /// Sets the runtime's clock to `at`, unless it is later already, and runs
@@ -436,13 +484,16 @@ impl JsRuntime {
 
     /// Whether any timer is set.
     pub fn has_pending_timers(&self) -> bool {
-        self.shared.queues.borrow().has_timers()
+        let mut all = self.covered(true).into_iter();
+        all.any(|s| s.queues.borrow().has_timers())
     }
 
     /// Whether script waits for an animation frame. Never so in the background.
     pub fn wants_animation_frame(&self) -> bool {
-        let queues = self.shared.queues.borrow();
-        queues.activity == Activity::Active && !queues.frames.is_empty()
+        self.covered(true).iter().any(|shared| {
+            let queues = shared.queues.borrow();
+            queues.activity == Activity::Active && !queues.frames.is_empty()
+        })
     }
 
     /// Slows down or stops what the page does by itself, or lets it go on.
@@ -451,8 +502,10 @@ impl JsRuntime {
     /// [`JsRuntime::run_until_idle`] take it into account, so an embedder that
     /// sleeps until then needs to do nothing else.
     pub fn set_activity(&mut self, activity: Activity) {
-        self.shared.queues.borrow_mut().set_activity(activity);
-        self.shared.workers.borrow().set_activity(activity);
+        for shared in self.covered(false) {
+            shared.queues.borrow_mut().set_activity(activity);
+            shared.workers.borrow().set_activity(activity);
+        }
     }
 
     /// What was set with [`JsRuntime::set_activity`].
@@ -466,29 +519,34 @@ impl JsRuntime {
     pub fn pending(&self, within: Duration) -> Pending {
         let within_ms = within.as_secs_f64() * 1e3;
         let end = self.shared.now() + within_ms;
-        let state = self.shared.state.borrow();
-        let modules = self.shared.modules.borrow();
-        let queues = self.shared.queues.borrow();
-        let workers = self.shared.workers.borrow();
-        Pending {
-            tasks: queues.tasks.len() + usize::from(modules.dynamic_ready) + self.shared.mail.len(),
-            fetches: queues.requests() + workers.fetches(),
-            resources: state.requests.len() + modules.loading(),
-            timers: queues.timers_within(end, within_ms) + workers.timers(within),
-            frames: queues.frames.len(),
-            workers: workers.busy(),
-            sockets: self.shared.sockets.borrow().len(),
+        let mut sum = Pending::default();
+        for shared in self.covered(false) {
+            let state = shared.state.borrow();
+            let modules = shared.modules.borrow();
+            let queues = shared.queues.borrow();
+            let workers = shared.workers.borrow();
+            sum.tasks +=
+                queues.tasks.len() + usize::from(modules.dynamic_ready) + shared.mail.len();
+            sum.fetches += queues.requests() + workers.fetches();
+            sum.resources += state.requests.len() + modules.loading();
+            sum.timers += queues.timers_within(end, within_ms) + workers.timers(within);
+            sum.frames += queues.frames.len();
+            sum.workers += workers.busy();
+            sum.sockets += shared.sockets.borrow().len();
         }
+        sum
     }
 
     /// Runs the `requestAnimationFrame` callbacks. Call it once per frame,
     /// before style and layout.
     pub fn run_animation_frame(&mut self) {
-        let origin = self.shared.time_origin.get();
-        self.with_scope(|scope| {
-            let time = crate::bindings::coarse(event_loop::now(scope) - origin);
-            event_loop::run_frame(scope, time);
-            crate::canvas::sweep(scope);
+        self.each_covered(|js| {
+            let origin = js.shared.time_origin.get();
+            js.with_scope(|scope| {
+                let time = crate::bindings::coarse(event_loop::now(scope) - origin);
+                event_loop::run_frame(scope, time);
+                crate::canvas::sweep(ffi::shared(scope));
+            });
         });
     }
 
@@ -503,22 +561,48 @@ impl JsRuntime {
     /// Costs nothing on a page without such observers, else a question for each
     /// target and for each element that clips one.
     pub fn deliver_layout(&mut self) {
-        if self.shared.state.borrow().layout.active() && self.activity() == Activity::Active {
-            self.with_scope(crate::layout::deliver);
+        self.each_covered(|js| {
+            if js.shared.state.borrow().layout.active() && js.activity() == Activity::Active {
+                js.with_scope(crate::layout::deliver);
+            }
+        });
+    }
+
+    /// Runs `f` for each document with a context that this call is about.
+    fn each_covered(&mut self, mut f: impl FnMut(&mut JsRuntime)) {
+        if !self.shared.multi.get() {
+            return f(self);
         }
+        for shared in self.covered(true) {
+            self.with_shared(shared, &mut f);
+        }
+    }
+
+    fn with_shared<R>(&mut self, shared: Rc<Shared>, f: impl FnOnce(&mut JsRuntime) -> R) -> R {
+        struct Back<'a>(&'a mut JsRuntime, Rc<Shared>);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut self.0.shared, &mut self.1);
+            }
+        }
+        let before = std::mem::replace(&mut self.shared, shared);
+        let back = Back(self, before);
+        f(&mut *back.0)
     }
 
     /// Whether something observed waits for its first report, or for another
     /// round, so that a frame is needed although nothing was changed.
     pub fn wants_layout_delivery(&self) -> bool {
-        self.shared.state.borrow().layout.due()
+        let mut all = self.covered(true).into_iter();
+        all.any(|s| s.state.borrow().layout.due())
     }
 
     /// Whether the page observes layout: then
     /// [`deliver_layout`](JsRuntime::deliver_layout) has to be called after
     /// scrolling as well.
     pub fn observes_layout(&self) -> bool {
-        self.shared.state.borrow().layout.active()
+        let mut all = self.covered(true).into_iter();
+        all.any(|s| s.state.borrow().layout.active())
     }
 
     /// Queues the settling of a `fetch()` promise as a task.
@@ -636,7 +720,8 @@ impl JsRuntime {
     /// reach them. Workers may compute for as long as they like by the
     /// standard; a limit on [`WorkerHandle::busy_for`] is up to the embedder.
     pub fn workers(&self) -> Vec<WorkerHandle> {
-        self.shared.workers.borrow().handles()
+        let all = self.covered(true).into_iter();
+        all.flat_map(|s| s.workers.borrow().handles()).collect()
     }
 
     /// Sleeps until something has come from a worker or another page, at most
@@ -679,6 +764,9 @@ impl JsRuntime {
     /// Runs the source of a classic script element, with
     /// `document.currentScript` set, and then the microtasks it queued.
     pub fn run_script(&mut self, node: NodeId, source: &str, url: &str) -> Result<(), JsError> {
+        if !self.shared.place.allows_scripts() {
+            return Err(sandboxed());
+        }
         self.announce();
         self.with_scope(|scope| scripts::run(scope, node, source, url, true))
     }
@@ -698,6 +786,9 @@ impl JsRuntime {
     /// clicked, as a task of its own. Returns whether the content security
     /// policy allows it; its result is dropped.
     pub fn run_javascript_url(&mut self, url: &str) -> bool {
+        if !self.shared.place.allows_scripts() {
+            return false;
+        }
         self.with_scope(|scope| scripts::queue_javascript_url(scope, url))
     }
 
@@ -759,6 +850,9 @@ impl JsRuntime {
 
     /// Runs a module script that is ready.
     pub fn run_module(&mut self, script: &ModuleScript) -> Result<(), JsError> {
+        if !self.shared.place.allows_scripts() {
+            return Err(sandboxed());
+        }
         self.announce();
         self.with_scope(|scope| {
             let result = modules::run(scope, script);
@@ -836,6 +930,9 @@ impl JsRuntime {
 
     /// For `performance.timing`.
     fn mark(&mut self, name: &str) {
+        if self.is_bare() {
+            return;
+        }
         self.with_scope(|scope| crate::timing::mark(scope, name));
     }
 
@@ -843,6 +940,9 @@ impl JsRuntime {
     /// [`JsHost::reports_performance`](crate::JsHost::reports_performance):
     /// observers get it in a task.
     pub fn record_performance(&mut self, record: PerformanceRecord) {
+        if self.is_bare() {
+            return;
+        }
         self.with_scope(|scope| crate::timing::record(scope, record));
     }
 
@@ -854,6 +954,9 @@ impl JsRuntime {
     }
 
     fn fire(&mut self, target: Target, name: &str, bubbles: bool, cancelable: bool) -> bool {
+        if self.is_bare() && !self.has_handler(target, name) {
+            return true;
+        }
         self.with_scope(|scope| {
             let shared = ffi::shared(scope);
             let target: v8::Local<v8::Value> = match target {
@@ -905,60 +1008,52 @@ impl JsRuntime {
         })
     }
 
+    /// Whether an attribute such as `onclick` listens to an event, in a
+    /// document in which nothing else can.
+    fn has_handler(&self, target: Target, name: &str) -> bool {
+        if !self.shared.place.allows_scripts() {
+            return false;
+        }
+        let state = self.shared.state.borrow();
+        let doc = &state.doc;
+        let Some(name) = doc.atom(&format!("on{name}")) else {
+            return false;
+        };
+        let body = doc.document_element().and_then(|e| {
+            let mut children = doc.children(e);
+            children.find(|&c| matches!(doc.tag(c), Some(atoms::BODY | atoms::FRAMESET)))
+        });
+        let on_window = body.is_some_and(|b| doc.attr(b, name).is_some());
+        on_window
+            || match target {
+                Target::Node(node) => {
+                    let path = std::iter::once(node).chain(doc.ancestors(node));
+                    path.into_iter().any(|n| doc.attr(n, name).is_some())
+                }
+                _ => false,
+            }
+    }
+
     /// Replaces the document (a navigation): new context, all timers and
-    /// pending work dropped, old wrappers cut off. Returns the old document.
+    /// pending work dropped, old wrappers cut off. Returns the old document. All
+    /// frames go with it. Use [`JsRuntime::navigate_frame`] for that of a frame.
     pub fn replace_document(&mut self, document: Document, url: &str) -> Result<Document, JsError> {
+        if !self.shared.place.is_main() {
+            let why = "a frame gets a new document with navigate_frame";
+            return Err(JsError::new(JsErrorKind::Config, why));
+        }
+        self.drop_children(0);
         let now = self.shared.now();
         self.shared.time_origin.set(now);
         let old = self.with_scope(|scope| {
-            let shared = ffi::shared(scope);
-            shared.queues.borrow_mut().clear();
-            end_messages(shared);
-            let state = &mut *shared.state.borrow_mut();
-            for wrapper in state.wrappers.drain() {
-                // Field 0 becomes "no node", which every callback checks.
-                ffi::set_field(scope, wrapper.local(scope), 0, 0);
-                wrapper.release(scope);
-            }
-            state.collections.clear(scope);
-            state.selectors.clear();
-            state.strings.clear(scope);
-            state.index.invalidate();
-            state.mutations = Mutations::default();
-            state.changed_unseen();
-            state.observers = Default::default();
-            state.layout = Default::default();
-            let mut host = shared.host.borrow_mut();
-            for id in state.canvases.clear() {
-                host.canvas_close(id);
-            }
-            state.slot_signals = Vec::new();
-            state.current_script = None;
-            state.running.clear();
-            state.source_bytes = 0;
-            state.started_scripts.clear();
-            state.requests.clear();
-            state.pinned.clear();
-            state.kept.clear();
-            state.parsing = None;
-            state.base = None;
-            state.index.arrived.clear();
-            state.index.reactions.clear();
-            state.index.custom.clear();
-            state.sheets = Default::default();
-            shared.caches.borrow_mut().clear();
-            *shared.modules.borrow_mut() = Default::default();
-            shared.interfaces.borrow_mut().new_context();
-            state.hooks = Default::default();
-            state.ready_state = "loading";
-            shared.unannounced.set(false);
-            state.collect_at = MIN_COLLECT;
-            state.url = url.to_owned();
-            std::mem::replace(&mut state.doc, document)
+            clear(scope, document, url)
         });
         let entered = Entered::new(&mut self.isolate);
         v8::scope!(let scope, &mut *entered.0);
-        self.context = make_context(scope)?;
+        frames::retire(scope, &self.shared);
+        ffi::set_current(scope, &self.shared);
+        let context = make_context(scope)?;
+        *self.shared.context.borrow_mut() = Some(context);
         scope.context_disposed_notification(v8::ContextDependants::NoDependants);
         Ok(old)
     }
@@ -985,6 +1080,194 @@ impl JsRuntime {
     pub fn into_document(self) -> Document {
         let state = &mut *self.shared.state.borrow_mut();
         std::mem::take(&mut state.doc)
+    }
+
+    // ----- frames -----
+
+    /// Gives an `<iframe>` of a document a frame: a document with a window of
+    /// its own. Script of the same origin reaches it at once, through
+    /// `contentDocument` and the like; that of others is kept out.
+    ///
+    /// The methods of this type are about the page. To use them for a frame, to
+    /// parse its document, run its scripts, fire its events, answer its requests or
+    /// take its mutations, call them within [`JsRuntime::in_frame`]. What drives
+    /// the page as a whole, such as [`JsRuntime::run_until_idle`],
+    /// [`JsRuntime::next_timer_due`], [`JsRuntime::run_animation_frame`],
+    /// [`JsRuntime::deliver_layout`] or [`JsRuntime::collect_garbage`], looks
+    /// after all frames when called outside of it.
+    ///
+    /// A frame costs little until script runs in it or another one looks into
+    /// it. The element is kept until [`JsRuntime::drop_frame`], which the
+    /// embedder calls when the element has left the document.
+    ///
+    /// # Errors
+    ///
+    /// If there is no such parent or element, the element has a frame, or there
+    /// are [too many](crate::JsLimits::frames).
+    pub fn create_frame(
+        &mut self,
+        parent: FrameId,
+        element: NodeId,
+        init: FrameInit,
+    ) -> Result<FrameId, JsError> {
+        let frames = self.frames();
+        frames.open(parent.0, element, init)
+    }
+
+    /// Gives a frame a new document, which has no script yet. The frame, its
+    /// name and what script holds of its window stay; its old frames are gone.
+    /// Returns the old document.
+    ///
+    /// # Errors
+    ///
+    /// If there is no such frame, or it is the page: see
+    /// [`JsRuntime::replace_document`].
+    pub fn navigate_frame(&mut self, id: FrameId, init: FrameInit) -> Result<Document, JsError> {
+        let frames = self.frames();
+        let shared = frames.get(id.0).filter(|s| !s.place.is_main());
+        let above = shared.as_ref().and_then(|s| frames.get(s.place.parent));
+        let (Some(shared), Some(above)) = (shared, above) else {
+            return Err(JsError::new(JsErrorKind::Config, "there is no such frame"));
+        };
+        self.drop_children(id.0);
+        let old = self.clear_frame(&shared, init.document, &init.url);
+        *shared.host.borrow_mut() = init.host;
+        let base = above.state.borrow_mut().base_url().map(String::from);
+        frames::settle_place(&above, &shared, init.origin, init.sandbox);
+        shared.state.borrow_mut().inherited_base = init.base_url.or(base);
+        if let Some(viewport) = init.viewport {
+            shared.state.borrow_mut().viewport = viewport;
+        }
+        if let Some(name) = init.name {
+            *shared.place.name.borrow_mut() = name;
+        }
+        shared.time_origin.set(shared.now());
+        Ok(old)
+    }
+
+    /// Ends a frame and those in it, and returns its document. `None` if there
+    /// is no such frame, or for the page.
+    pub fn drop_frame(&mut self, id: FrameId) -> Option<Document> {
+        let frames = self.frames();
+        let shared = frames.get(id.0).filter(|s| !s.place.is_main())?;
+        self.drop_children(id.0);
+        let old = self.clear_frame(&shared, Document::new(), "about:blank");
+        frames.remove(id.0);
+        if let (Some(element), Some(above)) = (shared.place.element, frames.get(shared.place.parent)) {
+            self.with_shared(above, |js| js.unpin_node(element));
+        }
+        Some(old)
+    }
+
+    /// Calls the methods of this type for a frame. Returns `None` if it does
+    /// not exist.
+    ///
+    /// ```
+    /// # use lean_js::{ConsoleHost, FrameId, FrameInit, JsConfig, JsRuntime};
+    /// let page = lean_dom::parse_html(b"<iframe></iframe>", None);
+    /// let host = Box::new(ConsoleHost);
+    /// let mut js = JsRuntime::new(JsConfig::default(), host, page, "https://a.example/")?;
+    /// let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe")));
+    /// let inner = lean_dom::parse_html(b"<p>inside", None);
+    /// let init = FrameInit::new(Box::new(ConsoleHost), inner, "https://a.example/inner");
+    /// let frame = js.create_frame(FrameId::MAIN, element.unwrap(), init)?;
+    /// js.in_frame(frame, |js| js.eval("parent.answer = 42", "inner.js")).unwrap()?;
+    /// let seen = js.eval("answer + frames[0].document.body.textContent", "page.js")?;
+    /// assert_eq!(seen.to_string(), "42inside");
+    /// # Ok::<(), lean_js::JsError>(())
+    /// ```
+    pub fn in_frame<R>(&mut self, id: FrameId, f: impl FnOnce(&mut JsRuntime) -> R) -> Option<R> {
+        let shared = self.frames().get(id.0)?;
+        Some(self.with_shared(shared, f))
+    }
+
+    /// The frame of an `<iframe>` in the document of `parent`. Script may have
+    /// made the host open it, see [`JsHost::open_frame`].
+    pub fn frame_of(&self, parent: FrameId, element: NodeId) -> Option<FrameId> {
+        let found = self.frames().of(parent.0, element)?;
+        Some(FrameId(found.place.id))
+    }
+
+    /// The frame that the methods are about: [`FrameId::MAIN`] outside of
+    /// [`JsRuntime::in_frame`].
+    pub fn current_frame(&self) -> FrameId {
+        FrameId(self.shared.place.id)
+    }
+
+    /// The frames below one, parents first.
+    pub fn frames_below(&self, id: FrameId) -> Vec<FrameId> {
+        let below = self.frames().below(id.0);
+        below.into_iter().skip(1).map(FrameId).collect()
+    }
+
+    /// Whether the document of a frame has a context, which costs about half a
+    /// megabyte: because script ran in it, or looked into it.
+    pub fn has_context(&self) -> bool {
+        !self.is_bare()
+    }
+
+    /// The restrictions of the document, those of the frames around it
+    /// included.
+    pub fn sandbox(&self) -> Option<frames::Sandbox> {
+        self.shared.place.sandbox.get()
+    }
+
+    /// The origin of the document as script sees it: `null` if it is opaque.
+    pub fn origin(&self) -> String {
+        self.shared.origin().text().to_owned()
+    }
+
+    /// `window.name`
+    pub fn window_name(&self) -> String {
+        self.shared.place.name.borrow().clone()
+    }
+
+    fn frames(&self) -> Rc<Frames> {
+        // Set in `build`; without it, there are none.
+        self.shared.place.frames.get().cloned().unwrap_or_default()
+    }
+
+    fn drop_children(&mut self, id: u32) {
+        // The innermost first.
+        for id in self.frames().below(id).into_iter().skip(1).rev() {
+            self.drop_frame(FrameId(id));
+        }
+    }
+
+    /// Takes a frame's document and all that belongs to it.
+    fn clear_frame(&mut self, shared: &Rc<Shared>, document: Document, url: &str) -> Document {
+        let main = self.frames().get(0).unwrap_or_else(|| shared.clone());
+        // In the context of the page, so that the frame needs none.
+        self.with_shared(main, |js| {
+            js.with_scope(|scope| {
+                let page = ffi::shared(scope);
+                ffi::set_current(scope, shared);
+                let old = clear(scope, document, url);
+                frames::retire(scope, shared);
+                ffi::set_current(scope, page);
+                old
+            })
+        })
+    }
+
+    /// The user went back or forward to an entry that `history.pushState` or a
+    /// fragment has made: the document gets its URL, and `popstate` fires with
+    /// its state, then `hashchange` if the fragment is another one. `state` is
+    /// what [`JsHost::push_history`] got, or `None` for the entry the document
+    /// was loaded with.
+    pub fn restore_history(&mut self, url: &str, state: Option<&[u8]>) {
+        if self.is_bare() {
+            let state = &mut *self.shared.state.borrow_mut();
+            (state.url, state.base) = (url.to_owned(), None);
+            return;
+        }
+        self.with_scope(|scope| {
+            let value = state.and_then(|state| crate::messages::read(scope, state, Vec::new()));
+            let value = value.unwrap_or_else(|| v8::null(scope).into());
+            let url = js_str(scope, url).into();
+            crate::messages::tell(scope, crate::messages::Event::History, 0, &[value, url]);
+            event_loop::checkpoint(scope);
+        });
     }
 
     // ----- the document -----
@@ -1153,8 +1436,9 @@ impl JsRuntime {
     /// returns unused heap pages. Takes milliseconds; meant for idle time and
     /// for tabs that go to the background.
     pub fn collect_garbage(&mut self) {
+        let all = self.covered(true);
         self.with_scope(|scope| {
-            crate::collect::collect(scope);
+            crate::collect::collect_all(scope, &all);
             scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
             scope.memory_pressure_notification(v8::MemoryPressureLevel::None);
         });
@@ -1163,17 +1447,21 @@ impl JsRuntime {
     /// Gives back memory, to be called when the system or the embedder's own
     /// budget runs short. All of it is transparent to the page.
     pub fn low_memory(&mut self, pressure: MemoryPressure) {
-        self.shared.workers.borrow().low_memory(pressure);
+        for shared in self.covered(true) {
+            shared.workers.borrow().low_memory(pressure);
+        }
         if pressure == MemoryPressure::Critical {
             self.collect_garbage();
         }
         self.with_scope(|scope| {
-            let state = &mut *ffi::shared(scope).state.borrow_mut();
-            state.log.reset();
-            state.selectors.clear();
-            state.strings.clear(scope);
-            state.collections.drop_caches(scope);
-            state.scratch = Vec::new();
+            frames::each(scope, |scope| {
+                let state = &mut *ffi::shared(scope).state.borrow_mut();
+                state.log.reset();
+                state.selectors.clear();
+                state.strings.clear(scope);
+                state.collections.drop_caches(scope);
+                state.scratch = Vec::new();
+            });
             if pressure == MemoryPressure::Moderate {
                 // V8 starts to collect in steps that do not hold up the page.
                 scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
@@ -1184,11 +1472,22 @@ impl JsRuntime {
 
     /// Heap statistics and the size of the binding tables.
     pub fn memory_usage(&mut self) -> JsMemory {
-        let entered = Entered::new(&mut self.isolate);
-        let heap = entered.0.get_heap_statistics();
-        let code = entered.0.get_heap_code_and_metadata_statistics();
-        let state = self.shared.state.borrow();
-        let workers = self.shared.workers.borrow().handles();
+        let (heap, code) = {
+            let entered = Entered::new(&mut self.isolate);
+            let heap = entered.0.get_heap_statistics();
+            (heap, entered.0.get_heap_code_and_metadata_statistics())
+        };
+        let workers = self.workers();
+        let (mut wrappers, mut wrapper_table) = (0, 0);
+        for shared in self.covered(false) {
+            let state = shared.state.borrow();
+            wrappers += state.wrappers.len();
+            wrapper_table += state.wrappers.bytes()
+                + state.index.bytes()
+                + state.collections.bytes()
+                + state.log.heap_bytes()
+                + state.layout.bytes();
+        }
         JsMemory {
             heap_used: heap.used_heap_size(),
             heap_total: heap.total_heap_size(),
@@ -1199,15 +1498,63 @@ impl JsRuntime {
             code: code.as_ref().map_or(0, |c| c.code_and_metadata_size()),
             bytecode: code.as_ref().map_or(0, |c| c.bytecode_and_metadata_size()),
             global_handles: heap.total_global_handles_size(),
-            wrappers: state.wrappers.len(),
-            wrapper_table: state.wrappers.bytes()
-                + state.index.bytes()
-                + state.collections.bytes()
-                + state.log.heap_bytes()
-                + state.layout.bytes(),
+            wrappers,
+            wrapper_table,
             worker_heaps: workers.iter().map(WorkerHandle::heap).sum(),
+            contexts: heap.number_of_native_contexts(),
         }
     }
+}
+
+/// Puts another document in the place of the current one, and drops all that
+/// belonged to that. Returns it. The context is still there.
+pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> Document {
+    let shared = ffi::shared(scope);
+    shared.queues.borrow_mut().clear();
+    end_messages(shared);
+    let state = &mut *shared.state.borrow_mut();
+    for wrapper in state.wrappers.drain() {
+        // Field 0 becomes "no node", which every callback checks.
+        ffi::set_field(scope, wrapper.local(scope), 0, 0);
+        wrapper.release(scope);
+    }
+    state.collections.clear(scope);
+    state.selectors.clear();
+    state.strings.clear(scope);
+    state.index.invalidate();
+    state.mutations = Mutations::default();
+    state.changed_unseen();
+    state.observers = Default::default();
+    state.layout = Default::default();
+    let mut host = shared.host.borrow_mut();
+    for id in state.canvases.clear() {
+        host.canvas_close(id);
+    }
+    state.slot_signals = Vec::new();
+    state.current_script = None;
+    state.running.clear();
+    state.source_bytes = 0;
+    state.started_scripts.clear();
+    state.requests.clear();
+    state.pinned.clear();
+    state.kept.clear();
+    state.parsing = None;
+    state.base = None;
+    state.index.arrived.clear();
+    state.index.reactions.clear();
+    state.index.custom.clear();
+    state.sheets = Default::default();
+    shared.caches.borrow_mut().clear();
+    *shared.modules.borrow_mut() = Default::default();
+    shared.interfaces.borrow_mut().new_context();
+    state.hooks = Default::default();
+    state.ready_state = "loading";
+    shared.unannounced.set(false);
+    state.collect_at = MIN_COLLECT;
+    state.url = url.to_owned();
+    state.inherited_base = None;
+    shared.place.renew();
+    std::mem::replace(&mut state.doc, document)
 }
 
 /// Ends the workers and closes the ports of a document.
@@ -1216,20 +1563,37 @@ fn end_messages(shared: &Shared) {
     sockets::end_all(shared);
     let ports = &mut *shared.ports.borrow_mut();
     ports.clear(&shared.mail);
-    if shared.inside.is_none() {
+    if shared.inside.is_none() && shared.place.is_main() {
         ports.family.end();
     }
     shared.mail.clear();
 }
 
+/// Frames and the page hold each other; this lets go of the frames.
+fn forget_frames(shared: &Shared) {
+    if let Some(frames) = shared.place.frames.get() {
+        drop(frames.clear());
+    }
+}
+
+fn sandboxed() -> JsError {
+    let why = "scripts are disabled in a sandboxed document";
+    JsError::new(JsErrorKind::Config, why)
+}
+
 impl Drop for JsRuntime {
     fn drop(&mut self) {
-        end_messages(&self.shared);
+        let all = self.covered(false);
+        for shared in &all {
+            end_messages(shared);
+        }
         // They stop at once, save for what V8 does not interrupt.
-        self.shared
-            .workers
-            .borrow_mut()
-            .join(Duration::from_secs(2));
+        for shared in &all {
+            shared.workers.borrow_mut().join(Duration::from_secs(2));
+        }
+        // From here on, only the page is left; V8 may still ask for it.
+        ffi::set_current(&mut self.isolate, &self.shared);
+        forget_frames(&self.shared);
         ffi::enter_for_drop(&self.isolate);
         platform::close_tasks(&self.isolate);
     }
@@ -1254,18 +1618,33 @@ pub(crate) fn new_shared(
     mut host: Box<dyn JsHost>,
     document: Document,
     url: &str,
-    buffer_refused: Arc<AtomicBool>,
+    heap: Rc<Heap>,
+    inside: Option<Rc<Inside>>,
+    link: (Arc<Mailbox>, Arc<Family>),
+) -> Rc<Shared> {
+    let now = host.now();
+    let shared = shared_parts(config, host, document, url, heap, inside, link);
+    shared.time_origin.set(now);
+    Rc::new(shared)
+}
+
+/// The state of a document in any place, whose times start at 0.
+pub(crate) fn shared_parts(
+    config: &JsConfig,
+    host: Box<dyn JsHost>,
+    document: Document,
+    url: &str,
+    heap: Rc<Heap>,
     inside: Option<Rc<Inside>>,
     (mail, family): (Arc<Mailbox>, Arc<Family>),
-) -> Rc<Shared> {
+) -> Shared {
     let mut state = State::new(document, url);
     state.limits = config.limits;
     state.user_agent.clone_from(&config.user_agent);
     state.language.clone_from(&config.language);
     state.viewport = config.viewport;
     state.device_pixel_ratio = config.device_pixel_ratio;
-    let time_origin = Cell::new(host.now());
-    Rc::new(Shared {
+    Shared {
         state: RefCell::new(state),
         queues: RefCell::new(Queues::default()),
         host: RefCell::new(host),
@@ -1278,12 +1657,12 @@ pub(crate) fn new_shared(
         workers: RefCell::new(Workers::new(config)),
         sockets: RefCell::default(),
         inside,
-        interrupt: OnceCell::new(),
-        out_of_memory: Cell::new(None),
-        buffer_refused,
-        limit_raised: Cell::new(None),
-        time_origin,
-        skipped: Cell::new(0.0),
+        heap,
+        context: RefCell::default(),
+        multi: Cell::new(false),
+        place: Place::default(),
+        time_origin: Cell::new(0.0),
+        skipped: Rc::default(),
         from_snapshot: Cell::new(false),
         undecorated: Cell::new(false),
         policed: Cell::new(false),
@@ -1292,7 +1671,7 @@ pub(crate) fn new_shared(
         unannounced: Cell::new(false),
         writing: Cell::new(0),
         limits: config.limits,
-    })
+    }
 }
 
 /// A context from the embedded snapshot, set up for the document.
@@ -1303,10 +1682,11 @@ fn context_from_snapshot(
     let shared = ffi::shared(scope);
     let context =
         v8::Context::from_snapshot(scope, 0, v8::ContextOptions::default()).ok_or_else(failed)?;
+    frames::mark(scope, context, shared);
     let scope = &mut v8::ContextScope::new(scope, context);
     if shared.templates.get().is_none() {
         let templates = Templates::load(scope).ok_or_else(failed)?;
-        let _ = shared.templates.set(templates);
+        let _ = shared.templates.set(Rc::new(templates));
     }
     let window = context.global(scope);
     let key = crate::snapshot::hooks_key(scope);
@@ -1344,7 +1724,7 @@ fn context_from_snapshot(
 
 /// Creates a context for the document: from the snapshot if the isolate has
 /// one, else from the templates by running the prelude.
-fn make_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
+pub(crate) fn make_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
     ffi::shared(scope).roots.set(ffi::Roots::new(scope));
     if ffi::shared(scope).from_snapshot.get() {
         context_from_snapshot(scope)
@@ -1368,6 +1748,7 @@ pub(crate) fn new_context(
             ..Default::default()
         },
     );
+    frames::mark(scope, context, shared);
     let scope = &mut v8::ContextScope::new(scope, context);
     let window = context.global(scope);
     let native = templates.install(scope, window).ok_or_else(failed)?;
@@ -1423,9 +1804,9 @@ fn run_tasks(scope: &mut v8::PinScope, go_on: &impl Fn(&v8::Isolate) -> bool) ->
         if ffi::shared(scope).ended() {
             return Some(IdleState::Idle);
         }
-        if !event_loop::run_one(scope) {
+        if !frames::run_one(scope) {
             let now = event_loop::now(scope);
-            let next = ffi::shared(scope).queues.borrow_mut().next_due();
+            let next = frames::next_due(scope);
             return Some(match next {
                 None => IdleState::Idle,
                 // Became due just now.
@@ -1438,7 +1819,7 @@ fn run_tasks(scope: &mut v8::PinScope, go_on: &impl Fn(&v8::Isolate) -> bool) ->
         if !go_on(scope) {
             return Some(IdleState::DeadlineReached);
         }
-        if ffi::shared(scope).out_of_memory.get().is_some() {
+        if ffi::shared(scope).heap.out_of_memory.get().is_some() {
             return None;
         }
     }

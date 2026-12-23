@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lean_dom::NodeId;
 
-use crate::state::{Shared, State};
+use crate::state::{Heap, Shared, State};
 
 /// Isolate data slot holding `*const Shared`.
 const SHARED_SLOT: u32 = 0;
@@ -21,7 +21,14 @@ pub(crate) fn set_shared(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
     isolate.set_data(SHARED_SLOT, Rc::as_ptr(shared) as *mut c_void);
 }
 
-/// The runtime's state, from inside a callback.
+/// The same with another document of the page. All of them are kept until the
+/// isolate is gone or, by functions of `JsRuntime`, for as long as they are
+/// current.
+pub(crate) fn set_current(isolate: &mut v8::Isolate, shared: &Shared) {
+    isolate.set_data(SHARED_SLOT, std::ptr::from_ref(shared) as *mut c_void);
+}
+
+/// The document's state, from inside a callback.
 #[inline(always)]
 pub(crate) fn shared<'a>(isolate: &v8::Isolate) -> &'a Shared {
     // SAFETY: `set_shared` ran before any callback was installed, and the
@@ -66,6 +73,14 @@ pub(crate) fn is_wrapper(object: v8::Local<v8::Object>) -> bool {
     // SAFETY: a `Local` points to a slot that holds the object's tagged
     // address.
     unsafe { layout::is_api_object(*object.cast::<usize>()) }
+}
+
+/// Whether the object is a collection of nodes.
+pub(crate) fn is_collection(object: v8::Local<v8::Object>) -> bool {
+    let pointer: *const v8::Object = &*object;
+    // SAFETY: as in `is_wrapper`.
+    let special = unsafe { layout::is_special_object(*pointer.cast::<usize>()) };
+    special && object.internal_field_count() == crate::collections::FIELDS
 }
 
 /// The node a wrapper stands for; `None` once it was invalidated.
@@ -118,7 +133,8 @@ pub(crate) fn isolate_key(isolate: &v8::Isolate) -> usize {
 /// Installs the callback that turns heap exhaustion into termination instead
 /// of a process abort.
 pub(crate) fn watch_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
-    isolate.add_near_heap_limit_callback(near_heap_limit, Rc::as_ptr(shared) as *mut c_void);
+    let heap = Rc::as_ptr(&shared.heap);
+    isolate.add_near_heap_limit_callback(near_heap_limit, heap as *mut c_void);
 }
 
 /// Puts the heap limit back after [`near_heap_limit`] raised it.
@@ -128,19 +144,19 @@ pub(crate) fn reset_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>, l
 }
 
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
-    // SAFETY: `data` is the `Shared` passed in `watch_heap_limit`, which
-    // outlives the isolate.
-    let shared = unsafe { &*(data as *const Shared) };
+    // SAFETY: `data` is the `Heap` passed in `watch_heap_limit`. The `Shared`
+    // it belongs to outlives the isolate and never lets go of it.
+    let heap = unsafe { &*(data as *const Heap) };
     let most = initial.saturating_mul(4).saturating_add(64 << 20);
     // Not the heap but an array buffer hit its limit: script gets an
     // exception for that, so go on. Should the heap be full as well, the next
     // call says so.
-    if shared.buffer_refused.swap(false, Ordering::Relaxed) && current < most {
-        shared.limit_raised.set(Some(initial));
+    if heap.buffer_refused.swap(false, Ordering::Relaxed) && current < most {
+        heap.limit_raised.set(Some(initial));
         return (current + (1 << 20)).min(most);
     }
-    shared.out_of_memory.set(Some(initial));
-    if let Some(handle) = shared.interrupt.get() {
+    heap.out_of_memory.set(Some(initial));
+    if let Some(handle) = heap.interrupt.get() {
         handle.terminate_execution();
     }
     // Room for the script to unwind. V8 asks only once before it gives up on
@@ -157,7 +173,10 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     // SAFETY: V8 passes a message that is valid for the whole callback.
     v8::callback_scope!(unsafe scope, &message);
-    crate::event_loop::on_promise_rejected(scope, &message);
+    v8::scope!(let scope, scope);
+    crate::frames::at_home(scope, |scope| {
+        crate::event_loop::on_promise_rejected(scope, &message);
+    });
 }
 
 /// V8 asks for the module behind an `import` while it links a graph.
@@ -170,7 +189,9 @@ pub(crate) fn resolve_module<'s>(
 ) -> Option<v8::Local<'s, v8::Module>> {
     // SAFETY: V8 passes the current context, valid for the whole callback.
     v8::callback_scope!(unsafe scope, context);
-    crate::modules::on_resolve(scope, specifier, referrer)
+    crate::frames::at_home(scope, |scope| {
+        crate::modules::on_resolve(scope, specifier, referrer)
+    })
 }
 
 /// V8 asks for the contents of `import.meta`.
@@ -182,7 +203,9 @@ pub(crate) unsafe extern "C" fn import_meta(
     // SAFETY: as in `resolve_module`.
     v8::callback_scope!(unsafe scope, context);
     v8::scope!(let scope, scope);
-    crate::modules::on_import_meta(scope, module, meta);
+    crate::frames::at_home(scope, |scope| {
+        crate::modules::on_import_meta(scope, module, meta);
+    });
 }
 
 /// V8 asks whether a page may compile WebAssembly.
@@ -192,7 +215,9 @@ pub(crate) unsafe extern "C" fn allow_wasm(
 ) -> bool {
     // SAFETY: V8 passes the current context, valid for the whole callback.
     v8::callback_scope!(unsafe scope, context);
-    crate::policy::allows(shared(scope), crate::ContentKind::Wasm, "")
+    crate::frames::at_home(scope, |scope| {
+        crate::policy::allows(shared(scope), crate::ContentKind::Wasm, "")
+    })
 }
 
 /// Reads what [`ScriptMeta::to_options`] stored with a script. Scripts that
@@ -458,21 +483,39 @@ mod layout {
     /// `word` is a live tagged value.
     #[inline(always)]
     pub unsafe fn is_api_object(word: usize) -> bool {
+        // SAFETY: as above.
+        (0x422..=0x80A).contains(&unsafe { kind(word) })
+    }
+
+    /// The same for one with an indexed property handler: a collection.
+    ///
+    /// # Safety
+    /// `word` is a live tagged value.
+    pub unsafe fn is_special_object(word: usize) -> bool {
+        // SAFETY: as above. `kJSSpecialApiObjectType`
+        unsafe { kind(word) == 0x410 }
+    }
+
+    /// The instance type of an object, 0 if the value is none.
+    ///
+    /// # Safety
+    /// `word` is a live tagged value.
+    #[inline(always)]
+    unsafe fn kind(word: usize) -> u16 {
         // Not a small integer, nor a weak reference.
         if word & 3 != 1 {
-            return false;
+            return 0;
         }
         // SAFETY: every heap object starts with its map, which holds its type
         // at `kMapInstanceTypeOffset`.
-        let kind = unsafe {
+        unsafe {
             let map = if cfg!(feature = "pointer-compression") {
                 (word & !0xFFFF_FFFF) | *((word - 1) as *const u32) as usize
             } else {
                 *((word - 1) as *const usize)
             };
             *((map - 1 + TAGGED + 4) as *const u16)
-        };
-        (0x422..=0x80A).contains(&kind)
+        }
     }
 
     /// Internal field `index` of an object, if it is a small integer of at
@@ -589,6 +632,24 @@ impl<'q> Quick<'q> {
         unsafe { layout::field(self.value(layout::RECEIVER), index) }
     }
 
+    /// Whether the receiver is a node of the current document. The first
+    /// argument has to be checked by those who use it.
+    #[inline(never)]
+    fn is_known(&self) -> bool {
+        let word = Word(self.value(layout::RECEIVER), PhantomData);
+        // SAFETY: the receiver is a live value, and an object from a template
+        // has at least one field.
+        let node = unsafe {
+            if !layout::is_api_object(word.0) {
+                return false;
+            }
+            NodeId::from_index(layout::field(word.0, 0) as usize)
+        };
+        let state = self.shared.state.try_borrow();
+        node.zip(state.ok())
+            .is_some_and(|(n, s)| s.wrappers.get(n).is_some_and(|w| w.word(self) == word))
+    }
+
     /// The receiver's node, see `bindings::this`.
     #[inline(always)]
     pub fn node(&self) -> Option<NodeId> {
@@ -690,7 +751,10 @@ where
             let isolate = *values.add(layout::ISOLATE);
             &**((isolate + layout::ISOLATE_DATA) as *const *const Shared)
         };
-        if only::<Q>()(Quick { values, shared }).is_none() {
+        let q = Quick { values, shared };
+        // With several documents, the node may be that of another one.
+        let known = !shared.multi.get() || q.is_known();
+        if !known || only::<Q>()(q).is_none() {
             // Kept out of this function, whose own frame would be larger.
             let full = std::hint::black_box(only::<F>().map_fn_to());
             // SAFETY: the same call, passed on.
@@ -786,7 +850,7 @@ mod tests {
             Box::new(crate::ConsoleHost),
             document,
             "about:blank",
-            Arc::default(),
+            Rc::default(),
             None,
             Default::default(),
         );

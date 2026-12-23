@@ -52,6 +52,8 @@ pub(crate) enum Mail {
     Report(u32, Report),
     /// To a worker.
     Order(Order),
+    /// To the page: there is something for one of its frames.
+    Frame,
 }
 
 #[derive(Default)]
@@ -516,7 +518,7 @@ type Buffers<'s> = Vec<v8::Local<'s, v8::ArrayBuffer>>;
 
 /// Serialises a value that `prelude_work.js` has made, which consists of plain
 /// data only. The buffers are not in the bytes.
-fn write(scope: &v8::PinScope, value: v8::Local<v8::Value>, buffers: &Buffers) -> Option<Vec<u8>> {
+pub(crate) fn write(scope: &v8::PinScope, value: v8::Local<v8::Value>, buffers: &Buffers) -> Option<Vec<u8>> {
     use v8::ValueSerializerHelper;
     let serializer = v8::ValueSerializer::new(scope, Box::new(Refuse));
     serializer.write_header();
@@ -530,7 +532,7 @@ fn write(scope: &v8::PinScope, value: v8::Local<v8::Value>, buffers: &Buffers) -
 }
 
 /// Undoes [`write`]. The bytes never come from outside the process.
-fn read<'s>(
+pub(crate) fn read<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: &[u8],
     stores: Vec<MovedStore>,
@@ -591,6 +593,22 @@ pub(crate) fn send(
     buffers: v8::Local<v8::Value>,
     ports: v8::Local<v8::Value>,
 ) -> Option<()> {
+    let packet = pack(scope, value, buffers, ports)?;
+    let shared = ffi::shared(scope);
+    match shared.ports.borrow().open.get(&port) {
+        Some(end) => end.send(packet),
+        None => discard(vec![packet]),
+    }
+    Some(())
+}
+
+/// Serialises a message and takes what is transferred with it.
+pub(crate) fn pack(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+    buffers: v8::Local<v8::Value>,
+    ports: v8::Local<v8::Value>,
+) -> Option<Packet> {
     let shared = ffi::shared(scope);
     let buffers = buffers_in(scope, buffers)?;
     let mut ids = Vec::new();
@@ -625,11 +643,33 @@ pub(crate) fn send(
             packet.ports.push(end);
         }
     }
-    match table.open.get(&port) {
-        Some(end) => end.send(packet),
-        None => discard(vec![packet]),
-    }
-    Some(())
+    Some(packet)
+}
+
+/// Undoes [`pack`], in the runtime that receives it: the value and the numbers
+/// of the ports.
+pub(crate) fn unpack<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    mut packet: Packet,
+) -> Option<(v8::Local<'s, v8::Value>, v8::Local<'s, v8::Value>)> {
+    let ports = take_ports(scope, &mut packet);
+    let buffers = std::mem::take(&mut packet.buffers);
+    Some((read(scope, &packet.data, buffers)?, ports))
+}
+
+fn take_ports<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    packet: &mut Packet,
+) -> v8::Local<'s, v8::Value> {
+    let shared = ffi::shared(scope);
+    let ports: Vec<v8::Local<v8::Value>> = std::mem::take(&mut packet.ports)
+        .into_iter()
+        .map(|end| {
+            let id = shared.ports.borrow_mut().adopt(end);
+            v8::Integer::new_from_unsigned(scope, id).into()
+        })
+        .collect();
+    v8::Array::new_with_elements(scope, &ports).into()
 }
 
 /// What happens at the hook `receive` of the prelude.
@@ -641,6 +681,10 @@ pub(crate) enum Event {
     Broadcast = 3,
     WorkerError = 4,
     WorkerEnded = 5,
+    /// From another window: it has to be asked for with `native.posted`.
+    Window = 6,
+    /// Back to an entry of the session history.
+    History = 7,
 }
 
 /// Calls the hook `receive`; returns whether it answered `true`.
@@ -678,14 +722,7 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, id: u32) {
             return;
         }
     };
-    let ports: Vec<v8::Local<v8::Value>> = std::mem::take(&mut packet.ports)
-        .into_iter()
-        .map(|end| {
-            let id = shared.ports.borrow_mut().adopt(end);
-            v8::Integer::new_from_unsigned(scope, id).into()
-        })
-        .collect();
-    let ports = v8::Array::new_with_elements(scope, &ports).into();
+    let ports = take_ports(scope, &mut packet);
     let buffers = std::mem::take(&mut packet.buffers);
     hand_over(scope, Event::Message, id, &packet.data, buffers, ports);
 }
@@ -726,19 +763,28 @@ pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
     let ports = &mut *shared.ports.borrow_mut();
     if ports.group.is_none() {
         let given = shared.host.borrow_mut().broadcast_group();
-        ports.group = Some(given.unwrap_or_default());
-        shared.mail.set_waker(shared.host.borrow_mut().waker());
+        // Frames of the page hear each other in any case.
+        let page = || {
+            let main = shared.place.main()?;
+            let group = &mut main.ports.borrow_mut().group;
+            Some(group.get_or_insert_default().clone())
+        };
+        ports.group = Some(given.or_else(page).unwrap_or_default());
+        crate::frames::set_waker(shared);
     }
     let group = ports.group.as_ref()?;
     if lock(&group.0).len() >= MAX_PORTS {
         return None;
     }
     ports.last += 1;
-    let url = url::Url::parse(&shared.state.borrow().url).ok();
-    // Opaque origins are equal to none, not even to themselves in other pages.
-    let origin = match url.map(|u| u.origin()) {
-        Some(origin) if origin.is_tuple() => origin.ascii_serialization(),
-        _ => format!("opaque {:p}", Arc::as_ptr(&ports.family)),
+    // Those of the page's workers follow its origin. Opaque ones are equal to
+    // none, not even to themselves in other pages.
+    let origin = shared.origin();
+    let of_page = |main: std::rc::Rc<crate::state::Shared>| main.origin() == origin;
+    let origin = if origin.text() == "null" && shared.place.main().is_none_or(of_page) {
+        format!("opaque {:p}", Arc::as_ptr(&ports.family))
+    } else {
+        origin.key().to_owned()
     };
     group.join(origin, name, &shared.mail, ports.last);
     Some(ports.last)

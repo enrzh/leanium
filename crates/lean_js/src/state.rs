@@ -14,6 +14,7 @@ use crate::canvas::Canvases;
 use crate::collections::Collections;
 use crate::event_loop::Queues;
 use crate::fastmap::FastSet;
+use crate::frames::Place;
 use crate::ffi::{self, Slot};
 use crate::host::JsHost;
 use crate::html::Interfaces;
@@ -39,7 +40,8 @@ pub(crate) struct Shared {
     pub state: RefCell<State>,
     pub queues: RefCell<Queues>,
     pub host: RefCell<Box<dyn JsHost>>,
-    pub templates: OnceCell<Templates>,
+    /// Shared with the frames of the page.
+    pub templates: OnceCell<Rc<Templates>>,
     /// `HTMLDivElement` and its siblings, made on first use.
     pub interfaces: RefCell<Interfaces>,
     pub modules: RefCell<ModuleMap>,
@@ -51,19 +53,19 @@ pub(crate) struct Shared {
     pub sockets: RefCell<Sockets>,
     /// Set in the runtime of a worker.
     pub inside: Option<Rc<Inside>>,
-    pub interrupt: OnceCell<v8::IsolateHandle>,
-    /// Set to the original heap limit when the limit was hit.
-    pub out_of_memory: Cell<Option<usize>>,
-    /// Set by the allocator when an array buffer is refused. V8 then collects
-    /// garbage as if the heap were full and reports that it is.
-    pub buffer_refused: Arc<AtomicBool>,
-    /// The heap limit to restore after such a false alarm.
-    pub limit_raised: Cell<Option<usize>>,
+    /// The heap is that of the page and all its frames.
+    pub heap: Rc<Heap>,
+    /// The context of the document. A frame has none until script needs it.
+    pub context: RefCell<Option<v8::Global<v8::Context>>>,
+    /// Whether the page has frames with script, see `frames.rs`.
+    pub multi: Cell<bool>,
+    /// What the document is in the tree of frames.
+    pub place: Place,
     /// `now()` when the document was loaded.
     pub time_origin: Cell<f64>,
     /// How far the runtime's clock is ahead of the host's, because the
     /// embedder skipped the time until a timer.
-    pub skipped: Cell<f64>,
+    pub skipped: Rc<Cell<f64>>,
     /// Whether the isolate was made from a snapshot, so that contexts come
     /// from it too and the templates are the ones it holds.
     pub from_snapshot: Cell<bool>,
@@ -83,10 +85,27 @@ pub(crate) struct Shared {
     pub limits: JsLimits,
 }
 
+/// What the heap limit of an isolate needs to know.
+#[derive(Default)]
+pub(crate) struct Heap {
+    pub interrupt: OnceCell<v8::IsolateHandle>,
+    /// Set to the original heap limit when the limit was hit.
+    pub out_of_memory: Cell<Option<usize>>,
+    /// Set by the allocator when an array buffer is refused. V8 then collects
+    /// garbage as if the heap were full and reports that it is.
+    pub buffer_refused: Arc<AtomicBool>,
+    /// The heap limit to restore after such a false alarm.
+    pub limit_raised: Cell<Option<usize>>,
+}
+
 impl Shared {
     /// Milliseconds on the clock that all of the page's times come from.
     pub fn now(&self) -> f64 {
-        self.host.borrow_mut().now() + self.skipped.get()
+        let now = match self.place.main() {
+            Some(main) => main.host.borrow_mut().now(),
+            None => self.host.borrow_mut().now(),
+        };
+        now + self.skipped.get()
     }
 
     /// Whether this is a worker that has to end.
@@ -96,7 +115,10 @@ impl Shared {
 
     /// The same as Unix time, if the host says how they relate.
     pub fn unix_time(&self) -> Option<f64> {
-        let origin = self.host.borrow_mut().unix_time_origin()?;
+        let origin = match self.place.main() {
+            Some(main) => main.host.borrow_mut().unix_time_origin()?,
+            None => self.host.borrow_mut().unix_time_origin()?,
+        };
         Some(origin + self.now())
     }
 }
@@ -135,6 +157,9 @@ pub(crate) struct State {
     pub kept: HashSet<NodeId>,
     /// What the embedder's parser may still refer to, while it is not done.
     pub parsing: Option<Box<Parsing>>,
+    /// What `about:` documents resolve references against: the base URL of
+    /// their creator.
+    pub inherited_base: Option<String>,
     /// The document base URL and the tree version it was computed for.
     pub base: Option<(u64, url::Url)>,
     pub strings: StringCaches,
@@ -209,6 +234,8 @@ pub(crate) struct Hooks {
     /// `(name)`: the value of a global that is made on first use, see
     /// `html::provide`.
     pub provide: Option<v8::Global<v8::Function>>,
+    /// `()`: what documents of one origin share, see `prelude_frames.js`.
+    pub kin: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -242,6 +269,7 @@ impl Hooks {
             draw: function(16),
             timing: function(17),
             provide: function(18),
+            kin: function(19),
         }
     }
 }
@@ -272,6 +300,7 @@ impl State {
             pinned: HashSet::new(),
             kept: HashSet::new(),
             parsing: None,
+            inherited_base: None,
             base: None,
             strings: StringCaches::new(),
             collections: Collections::default(),
@@ -349,7 +378,12 @@ impl State {
                 return Some(url.clone());
             }
         }
-        let own = url::Url::parse(&self.url).ok()?;
+        let mut own = url::Url::parse(&self.url).ok()?;
+        if own.scheme() == "about" {
+            if let Some(base) = &self.inherited_base {
+                own = url::Url::parse(base).ok()?;
+            }
+        }
         let doc = &self.doc;
         let base = doc
             .descendants(doc.root())

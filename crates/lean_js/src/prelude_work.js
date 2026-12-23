@@ -221,6 +221,14 @@
       for (const port of ports) internals.takePipe(port);
       for (const gone of ids) remote.delete(gone);
     };
+    // To the window of another frame, see `targetOf`.
+    const postTo = (id, data, transfer, target) => {
+      const { plain, buffers, ports } = pack(data, transfer);
+      const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
+      native.post(id, plain, buffers, ids, target);
+      for (const port of ports) internals.takePipe(port);
+      for (const gone of ids) remote.delete(gone);
+    };
     // Gives a pipe a native port, and its other end too. What waits moves along.
     const goRemote = (pipe) => {
       if (pipe.id !== 0) return pipe.id;
@@ -357,7 +365,7 @@
           const type = `${options?.type ?? 'classic'}`;
           if (type !== 'classic' && type !== 'module') throw new TypeError(`'${type}' is not a type of worker`);
           const [, protocol, , , , , , , , , origin] = native.url(to);
-          if (protocol !== 'data:' && origin !== parts.origin) {
+          if (protocol !== 'data:' && (origin === 'null' || origin !== ownOrigin)) {
             throw new DOMException(`the script at '${to}' has another origin`, 'SecurityError');
           }
           super();
@@ -415,17 +423,19 @@
       return SharedWorker;
     };
 
+    // New ports for native ones that have arrived.
+    const portsOf = (ids) => ids.map((n) => {
+      const end = newPipe(null, n);
+      remote.set(n, end);
+      return new MessagePort(only, end);
+    });
     // Something came from another thread or page, see `messages::Event`.
     const receive = (event, id, ...args) => {
       const pipe = remote.get(id);
       switch (event) {
         case 0: {
           if (pipe === undefined) return;
-          const ports = args[1].map((n) => {
-            const end = newPipe(null, n);
-            remote.set(n, end);
-            return new MessagePort(only, end);
-          });
+          const ports = portsOf(args[1]);
           const message = { data: unpack(args[0], ports), ports };
           // It may have been transferred within the runtime meanwhile.
           if (pipe.started) fireMessage(pipe.target, message);
@@ -441,7 +451,7 @@
           return;
         case 3: {
           const channel = channels.get(id);
-          if (channel) fireMessage(channel, { data: unpack(args[0], []), ports: [] }, { origin: parts.origin });
+          if (channel) fireMessage(channel, { data: unpack(args[0], []), ports: [] }, { origin: ownOrigin });
           return;
         }
         case 4: {
@@ -449,6 +459,15 @@
           const [message, filename, lineno, colno] = args;
           return worker !== undefined && !dispatch(worker, new (the('ErrorEvent'))('error', { cancelable: true, message, filename, lineno, colno }), true);
         }
+        case 6: {
+          const posted = native.posted();
+          if (posted === undefined) return;
+          const [value, ids, origin, source] = posted;
+          const ports = portsOf(ids);
+          fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: viewOf(source) });
+          return;
+        }
+        case 7: return restored(args[0] === null ? null : unpack(args[0], []), args[1]);
         default: {
           const worker = workers.get(id);
           if (worker) internals.endWorker(worker);
@@ -529,7 +548,7 @@
     };
     return {
       structuredClone, MessagePort, MessageChannel, makeBroadcastChannel, makeWorker, makeSharedWorker,
-      clone, transferOf, fireMessage, receive, enterWorker,
+      clone, pack, postTo, transferOf, fireMessage, receive, enterWorker,
     };
   };
   let workParts;

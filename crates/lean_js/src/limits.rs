@@ -44,6 +44,8 @@ pub struct JsLimits {
     pub canvas_total_pixels: usize,
     /// Lines and curves in one path of a canvas.
     pub canvas_path: usize,
+    /// Frames at a time, at all levels together.
+    pub frames: usize,
 }
 
 impl Default for JsLimits {
@@ -65,6 +67,7 @@ impl Default for JsLimits {
             canvas_pixels: 1 << 26,
             canvas_total_pixels: 1 << 27,
             canvas_path: 1 << 20,
+            frames: 500,
         }
     }
 }

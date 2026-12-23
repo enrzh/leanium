@@ -375,6 +375,7 @@ fn decorate_hook<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::F
 pub(crate) fn record_references() {
     crate::snapshot::record_lazy(lazy_interface);
     crate::snapshot::record_lazy(provided);
+    crate::snapshot::record_lazy(crate::frames::window_of);
 }
 
 /// Defines the interfaces on `window` as properties that resolve on first use.
@@ -404,10 +405,13 @@ fn lazy_interface(
     let Some(row) = args.data().uint32_value(scope) else {
         return;
     };
-    let decorate = decorate_hook(scope);
-    if let Some(function) = constructor(scope, row as usize, decorate) {
-        rv.set(function.into());
-    }
+    // V8 stays in the context of the script that reads the property.
+    crate::frames::at_home_of(scope, args.holder(), |scope| {
+        let decorate = decorate_hook(scope);
+        if let Some(function) = constructor(scope, row as usize, decorate) {
+            rv.set(function.into());
+        }
+    });
 }
 
 /// `(name, visible)`: defines a global whose value the prelude makes when a
@@ -436,16 +440,18 @@ pub(crate) fn provide(scope: Scope, args: Args, _rv: Ret) {
 fn provided(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
-    _args: v8::PropertyCallbackArguments,
+    args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let provide = {
-        let state = ffi::shared(scope).state.borrow();
-        let hook = state.hooks.provide.as_ref();
-        hook.map(|f| v8::Local::new(scope, f))
-    };
-    let this = v8::undefined(scope).into();
-    if let Some(value) = provide.and_then(|f| f.call(scope, this, &[name.into()])) {
-        rv.set(value);
-    }
+    crate::frames::at_home_of(scope, args.holder(), |scope| {
+        let provide = {
+            let state = ffi::shared(scope).state.borrow();
+            let hook = state.hooks.provide.as_ref();
+            hook.map(|f| v8::Local::new(scope, f))
+        };
+        let this = v8::undefined(scope).into();
+        if let Some(value) = provide.and_then(|f| f.call(scope, this, &[name.into()])) {
+            rv.set(value);
+        }
+    });
 }

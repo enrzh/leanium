@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
@@ -22,6 +23,7 @@ use crate::bindings::Templates;
 use crate::error::{JsError, JsErrorKind};
 use crate::ffi;
 use crate::platform::{self, JsMode};
+use crate::state::Heap;
 
 thread_local! {
     static RECORDING: RefCell<Option<Vec<v8::ExternalReference>>> = const { RefCell::new(None) };
@@ -223,7 +225,10 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
         Box::new(crate::ConsoleHost),
         lean_dom::Document::new(),
         "about:blank",
-        refused,
+        Rc::new(Heap {
+            buffer_refused: refused,
+            ..Heap::default()
+        }),
         None,
         Default::default(),
     );
@@ -233,7 +238,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
         shared.roots.set(ffi::Roots::new(scope));
         let templates = Templates::new(scope);
         templates.store(scope);
-        let _ = shared.templates.set(templates);
+        let _ = shared.templates.set(Rc::new(templates));
         let context = runtime::new_context(scope)?;
         let local = v8::Local::new(scope, &context);
         {
@@ -274,6 +279,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
                 &hooks.draw,
                 &hooks.timing,
                 &hooks.provide,
+                &hooks.kin,
             ]
             .iter()
             .map(|h| match h {

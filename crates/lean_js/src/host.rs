@@ -8,6 +8,7 @@ use lean_dom::{Document, NodeId};
 use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
+use crate::frames::{FrameId, FrameInit};
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
@@ -226,6 +227,34 @@ pub struct ContentCheck<'a> {
     /// Whether the parser made the element, which `'strict-dynamic'` does not
     /// trust. `document.write` counts as the parser.
     pub parser_inserted: bool,
+}
+
+/// How a navigation shows in the session history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationKind {
+    /// A new entry.
+    Push,
+    /// It takes the place of the current one.
+    Replace,
+    /// The current document is loaded again.
+    Reload,
+}
+
+/// A navigation that script asks for, see [`JsHost::navigate`].
+#[derive(Clone, Copy, Debug)]
+pub struct NavigationRequest<'a> {
+    /// The absolute URL.
+    pub url: &'a str,
+    /// What happens to the history.
+    pub kind: NavigationKind,
+    /// The frame whose script it is, which may be another one than that which
+    /// navigates.
+    pub initiator: FrameId,
+    /// Its URL, for the referrer and the origin of the request.
+    pub initiator_url: &'a str,
+    /// Whether it is only allowed right after an action of the user in that
+    /// frame (`allow-top-navigation-by-user-activation`).
+    pub needs_activation: bool,
 }
 
 /// The document as a host sees it when script asks about style or layout.
@@ -830,6 +859,66 @@ pub trait JsHost {
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
         let _ = (text, font);
         None
+    }
+
+    /// Script asks for the window or the document of an `<iframe>` that has no
+    /// frame yet, such as one it has just inserted. A host that loads frames
+    /// returns an empty document for it, which takes the place of the one that
+    /// is being loaded until
+    /// [`navigate_frame`](crate::JsRuntime::navigate_frame) replaces it. Its
+    /// [`FrameId`](crate::FrameId) is that of
+    /// [`JsRuntime::frame_of`](crate::JsRuntime::frame_of) afterwards. With
+    /// `None`, script sees `null`.
+    fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
+        let _ = (view, element);
+        None
+    }
+
+    /// Script navigates the document this host belongs to: `location.href = …`,
+    /// `reload()`, or the same from another window that may do so. Not asked
+    /// for a change of the fragment only, nor for `javascript:` URLs. Returns
+    /// whether it will happen; script goes on in any case, so the host does it
+    /// when the task is over.
+    fn navigate(&mut self, request: &NavigationRequest) -> bool {
+        let _ = request;
+        false
+    }
+
+    /// `history.go(delta)` and its siblings; not called with 0. Returns whether
+    /// there is a session history. If the entry has the same document, the host
+    /// calls [`JsRuntime::restore_history`](crate::JsRuntime::restore_history).
+    fn history_go(&mut self, delta: i32) -> bool {
+        let _ = delta;
+        false
+    }
+
+    /// `history.pushState` and `replaceState`, or a new fragment: there is a
+    /// new entry with this URL and state, or the current one gets them. The
+    /// state is opaque and only good for this runtime's version.
+    fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
+        let _ = (url, replace, state);
+    }
+
+    /// `history.length`. With `None`, the runtime counts for itself.
+    fn history_length(&mut self) -> Option<u32> {
+        None
+    }
+
+    /// `window.open(url, name, features)` for a window that is no frame of this
+    /// page. `url` is absolute, or empty for `about:blank`. Script gets no
+    /// access to the new window. Returns whether it is opened; not called where
+    /// a sandbox forbids it.
+    fn open_window(&mut self, url: &str, name: &str, features: &str) -> bool {
+        let _ = (url, name, features);
+        false
+    }
+
+    /// Script submits a form, or a `submit` event that script caused was not
+    /// canceled. `submitter` is the button. Returns whether the host does it;
+    /// not called where a sandbox forbids it.
+    fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        let _ = (view, form, submitter);
+        false
     }
 
     /// Milliseconds on a monotonic clock. All times of the page derive from it:

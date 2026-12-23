@@ -176,8 +176,8 @@
       string(p, 'name width height allow loading srcdoc referrerPolicy');
       bool(p, 'allowFullscreen');
       tokenProperty(p, 'sandbox', 'sandbox');
-      // Frames are not loaded.
-      define(p, { get contentWindow() { return null; }, get contentDocument() { return null; } });
+      // `contentWindow` is a property of each element, see `frames::window_of`.
+      define(p, { get contentDocument() { return native.frameDocument(this); } });
     },
     HTMLEmbedElement(p) { links(p, 'src'); string(p, 'type width height'); },
     HTMLObjectElement(p) { links(p, 'data'); string(p, 'type name width height'); },
@@ -257,10 +257,11 @@
           return asList('HTMLFormControlsCollection', all);
         },
         get length() { return this.elements.length; },
-        submit() { native.log(3, 'form submission is not supported yet'); },
+        submit() { if (!native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
           const event = new (the('SubmitEvent'))('submit', { bubbles: true, cancelable: true, submitter });
-          if (dispatch(this, event, true)) this.submit();
+          // A host may have put its own `submit` in the place of this one.
+          if (dispatch(this, event, true) && !native.submitForm(this, submitter)) this.submit();
         },
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true) || formNames.length === 0) return;

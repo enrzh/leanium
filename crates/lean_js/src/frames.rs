@@ -1,0 +1,1482 @@
+//! The documents of a page's `<iframe>`s, each with a context of its own in
+//! the page's isolate.
+//!
+//! Script of one origin reaches the documents of all frames with the same
+//! origin at once, so they have to share a heap. A frame is a [`Shared`] like
+//! that of the page: its document, its wrapper table, its queues. Which of them
+//! a native function works on is a question of the context it belongs to and of
+//! the objects it is given:
+//!
+//! - Every context carries the number of its frame, or [`DEAD`] once its
+//!   document is gone. That is the frame that acts ("here").
+//! - A node belongs to the frame whose wrapper table has it. A function called
+//!   on a node works on the state of that frame, in its context ([`routed`]).
+//!
+//! What keeps origins apart, from the outside in:
+//!
+//! - Script gets a window of another frame only as a proxy of the prelude
+//!   (`prelude_frames.js`), made in its own context. The proxy asks
+//!   `native.peer` on each access, which hands out a global object only within
+//!   an origin. For others, the proxy knows a short list of names, and what
+//!   crosses the border natively is numbers and text.
+//! - `routed` refuses an object that belongs to a frame of another origin.
+//! - The contexts have security tokens, so V8 itself refuses access to the
+//!   global object of another origin, should one ever leak.
+//!
+//! A frame costs its document and some tables until script needs its context,
+//! see [`realise`].
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use lean_dom::{atoms, Document, NodeId};
+
+use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
+use crate::error::{JsError, JsErrorKind};
+use crate::event_loop;
+use crate::ffi;
+use crate::host::{JsHost, LogLevel, NavigationKind, NavigationRequest};
+use crate::messages::{self, Mail, Packet, Waker};
+use crate::runtime::JsConfig;
+use crate::state::{Heap, Shared};
+use crate::strings::{js_name, js_str, to_text};
+
+/// Where a context keeps the number of its frame. 0 is V8's.
+const FRAME_DATA: i32 = 1;
+/// The number of a context whose document is gone.
+const DEAD: i32 = -1;
+
+/// Names a frame of a [`JsRuntime`](crate::JsRuntime). Numbers are not used
+/// again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FrameId(pub(crate) u32);
+
+impl FrameId {
+    /// The document the runtime was made for.
+    pub const MAIN: FrameId = FrameId(0);
+}
+
+/// Whose origin the document of a frame has. Those of `about:`, `data:` and
+/// other URLs without a server are opaque: equal to no other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameOrigin {
+    /// That of its URL.
+    #[default]
+    Url,
+    /// That of the parent: for `about:blank`, `srcdoc` and `blob:` documents.
+    Parent,
+    /// A new opaque one.
+    Opaque,
+}
+
+/// What a sandboxed document may do; the names are those of the `sandbox`
+/// attribute.
+///
+/// The runtime itself acts on [`scripts`](Sandbox::scripts),
+/// [`same_origin`](Sandbox::same_origin), [`forms`](Sandbox::forms),
+/// [`popups`](Sandbox::popups) and the two about top navigation. The embedder
+/// sees to the others, and to all of them for what the user does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sandbox {
+    /// `allow-scripts`
+    pub scripts: bool,
+    /// `allow-same-origin`: without it, the origin is opaque.
+    pub same_origin: bool,
+    /// `allow-forms`
+    pub forms: bool,
+    /// `allow-popups`
+    pub popups: bool,
+    /// `allow-popups-to-escape-sandbox`
+    pub popups_escape: bool,
+    /// `allow-modals`
+    pub modals: bool,
+    /// `allow-top-navigation`
+    pub top_navigation: bool,
+    /// `allow-top-navigation-by-user-activation`: the host decides, see
+    /// [`NavigationRequest::needs_activation`].
+    pub top_navigation_by_user: bool,
+    /// `allow-downloads`
+    pub downloads: bool,
+    /// `allow-pointer-lock`
+    pub pointer_lock: bool,
+    /// `allow-presentation`
+    pub presentation: bool,
+}
+
+impl Sandbox {
+    /// Reads the value of a `sandbox` attribute, or of the directive of a
+    /// content security policy. Nothing is allowed by an empty one.
+    pub fn parse(tokens: &str) -> Sandbox {
+        let mut s = Sandbox::default();
+        for token in tokens.split_ascii_whitespace() {
+            match token.to_ascii_lowercase().as_str() {
+                "allow-scripts" => s.scripts = true,
+                "allow-same-origin" => s.same_origin = true,
+                "allow-forms" => s.forms = true,
+                "allow-popups" => s.popups = true,
+                "allow-popups-to-escape-sandbox" => s.popups_escape = true,
+                "allow-modals" => s.modals = true,
+                "allow-top-navigation" => s.top_navigation = true,
+                "allow-top-navigation-by-user-activation" => s.top_navigation_by_user = true,
+                "allow-downloads" => s.downloads = true,
+                "allow-pointer-lock" => s.pointer_lock = true,
+                "allow-presentation" => s.presentation = true,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// What both allow.
+    pub fn and(self, o: Sandbox) -> Sandbox {
+        Sandbox {
+            scripts: self.scripts && o.scripts,
+            same_origin: self.same_origin && o.same_origin,
+            forms: self.forms && o.forms,
+            popups: self.popups && o.popups,
+            popups_escape: self.popups_escape && o.popups_escape,
+            modals: self.modals && o.modals,
+            top_navigation: self.top_navigation && o.top_navigation,
+            top_navigation_by_user: self.top_navigation_by_user && o.top_navigation_by_user,
+            downloads: self.downloads && o.downloads,
+            pointer_lock: self.pointer_lock && o.pointer_lock,
+            presentation: self.presentation && o.presentation,
+        }
+    }
+}
+
+/// A document for a frame, see [`JsRuntime::create_frame`](crate::JsRuntime::create_frame).
+pub struct FrameInit {
+    /// The document, which may still be empty: see
+    /// [`JsRuntime::begin_parsing`](crate::JsRuntime::begin_parsing).
+    pub document: Document,
+    /// Its URL.
+    pub url: String,
+    /// What references in it are resolved against if the URL is an `about:`
+    /// one. `None` takes the base URL of the parent.
+    pub base_url: Option<String>,
+    /// Whose origin it has.
+    pub origin: FrameOrigin,
+    /// The restrictions of the `sandbox` attribute; those of the parent apply
+    /// in any case.
+    pub sandbox: Option<Sandbox>,
+    /// `window.name`. `None` takes the `name` attribute of the element, or
+    /// when navigating leaves the name.
+    pub name: Option<String>,
+    /// `innerWidth` and `innerHeight`; by default 300 by 150.
+    pub viewport: Option<(u32, u32)>,
+    /// Answers for this document. Its clock is not asked: all frames follow
+    /// that of the page.
+    pub host: Box<dyn JsHost>,
+}
+
+impl FrameInit {
+    /// A frame with a document and nothing special.
+    pub fn new(host: Box<dyn JsHost>, document: Document, url: &str) -> FrameInit {
+        // A `blob:` URL tells whose it is.
+        let own = url.starts_with("about:");
+        FrameInit {
+            document,
+            url: url.to_owned(),
+            base_url: None,
+            origin: if own {
+                FrameOrigin::Parent
+            } else {
+                FrameOrigin::Url
+            },
+            sandbox: None,
+            name: None,
+            viewport: None,
+            host,
+        }
+    }
+}
+
+/// An origin. Opaque ones have a number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    key: String,
+    opaque: bool,
+}
+
+impl Origin {
+    fn new_opaque() -> Origin {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        // No tuple origin looks like this.
+        Origin {
+            key: format!("opaque {}", LAST.fetch_add(1, Ordering::Relaxed)),
+            opaque: true,
+        }
+    }
+
+    fn of(url: &str) -> Origin {
+        match url::Url::parse(url).map(|u| u.origin()) {
+            Ok(origin) if origin.is_tuple() => Origin {
+                key: origin.ascii_serialization(),
+                opaque: false,
+            },
+            _ => Origin::new_opaque(),
+        }
+    }
+
+    /// As script sees it.
+    pub fn text(&self) -> &str {
+        if self.opaque {
+            "null"
+        } else {
+            &self.key
+        }
+    }
+
+    /// Differs for all that are not equal.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+/// What a document is in the tree of frames.
+#[derive(Default)]
+pub(crate) struct Place {
+    pub id: u32,
+    pub parent: u32,
+    /// The `<iframe>`, in the document of the parent.
+    pub element: Option<NodeId>,
+    pub name: RefCell<String>,
+    pub sandbox: Cell<Option<Sandbox>>,
+    origin: RefCell<Option<Origin>>,
+    /// Not set while a snapshot is made.
+    pub frames: OnceCell<Rc<Frames>>,
+    /// Stands for all documents that are gone.
+    dead: bool,
+    /// Messages of other windows, for the tasks that deliver them.
+    posted: RefCell<std::collections::VecDeque<Posted>>,
+}
+
+struct Posted {
+    packet: Packet,
+    origin: String,
+    source: u32,
+}
+
+impl Place {
+    pub fn is_main(&self) -> bool {
+        self.id == 0 && !self.dead
+    }
+
+    /// The page, if this is not it.
+    pub fn main(&self) -> Option<Rc<Shared>> {
+        if self.id == 0 && !self.dead {
+            return None;
+        }
+        self.frames.get()?.get(0)
+    }
+
+    pub fn allows_scripts(&self) -> bool {
+        self.sandbox.get().is_none_or(|s| s.scripts)
+    }
+
+    /// For a new document.
+    pub fn renew(&self) {
+        *self.origin.borrow_mut() = None;
+        self.posted.borrow_mut().clear();
+    }
+}
+
+impl Shared {
+    pub fn origin(&self) -> Origin {
+        let origin = &mut *self.place.origin.borrow_mut();
+        origin
+            .get_or_insert_with(|| Origin::of(&self.state.borrow().url))
+            .clone()
+    }
+
+    fn same_origin(&self, other: &Shared) -> bool {
+        std::ptr::eq(self, other) || self.origin() == other.origin()
+    }
+
+    fn is_realised(&self) -> bool {
+        self.context.borrow().is_some()
+    }
+}
+
+/// All frames of a page. Holds each one, and each one holds it; `clear` ends
+/// that.
+#[derive(Default)]
+pub(crate) struct Frames {
+    all: RefCell<BTreeMap<u32, Rc<Shared>>>,
+    last: Cell<u32>,
+    /// The frame that ran a task last, so that each has its turn.
+    turn: Cell<u32>,
+    dead: RefCell<Option<Rc<Shared>>>,
+    config: JsConfig,
+}
+
+impl Frames {
+    /// Starts the tree with the page.
+    pub fn plant(main: &Rc<Shared>, config: &JsConfig) {
+        let frames = Rc::new(Frames {
+            all: RefCell::new(BTreeMap::from([(0, main.clone())])),
+            last: Cell::new(0),
+            turn: Cell::new(0),
+            dead: RefCell::default(),
+            config: config.clone(),
+        });
+        let _ = main.place.frames.set(frames);
+    }
+
+    pub fn get(&self, id: u32) -> Option<Rc<Shared>> {
+        self.all.borrow().get(&id).cloned()
+    }
+
+    /// All frames, or those with a context.
+    pub fn list(&self, realised: bool) -> Vec<Rc<Shared>> {
+        let all = self.all.borrow();
+        let wanted = all.values().filter(|s| !realised || s.is_realised());
+        wanted.cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.all.borrow().len()
+    }
+
+    pub fn remove(&self, id: u32) {
+        self.all.borrow_mut().remove(&id);
+    }
+
+    pub fn clear(&self) -> Vec<Rc<Shared>> {
+        *self.dead.borrow_mut() = None;
+        std::mem::take(&mut *self.all.borrow_mut())
+            .into_values()
+            .collect()
+    }
+
+    /// The ids of a frame and all below it, parents first.
+    pub fn below(&self, id: u32) -> Vec<u32> {
+        let all = self.all.borrow();
+        let mut found = vec![id];
+        // A child has a higher number than its parent.
+        for (id, shared) in all.range(id + 1..) {
+            if found.contains(&shared.place.parent) {
+                found.push(*id);
+            }
+        }
+        found
+    }
+
+    /// The frame of an element of `parent`.
+    pub fn of(&self, parent: u32, element: NodeId) -> Option<Rc<Shared>> {
+        let all = self.all.borrow();
+        let mut below = all.range(1..).map(|(_, s)| s);
+        below
+            .find(|s| s.place.parent == parent && s.place.element == Some(element))
+            .cloned()
+    }
+
+    /// The frames in a document, in the order of their elements.
+    fn children(&self, parent: &Shared) -> Vec<Rc<Shared>> {
+        let id = parent.place.id;
+        let mut found: Vec<Rc<Shared>> = {
+            let all = self.all.borrow();
+            let below = all.range(id + 1..).map(|(_, s)| s);
+            below.filter(|s| s.place.parent == id).cloned().collect()
+        };
+        if found.is_empty() {
+            return found;
+        }
+        let state = parent.state.borrow();
+        let doc = &state.doc;
+        let mut ordered = Vec::new();
+        for n in doc.descendants(doc.root()) {
+            if let Some(i) = found.iter().position(|s| s.place.element == Some(n)) {
+                ordered.push(found.swap_remove(i));
+                if found.is_empty() {
+                    break;
+                }
+            }
+        }
+        ordered
+    }
+
+    fn dead(self: &Rc<Self>) -> Rc<Shared> {
+        if let Some(made) = self.dead.borrow().as_ref() {
+            return made.clone();
+        }
+        let made = {
+            let place = Place {
+                id: 0,
+                dead: true,
+                ..Place::default()
+            };
+            let main = self.get(0);
+            let shared = self.shared(
+                Box::new(Nobody),
+                Document::new(),
+                "about:blank",
+                place,
+                main.as_deref(),
+            );
+            let _ = shared.place.frames.set(self.clone());
+            shared
+        };
+        *self.dead.borrow_mut() = Some(made.clone());
+        made
+    }
+
+    fn shared(
+        &self,
+        host: Box<dyn JsHost>,
+        document: Document,
+        url: &str,
+        place: Place,
+        main: Option<&Shared>,
+    ) -> Rc<Shared> {
+        let heap = main.map_or_else(|| Rc::new(Heap::default()), |m| m.heap.clone());
+        let family = main.map(|m| m.ports.borrow().family.clone());
+        let link = (Arc::default(), family.unwrap_or_default());
+        let mut made =
+            crate::runtime::shared_parts(&self.config, host, document, url, heap, None, link);
+        if let Some(main) = main {
+            made.skipped = main.skipped.clone();
+            made.time_origin.set(main.now());
+            made.from_snapshot.set(main.from_snapshot.get());
+            made.roots.set(main.roots.get());
+            if let Some(templates) = main.templates.get() {
+                let _ = made.templates.set(templates.clone());
+            }
+        }
+        made.multi.set(true);
+        made.place = place;
+        Rc::new(made)
+    }
+
+    /// Adds a frame.
+    pub fn open(
+        self: &Rc<Self>,
+        parent: u32,
+        element: NodeId,
+        init: FrameInit,
+    ) -> Result<FrameId, JsError> {
+        let refuse = |why: &str| Err(JsError::new(JsErrorKind::Config, why.to_owned()));
+        let (Some(above), Some(main)) = (self.get(parent), self.get(0)) else {
+            return refuse("there is no such parent frame");
+        };
+        // The page itself is one of them.
+        if self.len() > above.limits.frames {
+            return refuse("the page has too many frames");
+        }
+        if self.of(parent, element).is_some() {
+            return refuse("the element has a frame already");
+        }
+        let base = {
+            let state = &mut *above.state.borrow_mut();
+            let tag = state.doc.tag(element).filter(|_| state.doc.is_alive(element));
+            let holds = [atoms::IFRAME, atoms::FRAME, atoms::OBJECT, atoms::EMBED];
+            if !tag.is_some_and(|t| holds.contains(&t)) {
+                return refuse("there is no such element");
+            }
+            state.kept.insert(element);
+            state.base_url().map(String::from)
+        };
+        let id = self.last.get() + 1;
+        self.last.set(id);
+        let name = init.name.unwrap_or_else(|| {
+            let state = above.state.borrow();
+            let name = state.doc.attr(element, atoms::NAME);
+            name.unwrap_or("").to_owned()
+        });
+        let place = Place {
+            id,
+            parent,
+            element: Some(element),
+            name: RefCell::new(name),
+            ..Place::default()
+        };
+        let shared = self.shared(init.host, init.document, &init.url, place, Some(&main));
+        let _ = shared.place.frames.set(self.clone());
+        settle_place(&above, &shared, init.origin, init.sandbox);
+        {
+            let state = &mut *shared.state.borrow_mut();
+            state.inherited_base = init.base_url.or(base);
+            state.viewport = init.viewport.unwrap_or((300, 150));
+        }
+        let activity = main.queues.borrow().activity;
+        shared.queues.borrow_mut().set_activity(activity);
+        set_waker(&shared);
+        self.all.borrow_mut().insert(id, shared);
+        Ok(FrameId(id))
+    }
+}
+
+/// The restrictions and the origin of a new document.
+pub(crate) fn settle_place(
+    above: &Shared,
+    shared: &Shared,
+    origin: FrameOrigin,
+    sandbox: Option<Sandbox>,
+) {
+    let sandbox = match (above.place.sandbox.get(), sandbox) {
+        (Some(a), Some(b)) => Some(a.and(b)),
+        (a, b) => a.or(b),
+    };
+    shared.place.sandbox.set(sandbox);
+    let origin = match origin {
+        _ if sandbox.is_some_and(|s| !s.same_origin) => Origin::new_opaque(),
+        FrameOrigin::Opaque => Origin::new_opaque(),
+        FrameOrigin::Parent => above.origin(),
+        FrameOrigin::Url => Origin::of(&shared.state.borrow().url),
+    };
+    *shared.place.origin.borrow_mut() = Some(origin);
+}
+
+/// Has the embedder woken when something arrives in the mailbox. That of a
+/// frame leaves a note in that of the page, on which the embedder waits.
+pub(crate) fn set_waker(shared: &Shared) {
+    let Some(main) = shared.place.main() else {
+        let waker = shared.host.borrow_mut().waker();
+        return shared.mail.set_waker(waker);
+    };
+    let waker = main.host.borrow_mut().waker();
+    main.mail.set_waker(waker);
+    let target = Arc::downgrade(&main.mail);
+    let wake: Waker = Arc::new(move || {
+        if let Some(mail) = target.upgrade().filter(|m| !m.has_mail()) {
+            mail.push(Mail::Frame);
+        }
+    });
+    shared.mail.set_waker(Some(wake));
+}
+
+/// The host of documents that are gone.
+struct Nobody;
+
+impl JsHost for Nobody {
+    fn log(&mut self, _: LogLevel, _: &str) {}
+}
+
+// ----- contexts -----
+
+/// Ties a new context to its frame, before anything runs in it.
+pub(crate) fn mark(
+    scope: &v8::PinScope<'_, '_, ()>,
+    context: v8::Local<v8::Context>,
+    shared: &Shared,
+) {
+    if shared.place.frames.get().is_none() {
+        return;
+    }
+    set_number(scope, context, shared.place.id as i32);
+    // Native functions look for it while the prelude sets it up.
+    *shared.context.borrow_mut() = Some(v8::Global::new(scope, context));
+    if shared.multi.get() {
+        secure(scope, context, shared);
+    }
+    if !shared.place.allows_scripts() {
+        context.set_allow_generation_from_strings(false);
+    }
+}
+
+fn set_number(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Context>, number: i32) {
+    context.set_embedder_data(FRAME_DATA, v8::Integer::new(scope, number).into());
+}
+
+fn secure(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Context>, shared: &Shared) {
+    // V8 compares tokens by identity, which is that of the text for a name.
+    context.set_security_token(js_name(scope, shared.origin().key()).into());
+}
+
+/// Cuts a context off from its frame, for good. Script that still has some of
+/// its functions may call them; those that are native then are about nothing.
+pub(crate) fn retire(scope: &v8::PinScope<'_, '_, ()>, shared: &Shared) {
+    if let Some(context) = shared.context.borrow_mut().take() {
+        let context = v8::Local::new(scope, context);
+        if shared.place.frames.get().is_some() {
+            set_number(scope, context, DEAD);
+        }
+    }
+}
+
+/// Makes the context of a document if it has none. The isolate's current state
+/// is that of the document already.
+pub(crate) fn realise(scope: &mut v8::PinScope<'_, '_, ()>, shared: &Shared) {
+    if shared.is_realised() || shared.place.dead {
+        return;
+    }
+    if let Some(main) = shared.place.main().filter(|m| !m.multi.get()) {
+        // From now on, functions have to look where they are.
+        main.multi.set(true);
+        if let Some(context) = main.context.borrow().as_ref() {
+            let context = v8::Local::new(scope, context);
+            secure(scope, context, &main);
+        }
+    }
+    let context = crate::runtime::make_context(scope).unwrap_or_else(|_| {
+        // Out of memory, or the like. In an empty context, nothing works.
+        let context = v8::Context::new(scope, v8::ContextOptions::default());
+        set_number(scope, context, DEAD);
+        v8::Global::new(scope, context)
+    });
+    *shared.context.borrow_mut() = Some(context);
+}
+
+/// Runs `f` with the state and the context of another document.
+pub(crate) fn enter<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    to: &Shared,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    let before = ffi::shared(scope);
+    ffi::set_current(scope, to);
+    realise(scope, to);
+    let context = {
+        let context = to.context.borrow();
+        context.as_ref().map(|c| v8::Local::new(scope, c))
+    };
+    let result = match context {
+        Some(context) if context != scope.get_current_context() => {
+            let scope = &mut v8::ContextScope::new(scope, context);
+            f(scope)
+        }
+        _ => f(scope),
+    };
+    ffi::set_current(scope, before);
+    result
+}
+
+/// The frame of a context.
+fn of_context(
+    scope: &v8::PinScope<'_, '_, ()>,
+    frames: &Rc<Frames>,
+    context: v8::Local<v8::Context>,
+) -> Rc<Shared> {
+    let number = context
+        .get_embedder_data(scope, FRAME_DATA)
+        .and_then(|v| v8::Local::<v8::Integer>::try_from(v).ok())
+        .map_or(DEAD.into(), |n| n.value());
+    let found = u32::try_from(number).ok().and_then(|id| frames.get(id));
+    found.unwrap_or_else(|| frames.dead())
+}
+
+/// The frames, and the one whose code is running.
+fn here(scope: &v8::PinScope) -> Option<(Rc<Frames>, Rc<Shared>)> {
+    let frames = ffi::shared(scope).place.frames.get()?.clone();
+    let here = of_context(scope, &frames, scope.get_current_context());
+    Some((frames, here))
+}
+
+/// Runs `f` with the state of the frame whose context is the current one. For
+/// what V8 calls by itself.
+pub(crate) fn at_home<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    if !ffi::shared(scope).multi.get() {
+        return f(scope);
+    }
+    match here(scope) {
+        Some((_, home)) => enter(scope, &home, f),
+        None => f(scope),
+    }
+}
+
+/// The same for a property of the window that V8 asks for: `holder` says whose.
+pub(crate) fn at_home_of<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    holder: v8::Local<v8::Object>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    if !ffi::shared(scope).multi.get() {
+        return f(scope);
+    }
+    let frames = ffi::shared(scope).place.frames.get().cloned();
+    match frames.zip(holder.get_creation_context(scope)) {
+        Some((frames, context)) => {
+            let home = of_context(scope, &frames, context);
+            enter(scope, &home, f)
+        }
+        None => f(scope),
+    }
+}
+
+/// The frame that a node or a collection belongs to. Looks at `first` first.
+fn owner(
+    frames: &Frames,
+    scope: &v8::PinScope,
+    first: &Rc<Shared>,
+    value: v8::Local<v8::Value>,
+) -> Option<Rc<Shared>> {
+    let mut object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    if ffi::is_collection(object) {
+        // The last field has the wrapper of the node it is about.
+        let root = object.get_internal_field(scope, crate::collections::FIELDS - 1)?;
+        let root = v8::Local::<v8::Value>::try_from(root).ok()?;
+        let root = v8::Local::<v8::Object>::try_from(root).ok()?;
+        if !ffi::is_wrapper(root) {
+            return None;
+        }
+        let (own, now) = (ffi::field(object, 0), ffi::field(root, 0));
+        if own != now {
+            // The node has moved to another document. What a static list has
+            // is known by number there, and none has this one.
+            ffi::set_field(scope, object, 0, now);
+            ffi::set_field(scope, object, 2, (1 << 30) - 1);
+        }
+        object = root;
+    } else if !ffi::is_wrapper(object) {
+        return None;
+    }
+    let node = ffi::wrapper_node(object)?;
+    let has = |s: &Shared| {
+        let state = s.state.try_borrow();
+        state.is_ok_and(|s| s.wrappers.get(node).is_some_and(|w| w.is(object)))
+    };
+    if has(first) {
+        return Some(first.clone());
+    }
+    let all = frames.all.borrow();
+    all.values().find(|s| has(s)).cloned()
+}
+
+/// Whether frames of these two may touch each other's objects; throws if not.
+fn may_touch(scope: &mut v8::PinScope, here: &Rc<Shared>, there: &Rc<Shared>) -> bool {
+    if here.same_origin(there) {
+        return true;
+    }
+    enter(scope, here, |scope| {
+        throw_dom(scope, "SecurityError", "the object belongs to another origin");
+    });
+    false
+}
+
+/// Calls a native function with the state and the context of the document it
+/// is about: that of the receiver or of the first argument if they are nodes,
+/// else that of the function.
+#[inline(never)]
+pub(crate) fn routed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: Args<'s>,
+    rv: Ret<'s>,
+    callback: &dyn for<'a, 'b, 'c> Fn(Scope<'a, 'b, 'c>, Args<'b>, Ret<'b>),
+) {
+    let Some((frames, home)) = here(scope) else {
+        return;
+    };
+    let target = owner(&frames, scope, &home, args.this().into())
+        .or_else(|| owner(&frames, scope, &home, args.get(0)))
+        .unwrap_or_else(|| home.clone());
+    if may_touch(scope, &home, &target) {
+        enter(scope, &target, |scope| {
+            callback(scope, args, rv);
+            crate::html::complete(scope);
+        });
+    }
+}
+
+/// The same for what V8 asks about a collection.
+pub(crate) fn about<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    holder: v8::Local<v8::Object>,
+    refused: R,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    if !ffi::shared(scope).multi.get() {
+        return f(scope);
+    }
+    let Some((frames, home)) = here(scope) else {
+        return refused;
+    };
+    let Some(target) = owner(&frames, scope, &home, holder.into()) else {
+        return refused;
+    };
+    if may_touch(scope, &home, &target) {
+        enter(scope, &target, f)
+    } else {
+        refused
+    }
+}
+
+/// Takes a node of another document of the same origin into the current one,
+/// where it is detached afterwards. `None` if the value is no such node.
+pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<NodeId> {
+    let to = ffi::shared(scope);
+    if !to.multi.get() {
+        return None;
+    }
+    let frames = to.place.frames.get()?.clone();
+    let to = frames.get(to.place.id).filter(|s| std::ptr::eq(&**s, to))?;
+    let from = owner(&frames, scope, &to, value)?;
+    if Rc::ptr_eq(&from, &to) || !from.same_origin(&to) {
+        return None;
+    }
+    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    let node = ffi::wrapper_node(object)?;
+    let nodes = {
+        let state = &mut *from.state.borrow_mut();
+        if node == state.doc.root() || state.doc.is_shadow_root(node) {
+            return None;
+        }
+        if state.doc.parent(node).is_some() {
+            state.detach(node);
+        }
+        // What the embedder or a running script still refers to stays.
+        let mut nodes = Vec::new();
+        crate::node::subtree(&state.doc, node, &mut nodes);
+        nodes
+    };
+    enter(scope, &from, crate::scripts::settle);
+    let (source, target) = (&mut *from.state.borrow_mut(), &mut *to.state.borrow_mut());
+    // Reactions may have changed anything.
+    if !source.doc.is_alive(node) || source.doc.parent(node).is_some() {
+        return None;
+    }
+    if !target.may_create(nodes.len()) {
+        return None;
+    }
+    let held = |n: &NodeId| {
+        source.pinned.contains(n)
+            || source.running.contains(n)
+            || source.kept.contains(n)
+            || source.parsing.as_ref().is_some_and(|p| p.holds_any(&[*n]))
+    };
+    let pairs = if nodes.iter().any(held) {
+        // The embedder or a running script refers to a node by its number, so
+        // the nodes stay, and what moves is a copy that gets the wrappers.
+        let copy = source.doc.clone_node(node, true);
+        let mut copies = Vec::new();
+        crate::node::subtree(&source.doc, copy, &mut copies);
+        let moved = target.doc.adopt_node(&mut source.doc, copy).ok()?;
+        if copies.len() != nodes.len() || moved.len() != nodes.len() {
+            // A shadow root that cannot be cloned.
+            target.doc.remove(moved.first()?.1).ok()?;
+            return None;
+        }
+        let moved: std::collections::HashMap<NodeId, NodeId> = moved.into_iter().collect();
+        let pairs = nodes.iter().zip(&copies);
+        pairs
+            .filter_map(|(&old, copy)| Some((old, *moved.get(copy)?)))
+            .collect()
+    } else {
+        source.let_go(&nodes);
+        target.doc.adopt_node(&mut source.doc, node).ok()?
+    };
+    let mut first = None;
+    for (old, new) in pairs {
+        first = first.or(Some(new));
+        if let Some(wrapper) = source.wrappers.take(old) {
+            source.wrappers.detached = source.wrappers.detached.saturating_sub(1);
+            ffi::set_field(scope, wrapper.local(scope), 0, new.index() as u32);
+            target.wrappers.insert(new, wrapper);
+            target.wrappers.detached += 1;
+        }
+        if source.started_scripts.contains(&old) {
+            target.started_scripts.insert(new);
+        }
+    }
+    source.index.invalidate();
+    target.index.invalidate();
+    source.changed_unseen();
+    first
+}
+
+// ----- messages between windows -----
+
+/// `post(target, value, buffers, ports, origin)`: `postMessage` to the window
+/// of another frame. `origin` is `*`, `/` for that of the sender or an origin.
+fn post(scope: Scope, args: Args, _rv: Ret) {
+    let Some((frames, home)) = here(scope).filter(|(_, home)| !home.place.dead) else {
+        return;
+    };
+    let Some(target) = frame_arg(scope, &frames, args.get(0)) else {
+        return;
+    };
+    let Some(wanted) = to_text(scope, args.get(4)) else {
+        return;
+    };
+    let Some(packet) = messages::pack(scope, args.get(1), args.get(2), args.get(3)) else {
+        return;
+    };
+    // Decided now, so that a document that comes meanwhile gets nothing meant
+    // for this one. Script that has not run yet does not listen.
+    let origin = target.origin();
+    let fits = match wanted.as_str() {
+        "*" => true,
+        "/" => home.origin() == origin,
+        _ => wanted == origin.text() && wanted != "null",
+    };
+    if !fits || !target.is_realised() {
+        return;
+    }
+    let hook = target.state.borrow().hooks.receive.clone();
+    let Some(function) = hook else { return };
+    let queues = &mut *target.queues.borrow_mut();
+    if queues.tasks.len() >= target.limits.timers {
+        return throw_dom(scope, "QuotaExceededError", "too many tasks are waiting");
+    }
+    let event: v8::Local<v8::Value> = v8::Integer::new(scope, messages::Event::Window as i32).into();
+    queues.tasks.push_back(event_loop::Call {
+        function,
+        args: vec![v8::Global::new(scope, event)],
+    });
+    target.place.posted.borrow_mut().push_back(Posted {
+        packet,
+        origin: home.origin().text().to_owned(),
+        source: home.place.id,
+    });
+}
+
+/// `posted()`: the next message from another window: `[value, ports, origin,
+/// source]`.
+fn posted(scope: Scope, _args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let next = shared.place.posted.borrow_mut().pop_front();
+    let Some(Posted {
+        packet,
+        origin,
+        source,
+    }) = next
+    else {
+        return;
+    };
+    if let Some((value, ports)) = messages::unpack(scope, packet) {
+        let list = [
+            value,
+            ports,
+            js_str(scope, &origin).into(),
+            v8::Integer::new_from_unsigned(scope, source).into(),
+        ];
+        rv.set(v8::Array::new_with_elements(scope, &list).into());
+    }
+}
+
+// ----- the tree of windows -----
+
+fn frame_arg(
+    scope: &v8::PinScope,
+    frames: &Frames,
+    value: v8::Local<v8::Value>,
+) -> Option<Rc<Shared>> {
+    let id = value.uint32_value(scope)?;
+    let found = frames.get(id)?;
+    is_shown(frames, &found).then_some(found)
+}
+
+/// Whether the element of a frame is still in the document of its parent.
+fn is_shown(frames: &Frames, shared: &Shared) -> bool {
+    let Some(element) = shared.place.element else {
+        return true;
+    };
+    let parent = frames.get(shared.place.parent);
+    parent.is_some_and(|p| {
+        let shown = p.state.borrow_mut().is_connected(element);
+        shown && is_shown(frames, &p)
+    })
+}
+
+/// `peer(id)`: the global object of a frame of the same origin, `null` for
+/// that of another one, `undefined` if there is no such frame any more.
+fn peer(scope: Scope, args: Args, mut rv: Ret) {
+    let Some((frames, home)) = here(scope) else {
+        return;
+    };
+    let Some(target) = frame_arg(scope, &frames, args.get(0)) else {
+        return;
+    };
+    if !home.same_origin(&target) {
+        return rv.set_null();
+    }
+    let global = enter(scope, &target, |scope| {
+        let context = scope.get_current_context();
+        v8::Global::new(scope, context.global(scope))
+    });
+    rv.set(v8::Local::new(scope, global).into());
+}
+
+/// `frameDocument(iframe)`: the document in it if it has the same origin, else
+/// `null`.
+fn frame_document(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_null();
+    let shared = ffi::shared(scope);
+    let (Some(node), Some(frames)) = (node_arg(scope, args.get(0)), shared.place.frames.get())
+    else {
+        return;
+    };
+    let found = find_or_open(scope, node).and_then(|id| frames.get(id));
+    let Some(found) = found.filter(|f| f.same_origin(shared)) else {
+        return;
+    };
+    let document = enter(scope, &found, |scope| {
+        let state = &mut *found.state.borrow_mut();
+        let root = state.doc.root();
+        wrap(scope, state, root).map(|o| v8::Global::new(scope, o))
+    });
+    if let Some(document) = document {
+        rv.set(v8::Local::new(scope, document).into());
+    }
+}
+
+/// The frame of an element of the current document. Asks the host for one if
+/// there is none.
+fn find_or_open(scope: &mut v8::PinScope, node: NodeId) -> Option<u32> {
+    let shared = ffi::shared(scope);
+    let frames = shared.place.frames.get()?;
+    if !shared.state.borrow_mut().is_connected(node) {
+        return None;
+    }
+    if let Some(found) = frames.of(shared.place.id, node) {
+        return Some(found.place.id);
+    }
+    if frames.len() > shared.limits.frames {
+        return None;
+    }
+    let init = {
+        let state = &mut *shared.state.borrow_mut();
+        shared.host.borrow_mut().open_frame(&state.view(), node)
+    };
+    let id = frames.open(shared.place.id, node, init?).ok()?;
+    Some(id.0)
+}
+
+/// `frameAt(id, key)`: the child of a frame with an index or a name, or 0.
+fn frame_at(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_uint32(0);
+    let Some((frames, _)) = here(scope) else {
+        return;
+    };
+    if frames.len() < 2 {
+        return;
+    }
+    let Some(parent) = frame_arg(scope, &frames, args.get(0)) else {
+        return;
+    };
+    let children = frames.children(&parent);
+    let found = if args.get(1).is_number() {
+        let index = args.get(1).uint32_value(scope).unwrap_or(u32::MAX);
+        children.get(index as usize)
+    } else {
+        let Some(name) = to_text(scope, args.get(1)) else {
+            return;
+        };
+        let named = |s: &&Rc<Shared>| !name.is_empty() && *s.place.name.borrow() == name;
+        children.iter().find(named)
+    };
+    if let Some(found) = found {
+        rv.set_uint32(found.place.id);
+    }
+}
+
+/// `frameCount(id)`: `window.length`
+fn frame_count(scope: Scope, args: Args, mut rv: Ret) {
+    let count = here(scope).and_then(|(frames, _)| {
+        let parent = frame_arg(scope, &frames, args.get(0))?;
+        Some(frames.children(&parent).len())
+    });
+    rv.set_uint32(count.unwrap_or(0) as u32);
+}
+
+/// `frameParent(id)`: the number of the parent; that of the page is its own.
+fn frame_parent(scope: Scope, args: Args, mut rv: Ret) {
+    let found = here(scope).and_then(|(frames, _)| frame_arg(scope, &frames, args.get(0)));
+    if let Some(found) = found {
+        rv.set_uint32(found.place.parent);
+    }
+}
+
+/// `frameSelf()`: the number of the frame whose code this is.
+fn frame_self(scope: Scope, _args: Args, mut rv: Ret) {
+    rv.set_uint32(here(scope).map_or(0, |(_, home)| home.place.id));
+}
+
+/// `frameElement()`: the element of this frame, if its document has the same
+/// origin.
+fn frame_element(scope: Scope, _args: Args, mut rv: Ret) {
+    rv.set_null();
+    let Some((frames, home)) = here(scope) else {
+        return;
+    };
+    let (Some(element), Some(parent)) = (home.place.element, frames.get(home.place.parent)) else {
+        return;
+    };
+    if !home.same_origin(&parent) || !is_shown(&frames, &home) {
+        return;
+    }
+    let found = enter(scope, &parent, |scope| {
+        let object = wrap(scope, &mut parent.state.borrow_mut(), element);
+        crate::html::complete(scope);
+        object.map(|o| v8::Global::new(scope, o))
+    });
+    if let Some(found) = found {
+        rv.set(v8::Local::new(scope, found).into());
+    }
+}
+
+/// `frameName(name)`: `window.name`; sets it if there is an argument.
+fn frame_name(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    if args.length() == 0 {
+        return rv.set(js_str(scope, &shared.place.name.borrow()).into());
+    }
+    if let Some(name) = to_text(scope, args.get(0)) {
+        *shared.place.name.borrow_mut() = name;
+    }
+}
+
+/// What `prelude_frames.js` of a document shares with those of its origin.
+fn kin_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    shared: &Shared,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let hook = shared.state.borrow().hooks.kin.clone()?;
+    let found = enter(scope, shared, |scope| {
+        let hook = v8::Local::new(scope, hook);
+        let this = v8::undefined(scope).into();
+        let found = hook.call(scope, this, &[])?;
+        Some(v8::Global::new(scope, found))
+    })?;
+    Some(v8::Local::new(scope, found))
+}
+
+/// `kin()`: that of any other document of this origin.
+fn kin(scope: Scope, _args: Args, mut rv: Ret) {
+    let Some((frames, home)) = here(scope).filter(|(frames, _)| frames.len() > 1) else {
+        return;
+    };
+    for other in frames.list(true) {
+        if !Rc::ptr_eq(&other, &home) && other.same_origin(&home) {
+            if let Some(found) = kin_of(scope, &other) {
+                return rv.set(found);
+            }
+        }
+    }
+}
+
+/// `kinOf(0, object)`: that of the document an object was made in, if it is
+/// another one of this origin.
+fn kin_of_object(scope: Scope, args: Args, mut rv: Ret) {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(args.get(1)) else {
+        return;
+    };
+    let Some((frames, home)) = here(scope).filter(|_| ffi::shared(scope).multi.get()) else {
+        return;
+    };
+    // Any object may be made in one document and belong to another; nodes are
+    // known better.
+    let of = owner(&frames, scope, &home, object.into()).or_else(|| {
+        let context = object.get_creation_context(scope)?;
+        Some(of_context(scope, &frames, context))
+    });
+    let Some(of) = of.filter(|of| !Rc::ptr_eq(of, &home) && of.same_origin(&home)) else {
+        return;
+    };
+    if let Some(found) = kin_of(scope, &of) {
+        rv.set(found);
+    }
+}
+
+/// The window of a frame for script of `home`.
+fn window_for<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    home: &Shared,
+    id: u32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let hook = home.state.borrow().hooks.kin.clone()?;
+    let found = enter(scope, home, |scope| {
+        if home.place.id == id {
+            let context = scope.get_current_context();
+            let global: v8::Local<v8::Value> = context.global(scope).into();
+            return Some(v8::Global::new(scope, global));
+        }
+        let hook = v8::Local::new(scope, hook);
+        let this = v8::undefined(scope).into();
+        let id = v8::Integer::new_from_unsigned(scope, id).into();
+        let found = hook.call(scope, this, &[id])?;
+        Some(v8::Global::new(scope, found))
+    })?;
+    Some(v8::Local::new(scope, found))
+}
+
+/// `iframe.contentWindow` and `document.defaultView`. They are properties for
+/// which V8 stays in the context of the script that reads them, and so knows
+/// for whom the window is.
+pub(crate) fn window_of(
+    scope: &mut v8::PinScope,
+    _name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set_null();
+    let holder = args.holder();
+    let Some((frames, home)) = here(scope) else {
+        // While a snapshot is made.
+        return rv.set(scope.get_current_context().global(scope).into());
+    };
+    let Some(target) = owner(&frames, scope, &home, holder.into()) else {
+        return;
+    };
+    let Some(node) = ffi::wrapper_node(holder).filter(|_| may_touch(scope, &home, &target)) else {
+        return;
+    };
+    let is_document = node == target.state.borrow().doc.root();
+    let id = if is_document {
+        Some(target.place.id)
+    } else {
+        enter(scope, &target, |scope| find_or_open(scope, node))
+    };
+    if let Some(window) = id.and_then(|id| window_for(scope, &home, id)) {
+        rv.set(window);
+    }
+}
+
+/// `globalOf(node)`: the window of a node that is the document of a frame.
+fn global_of(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    if node == shared.state.borrow().doc.root() {
+        // The function runs in the context of the document.
+        rv.set(scope.get_current_context().global(scope).into());
+    }
+}
+
+/// `nodeKind(value)`: the `nodeType` of a node of any document, or 0.
+fn node_kind(scope: Scope, args: Args, mut rv: Ret) {
+    use lean_dom::NodeKind;
+    let node = node_arg(scope, args.get(0));
+    let state = ffi::shared(scope).state.borrow();
+    rv.set_uint32(match node.and_then(|n| state.doc.kind(n)) {
+        Some(NodeKind::Element) => 1,
+        Some(NodeKind::Text) => 3,
+        Some(NodeKind::Comment) => 8,
+        Some(NodeKind::Document) => 9,
+        Some(NodeKind::Doctype) => 10,
+        Some(NodeKind::DocumentFragment) => 11,
+        None => 0,
+    });
+}
+
+/// `adopt(document, node)`: takes a node of another frame into a document.
+/// Returns whether it was one.
+fn adopt_node(scope: Scope, args: Args, mut rv: Ret) {
+    let done = adopt(scope, args.get(1)).is_some();
+    rv.set_bool(done);
+}
+
+// ----- navigation -----
+
+/// Whether `home` may navigate `target`: itself, what is below it, what is
+/// below a frame of its origin, and the page unless a sandbox forbids it.
+fn may_navigate(frames: &Frames, home: &Rc<Shared>, target: &Rc<Shared>) -> Result<bool, ()> {
+    let mut at = target.clone();
+    loop {
+        if Rc::ptr_eq(&at, home) {
+            return Ok(false);
+        }
+        match at.place.element.and_then(|_| frames.get(at.place.parent)) {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    let sandbox = home.place.sandbox.get();
+    if target.place.is_main() {
+        return match sandbox {
+            None => Ok(false),
+            Some(s) if s.top_navigation => Ok(false),
+            Some(s) if s.top_navigation_by_user => Ok(true),
+            Some(_) => Err(()),
+        };
+    }
+    if sandbox.is_some() {
+        return Err(());
+    }
+    let mut at = target.clone();
+    while let Some(parent) = at.place.element.and_then(|_| frames.get(at.place.parent)) {
+        if parent.same_origin(home) {
+            return Ok(false);
+        }
+        at = parent;
+    }
+    Err(())
+}
+
+/// `navigate(id, url, kind)`: 0 with a new entry in the history, 1 without, 2
+/// to load it again. Returns whether the host does it. Throws if it is not
+/// allowed.
+fn navigate(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_bool(false);
+    let Some((frames, home)) = here(scope).filter(|(_, home)| !home.place.dead) else {
+        return;
+    };
+    let Some(target) = frame_arg(scope, &frames, args.get(0)) else {
+        return;
+    };
+    let Some(url) = to_text(scope, args.get(1)) else {
+        return;
+    };
+    let kind = match args.get(2).uint32_value(scope) {
+        Some(0) => NavigationKind::Push,
+        Some(1) => NavigationKind::Replace,
+        _ => NavigationKind::Reload,
+    };
+    let Ok(needs_activation) = may_navigate(&frames, &home, &target) else {
+        let message = "the document may not navigate this window";
+        return throw_dom(scope, "SecurityError", message);
+    };
+    if url.starts_with("javascript:") {
+        // It would run with the origin of the target.
+        if home.same_origin(&target) && target.place.allows_scripts() {
+            let done = enter(scope, &target, |scope| {
+                crate::scripts::queue_javascript_url(scope, &url)
+            });
+            return rv.set_bool(done);
+        }
+        return rv.set_bool(true);
+    }
+    let request = NavigationRequest {
+        url: &url,
+        kind,
+        initiator: FrameId(home.place.id),
+        initiator_url: &home.state.borrow().url.clone(),
+        needs_activation,
+    };
+    rv.set_bool(target.host.borrow_mut().navigate(&request));
+}
+
+/// `openWindow(url, name, features)`: `window.open` for another window.
+fn open_window(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_bool(false);
+    let shared = ffi::shared(scope);
+    let (Some(url), Some(name), Some(features)) = (
+        to_text(scope, args.get(0)),
+        to_text(scope, args.get(1)),
+        to_text(scope, args.get(2)),
+    ) else {
+        return;
+    };
+    if shared.place.sandbox.get().is_some_and(|s| !s.popups) {
+        let message = "a sandboxed document may not open windows";
+        return shared.host.borrow_mut().log(LogLevel::Error, message);
+    }
+    rv.set_bool(shared.host.borrow_mut().open_window(&url, &name, &features));
+}
+
+/// `submitForm(form, submitter)`: returns whether the host does it.
+fn submit_form(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_bool(false);
+    let shared = ffi::shared(scope);
+    let Some(form) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let submitter = node_arg(scope, args.get(1));
+    if shared.place.sandbox.get().is_some_and(|s| !s.forms) {
+        let message = "a sandboxed document may not submit forms";
+        shared.host.borrow_mut().log(LogLevel::Error, message);
+        return rv.set_bool(true);
+    }
+    let state = &mut *shared.state.borrow_mut();
+    let mut host = shared.host.borrow_mut();
+    rv.set_bool(host.submit_form(&state.view(), form, submitter));
+}
+
+/// `historyGo(delta)`
+fn history_go(scope: Scope, args: Args, mut rv: Ret) {
+    let delta = args.get(0).int32_value(scope).unwrap_or(0);
+    let shared = ffi::shared(scope);
+    rv.set_bool(shared.host.borrow_mut().history_go(delta));
+}
+
+/// `historyPush(url, replace, state)`: tells the host of a new entry.
+fn history_push(scope: Scope, args: Args, _rv: Ret) {
+    let Some(url) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let Some(state) = messages::write(scope, args.get(2), &Vec::new()) else {
+        return;
+    };
+    let replace = args.get(1).is_true();
+    let shared = ffi::shared(scope);
+    shared.host.borrow_mut().push_history(&url, replace, &state);
+}
+
+/// `historyLength()`: `undefined` if the host does not know.
+fn history_length(scope: Scope, _args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    if let Some(length) = shared.host.borrow_mut().history_length() {
+        rv.set_uint32(length);
+    }
+}
+
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+    add_native(s, natives, "post", post);
+    add_native(s, natives, "posted", posted);
+    add_native(s, natives, "peer", peer);
+    add_native(s, natives, "frameDocument", frame_document);
+    add_native(s, natives, "frameAt", frame_at);
+    add_native(s, natives, "frameCount", frame_count);
+    add_native(s, natives, "frameParent", frame_parent);
+    add_native(s, natives, "frameSelf", frame_self);
+    add_native(s, natives, "frameElement", frame_element);
+    add_native(s, natives, "frameName", frame_name);
+    add_native(s, natives, "kin", kin);
+    add_native(s, natives, "kinOf", kin_of_object);
+    add_native(s, natives, "globalOf", global_of);
+    add_native(s, natives, "nodeKind", node_kind);
+    add_native(s, natives, "adopt", adopt_node);
+    add_native(s, natives, "navigate", navigate);
+    add_native(s, natives, "openWindow", open_window);
+    add_native(s, natives, "submitForm", submit_form);
+    add_native(s, natives, "historyGo", history_go);
+    add_native(s, natives, "historyPush", history_push);
+    add_native(s, natives, "historyLength", history_length);
+}
+
+// ----- the loop -----
+
+/// All documents that can run something.
+fn running(scope: &v8::Isolate) -> Vec<Rc<Shared>> {
+    let frames = ffi::shared(scope).place.frames.get();
+    frames.map_or_else(Vec::new, |f| f.list(true))
+}
+
+/// Runs `f` for each document with a context.
+pub(crate) fn each(scope: &mut v8::PinScope, mut f: impl FnMut(&mut v8::PinScope)) {
+    if !ffi::shared(scope).multi.get() {
+        return f(scope);
+    }
+    for shared in running(scope) {
+        enter(scope, &shared, &mut f);
+    }
+}
+
+/// Runs the next task of any document; they take turns. Called with the page
+/// current.
+pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
+    let shared = ffi::shared(scope);
+    let frames = shared.place.frames.get();
+    let Some(frames) = frames.filter(|_| shared.multi.get() && shared.place.is_main()) else {
+        return event_loop::run_one(scope);
+    };
+    let turn = frames.turn.get();
+    let mut list = frames.list(true);
+    let after = list.iter().position(|s| s.place.id > turn).unwrap_or(0);
+    list.rotate_left(after);
+    for shared in list {
+        if enter(scope, &shared, event_loop::run_one) {
+            frames.turn.set(shared.place.id);
+            return true;
+        }
+    }
+    false
+}
+
+/// When the next timer of the documents that [`run_one`] looks after is due.
+pub(crate) fn next_due(scope: &v8::Isolate) -> Option<f64> {
+    let shared = ffi::shared(scope);
+    if !shared.multi.get() || !shared.place.is_main() {
+        return shared.queues.borrow_mut().next_due();
+    }
+    let due = running(scope);
+    let due = due.iter().filter_map(|s| s.queues.borrow_mut().next_due());
+    due.min_by(f64::total_cmp)
+}

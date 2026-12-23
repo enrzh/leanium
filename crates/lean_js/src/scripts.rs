@@ -182,6 +182,9 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         if state.doc.tag(node) != Some(atoms::SCRIPT) || state.started_scripts.contains(&node) {
             return None;
         }
+        if !shared.place.allows_scripts() {
+            return None;
+        }
         let kind = script_kind(&state.doc, node);
         let src = state.doc.attr(node, atoms::SRC).map(str::to_owned);
         let text = state.doc.text_content(node);
@@ -280,7 +283,7 @@ pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool 
         return false;
     };
     let shared = ffi::shared(scope);
-    if !policy::allows(shared, ContentKind::JavascriptUrl, url) {
+    if !shared.place.allows_scripts() || !policy::allows(shared, ContentKind::JavascriptUrl, url) {
         return false;
     }
     v8::scope!(let scope, scope);
@@ -311,9 +314,11 @@ fn run_javascript_source(
 ) {
     let source = args.data().to_rust_string_lossy(scope);
     let url = args.get(0).to_rust_string_lossy(scope);
-    if let Some(script) = crate::runtime::compile(scope, &source, &url) {
-        script.run(scope);
-    }
+    crate::frames::at_home(scope, |scope| {
+        if let Some(script) = crate::runtime::compile(scope, &source, &url) {
+            script.run(scope);
+        }
+    });
 }
 
 /// The source text in a `javascript:` URL, with escapes decoded.

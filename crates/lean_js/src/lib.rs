@@ -23,6 +23,15 @@
 //! runs the V8 GC and then frees the trees that nothing refers to any more.
 //! The pass runs when enough detached wrappers have piled up, and from
 //! [`JsRuntime::collect_garbage`].
+//!
+//! # Frames
+//!
+//! An embedder that loads the documents of `<iframe>`s gives them to
+//! [`JsRuntime::create_frame`]. They live in the same isolate, each with a
+//! context, a [`JsHost`], tasks and timers of its own, and script reaches
+//! those of its origin at once. [`JsRuntime::in_frame`] calls the methods of
+//! the runtime for one of them. Windows of other origins are proxies that show
+//! what the HTML standard lists and nothing else.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
@@ -38,6 +47,7 @@ mod error;
 mod event_loop;
 mod fastmap;
 mod ffi;
+mod frames;
 mod host;
 mod html;
 mod layout;
@@ -74,11 +84,12 @@ pub use timing::{PerformanceRecord, RequestTiming};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
+pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,
     FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
-    FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, ScrollAlign, ScrollBehavior,
-    ScrollBox, ScrollIntoView, WriteOutcome,
+    FetchWorker, JsHost, LogLevel, NavigationKind, NavigationRequest, ResponseInfo, ResponseKind,
+    ScrollAlign, ScrollBehavior, ScrollBox, ScrollIntoView, WriteOutcome,
 };
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;

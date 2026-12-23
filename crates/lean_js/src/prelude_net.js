@@ -88,7 +88,7 @@
       static canParse(url, base) { return native.url(`${url}`, base === undefined ? undefined : `${base}`) !== null; }
       static parse(url, base) { return URL.canParse(url, base) ? new URL(url, base) : null; }
       static createObjectURL(blob) {
-        const url = `blob:${parts.origin}/${the('crypto').randomUUID()}`;
+        const url = `blob:${ownOrigin}/${the('crypto').randomUUID()}`;
         objectUrls.set(url, blob);
         // The page has to know it too, and forgets it when the worker ends.
         if (inWorker && isA('Blob', blob)) native.shareBlob(url, blob.type, internals.blobBytes(blob));
@@ -795,7 +795,7 @@
           const parsed = referrer === '' ? '' : native.resolve(referrer);
           if (parsed === null) throw new TypeError(`Failed to parse the referrer ${referrer}`);
           // The page cannot name others; "about:client" is the page itself.
-          options.referrer = parsed === '' || native.url(parsed)[10] === parts.origin ? parsed : 'about:client';
+          options.referrer = parsed === '' || native.url(parsed)[10] === ownOrigin ? parsed : 'about:client';
         }
         const method = `${init.method ?? from?.#method ?? 'GET'}`;
         if (!TOKEN.test(method)) throw new TypeError(`'${method}' is not a valid HTTP method`);

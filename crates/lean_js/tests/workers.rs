@@ -331,8 +331,8 @@ fn ports_travel() {
         "DataCloneError"
     );
     // The other end hears when it is closed.
-    page.run("var closed = 0; port1.onclose = () => closed++; back.close()");
-    page.until("closed === 1");
+    page.run("var ended = 0; port1.onclose = () => ended++; back.close()");
+    page.until("ended === 1");
 }
 
 #[test]

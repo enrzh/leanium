@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use crate::error::{JsError, JsErrorKind};
 use crate::ffi;
+use crate::frames;
 use crate::messages::{self, Mail};
 use crate::streams::Stream;
 use crate::strings::js_str;
@@ -369,6 +370,7 @@ fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
         Mail::Broadcast(id, data) => messages::deliver_broadcast(scope, id, &data),
         Mail::Report(worker, report) => workers::on_report(scope, worker, report),
         Mail::Order(order) => workers::on_order(scope, order),
+        Mail::Frame => return,
     }
     checkpoint(scope);
 }
@@ -434,14 +436,15 @@ pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
     // The bound stops those that always do; the rest waits for the next time.
     for _ in 0..10 {
         microtasks(scope);
-        if !report_rejections(scope) {
+        let mut more = false;
+        frames::each(scope, |scope| more |= report_rejections(scope));
+        if !more {
             break;
         }
     }
 }
 
 fn microtasks(scope: &mut v8::PinScope) {
-    let shared = ffi::shared(scope);
     // Mutation observers run after the microtasks that are queued, and may
     // queue more. The bound stops observers that keep triggering themselves.
     for _ in 0..1000 {
@@ -451,18 +454,25 @@ fn microtasks(scope: &mut v8::PinScope) {
             report(scope, error.into());
             break;
         }
-        let deliver = {
-            let state = shared.state.borrow();
-            let waiting = state.observers.has_records();
-            waiting.then(|| state.hooks.deliver.clone()).flatten()
-        };
-        if let Some(function) = &deliver {
-            call(scope, function, &[]);
-        }
-        if !crate::shadow::signal_slots(scope) && deliver.is_none() {
+        let mut more = false;
+        frames::each(scope, |scope| more |= tell_observers(scope));
+        if !more {
             break;
         }
     }
+}
+
+/// Returns whether there was something to tell mutation observers or slots.
+fn tell_observers(scope: &mut v8::PinScope) -> bool {
+    let deliver = {
+        let state = ffi::shared(scope).state.borrow();
+        let waiting = state.observers.has_records();
+        waiting.then(|| state.hooks.deliver.clone()).flatten()
+    };
+    if let Some(function) = &deliver {
+        call(scope, function, &[]);
+    }
+    crate::shadow::signal_slots(scope) || deliver.is_some()
 }
 
 /// Returns whether script heard of a rejection, and so may have done more.
@@ -636,7 +646,7 @@ fn terminated(isolate: &v8::Isolate) -> JsError {
     if !shared.mail.is_stopped() {
         isolate.cancel_terminate_execution();
     }
-    if shared.out_of_memory.get().is_some() {
+    if shared.heap.out_of_memory.get().is_some() {
         JsError::new(JsErrorKind::OutOfMemory, "script exceeded the heap limit")
     } else {
         JsError::new(JsErrorKind::Terminated, "script was interrupted")

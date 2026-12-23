@@ -130,9 +130,9 @@ fn start(html: &str) -> (JsRuntime, Layout) {
     run(
         &mut js,
         "var $ = (id) => document.getElementById(id); var log = [];
-         var name = (e) => e.target.id; var take = () => log.splice(0).join(' ');
-         var seen = (list) => log.push(...list.map((e) => name(e) + (e.isIntersecting ? '+' : '-') + e.intersectionRatio));
-         var sized = (list) => log.push(...list.map((e) => name(e) + e.contentRect.width + 'x' + e.contentRect.height))",
+         var label = (e) => e.target.id; var take = () => log.splice(0).join(' ');
+         var seen = (list) => log.push(...list.map((e) => label(e) + (e.isIntersecting ? '+' : '-') + e.intersectionRatio));
+         var sized = (list) => log.push(...list.map((e) => label(e) + e.contentRect.width + 'x' + e.contentRect.height))",
     );
     (js, host)
 }

@@ -2,10 +2,10 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of eight parts that runtime.rs joins into one function:
+// This is the first of nine parts that runtime.rs joins into one function:
 // prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
 // tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
-// (messages, workers), prelude_canvas.js and prelude_end.js. Classes that not every page uses sit
+// (messages, workers), prelude_canvas.js, prelude_frames.js and prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
   'use strict';
@@ -18,7 +18,7 @@
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
-  let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName] = native.environment();
+  let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin] = native.environment();
   let inWorker = false;
   // What V8 has put on the global object.
   const languageNames = ownKeys(window).filter((name) => typeof name === 'string'
@@ -258,11 +258,12 @@
 
   // Listener lists, by target and type. Entries live exactly as long as their
   // target, and cycles between a node and its listeners stay collectable.
-  const registry = new WeakMap();
+  // `let`: documents of one origin share them, see `prelude_frames.js`.
+  let registry = new WeakMap();
 
   // `onclick` and friends: target -> type -> { value, source, entry }. A
   // handler is an entry of the listener list, so it keeps its place there.
-  const handlers = new WeakMap();
+  let handlers = new WeakMap();
   // Events that `<body onload=...>` hears on behalf of the window.
   const windowEvents = new Set(('load error blur focus resize scroll afterprint beforeprint '
     + 'beforeunload hashchange languagechange message messageerror offline online pagehide '
@@ -319,7 +320,7 @@
     } else if (apply(value, target, [event]) === false) event.preventDefault();
   };
 
-  const invoke = (event, target, type, capture) => {
+  const invoke = (event, target, type, capture, I) => {
     if (!capture) syncHandler(target, type);
     const list = registry.get(target)?.[type];
     if (list === undefined) return;
@@ -328,7 +329,7 @@
       const l = list[i];
       if (l.removed || l.capture !== capture) continue;
       if (l.once) unlisten(target, type, l);
-      internals.passive(event, l.passive);
+      I.passive(event, l.passive);
       try {
         const cb = l.callback;
         if (l.handler) callHandler(cb.value, event, target);
@@ -337,8 +338,8 @@
       } catch (e) {
         native.report(e);
       }
-      internals.passive(event, false);
-      if (internals.stoppedNow(event)) return;
+      I.passive(event, false);
+      if (I.stoppedNow(event)) return;
     }
   };
   const unlisten = (target, type, l) => {
@@ -349,43 +350,49 @@
     else delete lists[type];
   };
 
-  const dispatch = (target, event, trusted) => {
+  // `I` are the internals of the document that has made the event.
+  const dispatch = (target, event, trusted, I = internals) => {
     const type = event.type;
     let nodes = native.eventPath(target, 'on' + type);
     if (nodes === false) {
-      nodes = dispatchAround(target, event, trusted);
+      nodes = dispatchAround(target, event, trusted, I);
       if (typeof nodes === 'boolean') return nodes;
     }
     const path = nodes ?? [target];
     // The window sees every event of the document except `load`.
-    if (nodes !== undefined && type !== 'load' && nodes[nodes.length - 1] === document) {
-      nodes[nodes.length] = window;
+    if (nodes !== undefined && type !== 'load') {
+      const last = nodes[nodes.length - 1];
+      if (last === document) nodes[nodes.length] = window;
+      else if (last?.nodeType === 9) {
+        const global = native.globalOf(last);
+        if (global) nodes[nodes.length] = global;
+      }
     }
-    internals.begin(event, target, path, trusted);
+    I.begin(event, target, path, trusted);
     const outer = window.event;
     window.event = event;
-    for (let i = path.length - 1; i > 0 && !internals.stopped(event); i--) {
-      internals.at(event, path[i], 1);
-      invoke(event, path[i], type, true);
+    for (let i = path.length - 1; i > 0 && !I.stopped(event); i--) {
+      I.at(event, path[i], 1);
+      invoke(event, path[i], type, true, I);
     }
-    for (let i = 0; i < path.length && !internals.stopped(event); i++) {
+    for (let i = 0; i < path.length && !I.stopped(event); i++) {
       if (i > 0 && !event.bubbles) break;
-      internals.at(event, path[i], i ? 3 : 2);
+      I.at(event, path[i], i ? 3 : 2);
       if (i === 0) {
-        invoke(event, target, type, true);
-        if (internals.stoppedNow(event)) break;
+        invoke(event, target, type, true, I);
+        if (I.stoppedNow(event)) break;
       }
-      invoke(event, path[i], type, false);
+      invoke(event, path[i], type, false, I);
     }
     window.event = outer;
-    return internals.end(event);
+    return I.end(event);
   };
 
   // In a document with shadow roots: does it, or returns the path if all nodes
   // on it see the same targets.
-  const dispatchAround = (target, event, trusted) => {
+  const dispatchAround = (target, event, trusted, I) => {
     const type = event.type;
-    const related = internals.field(event, 'relatedTarget') ?? null;
+    const related = I.field(event, 'relatedTarget') ?? null;
     const found = native.composedEvent(target, 'on' + type, event.composed, related);
     if (found === null) return !event.defaultPrevented;
     if (found[0] === target) return found;
@@ -398,21 +405,21 @@
       atTarget[last + 1] = false;
       last++;
     }
-    internals.begin(event, target, { nodes, origin: target, related }, trusted);
+    I.begin(event, target, { nodes, origin: target, related }, trusted);
     const outer = window.event;
     window.event = event;
     for (const capture of [true, false]) {
-      for (let n = 0; n <= last && !internals.stopped(event); n++) {
+      for (let n = 0; n <= last && !I.stopped(event); n++) {
         const i = capture ? last - n : n;
         if (!capture && !atTarget[i] && !event.bubbles) continue;
-        internals.at(event, nodes[i], atTarget[i] ? 2 : capture ? 1 : 3);
-        internals.seen(event, targets[i], relateds[i]);
-        invoke(event, nodes[i], type, capture);
+        I.at(event, nodes[i], atTarget[i] ? 2 : capture ? 1 : 3);
+        I.seen(event, targets[i], relateds[i]);
+        invoke(event, nodes[i], type, capture, I);
       }
     }
     window.event = outer;
-    internals.seen(event, clear ? null : targets[last], clear ? null : relateds[last]);
-    return internals.end(event);
+    I.seen(event, clear ? null : targets[last], clear ? null : relateds[last]);
+    return I.end(event);
   };
 
   define(EventTarget.prototype, {
@@ -446,11 +453,12 @@
       if (l) unlisten(target, type, l);
     },
     dispatchEvent(event) {
-      if (!internals.is(event)) throw new TypeError("parameter 1 is not of type 'Event'");
-      if (internals.busy(event)) {
+      const I = internals.is(event) ? internals : native.kinOf(0, event)?.internals;
+      if (!I?.is(event)) throw new TypeError("parameter 1 is not of type 'Event'");
+      if (I.busy(event)) {
         throw new DOMException('the event is already being dispatched', 'InvalidStateError');
       }
-      return dispatch(this ?? window, event, false);
+      return dispatch(this ?? window, event, false, I);
     },
   });
 
@@ -574,7 +582,7 @@
 
   // Nodes and strings, as accepted by append() and friends, as one node.
   const gather = (items) => {
-    const toNode = (x) => (x instanceof Node ? x : document.createTextNode(x));
+    const toNode = (x) => (isNode(x) ? x : document.createTextNode(x));
     if (items.length === 1) return toNode(items[0]);
     const fragment = document.createDocumentFragment();
     for (const item of items) fragment.appendChild(toNode(item));
@@ -693,7 +701,11 @@
   function Window() { throw new TypeError('Illegal constructor'); }
   // Elements with an id are readable as globals, unless a variable or an own
   // property has the name: that is why this sits on the prototype chain.
-  const namedElement = (key) => typeof key === 'string' && key !== '' ? document.getElementById(key) : null;
+  const namedElement = (key) => {
+    if (typeof key !== 'string' || key === '') return null;
+    const frame = childOf(ownFrame, key);
+    return frame ? viewOf(frame) : document.getElementById(key);
+  };
   const windowProperties = new Proxy(create(EventTarget.prototype), {
     has: (target, key) => key in target || namedElement(key) !== null,
     get: (target, key, receiver) => key in target ? Reflect.get(target, key, receiver) : namedElement(key) ?? undefined,
@@ -721,7 +733,8 @@
     splitUrl();
     return true;
   };
-  const navigate = (to) => {
+  // `kind`: 0 for a new entry in the history, 1 for none.
+  const navigate = (to, kind = 0) => {
     const url = native.resolve(`${to}`);
     if (url !== null && url.startsWith('javascript:')) return native.runUrl(url);
     if (url !== null && url.startsWith('file:') && !href.startsWith('file:')) {
@@ -730,18 +743,25 @@
     if (url !== null && url !== href && url.split('#')[0] === href.split('#')[0] && url.includes('#')) {
       const old = href;
       moveTo(url);
+      historyState = null;
+      native.historyPush(url, kind === 1, [null, []]);
       setTimeout(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true), 0);
       return;
     }
-    native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
+    if (url === null || !native.navigate(ownFrame, url, kind)) {
+      native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
+    }
+  };
+  const reload = () => {
+    if (!native.navigate(ownFrame, href, 2)) native.log(3, `navigation from script is not supported yet: ${href}`);
   };
   section('Location', () => {
     class Location {
       constructor(key) { guard(key); }
       toString() { return href; }
       assign(to) { navigate(to); }
-      replace(to) { navigate(to); }
-      reload() { navigate('(reload)'); }
+      replace(to) { navigate(to, 1); }
+      reload() { reload(); }
       get ancestorOrigins() { return []; }
     }
     for (const name of URL_PARTS) {
@@ -764,28 +784,46 @@
   defineProperty(window, 'location', fixedLocation);
   defineProperty(document, 'location', fixedLocation);
 
+  let historyState = null;
+  // The host went to another entry of this document.
+  const restored = (state, url) => {
+    const old = href;
+    moveTo(url);
+    historyState = state;
+    dispatch(window, new (the('PopStateEvent'))('popstate', { state }), true);
+    if (href !== old && href.split('#')[0] === old.split('#')[0]) {
+      dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: href }), true);
+    }
+  };
   section('History', () => {
-    // Only the entry of the page itself; nothing navigates.
+    // The host has the entries. Without one that does, there is only that of
+    // the page itself.
     class History {
-      #state = null; #length = 1;
+      #length = 1;
       constructor(key) { guard(key); }
-      get length() { return this.#length; }
-      get state() { return this.#state; }
+      get length() { return native.historyLength() ?? this.#length; }
+      get state() { return historyState; }
       scrollRestoration = 'auto';
-      #change(state, url) {
+      #change(state, url, replace) {
+        const { clone, pack } = work();
+        const copy = clone(state, []).data;
         if (url !== undefined && url !== null) {
           const to = native.resolve(`${url}`);
           if (to === null || !moveTo(to)) {
             throw new DOMException('the document cannot have this URL', 'SecurityError');
           }
         }
-        this.#state = state;
+        historyState = copy;
+        native.historyPush(href, replace, pack(copy, []).plain);
       }
-      pushState(state, title, url) { this.#change(state, url); this.#length++; }
-      replaceState(state, title, url) { this.#change(state, url); }
-      back() {}
-      forward() {}
-      go() {}
+      pushState(state, title, url) { this.#change(state, url, false); this.#length++; }
+      replaceState(state, title, url) { this.#change(state, url, true); }
+      back() { native.historyGo(-1); }
+      forward() { native.historyGo(1); }
+      go(delta) {
+        if (delta | 0) native.historyGo(delta | 0);
+        else reload();
+      }
     }
     tag(History);
     return { History };

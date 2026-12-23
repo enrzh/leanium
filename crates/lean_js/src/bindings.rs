@@ -83,8 +83,28 @@ where
     move |scope: &mut v8::PinScope,
           args: v8::FunctionCallbackArguments,
           rv: v8::ReturnValue<v8::Value>| {
+        if ffi::shared(scope).multi.get() {
+            return crate::frames::routed(scope, args, rv, &callback);
+        }
         callback(scope, args, rv);
         crate::html::complete(scope);
+    }
+}
+
+/// Like [`guarded`], for functions that make no wrapper.
+fn in_its_document<F>(
+    callback: F,
+) -> impl for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy
+where
+    F: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy,
+{
+    move |scope: &mut v8::PinScope,
+          args: v8::FunctionCallbackArguments,
+          rv: v8::ReturnValue<v8::Value>| {
+        if ffi::shared(scope).multi.get() {
+            return crate::frames::routed(scope, args, rv, &callback);
+        }
+        callback(scope, args, rv);
     }
 }
 
@@ -235,7 +255,9 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
-        self.unguarded(scope, guarded(callback), length)
+        let callback = guarded(callback);
+        snapshot::record_function(callback);
+        self.build(scope, v8::FunctionTemplate::builder(callback), length)
     }
 
     fn unguarded(
@@ -244,6 +266,7 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
+        let callback = in_its_document(callback);
         snapshot::record_function(callback);
         self.build(scope, v8::FunctionTemplate::builder(callback), length)
     }
@@ -467,6 +490,8 @@ impl Templates {
 
         // What the document is an instance of; it adds nothing.
         let html_document = Interface::new(s, "HTMLDocument", Some(&document), 1);
+        let instance = html_document.template.instance_template(s);
+        window_property(s, instance, "defaultView");
 
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
@@ -484,6 +509,7 @@ impl Templates {
         crate::crypto::natives_into(s, natives);
         crate::layout::natives_into(s, natives);
         crate::canvas::natives_into(s, natives);
+        crate::frames::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -637,11 +663,25 @@ impl Templates {
         }
         let instance = template.instance_template(scope);
         instance.set_internal_field_count(1);
+        if name == "HTMLIFrameElement" {
+            window_property(scope, instance, "contentWindow");
+        }
         (
             v8::Global::new(scope, template),
             v8::Global::new(scope, instance),
         )
     }
+}
+
+/// See [`crate::frames::window_of`].
+fn window_property(
+    scope: &v8::PinScope<'_, '_, ()>,
+    template: v8::Local<v8::ObjectTemplate>,
+    name: &str,
+) {
+    let getter = v8::AccessorConfiguration::new(crate::frames::window_of)
+        .property_attribute(v8::PropertyAttribute::READ_ONLY);
+    template.set_accessor_with_configuration(js_name(scope, name).into(), getter);
 }
 
 fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s> {
@@ -854,6 +894,18 @@ pub(crate) fn node_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) ->
 /// Like [`node_arg`], but throws a `TypeError` if the value is not a node.
 fn require_node(scope: &mut v8::PinScope, args: &Args, index: i32) -> Option<NodeId> {
     let node = node_arg(scope, args.get(index));
+    require(scope, node, index)
+}
+
+/// The same for a node that is to be inserted, which may come from another
+/// document of the page.
+fn require_new_node(scope: &mut v8::PinScope, args: &Args, index: i32) -> Option<NodeId> {
+    let node = node_arg(scope, args.get(index))
+        .or_else(|| crate::frames::adopt(scope, args.get(index)));
+    require(scope, node, index)
+}
+
+fn require(scope: &mut v8::PinScope, node: Option<NodeId>, index: i32) -> Option<NodeId> {
     if node.is_none() {
         throw_type_error(
             scope,
@@ -906,7 +958,11 @@ fn illegal_constructor(scope: Scope, _args: Args, _rv: Ret) {
 
 /// `super()` in the constructor of a custom element, or `new` on its class.
 /// The prelude knows the definitions.
-fn construct_html_element(scope: Scope, args: Args, mut rv: Ret) {
+fn construct_html_element(scope: Scope, args: Args, rv: Ret) {
+    crate::frames::at_home(scope, |scope| construct_own_element(scope, args, rv));
+}
+
+fn construct_own_element(scope: Scope, args: Args, mut rv: Ret) {
     let construct = {
         let state = ffi::shared(scope).state.borrow();
         state
@@ -1118,7 +1174,7 @@ fn has_child_nodes(scope: Scope, args: Args, mut rv: Ret) {
 
 fn append_child(scope: Scope, args: Args, mut rv: Ret) {
     let Some(parent) = this(&args) else { return };
-    let Some(child) = require_node(scope, &args, 0) else {
+    let Some(child) = require_new_node(scope, &args, 0) else {
         return;
     };
     let result = ffi::shared(scope)
@@ -1133,7 +1189,7 @@ fn append_child(scope: Scope, args: Args, mut rv: Ret) {
 
 fn insert_before(scope: Scope, args: Args, mut rv: Ret) {
     let Some(parent) = this(&args) else { return };
-    let Some(child) = require_node(scope, &args, 0) else {
+    let Some(child) = require_new_node(scope, &args, 0) else {
         return;
     };
     let reference = if args.get(1).is_null_or_undefined() {
@@ -1176,7 +1232,7 @@ fn remove_child(scope: Scope, args: Args, mut rv: Ret) {
 
 fn replace_child(scope: Scope, args: Args, mut rv: Ret) {
     let Some(parent) = this(&args) else { return };
-    let Some(new) = require_node(scope, &args, 0) else {
+    let Some(new) = require_new_node(scope, &args, 0) else {
         return;
     };
     let Some(old) = require_node(scope, &args, 1) else {
@@ -1980,21 +2036,23 @@ fn indexed_getter(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
-    let Some(key) = Key::load(args.holder()) else {
-        return v8::Intercepted::kNo;
-    };
-    let object = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
-        collections::item(state, key, index).and_then(|n| wrap(scope, state, n))
-    };
-    crate::html::complete(scope);
-    match object {
-        Some(object) => {
-            rv.set(object.into());
-            v8::Intercepted::kYes
+    crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
+        let Some(key) = Key::load(args.holder()) else {
+            return v8::Intercepted::kNo;
+        };
+        let object = {
+            let state = &mut *ffi::shared(scope).state.borrow_mut();
+            collections::item(state, key, index).and_then(|n| wrap(scope, state, n))
+        };
+        crate::html::complete(scope);
+        match object {
+            Some(object) => {
+                rv.set(object.into());
+                v8::Intercepted::kYes
+            }
+            None => v8::Intercepted::kNo,
         }
-        None => v8::Intercepted::kNo,
-    }
+    })
 }
 
 fn indexed_query(
@@ -2003,15 +2061,17 @@ fn indexed_query(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
-    let Some(key) = Key::load(args.holder()) else {
-        return v8::Intercepted::kNo;
-    };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    if collections::item(state, key, index).is_none() {
-        return v8::Intercepted::kNo;
-    }
-    rv.set_int32(v8::PropertyAttribute::READ_ONLY.as_u32() as i32);
-    v8::Intercepted::kYes
+    crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
+        let Some(key) = Key::load(args.holder()) else {
+            return v8::Intercepted::kNo;
+        };
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        if collections::item(state, key, index).is_none() {
+            return v8::Intercepted::kNo;
+        }
+        rv.set_int32(v8::PropertyAttribute::READ_ONLY.as_u32() as i32);
+        v8::Intercepted::kYes
+    })
 }
 
 fn indexed_enumerator(
@@ -2019,17 +2079,19 @@ fn indexed_enumerator(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
-    let Some(key) = Key::load(args.holder()) else {
-        return;
-    };
-    let len = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
-        collections::length(state, key) as u32
-    };
-    let keys: Vec<v8::Local<v8::Value>> = (0..len)
-        .map(|i| v8::Integer::new_from_unsigned(scope, i).into())
-        .collect();
-    rv.set(v8::Array::new_with_elements(scope, &keys));
+    crate::frames::about(scope, args.holder(), (), |scope| {
+        let Some(key) = Key::load(args.holder()) else {
+            return;
+        };
+        let len = {
+            let state = &mut *ffi::shared(scope).state.borrow_mut();
+            collections::length(state, key) as u32
+        };
+        let keys: Vec<v8::Local<v8::Value>> = (0..len)
+            .map(|i| v8::Integer::new_from_unsigned(scope, i).into())
+            .collect();
+        rv.set(v8::Array::new_with_elements(scope, &keys));
+    })
 }
 
 // ----- timers -----
@@ -2053,7 +2115,8 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
             let Some(text) = to_text(scope, args.get(0)) else {
                 return;
             };
-            if !policy::allows(ffi::shared(scope), ContentKind::Eval, &text) {
+            let shared = ffi::shared(scope);
+            if !shared.place.allows_scripts() || !policy::allows(shared, ContentKind::Eval, &text) {
                 return throw_eval_error(scope);
             }
             if !may_compile(scope, text.len()) {
@@ -2340,7 +2403,7 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let shared = ffi::shared(scope);
-    if !policy::allows(shared, ContentKind::Handler, &source) {
+    if !shared.place.allows_scripts() || !policy::allows(shared, ContentKind::Handler, &source) {
         return;
     }
     if !may_compile(scope, source.len()) {
@@ -2500,7 +2563,10 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
     let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
     let inside = ffi::shared(scope).inside.as_ref();
-    let values: [v8::Local<v8::Value>; 8] = [
+    drop(state);
+    let origin = ffi::shared(scope).origin();
+    let state = ffi::shared(scope).state.borrow();
+    let values: [v8::Local<v8::Value>; 9] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.language).into(),
         js_str(scope, &state.url).into(),
@@ -2512,6 +2578,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
             v8::Integer::new_from_unsigned(scope, i.port_id.get()).into()
         }),
         inside.map_or(undefined, |i| js_str(scope, &i.name).into()),
+        js_str(scope, origin.text()).into(),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }

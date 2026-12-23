@@ -430,7 +430,7 @@ pub(crate) fn create(
         shared.workers.borrow_mut().requests.remove(&request);
         return Err(why);
     }
-    shared.mail.set_waker(shared.host.borrow_mut().waker());
+    crate::frames::set_waker(shared);
     let (outer, inner) = {
         let ports = &mut *shared.ports.borrow_mut();
         let (outer, inner) = Endpoint::pair(&ports.family);

@@ -142,11 +142,16 @@ pub(crate) fn may_generate<'s>(
 ) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
     // `eval` of something else than a string returns it.
     let codegen_allowed = v8::Local::<v8::String>::try_from(source).map_or(true, |s| {
-        s.length() <= ffi::shared(scope).limits.string && {
+        crate::frames::at_home(scope, |scope| {
+            if !ffi::shared(scope).place.allows_scripts()
+                || s.length() > ffi::shared(scope).limits.string
+            {
+                return false;
+            }
             let text = s.to_rust_string_lossy(scope);
             crate::limits::may_compile(scope, text.len())
                 && allows(ffi::shared(scope), ContentKind::Eval, &text)
-        }
+        })
     });
     v8::ModifyCodeGenerationFromStringsResult {
         codegen_allowed,

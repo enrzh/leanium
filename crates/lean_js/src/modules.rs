@@ -363,6 +363,20 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
+    crate::frames::at_home(scope, |scope| {
+        import(scope, resolver, options, referrer, specifier);
+    });
+    Some(promise)
+}
+
+/// Fetches what `import(specifier)` needs, or rejects it.
+fn import(
+    scope: &mut v8::PinScope,
+    resolver: v8::Local<v8::PromiseResolver>,
+    options: v8::Local<v8::Data>,
+    referrer: v8::Local<v8::Value>,
+    specifier: v8::Local<v8::String>,
+) {
     let shared = ffi::shared(scope);
     let specifier = specifier.to_rust_string_lossy(scope);
     let mut base = if referrer.is_string() {
@@ -401,7 +415,6 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
             resolver.reject(scope, error);
         }
     }
-    Some(promise)
 }
 
 /// Settles the `import()` calls whose graphs are complete.
@@ -486,10 +499,10 @@ fn meta_resolve(
 ) {
     let specifier = args.get(0).to_rust_string_lossy(scope);
     let base = args.data().to_rust_string_lossy(scope);
-    let found = ffi::shared(scope)
-        .modules
-        .borrow()
-        .resolve(&specifier, &base);
+    let found = crate::frames::at_home(scope, |scope| {
+        let modules = ffi::shared(scope).modules.borrow();
+        modules.resolve(&specifier, &base)
+    });
     match found {
         Ok(url) => rv.set(js_str(scope, &url).into()),
         Err(why) => throw(scope, &why),

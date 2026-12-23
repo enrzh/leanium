@@ -9,7 +9,7 @@
     if (typeof v !== 'object' || v === null) return `${v}`;
     try {
       if (v instanceof Error) return `${v.stack || v}`;
-      if (v instanceof Node) return v instanceof Element ? v.cloneNode(false).outerHTML : v.nodeName;
+      if (isNode(v)) return isElement(v) ? v.cloneNode(false).outerHTML : v.nodeName;
       return JSON.stringify(v) ?? String(v);
     } catch {
       return Object.prototype.toString.call(v);
@@ -65,11 +65,11 @@
     step();
   };
   define(window, {
-    window, self: window, frames: window, parent: window, top: window, length: 0,
+    window, self: window, frames: window,
     fetch,
     screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
     crossOriginIsolated: false,
-    closed: false, opener: null, frameElement: null, name: '', status: '',
+    opener: null, status: '',
     getComputedStyle, getSelection, CSS,
     matchMedia: (media) => new (the('MediaQueryList'))(only, `${media}`),
     scrollTo(...args) { scroll(null, false, args); },
@@ -77,27 +77,19 @@
     scrollBy(...args) { scroll(null, true, args); },
     focus() {}, blur() {}, print() {}, stop() {}, close() {},
     moveTo() {}, resizeTo() {}, moveBy() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
-    open() { native.log(3, 'window.open is not supported'); return null; },
+    open: openWindow,
     alert(m) { native.log(2, `alert: ${m}`); },
     confirm(m) { native.log(2, `confirm: ${m}`); return false; },
     prompt(m) { native.log(2, `prompt: ${m}`); return null; },
     reportError(e) { native.report(e); },
     postMessage(data, options, transfer) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-      let target = typeof options === 'object' && options !== null ? options.targetOrigin : options;
-      target = target === undefined ? '/' : `${target}`;
-      if (target !== '*' && target !== '/') {
-        const url = native.url(target);
-        if (url === null) throw new DOMException(`'${target}' is not an origin`, 'SyntaxError');
-        // Opaque origins, "null", are equal to none.
-        target = url[10] === 'null' ? '' : url[10];
-      }
-      const list = arguments.length > 2 ? transfer : typeof options === 'object' ? options?.transfer : undefined;
-      const { clone, transferOf, fireMessage } = work();
-      const message = clone(data, transferOf(list));
+      const [target, list] = targetOf(options, transfer, arguments.length);
+      const { clone, fireMessage } = work();
+      const message = clone(data, list);
       native.task(() => {
-        if (target !== '*' && target !== '/' && target !== parts.origin) return;
-        fireMessage(window, message, { origin: parts.origin, source: window });
+        if (target !== '*' && target !== '/' && target !== ownOrigin) return;
+        fireMessage(window, message, { origin: ownOrigin, source: window });
       });
     },
     requestIdleCallback(f, options) {
@@ -133,7 +125,7 @@
   const applyEnvironment = () => define(window, {
     innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
     devicePixelRatio: pixelRatio,
-    origin: parts.origin, isSecureContext: parts.protocol !== 'http:',
+    origin: ownOrigin, isSecureContext: parts.protocol !== 'http:',
   });
   applyEnvironment();
   exposeCanvas();
@@ -149,12 +141,14 @@
   // Makes the global object that of a worker, or fixes the document. A context
   // for a snapshot, which has no URL, stays open for both.
   const finish = () => {
-    if (workerPort !== undefined) work().enterWorker(workerPort, workerName);
-    else defineProperty(window, 'document', { configurable: false });
+    settle();
+    if (workerPort !== undefined) return work().enterWorker(workerPort, workerName);
+    defineProperty(window, 'document', { configurable: false });
+    defineProperty(window, 'top', { configurable: false });
   };
   const configure = () => {
     hideSharedMemory();
-    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName] = native.environment();
+    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin] = native.environment();
     href = startUrl;
     splitUrl();
     followClock();
@@ -203,6 +197,7 @@
     () => canvasParts?.flush(),
     recorded,
     the,
+    kin,
   );
   if (startUrl !== 'about:blank') finish();
 })

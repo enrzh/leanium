@@ -234,7 +234,7 @@
     return style;
   };
   const getComputedStyle = (element, pseudo) => {
-    if (!(element instanceof Element)) throw new TypeError("parameter 1 is not of type 'Element'");
+    if (!isElement(element)) throw new TypeError("parameter 1 is not of type 'Element'");
     const read = pseudo ? () => '' : (name) => native.computed(element, name) ?? '';
     return new (styleClass())(only, { value: read }, true);
   };
@@ -1296,7 +1296,10 @@
       #id = ++lastObserver; #callback;
       constructor(callback) { this.#callback = callbackArg(callback); }
       observe(target, options = {}) {
-        if (!(target instanceof Node)) throw new TypeError("parameter 1 is not of type 'Node'");
+        if (!(target instanceof Node)) {
+          if (observeElsewhere(this, 'MutationObserver', this.#callback, target, options)) return;
+          throw new TypeError("parameter 1 is not of type 'Node'");
+        }
         const filter = options.attributeFilter;
         const attributes = options.attributes ?? (filter !== undefined || options.attributeOldValue !== undefined);
         const data = options.characterData ?? options.characterDataOldValue !== undefined;
@@ -1312,8 +1315,9 @@
       disconnect() {
         native.disconnect(this.#id);
         mutationObservers.delete(this.#id);
+        for (const o of helpersOf(this)) o.disconnect();
       }
-      takeRecords() { return recordsOf(this.#id); }
+      takeRecords() { return [...recordsOf(this.#id), ...helpersOf(this).flatMap((o) => o.takeRecords())]; }
     }
     tag(MutationObserver);
     internals.deliver = () => {
@@ -1377,7 +1381,7 @@
       };
     };
     const needElement = (target) => {
-      if (!(target instanceof Element)) throw new TypeError("parameter 1 is not of type 'Element'");
+      if (!isElement(target)) throw new TypeError("parameter 1 is not of type 'Element'");
     };
     const parseMargin = (text) => {
       const sides = `${text ?? '0px'}`.trim().split(/\s+/).map((side) => {
@@ -1425,6 +1429,9 @@
       }
       observe(target) {
         needElement(target);
+        if (!(target instanceof Element) && observeElsewhere(this, 'IntersectionObserver', this.#callback, target, {
+          rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds,
+        })) return;
         const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
         if (native.watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
           watching(this.#id, (list) => {
@@ -1455,12 +1462,14 @@
       }
       unobserve(target) {
         needElement(target);
+        if (!(target instanceof Element)) return helpersOf(this).forEach((o) => o.unobserve(target));
         this.#once?.remove(target);
         unwatch(this.#id, target);
       }
       disconnect() {
         this.#once?.remove();
         this.#records = [];
+        for (const o of helpersOf(this)) o.disconnect();
         unwatch(this.#id);
       }
       get root() { return this.#root; }
@@ -1487,6 +1496,7 @@
       constructor(callback) { this.#callback = callbackArg(callback); }
       observe(target, options) {
         needElement(target);
+        if (!(target instanceof Element) && observeElsewhere(this, 'ResizeObserver', this.#callback, target, options)) return;
         const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
         if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
         if (native.watchSize(this.#id, target, box)) {
@@ -1505,12 +1515,14 @@
       }
       unobserve(target) {
         needElement(target);
+        if (!(target instanceof Element)) return helpersOf(this).forEach((o) => o.unobserve(target));
         this.#once?.remove(target);
         unwatch(this.#id, target);
       }
       disconnect() {
         this.#once?.remove();
         unwatch(this.#id);
+        for (const o of helpersOf(this)) o.disconnect();
       }
     }
     tag(ResizeObserver);
@@ -2139,7 +2151,6 @@
     configurable: true,
   });
   defineProperties(Document.prototype, {
-    defaultView: { get: () => window, enumerable: true, configurable: true },
     forms: list('form'), images: list('img'), scripts: list('script'), embeds: list('embed'),
     links: list('a[href], area[href]'), anchors: list('a[name]'),
   });
@@ -2208,11 +2219,13 @@
     createProcessingInstruction(target, data) { return this.createComment(`?${target} ${data}?`); },
     importNode(node, deep = false) {
       const copy = node.cloneNode(deep);
+      native.adopt(this, copy);
       upgradeTree(copy);
       return copy;
     },
     adoptNode(node) {
       if (node instanceof ShadowRoot) throw new DOMException('a shadow root stays with its host', 'HierarchyRequestError');
+      if (native.adopt(this, node)) return node;
       const from = inert.get(node.getRootNode()) ?? document;
       node.parentNode?.removeChild(node);
       if (from !== this && definitions.size > 0) {

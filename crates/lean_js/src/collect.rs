@@ -6,11 +6,13 @@
 //! one GC the wrappers of each detached tree are linked to each other and held
 //! weakly. Whatever survives was reachable.
 
+use std::rc::Rc;
+
 use lean_dom::{NodeId, NodeKind};
 
 use crate::ffi::{self, Slot};
 use crate::node::subtree;
-use crate::state::{State, MIN_COLLECT};
+use crate::state::{Shared, State, MIN_COLLECT};
 
 struct Candidate {
     root: NodeId,
@@ -41,7 +43,27 @@ pub(crate) fn collect(scope: &mut v8::PinScope) {
         prepare(scope, &mut shared.state.borrow_mut())
     };
     scope.low_memory_notification();
-    crate::canvas::sweep(scope);
+    finish(scope, shared, candidates);
+}
+
+/// The same for several documents, with a single GC.
+pub(crate) fn collect_all(scope: &mut v8::PinScope, all: &[Rc<Shared>]) {
+    let candidates: Vec<_> = {
+        v8::scope!(let scope, scope);
+        let documents = all.iter();
+        documents
+            .map(|s| prepare(scope, &mut s.state.borrow_mut()))
+            .collect()
+    };
+    scope.low_memory_notification();
+    for (shared, candidates) in all.iter().zip(candidates) {
+        finish(scope, shared, candidates);
+    }
+}
+
+/// After the GC: frees the trees that nothing holds.
+fn finish(scope: &mut v8::PinScope, shared: &Shared, candidates: Vec<Candidate>) {
+    crate::canvas::sweep(shared);
     let state = &mut *shared.state.borrow_mut();
     let freed = state.collections.sweep();
     scope.adjust_amount_of_external_allocated_memory(-freed);

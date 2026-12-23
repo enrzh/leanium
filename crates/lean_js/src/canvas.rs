@@ -385,8 +385,7 @@ impl Canvases {
 }
 
 /// Tells the host of canvases that are gone. Called with nothing borrowed.
-pub(crate) fn sweep(isolate: &v8::Isolate) {
-    let shared = ffi::shared(isolate);
+pub(crate) fn sweep(shared: &crate::state::Shared) {
     if shared.state.borrow().canvases.is_empty() {
         return;
     }
