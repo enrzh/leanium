@@ -12,7 +12,7 @@ use harfrust::ShapePlan;
 use skrifa::Font;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 /// Faces kept open at once, apart from those that contexts still use.
 const MAX_FACES: usize = 96;
@@ -81,8 +81,9 @@ struct Source {
     data: Weak<Blob<u8>>,
 }
 
+/// What is open. The lock is held for no file and no search.
+#[derive(Default)]
 struct Fonts {
-    installed: Installed,
     sources: HashMap<Arc<Path>, Source>,
     faces: HashMap<FaceKey, Open>,
     clock: u64,
@@ -94,45 +95,54 @@ static FONTS: Mutex<Option<Fonts>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut Fonts) -> T) -> T {
     let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
-    f(fonts.get_or_insert_with(|| Fonts {
-        installed: Installed::new(),
-        sources: HashMap::new(),
-        faces: HashMap::new(),
-        clock: 0,
-        numbers: HashMap::new(),
-    }))
+    f(fonts.get_or_insert_default())
 }
 
-/// Finds out which fonts are installed, unless that is known already. It takes
-/// some milliseconds, so a program can do it on another thread while it waits
-/// for the network.
+/// The index of the installed fonts. The first one to ask makes it, and only
+/// those who need it wait for that.
+fn installed() -> &'static Installed {
+    static INSTALLED: OnceLock<Installed> = OnceLock::new();
+    INSTALLED.get_or_init(Installed::new)
+}
+
+/// Starts to find out which fonts are installed and returns at once. That
+/// takes some milliseconds on another thread, while a program waits for the
+/// network. Not needed: the first text finds out if nobody has. It can be
+/// called at any time, by any thread and more than once.
 pub fn find_fonts() {
-    with(|_| ());
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let search = std::thread::Builder::new().name("lean-fonts".into());
+        // Without a thread, it is done when it is needed.
+        drop(search.spawn(|| {
+            installed();
+        }));
+    });
 }
 
 /// The installed family with a name, whatever its case.
 pub(crate) fn by_name(name: &str) -> Option<FamilyId> {
-    with(|f| f.installed.by_name(name))
+    installed().by_name(name)
 }
 
 /// The faces of an installed family.
 pub(crate) fn family(id: FamilyId) -> Option<FamilyInfo> {
-    with(|f| f.installed.family(id))
+    installed().family(id)
 }
 
 /// The installed families for a generic one.
 pub(crate) fn generic(family: GenericFamily) -> Vec<FamilyId> {
-    with(|f| f.installed.generic(family))
+    installed().generic(family)
 }
 
 /// Any installed family.
 pub(crate) fn any() -> Option<FamilyId> {
-    with(|f| f.installed.any())
+    installed().any()
 }
 
 /// Installed families with a script.
 pub(crate) fn fallbacks(key: FallbackKey) -> Vec<FamilyId> {
-    with(|f| f.installed.fallbacks(key))
+    installed().fallbacks(key)
 }
 
 impl Fonts {
@@ -154,35 +164,62 @@ impl Fonts {
         Some((number, info.index(), axes.clone()))
     }
 
-    /// The file of a face, mapped once.
-    fn data(&mut self, info: &FontInfo) -> Option<Arc<Blob<u8>>> {
+    /// The file of a face, if it is mapped.
+    fn mapped(&self, info: &FontInfo) -> Option<Arc<Blob<u8>>> {
         let SourceKind::Path(path) = info.source().kind() else {
             return None;
         };
-        let source = self.sources.get_mut(&**path)?;
-        if let Some(data) = source.data.upgrade() {
-            return Some(data);
+        self.sources.get(&**path)?.data.upgrade()
+    }
+
+    /// Keeps the file of a face, unless another thread was faster.
+    fn map(&mut self, info: &FontInfo, data: Arc<Blob<u8>>) -> Arc<Blob<u8>> {
+        if let Some(known) = self.mapped(info) {
+            return known;
         }
-        let data = Arc::new(info.load(None)?);
-        source.data = Arc::downgrade(&data);
-        Some(data)
+        if let SourceKind::Path(path) = info.source().kind() {
+            if let Some(source) = self.sources.get_mut(&**path) {
+                source.data = Arc::downgrade(&data);
+            }
+        }
+        data
+    }
+
+    /// The face with a key, if it is open.
+    fn face(&mut self, key: &FaceKey) -> Option<Arc<Face>> {
+        self.clock += 1;
+        let open = self.faces.get_mut(key)?;
+        open.used = self.clock;
+        Some(open.face.clone())
     }
 }
 
 /// Opens a face of the system, or finds it open. `None` if it is broken or is
 /// none of the system's.
 pub(crate) fn open(info: &FontInfo, axes: &Axes) -> Option<Arc<Face>> {
-    with(|f| {
+    let (key, face, data) = with(|f| {
         let key = f.key(info, axes)?;
-        f.clock += 1;
-        if let Some(open) = f.faces.get_mut(&key) {
-            open.used = f.clock;
-            return Some(open.face.clone());
+        let face = f.face(&key);
+        Some((key, face, f.mapped(info)))
+    })?;
+    if face.is_some() {
+        return face;
+    }
+    // Others go on meanwhile. If two open the same face, the first one counts.
+    let data = match data {
+        Some(data) => data,
+        None => {
+            let new = Arc::new(info.load(None)?);
+            with(|f| f.map(info, new))
         }
-        let data = f.data(info)?;
-        let bytes = data.len();
-        let data: crate::fonts::FontBytes = data;
-        let face = Face::new(Font::new(data, info.index())?, axes, bytes);
+    };
+    let bytes = data.len();
+    let data: crate::fonts::FontBytes = data;
+    let face = Face::new(Font::new(data, info.index())?, axes, bytes);
+    with(|f| {
+        if let Some(known) = f.face(&key) {
+            return Some(known);
+        }
         f.make_room(bytes);
         let used = f.clock;
         f.faces.insert(
@@ -266,5 +303,24 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &open(info, &none).expect("a font")));
         let n = |skew| number(info, &none, false, skew, || 1000 + u32::from(skew as u8));
         assert_eq!((n(0), n(1), n(0)), (Some(1000), Some(1001), Some(1000)));
+    }
+
+    #[test]
+    fn threads_share_what_they_open() {
+        find_fonts();
+        find_fonts();
+        let axes = vec![(*b"wght", 512f32.to_bits())];
+        let open_it = || {
+            let family = by_name("Times").and_then(family).expect("installed");
+            let info = &family.fonts()[0];
+            (open(info, &axes).expect("a font"), open(info, &Axes::new()).expect("a font"))
+        };
+        let all = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8).map(|_| s.spawn(open_it)).collect();
+            threads.into_iter().map(|t| t.join().expect("no panic")).collect::<Vec<_>>()
+        });
+        for (a, b) in &all {
+            assert!(Arc::ptr_eq(a, &all[0].0) && Arc::ptr_eq(b, &all[0].1));
+        }
     }
 }
