@@ -207,13 +207,30 @@ keywords! {
     /// containing block.
     TextAlign {
         Start = "start", End = "end", Left = "left", Right = "right", Center = "center",
-        Justify = "justify" | "justify-all",
+        Justify = "justify", JustifyAll = "justify-all",
         LegacyLeft = "-webkit-left" | "-moz-left",
         LegacyCenter = "-webkit-center" | "-moz-center",
         LegacyRight = "-webkit-right" | "-moz-right",
     }
-    /// `text-transform`.
-    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize", }
+    /// `text-align-last`.
+    TextAlignLast {
+        Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right", Center = "center",
+        Justify = "justify", MatchParent = "match-parent",
+    }
+    /// `line-break`.
+    LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere", }
+    /// `text-transform`; see [`TextTransform::parts`].
+    TextTransform {
+        None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize",
+        FullWidth = "full-width", UppercaseFullWidth = "uppercase full-width",
+        LowercaseFullWidth = "lowercase full-width", CapitalizeFullWidth = "capitalize full-width",
+        FullSizeKana = "full-size-kana", UppercaseFullSizeKana = "uppercase full-size-kana",
+        LowercaseFullSizeKana = "lowercase full-size-kana", CapitalizeFullSizeKana = "capitalize full-size-kana",
+        FullBoth = "full-width full-size-kana", UppercaseFullBoth = "uppercase full-width full-size-kana",
+        LowercaseFullBoth = "lowercase full-width full-size-kana",
+        CapitalizeFullBoth = "capitalize full-width full-size-kana",
+        MathAuto = "math-auto",
+    }
     /// `white-space`.
     WhiteSpace {
         Normal = "normal", Nowrap = "nowrap", Pre = "pre",
@@ -460,6 +477,50 @@ impl CalcNode {
                 .fold(f32::NEG_INFINITY, f32::max),
             CalcNode::Within(_, l) => l.resolve(basis),
         }
+    }
+}
+
+/// The values of `text-transform` by what they do to widths and kana, and to
+/// the case of letters.
+const TRANSFORMS: [[TextTransform; 4]; 4] = {
+    use TextTransform::*;
+    [
+        [None, Uppercase, Lowercase, Capitalize],
+        [
+            FullWidth,
+            UppercaseFullWidth,
+            LowercaseFullWidth,
+            CapitalizeFullWidth,
+        ],
+        [
+            FullSizeKana,
+            UppercaseFullSizeKana,
+            LowercaseFullSizeKana,
+            CapitalizeFullSizeKana,
+        ],
+        [
+            FullBoth,
+            UppercaseFullBoth,
+            LowercaseFullBoth,
+            CapitalizeFullBoth,
+        ],
+    ]
+};
+
+impl TextTransform {
+    /// What it does to the case of letters, whether they become as wide as
+    /// ideographs, and whether small kana become large.
+    pub fn parts(self) -> (TextTransform, bool, bool) {
+        for (i, row) in TRANSFORMS.iter().enumerate() {
+            if let Some(k) = row.iter().position(|t| *t == self) {
+                return (TRANSFORMS[0][k], i & 1 != 0, i & 2 != 0);
+            }
+        }
+        (self, false, false)
+    }
+
+    pub(crate) fn from_parts(case: usize, full_width: bool, full_size_kana: bool) -> Self {
+        TRANSFORMS[usize::from(full_width) + 2 * usize::from(full_size_kana)][case.min(3)]
     }
 }
 

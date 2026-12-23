@@ -263,7 +263,7 @@ keyword_parsers! {
     scroll_behavior: ScrollBehavior, overscroll_behavior: OverscrollBehavior, snap_stop: SnapStop,
     snap_axis: SnapAxis, snap_edge: SnapEdge, scrollbar_width: ScrollbarWidth,
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
-    text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
+    text_align_last: TextAlignLast, line_break: LineBreak, white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
@@ -1097,6 +1097,34 @@ pub(crate) fn spacing(input: &mut Parser, cx: &Cx) -> Res<f32> {
     })
 }
 
+/// `hanging-punctuation`: 1 is `first`, 2 `last`, 4 `force-end` and 8
+/// `allow-end`.
+pub(crate) fn hanging_punctuation(input: &mut Parser, _: &Cx) -> Res<u8> {
+    if try_word(input, "none") {
+        return Ok(0);
+    }
+    let mut out = 0;
+    while !input.is_exhausted() {
+        let word = input.expect_ident_cloned()?;
+        let is = |s: &str| word.eq_ignore_ascii_case(s);
+        let bit = match () {
+            _ if is("first") => 1,
+            _ if is("last") => 2,
+            _ if is("force-end") => 4,
+            _ if is("allow-end") => 8,
+            _ => return err(),
+        };
+        if out & bit != 0 || bit > 2 && out > 3 {
+            return err();
+        }
+        out |= bit;
+    }
+    match out {
+        0 => err(),
+        v => Ok(v),
+    }
+}
+
 pub(crate) fn text_align(input: &mut Parser, cx: &Cx) -> Res<TextAlign> {
     use TextAlign::*;
     if let Some(a) = try_ident(input, TextAlign::from_keyword) {
@@ -1136,8 +1164,42 @@ pub(crate) fn text_indent(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> 
     Ok(v)
 }
 
+/// A length is stored as a negative number.
 pub(crate) fn tab_size(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    positive_number(input, cx)
+    if let Ok(n) = input.try_parse(|i| positive_number(i, cx)) {
+        return Ok(n);
+    }
+    match positive(input, cx)? {
+        LengthPercentage::Px(v) => Ok(if v > 0.0 { -v } else { 0.0 }),
+        _ => err(),
+    }
+}
+
+pub(crate) fn text_transform(input: &mut Parser, _: &Cx) -> Res<TextTransform> {
+    let one = input.try_parse(|i| {
+        let t = ident(i, TextTransform::from_keyword)?;
+        i.expect_exhausted().map(|_| t).or_else(|_| err())
+    });
+    if one.is_ok() {
+        return one;
+    }
+    let (mut case, mut wide, mut kana) = (0, false, false);
+    while !input.is_exhausted() {
+        let word = input.expect_ident_cloned()?;
+        let is = |s: &str| word.eq_ignore_ascii_case(s);
+        match () {
+            _ if case == 0 && is("uppercase") => case = 1,
+            _ if case == 0 && is("lowercase") => case = 2,
+            _ if case == 0 && is("capitalize") => case = 3,
+            _ if !wide && is("full-width") => wide = true,
+            _ if !kana && is("full-size-kana") => kana = true,
+            _ => return err(),
+        }
+    }
+    match (case, wide, kana) {
+        (0, false, false) => err(),
+        _ => Ok(TextTransform::from_parts(case, wide, kana)),
+    }
 }
 
 pub(crate) fn border_spacing(input: &mut Parser, cx: &Cx) -> Res<BorderSpacing> {

@@ -376,6 +376,7 @@ const PREFIXED: &[PropertyId] = &[
     P::BoxShadow,
     P::Appearance,
     P::Hyphens,
+    P::LineBreak,
     P::FlexDirection,
     P::FlexWrap,
     P::FlexGrow,

@@ -169,6 +169,13 @@ longhands! {
         "line-height" line_height: LineHeight = LineHeight::Normal, LineHeight, p::line_height;
         /// Inline alignment.
         "text-align" text_align: TextAlign = TextAlign::Start, TextAlign, p::text_align;
+        /// Alignment of the last line of a paragraph.
+        "text-align-last" text_align_last: TextAlignLast = TextAlignLast::Auto, TextAlignLast, p::text_align_last;
+        /// How strict the rules for breaks between ideographs are.
+        "line-break" line_break: LineBreak = LineBreak::Auto, LineBreak, p::line_break;
+        /// Marks that may stand outside of the line: 1 is `first`, 2 `last`,
+        /// 4 `force-end` and 8 `allow-end`.
+        "hanging-punctuation" hanging_punctuation: u8 = 0, HangingPunctuation, p::hanging_punctuation;
         /// First-line indent; percentages refer to the containing block width.
         "text-indent" text_indent: LengthPercentage = LengthPercentage::ZERO, TextIndent, p::text_indent;
         /// Case conversion.
@@ -187,7 +194,7 @@ longhands! {
         "letter-spacing" letter_spacing: f32 = 0.0, LetterSpacing, p::spacing;
         /// Extra px at each space.
         "word-spacing" word_spacing: f32 = 0.0, WordSpacing, p::spacing;
-        /// Tab stops, in spaces.
+        /// Tab stops, in spaces; less than zero is a distance in px.
         "tab-size" tab_size: f32 = 8.0, TabSize, p::tab_size;
         /// Marker style.
         "list-style-type" list_style_type: ListStyleType = ListStyleType::Disc, ListStyleType, p::list_style_type;
