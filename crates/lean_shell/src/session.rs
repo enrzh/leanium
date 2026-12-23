@@ -1090,7 +1090,7 @@ impl<'a> PageSession<'a> {
                     by_url.insert(url.clone(), None);
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
-                Asset::Font { .. } => {}
+                Asset::Font { .. } | Asset::Drawing(_) => {}
             }
             self.fetch(asset, job);
         }
@@ -2148,6 +2148,11 @@ impl<'a> PageSession<'a> {
                     }
                     images.by_node.insert(e.node, shown);
                 }
+                for u in found.uses {
+                    if images.drawings.borrow_mut().refers(u.svg, &u.link, &u.request.url) {
+                        jobs.push(images::drawing_job(u.request, opts));
+                    }
+                }
                 for request in found.styles {
                     if !images.by_url.contains_key(request.url.as_str()) {
                         images.by_url.insert(request.url.to_string(), None);
@@ -2235,6 +2240,14 @@ impl<'a> PageSession<'a> {
                     }
                     v.images.by_url.insert(url, Some(image));
                     // A layout made for a script lacks the picture.
+                    v.layout_version = None;
+                }
+                Asset::Drawing(url) => {
+                    let Ok(body) = result else { continue };
+                    let v = &mut *self.view.borrow_mut();
+                    let users = v.images.drawings.borrow_mut().arrived(&url, &body);
+                    self.pending.arrived |= !users.is_empty();
+                    self.engine.doc(|d| v.arrived.extend(users.into_iter().filter(|n| connected(d, *n))));
                     v.layout_version = None;
                 }
                 Asset::Font { rule, source, url } => self.font_arrived(rule, source, url, result),

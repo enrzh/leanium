@@ -1711,6 +1711,32 @@ fn clip_path_inset_cuts_painting_and_hits() {
 }
 
 #[test]
+fn clip_path_shapes() {
+    let clip = |shape: &str| {
+        let p = page(&format!("<div id=a style='width:40px;height:20px;background:red;clip-path:{shape}'></div>"));
+        let list = p.paint();
+        let clip = list.commands().iter().find_map(|c| match c {
+            Command::PushClipRoundedRect(i) => {
+                let c = list.rounded_rects()[*i as usize];
+                Some((c.rect, c.radii.top_left))
+            }
+            // Square corners.
+            Command::PushClipRect(r) => Some((*r, (0.0, 0.0))),
+            _ => None,
+        });
+        clip.map(|(r, c)| ([r.x, r.y, r.width, r.height], c))
+    };
+    assert_eq!(clip("circle()"), Some(([10.0, 0.0, 20.0, 20.0], (10.0, 10.0))));
+    assert_eq!(clip("circle(5px at 0 100%)"), Some(([-5.0, 15.0, 10.0, 10.0], (5.0, 5.0))));
+    assert_eq!(clip("circle(farthest-side at left)"), Some(([-40.0, -30.0, 80.0, 80.0], (40.0, 40.0))));
+    assert_eq!(clip("ellipse(50% 25%)"), Some(([0.0, 5.0, 40.0, 10.0], (20.0, 5.0))));
+    assert_eq!(clip("ellipse(at 10px 5px)"), Some(([0.0, 0.0, 20.0, 10.0], (10.0, 5.0))));
+    assert_eq!(clip("polygon(0 0, 50% 0, 50% 100%, 0 100%)"), Some(([0.0, 0.0, 20.0, 20.0], (0.0, 0.0))));
+    assert_eq!(clip("polygon(0 0, 0 0, 0 0)"), Some(([0.0, 0.0, 0.0, 0.0], (0.0, 0.0))));
+    assert_eq!(clip("path('M0 0h1')"), None);
+}
+
+#[test]
 fn borders_in_two_tones() {
     let p = page("<div style='border:4px inset #808080;height:9px'></div>");
     let list = p.paint();

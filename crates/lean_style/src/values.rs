@@ -939,12 +939,30 @@ impl Field for ContainerNames {
     }
 }
 
+/// The radius of `circle()` and `ellipse()`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeRadius {
+    /// Up to the closest side.
+    ClosestSide,
+    /// Up to the farthest side.
+    FarthestSide,
+    /// Percentages refer to the box in that direction, for a circle to its
+    /// diagonal by the square root of two.
+    Length(LengthPercentage),
+}
+
 /// `clip-path`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClipPath {
     /// `inset()` of the border box: distances from the top, right, bottom and
     /// left, and the corners clockwise from the top left.
     Inset([LengthPercentage; 4], [CornerRadius; 4]),
+    /// `circle()`: radius and centre in the border box.
+    Circle(ShapeRadius, Position2D),
+    /// `ellipse()`: horizontal and vertical radius, and the centre.
+    Ellipse([ShapeRadius; 2], Position2D),
+    /// The points of `polygon()`.
+    Polygon(Box<[(LengthPercentage, LengthPercentage)]>),
     /// Another shape, which is not supported and does not clip.
     Other,
 }
@@ -1136,7 +1154,11 @@ impl Field for Rc<ClipPath> {
         }
     }
     fn heap(&self) -> usize {
-        16 + size_of::<ClipPath>()
+        let points = match &**self {
+            ClipPath::Polygon(points) => size_of_val(&**points),
+            _ => 0,
+        };
+        16 + size_of::<ClipPath>() + points
     }
 }
 

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_dom::{atoms as a, Document, NodeId};
+use lean_dom::{atoms as a, Document, Namespace, NodeId};
 use lean_layout::{layout_document, LayoutResult, NoImages, Size};
 use lean_net::Client;
 use lean_paint::{unpack_font, FontContext, ImageError, ImageStore};
@@ -19,8 +19,9 @@ use crate::fonts::{self, walk_displayed};
 use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job, Wake};
-use crate::security::{Destination, PageSecurity, SubresourceRequest};
+use crate::security::{Credentials, Destination, PageSecurity, RequestMode, SubresourceRequest};
 use crate::shadow::{around, below};
+use crate::svg::without_fragment;
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 use crate::warm::Known;
 
@@ -101,6 +102,8 @@ fn density(c: &Candidate, slot: f32) -> f32 {
 pub(crate) enum Asset {
     /// The picture of a URL.
     Image(String),
+    /// A file that drawings in the document refer to, by URL without fragment.
+    Drawing(String),
     /// The font of an `@font-face` rule, from the source with this number.
     Font {
         rule: usize,
@@ -160,12 +163,47 @@ pub(crate) struct Element {
     pub lazy: bool,
 }
 
+/// A `<use>` that refers to another file.
+pub(crate) struct Use {
+    /// The `<svg>` element around everything.
+    pub svg: NodeId,
+    /// The reference as written.
+    pub link: String,
+    pub request: SubresourceRequest,
+}
+
+/// The request for the file of a [`Use`].
+fn external_use(doc: &Document, node: NodeId, base: &Url) -> Option<Use> {
+    let href = |namespace| doc.attrs(node).find(|a| a.namespace == namespace && doc.atom_str(a.name) == "href");
+    let link = href(Namespace::None).or_else(|| href(Namespace::XLink))?.value.trim();
+    if link.starts_with('#') || !link.contains('#') {
+        return None;
+    }
+    let url = resolve_url(Some(base), link).filter(|u| u.scheme() != "data")?;
+    let svg = around(doc, node).filter(|n| doc.tag(*n) == Some(a::SVG)).last()?;
+    // Other origins may not be used, whatever they say.
+    let mut request = SubresourceRequest::new(url, Destination::Image);
+    request.mode = RequestMode::SameOrigin;
+    request.credentials = Credentials::SameOrigin;
+    Some(Use { svg, link: link.to_owned(), request })
+}
+
+/// The job for the file of a [`Use`].
+pub(crate) fn drawing_job(mut request: SubresourceRequest, opts: &LoadOptions) -> (Asset, Job) {
+    request.accept = ACCEPT_IMAGE;
+    request.url.set_fragment(None);
+    let asset = Asset::Drawing(without_fragment(&request.url));
+    (asset, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout })
+}
+
 /// The pictures that a page shows.
 #[derive(Default)]
 pub(crate) struct Found {
     pub elements: Vec<Element>,
     /// Those that styles name.
     pub styles: Vec<SubresourceRequest>,
+    /// The places in other files that drawings refer to.
+    pub uses: Vec<Use>,
 }
 
 /// The reference of an element that shows a picture, with its density and
@@ -228,6 +266,9 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
                     && doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
                 found.elements.push(Element { node, request, density, lazy });
             }
+        }
+        if doc.namespace(node) == Some(Namespace::Svg) && doc.tag_name(node) == Some("use") {
+            found.uses.extend(external_use(doc, node, base));
         }
         if left.is_empty() {
             return;
@@ -342,6 +383,11 @@ pub(crate) fn load_images(
             jobs.push(image_job(request, opts));
         }
     }
+    for u in found.uses {
+        if images.drawings.borrow_mut().refers(u.svg, &u.link, &u.request.url) {
+            jobs.push(drawing_job(u.request, opts));
+        }
+    }
     for request in found.styles {
         if seen.insert(request.url.to_string()) {
             jobs.push(image_job(request, opts));
@@ -372,7 +418,7 @@ pub(crate) fn load_images(
                 early_images.contains(url)
             }
             Asset::Font { rule, source, url } => matches!(early_fonts.want(url, *rule, *source), Known::Flying),
-            Asset::EarlyFont(_) => false,
+            Asset::EarlyFont(_) | Asset::Drawing(_) => false,
         };
         *in_flight += 1;
         if known {
@@ -434,6 +480,10 @@ pub(crate) fn load_images(
         early_in_flight -= usize::from(was_early);
         match asset {
             Asset::EarlyFont(_) => {}
+            Asset::Drawing(url) => match result {
+                Ok(body) => drop(images.drawings.borrow_mut().arrived(&url, &body)),
+                Err(why) => fail(&url, ResourceKind::Image, why),
+            },
             Asset::Image(url) => match result.map(|body| add(&images.store, body)) {
                 Ok(Ok(image)) => {
                     images.by_url.insert(url, image);

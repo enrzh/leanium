@@ -847,13 +847,13 @@ pub(crate) fn font_family(input: &mut Parser, _: &Cx) -> Res<List<FontFamily>> {
         let is = |k: &str| single && name.eq_ignore_ascii_case(k);
         Ok(match () {
             _ if is("serif") || is("ui-serif") => FontFamily::Serif,
-            _ if is("sans-serif") || is("ui-sans-serif") => FontFamily::SansSerif,
+            _ if is("sans-serif") => FontFamily::SansSerif,
             _ if is("monospace") || is("ui-monospace") || is("-webkit-monospace") => {
                 FontFamily::Monospace
             }
             _ if is("cursive") => FontFamily::Cursive,
             _ if is("fantasy") => FontFamily::Fantasy,
-            _ if is("system-ui") || is("-apple-system") || is("blinkmacsystemfont") => {
+            _ if is("system-ui") || is("ui-sans-serif") || is("-apple-system") || is("blinkmacsystemfont") => {
                 FontFamily::SystemUi
             }
             _ if is("emoji") => FontFamily::Emoji,
@@ -2505,10 +2505,27 @@ fn positive_px(i: &mut Parser, cx: &Cx) -> Res<f32> {
         .ok_or_else(|| ParseError::custom(()))
 }
 
-pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>> {
-    let inset = input.try_parse(|i| {
-        i.expect_function_matching("inset")?;
-        let shape = i.parse_nested_block(|i| -> Res<ClipPath> {
+fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
+    let radius = |i: &mut Parser| -> Res<ShapeRadius> {
+        if try_word(i, "closest-side") {
+            return Ok(ShapeRadius::ClosestSide);
+        }
+        if try_word(i, "farthest-side") {
+            return Ok(ShapeRadius::FarthestSide);
+        }
+        let r = length_percentage(i, cx)?;
+        let negative = r.to_px().is_some_and(|r| r < 0.0);
+        if negative { err() } else { Ok(ShapeRadius::Length(r)) }
+    };
+    let centre = |i: &mut Parser| -> Res<Position2D> {
+        if try_word(i, "at") {
+            return position_2d(i, cx);
+        }
+        let half = || LengthPercentage::Percent(0.5);
+        Ok(Position2D { x: half(), y: half() })
+    };
+    match name {
+        "inset" => {
             let sides = four(i, |i| length_percentage(i, cx))?;
             let corners = match try_word(i, "round") {
                 true => corners(i, cx)?,
@@ -2518,12 +2535,35 @@ pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>
                 }),
             };
             Ok(ClipPath::Inset(sides, corners))
-        })?;
+        }
+        "circle" => {
+            let r = i.try_parse(radius).unwrap_or(ShapeRadius::ClosestSide);
+            Ok(ClipPath::Circle(r, centre(i)?))
+        }
+        "ellipse" => {
+            let both = i.try_parse(|i| -> Res<_> { Ok([radius(i)?, radius(i)?]) });
+            Ok(ClipPath::Ellipse(both.unwrap_or([ShapeRadius::ClosestSide, ShapeRadius::ClosestSide]), centre(i)?))
+        }
+        "polygon" => {
+            if try_word(i, "nonzero") || try_word(i, "evenodd") {
+                i.expect_comma()?;
+            }
+            let point = |i: &mut Parser| Ok((length_percentage(i, cx)?, length_percentage(i, cx)?));
+            Ok(ClipPath::Polygon(i.parse_comma_separated(point)?.into()))
+        }
+        _ => err(),
+    }
+}
+
+pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>> {
+    let shape = input.try_parse(|i| {
+        let name = i.expect_function()?.to_ascii_lowercase();
+        let shape = i.parse_nested_block(|i| basic_shape(&name, i, cx))?;
         let _ = i.try_parse(|i| i.expect_ident_matching("border-box"));
         i.expect_exhausted()?;
         Ok(shape)
     });
-    if let Ok(shape) = inset.map_err(|_: ParseError<()>| ()) {
+    if let Ok(shape) = shape.map_err(|_: ParseError<()>| ()) {
         return Ok(Some(Rc::new(shape)));
     }
     let other = effect(input, true, Effect::Stacks)?;

@@ -3,8 +3,8 @@
 //! `lean_paint` draws SVG files, so an element becomes a small file: its
 //! subtree as XML, with what the page decides about it written into
 //! attributes. That is the colour behind `currentColor`, the paint that style
-//! sheets give (`fill` and the like), and the symbols elsewhere in the document
-//! that `<use>` refers to.
+//! sheets give (`fill` and the like), and the symbols that `<use>` refers to,
+//! elsewhere in the document or in a file of the same origin.
 //!
 //! `lean_style` does not interpret the paint properties of SVG. In style sheets
 //! they are the custom properties of [`PAINT_PROPERTIES`] for it, which cascade,
@@ -13,12 +13,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use lean_dom::{atoms as a, Atom, Document, Namespace, NodeId};
 use lean_layout::{ResolvedImage, Size};
 use lean_paint::ImageStore;
-use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Visibility, PAINT_PROPERTIES};
+use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Url, Visibility, PAINT_PROPERTIES};
 
 use crate::security::PageSecurity;
 use crate::shadow::below;
@@ -178,6 +179,49 @@ impl Shared {
     }
 }
 
+/// A file that `<use>` refers to.
+struct File {
+    doc: Document,
+    styles: StyleMap,
+    ids: HashMap<Atom, NodeId>,
+    /// In front of its ids, which could be those of the page too.
+    prefix: String,
+}
+
+impl File {
+    fn new(body: &[u8], number: usize) -> File {
+        let doc = lean_dom::parse_html(body, Some("utf-8"));
+        let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(1.0, 1.0));
+        let mut ids = HashMap::new();
+        for n in doc.descendants(doc.root()) {
+            if let Some(id) = doc.id(n) {
+                ids.entry(id).or_insert(n);
+            }
+        }
+        File { doc, styles, ids, prefix: format!("leanium{number}-") }
+    }
+}
+
+/// The files that drawings of a page refer to.
+#[derive(Default)]
+struct Files {
+    /// URLs without fragment, by what is written in the document.
+    links: HashMap<String, String>,
+    /// By URL without fragment; `None` for those that are on their way or
+    /// failed.
+    known: HashMap<String, Option<Rc<File>>>,
+    /// The `<svg>` elements that need them.
+    users: HashMap<String, HashSet<NodeId>>,
+}
+
+impl Files {
+    /// The file behind a reference and the id in it.
+    fn find(&self, link: &str) -> Option<(Rc<File>, String)> {
+        let (_, id) = link.split_once('#')?;
+        Some((self.known.get(self.links.get(link)?)?.clone()?, id.to_owned()))
+    }
+}
+
 struct Writer<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
@@ -188,6 +232,12 @@ struct Writer<'a> {
     /// Ids that others may refer to: written, and asked for.
     written: HashSet<String>,
     wanted: Vec<String>,
+    /// The files of the page, unless this writes one of them.
+    files: Option<&'a Files>,
+    /// What is needed from there.
+    elsewhere: Vec<(Rc<File>, String)>,
+    /// In front of all ids.
+    prefix: &'a str,
     failed: bool,
 }
 
@@ -244,7 +294,15 @@ impl Writer<'_> {
     fn attribute(&mut self, name: &str, value: &str) {
         self.refer(value);
         let _ = write!(self.out, " {name}=\"");
-        escape(value, &mut self.out);
+        if !self.prefix.is_empty() && value.contains("url(") {
+            let mut value = value.to_owned();
+            for open in ["url(#", "url('#", "url(\"#"] {
+                value = value.replace(open, &format!("{open}{}", self.prefix));
+            }
+            escape(&value, &mut self.out);
+        } else {
+            escape(value, &mut self.out);
+        }
         self.out.push('"');
     }
 
@@ -323,18 +381,25 @@ impl Writer<'_> {
                 Namespace::None if name == "style" => self.declarations(attr.value, style, &mut css),
                 Namespace::None if name == "id" => {
                     self.written.insert(attr.value.to_owned());
-                    self.attribute(name, attr.value);
+                    self.attribute(name, &format!("{}{}", self.prefix, attr.value));
                 }
                 Namespace::None | Namespace::XLink => {
                     if name == "href" {
-                        // Only what is part of the document is drawn: other
-                        // files would have to be asked for first.
                         let value = attr.value.trim();
+                        if let Some((file, id)) = self.files.and_then(|f| f.find(value)) {
+                            self.attribute("href", &format!("#{}{id}", file.prefix));
+                            self.elsewhere.push((file, id));
+                            continue;
+                        }
                         let embedded = value.get(..5).is_some_and(|v| v.eq_ignore_ascii_case("data:"));
                         if !(value.starts_with('#') || embedded && self.images) {
                             continue;
                         }
-                        self.wanted.extend(value.strip_prefix('#').map(str::to_owned));
+                        if let Some(id) = value.strip_prefix('#') {
+                            self.wanted.push(id.to_owned());
+                            self.attribute("href", &format!("#{}{id}", self.prefix));
+                            continue;
+                        }
                     }
                     let name = if attr.namespace == Namespace::XLink { &*format!("xlink:{name}") } else { name };
                     let value = if PAINT_PROPERTIES.iter().any(|p| p.0 == name) {
@@ -446,11 +511,23 @@ fn serialize(
     styles: &StyleMap,
     svg: NodeId,
     images: bool,
+    files: &Files,
     shared: &mut Shared,
 ) -> Option<(String, (f32, f32))> {
     let size = size_of(doc, styles.get(svg).map(|s| &**s), svg);
-    let mut w =
-        Writer { doc, styles, shared, images, out: String::new(), written: HashSet::new(), wanted: Vec::new(), failed: false };
+    let mut w = Writer {
+        doc,
+        styles,
+        shared,
+        images,
+        out: String::new(),
+        written: HashSet::new(),
+        wanted: Vec::new(),
+        files: Some(files),
+        elsewhere: Vec::new(),
+        prefix: "",
+        failed: false,
+    };
     w.element(svg, Some(size), 0);
     let tree = doc.containing_shadow_root(svg);
     let mut inlined = 0;
@@ -469,8 +546,39 @@ fn serialize(
         }
         w.written.insert(id);
     }
-    w.close("svg");
-    (!w.failed).then_some((w.out, size))
+    let Writer { mut out, mut elsewhere, mut failed, .. } = w;
+    let mut written: HashMap<String, HashSet<String>> = HashMap::new();
+    while let Some((file, id)) = elsewhere.pop().filter(|_| !failed) {
+        let mut w = Writer {
+            doc: &file.doc,
+            styles: &file.styles,
+            shared: &mut *shared,
+            images,
+            out,
+            written: written.remove(&file.prefix).unwrap_or_default(),
+            wanted: vec![id],
+            files: None,
+            elsewhere: Vec::new(),
+            prefix: &file.prefix,
+            failed,
+        };
+        while let Some(id) = w.wanted.pop() {
+            if w.failed || inlined >= MAX_REFERENCES || w.written.contains(&id) {
+                continue;
+            }
+            if let Some(&target) = file.doc.atom(&id).and_then(|id| file.ids.get(&id)) {
+                inlined += 1;
+                w.out.push_str("<defs>");
+                w.element(target, None, 1);
+                w.close("defs");
+            }
+            w.written.insert(id);
+        }
+        (out, failed) = (w.out, w.failed);
+        written.insert(file.prefix.clone(), w.written);
+    }
+    out.push_str("</svg>");
+    (!failed).then_some((out, size))
 }
 
 struct Drawing {
@@ -484,6 +592,7 @@ struct Drawing {
 pub(crate) struct Drawings {
     /// Whether the page allows pictures inside them.
     images: bool,
+    files: Files,
     known: HashMap<u64, Drawing>,
     shared: Shared,
     bytes: usize,
@@ -492,12 +601,36 @@ pub(crate) struct Drawings {
 
 impl Drawings {
     pub fn new(page: &PageSecurity) -> Drawings {
-        Drawings { images: page.allows_embedded_images(), known: HashMap::new(), shared: Shared::default(), bytes: 0, pass: 0 }
+        Drawings { images: page.allows_embedded_images(), files: Files::default(), known: HashMap::new(), shared: Shared::default(), bytes: 0, pass: 0 }
     }
 
     /// The page has other policies now.
     pub fn set_page(&mut self, page: &PageSecurity) {
         self.images = page.allows_embedded_images();
+    }
+
+    /// A `<use>` in the drawing `svg` refers to a place in another file, as
+    /// written and as a URL. Returns whether that has to be asked for.
+    pub fn refers(&mut self, svg: NodeId, link: &str, url: &Url) -> bool {
+        let files = &mut self.files;
+        let file = without_fragment(url);
+        files.links.insert(link.to_owned(), file.clone());
+        files.users.entry(file.clone()).or_default().insert(svg);
+        let new = !files.known.contains_key(&file);
+        if new {
+            files.known.insert(file, None);
+        }
+        new
+    }
+
+    /// The file of a URL is here. Returns the `<svg>` elements to draw again.
+    pub fn arrived(&mut self, url: &str, body: &[u8]) -> Vec<NodeId> {
+        if body.len() > MAX_TEXT {
+            return Vec::new();
+        }
+        let file = File::new(body, self.files.known.len());
+        self.files.known.insert(url.to_owned(), Some(Rc::new(file)));
+        self.files.users.remove(url).into_iter().flatten().collect()
     }
 
     /// The picture of an `<svg>` element.
@@ -508,7 +641,7 @@ impl Drawings {
         store: &ImageStore,
         svg: NodeId,
     ) -> Option<ResolvedImage> {
-        let (text, (width, height)) = serialize(doc, styles, svg, self.images, &mut self.shared)?;
+        let (text, (width, height)) = serialize(doc, styles, svg, self.images, &self.files, &mut self.shared)?;
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let (pass, total) = (self.pass, &mut self.bytes);
@@ -555,6 +688,11 @@ impl Drawings {
     }
 }
 
+/// A URL as files are known by.
+pub(crate) fn without_fragment(url: &Url) -> String {
+    url.as_str().split('#').next().unwrap_or("").to_owned()
+}
+
 /// SEAM: `ImageStore::add_svg_with` will take the element without the parts
 /// written here for the root.
 fn add(store: &ImageStore, text: String) -> Option<lean_paint::ImageId> {
@@ -572,7 +710,7 @@ mod tests {
         let sheets = lean_style::collect_sheets(&doc, &cx);
         let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
         let svg = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::SVG)).last().unwrap();
-        let out = serialize(&doc, &styles, svg, true, &mut Shared::default()).unwrap();
+        let out = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).unwrap();
         assert!(add(&ImageStore::new(1 << 20), out.0.clone()).is_some(), "{}", out.0);
         out
     }
@@ -624,6 +762,34 @@ mod tests {
     }
 
     #[test]
+    fn places_in_other_files_are_inlined() {
+        let html = "<svg width=20 height=20><path id=p d='M0 0h1v1z'/><use href='i.svg#a'/><use xlink:href='i.svg#a'/><use href='i.svg#none'/><use href='j.svg#a'/></svg>";
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
+        let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
+        let page = Url::parse("http://a.test/x").unwrap();
+        let store = ImageStore::new(1 << 20);
+        let mut drawings = Drawings::new(&PageSecurity::new(&page, &[], None));
+        for (link, new) in [("i.svg#a", true), ("i.svg#none", false), ("j.svg#a", true)] {
+            assert_eq!(drawings.refers(svg, link, &page.join(link).unwrap()), new);
+        }
+        let before = drawings.picture(&doc, &styles, &store, svg).unwrap().id;
+        let file = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'><style>.k{fill:lime}</style>\
+            <linearGradient id='p'><stop/></linearGradient><symbol id='a' viewBox='0 0 8 8'><path class='k' d='M0 0h8v8z'/>\
+            <path fill='url(#p)' d='M0 0h1'/><script>x</script></symbol></svg>";
+        assert_eq!(drawings.arrived("http://a.test/i.svg", file.as_bytes()), [svg]);
+        assert_ne!(drawings.picture(&doc, &styles, &store, svg).unwrap().id, before);
+        let (text, _) = serialize(&doc, &styles, svg, true, &drawings.files, &mut Shared::default()).unwrap();
+        for (part, count) in [("<symbol id=\"leanium0-a\"", 0), ("<symbol", 1), ("href=\"#", 3), ("fill:lime", 1), ("url(#leanium", 1), ("<linearGradient", 1), ("script", 0), (" id=\"p\"", 1)] {
+            if count > 0 {
+                assert_eq!(text.matches(part).count(), count, "{part} in {text}");
+            } else {
+                assert!(part.contains("leanium0") || !text.contains(part), "{part} in {text}");
+            }
+        }
+    }
+
+    #[test]
     fn anything_goes_into_xml() {
         let (text, _) = draw(
             "<svg onload=x a:b=1 1x=2 data-x='<&\"\u{1}'><title>&nbsp;</title><!-- -- --><path d='M0 0h1v1z' id='a&b'>\
@@ -634,7 +800,7 @@ mod tests {
         let doc = lean_dom::parse_html(deep.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
         let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
-        assert!(serialize(&doc, &styles, svg, true, &mut Shared::default()).is_none());
+        assert!(serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).is_none());
     }
 
     #[test]

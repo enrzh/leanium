@@ -475,3 +475,38 @@ fn a_font_left_by_another_page_obeys_the_policy() {
         kept = visit(path, kept, web);
     }
 }
+
+/// Symbols in another file: of the same origin only, fetched once, also for a
+/// drawing that comes later.
+#[test]
+fn drawings_use_places_in_other_files() {
+    const FILE: &str = "<svg xmlns='http://www.w3.org/2000/svg'><symbol id='box' viewBox='0 0 1 1'><path d='M0 0h1v1H0z'/></symbol></svg>";
+    let other = Server::start(vec![route("/i.svg", "image/svg+xml", FILE).header("Access-Control-Allow-Origin: *")]);
+    let page = format!(
+        "<!doctype html><style>body{{margin:0}} svg{{display:block;fill:red}}</style><svg width=20 height=20><use href='/i.svg#box'/></svg>\
+         <svg width=20 height=20><use xlink:href='i.svg#box'/></svg><svg width=20 height=20><use href='{}#box'/></svg>",
+        other.url("/i.svg")
+    );
+    let server = Server::start(vec![
+        route("/", "text/html", page.clone()),
+        route("/csp", "text/html", page).header("Content-Security-Policy: img-src 'none'"),
+        route("/late", "text/html", "<!doctype html><style>body{margin:0} svg{display:block}</style><p id=p></p>"),
+        route("/i.svg", "image/svg+xml", FILE),
+    ]);
+    let drawn = |path| {
+        let shot = shot(&load(&server, path));
+        [10, 30, 50].map(|y| pixel(&shot, 10, y) == [255, 0, 0])
+    };
+    assert_eq!(drawn("/"), [true, true, false]);
+    assert_eq!((server.hits("/i.svg"), other.hits("/i.svg")), (1, 0));
+    assert_eq!(drawn("/csp"), [false; 3]);
+    assert_eq!(server.hits("/i.svg"), 1);
+    open(&Arc::new(Client::new(Default::default())), server.url("/late"), |p| {
+        p.until("load", |p| !p.s.is_fetching());
+        p.eval("p.innerHTML=\"<svg width=20 height=20><use href='/i.svg#box'/></svg>\"");
+        p.s.refresh();
+        let before = p.s.generation();
+        p.until("the file", |p| p.s.generation() > before && !p.s.is_fetching());
+    });
+    assert_eq!(server.hits("/i.svg"), 2);
+}
