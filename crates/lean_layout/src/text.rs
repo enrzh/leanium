@@ -523,6 +523,10 @@ fn request(t: &TextStyle) -> FontRequest {
     let mut request = FontRequest::new(families)
         .with_weight(t.font_weight)
         .with_italic(t.font_style != FontStyle::Normal);
+    request.font_synthesis = lean_paint::FontSynthesis {
+        weight: t.font_synthesis_weight == FontSynthesis::Auto,
+        style: t.font_synthesis_style == FontSynthesis::Auto,
+    };
     request.lang = t.lang.as_deref().filter(|l| shows(l)).cloned();
     request
 }

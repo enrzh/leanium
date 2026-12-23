@@ -1,5 +1,5 @@
 //! Timings of layout and display list recording:
-//! `cargo run --release -p lean_layout --example bench [name] [rounds]`
+//! `cargo run --release -p lean_layout --example bench [name or file] [rounds]`
 
 use std::time::{Duration, Instant};
 
@@ -160,6 +160,9 @@ fn main() {
     let only = std::env::args().nth(1).filter(|n| n != "all");
     let rounds = std::env::args().nth(2).and_then(|n| n.parse().ok());
     let rounds = rounds.unwrap_or(5);
+    if let Some(html) = only.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+        return measure("page", &html, rounds);
+    }
     type Case = (&'static str, fn() -> String);
     let cases: [Case; 6] = [
         ("paragraphs", || paragraphs(100_000)),
