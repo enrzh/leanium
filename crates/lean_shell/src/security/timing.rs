@@ -1,0 +1,128 @@
+//! When the requests of a document were made and answered, for
+//! `performance.getEntriesByType('resource')` and `'navigation'`.
+
+use std::time::Instant;
+
+use lean_js::{PerformanceRecord, RequestTiming};
+use lean_net::{Fetched, Response};
+
+use super::fetch::Destination;
+use super::origin::Origin;
+use super::page::PageSecurity;
+
+/// Requests kept until the script engine takes them. Script sees no more
+/// either, unless it asks for more room.
+const MAX_WAITING: usize = 250;
+
+/// A request that is done.
+#[derive(Debug)]
+pub(crate) struct Timing {
+    url: String,
+    initiator: &'static str,
+    start: Instant,
+    request: Option<Instant>,
+    response: Option<Instant>,
+    end: Instant,
+    status: u16,
+    protocol: &'static str,
+    /// On the wire, as sent, and decoded.
+    sizes: [u64; 3],
+    detailed: bool,
+}
+
+/// Those of a document.
+#[derive(Debug, Default)]
+pub(super) struct Timings {
+    navigation: Option<Timing>,
+    resources: Vec<Timing>,
+}
+
+/// Whether a response lets the page see more than when it was asked for.
+pub(super) fn allows_timing(response: &Response, origin: &Origin, own: &str) -> bool {
+    let named = response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"));
+    let mut names = named.flat_map(|(_, v)| v.split(',')).map(str::trim);
+    lean_style::Url::parse(&response.final_url).is_ok_and(|u| origin.is_origin_of(&u)) || names.any(|n| n == "*" || n == own)
+}
+
+impl Timing {
+    fn record(self, now: f64) -> RequestTiming {
+        let at = |t: Instant| now - t.elapsed().as_secs_f64() * 1000.0;
+        RequestTiming {
+            url: self.url,
+            initiator: self.initiator.to_owned(),
+            start: at(self.start),
+            request_start: at(self.request.unwrap_or(self.start)),
+            response_start: at(self.response.or(self.request).unwrap_or(self.start)),
+            response_end: at(self.end),
+            status: self.status,
+            protocol: if self.detailed { self.protocol.to_owned() } else { String::new() },
+            transfer_size: self.sizes[0],
+            encoded_size: self.sizes[1],
+            decoded_size: self.sizes[2],
+            detailed: self.detailed,
+        }
+    }
+}
+
+impl PageSecurity {
+    /// Notes a request that began at `start`, redirects included.
+    pub(super) fn note_timing(&self, url: &str, to: Destination, start: Instant, done: &Fetched, detailed: bool) {
+        let initiator = match to {
+            Destination::Script | Destination::Module => "script",
+            Destination::Style => "link",
+            Destination::Image => "img",
+            Destination::Font => "css",
+            Destination::Object => "object",
+            Destination::Connect => "fetch",
+            Destination::Worker | Destination::WorkerImport => "other",
+        };
+        let t = &done.timing;
+        let timing = Timing {
+            url: url.split('#').next().unwrap_or("").to_owned(),
+            initiator,
+            start,
+            request: t.request_start,
+            response: t.response_start,
+            end: t.end,
+            status: done.response.status,
+            protocol: done.protocol.alpn(),
+            sizes: [t.transfer_size, t.encoded_body_size, t.decoded_body_size],
+            detailed,
+        };
+        let all = &mut *self.timings();
+        if all.resources.len() < MAX_WAITING {
+            all.resources.push(timing);
+        }
+    }
+
+    /// Notes the request for the document itself, whose head has just arrived.
+    pub(crate) fn note_navigation(&self, start: Instant, status: u16) {
+        let now = Instant::now();
+        let navigation = Timing {
+            url: self.url.to_string(),
+            initiator: "navigation",
+            start,
+            request: Some(start),
+            response: Some(now),
+            end: now,
+            status,
+            protocol: "",
+            sizes: [0; 3],
+            detailed: true,
+        };
+        self.timings().navigation = Some(navigation);
+    }
+
+    /// Whether there is something for [`take_timings`](Self::take_timings).
+    pub(crate) fn has_timings(&self) -> bool {
+        let all = self.timings();
+        all.navigation.is_some() || !all.resources.is_empty()
+    }
+
+    /// Takes what was noted since the last time. `now` is the time of the page.
+    pub(crate) fn take_timings(&self, now: f64) -> Vec<PerformanceRecord> {
+        let Timings { navigation, resources } = std::mem::take(&mut *self.timings());
+        let navigation = navigation.map(|t| PerformanceRecord::Navigation(t.record(now)));
+        navigation.into_iter().chain(resources.into_iter().map(|t| PerformanceRecord::Resource(t.record(now)))).collect()
+    }
+}

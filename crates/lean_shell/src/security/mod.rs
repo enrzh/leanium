@@ -65,6 +65,7 @@ mod origin;
 mod page;
 mod script;
 mod socket;
+mod timing;
 
 pub use csp::{CspSubject, CspUse, Policy};
 pub use fetch::{

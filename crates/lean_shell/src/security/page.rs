@@ -13,6 +13,7 @@ use super::frame::Framing;
 use super::navigate::{FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
+use super::timing::Timings;
 
 /// Warnings kept per page.
 const MAX_WARNINGS: usize = 200;
@@ -57,6 +58,7 @@ struct Shared {
     cache: Mutex<CacheMode>,
     /// What the server has announced before the document came.
     ahead: Mutex<Ahead>,
+    timings: Mutex<Timings>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -240,6 +242,10 @@ impl PageSecurity {
 
     pub(super) fn preflights(&self) -> MutexGuard<'_, Preflights> {
         lock(&self.shared.preflights)
+    }
+
+    pub(super) fn timings(&self) -> MutexGuard<'_, Timings> {
+        lock(&self.shared.timings)
     }
 
     pub(super) fn script_tables(&self) -> MutexGuard<'_, ScriptTables> {

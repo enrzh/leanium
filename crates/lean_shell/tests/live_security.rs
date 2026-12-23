@@ -1775,3 +1775,30 @@ fn what_is_announced_early_is_here_early() {
     let at = |url: &str| first.iter().find(|(u, _)| u == url).unwrap().1;
     assert!(at("http://a.test/own.js") < at("http://a.test/") + Duration::from_millis(150), "{first:?}");
 }
+
+/// Script sees when the page was loaded, and of other origins only what they
+/// let it see.
+#[test]
+fn times_of_requests() {
+    let page = "<body>text<script>
+        const all = []; new PerformanceObserver(l => all.push(...l.getEntries().map(e => e.name))).observe({ type: 'resource', buffered: true });
+        const of = (type) => performance.getEntriesByType(type);
+        const show = (e) => [e.name, e.initiatorType, e.responseStatus, e.decodedBodySize, e.nextHopProtocol, e.requestStart > 0, e.responseEnd >= e.startTime].join(' ');
+        </script><script src=/a.js></script><script src=http://b.test/closed.js></script><script src=http://b.test/open.js></script>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", page),
+        "http://b.test/open.js" => (200, "content-type: text/javascript\ntiming-allow-origin: http://a.test".into(), "1".into()),
+        _ => (200, "content-type: text/javascript".into(), "1".into()),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let want = "http://a.test/a.js script 200 1 http/1.1 true true, http://b.test/closed.js script 0 0  false true, http://b.test/open.js script 200 1 http/1.1 true true";
+        assert_eq!(p.eval("of('resource').map(show).sort().join(', ')"), want);
+        assert_eq!(p.eval("all.length"), "3");
+        assert_eq!(
+            p.eval("(([n]) => [of('navigation').length, n.name, n.responseStatus, n.startTime, n.responseStart > 0, n.loadEventEnd > n.responseStart].join())(of('navigation'))"),
+            "1,http://a.test/,200,0,true,true"
+        );
+        assert_eq!(p.eval("of('paint').map(e => e.name).join()"), "first-paint,first-contentful-paint");
+        assert_eq!(p.eval("performance.timing.responseStart >= performance.timing.navigationStart"), "true");
+    });
+}

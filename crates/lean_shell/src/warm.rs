@@ -17,6 +17,8 @@ use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width};
 
 /// Most hosts that are connected to on suspicion.
 const MAX_HOSTS: usize = 6;
+/// Connections opened for pictures that wait for a script.
+const HELD_CONNECTIONS: usize = 4;
 /// Most files fetched before it is known that they are shown.
 const MAX_EARLY: usize = 24;
 /// Threads for that. Few, as style sheets and scripts come first.
@@ -170,6 +172,8 @@ pub(crate) fn look(
     };
     let mut jobs: Vec<(Asset, Job)> = Vec::new();
     let room = MAX_EARLY.saturating_sub(*sent);
+    // Pictures that wait for a script, by their hosts.
+    let mut held: Vec<Url> = Vec::new();
     for node in nodes.filter(|&n| doc.is_html_element(n)) {
         match doc.tag(node) {
             Some(a::SCRIPT) => *scripted |= opts.scripts.enabled && holds_up_the_parser(doc, node),
@@ -215,11 +219,15 @@ pub(crate) fn look(
                     _ => {}
                 }
             }
-            Some(a::IMG) if opts.load_images && !*scripted && jobs.len() < room => {
+            Some(a::IMG) if opts.load_images && jobs.len() < room => {
                 let lazy = doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
                 let url = pick_image_source(doc, node, cx).filter(|_| !lazy);
                 let Some(url) = url.and_then(|h| resolve_url(Some(base), &h)) else { continue };
-                if !matches!(url.scheme(), "data" | "blob") && seen.insert(url.to_string()) {
+                if *scripted {
+                    if held.len() < MAX_EARLY && url.scheme() == "http" && url.origin() == page.origin() {
+                        held.push(url);
+                    }
+                } else if !matches!(url.scheme(), "data" | "blob") && seen.insert(url.to_string()) {
                     jobs.push(image_job(SubresourceRequest::of_element(url, Destination::Image, doc, node), opts));
                 }
             }
@@ -228,7 +236,12 @@ pub(crate) fn look(
     }
     let fetched: HashSet<_> = jobs.iter().map(|j| j.1.request.url.origin()).collect();
     for host in hosts[connected..].iter().filter(|h| !fetched.contains(&h.origin())) {
-        preconnect(client, security, host);
+        preconnect(client, security, host, 1);
+    }
+    // Over HTTP/1.1 each of them takes a connection. The host of the page is
+    // known to be there, and has more than one.
+    if let Some(url) = held.first().filter(|_| held.len() > 1) {
+        preconnect(client, security, url, held.len().min(HELD_CONNECTIONS));
     }
     *sent += jobs.len();
     jobs

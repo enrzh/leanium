@@ -125,6 +125,8 @@ pub(crate) struct View {
     pub look: Look,
     /// What that has changed since then; `None` for everything.
     pub touched: Option<Vec<Change>>,
+    /// Script knows that something was shown, and that it had content.
+    pub shown: (bool, bool),
     /// States that the styles do not know yet.
     pub states_changed: Vec<StyleChange>,
     /// Elements whose picture has arrived since the last layout.
@@ -517,6 +519,10 @@ impl Scrolls for View {
 }
 
 impl JsHost for LiveHost {
+    fn reports_performance(&mut self) -> bool {
+        true
+    }
+
     fn styles_shadow_trees(&mut self) -> bool {
         self.shell.styles_shadow_trees()
     }

@@ -17,6 +17,7 @@ use super::csp::{declared_type, CspSubject, CspUse};
 use super::integrity::{integrity_matches, parse_integrity};
 use super::navigate::redirect_target;
 use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
+use super::timing::allows_timing;
 use super::page::{element_nonce, short, PageSecurity};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
@@ -251,9 +252,10 @@ fn is_safelisted_response_header(name: &str) -> bool {
 
 /// Opens a connection that the page will probably need. As for its requests,
 /// the address must not be less public than the page. Nothing is sent, so there
-/// are no cookies and nothing that a content security policy covers.
-pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url) {
-    client.preconnect_for(url.as_str(), Some(&page.cache_site()), AddressPolicy::AtLeast(page.space));
+/// are no cookies and nothing that a content security policy covers. `files`
+/// is how many will be wanted from there at once.
+pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url, files: usize) {
+    client.preconnect_many_for(url.as_str(), files, Some(&page.cache_site()), AddressPolicy::AtLeast(page.space));
 }
 
 /// Which answers from the cache a request may get.
@@ -403,6 +405,10 @@ fn run(
     let mut tainted_origin = false;
     let mut cross_site = false;
     let mut redirects = 0;
+    let began = Instant::now();
+    let own_name = own.to_string();
+    // Whether every answer so far lets the page see its times.
+    let timed = Cell::new(true);
 
     let mut unfollowed = false;
     let (response, exposed) = loop {
@@ -503,6 +509,7 @@ fn run(
 
         // Decides by the status and the headers.
         let judge = |response: &Response| {
+            timed.set(timed.get() && allows_timing(response, own, &own_name));
             if cors {
                 cors_check(response, &origin, include).map_err(Failure::Refused)?;
             } else if tainting == Tainting::Opaque {
@@ -530,7 +537,14 @@ fn run(
                 let early = plain.then(|| page.ahead().take(url.as_str(), &partition, left)).flatten();
                 let response = match early {
                     Some(response) => response,
-                    None => client.fetch(&req)?,
+                    None => {
+                        let done = client.fetch_detailed(&req)?;
+                        if redirect_target(done.response.status, done.response.header("location"), &url).is_none() {
+                            let timed = timed.get() && allows_timing(&done.response, own, &own_name);
+                            page.note_timing(request.url.as_str(), request.destination, began, &done, timed);
+                        }
+                        done.response
+                    }
                 };
                 let verdict = judge(&response)?;
                 (response, verdict)
@@ -567,6 +581,7 @@ fn run(
                     (None, _) => return Err(Failure::Network("there was no answer".into())),
                     (Some(Ok(Verdict::Last { exposed, .. })), Ok(end)) => {
                         // All of it was passed on.
+                        page.note_timing(request.url.as_str(), request.destination, began, &end, timed.get());
                         return Ok(SubresourceResponse { response: end.response, tainting, redirected: redirects > 0, exposed });
                     }
                     (Some(Ok(v)), Ok(end)) => (end.response, v),

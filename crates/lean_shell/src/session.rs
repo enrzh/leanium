@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, ScrollAlign, Waker};
+use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, PerformanceRecord, ScrollAlign, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
@@ -406,6 +406,7 @@ impl Arrived {
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
         let ahead = Ahead::default();
+        let began = Instant::now();
         let ask = Ask {
             url: &url,
             initiator: load.initiator.as_ref(),
@@ -425,6 +426,7 @@ impl Arrived {
             None => PageSecurity::new(&url, &response.headers, space),
         };
         security.set_cache_mode(load.cache_mode_of_parts());
+        security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
         Ok(Arrived {
@@ -950,6 +952,7 @@ impl<'a> PageSession<'a> {
             layout_version: None,
             computed: false,
             look: Look::default(),
+            shown: (false, false),
             touched: None,
             states_changed: Vec::new(),
             arrived: Vec::new(),
@@ -2351,6 +2354,9 @@ impl<'a> PageSession<'a> {
                 }
             });
         }
+        if possible {
+            self.tell_paint();
+        }
         if pending.title {
             self.update_title();
         }
@@ -2379,6 +2385,32 @@ impl<'a> PageSession<'a> {
             self.scroll_into_view(node, ScrollAlign::Nearest);
         }
         new
+    }
+
+    /// Tells script when the document was first shown, and first with content.
+    fn tell_paint(&mut self) {
+        let Engine::Live(l) = &mut self.engine else { return };
+        let shown = self.view.borrow().shown;
+        if shown == (true, true) || !self.visible || !l.js().has_context() {
+            return;
+        }
+        let content = l.js().with_document(|doc| {
+            let body = below(doc, doc.root()).find(|&n| doc.tag(n) == Some(a::BODY));
+            body.is_some_and(|body| {
+                let text = |n| doc.text(n).is_some_and(|t| !t.trim().is_empty());
+                let hidden = |n| doc.parent(n).is_some_and(|p| matches!(doc.tag(p), Some(a::SCRIPT | a::STYLE)));
+                below(doc, body).any(|n| matches!(doc.tag(n), Some(a::IMG | a::CANVAS | a::SVG)) || text(n) && !hidden(n))
+            })
+        });
+        for contentful in [false, true] {
+            if if contentful { content && !shown.1 } else { !shown.0 } {
+                l.run(|js| {
+                    let at = js.now();
+                    js.record_performance(PerformanceRecord::Paint { contentful, at });
+                });
+            }
+        }
+        self.view.borrow_mut().shown = (true, content);
     }
 
     /// Applies the changes to the styles. Returns what that means for the

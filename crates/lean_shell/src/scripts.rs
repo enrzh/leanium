@@ -740,6 +740,22 @@ impl Driver {
         for (name, args) in std::mem::take(&mut self.hooks) {
             self.enter(|js| js.bootstrap(name, &args).map(drop));
         }
+        self.report_timings();
+    }
+
+    /// Tells script when requests of the page were made. Returns whether there
+    /// was anything to tell.
+    pub fn report_timings(&mut self) -> bool {
+        if self.clock.skips() || !self.js.has_context() || !self.security.has_timings() {
+            return false;
+        }
+        let security = self.security.clone();
+        self.enter(|js| {
+            let now = js.now();
+            security.take_timings(now).into_iter().for_each(|r| js.record_performance(r));
+            Ok(())
+        });
+        true
     }
 
     /// Before script runs that may draw text on a canvas.
