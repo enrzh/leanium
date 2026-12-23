@@ -26,6 +26,7 @@ use crate::scripts::{self, ResourceRequest};
 use crate::sockets::{self, SocketClose, SocketEvent, SocketMessage};
 use crate::state::{Hooks, Shared, State, MIN_COLLECT};
 use crate::streams::{self, Piece};
+use crate::timing::PerformanceRecord;
 use crate::strings::js_str;
 use crate::workers::{self, Inside, WorkerHandle, WorkerSource, Workers};
 
@@ -807,6 +808,7 @@ impl JsRuntime {
     /// Fires the `readystatechange` that [`JsRuntime::end_parsing`] owes.
     fn announce(&mut self) {
         if self.shared.unannounced.take() {
+            self.mark("domInteractive");
             self.fire(Target::Document, "readystatechange", false, false);
         }
     }
@@ -815,7 +817,9 @@ impl JsRuntime {
     /// has not been called. Call it when parsing and deferred scripts are done.
     pub fn fire_dom_content_loaded(&mut self) {
         self.fire_interactive();
+        self.mark("domContentLoadedEventStart");
         self.fire(Target::Document, "DOMContentLoaded", true, false);
+        self.mark("domContentLoadedEventEnd");
     }
 
     /// Sets `readyState` to `complete` and fires `load` on the window. Call it
@@ -823,8 +827,23 @@ impl JsRuntime {
     pub fn fire_load(&mut self) {
         self.announce();
         self.shared.state.borrow_mut().ready_state = "complete";
+        self.mark("domComplete");
         self.fire(Target::Document, "readystatechange", false, false);
+        self.mark("loadEventStart");
         self.fire(Target::Window, "load", false, false);
+        self.mark("loadEventEnd");
+    }
+
+    /// For `performance.timing`.
+    fn mark(&mut self, name: &str) {
+        self.with_scope(|scope| crate::timing::mark(scope, name));
+    }
+
+    /// Tells the page about its loading, if
+    /// [`JsHost::reports_performance`](crate::JsHost::reports_performance):
+    /// observers get it in a task.
+    pub fn record_performance(&mut self, record: PerformanceRecord) {
+        self.with_scope(|scope| crate::timing::record(scope, record));
     }
 
     /// Dispatches a trusted, cancelable event at a node, e.g. `click`. Returns false if a

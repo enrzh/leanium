@@ -35,6 +35,9 @@ fn storm(policy: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
 
 fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
     let limits = JsLimits {
+        canvas_pixels: 1 << 16,
+        canvas_total_pixels: 1 << 20,
+        canvases: 100,
         timers: 200,
         nodes: 200_000,
         ..JsLimits::default()
@@ -47,6 +50,8 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
     host.0.borrow_mut().online = true;
     host.0.borrow_mut().sockets = Some(Vec::new());
     host.0.borrow_mut().workers = workers;
+    // Half of the storms are on a host without canvases.
+    host.0.borrow_mut().draws = policy;
     if policy {
         host.0.borrow_mut().policy = true;
         let doc = lean_dom::parse_html(PAGE.as_bytes(), None);
@@ -120,6 +125,12 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
         println!("  {} nodes", check_tree(&js));
     }
     assert_eq!(workers, asked > 0);
+    if policy {
+        let doc = lean_dom::parse_html(b"", None);
+        assert!(host.0.borrow().canvases.len() <= 100);
+        js.replace_document(doc, "about:blank").unwrap();
+        assert!(host.0.borrow().canvases.is_empty());
+    }
 }
 
 #[test]

@@ -35,6 +35,33 @@
   expose('MediaQueryList', MediaQueryList);
   defineHandlers([MediaQueryList.prototype], ['change']);
 
+  // Idle callbacks: number -> function and when it can wait no longer.
+  const idle = new Map();
+  let lastIdle = 0;
+  let idling = false; // a period is under way or planned
+  // One period: those asked for by now, as long as there is time.
+  const beIdle = () => {
+    const last = lastIdle;
+    const time = native.idleTime();
+    const end = native.now() + time;
+    const step = () => {
+      const now = native.now();
+      for (const [id, [f, limit]] of idle) {
+        if (id > last) break;
+        const late = now >= limit;
+        if (!late && now >= end) continue;
+        idle.delete(id);
+        // Each is a task.
+        native.task(step);
+        const didTimeout = late && now >= end;
+        f(as('IdleDeadline', { didTimeout, timeRemaining: () => Math.max(0, end - native.now()) }));
+        return;
+      }
+      idling = idle.size > 0;
+      if (idling) setTimeout(beIdle, time > 0 ? 1 : 10);
+    };
+    step();
+  };
   define(window, {
     window, self: window, frames: window, parent: window, top: window, length: 0,
     navigator: new Navigator(only), performance, fetch, history: new History(only),
@@ -73,14 +100,15 @@
         fireMessage(window, message, { origin: parts.origin, source: window });
       });
     },
-    requestIdleCallback(f) {
+    requestIdleCallback(f, options) {
       callbackArg(f);
-      return setTimeout(() => {
-        const end = native.now() + 50;
-        f(as('IdleDeadline', { didTimeout: false, timeRemaining: () => Math.max(0, end - native.now()) }));
-      }, 1);
+      const timeout = Number(options?.timeout);
+      idle.set(++lastIdle, [f, timeout > 0 ? native.now() + timeout : Infinity]);
+      if (!idling) setTimeout(beIdle, 1);
+      idling = true;
+      return lastIdle;
     },
-    cancelIdleCallback(id) { clearTimeout(id); },
+    cancelIdleCallback(id) { idle.delete(Number(id)); },
   });
   for (const [name, axis] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
     defineProperty(window, name, {
@@ -173,6 +201,7 @@
     onArrived,
     onLayout,
     () => canvasParts?.flush(),
+    recorded,
   );
   if (startUrl !== 'about:blank') finish();
 })

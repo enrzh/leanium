@@ -185,6 +185,14 @@ const rebuild = () => {
     harvest(part.firstChild.shadowRoot);
     for (const e of document.querySelectorAll('*')) harvest(e);
   } catch {}
+  if (!('OffscreenCanvas' in window)) return;
+  try {
+    const canvas = document.querySelector('canvas') ?? document.createElement('canvas');
+    const c = canvas.getContext('2d');
+    const o = new OffscreenCanvas(9, 9);
+    for (const v of [canvas, c, o, o.getContext('2d'), o.transferToImageBitmap(), new Path2D('M0 0L9 9'),
+      c.createLinearGradient(0, 0, 9, 9), c.createPattern(o, ''), c.getImageData(0, 0, 2, 2)]) harvest(v);
+  } catch {}
 };
 // Something a member of `home` is meant for, if there is any.
 const fitting = (home) => {

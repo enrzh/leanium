@@ -607,8 +607,7 @@ impl Drawing<'_> {
                     Some(ops) => {
                         let mut outline = Outline::default();
                         outline.ops(&IDENTITY, &floats(ops), max_path);
-                        path::invert(&transform)
-                            .and_then(|_| outline.seen_from(&IDENTITY))
+                        path::invert(&transform).and_then(|_| outline.seen_from(&IDENTITY))
                     }
                 };
                 let even_odd = n[0] != 0.0;
@@ -870,7 +869,13 @@ pub(crate) fn finish(scope: &mut v8::PinScope) {
 /// The size a canvas gets of what script wants: nothing, if that is too large
 /// for one, or for all together. Those of canvas `id` are not counted.
 fn allowed(scope: &mut v8::PinScope, id: u32, size: [f64; 2]) -> [u32; 2] {
-    let [w, h] = size.map(|v| if v.is_finite() { v.max(0.0).trunc() } else { 0.0 });
+    let [w, h] = size.map(|v| {
+        if v.is_finite() {
+            v.max(0.0).trunc()
+        } else {
+            0.0
+        }
+    });
     let limits = ffi::shared(scope).limits;
     let side = limits.canvas_side as f64;
     if w > side || h > side || w * h > limits.canvas_pixels as f64 {
@@ -964,8 +969,14 @@ fn on_canvas([x, y, w, h]: [i64; 4], size: [u32; 2]) -> Option<[u32; 4]> {
     let (left, top) = (x.max(0), y.max(0));
     let right = (x + w).min(size[0].into());
     let bottom = (y + h).min(size[1].into());
-    (right > left && bottom > top)
-        .then(|| [left as u32, top as u32, (right - left) as u32, (bottom - top) as u32])
+    (right > left && bottom > top).then(|| {
+        [
+            left as u32,
+            top as u32,
+            (right - left) as u32,
+            (bottom - top) as u32,
+        ]
+    })
 }
 
 fn is_tainted(isolate: &v8::Isolate, id: u32) -> bool {
@@ -1164,7 +1175,11 @@ fn convert_path(scope: Scope, args: Args, mut rv: Ret) {
         outline.ops(&transform, &floats(args.get(0)), max);
         outline
     };
-    let bytes = outline.to_ops().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let bytes = outline
+        .to_ops()
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
     if let Some(array) = byte_array(scope, bytes) {
         rv.set(array.into());
     }

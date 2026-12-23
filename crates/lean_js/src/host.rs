@@ -720,6 +720,21 @@ pub trait JsHost {
         None
     }
 
+    /// Milliseconds until the host has something to do for the page: the next
+    /// frame, or input that waits. That long `requestIdleCallback` callbacks
+    /// are told they have, 50 at most. With 0, only those run whose timeout has
+    /// passed, and the others are tried again soon.
+    fn idle_time(&mut self) -> f64 {
+        50.0
+    }
+
+    /// Whether the host reports how the page loads, with
+    /// [`JsRuntime::record_performance`](crate::JsRuntime::record_performance).
+    /// Otherwise `PerformanceObserver` knows marks and measures only.
+    fn reports_performance(&mut self) -> bool {
+        false
+    }
+
     /// Whether an `<img>` may be drawn in a canvas that script reads: it is
     /// from the page's origin, a `data:` or `blob:` URL, or came with CORS.
     /// Script gets a `SecurityError` for a canvas that has seen another one.

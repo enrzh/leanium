@@ -687,6 +687,8 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "hooks", set_hooks);
     add(s, natives, "now", performance_now);
     add(s, natives, "unixTime", unix_time);
+    add(s, natives, "idleTime", idle_time);
+    add(s, natives, "reportsPerformance", reports_performance);
     add(s, natives, "handler", compile_handler);
     add(s, natives, "runUrl", run_javascript_url);
     add(s, natives, "nonce", element_nonce);
@@ -2683,6 +2685,16 @@ fn close_worker(scope: Scope, _args: Args, _rv: Ret) {
 fn performance_now(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     rv.set_double(coarse(shared.now() - shared.time_origin.get()));
+}
+
+/// `idleTime()`: see [`JsHost::idle_time`](crate::JsHost::idle_time).
+fn idle_time(scope: Scope, _args: Args, mut rv: Ret) {
+    let time = ffi::shared(scope).host.borrow_mut().idle_time();
+    rv.set_double(if time > 0.0 { time.min(50.0) } else { 0.0 });
+}
+
+fn reports_performance(scope: Scope, _args: Args, mut rv: Ret) {
+    rv.set_bool(ffi::shared(scope).host.borrow_mut().reports_performance());
 }
 
 /// `unixTime()`: what `Date.now()` is to return, or `undefined` for V8's clock.

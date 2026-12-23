@@ -61,6 +61,7 @@ mod sockets;
 mod state;
 mod streams;
 mod strings;
+mod timing;
 mod web;
 mod workers;
 
@@ -69,6 +70,7 @@ pub use canvas::{
     CanvasLine, CanvasPaint, CanvasSource, CanvasTextMetrics,
 };
 pub use canvas_path::{CanvasPath, PathVerb};
+pub use timing::{PerformanceRecord, RequestTiming};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};

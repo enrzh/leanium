@@ -204,6 +204,8 @@ pub(crate) struct Hooks {
     pub layout: Option<v8::Global<v8::Function>>,
     /// `()`: hands over what was drawn, see `canvas::flush`.
     pub draw: Option<v8::Global<v8::Function>>,
+    /// `(name)` or `(kind, element, texts and numbers)`, see `timing.rs`.
+    pub timing: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -235,6 +237,7 @@ impl Hooks {
             arrived: function(14),
             layout: function(15),
             draw: function(16),
+            timing: function(17),
         }
     }
 }

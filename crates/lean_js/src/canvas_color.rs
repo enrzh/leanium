@@ -88,7 +88,13 @@ impl Part {
         if text == "none" {
             return Some(Part::None);
         }
-        let units = [("%", 0.0), ("deg", 1.0), ("grad", 0.9), ("rad", 180.0 / std::f64::consts::PI), ("turn", 360.0)];
+        let units = [
+            ("%", 0.0),
+            ("deg", 1.0),
+            ("grad", 0.9),
+            ("rad", 180.0 / std::f64::consts::PI),
+            ("turn", 360.0),
+        ];
         for (unit, scale) in units {
             if let Some(number) = text.strip_suffix(unit).and_then(number) {
                 return Some(if scale == 0.0 {
@@ -123,7 +129,9 @@ impl Part {
 /// Without the names of infinities, which Rust reads as well.
 fn number(text: &str) -> Option<f64> {
     let plain = text.bytes().any(|b| b.is_ascii_digit())
-        && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e'));
+        && text
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e'));
     text.parse().ok().filter(|v: &f64| plain && v.is_finite())
 }
 
@@ -160,7 +168,11 @@ fn function(name: &str, inner: &str) -> Option<Rgba> {
     if count < 3 || words.last() == Some(&",") || words.last() == Some(&"/") {
         return None;
     }
-    let alpha = if count == 4 { parts[3].value(1.0)? } else { 1.0 };
+    let alpha = if count == 4 {
+        parts[3].value(1.0)?
+    } else {
+        1.0
+    };
     let [a, b, c, _] = parts;
     let rgb = match name {
         "rgb" | "rgba" => {
@@ -273,7 +285,11 @@ fn lab(l: f64, a: f64, b: f64) -> [f64; 3] {
             (t - 16.0 / 116.0) * 3.0 * (6.0f64 / 29.0).powi(2)
         }
     };
-    let xyz = [f(y + a / 500.0) * 0.964_22, f(y), f(y - b / 200.0) * 0.825_21];
+    let xyz = [
+        f(y + a / 500.0) * 0.964_22,
+        f(y),
+        f(y - b / 200.0) * 0.825_21,
+    ];
     // To D65 and linear sRGB in one step.
     times(
         [
@@ -344,9 +360,27 @@ mod tests {
             assert_eq!(parse(text).map(show).as_deref(), Some(want), "{text}");
         }
         for text in [
-            "", "#", "#12", "#ggg", "#\u{e9}", "nocolor", "rgb()", "rgb(1,2)", "rgb(1 2 3 4)", "rgb(1,2,3",
-            "rgb(1,2,3,)", "rgb(1,,2,3)", "rgb(nan,1,2)", "rgb(inf 0 0)", "rgb(1deg 2 3)", "color()",
-            "color(x 1 2 3)", "hsl(1%,2%,3%)", "currentcolor", "rgb(1 2 3 / )", "rgb(1 2 3 / 1 / 2)",
+            "",
+            "#",
+            "#12",
+            "#ggg",
+            "#\u{e9}",
+            "nocolor",
+            "rgb()",
+            "rgb(1,2)",
+            "rgb(1 2 3 4)",
+            "rgb(1,2,3",
+            "rgb(1,2,3,)",
+            "rgb(1,,2,3)",
+            "rgb(nan,1,2)",
+            "rgb(inf 0 0)",
+            "rgb(1deg 2 3)",
+            "color()",
+            "color(x 1 2 3)",
+            "hsl(1%,2%,3%)",
+            "currentcolor",
+            "rgb(1 2 3 / )",
+            "rgb(1 2 3 / 1 / 2)",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }

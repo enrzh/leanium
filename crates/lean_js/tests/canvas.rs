@@ -54,7 +54,10 @@ impl JsHost for Painter {
         self.0.borrow().readable
     }
     fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, w: u32, h: u32) -> bool {
-        let mut s = Surface { node, ..Default::default() };
+        let mut s = Surface {
+            node,
+            ..Default::default()
+        };
         s.resize(w, h);
         self.0.borrow_mut().open.insert(id.0, s);
         true
@@ -74,12 +77,19 @@ impl JsHost for Painter {
             assert!(finite(command), "{command:?}");
             match command {
                 C::Reset { width, height } => s.resize(*width, *height),
-                C::FillPaint(CanvasPaint::Color(rgba)) => s.fill = rgba.map(|v| (v * 255.0).round() as u8),
+                C::FillPaint(CanvasPaint::Color(rgba)) => {
+                    s.fill = rgba.map(|v| (v * 255.0).round() as u8)
+                }
                 C::FillRect(r) | C::ClearRect(r) => {
-                    let color = if matches!(command, C::FillRect(_)) { s.fill } else { [0; 4] };
+                    let color = if matches!(command, C::FillRect(_)) {
+                        s.fill
+                    } else {
+                        [0; 4]
+                    };
                     for y in 0..s.size.1 {
                         for x in 0..s.size.0 {
-                            let inside = |v: u32, at: f32, len: f32| v as f32 >= at && (v as f32) < at + len;
+                            let inside =
+                                |v: u32, at: f32, len: f32| v as f32 >= at && (v as f32) < at + len;
                             if inside(x, r[0], r[2]) && inside(y, r[1], r[3]) {
                                 s.pixels[(y * s.size.0 + x) as usize] = color;
                             }
@@ -90,7 +100,8 @@ impl JsHost for Painter {
             }
         }
         if !c.counts_only {
-            c.commands.extend(commands.into_iter().map(|command| (id.0, command)));
+            c.commands
+                .extend(commands.into_iter().map(|command| (id.0, command)));
         }
     }
     fn canvas_read(&mut self, id: CanvasId, [x, y, w, h]: [u32; 4]) -> Option<Vec<u8>> {
@@ -98,7 +109,11 @@ impl JsHost for Painter {
         let s = &c.open[&id.0];
         assert!(w > 0 && h > 0 && x + w <= s.size.0 && y + h <= s.size.1);
         let at = |x: u32, y: u32| s.pixels[(y * s.size.0 + x) as usize];
-        Some((y..y + h).flat_map(|y| (x..x + w).flat_map(move |x| at(x, y))).collect())
+        Some(
+            (y..y + h)
+                .flat_map(|y| (x..x + w).flat_map(move |x| at(x, y)))
+                .collect(),
+        )
     }
     fn canvas_write(&mut self, id: CanvasId, [x, y, w, h]: [u32; 4], pixels: &[u8]) {
         let c = &mut *self.0.borrow_mut();
@@ -109,8 +124,16 @@ impl JsHost for Painter {
             s.pixels[(py * s.size.0 + px) as usize] = p.try_into().unwrap();
         }
     }
-    fn canvas_encode(&mut self, _: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
-        self.0.borrow().encodes.then(|| (kind.to_owned(), format!("{quality:?}").into_bytes()))
+    fn canvas_encode(
+        &mut self,
+        _: CanvasId,
+        kind: &str,
+        quality: Option<f64>,
+    ) -> Option<(String, Vec<u8>)> {
+        self.0
+            .borrow()
+            .encodes
+            .then(|| (kind.to_owned(), format!("{quality:?}").into_bytes()))
     }
     fn canvas_decode(&mut self, id: CanvasId, file: &[u8], _: usize) -> Option<(u32, u32)> {
         let c = &mut *self.0.borrow_mut();
@@ -119,7 +142,11 @@ impl JsHost for Painter {
     }
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
         let width = text.len() as f64 * f64::from(font.size);
-        Some(CanvasTextMetrics { width, ink: [1.0, width, 8.0, 2.0], font: [10.0, 4.0] })
+        Some(CanvasTextMetrics {
+            width,
+            ink: [1.0, width, 8.0, 2.0],
+            font: [10.0, 4.0],
+        })
     }
 }
 
@@ -147,8 +174,14 @@ fn finite(command: &C) -> bool {
 
 fn start_with(limits: JsLimits) -> (JsRuntime, Painter) {
     let host = Painter::default();
-    let doc = lean_dom::parse_html(b"<canvas id=c width=8 height=4></canvas><img id=i src=i.png>", None);
-    let config = JsConfig { limits, ..Default::default() };
+    let doc = lean_dom::parse_html(
+        b"<canvas id=c width=8 height=4></canvas><img id=i src=i.png>",
+        None,
+    );
+    let config = JsConfig {
+        limits,
+        ..Default::default()
+    };
     let mut js = JsRuntime::new(config, Box::new(host.clone()), doc, "https://a.b/").unwrap();
     assert!(js.uses_snapshot());
     run(&mut js, "var c = document.getElementById('c'), i = document.getElementById('i'), x; var bad = (f) => { try { return `${f()}` } catch (e) { return e.name } }");
@@ -162,7 +195,12 @@ fn start() -> (JsRuntime, Painter) {
 impl Painter {
     /// The commands since the last time, for one canvas.
     fn take(&self) -> Vec<C> {
-        self.0.borrow_mut().commands.drain(..).map(|c| c.1).collect()
+        self.0
+            .borrow_mut()
+            .commands
+            .drain(..)
+            .map(|c| c.1)
+            .collect()
     }
     fn after(&self, js: &mut JsRuntime, source: &str) -> Vec<C> {
         let result = run(js, &format!("x ??= c.getContext('2d'); {source}; 0"));
@@ -185,9 +223,15 @@ fn nothing_happens_before_there_is_a_context() {
     assert!(host.0.borrow().open.is_empty());
     run(&mut js, "c.width = 8; x = c.getContext('2d')");
     check(&mut js, &[("c.getContext('2d') === x && x.canvas === c && x instanceof CanvasRenderingContext2D", "true"), ("String(x)", "[object CanvasRenderingContext2D]")]);
-    let node = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("canvas")));
+    let node = js.with_document(|d| {
+        d.descendants(d.root())
+            .find(|&n| d.tag_name(n) == Some("canvas"))
+    });
     let h = host.0.borrow();
-    assert_eq!((h.open[&1].node, h.open[&1].size, h.batches), (node, (8, 4), 0));
+    assert_eq!(
+        (h.open[&1].node, h.open[&1].size, h.batches),
+        (node, (8, 4), 0)
+    );
 }
 
 #[test]
@@ -244,25 +288,41 @@ fn state_and_rectangles() {
         ],
     );
     let last = host.take().pop();
-    assert_eq!(last, Some(C::Reset { width: 8, height: 4 }));
+    assert_eq!(
+        last,
+        Some(C::Reset {
+            width: 8,
+            height: 4
+        })
+    );
 }
 
 #[test]
 fn paths_are_in_the_coordinates_they_are_used_in() {
     let (mut js, host) = start();
     let all = host.after(&mut js, "x.beginPath(); x.moveTo(10, 10); x.scale(2, 2); x.lineTo(10, 10); x.closePath(); x.fill('evenodd'); x.stroke()");
-    let [C::Transform(_), C::Fill { path, even_odd: true }, C::Stroke(same)] = &all[..] else {
+    let [C::Transform(_), C::Fill {
+        path,
+        even_odd: true,
+    }, C::Stroke(same)] = &all[..]
+    else {
         panic!("{all:?}")
     };
     assert_eq!(path.points, [[5.0, 5.0], [10.0, 10.0]]);
-    assert_eq!(path.verbs, [PathVerb::Move, PathVerb::Line, PathVerb::Close]);
+    assert_eq!(
+        path.verbs,
+        [PathVerb::Move, PathVerb::Line, PathVerb::Close]
+    );
     assert_eq!(path, same);
     // A Path2D moves with the transform.
     let all = host.after(&mut js, "var p = new Path2D('M1 1h2v2z'); p.addPath(new Path2D('M0 0L1 1'), { e: 5 }); x.clip(p); x.fill(new Path2D(p), 'nonzero'); x.scale(0, 1); x.fill(p); x.fill()");
     let [C::Clip { path, .. }, C::Fill { path: same, .. }, C::Transform(_)] = &all[..] else {
         panic!("{all:?}")
     };
-    assert_eq!(path.points, [[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [5.0, 0.0], [6.0, 1.0]]);
+    assert_eq!(
+        path.points,
+        [[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [5.0, 0.0], [6.0, 1.0]]
+    );
     assert_eq!(path, same);
     check(
         &mut js,
@@ -281,23 +341,56 @@ fn paths_are_in_the_coordinates_they_are_used_in() {
 fn paints() {
     let (mut js, host) = start();
     let all = host.after(&mut js, "var g = x.createLinearGradient(0, 0, 8, 0); g.addColorStop(1, 'white'); g.addColorStop(0, 'black'); x.fillStyle = g; x.fillRect(0, 0, 8, 4); x.fillRect(0, 0, 8, 4); g.addColorStop(0.5, 'red'); x.fillRect(0, 0, 8, 4)");
-    let [C::FillPaint(CanvasPaint::Gradient(a)), C::FillRect(_), C::FillRect(_), C::FillPaint(CanvasPaint::Gradient(b)), C::FillRect(_)] = &all[..] else {
+    let [C::FillPaint(CanvasPaint::Gradient(a)), C::FillRect(_), C::FillRect(_), C::FillPaint(CanvasPaint::Gradient(b)), C::FillRect(_)] =
+        &all[..]
+    else {
         panic!("{all:?}")
     };
-    assert_eq!(a.kind, CanvasGradientKind::Linear { from: [0.0, 0.0], to: [8.0, 0.0] });
+    assert_eq!(
+        a.kind,
+        CanvasGradientKind::Linear {
+            from: [0.0, 0.0],
+            to: [8.0, 0.0]
+        }
+    );
     assert_eq!(a.stops.iter().map(|s| s.0).collect::<Vec<_>>(), [0.0, 1.0]);
     assert_eq!(b.stops[1], (0.5, [1.0, 0.0, 0.0, 1.0]));
     let all = host.after(&mut js, "x.strokeStyle = x.createRadialGradient(1, 2, 3, 4, 5, 6); x.stroke(); x.beginPath(); x.lineTo(1, 1); x.stroke(); x.strokeStyle = x.createConicGradient(1, 2, 3); x.stroke()");
-    assert!(all.contains(&C::StrokePaint(CanvasPaint::Gradient(lean_js::CanvasGradient {
-        kind: CanvasGradientKind::Conic { angle: 1.0, center: [2.0, 3.0] },
-        stops: Vec::new(),
-    }))));
+    assert!(all.contains(&C::StrokePaint(CanvasPaint::Gradient(
+        lean_js::CanvasGradient {
+            kind: CanvasGradientKind::Conic {
+                angle: 1.0,
+                center: [2.0, 3.0]
+            },
+            stops: Vec::new(),
+        }
+    ))));
     // A pattern of a canvas is a copy of its own.
     let all = host.after(&mut js, "var p = x.createPattern(c, 'repeat-x'); p.setTransform({ e: 3 }); x.fillStyle = p; x.fillRect(0, 0, 1, 1); x.fillStyle = x.createPattern(i, null); x.fillRect(0, 0, 1, 1)");
     let source = CanvasSource::Canvas(CanvasId(2));
-    assert!(matches!(all[0], C::Image { source: CanvasSource::Canvas(CanvasId(1)), .. }));
-    assert_eq!(all[1], C::FillPaint(CanvasPaint::Pattern { source, repeat: [true, false], transform: [1.0, 0.0, 0.0, 1.0, 3.0, 0.0] }));
-    assert!(matches!(all[3], C::FillPaint(CanvasPaint::Pattern { source: CanvasSource::Element(_), repeat: [true, true], .. })));
+    assert!(matches!(
+        all[0],
+        C::Image {
+            source: CanvasSource::Canvas(CanvasId(1)),
+            ..
+        }
+    ));
+    assert_eq!(
+        all[1],
+        C::FillPaint(CanvasPaint::Pattern {
+            source,
+            repeat: [true, false],
+            transform: [1.0, 0.0, 0.0, 1.0, 3.0, 0.0]
+        })
+    );
+    assert!(matches!(
+        all[3],
+        C::FillPaint(CanvasPaint::Pattern {
+            source: CanvasSource::Element(_),
+            repeat: [true, true],
+            ..
+        })
+    ));
     check(
         &mut js,
         &[
@@ -311,10 +404,30 @@ fn paints() {
 fn text() {
     let (mut js, host) = start();
     let all = host.after(&mut js, "x.font = 'italic bold 1.5em/2 \"A B\", serif'; x.textAlign = 'center'; x.letterSpacing = '2px'; x.fillText('a\\nb', 1, 2); x.strokeText('c', 3, 4, 5); x.fillText('d', 1, 2, 0); x.fillText('e', NaN, 1)");
-    let [C::Font(font), C::Text { text, max_width: None, stroke: false, .. }, C::Text { max_width: Some(5.0), stroke: true, at: [3.0, 4.0], .. }] = &all[..] else {
+    let [C::Font(font), C::Text {
+        text,
+        max_width: None,
+        stroke: false,
+        ..
+    }, C::Text {
+        max_width: Some(5.0),
+        stroke: true,
+        at: [3.0, 4.0],
+        ..
+    }] = &all[..]
+    else {
         panic!("{all:?}")
     };
-    assert_eq!((font.size, font.weight, font.italic, &*font.families, font.align), (15.0, 700, true, "\"A B\", serif", 4));
+    assert_eq!(
+        (
+            font.size,
+            font.weight,
+            font.italic,
+            &*font.families,
+            font.align
+        ),
+        (15.0, 700, true, "\"A B\", serif", 4)
+    );
     assert_eq!((font.letter_spacing, &**text), (2.0, "a b"));
     check(
         &mut js,
@@ -368,11 +481,24 @@ fn images_and_pixels() {
         ],
     );
     host.0.borrow_mut().encodes = true;
-    check(&mut js, &[("c.width = 2; c.toDataURL('image/JPEG', 0.5) + c.toDataURL('image/png', 7)", "data:image/jpeg;base64,U29tZSgwLjUpdata:image/png;base64,Tm9uZQ==")]);
-    run(&mut js, "var got; c.toBlob((b) => { got = b.type + b.size }, 'image/webp', 1)");
+    check(
+        &mut js,
+        &[(
+            "c.width = 2; c.toDataURL('image/JPEG', 0.5) + c.toDataURL('image/png', 7)",
+            "data:image/jpeg;base64,U29tZSgwLjUpdata:image/png;base64,Tm9uZQ==",
+        )],
+    );
+    run(
+        &mut js,
+        "var got; c.toBlob((b) => { got = b.type + b.size }, 'image/webp', 1)",
+    );
     js.run_until_idle(Duration::from_secs(1));
     assert_eq!(run(&mut js, "got"), "image/webp9");
-    assert!(host.0.borrow().errors.is_empty(), "{:?}", host.0.borrow().errors);
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
 }
 
 #[test]
@@ -401,15 +527,34 @@ fn offscreen_canvases_and_bitmaps() {
         run(&mut js, "log.join()"),
         "true,true,3,2,0,0,InvalidStateError,4,2,6,6,5,6,InvalidStateError,TypeError,image/png,7,0"
     );
-    let flipped = host.0.borrow().commands.iter().any(|(_, c)| matches!(c, C::Image { from: [1.0, 0.0, 2.0, 2.0], to: [0.0, 6.0, 6.0, -6.0], .. }));
+    let flipped = host.0.borrow().commands.iter().any(|(_, c)| {
+        matches!(
+            c,
+            C::Image {
+                from: [1.0, 0.0, 2.0, 2.0],
+                to: [0.0, 6.0, 6.0, -6.0],
+                ..
+            }
+        )
+    });
     assert!(flipped);
     // Pixels go once script has lost them; those in the document stay.
     run(&mut js, "x = c.getContext('2d'); for (let i = 0; i < 20; i++) document.createElement('canvas').getContext('2d').fillRect(0, 0, 1, 1); 0");
     js.collect_garbage();
-    assert_eq!(host.0.borrow().open.len(), 1, "{:?}", host.0.borrow().open.keys());
-    js.replace_document(lean_dom::parse_html(b"<p>", None), "about:blank").unwrap();
+    assert_eq!(
+        host.0.borrow().open.len(),
+        1,
+        "{:?}",
+        host.0.borrow().open.keys()
+    );
+    js.replace_document(lean_dom::parse_html(b"<p>", None), "about:blank")
+        .unwrap();
     assert!(host.0.borrow().open.is_empty());
-    assert!(host.0.borrow().errors.is_empty(), "{:?}", host.0.borrow().errors);
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
 }
 
 #[test]
@@ -428,7 +573,12 @@ fn drawing_arrives_after_each_task() {
 
 #[test]
 fn hostile_sizes() {
-    let limits = JsLimits { canvas_pixels: 1 << 16, canvas_total_pixels: 1 << 17, canvases: 50, ..JsLimits::default() };
+    let limits = JsLimits {
+        canvas_pixels: 1 << 16,
+        canvas_total_pixels: 1 << 17,
+        canvases: 50,
+        ..JsLimits::default()
+    };
     let (mut js, host) = start_with(limits);
     // Too large: a canvas without pixels, whose context goes on.
     check(
@@ -454,7 +604,10 @@ fn hostile_sizes() {
 
 #[test]
 fn hostile_drawing() {
-    let limits = JsLimits { canvas_path: 10_000, ..JsLimits::default() };
+    let limits = JsLimits {
+        canvas_path: 10_000,
+        ..JsLimits::default()
+    };
     let (mut js, host) = start_with(limits);
     host.0.borrow_mut().counts_only = true;
     // Numbers that are none, in all places.
@@ -474,16 +627,30 @@ fn hostile_drawing() {
          } 0",
     );
     assert_eq!(result, "0");
-    assert!(host.0.borrow().errors.is_empty(), "{:?}", host.0.borrow().errors);
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
     let count = host.0.borrow().count;
     assert!(count > 10_000, "{count}");
     // Millions of commands come in pieces.
     host.0.borrow_mut().count = 0;
-    assert_eq!(run(&mut js, "x.reset(); for (let n = 0; n < 2e6; n++) x.fillRect(n, 0, 0, 0); 1"), "1");
+    assert_eq!(
+        run(
+            &mut js,
+            "x.reset(); for (let n = 0; n < 2e6; n++) x.fillRect(n, 0, 0, 0); 1"
+        ),
+        "1"
+    );
     assert_eq!(host.0.borrow().count, 2_000_001);
     // Few that stand for much do as well.
     assert_eq!(run(&mut js, "x.beginPath(); for (let n = 0; n < 9000; n++) x.lineTo(n, n); for (let n = 0; n < 3000; n++) x.fill(); var long = 'x'.repeat(3e5); for (let n = 0; n < 50; n++) x.fillText(long, 0, 0); 1"), "1");
-    assert!(host.0.borrow().largest < 3 << 20, "{}", host.0.borrow().largest);
+    assert!(
+        host.0.borrow().largest < 3 << 20,
+        "{}",
+        host.0.borrow().largest
+    );
     check(
         &mut js,
         &[
@@ -495,5 +662,9 @@ fn hostile_drawing() {
             ("bad(() => x.lineTo(1n, 1))", "TypeError"),
         ],
     );
-    assert!(host.0.borrow().errors.is_empty(), "{:?}", host.0.borrow().errors);
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
 }

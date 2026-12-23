@@ -794,6 +794,7 @@
     get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
     get pdfViewerEnabled() { return false; }
     javaEnabled() { return false; }
+    get storage() { globals.StorageManager(); return globals.StorageManager.only; }
     sendBeacon(url, data = null) { return internals.beacon(url, data); }
     vibrate() { return false; }
   }
@@ -815,6 +816,8 @@
   };
   followClock();
   let timeOrigin = Date.now();
+  // Times of the document since the origin. What has not happened is 0.
+  let navigated = null;
   const timing = {};
   for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
     'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
@@ -822,15 +825,82 @@
     'loadEventStart', 'loadEventEnd']) timing[name] = timeOrigin;
   const resetTiming = () => {
     timeOrigin = Math.round(Date.now() - native.now());
-    for (const name in timing) timing[name] = timeOrigin;
+    for (const name in timing) timing[name] = /^(dom[CI]|load)/.test(name) ? 0 : timeOrigin;
+  };
+  // Called for events of the document, and with what the host reports.
+  const recorded = (kind, element, name, initiatorType, nextHopProtocol, ...n) => {
+    const now = native.now();
+    if (n.length === 0) {
+      if (timing[kind]) return;
+      timing[kind] = Math.round(timeOrigin + now);
+      if (navigated === null) return;
+      navigated[kind] = now;
+      if (kind === 'loadEventEnd') {
+        navigated.duration = now;
+        internals.measured?.(navigated);
+      }
+      return;
+    }
+    n = n.map((v) => Math.floor(v * 10) / 10);
+    const common = { name, entryType: kind, startTime: Math.max(0, n[0]), duration: 0 };
+    const toJSON = function toJSON() { return { ...this, toJSON: undefined }; };
+    let made;
+    if (kind === 'paint') made = as('PerformancePaintTiming', { ...common, toJSON });
+    else if (kind === 'largest-contentful-paint') {
+      const held = new WeakRef(element ?? {});
+      made = as('LargestContentfulPaint', {
+        ...common, name: '', url: name, id: element?.id ?? '', size: n[1],
+        renderTime: common.startTime, loadTime: name === '' ? 0 : common.startTime, toJSON,
+      });
+      // The entry does not keep the element.
+      defineProperty(made, 'element', { get: () => (held.deref()?.isConnected ? held.deref() : null), configurable: true });
+    } else {
+      const [start, end, requestStart, responseStart, responseStatus, transferSize, encodedBodySize, decodedBodySize] = n;
+      const early = requestStart && start;
+      const request = {
+        ...common, duration: Math.max(0, end - start), initiatorType, nextHopProtocol, workerStart: 0, redirectStart: 0,
+        redirectEnd: 0, fetchStart: start, domainLookupStart: early, domainLookupEnd: early, connectStart: early,
+        connectEnd: requestStart, secureConnectionStart: early, requestStart, responseStart, responseEnd: end,
+        transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: [],
+        renderBlockingStatus: 'non-blocking', toJSON,
+      };
+      if (kind === 'navigation') {
+        if (navigated !== null) return;
+        resetTiming();
+        for (const key in timing) if (request[key] > 0) timing[key] = Math.round(timeOrigin + request[key]);
+        timing.domLoading = timing.responseStart;
+        navigated = as('PerformanceNavigationTiming', {
+          ...request, initiatorType: 'navigation', duration: 0, unloadEventStart: 0, unloadEventEnd: 0,
+          domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0,
+          loadEventStart: 0, loadEventEnd: 0, type: 'navigate', redirectCount: 0, activationStart: 0,
+        });
+        addEntry(navigated);
+        return;
+      }
+      made = as('PerformanceResourceTiming', request);
+    }
+    addEntry(made);
+    internals.measured?.(made);
   };
   const entry = (name, entryType, startTime, duration, detail = null) =>
     as(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
       name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
     });
+  let performance;
+  let addEntry;
   class Performance extends EventTarget {
     #marks = new Map(); #measures = [];
+    #loading = []; #resources = []; #room = 250;
     constructor(key) { guard(key); super(); }
+    #add(e) {
+      if (e.entryType !== 'resource') {
+        if (this.#loading.length < 200) this.#loading.push(e);
+      } else if (this.#resources.length < this.#room) {
+        this.#resources.push(e);
+        if (this.#resources.length === this.#room) later(() => dispatch(this, new Event('resourcetimingbufferfull')));
+      }
+    }
+    static { performance = new Performance(only); addEntry = (e) => performance.#add(e); }
     now() { return native.now(); }
     get timeOrigin() { return timeOrigin; }
     get timing() { return timing; }
@@ -853,9 +923,9 @@
     }
     clearMarks(name) { if (name === undefined) this.#marks.clear(); else this.#marks.delete(`${name}`); }
     clearMeasures(name) { this.#measures = name === undefined ? [] : this.#measures.filter((e) => e.name !== `${name}`); }
-    clearResourceTimings() {}
-    setResourceTimingBufferSize() {}
-    getEntries() { return [...this.#marks.values(), ...this.#measures].sort((a, b) => a.startTime - b.startTime); }
+    clearResourceTimings() { this.#resources = []; }
+    setResourceTimingBufferSize(size) { this.#room = Math.min(size >>> 0, 10_000); }
+    getEntries() { return [...this.#loading, ...this.#resources, ...this.#marks.values(), ...this.#measures].sort((a, b) => a.startTime - b.startTime); }
     getEntriesByName(name, type) {
       return this.getEntries().filter((e) => e.name === `${name}` && (type === undefined || e.entryType === type));
     }
@@ -864,13 +934,14 @@
   }
   tag(Performance);
   expose('Performance', Performance);
-  const performance = new Performance(only);
 
   // ----- storage -----
 
+  let storedBy;
   class Storage {
     #items = new Map();
     #bytes = 0;
+    static { storedBy = (s) => s.#bytes; }
     constructor(key) { guard(key); }
     get length() { return this.#items.size; }
     key(i) { return [...this.#items.keys()][i] ?? null; }
@@ -894,5 +965,19 @@
     clear() { this.#items.clear(); this.#bytes = 0; }
   }
   tag(Storage);
+  lazy('StorageManager', () => {
+    class StorageManager {
+      constructor(key) { guard(key); }
+      async estimate() {
+        const usage = [window.localStorage, window.sessionStorage].reduce((n, s) => n + storedBy(s) * 2, 0);
+        return { usage, quota: 20_000_000 };
+      }
+      async persist() { return false; }
+      async persisted() { return false; }
+    }
+    tag(StorageManager);
+    globals.StorageManager.only = new StorageManager(only);
+    return StorageManager;
+  });
   expose('Storage', Storage);
 

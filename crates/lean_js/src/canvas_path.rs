@@ -11,10 +11,7 @@ pub(crate) const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 type Point = [f64; 2];
 
 pub(crate) fn apply(m: &Matrix, [x, y]: Point) -> Point {
-    [
-        m[0] * x + m[2] * y + m[4],
-        m[1] * x + m[3] * y + m[5],
-    ]
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 }
 
 /// `None` if the transform flattens everything.
@@ -231,7 +228,11 @@ impl Outline {
     ) {
         let full = 2.0 * PI;
         let mut sweep = if backwards { from - to } else { to - from };
-        sweep = if sweep >= full { full } else { sweep.rem_euclid(full) };
+        sweep = if sweep >= full {
+            full
+        } else {
+            sweep.rem_euclid(full)
+        };
         if backwards {
             sweep = -sweep;
         }
@@ -408,10 +409,7 @@ impl Outline {
     /// Calls `f` with the lines the path comes close to, and whether each only
     /// closes a part that script left open.
     fn lines(&self, m: Option<&Matrix>, mut f: impl FnMut(Point, Point, bool)) {
-        let mut points = self
-            .points
-            .iter()
-            .map(|&p| m.map_or(p, |m| apply(m, p)));
+        let mut points = self.points.iter().map(|&p| m.map_or(p, |m| apply(m, p)));
         let mut next = || points.next().unwrap_or_default();
         let (mut start, mut at) = ([0.0; 2], [0.0; 2]);
         for verb in &self.verbs {
@@ -438,7 +436,10 @@ impl Outline {
                 PathVerb::Quad => {
                     let (c, to) = (next(), next());
                     let mix = |a: Point, b: Point| {
-                        [a[0] + (b[0] - a[0]) * 2.0 / 3.0, a[1] + (b[1] - a[1]) * 2.0 / 3.0]
+                        [
+                            a[0] + (b[0] - a[0]) * 2.0 / 3.0,
+                            a[1] + (b[1] - a[1]) * 2.0 / 3.0,
+                        ]
                     };
                     (at, [mix(at, c), mix(to, c), to])
                 }
@@ -449,7 +450,8 @@ impl Outline {
                 let t = i as f64 / STEPS as f64;
                 let s = 1.0 - t;
                 let (a, b, c, d) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
-                let on = |k: usize| from[k] * a + curve[0][k] * b + curve[1][k] * c + curve[2][k] * d;
+                let on =
+                    |k: usize| from[k] * a + curve[0][k] * b + curve[1][k] * c + curve[2][k] * d;
                 let to = [on(0), on(1)];
                 f(at, to, false);
                 at = to;
@@ -473,7 +475,11 @@ impl Outline {
                 }
             }
         });
-        edge || if even_odd { winding % 2 != 0 } else { winding != 0 }
+        edge || if even_odd {
+            winding % 2 != 0
+        } else {
+            winding != 0
+        }
     }
 
     /// Whether stroking it with a round pen of this width would.
@@ -621,12 +627,14 @@ pub(crate) fn from_svg(text: &str) -> Outline {
         if !complete {
             break;
         }
-        let base = if command.is_ascii_lowercase() { at } else { [0.0; 2] };
+        let base = if command.is_ascii_lowercase() {
+            at
+        } else {
+            [0.0; 2]
+        };
         let p = |i: usize| [v[i] + base[0], v[i + 1] + base[1]];
         let (was_cubic, was_quad) = (cubic.take(), quad.take());
-        let mirror = |c: Option<Point>| {
-            c.map_or(at, |c| [2.0 * at[0] - c[0], 2.0 * at[1] - c[1]])
-        };
+        let mirror = |c: Option<Point>| c.map_or(at, |c| [2.0 * at[0] - c[0], 2.0 * at[1] - c[1]]);
         let before = at;
         match kind {
             b'M' => {
@@ -759,7 +767,10 @@ mod tests {
         let ops = |d| from_svg(d).to_ops();
         assert_eq!(
             ops("M1 2l3-1.5.5.5zH9V0"),
-            [41.0, 1.0, 2.0, 42.0, 4.0, 0.5, 42.0, 4.5, 1.0, 45.0, 41.0, 1.0, 2.0, 42.0, 9.0, 2.0, 42.0, 9.0, 0.0]
+            [
+                41.0, 1.0, 2.0, 42.0, 4.0, 0.5, 42.0, 4.5, 1.0, 45.0, 41.0, 1.0, 2.0, 42.0, 9.0,
+                2.0, 42.0, 9.0, 0.0
+            ]
         );
         assert_eq!(ops("m1,1 2,2"), [41.0, 1.0, 1.0, 42.0, 3.0, 3.0]);
         assert_eq!(ops("L1 1"), [0.0; 0]);
@@ -770,7 +781,15 @@ mod tests {
         let smooth = from_svg("M0 0C0 1 1 2 2 2S4 3 4 4Q5 5 6 4T8 4");
         assert_eq!(smooth.points[4], [3.0, 2.0]);
         assert_eq!(smooth.points[9], [7.0, 3.0]);
-        for bad in ["", "M", "Mx", "M1e999 0", "M0 0A1 1 0 2 0 5 5", "\u{e9}", "M0 0 X"] {
+        for bad in [
+            "",
+            "M",
+            "Mx",
+            "M1e999 0",
+            "M0 0A1 1 0 2 0 5 5",
+            "\u{e9}",
+            "M0 0 X",
+        ] {
             from_svg(bad);
         }
     }

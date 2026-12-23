@@ -1509,6 +1509,9 @@
   }
   tag(ResizeObserver);
   expose('ResizeObserver', ResizeObserver);
+  let entryTypes;
+  const supported = () => entryTypes ??= Object.freeze(native.reportsPerformance()
+    ? ['largest-contentful-paint', 'mark', 'measure', 'navigation', 'paint', 'resource'] : ['mark', 'measure']);
   class PerformanceObserver {
     #callback; #types = new Set(); #records = [];
     constructor(callback) { this.#callback = callbackArg(callback); }
@@ -1520,7 +1523,7 @@
       if (this.#types.has(entry.entryType) && this.#records.push(entry) === 1) later(() => this.#deliver());
     }
     #deliver() {
-      const records = this.takeRecords();
+      const records = this.takeRecords().sort((a, b) => a.startTime - b.startTime);
       if (records.length === 0) return;
       const list = as('PerformanceObserverEntryList', {
         getEntries: () => [...records],
@@ -1547,7 +1550,7 @@
       this.#records = [];
     }
     takeRecords() { return this.#records.splice(0); }
-    static get supportedEntryTypes() { return ['mark', 'measure']; }
+    static get supportedEntryTypes() { return supported(); }
   }
   tag(PerformanceObserver);
   expose('PerformanceObserver', PerformanceObserver);
