@@ -1,0 +1,358 @@
+//! Files that are saved instead of shown. Every test has a folder of its own.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_window::downloads::{Act, Row};
+use lean_window::input::Mods;
+use lean_window::ui::HEIGHT;
+use lean_window::{Browser, Options};
+
+const SIZE: (u32, u32) = (600, 400);
+const BIG: usize = 3_000_000;
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    dir: PathBuf,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let dir = std::env::temp_dir().join(format!("lean_window-downloads-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let options = Options { downloads: Some(dir.clone()), ..Options::default() };
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, dir }
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&mut Browser) -> bool) {
+        let start = Instant::now();
+        while !done(&mut self.b) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}", self.b.downloads().rows());
+            self.step();
+        }
+    }
+
+    fn open(&mut self, url: &str) {
+        self.b.navigate(url, Instant::now());
+        self.step();
+        self.until("settled", |b| b.settled());
+    }
+
+    /// Clicks at a point of the window.
+    fn click(&mut self, x: f32, y: f32) {
+        self.b.pointer_moved(x, y);
+        self.b.pointer_pressed(Mods::default(), Instant::now());
+        self.b.pointer_released(false, Instant::now());
+    }
+
+    fn rows(&mut self) -> Vec<Row> {
+        self.b.downloads().rows()
+    }
+
+    fn saved(&mut self, count: usize) {
+        self.until("saved files", move |b| {
+            let rows = b.downloads().rows();
+            rows.len() == count && rows.iter().all(|r| r.state == "Saved")
+        });
+    }
+
+    /// The names in the folder.
+    fn files(&self) -> Vec<String> {
+        let mut all: Vec<String> =
+            std::fs::read_dir(&self.dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.dir.join(name)).unwrap()
+    }
+}
+
+fn big() -> Vec<u8> {
+    (0..BIG).map(|i| (i / 7 % 251) as u8).collect()
+}
+
+const LINK: &str = "style='display:block;height:60px;background:#ff0000'";
+
+/// Answers a request; the head has been read.
+fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
+    let mut send = |status: &str, more: &str, body: &[u8]| {
+        let _ = write!(s, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{more}\r\n", body.len());
+        let _ = s.write_all(body);
+    };
+    let html = |body: String| format!("<!doctype html><title>page</title><body style='margin:0'>{body}").into_bytes();
+    let web = "Content-Type: text/html\r\n";
+    let file = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\n";
+    match path {
+        "/a" => send("200 OK", file, b"content"),
+        "/evil" => {
+            let evil = "Content-Type: application/x-sh\r\nContent-Disposition: attachment; filename=\"../../.up.sh\"\r\n";
+            send("200 OK", evil, b"#!/bin/sh\n");
+        }
+        "/none" => send("204 No Content", "", b""),
+        "/failed" => send("404 Not Found", file, b"no"),
+        "/text" => send("200 OK", "Content-Type: text/plain\r\n", b"<script>document.title='run'</script><b>x"),
+        "/page.html" => send("200 OK", web, &html("saved page".into())),
+        "/post" => send("200 OK", file, body),
+        // Breaks off in the middle, but can go on from there.
+        "/broken" => {
+            let all = big();
+            let from = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=")?.strip_suffix('-')?.parse::<usize>().ok());
+            let more = format!("{file}ETag: \"v1\"\r\nAccept-Ranges: bytes\r\n");
+            match from {
+                Some(from) => {
+                    let more = format!("{more}Content-Range: bytes {from}-{}/{BIG}\r\n", BIG - 1);
+                    send("206 Partial Content", &more, &all[from..]);
+                }
+                None => {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {BIG}\r\n{more}\r\n");
+                    let _ = s.write_all(&all[..BIG / 2]);
+                }
+            }
+        }
+        "/endless" => {
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1000000000\r\n{file}\r\n");
+            while s.write_all(&[7; 1000]).is_ok() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        "/link" => send("200 OK", web, &html(format!("<a href=/a {LINK}>file</a>"))),
+        "/named" => send("200 OK", web, &html(format!("<a href=/page.html download=mine.html {LINK}>file</a>"))),
+        "/blob" => {
+            let script = "<script>document.querySelector('a').href = URL.createObjectURL(new Blob(['from script'], {type: 'text/plain'}))</script>";
+            send("200 OK", web, &html(format!("<a download='b.txt' {LINK}>file</a>{script}")));
+        }
+        "/form" => send("200 OK", web, &html("<form method=post action=/post><input type=hidden name=q value=1><button style='width:200px;height:60px'>go</button></form>".into())),
+        "/alone" => send("200 OK", web, &html("<script>location = '/a'</script>".into())),
+        "/two" => send("200 OK", web, &html(format!(
+            "<div {LINK} onclick=\"document.querySelectorAll('a').forEach(a => a.click())\">two</div><a href=/page.html download=1.html></a><a href=/page.html download=2.html></a>"
+        ))),
+        "/boxed" => send("200 OK", web, &html("<iframe sandbox='allow-scripts' src=/a></iframe>".into())),
+        "/framed" => send("200 OK", web, &html("<iframe src=/a></iframe>".into())),
+        _ => send("404 Not Found", web, b"?"),
+    }
+}
+
+/// A server, and what it was asked for.
+fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, log) = (s.unwrap(), log.clone());
+            std::thread::spawn(move || {
+                let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                let end = loop {
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&got[..end]).into_owned();
+                let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                while got.len() < end + length {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                log.lock().unwrap().push(path.clone());
+                answer(&mut s, &path, &head, &got[end..]);
+            });
+        }
+    });
+    (base, asked)
+}
+
+#[test]
+fn an_attachment_is_saved_and_the_page_stays() {
+    let ((base, asked), mut t) = (serve(), Bench::new("attachment"));
+    t.open(&format!("{base}/link"));
+    std::fs::write(t.dir.join("a.bin"), "mine").unwrap();
+    t.click(20.0, HEIGHT + 20.0);
+    t.saved(1);
+    assert_eq!(t.read("a.bin"), b"mine", "nothing is replaced");
+    assert_eq!(t.read("a (1).bin"), b"content");
+    assert_eq!(t.files(), ["a (1).bin", "a.bin"], "no unfinished file is left");
+    assert_eq!(t.rows()[0].name, "a (1).bin");
+    assert_eq!((t.b.title(), t.b.loading()), ("page", false));
+    assert!(t.b.url().ends_with("/link"));
+    assert_eq!(asked.lock().unwrap().iter().filter(|p| *p == "/a").count(), 1, "asked for once");
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(t.dir.join("a (1).bin")).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("0081;"), "{out:?}");
+    }
+}
+
+#[test]
+fn names_are_made_safe() {
+    let ((base, _), mut t) = (serve(), Bench::new("names"));
+    t.open(&format!("{base}/evil"));
+    t.saved(1);
+    let files = t.files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(!files[0].starts_with('.') && !files[0].contains('/'), "{files:?}");
+}
+
+#[test]
+fn links_with_download_save_pages_and_blobs() {
+    let ((base, _), mut t) = (serve(), Bench::new("links"));
+    t.open(&format!("{base}/named"));
+    t.click(20.0, HEIGHT + 20.0);
+    t.saved(1);
+    assert!(String::from_utf8(t.read("mine.html")).unwrap().contains("saved page"));
+    t.open(&format!("{base}/blob"));
+    t.click(20.0, HEIGHT + 20.0);
+    t.saved(2);
+    assert_eq!(t.read("b.txt"), b"from script");
+}
+
+#[test]
+fn the_answer_to_a_form_is_saved_without_asking_twice() {
+    let ((base, asked), mut t) = (serve(), Bench::new("form"));
+    t.open(&format!("{base}/form"));
+    t.click(20.0, HEIGHT + 20.0);
+    t.saved(1);
+    assert_eq!(t.read("a.bin"), b"q=1");
+    assert_eq!(asked.lock().unwrap().iter().filter(|p| *p == "/post").count(), 1);
+}
+
+#[test]
+fn a_page_alone_saves_nothing() {
+    let ((base, _), mut t) = (serve(), Bench::new("alone"));
+    t.open(&format!("{base}/alone"));
+    t.until("a question", |b| !b.downloads().is_empty());
+    assert_eq!(t.rows()[0].acts, [Act::Save, Act::Remove]);
+    assert!(t.files().is_empty());
+    t.b.downloads().act(0, Act::Save);
+    t.saved(1);
+    assert_eq!(t.read("a.bin"), b"content");
+}
+
+#[test]
+fn one_click_is_one_file() {
+    let ((base, _), mut t) = (serve(), Bench::new("two"));
+    t.open(&format!("{base}/two"));
+    t.click(20.0, HEIGHT + 20.0);
+    t.until("one saved, one waiting", |b| {
+        let rows = b.downloads().rows();
+        rows.len() == 2 && rows[1].state == "Saved" && rows[0].acts == [Act::Save, Act::Remove]
+    });
+    assert_eq!(t.files(), ["1.html"]);
+}
+
+#[test]
+fn frames_ask_and_sandboxes_forbid() {
+    let ((base, asked), mut t) = (serve(), Bench::new("frames"));
+    t.open(&format!("{base}/boxed"));
+    let a = asked.clone();
+    t.until("the frame", move |_| a.lock().unwrap().iter().any(|p| p == "/a"));
+    t.until("settled", |b| b.settled());
+    assert!(t.rows().is_empty());
+    t.open(&format!("{base}/framed"));
+    t.until("a question", |b| !b.downloads().is_empty());
+    assert_eq!(t.rows()[0].acts, [Act::Save, Act::Remove]);
+    assert!(t.files().is_empty());
+}
+
+#[test]
+fn what_breaks_off_goes_on() {
+    let ((base, asked), mut t) = (serve(), Bench::new("resume"));
+    t.open(&format!("{base}/broken"));
+    t.until("the end", |b| b.downloads().rows().iter().any(|r| r.acts.contains(&Act::Resume)));
+    assert_eq!(t.files(), ["a.bin.part"]);
+    t.b.downloads().act(0, Act::Resume);
+    t.saved(1);
+    assert!(t.read("a.bin") == big());
+    assert_eq!(t.files(), ["a.bin"]);
+    assert_eq!(asked.lock().unwrap().iter().filter(|p| *p == "/broken").count(), 2);
+}
+
+#[test]
+fn cancelled_files_go_away() {
+    let ((base, _), mut t) = (serve(), Bench::new("cancel"));
+    t.open(&format!("{base}/endless"));
+    t.until("bytes", |b| b.downloads().rows().iter().any(|r| r.part.is_some_and(|p| p > 0.0)));
+    t.b.downloads().act(0, Act::Cancel);
+    t.until("the end", |b| b.downloads().rows()[0].state == "Cancelled");
+    t.b.downloads().act(0, Act::Remove);
+    t.until("nothing", |b| b.downloads().is_empty());
+    assert!(t.files().is_empty());
+    // Neither does the end of the browser leave anything.
+    t.open(&format!("{base}/endless"));
+    t.until("a file", |b| b.downloads().running() == 1);
+    let dir = t.dir.clone();
+    let keep = std::mem::replace(&mut t.dir, dir.join("none"));
+    drop(t);
+    let left = std::fs::read_dir(&keep).unwrap().count();
+    std::fs::remove_dir_all(&keep).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn text_is_never_markup() {
+    let ((base, _), mut t) = (serve(), Bench::new("text"));
+    t.open(&format!("{base}/text"));
+    assert!(t.b.url().ends_with("/text"));
+    assert_ne!(t.b.title(), "run");
+    assert!(t.rows().is_empty());
+}
+
+#[test]
+fn no_content_changes_nothing() {
+    let ((base, _), mut t) = (serve(), Bench::new("none"));
+    t.open(&format!("{base}/link"));
+    t.open(&format!("{base}/none"));
+    assert_eq!(t.b.title(), "page");
+    assert!(t.b.url().ends_with("/link") && t.b.address().ends_with("/link"));
+    // The error page of a server is no file.
+    t.open(&format!("{base}/failed"));
+    assert!(t.rows().is_empty() && t.files().is_empty());
+}
+
+#[test]
+fn the_page_and_the_list() {
+    let ((base, _), mut t) = (serve(), Bench::new("list"));
+    t.open(&format!("{base}/page.html"));
+    t.b.save_page(Instant::now());
+    t.saved(1);
+    assert!(String::from_utf8(t.read("page.html")).unwrap().contains("saved page"));
+    t.step();
+    let at = (HEIGHT as u32 as usize + 12) * SIZE.0 as usize + SIZE.0 as usize - 30;
+    assert_ne!(t.pixels[at] & 0xff_ffff, 0, "the list is drawn");
+    // "Remove" of the only entry: at the right of the list.
+    t.click(SIZE.0 as f32 - 8.0 - 40.0, HEIGHT + 4.0 + 20.0);
+    assert!(t.rows().is_empty());
+    assert_eq!(t.files(), ["page.html"], "the file stays");
+}

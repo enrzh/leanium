@@ -24,6 +24,7 @@
 
 pub mod browser;
 mod clipboard;
+pub mod downloads;
 mod fixed;
 #[cfg(feature = "gpu")]
 pub mod gpu;
