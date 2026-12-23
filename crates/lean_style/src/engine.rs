@@ -1244,6 +1244,13 @@ impl Styler {
                 self.body_color = Some(self.styles[element as usize].text.color);
             }
         }
+        if found.pseudo == [0; PSEUDOS] {
+            self.containers.user(id, asked, [0; PSEUDOS]);
+            return Styled {
+                element,
+                pseudo: [NONE; PSEUDOS],
+            };
+        }
         // Also of those without a box, which may get one from a container query.
         let mut inside = [0; PSEUDOS];
         let mut pseudo = |which: usize| {

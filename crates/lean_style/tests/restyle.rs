@@ -1006,3 +1006,31 @@ fn containers_only_reach_those_that_ask_them() {
     assert!(r.restyled <= 3, "{}", r.restyled);
     assert_eq!(width(&p), Size::Length(LengthPercentage::Px(30.0)));
 }
+
+#[test]
+fn backdrops_follow_names_only_they_use() {
+    let html = "<style>.x::backdrop { z-index: 3 } [data-a]::backdrop { z-index: 4 }\
+        .y #m::backdrop { z-index: 5 }</style><div id=o><dialog id=m open>x</dialog></div>";
+    let mut doc = lean_dom::parse_html(html.as_bytes(), None);
+    let find = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let (o, m) = (find(&doc, "o"), find(&doc, "m"));
+    let mut states = ElementStates::new();
+    states.set_top_layer(&[(m, ElementState::MODAL)]);
+    let cx = StyleContext::new(800.0, 600.0).with_states(&states);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut z = |doc: &mut Document, node, name, value| {
+        let change = StyleChange::attribute(doc, node, name);
+        doc.set_attr(node, name, value).unwrap();
+        map.restyle(doc, &cx, &sheets, &[change]);
+        format!("{:?}", map.backdrop(m).unwrap().layout.z_index)
+    };
+    assert_eq!(z(&mut doc, m, "class", "x"), "Index(3)");
+    assert_eq!(z(&mut doc, m, "data-a", ""), "Index(4)");
+    assert_eq!(z(&mut doc, o, "class", "y"), "Index(5)");
+    assert_eq!(z(&mut doc, o, "class", ""), "Index(4)");
+}

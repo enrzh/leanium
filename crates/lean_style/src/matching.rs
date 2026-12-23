@@ -228,7 +228,10 @@ impl<'a> Matcher<'a> {
         }
         Found {
             element: self.number(0),
-            pseudo: [1, 2, 3, 4].map(|list| self.number(list)),
+            pseudo: match self.ranks[1..].iter().all(Vec::is_empty) {
+                true => [0; PSEUDOS],
+                false => [1, 2, 3, 4].map(|list| self.number(list)),
+            },
             attrs: others
                 && (doc.attr(id, atoms::STYLE).is_some()
                     || hint_key(self.link, doc, id, &mut self.key)),
@@ -246,7 +249,6 @@ impl<'a> Matcher<'a> {
         host: Option<NodeId>,
     ) {
         self.buckets.clear();
-        self.buckets.push(0);
         let buckets = &mut self.buckets;
         let atoms = match inner {
             None => &mut self.atoms,
@@ -271,9 +273,9 @@ impl<'a> Matcher<'a> {
             scopes: &self.scopes,
             ranks: &mut self.ranks,
         };
-        search.run(&self.buckets, &rules.buckets);
+        search.run(rules.for_any(self.attrs), &self.buckets, &rules.buckets);
         if !rules.backdrop.is_empty() && self.tree.is_on_top(id) {
-            search.run(&[0], std::slice::from_ref(&rules.backdrop));
+            search.run(&rules.backdrop, &[], &[]);
         }
     }
 
@@ -295,7 +297,7 @@ impl<'a> Matcher<'a> {
             scopes: &self.scopes,
             ranks: &mut self.ranks,
         };
-        search.run(&[0], std::slice::from_ref(rules));
+        search.run(rules, &[], &[]);
     }
 
     #[inline(never)]
@@ -419,9 +421,10 @@ struct Search<'m, 'a, const FLAT: bool> {
 }
 
 impl<const FLAT: bool> Search<'_, '_, FLAT> {
-    /// Adds the ranks of those rules in some buckets that match. There is one
-    /// copy of this, so that what it calls can be inlined.
-    fn run(&mut self, buckets: &[u32], all: &[Vec<Rule>]) {
+    /// Adds the ranks of those rules that match, of `first` and in some
+    /// buckets. There is one copy of this, so that what it calls can be
+    /// inlined.
+    fn run(&mut self, first: &[Rule], buckets: &[u32], all: &[Vec<Rule>]) {
         for pseudo in [false, true] {
             let mode = if pseudo {
                 MatchingMode::ForStatelessPseudoElement
@@ -439,8 +442,9 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
             cx.current_host = self.host;
             cx.featureless = self.is_host;
             let mut any_pseudo = false;
-            for &b in buckets {
-                for rule in &all[b as usize] {
+            let others = buckets.iter().map(|b| &all[*b as usize][..]);
+            for rules in std::iter::once(first).chain(others) {
+                for rule in rules {
                     if rule.pseudo.is_some() != pseudo {
                         any_pseudo = true;
                         continue;

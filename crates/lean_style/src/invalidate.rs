@@ -14,7 +14,7 @@ use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selecto
 use lean_sys::PageVec;
 
 use crate::map::Bits;
-use crate::rules::{compound_keys, AtomCache, Rule, RuleSet};
+use crate::rules::{compound_keys, subject_keys, AtomCache, Rule, RuleSet};
 use crate::scope::{ScopeRules, DEFINED};
 use crate::selector::{parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
@@ -228,6 +228,17 @@ impl Deps {
                 b.selector(&selector, &Path::new(SELF), 0);
                 b.scope(scopes, scope);
             }
+        }
+        for j in 0..b.rules.backdrop.len() {
+            let rule = &b.rules.backdrop[j];
+            let (selector, scope) = (rule.selector.clone(), rule.scope);
+            let keys = subject_keys(&selector);
+            b.subjects = keys.iter().map(|k| b.rules.bucket(k)).collect();
+            if b.subjects.is_empty() {
+                b.subjects.push(0);
+            }
+            b.selector(&selector, &Path::new(SELF), 0);
+            b.scope(scopes, scope);
         }
         for &(rules, subject) in apart {
             b.subjects = vec![subject];

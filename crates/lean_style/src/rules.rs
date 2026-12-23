@@ -104,6 +104,9 @@ pub(crate) struct Rule {
 pub(crate) struct RuleSet {
     /// Bucket 0 holds the rules without any of those.
     pub buckets: Vec<Vec<Rule>>,
+    /// Those from here on in bucket 0 need one of the attributes in `asked`.
+    any: usize,
+    asked: u32,
     /// Those for `::backdrop`, which few elements have.
     pub backdrop: Vec<Rule>,
     ids: HashMap<Box<str>, u32>,
@@ -256,6 +259,8 @@ impl RuleSet {
     pub fn new(tree: &Tree) -> Self {
         RuleSet {
             buckets: vec![Vec::new()],
+            any: 0,
+            asked: 0,
             backdrop: Vec::new(),
             ids: HashMap::new(),
             classes: HashMap::new(),
@@ -338,7 +343,7 @@ impl RuleSet {
             }
         }
         match buckets.split_last() {
-            None => self.buckets[0].push(rule),
+            None => self.add_any(rule),
             Some((&last, rest)) => {
                 for &b in rest {
                     self.buckets[b as usize].push(rule.clone());
@@ -348,11 +353,36 @@ impl RuleSet {
         }
     }
 
+    /// Adds a rule to bucket 0.
+    fn add_any(&mut self, rule: Rule) {
+        let all = &mut self.buckets[0];
+        self.asked |= rule.needs;
+        let first = rule.needs == 0;
+        all.push(rule);
+        if first {
+            let last = all.len() - 1;
+            all.swap(self.any, last);
+            self.any += 1;
+        }
+    }
+
+    /// The rules in bucket 0 for an element with these attributes, see
+    /// [`needs`].
+    #[inline]
+    pub fn for_any(&self, attrs: u32) -> &[Rule] {
+        let all = &self.buckets[0];
+        match attrs & self.asked {
+            0 => &all[..self.any],
+            _ => all,
+        }
+    }
+
     /// Drops the rules that use `:has()`.
     pub fn drop_has(&mut self) {
-        for b in &mut self.buckets {
+        for b in self.buckets.iter_mut().chain([&mut self.backdrop]) {
             b.retain(|r| !uses_has(&r.selector));
         }
+        self.any = self.buckets[0].iter().filter(|r| r.needs == 0).count();
         self.has_has = false;
     }
 

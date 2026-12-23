@@ -374,6 +374,7 @@ impl ScopeRules {
             }
         };
         let own = self.rules.buckets.iter().flatten();
+        let own = own.chain(&self.rules.backdrop);
         let apart = [&self.host, &self.slotted, &self.parts, &self.own_parts];
         for r in own.chain(apart.into_iter().flatten()) {
             inner(&r.selector, &self.rules);
