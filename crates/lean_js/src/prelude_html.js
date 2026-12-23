@@ -216,13 +216,27 @@
     HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); },
     HTMLTrackElement(p) { links(p, 'src'); string(p, 'kind label srclang'); },
     HTMLCanvasElement(p) {
-      number(p, 'width', 300);
-      number(p, 'height', 150);
+      for (const [name, fallback] of [['width', 300], ['height', 150]]) {
+        accessor(p, name,
+          function get() {
+            const m = /^[ \t\n\f\r]*\+?(\d+)/.exec(this.getAttribute(name));
+            return m && m[1] <= 0x7fffffff ? Number(m[1]) : fallback;
+          },
+          function set(v) {
+            v = `${v >>> 0 <= 0x7fffffff ? v >>> 0 : fallback}`;
+            // The same size clears it, too.
+            if (this.getAttribute(name) === v) canvasParts?.resized(this);
+            else this.setAttribute(name, v);
+          });
+      }
       define(p, {
-        // No canvas yet; null is what pages get when a context is not available.
-        getContext() { return null; },
-        toDataURL() { return 'data:,'; },
-        toBlob(f) { later(() => f(null)); },
+        // Null is what pages get when a context is not available.
+        getContext(type, options) { return drawsCanvas ? canvas2d().getContext(this, type, options) : null; },
+        toDataURL(type, quality) { return drawsCanvas ? canvas2d().toDataURL(this, type, quality) : 'data:,'; },
+        toBlob(callback, type, quality) {
+          if (drawsCanvas) canvas2d().toBlob(this, callback, type, quality);
+          else later(() => callback(null));
+        },
       });
     },
     HTMLFormElement(p) {

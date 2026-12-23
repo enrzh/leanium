@@ -41,6 +41,7 @@ pub(crate) fn collect(scope: &mut v8::PinScope) {
         prepare(scope, &mut shared.state.borrow_mut())
     };
     scope.low_memory_notification();
+    crate::canvas::sweep(scope);
     let state = &mut *shared.state.borrow_mut();
     let freed = state.collections.sweep();
     scope.adjust_amount_of_external_allocated_memory(-freed);

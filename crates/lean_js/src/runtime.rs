@@ -39,6 +39,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_net.js"),
         include_str!("prelude_more.js"),
         include_str!("prelude_work.js"),
+        include_str!("prelude_canvas.js"),
         include_str!("prelude_end.js"),
     )
     .as_bytes(),
@@ -315,7 +316,9 @@ impl JsRuntime {
         let entered = Entered::new(&mut self.isolate);
         let result = {
             v8::scope_with_context!(let scope, &mut *entered.0, &self.context);
-            f(scope)
+            let result = f(scope);
+            crate::canvas::finish(scope);
+            result
         };
         let raised = self.shared.limit_raised.take();
         let out_of_memory = self.shared.out_of_memory.take();
@@ -484,6 +487,7 @@ impl JsRuntime {
         self.with_scope(|scope| {
             let time = crate::bindings::coarse(event_loop::now(scope) - origin);
             event_loop::run_frame(scope, time);
+            crate::canvas::sweep(scope);
         });
     }
 
@@ -905,6 +909,10 @@ impl JsRuntime {
             state.changed_unseen();
             state.observers = Default::default();
             state.layout = Default::default();
+            let mut host = shared.host.borrow_mut();
+            for id in state.canvases.clear() {
+                host.canvas_close(id);
+            }
             state.slot_signals = Vec::new();
             state.current_script = None;
             state.running.clear();

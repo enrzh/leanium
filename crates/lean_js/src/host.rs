@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use lean_dom::{Document, NodeId};
 
+use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
 use crate::messages::{BroadcastGroup, Waker};
@@ -716,6 +717,103 @@ pub trait JsHost {
     /// The natural size of the picture of an `<img>`, once loaded.
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         let _ = node;
+        None
+    }
+
+    /// Whether an `<img>` may be drawn in a canvas that script reads: it is
+    /// from the page's origin, a `data:` or `blob:` URL, or came with CORS.
+    /// Script gets a `SecurityError` for a canvas that has seen another one.
+    fn image_is_readable(&mut self, node: NodeId) -> bool {
+        let _ = node;
+        false
+    }
+
+    /// Whether the host has canvases. While it does not, `getContext` returns
+    /// null, and the interfaces of canvases do not exist. Asked when a document
+    /// starts.
+    ///
+    /// A host that does keeps the pixels of each canvas between
+    /// [`canvas_open`](JsHost::canvas_open) and
+    /// [`canvas_close`](JsHost::canvas_close), and shows those of a `<canvas>`
+    /// as the picture of the element. What script draws arrives with
+    /// [`canvas_draw`](JsHost::canvas_draw) by the end of the call that ran it.
+    fn draws_canvas(&mut self) -> bool {
+        false
+    }
+
+    /// Script draws in a canvas for the first time. It is transparent and has
+    /// this size in pixels, which can be 0; the size is within
+    /// [`JsLimits`](crate::JsLimits). `node` is the `<canvas>`, unless it is
+    /// one that is not shown. Returns false to refuse.
+    fn canvas_open(
+        &mut self,
+        id: CanvasId,
+        node: Option<NodeId>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let _ = (id, node, width, height);
+        false
+    }
+
+    /// Draws. The host can do it at once, or keep the commands until the canvas
+    /// is seen or read; but pictures of elements have to be looked up now, as
+    /// their nodes may be gone later, and other canvases drawn as they are
+    /// now. The commands of one call take about a megabyte at most.
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        let _ = (id, commands);
+    }
+
+    /// Script cannot reach a canvas any more, nor is it in the document.
+    fn canvas_close(&mut self, id: CanvasId) {
+        let _ = id;
+    }
+
+    /// The pixels of an area, which lies within the canvas: x, y, width and
+    /// height. RGBA with 8 bits each, not premultiplied, line by line. Script
+    /// waits for it, so all that was drawn so far has to be done now. Anything
+    /// but the right number of bytes reads as transparent.
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        let _ = (id, area);
+        None
+    }
+
+    /// Replaces the pixels of an area within the canvas, in the form that
+    /// [`canvas_read`](JsHost::canvas_read) returns, after what was drawn so
+    /// far. No part of the state matters.
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        let _ = (id, area, pixels);
+    }
+
+    /// Makes a file of a canvas: `image/png`, or of type `kind` with a quality
+    /// from 0 to 1. Returns its type and content. `None` makes the runtime
+    /// write a PNG that is not compressed.
+    fn canvas_encode(
+        &mut self,
+        id: CanvasId,
+        kind: &str,
+        quality: Option<f64>,
+    ) -> Option<(String, Vec<u8>)> {
+        let _ = (id, kind, quality);
+        None
+    }
+
+    /// Gives a new, empty canvas the size and the pixels of the picture in a
+    /// file, for `createImageBitmap(blob)`. Returns the size, or `None` if it
+    /// is no picture or has more than `max_pixels`.
+    fn canvas_decode(
+        &mut self,
+        id: CanvasId,
+        file: &[u8],
+        max_pixels: usize,
+    ) -> Option<(u32, u32)> {
+        let _ = (id, file, max_pixels);
+        None
+    }
+
+    /// Measures a line of text. Without it, script gets an estimate.
+    fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        let _ = (text, font);
         None
     }
 

@@ -645,6 +645,16 @@ impl State {
         if self.log.is_on() {
             self.log.old = self.doc.attr(el, name).map(Into::into);
         }
+        if (name == atoms::WIDTH || name == atoms::HEIGHT)
+            && !self.canvases.is_empty()
+            && self.doc.tag(el) == Some(atoms::CANVAS)
+        {
+            // Clears it, once this is over.
+            let old = self.doc.attr(el, name).map(str::to_owned);
+            self.index
+                .reactions
+                .push_back(Reaction::Attribute(el, name, old));
+        }
         if !custom && !self.observers.active() {
             return;
         }

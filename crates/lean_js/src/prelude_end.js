@@ -108,6 +108,7 @@
     origin: parts.origin, isSecureContext: parts.protocol !== 'http:',
   });
   applyEnvironment();
+  exposeCanvas();
   // Threads that share memory make a clock of any precision. Without
   // cross-origin isolation, which there is not, the constructor is hidden. V8
   // adds it to every new context, also to one from a snapshot.
@@ -131,6 +132,7 @@
     followClock();
     resetTiming();
     applyEnvironment();
+    exposeCanvas();
     finish();
   };
   expose('console', console);
@@ -170,6 +172,7 @@
     onSocket,
     onArrived,
     onLayout,
+    () => canvasParts?.flush(),
   );
   if (startUrl !== 'about:blank') finish();
 })

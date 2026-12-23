@@ -10,6 +10,7 @@ use lean_dom::{Atom, Document, NodeId};
 
 use crate::bindings::Templates;
 use crate::codecache::CodeCaches;
+use crate::canvas::Canvases;
 use crate::collections::Collections;
 use crate::event_loop::Queues;
 use crate::fastmap::FastSet;
@@ -117,6 +118,7 @@ pub(crate) struct State {
     pub log: ChangeLog,
     pub observers: Observers,
     pub layout: LayoutObservers,
+    pub canvases: Canvases,
     /// Slots with other nodes that script has to hear of still.
     pub slot_signals: Vec<NodeId>,
     /// The script element that runs, for `document.currentScript`.
@@ -200,6 +202,8 @@ pub(crate) struct Hooks {
     pub arrived: Option<v8::Global<v8::Function>>,
     /// `(id, entries)`: news for an observer, see `layout::tell`.
     pub layout: Option<v8::Global<v8::Function>>,
+    /// `()`: hands over what was drawn, see `canvas::flush`.
+    pub draw: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -230,6 +234,7 @@ impl Hooks {
             socket: function(13),
             arrived: function(14),
             layout: function(15),
+            draw: function(16),
         }
     }
 }
@@ -251,6 +256,7 @@ impl State {
             log: ChangeLog::default(),
             observers: Observers::default(),
             layout: LayoutObservers::default(),
+            canvases: Canvases::default(),
             slot_signals: Vec::new(),
             current_script: None,
             running: Vec::new(),

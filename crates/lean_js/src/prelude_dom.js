@@ -1594,7 +1594,10 @@
   // a copy.
   const reactions = (element, kind, name, old) => {
     const definition = definitions.get(element.localName);
-    if (definition === undefined) return;
+    if (definition === undefined) {
+      if (kind === 2 && element.localName === 'canvas') canvasParts?.resized(element);
+      return;
+    }
     let state = upgraded.get(element);
     if (state === undefined) {
       if (kind === 1 || kind === 2) return;

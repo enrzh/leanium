@@ -33,6 +33,17 @@ pub struct JsLimits {
     /// Bytes on a WebSocket that wait for script to take them, and as many
     /// that wait for the host to send them. A connection with more ends.
     pub socket_queue: usize,
+    /// Canvases with pixels at a time, bitmaps and patterns included.
+    pub canvases: usize,
+    /// Width and height of a canvas. One that is larger, or has too many
+    /// pixels, has none, as in other browsers: nothing is drawn in it.
+    pub canvas_side: usize,
+    /// Pixels of one canvas, at four bytes each.
+    pub canvas_pixels: usize,
+    /// Pixels of all canvases of a page.
+    pub canvas_total_pixels: usize,
+    /// Lines and curves in one path of a canvas.
+    pub canvas_path: usize,
 }
 
 impl Default for JsLimits {
@@ -49,6 +60,11 @@ impl Default for JsLimits {
             sockets: 200,
             socket_message: 64 << 20,
             socket_queue: 128 << 20,
+            canvases: 10_000,
+            canvas_side: 32_767,
+            canvas_pixels: 1 << 26,
+            canvas_total_pixels: 1 << 27,
+            canvas_path: 1 << 20,
         }
     }
 }

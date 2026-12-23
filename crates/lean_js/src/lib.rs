@@ -27,6 +27,9 @@
 #![warn(missing_docs)]
 
 mod bindings;
+mod canvas;
+mod canvas_color;
+mod canvas_path;
 mod codecache;
 mod collect;
 mod collections;
@@ -61,6 +64,11 @@ mod strings;
 mod web;
 mod workers;
 
+pub use canvas::{
+    CanvasCommand, CanvasComposite, CanvasFont, CanvasGradient, CanvasGradientKind, CanvasId,
+    CanvasLine, CanvasPaint, CanvasSource, CanvasTextMetrics,
+};
+pub use canvas_path::{CanvasPath, PathVerb};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};

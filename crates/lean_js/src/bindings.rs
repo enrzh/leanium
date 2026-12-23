@@ -480,6 +480,7 @@ impl Templates {
         crate::streams::natives_into(s, natives);
         crate::crypto::natives_into(s, natives);
         crate::layout::natives_into(s, natives);
+        crate::canvas::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
