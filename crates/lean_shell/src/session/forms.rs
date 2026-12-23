@@ -5,8 +5,14 @@
 //! `value` attribute, `checked` and `selected` say what is chosen, and the
 //! value of a `<textarea>` is its text.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
+
 use encoding_rs::Encoding;
 use lean_dom::{atoms as a, Atom, Document, NodeId};
+use lean_net::UploadBody;
 use lean_style::Url;
 
 use crate::urls::encode;
@@ -18,6 +24,54 @@ pub struct FormBody {
     pub kind: String,
     /// The bytes.
     pub bytes: Vec<u8>,
+    /// Files that belong in between: before which byte each comes. They are read
+    /// while they are sent.
+    pub files: Vec<(usize, PathBuf)>,
+}
+
+impl FormBody {
+    /// The body with its files, as large as they are now.
+    pub(crate) fn upload(&self) -> Result<UploadBody, String> {
+        let mut total = self.bytes.len() as u64;
+        let mut parts = Vec::with_capacity(self.files.len());
+        for (at, path) in &self.files {
+            let size = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+            let size = size.ok_or_else(|| format!("cannot read the file {}", path.display()))?;
+            total += size;
+            parts.push((*at, path.clone(), size));
+        }
+        let bytes: std::sync::Arc<[u8]> = self.bytes.as_slice().into();
+        Ok(UploadBody::from_opener(Some(total), move || {
+            let piece = |from: usize, to: usize| {
+                let mut piece = io::Cursor::new(bytes.clone());
+                piece.set_position(from as u64);
+                piece.take((to - from) as u64)
+            };
+            let (mut all, mut from): (Box<dyn Read + Send>, _) = (Box::new(io::empty()), 0);
+            for (at, path, size) in &parts {
+                all = Box::new(all.chain(piece(from, *at)).chain(File::open(path)?.take(*size)));
+                from = *at;
+            }
+            Ok(Box::new(all.chain(piece(from, bytes.len()))))
+        }))
+    }
+}
+
+/// The files that the user has chosen in controls.
+pub(crate) type Chosen = HashMap<NodeId, Vec<PathBuf>>;
+
+/// What one control sends under its name.
+pub(crate) struct Entry {
+    name: String,
+    value: String,
+    /// It is a file, or none if nothing was chosen.
+    file: Option<Option<PathBuf>>,
+}
+
+impl Entry {
+    fn text(name: String, value: String) -> Entry {
+        Entry { name, value, file: None }
+    }
 }
 
 /// Where a form goes.
@@ -191,8 +245,8 @@ pub(crate) fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
 }
 
 /// Names and values a form sends, after "constructing the entry list" of the
-/// HTML standard. Files are not supported.
-pub(crate) fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+/// HTML standard.
+fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chosen) -> Vec<Entry> {
     let mut out = Vec::new();
     for n in controls(doc, form) {
         if is_disabled(doc, n) {
@@ -210,17 +264,28 @@ pub(crate) fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -
         let name = doc.attr(n, a::NAME).unwrap_or("").to_owned();
         if kind.as_deref() == Some("image") {
             let prefix = if name.is_empty() { String::new() } else { format!("{name}.") };
-            out.push((format!("{prefix}x"), "0".into()));
-            out.push((format!("{prefix}y"), "0".into()));
+            out.push(Entry::text(format!("{prefix}x"), "0".into()));
+            out.push(Entry::text(format!("{prefix}y"), "0".into()));
             continue;
         }
         if name.is_empty() {
             continue;
         }
+        if kind.as_deref() == Some("file") {
+            let chosen = files.get(&n).map_or(&[][..], Vec::as_slice);
+            for path in chosen {
+                let value = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                out.push(Entry { name: name.clone(), value, file: Some(Some(path.clone())) });
+            }
+            if chosen.is_empty() {
+                out.push(Entry { name, value: String::new(), file: Some(None) });
+            }
+            continue;
+        }
         if html(doc, n) == Some(a::SELECT) && doc.attr_by_name(n, "multiple").is_some() {
             for o in options(doc, n) {
                 if doc.attr(o, a::SELECTED).is_some() && !is_disabled(doc, o) {
-                    out.push((name.clone(), option_value(doc, o)));
+                    out.push(Entry::text(name.clone(), option_value(doc, o)));
                 }
             }
             continue;
@@ -228,13 +293,13 @@ pub(crate) fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -
         if html(doc, n) == Some(a::SELECT) && chosen(doc, n).is_none() {
             continue;
         }
-        out.push((name, value(doc, n).replace("\r\n", "\n").replace('\n', "\r\n")));
+        out.push(Entry::text(name, value(doc, n).replace("\r\n", "\n").replace('\n', "\r\n")));
     }
     out
 }
 
 /// `application/x-www-form-urlencoded`.
-fn urlencoded(entries: &[(String, String)], encoding: &'static Encoding) -> String {
+fn urlencoded(entries: &[Entry], encoding: &'static Encoding) -> String {
     let part = |text: &str| {
         let mut out = String::with_capacity(text.len());
         for &b in encode(text, encoding, |c| format!("&#{};", c as u32)).iter() {
@@ -246,27 +311,25 @@ fn urlencoded(entries: &[(String, String)], encoding: &'static Encoding) -> Stri
         }
         out
     };
-    let pairs: Vec<String> = entries.iter().map(|(k, v)| format!("{}={}", part(k), part(v))).collect();
+    let pairs: Vec<String> = entries.iter().map(|e| format!("{}={}", part(&e.name), part(&e.value))).collect();
     pairs.join("&")
 }
 
-/// `multipart/form-data`, with nothing where files would be: nobody can choose
-/// any yet.
-fn multipart(doc: &Document, controls: &[NodeId], entries: &[(String, String)], encoding: &'static Encoding) -> FormBody {
+/// `multipart/form-data`. Files are only named here.
+fn multipart(entries: &[Entry], encoding: &'static Encoding) -> FormBody {
     let bytes = |text: &str| encode(text, encoding, |c| format!("&#{};", c as u32)).into_owned();
     // Whatever begins a line in what is sent, the random part does not.
     let boundary = format!("----LeaniumForm{}", super::random_name());
-    let is_file = |name: &str| {
-        let named = |n: &NodeId| doc.attr(*n, a::NAME) == Some(name);
-        controls.iter().any(|n| named(n) && input_type(doc, *n).as_deref() == Some("file"))
-    };
-    let mut out = Vec::new();
-    for (name, value) in entries {
-        let quoted = name.replace('\r', "%0D").replace('\n', "%0A").replace('"', "%22");
+    let quote = |text: &str| bytes(&text.replace('\r', "%0D").replace('\n', "%0A").replace('"', "%22"));
+    let (mut out, mut files) = (Vec::new(), Vec::new());
+    for Entry { name, value, file } in entries {
         out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").as_bytes());
-        out.extend(bytes(&quoted));
-        if is_file(name) {
-            out.extend_from_slice(b"\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+        out.extend(quote(name));
+        if let Some(path) = file {
+            out.extend_from_slice(b"\"; filename=\"");
+            out.extend(quote(value));
+            out.extend_from_slice(format!("\"\r\nContent-Type: {}\r\n\r\n", type_of(value)).as_bytes());
+            files.extend(path.iter().map(|p| (out.len(), p.clone())));
         } else {
             out.extend_from_slice(b"\"\r\n\r\n");
             out.extend(bytes(value));
@@ -274,7 +337,29 @@ fn multipart(doc: &Document, controls: &[NodeId], entries: &[(String, String)], 
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    FormBody { kind: format!("multipart/form-data; boundary={boundary}"), bytes: out }
+    FormBody { kind: format!("multipart/form-data; boundary={boundary}"), bytes: out, files }
+}
+
+/// The type of a file, by its name.
+fn type_of(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+        Some("css") => "text/css",
+        Some("csv") => "text/csv",
+        Some("gif") => "image/gif",
+        Some("htm" | "html") => "text/html",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("json") => "application/json",
+        Some("mp3") => "audio/mpeg",
+        Some("mp4") => "video/mp4",
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        Some("txt") => "text/plain",
+        Some("webp") => "image/webp",
+        Some("xml") => "text/xml",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Where a form goes and what it sends there. `None` if it stays, as with
@@ -287,6 +372,7 @@ pub(crate) fn submission(
     page: &Url,
     base: &Url,
     encoding: &'static Encoding,
+    files: &Chosen,
 ) -> Option<Submission> {
     let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
     let of = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(str::trim);
@@ -301,8 +387,8 @@ pub(crate) fn submission(
     let named = doc.attr_by_name(form, "accept-charset").unwrap_or("");
     let named = named.split([' ', ',', '\t', '\n']).find_map(|l| Encoding::for_label(l.as_bytes()));
     let encoding = named.unwrap_or(encoding).output_encoding();
-    let mut entries = entries(doc, form, submitter);
-    for (name, value) in &mut entries {
+    let mut entries = entries(doc, form, submitter, files);
+    for Entry { name, value, .. } in &mut entries {
         if name.eq_ignore_ascii_case("_charset_") {
             let hidden = |n: &NodeId| doc.attr(*n, a::NAME) == Some(name) && input_type(doc, *n).as_deref() == Some("hidden");
             if controls(doc, form).iter().any(hidden) {
@@ -315,15 +401,16 @@ pub(crate) fn submission(
         "dialog" => None,
         "post" if matches!(url.scheme(), "http" | "https") => {
             let body = match of("enctype").unwrap_or("").to_ascii_lowercase().as_str() {
-                "multipart/form-data" => multipart(doc, &controls(doc, form), &entries, encoding),
+                "multipart/form-data" => multipart(&entries, encoding),
                 "text/plain" => {
-                    let text: String = entries.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
+                    let text: String = entries.iter().map(|e| format!("{}={}\r\n", e.name, e.value)).collect();
                     let bytes = encode(&text, encoding, |c| format!("&#{};", c as u32)).into_owned();
-                    FormBody { kind: "text/plain".into(), bytes }
+                    FormBody { kind: "text/plain".into(), bytes, files: Vec::new() }
                 }
                 _ => FormBody {
                     kind: "application/x-www-form-urlencoded".into(),
                     bytes: urlencoded(&entries, encoding).into_bytes(),
+                    files: Vec::new(),
                 },
             };
             Some(Submission { url, body: Some(body), window })
@@ -387,7 +474,7 @@ mod tests {
         let form = by_id(&doc, doc.root(), "f").unwrap();
         let page = Url::parse("https://a.test/dir/page?x#y").unwrap();
         let Submission { url, body, window: tab } =
-            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, UTF_8).unwrap();
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, UTF_8, &Chosen::new()).unwrap();
         assert_eq!(
             url.as_str(),
             "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
@@ -401,7 +488,7 @@ mod tests {
         let of = |html: &str| {
             let doc = parse(html);
             let form = by_id(&doc, doc.root(), "f").unwrap();
-            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, encoding_rs::EUC_JP)
+            submission(&doc, form, by_id(&doc, doc.root(), "b"), &page, &page, encoding_rs::EUC_JP, &Chosen::new())
         };
         let sent = |html: &str| {
             let Submission { url, body, .. } = of(html).unwrap();

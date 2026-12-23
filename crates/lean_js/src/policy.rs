@@ -394,25 +394,25 @@ pub(crate) fn parse_markup(
 /// Takes the `style` attributes that are refused out of parsed trees.
 pub(crate) fn strip_styles(shared: &Shared, state: &mut State, nodes: &[NodeId]) {
     if state.policy.on {
-        let mut styled = Vec::new();
         let mut all = Vec::new();
         for &n in nodes {
             crate::node::subtree(&state.doc, n, &mut all);
         }
-        for n in all {
-            if state
-                .doc
-                .attr(n, atoms::STYLE)
-                .is_some_and(|text| !admit_style_attribute(shared, text))
-            {
-                styled.push(n);
-            }
-        }
-        for n in styled {
-            let _ = state
-                .doc
-                .remove_attr_ns(n, lean_dom::Namespace::None, atoms::STYLE);
-        }
+        strip_own_styles(shared, state, all.into_iter());
+    }
+}
+
+/// The same for these nodes, without what is in them.
+pub(crate) fn strip_own_styles(shared: &Shared, state: &mut State, nodes: impl Iterator<Item = NodeId>) {
+    let refused = |&n: &NodeId| {
+        let text = state.doc.attr(n, atoms::STYLE);
+        text.is_some_and(|text| !admit_style_attribute(shared, text))
+    };
+    let styled: Vec<NodeId> = nodes.filter(refused).collect();
+    for n in styled {
+        let _ = state
+            .doc
+            .remove_attr_ns(n, lean_dom::Namespace::None, atoms::STYLE);
     }
 }
 

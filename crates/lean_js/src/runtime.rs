@@ -31,6 +31,7 @@ use crate::streams::{self, Piece};
 use crate::timing::PerformanceRecord;
 use crate::strings::js_str;
 use crate::workers::{self, Inside, WorkerHandle, WorkerSource, Workers};
+use crate::writing;
 
 /// One function; the parts share its scope. V8 reads the text, which has to be
 /// ASCII, from the executable instead of keeping a copy in each heap.
@@ -802,7 +803,15 @@ impl JsRuntime {
             return Err(sandboxed());
         }
         self.announce();
-        self.with_scope(|scope| scripts::run(scope, node, source, url, true))
+        self.with_scope(|scope| {
+            let shared = ffi::shared(scope);
+            let written = writing::script_begins(shared, node);
+            let result = scripts::run(scope, node, source, url, true);
+            if let Some(stamp) = written {
+                writing::script_ended(shared, node, stamp);
+            }
+            result
+        })
     }
 
     /// The text of an inline script.
@@ -837,6 +846,9 @@ impl JsRuntime {
         if alive {
             let name = if loaded { "load" } else { "error" };
             self.fire(Target::Node(node), name, false, false);
+        }
+        if self.shared.written.borrow().is_opened() {
+            self.with_scope(|scope| writing::resource_done(scope, node));
         }
     }
 
@@ -921,6 +933,9 @@ impl JsRuntime {
     /// it; an embedder that does not use that calls it when the document is
     /// parsed, before the deferred scripts run.
     pub fn fire_interactive(&mut self) {
+        if self.shared.written.borrow().is_opened() {
+            return;
+        }
         self.become_interactive();
         self.announce();
     }
@@ -944,6 +959,9 @@ impl JsRuntime {
     /// Fires `DOMContentLoaded`, after [`JsRuntime::fire_interactive`] if that
     /// has not been called. Call it when parsing and deferred scripts are done.
     pub fn fire_dom_content_loaded(&mut self) {
+        if self.shared.written.borrow().is_opened() {
+            return;
+        }
         self.fire_interactive();
         self.mark("domContentLoadedEventStart");
         self.fire(Target::Document, "DOMContentLoaded", true, false);
@@ -951,8 +969,12 @@ impl JsRuntime {
     }
 
     /// Sets `readyState` to `complete` and fires `load` on the window. Call it
-    /// when all sub-resources are there.
+    /// when all sub-resources are there. Like the two before, it does nothing
+    /// once script has opened the document, see [`JsHost::document_opened`].
     pub fn fire_load(&mut self) {
+        if self.shared.written.borrow().is_opened() {
+            return;
+        }
         self.announce();
         self.shared.state.borrow_mut().ready_state = "complete";
         self.mark("domComplete");
@@ -1614,6 +1636,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     shared.interfaces.borrow_mut().new_context();
     state.hooks = Default::default();
     state.ready_state = "loading";
+    shared.written.borrow_mut().clear();
     shared.unannounced.set(false);
     state.collect_at = MIN_COLLECT;
     state.url = url.to_owned();
@@ -1734,6 +1757,7 @@ pub(crate) fn shared_parts(
         reporting: Cell::new(false),
         unannounced: Cell::new(false),
         writing: Cell::new(0),
+        written: RefCell::default(),
         limits: config.limits,
     }
 }

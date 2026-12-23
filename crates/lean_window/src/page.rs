@@ -27,12 +27,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lean_mem::MemoryPressure;
-use lean_net::Client;
+use lean_net::{CancelHandle, Client};
 use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
-    Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
+    Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
+use lean_shell::download::Offer;
 use lean_shell::{relieve, TabStorage, Viewport};
 
 use crate::fixed;
@@ -124,6 +125,9 @@ pub struct LayoutInfo {
 
 /// What a page reports.
 pub enum PageEvent {
+    /// It is no page but a file, or nothing if that is `None`: what was there
+    /// stays.
+    NoPage(Option<Offer>),
     /// The document has arrived; scripts and layout follow.
     Loaded,
     /// A layout is ready to be painted.
@@ -358,13 +362,21 @@ impl Post {
 }
 
 /// Fetches a document, or makes the page that explains why it did not arrive.
-fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport) -> Option<(Arrived, bool)> {
+fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport, post: &Post) -> Option<(Arrived, bool)> {
     let mut options = shared.session.clone();
     options.load.viewport = viewport;
     options.load.tab = storage;
     let special = pages::builtin(&to.url).map(Navigation::to);
-    match Arrived::fetch(&shared.client, special.as_ref().unwrap_or(to), options.clone()) {
-        Ok(page) => Some((page, false)),
+    match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
+        Ok(Reply::Page(page)) => Some((*page, false)),
+        Ok(Reply::File(file)) => {
+            post.send(PageEvent::NoPage(Some(Offer::from(*file))));
+            None
+        }
+        Ok(Reply::Nothing) => {
+            post.send(PageEvent::NoPage(None));
+            None
+        }
         Err(e) => {
             let page = Navigation::to(pages::error(&to.url, &e.to_string()));
             Arrived::fetch(&shared.client, &page, options).ok().map(|p| (p, true))
@@ -385,7 +397,7 @@ fn run(
     post: Post,
     fonts: &mut Fonts,
 ) {
-    let Some((mut arrived, failed)) = fetch(shared, to, storage, viewport) else { return };
+    let Some((mut arrived, failed)) = fetch(shared, to, storage, viewport, &post) else { return };
     if cancel.is_cancelled() {
         return;
     }

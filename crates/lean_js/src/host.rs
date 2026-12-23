@@ -1061,6 +1061,26 @@ pub trait JsHost {
         None
     }
 
+    /// Script calls `document.open()`, or `document.write()` after loading: the
+    /// document is emptied and gets its content from script. A host that is
+    /// still loading something for it, or for its frame, stops that; answers
+    /// for [resources](crate::JsRuntime::take_resource_requests) are welcome
+    /// still. From now on the runtime itself fires `DOMContentLoaded` and
+    /// `load`, also `load` at the `<iframe>`, once `document.close()` was
+    /// called and the scripts and style sheets of the new content are done;
+    /// [`JsRuntime::fire_load`](crate::JsRuntime::fire_load) and its siblings
+    /// do nothing.
+    fn document_opened(&mut self) {}
+
+    /// Script has inserted an `<iframe>` whose document is `about:blank`.
+    /// Returns whether the runtime shall fire `load` at it now, before script
+    /// goes on, as the HTML standard wants it; the host must not do it as well
+    /// then. By default, that is left to the host.
+    fn empty_frame_inserted(&mut self, view: &DomView, element: NodeId) -> bool {
+        let _ = (view, element);
+        false
+    }
+
     /// Script navigates the document this host belongs to: `location.href = …`,
     /// `reload()`, or the same from another window that may do so. Not asked
     /// for a change of the fragment only, nor for `javascript:` URLs. Returns

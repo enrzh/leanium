@@ -171,7 +171,9 @@ fn visit_with<R>(client: &Arc<Client>, to: &Navigation, mut options: SessionOpti
     let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
     let mut page = Page { s, now: Instant::now(), updates: Vec::new() };
     page.settle();
-    f(&mut page)
+    let out = f(&mut page);
+    page.s.close();
+    out
 }
 
 impl Page<'_> {
@@ -807,10 +809,112 @@ fn written_markup_is_checked() {
         assert!(p.warned("/plain.js") && p.warned("an inline 'onclick' attribute"), "{:?}", p.s.security().warnings());
     });
     assert_eq!(l.w.outside.urls(), ["GET http://a.test/nonce.js", "GET http://a.test/page"]);
-    // After the load it would replace the page, which is not done: nothing is
-    // written, so nothing can run.
-    assert_eq!(l.all("", &format!("{write} put(written)")), "");
-    assert_eq!(l.w.outside.urls(), [] as [String; 0]);
+    // After the load it replaces the page, for which the same policy holds.
+    let act = format!("{write} document.close(); window.onload = () => put('load', w.hasAttribute('style'), document.readyState)");
+    l.show(policy, &format!("<button id=b>go</button><script nonce=n>const out = [], put = (...x) => out.push(x.join(' ')), go = () => {{ {act} }}; b.onclick = go</script>"));
+    for start in ["b.click()", "setTimeout(go, 1)", "user"] {
+        visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
+            l.w.outside.take();
+            match start {
+                "user" => p.click("b"),
+                _ => drop(p.eval(&format!("{start}; 0"))),
+            }
+            p.until("out.length > 2", "true");
+            p.click("w");
+            assert_eq!(p.eval("w.click(); w.dispatchEvent(new Event('click')); [document.getElementById('b'), out.join()].join('|')"), "|2,/nonce.js,load false complete", "{start}");
+            for what in ["/plain.js", "an inline event handler", "an inline script", "style"] {
+                assert!(p.warned(what), "{start}: {what}: {:?}", p.s.security().warnings());
+            }
+            // What comes later, and what the new content says itself.
+            p.eval("document.body.innerHTML += '<i id=i style=\"color: red\" onclick=\"put(4)\">x</i>'; i.click();
+                const t = document.createElement('script'); t.textContent = 'put(5)'; document.body.append(t); 0");
+            assert_eq!(p.eval("i.hasAttribute('style') + ' ' + i.style.color + out.length"), "false 3");
+            p.eval("document.open(); document.write('<meta http-equiv=content-security-policy content=\"script-src &#39;none&#39;\"><script nonce=n>put(6)</' + 'script>'); document.close(); 0");
+            p.settle();
+            assert_eq!(p.eval("out.length"), "3");
+        });
+        assert_eq!(l.w.outside.urls(), ["GET http://a.test/nonce.js"], "{start}");
+    }
+}
+
+/// A document that script opens stays what it was, but for its URL: that is the
+/// one of the document whose script has opened it.
+#[test]
+fn opened_documents_keep_their_limits() {
+    let body = "<iframe id=own src=/dir/own></iframe><iframe id=box sandbox='allow-scripts allow-same-origin' src=/dir/box></iframe>
+        <iframe id=shut sandbox=allow-scripts src=/dir/shut></iframe><iframe id=blank></iframe><p id=mark>mark</p>";
+    let w = framing("", body, |r| match r.url.as_str() {
+        "http://a.test/dir/own" => html("content-security-policy: script-src 'nonce-n'; form-action 'none'\nreferrer-policy: origin", "own"),
+        "http://a.test/dir/shut" => html("", &tells(
+            "for (const f of [() => parent.document.open(), () => parent.document.write('evil'), () => { top[1].document.write('evil') }]) try { f(); tell('open') } catch (e) { tell(e.name) }
+             onmessage = () => { document.open(); document.write('<script>parent.postMessage(origin + document.referrer, \"*\"); try { parent.document } catch (e) { parent.postMessage(e.name, \"*\") }</' + 'script>'); document.close() }")),
+        _ => html("", "old"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.length + document.readyState", "3complete");
+        assert_eq!(p.eval("heard.splice(0).join('; ')"), "null SecurityError; null SecurityError; null SecurityError");
+        assert_eq!(p.eval("mark.textContent + [...document.querySelectorAll('iframe')].length + box.contentDocument.body.textContent"), "mark4old");
+        w.outside.take();
+        // What it is depends on who asks: here that is the page.
+        p.eval("var say = '[document.URL, document.referrer, origin].join()';
+            var write = (f, text) => { const d = f.contentDocument; d.open(); d.write(text); d.close(); };
+            var told = []; var s = (attrs, text) => `<script ${attrs}>${text}</` + 'script>';
+            for (const f of [own, box, blank]) write(f, s('', 'top.told.push(\"free\")') + s('nonce=n', 'top.told.push(' + say + ')')
+                + '<img src=pic><form id=f action=/form></form><a id=k target=_blank href=/tab>k</a>' + s('nonce=n', 'f.submit(); try { top.location = \"/away\" } catch (e) { top.told.push(e.name) } open(\"/tab\")')); 0");
+        p.linger();
+        let here = "http://a.test/,http://a.test/,http://a.test";
+        // The policy of the first, the sandbox of the second; the third has
+        // nothing of its own.
+        assert_eq!(p.eval("told.join('; ')"), format!("{here}; free; {here}; SecurityError; free; {here}"));
+        let asked = w.outside.take();
+        let of = |path: &str| asked.iter().filter(|r| r.url == format!("http://a.test{path}")).collect::<Vec<_>>();
+        // An empty frame without a session does neither.
+        assert_eq!((of("/pic").len(), asked.len()), (2, 2), "{asked:?}");
+        assert!(of("/pic").iter().all(|r| r.header("referer") == "http://a.test/"), "{asked:?}");
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Navigate { new_tab: true, .. })));
+        // One without an origin can open itself, and nothing else.
+        p.eval("heard.length = 0; shut.contentWindow.postMessage(1, '*'); 0");
+        p.until("heard.length", "2");
+        assert_eq!(p.eval("heard.join('; ') + mark.textContent"), "null nullhttp://a.test/; null SecurityErrormark");
+    });
+}
+
+/// What the browser has in a page goes on in a document that was opened, once.
+#[test]
+fn the_browser_goes_on_in_an_opened_document() {
+    let l = late(|_| html("", ""));
+    l.show("", "<p>old<script>0</script>");
+    visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
+        for _ in 0..2 {
+            p.eval("document.open(); document.write('<a id=k href=/next>k</a><form id=f action=/form><input id=i name=q value=text><button id=b>b</button><button id=z type=reset>z</button></form>'); document.close(); var n = 0; 0");
+            p.settle();
+        }
+        p.updates.clear();
+        let mut goes = |p: &mut Page, id: &str, how: &str| {
+            match how {
+                "user" => p.click(id),
+                _ => drop(p.eval(&format!("{id}.click(); 0"))),
+            }
+            p.settle();
+            let all: Vec<_> = p.updates.drain(..).filter_map(|u| match u {
+                Update::Navigate { to, .. } => Some(to.url),
+                Update::SameDocument { url, .. } => Some(url),
+                _ => None,
+            }).collect();
+            all.join(" ")
+        };
+        for how in ["user", "script"] {
+            assert_eq!(goes(p, "k", how), "http://a.test/next");
+            assert_eq!(goes(p, "b", how), "http://a.test/form?q=text");
+            p.eval("n = 0; f.onreset = () => n++; 0");
+            assert_eq!(goes(p, "z", how) + &p.eval("n"), "1");
+        }
+        p.eval("history.pushState(1, '', '/x'); i.setSelectionRange(1, 2); localStorage.left = 0;
+            for (const t of ['pagehide', 'unload']) addEventListener(t, () => localStorage.left += t[0]);
+            document.addEventListener('visibilitychange', () => localStorage.left += 'v'); 0");
+        assert_eq!(p.updates.iter().filter(|u| matches!(u, Update::SameDocument { url, push: true, .. } if url.ends_with("/x"))).count(), 1);
+    });
+    visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| assert_eq!(p.eval("localStorage.left"), "0pvu"));
 }
 
 #[test]
@@ -955,6 +1059,63 @@ fn later_cookies_of_scripts_are_sent() {
     visit_with(&l.w.client, &to, options(), |p| assert_eq!(p.eval("document.cookie = 'q=1'; document.cookie"), ""));
 }
 
+/// The scripts of the browser in a page tell it what they have to say on a way
+/// of their own: no function of the page hears of that, and nothing that the
+/// page logs is taken for it.
+#[test]
+fn what_a_page_logs_is_no_message() {
+    let l = late(|_| open_to_all("text/plain", ""));
+    l.show("", "<form id=f><input id=i value=text></form><button id=b>b</button><script>
+        const { apply, ownKeys } = Reflect, { getOwnPropertyDescriptor: own } = Object, seen = [];
+        const note = (v) => { if (typeof v === 'string') seen[seen.length] = v };
+        const spy = (o) => { for (const k of ownKeys(o)) {
+            const f = own(o, k).value;
+            if (typeof f !== 'function' || k === 'constructor') continue;
+            try { o[k] = function (...a) {
+                note(this); if (typeof this === 'object' && this) note(this[0]);
+                for (let i = 0; i < a.length; i++) note(a[i]);
+                return apply(f, this, a);
+            } } catch {}
+        } };
+        const real = console.log.bind(console);
+        const act = () => {
+            history.pushState(1, '', '/x'); history.replaceState(2, '', '/y'); location.hash = 'z';
+            localStorage.k = 'kept'; sessionStorage.k = 'kept'; delete sessionStorage.k; f.reset(); i.setSelectionRange(1, 2);
+        };
+    </script>");
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| {
+        p.eval("[console, String.prototype, Array.prototype, RegExp.prototype, Map.prototype, Set.prototype, URL.prototype,
+            Element.prototype, MediaQueryList.prototype, JSON, window.EventTarget.prototype].forEach(spy); act(); 0");
+        assert_eq!(p.eval("location.pathname + location.hash + localStorage.k"), "/y#zkept");
+        // Neither the kinds of messages nor what comes with them.
+        assert_eq!(p.eval("seen.filter(s => /^(may|storage .*)$|(push|replace|hash|reset|select) |[+*][01]\\n/.test(s)).join()"), "");
+        p.updates.clear();
+        // Whatever the page has seen begins what it says now.
+        p.eval("{ const starts = new Set(['', ...seen, ...seen.map(s => s.slice(0, Math.max(0, s.search(/push|replace|hash|[+=?*][01]/))))]);
+            const all = ['go http://c.test/away 0', 'go http%3A%2F%2Fc.test%2Faway 0', 'travel -1', 'reload', 'open http://c.test/', 'push http://a.test/other 9',
+                'storage set 0 \"http://a.test/\" \"k\" \"other\"', '+0\\n\"k\"\\n\"other\"\\n\"http://a.test/\"', '*0', '|Phttp://b.test [1,[],[]]'];
+            for (const s of starts) for (const t of all) for (const level of ['debug', 'log']) console[level](s + t);
+            real('the end') } 0");
+        p.settle();
+        let moved = p.updates.iter().find(|u| matches!(u, Update::Navigate { .. } | Update::Travel(_) | Update::Reload(_) | Update::SameDocument { .. }));
+        assert!(moved.is_none(), "{moved:?}");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::Console(t) if t.contains("go http://c.test/away 0"))), "it is shown as it is");
+        assert_eq!(p.eval("location.pathname + location.hash + localStorage.k"), "/y#zkept");
+    });
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| assert_eq!(p.eval("localStorage.k"), "kept"));
+}
+
+/// Only a test run (`leanium --test-input`) can act as the user.
+#[test]
+fn pages_cannot_act_as_the_user() {
+    let l = late(|_| open_to_all("text/plain", ""));
+    l.show("", "<button id=b>b</button><iframe srcdoc='x'></iframe>");
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), SessionOptions::default(), |p| {
+        let names = "[window, frames[0]].flatMap(w => ['leaniumTestInput', 'tellHost'].filter(n => n in w)).join() + typeof tellHost";
+        assert_eq!(p.eval(names), "undefined");
+    });
+}
+
 /// What a click handler of a page can do to use everything up. The page has to
 /// stay usable, and so has the next one.
 #[test]
@@ -963,31 +1124,42 @@ fn later_floods_do_not_end_the_session() {
     l.show("", "<button id=b>go</button><button id=c>c</button><div id=d></div><script>
         let why = '', clicks = 0; c.onclick = () => { clicks++ };
         const until = (f) => { why = 'none'; try { for (let i = 0; i < 3e6; i++) f(i) } catch (e) { why = e.name } };</script>");
-    let mut options = SessionOptions::default();
-    options.load.scripts.budget = Duration::from_secs(6);
-    options.load.scripts.max_heap = 96 << 20;
-    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options, |p| {
-        let cases = [
+    let options = |seconds| {
+        let mut o = SessionOptions::default();
+        o.load.scripts.budget = Duration::from_secs(seconds);
+        o.load.scripts.max_heap = 96 << 20;
+        o
+    };
+    let run = |p: &mut Page, cases: &[(&str, &str)], most: u64| {
+        for (i, (act, want)) in cases.iter().enumerate() {
+            let start = Instant::now();
+            // Only the click, as the next `eval` could be the one that is stopped.
+            p.eval(&format!("b.onclick = () => {{ {act} }}; 0"));
+            p.click("b");
+            assert_eq!(p.eval("why"), *want, "{act}");
+            p.click("c");
+            assert_eq!(p.eval("clicks"), (i + 1).to_string(), "{act}");
+            assert!(start.elapsed() < Duration::from_secs(most), "{act}: {:?}", start.elapsed());
+        }
+    };
+    // These end at a limit on what there may be. On a busy machine that takes
+    // longer than the time for scripts, which would stop them before.
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options(120), |p| {
+        run(p, &[
             ("until(() => setTimeout(() => {}, 1e8))", "QuotaExceededError"),
             ("until(() => requestAnimationFrame(() => {}))", "QuotaExceededError"),
             ("d.innerHTML = '<p>x</p>'.repeat(1000); const t = d.cloneNode(true); until(() => d.append(t.cloneNode(true))); d.replaceChildren()", "QuotaExceededError"),
             ("until((i) => { d.innerHTML = '<p>x'.repeat(1e6) })", "QuotaExceededError"),
             ("until((i) => { d.innerHTML = '<div>'.repeat(1e6) })", "QuotaExceededError"),
+        ], 120);
+    });
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options(6), |p| {
+        run(p, &[
             ("why = 'stopped'; const a = []; for (;;) a.push(new Array(1000).fill(1.5))", "stopped"),
             ("why = 'stopped'; const a = []; for (;;) a.push(new Uint8Array(1 << 24).fill(1))", "stopped"),
             ("why = 'stopped'; for (;;) {}", "stopped"),
             ("why = 'stopped'; (function f() { Promise.resolve().then(f) })()", "stopped"),
-        ];
-        for (i, (act, want)) in cases.into_iter().enumerate() {
-            let start = Instant::now();
-            // Only the click, as the next `eval` could be the one that is stopped.
-            p.eval(&format!("b.onclick = () => {{ {act} }}; 0"));
-            p.click("b");
-            assert_eq!(p.eval("why"), want, "{act}");
-            p.click("c");
-            assert_eq!(p.eval("clicks"), (i + 1).to_string(), "{act}");
-            assert!(start.elapsed() < Duration::from_secs(20), "{act}: {:?}", start.elapsed());
-        }
+        ], 20);
         // More requests than may be under way.
         p.eval("let ok = 0; const refused = new Set(); b.onclick = () => { for (let i = 0; i < 1200; i++) fetch('/f').then(() => ok++, (e) => refused.add(e.message)) }; 0");
         l.w.outside.take();

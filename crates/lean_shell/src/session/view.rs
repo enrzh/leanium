@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{Databases, FrameInit, ImageRequest, ImageState, NavigationKind, NavigationRequest};
+use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -15,8 +15,7 @@ use lean_js::{
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
-    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
-};
+    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
@@ -93,12 +92,12 @@ pub(crate) struct Message {
     pub kind: String,
     pub args: Vec<String>,
     pub nodes: Vec<NodeId>,
-    /// How many nodes are still to come.
-    missing: usize,
 }
 
 pub(crate) struct View {
     pub cx: StyleContext<'static>,
+    /// The URL that the document has given itself, or moved to.
+    pub url: Option<Url>,
     pub states: ElementStates,
     pub styles: Option<StyleMap>,
     pub layout: Option<LayoutResult>,
@@ -159,13 +158,14 @@ pub(crate) struct View {
     pub observing: bool,
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
-    /// Starts the messages of the bridge.
-    pub secret: String,
     /// Whether the script that has just asked may lead this window; see `may`
     /// in `bridge.js`.
     pub may_lead: bool,
     pub messages: Vec<Message>,
     pub console: Vec<(LogLevel, String)>,
+    /// Script has opened the document anew, and with that no listener is there
+    /// any more, not even that of the bridge.
+    pub opened: bool,
 }
 
 impl View {
@@ -377,25 +377,9 @@ impl View {
         now
     }
 
-    /// A message without nodes.
-    fn note(&mut self, kind: &str, args: Vec<String>) {
+    fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
         if self.messages.len() < 1000 {
-            self.messages.push(Message { kind: kind.to_owned(), args, nodes: Vec::new(), missing: 0 });
-        }
-    }
-
-    fn message(&mut self, text: &str) {
-        let mut parts = text.split(' ').map(|p| crate::session::decode(p, false));
-        let kind = parts.next().unwrap_or_default();
-        let args: Vec<String> = parts.collect();
-        let missing = match kind.as_str() {
-            "activate" | "reset" | "select" => 1,
-            "submit" if args.first().is_some_and(|a| a == "1") => 2,
-            "submit" => 1,
-            _ => 0,
-        };
-        if self.messages.len() < 1000 {
-            self.messages.push(Message { kind, args, nodes: Vec::new(), missing });
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes });
         }
     }
 }
@@ -438,6 +422,16 @@ pub(crate) struct LiveHost {
 }
 
 impl LiveHost {
+    /// The URL of the document as script sees it: the session may not have
+    /// looked at the last change yet.
+    fn current_url(&self) -> String {
+        let v = self.view.borrow();
+        let page = &self.services.borrow().page.security;
+        let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "hash" | "push" | "replace"));
+        let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.url(), u));
+        told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
+    }
+
     fn update(&mut self, dom: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
@@ -628,15 +622,38 @@ impl JsHost for LiveHost {
         self.shell.document_write(document, markup)
     }
 
+    fn document_opened(&mut self) {
+        self.view.borrow_mut().opened = true;
+        self.shell.document_opened();
+    }
+
+    /// What `bridge.js` and the scripts of all pages have to say.
+    fn told(&mut self, dom: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        if name.starts_with("storage ") {
+            return self.shell.told(dom, name, values);
+        }
+        let v = &mut *self.view.borrow_mut();
+        if name == "may" {
+            return JsValue::Bool(std::mem::take(&mut v.may_lead));
+        }
+        let (mut args, mut nodes) = (Vec::new(), Vec::new());
+        for value in values {
+            match value {
+                HostArg::Node(n) => nodes.push(*n),
+                HostArg::Value(JsValue::String(s)) => args.push(s.clone()),
+                HostArg::Value(JsValue::Number(n)) => args.push(n.to_string()),
+                HostArg::Value(_) => {}
+            }
+        }
+        if name != "activate" || nodes.first().is_some_and(|n| dom.document.is_element(*n)) {
+            v.note(name, args, nodes);
+        }
+        JsValue::Undefined
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
         {
             let mut v = self.view.borrow_mut();
-            if let Some(text) = message.strip_prefix(v.secret.as_str()) {
-                return v.message(text);
-            }
-            if self.services.borrow_mut().hear(message) {
-                return;
-            }
             if v.console.len() < MAX_CONSOLE {
                 let text = message.chars().take(2000).collect();
                 v.console.push((level, text));
@@ -656,14 +673,6 @@ impl JsHost for LiveHost {
     }
 
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
-        {
-            let mut v = self.view.borrow_mut();
-            if let Some(m) = v.messages.last_mut().filter(|m| m.missing > 0) {
-                m.missing -= 1;
-                m.nodes.push(node);
-                return None;
-            }
-        }
         self.reveal(dom, node);
         self.ask(dom, |p| p.bounds(node))
     }
@@ -673,7 +682,6 @@ impl JsHost for LiveHost {
             kind: "focus".into(),
             args: Vec::new(),
             nodes: element.into_iter().collect(),
-            missing: 0,
         });
     }
 
@@ -761,7 +769,7 @@ impl JsHost for LiveHost {
             // led.
             let Some(lead) = desk.judge(Whom::Window(me), request) else { return true };
             let bare = |url: &str| url.split('#').next().unwrap_or("").to_owned();
-            let own = self.services.borrow().page.security.url().to_string();
+            let own = self.current_url();
             // Script of the document itself never says so.
             let here = !is_own && request.url.contains('#') && bare(request.url) == bare(&own);
             if request.kind != NavigationKind::Reload && !here {
@@ -769,23 +777,19 @@ impl JsHost for LiveHost {
                 return true;
             }
         }
-        self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()]);
+        self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()], Vec::new());
         true
     }
 
     fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {
         if !url.is_empty() {
-            self.view.borrow_mut().note("open", vec![url.to_owned()]);
+            self.view.borrow_mut().note("open", vec![url.to_owned()], Vec::new());
         }
         true
     }
 
     fn match_media(&mut self, query: &str) -> bool {
-        let v = &mut *self.view.borrow_mut();
-        if query == v.secret {
-            return std::mem::take(&mut v.may_lead);
-        }
-        MediaQueryList::parse(query).matches(&v.cx)
+        MediaQueryList::parse(query).matches(&self.view.borrow().cx)
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
@@ -833,7 +837,10 @@ impl JsHost for LiveHost {
     }
 
     fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
-        let services = self.services.borrow();
+        let services = &mut *self.services.borrow_mut();
+        for (font, text) in services.canvas_fonts.texts(id, &commands) {
+            services.canvas_fonts.ask(&font, &text);
+        }
         let v = &mut *self.view.borrow_mut();
         let (fonts, images) = (v.fonts.get_or_insert_with(FontContext::new), &v.images);
         let picture = |n| images.shown(n).copied().or_else(|| services.pictures.here(n)).map(|i| i.id);
@@ -861,6 +868,7 @@ impl JsHost for LiveHost {
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        self.services.borrow_mut().canvas_fonts.ask(font, text);
         let v = &mut *self.view.borrow_mut();
         Some(canvas::measure(v.fonts.get_or_insert_with(FontContext::new), text, font))
     }

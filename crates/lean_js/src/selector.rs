@@ -118,6 +118,8 @@ enum LiveState {
     Popover,
     Focus,
     FocusWithin,
+    Playing,
+    Paused,
 }
 
 #[derive(Debug)]
@@ -372,10 +374,13 @@ impl Parser<'_, '_> {
             "placeholder-shown" => Simple::State(State::PlaceholderShown),
             "modal" => Simple::Live(LiveState::Modal, self.live.clone()),
             "popover-open" => Simple::Live(LiveState::Popover, self.live.clone()),
+            "playing" => Simple::Live(LiveState::Playing, self.live.clone()),
+            "paused" => Simple::Live(LiveState::Paused, self.live.clone()),
             "focus" => Simple::Live(LiveState::Focus, self.live.clone()),
             "focus-within" => Simple::Live(LiveState::FocusWithin, self.live.clone()),
             "hover" | "active" | "focus-visible" | "visited" | "target" | "indeterminate"
-            | "invalid" | "user-invalid" | "autofill" | "fullscreen" | "host" | "playing" => Simple::Never,
+            | "invalid" | "user-invalid" | "autofill" | "fullscreen" | "host" | "picture-in-picture" | "seeking" | "buffering"
+            | "stalled" | "muted" | "volume-locked" => Simple::Never,
             _ => return None,
         };
         self.volatile |= matches!(simple, Simple::Live(..));
@@ -788,7 +793,7 @@ impl SelectorList {
         match c.compounds.as_slice() {
             [compound] => match compound.as_slice() {
                 [Simple::Class(class)] => Some((Kind::Class, *class)),
-                [Simple::Type(exact, _)] => Some((Kind::Tag, *exact)),
+                [Simple::Type(exact, _)] => Some((Kind::Type, *exact)),
                 _ => None,
             },
             _ => None,
@@ -1127,11 +1132,16 @@ fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
             LiveState::Popover => live.is_popover(el),
             LiveState::Focus => live.focused() == Some(el),
             LiveState::FocusWithin => live.has_focus_within(doc, el),
+            LiveState::Playing => is_media(doc, el) && live.is_playing(el),
+            LiveState::Paused => is_media(doc, el) && !live.is_playing(el),
         },
     })
 }
 
-/// Class test that follows the document's quirks mode.
+fn is_media(doc: &Document, el: NodeId) -> bool {
+    doc.is_html_element(el) && matches!(doc.tag(el), Some(lean_dom::atoms::AUDIO | lean_dom::atoms::VIDEO))
+}
+
 /// `:defined`: any element but one with the name of a custom element that has no
 /// definition yet.
 pub(crate) fn is_defined(doc: &Document, el: NodeId, custom: &FastSet<Atom>) -> bool {

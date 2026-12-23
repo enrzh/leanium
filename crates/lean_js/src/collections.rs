@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use crate::fastmap::FastMap;
 
-use lean_dom::{Atom, Document, NodeId};
+use lean_dom::{atoms, Atom, Document, Namespace, NodeId};
 
 use crate::ffi::{self, Slot};
 use crate::node::TreeIndex;
@@ -32,7 +32,32 @@ pub(crate) enum Kind {
     Class,
     /// A static list; the argument is its number.
     Static,
+    /// Descendants by namespace and local name; the argument comes from
+    /// [`Collections::ns_arg`].
+    TagNs,
+    /// Descendants that a type selector fits; as [`Kind::Tag`], but without
+    /// prefixes. No object has this kind.
+    Type,
+    /// What a property of the document collects; the argument is a [`SETS`]
+    /// index.
+    Set,
+    /// HTML descendants with this `name`.
+    Name,
 }
+
+/// HTML elements by their names and an attribute that they need.
+type Set = (&'static [Atom], Option<Atom>);
+/// `images`, `forms`, `links`, `scripts`, `embeds`, `anchors` and `applets`,
+/// by the numbers in `prelude_dom.js`.
+const SETS: [Set; 7] = [
+    (&[atoms::IMG], None),
+    (&[atoms::FORM], None),
+    (&[atoms::A, atoms::AREA], Some(atoms::HREF)),
+    (&[atoms::SCRIPT], None),
+    (&[atoms::EMBED], None),
+    (&[atoms::A], Some(atoms::NAME)),
+    (&[], None),
+];
 
 impl Kind {
     fn from_u32(v: u32) -> Kind {
@@ -41,6 +66,10 @@ impl Kind {
             1 => Kind::Children,
             2 => Kind::Tag,
             3 => Kind::Class,
+            5 => Kind::TagNs,
+            6 => Kind::Type,
+            7 => Kind::Set,
+            8 => Kind::Name,
             _ => Kind::Static,
         }
     }
@@ -134,22 +163,63 @@ impl Ids {
 
 /// What a collection by name is about.
 enum Wanted {
-    /// The name as written, and lowercased for HTML elements.
-    Tag(Atom, Option<Atom>),
+    /// The name as written, and lowercased for HTML elements; whether a prefix
+    /// counts.
+    Tag(Atom, Option<Atom>, bool),
+    /// A namespace and a local name, `None` for any.
+    TagNs(Option<Space>, Option<Atom>),
+    Set(&'static Set),
+    Name(Atom),
     Everything,
     Classes(Box<[Atom]>),
     Nothing,
 }
 
+/// A namespace that elements are looked for in.
+enum Space {
+    Known(Namespace),
+    Other(Box<str>),
+}
+
+/// Stands between the namespace and the name in an argument. Neither has it.
+const BETWEEN: char = '\0';
+
+/// Whether this is the qualified name of an element with a prefix.
+fn is_qualified(doc: &Document, n: NodeId, prefix: &str, name: Atom) -> bool {
+    let local = doc.tag_name(n).unwrap_or_default();
+    let name = doc.atom_str(name);
+    name.split_once(':') == Some((prefix, local))
+}
+
 impl Wanted {
     fn of(doc: &Document, args: &[Atom], key: Key) -> Wanted {
+        if key.kind == Kind::Set {
+            let set = SETS.get(key.arg as usize);
+            return Wanted::Set(set.unwrap_or(&SETS[SETS.len() - 1]));
+        }
         let Some(&name) = args.get(key.arg as usize) else {
             return Wanted::Nothing;
         };
         let text = doc.atom_str(name);
         match key.kind {
             Kind::Tag if text == "*" => Wanted::Everything,
-            Kind::Tag => Wanted::Tag(name, doc.atom(&text.to_ascii_lowercase())),
+            Kind::Tag | Kind::Type => {
+                let lower = doc.atom(&text.to_ascii_lowercase());
+                Wanted::Tag(name, lower, key.kind == Kind::Tag)
+            }
+            Kind::Name => Wanted::Name(name),
+            Kind::TagNs => {
+                let (space, name) = text.split_once(BETWEEN).unwrap_or_default();
+                let space = (space != "*").then(|| match Namespace::from_url(space) {
+                    Some(known) if known != Namespace::None => Space::Known(known),
+                    _ => Space::Other(space.into()),
+                });
+                match doc.atom(name) {
+                    _ if name == "*" => Wanted::TagNs(space, None),
+                    Some(name) => Wanted::TagNs(space, Some(name)),
+                    None => Wanted::Nothing,
+                }
+            }
             Kind::Class => {
                 // `Collections::arg` interned every name.
                 let names = text.split_ascii_whitespace();
@@ -167,13 +237,37 @@ impl Wanted {
     #[inline]
     fn fits(&self, doc: &Document, n: NodeId) -> bool {
         match self {
-            Wanted::Tag(exact, lower) => doc.tag(n).is_some_and(|t| {
-                if doc.is_html_element(n) {
-                    Some(t) == *lower
+            Wanted::Tag(exact, lower, qualified) => doc.tag(n).is_some_and(|t| {
+                let name = if doc.is_html_element(n) {
+                    *lower
                 } else {
-                    t == *exact
+                    Some(*exact)
+                };
+                match doc.prefix(n).filter(|_| *qualified) {
+                    Some(prefix) => name.is_some_and(|name| is_qualified(doc, n, prefix, name)),
+                    None => Some(t) == name,
                 }
             }),
+            Wanted::TagNs(space, name) => {
+                doc.is_element(n)
+                    && name.is_none_or(|name| doc.tag(n) == Some(name))
+                    && match space {
+                        None => true,
+                        Some(Space::Known(known)) => doc.namespace(n) == Some(*known),
+                        Some(Space::Other(uri)) => {
+                            doc.namespace(n) == Some(Namespace::None)
+                                && doc.namespace_uri(n).unwrap_or_default() == &**uri
+                        }
+                    }
+            }
+            Wanted::Name(name) => {
+                doc.is_html_element(n) && doc.attr(n, atoms::NAME) == Some(doc.atom_str(*name))
+            }
+            Wanted::Set((names, attribute)) => {
+                doc.tag(n).is_some_and(|t| names.contains(&t))
+                    && doc.is_html_element(n)
+                    && attribute.is_none_or(|a| doc.attr(n, a).is_some())
+            }
             Wanted::Everything => doc.is_element(n),
             Wanted::Classes(all) => {
                 doc.is_element(n) && all.iter().all(|&c| selector::has_class(doc, n, c))
@@ -206,7 +300,7 @@ impl Snapshot {
                 let children = doc.children(key.root);
                 children.filter(|&n| doc.is_element(n)).collect()
             }
-            Kind::Tag | Kind::Class => {
+            Kind::Tag | Kind::Class | Kind::TagNs | Kind::Type | Kind::Set | Kind::Name => {
                 wanted = Wanted::of(doc, args, key);
                 let all = doc.descendants(key.root).inspect(|_| cost += 1);
                 all.filter(|&n| wanted.fits(doc, n)).collect()
@@ -221,6 +315,16 @@ impl Snapshot {
             wanted,
             cost: cost.max(64),
             work: Cell::new(0),
+        }
+    }
+
+    /// The attribute that elements are in this collection for.
+    fn decided_by(&self) -> Option<Atom> {
+        match self.key.kind {
+            Kind::Class => Some(atoms::CLASS),
+            Kind::Name => Some(atoms::NAME),
+            Kind::Set => SETS.get(self.key.arg as usize)?.1,
+            _ => None,
         }
     }
 
@@ -504,6 +608,20 @@ impl Collections {
         })
     }
 
+    /// The number for a namespace (empty for none, `*` for any) and a local
+    /// name.
+    pub fn ns_arg(&mut self, doc: &mut Document, namespace: &str, name: &str) -> u32 {
+        doc.intern(name);
+        let name = name.replace(BETWEEN, " ");
+        self.arg(doc, &format!("{namespace}{BETWEEN}{name}"))
+    }
+
+    /// Many attributes may be new, not only classes.
+    pub fn attributes_came(&mut self) {
+        self.snapshots
+            .retain(|s| matches!(s.decided_by(), None | Some(atoms::CLASS)));
+    }
+
     /// Drops the cached objects and snapshots, which would keep nodes alive.
     pub fn drop_caches(&mut self, isolate: &mut v8::Isolate) {
         for (_, object) in self.objects.drain(..).flatten() {
@@ -549,12 +667,12 @@ impl Collections {
         }
     }
 
-    /// A bit for each collection by class name that has the element and is up
-    /// to date.
-    pub fn with_class(&self, doc: &Document, element: NodeId) -> u32 {
+    /// A bit for each collection that has the element and that the attribute
+    /// decides about.
+    pub fn with_attribute(&self, doc: &Document, element: NodeId, name: Atom) -> u32 {
         let mut bits = 0;
         for (i, s) in self.snapshots.iter().enumerate() {
-            if s.key.kind == Kind::Class && s.wanted.fits(doc, element) {
+            if s.decided_by() == Some(name) && s.wanted.fits(doc, element) {
                 bits |= 1 << i;
             }
         }
@@ -563,7 +681,7 @@ impl Collections {
 
     /// Keeps collections by class name in step when an element got other
     /// classes, which took them from version `before` to the next. `lists` is
-    /// what [`Collections::with_class`] said before.
+    /// what [`Collections::with_attribute`] said before.
     pub fn class_changed(&mut self, doc: &Document, before: u64, element: NodeId, lists: u32) {
         for (i, s) in self.snapshots.iter_mut().enumerate() {
             if s.key.kind == Kind::Class
@@ -573,6 +691,16 @@ impl Collections {
                 s.class_version = before + 1;
             }
         }
+    }
+
+    /// The same for `href` and `name`, for which there are no versions.
+    pub fn attribute_changed(&mut self, doc: &Document, name: Atom, element: NodeId, lists: u32) {
+        let mut i = 0;
+        self.snapshots.retain_mut(|s| {
+            let was = lists >> i & 1 != 0;
+            i += 1;
+            s.decided_by() != Some(name) || s.follow_class(doc, element, was)
+        });
     }
 
     /// Nodes are about to be freed; others may get their ids.
@@ -819,7 +947,7 @@ pub(crate) fn known_length(state: &State, key: Key) -> Option<usize> {
             let (known, version, n) = c.length?;
             (known == key && version == state.index.tree_version).then_some(n as usize)
         }
-        Kind::Tag | Kind::Class => c
+        _ => c
             .snapshots
             .iter()
             .find(|s| s.is_fresh(key, &state.index))

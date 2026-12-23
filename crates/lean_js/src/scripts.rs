@@ -128,6 +128,10 @@ fn settle_now(scope: &mut v8::PinScope) {
             policy::meta_changed(scope);
         }
         for node in arrived {
+            if shared.state.borrow().doc.tag(node) == Some(atoms::IFRAME) {
+                crate::writing::frame_arrived(scope, node);
+                continue;
+            }
             if let Some(source) = prepare(scope, node) {
                 run_inline(scope, node, &source);
             }
@@ -229,6 +233,10 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
 pub(crate) fn run_written(scope: &mut v8::PinScope, node: NodeId) {
     let source = {
         let shared = ffi::shared(scope);
+        // Others may write into a document whose own script may not run.
+        if !shared.place.allows_scripts() {
+            return;
+        }
         let state = &mut *shared.state.borrow_mut();
         if !state.doc.is_alive(node) || state.started_scripts.contains(&node) {
             return;

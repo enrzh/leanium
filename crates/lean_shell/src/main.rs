@@ -1,10 +1,11 @@
 //! `leanium`: the headless command line.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use lean_net::{ClientConfig, Profile, ProfileMode, TestResolver};
 use lean_paint::Color;
 use lean_shell::{
@@ -17,7 +18,8 @@ const USAGE: &str =
                [--full-page] [--stats] [--timeout SECONDS] [--no-images]
                [--no-js] [--jitless] [--js-budget-ms N] [--js-console]
                [--screenshot-at load|settled] [--local-only]
-               [--profile DIR] <url>
+               [--until-console TEXT] [--host-map NAME=IP]... [--ca-file PEM]
+               [--profile DIR] [--test-input] <url>
   <url> is an http(s) URL, a file path, or a file: or data: URL.
   --no-js         do not run scripts
   --jitless       run scripts without generating machine code
@@ -28,8 +30,14 @@ const USAGE: &str =
                   frames and requests that follow it first, within limits
   --local-only    contact this machine only; no other host is found (for
                   benchmarks and tests on saved pages)
+  --until-console TEXT     take the picture when the console has shown something
+                  with this text, or when the time for scripts is up
+  --host-map NAME=IP       find the host NAME at this address; may be repeated
+  --ca-file PEM   also trust the certificates in this file, for this run only
   --profile DIR   keep cookies and the HTTP cache in this directory, which is
-                  made if it is not there; by default nothing is kept";
+                  made if it is not there; by default nothing is kept
+  --test-input    for test suites only: show the page as a window does, and let
+                  its scripts click, type and scroll as its user could";
 
 struct Args {
     screenshot: Option<String>,
@@ -41,7 +49,10 @@ struct Args {
     timeout: Option<f64>,
     no_images: bool,
     local_only: bool,
+    hosts: Vec<(String, IpAddr)>,
+    ca_file: Option<String>,
     profile: Option<String>,
+    test_input: bool,
     scripts: ScriptOptions,
     url: String,
 }
@@ -57,7 +68,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         timeout: None,
         no_images: false,
         local_only: false,
+        hosts: Vec::new(),
+        ca_file: None,
         profile: None,
+        test_input: false,
         scripts: ScriptOptions::default(),
         url: String::new(),
     };
@@ -88,8 +102,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     v => return Err(format!("--screenshot-at is load or settled, not '{v}'")),
                 }
             }
+            "--until-console" => a.scripts.until = Until::Console(value("--until-console")?),
+            "--host-map" => {
+                let v = value("--host-map")?;
+                let found = v.split_once('=').and_then(|(name, ip)| Some((name.to_ascii_lowercase(), ip.parse().ok()?)));
+                a.hosts.push(found.filter(|f| !f.0.is_empty()).ok_or_else(|| format!("--host-map needs NAME=IP, not '{v}'"))?);
+            }
+            "--ca-file" => a.ca_file = Some(value("--ca-file")?),
             "--local-only" => a.local_only = true,
             "--profile" => a.profile = Some(value("--profile")?),
+            "--test-input" => a.test_input = true,
             "--no-js" => a.scripts.enabled = false,
             "--jitless" => a.scripts.jitless = true,
             "--js-console" => a.scripts.console = true,
@@ -107,12 +129,36 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     a.url = url.ok_or("missing <url>")?;
+    if a.test_input && (a.full_page || a.stats || a.profile.is_some()) {
+        return Err("--test-input goes with none of --full-page, --stats and --profile".into());
+    }
     Ok(a)
 }
 
-/// Finds this machine and nothing else.
-fn local_only() -> TestResolver {
-    Arc::new(|host, _| {
+/// The certificates in a PEM file.
+fn certificates(path: &str) -> Result<Vec<Vec<u8>>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let blocks = text.split("-----BEGIN CERTIFICATE-----").skip(1);
+    let all: Option<Vec<_>> = blocks
+        .map(|b| {
+            let body: String = b.split_once("-----END CERTIFICATE-----")?.0.split_whitespace().collect();
+            base64::engine::general_purpose::STANDARD.decode(body).ok()
+        })
+        .collect();
+    all.filter(|a| !a.is_empty()).ok_or_else(|| format!("{path} has no certificate, or a broken one"))
+}
+
+/// Finds the hosts that are given, and no others with `only`: this machine
+/// apart.
+fn resolver(hosts: Vec<(String, IpAddr)>, only: bool) -> TestResolver {
+    Arc::new(move |host, port| {
+        let known: Vec<_> = hosts.iter().filter(|h| h.0.eq_ignore_ascii_case(host)).map(|h| SocketAddr::new(h.1, port)).collect();
+        if !known.is_empty() {
+            return Some(known);
+        }
+        if !only {
+            return None;
+        }
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let local = host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
         (!local).then(Vec::new)
@@ -132,7 +178,8 @@ fn loader(args: &Args) -> Result<PageLoader, String> {
         // Each URL is fetched once per page, see `PageLoader::new`.
         cache_budget_bytes: 0,
         cookie_jar: Some(cookies.clone()),
-        test_resolver: args.local_only.then(local_only),
+        test_resolver: (args.local_only || !args.hosts.is_empty()).then(|| resolver(args.hosts.clone(), args.local_only)),
+        test_root_certs: args.ca_file.as_deref().map(certificates).transpose()?.unwrap_or_default(),
         // Else hardly a page of some sites is kept. The cookies are not.
         cache_set_cookie_responses: args.profile.is_some(),
         profile: Some(profile),
@@ -184,6 +231,20 @@ fn run(args: &Args, loader: &PageLoader, started: Instant) -> ExitCode {
         let limit = Duration::from_secs_f64(secs.min(86_400.0));
         opts.overall_deadline = limit;
         opts.request_timeout = opts.request_timeout.min(limit);
+    }
+
+    if args.test_input {
+        let done = loader.drive(&args.url, &opts).map_err(|e| (e, 1)).and_then(|png| match &args.screenshot {
+            Some(path) => std::fs::write(path, png).map_err(|e| (format!("cannot write {path}: {e}"), 3)),
+            None => Ok(()),
+        });
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((e, code)) => {
+                eprintln!("leanium: {e}");
+                ExitCode::from(code)
+            }
+        };
     }
 
     let page = match loader.load(&args.url, &opts) {
