@@ -168,6 +168,8 @@ pub struct Scratch {
     soft: bool,
     /// Next item to put on a line.
     next: usize,
+    /// The text has the styles of the first line, see `leads.rs`.
+    lead: bool,
 }
 
 impl Scratch {
@@ -185,6 +187,16 @@ impl Scratch {
         self.bidi = false;
         self.rtl = false;
         self.next = 0;
+    }
+
+    /// Takes what was gathered from another one.
+    fn swap_content(&mut self, o: &mut Scratch) {
+        std::mem::swap(&mut self.items, &mut o.items);
+        std::mem::swap(&mut self.atoms, &mut o.atoms);
+        std::mem::swap(&mut self.extras, &mut o.extras);
+        std::mem::swap(&mut self.breaks, &mut o.breaks);
+        std::mem::swap(&mut self.sums, &mut o.sums);
+        self.lead = o.lead;
     }
 
     /// Whether text in `p..q` may be cut between any two characters.
@@ -284,6 +296,14 @@ fn nowrap(ws: WhiteSpace) -> bool {
 }
 
 impl Engine<'_> {
+    /// The style of a box on a line, which on the first one may be another.
+    fn style_on(&self, id: u32, lead: bool) -> u32 {
+        match lead {
+            true => self.t.lead_style(id),
+            false => self.t.b(id).style,
+        }
+    }
+
     /// Control characters for the inline boxes with `unicode-bidi`, by offset
     /// in the text.
     fn direction_marks(&self, id: u32) -> Vec<(u32, char)> {
@@ -339,9 +359,8 @@ impl Engine<'_> {
         if st.text.hyphens == Hyphens::None {
             return 0.0;
         }
-        let info = self
-            .texts
-            .index(self.t.b(id).style, self.styles, self.fonts);
+        let style = self.style_on(id, s.lead);
+        let info = self.texts.index(style, self.styles, self.fonts);
         let runs = self.texts.shape(info, false, "-", self.fonts);
         runs.iter().map(|r| r.advance).sum()
     }
@@ -399,6 +418,7 @@ impl Engine<'_> {
         };
         // Where the current line of preformatted text starts, for tabs.
         let mut line_at = 0.0;
+        let lead = s.lead;
         loop {
             if at == NONE {
                 if parent == id {
@@ -503,6 +523,7 @@ impl Engine<'_> {
                         item.len = k.aux;
                         // One item per direction.
                         let end = off + k.aux;
+                        let style = self.style_on(at, lead);
                         while off < end {
                             let l = level(off);
                             let mut stop = end;
@@ -514,7 +535,7 @@ impl Engine<'_> {
                             item.level = l;
                             s.items.push(item);
                             item.nowrap_before = item.nowrap;
-                            self.measure_text(at, base, off, stop, l, &mut s.sums, &mut line_at);
+                            self.measure_text(style, base, off, stop, l, &mut s.sums, &mut line_at);
                             off = stop;
                         }
                     }
@@ -647,7 +668,7 @@ impl Engine<'_> {
     #[allow(clippy::too_many_arguments)]
     fn measure_text(
         &mut self,
-        id: u32,
+        style: u32,
         base: usize,
         off: u32,
         end: u32,
@@ -655,7 +676,6 @@ impl Engine<'_> {
         sums: &mut Vec<f64>,
         line_at: &mut f64,
     ) {
-        let style = self.t.b(id).style;
         let info = self.texts.index(style, self.styles, self.fonts);
         let (off, end) = (off as usize, end as usize);
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
@@ -746,7 +766,20 @@ impl Engine<'_> {
 
     /// Min-content and max-content width of inline content.
     pub fn measure_inline(&mut self, id: u32) -> (f32, f32) {
+        let (min, max) = self.measure_as(id, false);
+        if self.t.has_lead(id) {
+            // The first word and the first line have other letters.
+            let (first, line) = self.measure_as(id, true);
+            return (min.max(first), max.max(line));
+        }
+        (min, max)
+    }
+
+    /// The same with the styles of the first line, but only for that, or for
+    /// all lines without them.
+    fn measure_as(&mut self, id: u32, lead: bool) -> (f32, f32) {
         let mut s = self.scratch.pop().unwrap_or_default();
+        s.lead = lead;
         self.gather(id, &mut s, None, false);
         let base = self
             .t
@@ -797,11 +830,16 @@ impl Engine<'_> {
                 w - give - trail
             };
             let hyphen = self.hyphen(&s, base, q);
-            min = min.max(word + hyphen + if p == 0 { indent } else { 0.0 });
+            if !lead || p == 0 {
+                min = min.max(word + hyphen + if p == 0 { indent } else { 0.0 });
+            }
             line += w;
             max = max.max(line - trail);
             if forced {
                 line = 0.0;
+                if lead {
+                    break;
+                }
             }
             p = q;
             i += 1;
@@ -870,6 +908,17 @@ impl Engine<'_> {
             return;
         }
         let mut s = self.scratch.pop().unwrap_or_default();
+        s.lead = false;
+        // What comes after a first line with a style of its own.
+        let mut rest = None;
+        if self.t.has_lead(id) {
+            let mut r = self.scratch.pop().unwrap_or_default();
+            r.lead = false;
+            self.gather(id, &mut r, Some(Cb { w: cw, h: ch }), false);
+            rest = Some(r);
+            s.lead = true;
+        }
+        let lead = s.lead;
         self.gather(id, &mut s, Some(Cb { w: cw, h: ch }), full);
         if self.stopped {
             // The boxes on its lines may have another size already.
@@ -889,7 +938,7 @@ impl Engine<'_> {
             let around = (fl.first.take(), fl.last.take());
             fl.settle();
             let (y, count) = (fl.y, fl.floats.count());
-            let range = self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
+            let range = self.fill_lines(id, &mut s, rest, fl, px, cx, cw, ch, full);
             if self.stopped {
                 self.scratch.push(s);
                 return;
@@ -904,7 +953,7 @@ impl Engine<'_> {
                     floats,
                     first: fl.first.map(|v| v - y),
                     last: fl.last.map(|v| v - y),
-                    range: match floats == 0 && self.scales(id, &s) {
+                    range: match floats == 0 && !lead && self.scales(id, &s) {
                         true => range,
                         false => (f32::INFINITY, 0.0),
                     },
@@ -997,6 +1046,7 @@ impl Engine<'_> {
         &mut self,
         id: u32,
         s: &mut Scratch,
+        mut rest: Option<Box<Scratch>>,
         fl: &mut Flow,
         px: f32,
         cx: f32,
@@ -1005,7 +1055,7 @@ impl Engine<'_> {
         full: bool,
     ) -> (f32, f32) {
         fl.settle();
-        let style = self.t.b(id).style;
+        let style = self.style_on(id, s.lead);
         let st = self.st(id);
         let font = self.font(style);
         let base = self.t.ifcs[self.t.b(id).aux as usize].text;
@@ -1021,7 +1071,7 @@ impl Engine<'_> {
             .rare
             .line_clamp
             .map_or(u32::MAX, |n| n.max(1));
-        let cx_lines = Lines {
+        let mut cx_lines = Lines {
             id,
             px,
             cw,
@@ -1043,13 +1093,13 @@ impl Engine<'_> {
             // List items have full lines even then.
             quirks: self.quirks && self.st(id).layout.display != lean_style::Display::ListItem,
         };
-        let strut = font.line_height().max(1.0);
+        let mut strut = font.line_height().max(1.0);
         let mut indent = finite(st.text.text_indent.resolve(cw));
-        let space = |fl: &Flow| {
+        let space = |fl: &Flow, strut: f32| {
             let (l, r) = fl.floats.space(fl.y, strut);
             (cx.max(l), (cx + cw).min(r))
         };
-        let (mut l, mut r) = space(fl);
+        let (mut l, mut r) = space(fl, strut);
         // Limits on the width at which the breaks are the same.
         let (mut least, mut most) = (0.0f32, f32::INFINITY);
         let mut late: Vec<u32> = Vec::new();
@@ -1077,6 +1127,22 @@ impl Engine<'_> {
         };
 
         'text: while i <= s.breaks.len() {
+            if lines > 0 && rest.is_some() {
+                // The same content in its own style, from here on.
+                let mut own = rest.take().unwrap_or_default();
+                s.swap_content(&mut own);
+                self.scratch.push(own);
+                let style = self.t.b(id).style;
+                (cx_lines.root.style, cx_lines.root.font) = (style, self.font(style));
+                strut = cx_lines.root.font.line_height().max(1.0);
+                (l, r) = space(fl, strut);
+                i = s.breaks.partition_point(|b| b.0 <= start);
+                extra_at = 0;
+                if start > 0 {
+                    take_extras(&s.extras, &mut extra_at, start, false);
+                }
+                (p, used, trail) = (start, 0.0, 0.0);
+            }
             let last = i == s.breaks.len();
             let (q, forced) = s.breaks.get(i).copied().unwrap_or((len, false));
             if early == Some(p) && start < p {
@@ -1103,7 +1169,7 @@ impl Engine<'_> {
                     || taken + indent + self.float_width(k.id, cw) <= r - l + EPS;
                 if fits && late.is_empty() {
                     self.place_float(k.id, fl, px, cx, cw, ch, Some(fl.y), full);
-                    (l, r) = space(fl);
+                    (l, r) = space(fl, strut);
                 } else {
                     late.push(k.id);
                 }
@@ -1149,10 +1215,13 @@ impl Engine<'_> {
                     for f in late.drain(..) {
                         self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
                     }
-                    (l, r) = space(fl);
+                    (l, r) = space(fl, strut);
                     (start, used, indent) = (p, 0.0, 0.0);
                     if early.is_some() {
                         measure = f32::INFINITY;
+                    }
+                    if rest.is_some() {
+                        continue 'text;
                     }
                     continue;
                 }
@@ -1160,7 +1229,7 @@ impl Engine<'_> {
                 if l > cx || r < cx + cw {
                     if let Some(y) = fl.floats.below(fl.y) {
                         fl.y = y;
-                        (l, r) = space(fl);
+                        (l, r) = space(fl, strut);
                         continue;
                     }
                 }
@@ -1210,7 +1279,7 @@ impl Engine<'_> {
                 if lines == clamp {
                     break;
                 }
-                (l, r) = space(fl);
+                (l, r) = space(fl, strut);
                 (start, used, trail, indent) = (q, 0.0, 0.0, 0.0);
             }
         }
@@ -1241,6 +1310,7 @@ impl Engine<'_> {
         for f in late {
             self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
         }
+        self.scratch.extend(rest);
         // Not where rounding could matter.
         (least - EPS + 0.01, most - EPS - 0.01)
     }
@@ -1274,6 +1344,7 @@ impl Engine<'_> {
         /// Longer paragraphs are left alone.
         const MOST: u32 = 6;
         let odd = s.soft
+            || s.lead
             || s.breaks.iter().any(|b| b.1)
             || s.extras.iter().any(|e| e.w != 0.0)
             || s.items.iter().any(|k| k.is == Is::Float);
@@ -1318,6 +1389,7 @@ impl Engine<'_> {
     /// if the last line is too short without that word.
     fn pretty_break(&self, s: &Scratch, base: u32, cw: f32, indent: f32) -> Option<u32> {
         let odd = s.soft
+            || s.lead
             || s.breaks.iter().any(|b| b.1)
             || s.extras.iter().any(|e| e.w != 0.0)
             || s.items.iter().any(|k| k.is == Is::Float);
@@ -1363,9 +1435,16 @@ impl Engine<'_> {
     }
 
     /// The state of an inline box inside `parent`.
-    fn open_inline(&mut self, id: u32, parent: &Open, groups: &mut Vec<Group>, cb: Cb) -> Open {
+    fn open_inline(
+        &mut self,
+        id: u32,
+        parent: &Open,
+        groups: &mut Vec<Group>,
+        cb: Cb,
+        lead: bool,
+    ) -> Open {
         let st = self.st(id);
-        let style = self.t.b(id).style;
+        let style = self.style_on(id, lead);
         let font = self.font(style);
         let (dx, dy) = self.relative_offset(id, cb);
         let mut o = Open {
@@ -1454,7 +1533,7 @@ impl Engine<'_> {
         for i in 0..s.open.len() {
             let parent = if i == 0 { root } else { s.open[i - 1] };
             let id = s.open[i].id;
-            let mut o = self.open_inline(id, &parent, &mut s.groups, cb);
+            let mut o = self.open_inline(id, &parent, &mut s.groups, cb, s.lead);
             o.entry = s.entries.len() as u32;
             s.entries.push(box_entry(&o, 0.0, false));
             if !cx.quirks {
@@ -1531,7 +1610,7 @@ impl Engine<'_> {
                     pen += a.w;
                 }
                 Is::Open => {
-                    let mut n = self.open_inline(k.id, &o, &mut s.groups, cb);
+                    let mut n = self.open_inline(k.id, &o, &mut s.groups, cb, s.lead);
                     n.entry = s.entries.len() as u32;
                     if !cx.quirks || k.w != 0.0 {
                         let (t, b) = (n.shift - n.font.above, n.shift + n.font.below);
@@ -1655,6 +1734,24 @@ impl Engine<'_> {
         // their letters on the right.
         let flips = self.t.turns && Turn::inside(self.st(cx.id)) == Turn::LeftRight;
         let frag_start = s.frags.len() as u32;
+        if s.lead && self.t.leads.get(&cx.id).is_some_and(|l| !plain(&self.styles[l.line as usize])) {
+            // The background of the line.
+            let up = if flips { root.font.descent } else { root.font.ascent };
+            let y = if flips { 2.0 * fl.y + height - baseline } else { baseline };
+            s.frags.push(Frag {
+                id: cx.id,
+                a: 0,
+                b: 0,
+                x: x0 - cx.px,
+                y: y - up - cx.top,
+                w: pen,
+                h: root.font.ascent + root.font.descent,
+                kind: FragKind::Box,
+                rtl: false,
+                ellipsis: false,
+                hyphen: false,
+            });
+        }
         for e in &s.entries {
             let x = x0 + e.x + e.dx - cx.px;
             let mut y = group_y(e.group, &s.groups) + e.y;

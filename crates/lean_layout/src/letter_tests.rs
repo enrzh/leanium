@@ -1,4 +1,4 @@
-//! Tests of `::first-letter`.
+//! Tests of `::first-letter` and `::first-line`.
 
 use crate::boxes::{Kind, NONE};
 use crate::tests::{page, Page};
@@ -89,4 +89,31 @@ fn floats_and_inherits_from_where_it_is() {
     );
     let all: Vec<_> = all.iter().map(|l| (&*l.0, l.1)).collect();
     assert_eq!(all, [("H", 30.0), ("ello", 30.0)]);
+}
+
+/// The heights of the lines with text, from top to bottom.
+fn lines(html: &str) -> Vec<f32> {
+    let sheet = "*{margin:0} body{font-size:16px;line-height:1} p::first-line{font-size:40px}";
+    let p: Page = page(&format!("<!DOCTYPE html><style>{sheet}</style>{html}"));
+    p.out.tree.lines.iter().map(|l| l.h.round()).collect()
+}
+
+#[test]
+fn first_lines_have_a_style_of_their_own() {
+    assert_eq!(lines("<p>a<br>b"), [40.0, 16.0]);
+    assert_eq!(lines("<p style='width:0'>a b c"), [40.0, 16.0, 16.0]);
+    assert_eq!(lines("<p>a <b>c<br>b</b>"), [40.0, 16.0]);
+    // In a block inside, but not in the second one.
+    let inside = |html: &str| {
+        lines(&format!(
+            "<style>div::first-line{{font-size:30px}}</style><div>{html}</div>"
+        ))
+    };
+    assert_eq!(inside("<section>a<br>b</section>c"), [30.0, 16.0, 16.0]);
+    assert_eq!(inside("<section></section>c"), [30.0]);
+    assert_eq!(inside("<section style='float:left'>a</section>c").iter().sum::<f32>(), 46.0);
+    assert_eq!(inside("<p>a<br>b"), [40.0, 16.0]);
+    // Not in a table, and flex containers have none.
+    assert_eq!(inside("<table><td>a</table>"), [16.0]);
+    assert_eq!(lines("<p style='display:flex'>a"), [16.0]);
 }

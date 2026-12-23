@@ -928,6 +928,11 @@ const LETTERS: &str = "<style>div::first-letter,li::first-letter{color:red;font-
     p+p::first-letter{float:none;margin:0 3px;text-decoration:underline;color:blue}\
     b::first-letter{color:green} li:hover::first-letter,.a::first-letter{font-size:9px}</style>";
 
+const FIRST_LINES: &str = "<style>div::first-line,li::first-line{color:red;font-size:2em;background:lime}\
+    p:first-line{font-size:30px;text-transform:uppercase;letter-spacing:2px}\
+    p+p::first-line{text-decoration:underline;line-height:40px;color:blue}\
+    td::first-line{font-weight:bold} li:hover::first-line,.a::first-line{font-size:9px}</style>";
+
 const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1fr [a] 2fr 30px;gap:3px;\
     justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
     ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
@@ -1052,6 +1057,7 @@ fn random_updates(interrupted: bool) {
                 1 => SUBGRIDS,
                 2 => LANES,
                 3 => BASELINES,
+                5 | 8 => FIRST_LINES,
                 _ => "",
             };
             let mut live = Live::new(&format!(

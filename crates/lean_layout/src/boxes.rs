@@ -417,8 +417,11 @@ pub struct Tree {
     pub shared: HashMap<u32, Rc<crate::subgrid::Shared>>,
     /// A flex or grid item has an `order`.
     pub ordered: bool,
-    /// The elements that had a style for `::first-letter`, by arena index.
+    /// The elements that had a style for `::first-letter` or `::first-line`,
+    /// by arena index.
     pub lettered: HashSet<u32>,
+    /// Styles on first lines, by box, see `leads.rs`.
+    pub leads: HashMap<u32, crate::leads::Lead>,
     /// Text boxes that show only a part of their node, and which.
     pub pieces: HashMap<u32, (u32, u32)>,
 }
@@ -436,6 +439,16 @@ impl Tree {
 
     pub fn m(&mut self, id: u32) -> &mut BoxRec {
         &mut self.boxes[id as usize]
+    }
+
+    /// Whether the first line of a block has a style of its own.
+    pub fn has_lead(&self, id: u32) -> bool {
+        !self.leads.is_empty() && self.leads.contains_key(&id)
+    }
+
+    /// The style of a box on a first line.
+    pub fn lead_style(&self, id: u32) -> u32 {
+        self.leads.get(&id).map_or(self.b(id).style, |l| l.style)
     }
 
     /// See [`Tree::spans`].
@@ -548,6 +561,7 @@ impl Tree {
             + self.tops.capacity() * size_of::<Top>()
             + self.lettered.capacity() * 5
             + self.pieces.capacity() * 13
+            + self.leads.capacity() * 13
             + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
     }
 

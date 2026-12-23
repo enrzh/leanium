@@ -20,6 +20,7 @@ use lean_paint::IntrinsicSize;
 use lean_sys::PageVec;
 
 use crate::boxes::*;
+use crate::leads::{find_leads, Head};
 use crate::letter::first_letter;
 use crate::nodes::Nodes;
 use crate::turn::{inner_style, is_inner, map_style, Turn};
@@ -270,6 +271,9 @@ struct Builder<'a> {
     /// Empty if there is no `::first-letter`.
     letters: Vec<Letter>,
     has_letters: bool,
+    has_first_lines: bool,
+    /// The boxes whose first line has a style of its own, outer ones first.
+    heads: Vec<Head>,
     /// Styles of first letters inside other elements, by both styles.
     inner_letters: HashMap<(u32, u32), u32>,
 }
@@ -402,6 +406,8 @@ impl<'a> Builder<'a> {
             stash: Vec::new(),
             letters: Vec::new(),
             has_letters: map.has_first_letters(),
+            has_first_lines: map.has_first_lines(),
+            heads: Vec::new(),
             inner_letters: HashMap::new(),
         }
     }
@@ -464,6 +470,7 @@ pub fn build_part(
     });
     b.element(node, deco);
     b.run(1);
+    find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.entangled |= b.shown.odd_quotes || !b.quotes.is_empty();
     let mut ok = !b.entangled && b.ctx.len() == 1;
     if p.atomic {
@@ -530,6 +537,7 @@ pub fn build(
         b.tree.tops.push(Top { node, id, behind });
     }
     link_tops(&mut b.tree);
+    find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.shown.odd_quotes |= !b.quotes.is_empty();
     let mut images = HashMap::new();
     style_images(&b.styles, b.images, &mut images);
@@ -764,7 +772,9 @@ impl<'a> Builder<'a> {
         if display == Display::None {
             return;
         }
-        if self.has_letters && self.map.first_letter(node).is_some() {
+        if self.has_letters && self.map.first_letter(node).is_some()
+            || self.has_first_lines && self.map.first_line(node).is_some()
+        {
             self.tree.lettered.insert(node.index() as u32);
         }
         let tag = self.doc.tag(node).unwrap_or(a::DIV);
@@ -910,6 +920,14 @@ impl<'a> Builder<'a> {
         let mut inside = style;
         if turned {
             (boxes, inside) = self.turn(raw, odd);
+        }
+        if let Some(line) = self.map.first_line(node).filter(|_| self.has_first_lines) {
+            let id = self.top().id;
+            if id != NONE && matches!(self.tree.b(id).kind, Kind::Block | Kind::Cell) {
+                let line = self.intern(line);
+                let line = self.adapt(line, false);
+                self.heads.push(Head { id, line });
+            }
         }
         self.enter(node, (style, inside), deco, true, list);
         if let Some(f) = self.frames.last_mut() {

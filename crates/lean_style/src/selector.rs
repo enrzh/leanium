@@ -215,6 +215,7 @@ pub(crate) enum PseudoElement {
     /// Only elements in the top layer have one.
     Backdrop,
     FirstLetter,
+    FirstLine,
     /// Parsed, not computed.
     Other,
 }
@@ -431,7 +432,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
-            "first-line",
             "placeholder",
             "selection",
             "file-selector-button",
@@ -455,6 +455,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("marker") => PseudoElement::Marker,
             _ if is("backdrop") => PseudoElement::Backdrop,
             _ if is("first-letter") => PseudoElement::FirstLetter,
+            _ if is("first-line") => PseudoElement::FirstLine,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if name

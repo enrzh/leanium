@@ -42,6 +42,7 @@ mod hit;
 #[cfg(test)]
 mod hit_tests;
 mod inline;
+mod leads;
 mod letter;
 #[cfg(test)]
 mod letter_tests;

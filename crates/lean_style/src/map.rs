@@ -71,18 +71,19 @@ impl fmt::Debug for StyleMap {
 }
 
 /// How many pseudo-elements have a style.
-pub(crate) const PSEUDOS: usize = 5;
+pub(crate) const PSEUDOS: usize = 6;
 
-/// Set in the node of an entry for `::backdrop` and `::first-letter`, which so
-/// few elements have that the others do not keep room for them.
+/// Set in the node of an entry for `::backdrop`, `::first-letter` and
+/// `::first-line`, which so few elements have that the others do not keep room
+/// for them.
 const SELDOM: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PseudoStyles {
     /// The index of the node, with [`SELDOM`] or not.
     node: u32,
-    /// `::before`, `::after` and `::marker`, or `::backdrop` and
-    /// `::first-letter`; each may be `NONE`.
+    /// `::before`, `::after` and `::marker`, or `::backdrop`,
+    /// `::first-letter` and `::first-line`; each may be `NONE`.
     pub styles: [u32; 3],
 }
 
@@ -90,7 +91,7 @@ impl PseudoStyles {
     /// The two entries for the pseudo-elements of a node.
     pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 2] {
         let node = id.index() as u32;
-        let [before, after, marker, backdrop, letter] = all;
+        let [before, after, marker, backdrop, letter, line] = all;
         [
             PseudoStyles {
                 node,
@@ -98,7 +99,7 @@ impl PseudoStyles {
             },
             PseudoStyles {
                 node: node | SELDOM,
-                styles: [backdrop, letter, NONE],
+                styles: [backdrop, letter, line],
             },
         ]
     }
@@ -212,17 +213,26 @@ impl StyleMap {
         self.entry(id.index() as u32)
     }
 
-    /// Whether any element has a `::backdrop` or a `::first-letter`; they
-    /// come last.
+    /// Whether any element has a `::backdrop`, a `::first-letter` or a
+    /// `::first-line`; they come last.
     pub(crate) fn has_seldom(&self) -> bool {
         self.pseudo.last().is_some_and(|p| p.node & SELDOM != 0)
     }
 
     /// Whether any element has a style for `::first-letter`.
     pub fn has_first_letters(&self) -> bool {
-        let seldom = self.pseudo.iter().rev();
-        let mut seldom = seldom.take_while(|p| p.node & SELDOM != 0);
-        seldom.any(|p| p.styles[1] != NONE)
+        self.has_some(1)
+    }
+
+    /// Whether any element has a style for `::first-line`.
+    pub fn has_first_lines(&self) -> bool {
+        self.has_some(2)
+    }
+
+    fn has_some(&self, seldom: usize) -> bool {
+        let all = self.pseudo.iter().rev();
+        let mut all = all.take_while(|p| p.node & SELDOM != 0);
+        all.any(|p| p.styles[seldom] != NONE)
     }
 
     /// The styles of the pseudo-elements of an element.
@@ -232,8 +242,8 @@ impl StyleMap {
             true => self.entry(id.index() as u32 | SELDOM),
             false => None,
         };
-        let [backdrop, letter, _] = seldom.map_or([NONE; 3], |p| p.styles);
-        [before, after, marker, backdrop, letter]
+        let [backdrop, letter, line] = seldom.map_or([NONE; 3], |p| p.styles);
+        [before, after, marker, backdrop, letter, line]
     }
 
     /// The style of `::before`, if it generates content.
@@ -266,6 +276,15 @@ impl StyleMap {
     pub fn first_letter(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
         match self.has_seldom() {
             true => self.at(self.pseudos(id)[4]),
+            false => None,
+        }
+    }
+
+    /// The style of `::first-line`, if a rule applies to it. It inherits from
+    /// the element, which need not be a block container.
+    pub fn first_line(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        match self.has_seldom() {
+            true => self.at(self.pseudos(id)[5]),
             false => None,
         }
     }

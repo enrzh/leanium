@@ -650,6 +650,21 @@ impl ComputedStyle {
         out
     }
 
+    /// For the style on the first line of a `block` of what is inside of it
+    /// with the style `inner`, or for the block itself. This is the style of
+    /// `::first-line`: what is inherited comes from there.
+    pub fn on_first_line(&self, block: &Self, inner: &Self) -> ComputedStyle {
+        let mut out = inner.clone();
+        let mut own = Vec::new();
+        inner.for_each_difference(block, |id| own.push(id));
+        self.for_each_difference(block, |id| {
+            if id.inherited() && !own.contains(&id) {
+                out.copy(id, self);
+            }
+        });
+        out
+    }
+
     /// Whether inherited values are equal, apart from the container.
     pub(crate) fn same_text_but_container(&self, other: &Self) -> bool {
         let mut text = other.text.clone();

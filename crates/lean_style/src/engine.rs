@@ -880,8 +880,8 @@ fn groups(s: &ComputedStyle) -> [usize; 5] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Styled {
     pub element: u32,
-    /// `::before`, `::after`, `::marker`, `::backdrop` and `::first-letter`,
-    /// or `NONE`.
+    /// `::before`, `::after`, `::marker`, `::backdrop`, `::first-letter` and
+    /// `::first-line`, or `NONE`.
     pub pseudo: [u32; PSEUDOS],
 }
 
@@ -1280,7 +1280,7 @@ impl Styler {
                 _ => NONE,
             }
         };
-        let pseudo = [0, 1, 2, 3, 4].map(&mut pseudo);
+        let pseudo = [0, 1, 2, 3, 4, 5].map(&mut pseudo);
         self.containers.user(id, asked, inside);
         Styled { element, pseudo }
     }

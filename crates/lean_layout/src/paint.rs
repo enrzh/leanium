@@ -53,6 +53,8 @@ pub struct Painter<'a> {
     turned: u32,
     /// Instead of recording, look for what is at a point.
     pub probe: Option<Probe>,
+    /// This is a first line with styles of its own.
+    lead: bool,
     fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
@@ -132,6 +134,7 @@ pub fn painter<'a>(
         fixed: view.fixed,
         turned: 0,
         probe: point.map(Probe::new),
+        lead: false,
         fonts,
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
@@ -1157,14 +1160,18 @@ impl<'a> Painter<'a> {
             (top, bottom) = (f32::NEG_INFINITY, f32::INFINITY);
         }
         let from = lines.partition_point(|l| l.y + l.h < top);
-        for l in &lines[from..] {
+        for (i, l) in lines.iter().enumerate().skip(from) {
             if l.y > bottom {
                 break;
             }
+            self.lead = i == 0 && t.has_lead(id);
             for f in t.frags_of(l) {
                 let (fx, fy) = (x + f.x, y + f.y);
                 match f.kind {
                     FragKind::Text => self.text(f, fx, fy),
+                    FragKind::Box if f.id == id => {
+                        self.lead_background(id, Rect::new(fx, fy, f.w, f.h));
+                    }
                     FragKind::Box => {
                         let flags = f.b as u16;
                         let mut ends = Ends {
@@ -1186,10 +1193,26 @@ impl<'a> Painter<'a> {
                         let b = *t.b(f.id);
                         let (bx, by) = (x + b.x, y + b.y);
                         if !b.has(LAYER) && !self.hidden(f.id, self.rect(f.id, bx, by)) {
+                            let lead = std::mem::take(&mut self.lead);
                             self.atomic(f.id, bx, by);
+                            self.lead = lead;
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The background of `::first-line`.
+    fn lead_background(&mut self, id: u32, r: Rect) {
+        let Some(l) = self.t.leads.get(&id).filter(|_| self.probe.is_none()) else {
+            return;
+        };
+        let st = &self.r.styles[l.line as usize];
+        if st.text.visibility == Visibility::Visible {
+            let c = color(st.visual.background_color, st);
+            if c.a > 0 {
+                self.list.fill_rect(r, c);
             }
         }
     }
@@ -1207,7 +1230,12 @@ impl<'a> Painter<'a> {
 
     fn text(&mut self, f: &Frag, x: f32, y: f32) {
         let b = *self.t.b(f.id);
-        let st = self.st(f.id);
+        let lead = match self.lead {
+            true => self.t.leads.get(&f.id).copied(),
+            false => None,
+        };
+        let style = lead.map_or(b.style, |l| l.style);
+        let st = &self.r.styles[style as usize];
         if st.text.visibility != Visibility::Visible {
             return;
         }
@@ -1224,7 +1252,7 @@ impl<'a> Painter<'a> {
         let Some(text) = t.text.get(f.a as usize..(f.a + f.b) as usize) else {
             return;
         };
-        let info = self.texts.index(b.style, &self.r.styles, self.fonts);
+        let info = self.texts.index(style, &self.r.styles, self.fonts);
         let font = self.texts.of(info);
         let flips = t.turns && Turn::inside(st) == Turn::LeftRight;
         if self.probe.is_some() {
@@ -1260,6 +1288,14 @@ impl<'a> Painter<'a> {
             while let Some((line, d)) = deco(next).filter(|_| more.len() < 16) {
                 more.push(line);
                 next = d;
+            }
+        }
+        let own = lead.map(|l| &self.r.styles[l.line as usize]);
+        if let Some(st) = own.filter(|st| crate::build::decorates(st)) {
+            let line = decoration(st, &dim);
+            match first {
+                None => first = Some(line),
+                Some(_) => more.push(line),
             }
         }
         for s in st.text.text_shadow.iter().rev() {

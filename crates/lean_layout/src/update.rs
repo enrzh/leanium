@@ -575,7 +575,7 @@ impl<'a> Update<'a> {
         let styled = changes.iter().filter(|c| matches!(c, Change::Style(..)));
         let few = live > LONG && styled.take(9).count() < 9;
         let mut paint = Vec::new();
-        let letters = !self.r.tree.lettered.is_empty() || self.map.has_first_letters();
+        let letters = !self.r.tree.lettered.is_empty() || self.map.has_first_letters() || self.map.has_first_lines();
         let whole = letters || self.r.tree.turns || self.map.styles().iter().any(is_vertical);
         for c in changes {
             if matches!(c, Change::Style(n, _) if left.contains(n)) {
@@ -884,18 +884,20 @@ impl<'a> Update<'a> {
     }
 
     /// The outermost element around a node, or the node, whose lines are not
-    /// horizontal or whose first letter has a style of its own. All of it is
+    /// horizontal or whose first letter or line has a style of its own. All of it is
     /// built at once.
     fn built_at_once(&self, node: NodeId) -> Result<Option<NodeId>, Why> {
         let (mut out, mut vertical) = (None, None);
         let letters = &self.r.tree.lettered;
         let has_letters = self.map.has_first_letters();
+        let has_lines = self.map.has_first_lines();
         let mut at = Some(node);
         while let Some(n) = at {
             if self.map.get(n).is_some_and(is_vertical) {
                 (out, vertical) = (Some(n), Some(n));
             } else if letters.contains(&(n.index() as u32))
                 || has_letters && self.map.first_letter(n).is_some()
+                || has_lines && self.map.first_line(n).is_some()
             {
                 out = Some(n);
             }
@@ -1636,6 +1638,7 @@ impl<'a> Update<'a> {
         let boxes = t.boxes.len();
         t.boxes.truncate(m.boxes);
         t.pieces.retain(|id, _| (*id as usize) < m.boxes);
+        t.leads.retain(|id, _| (*id as usize) < m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
         t.lines.truncate(m.lines);
