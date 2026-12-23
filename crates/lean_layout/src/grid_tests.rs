@@ -335,3 +335,85 @@ fn table_parts_in_a_line_get_a_table() {
                 <b id=x style='display:table-cell;width:30px;height:10px'></b></span>";
     assert_eq!(at(html), [30.0, 4.0, 30.0, 10.0]);
 }
+
+/// Tracks repeated for a limit of the size count in the size of the content.
+#[test]
+fn repeated_tracks_in_the_size_of_the_content() {
+    let of = |style: &str| {
+        let html = format!(
+            "<div style='width:600px;height:250px'><div id=x style='display:grid;\
+             grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);{style}'></div></div>"
+        );
+        let r = at(&html);
+        [r[2], r[3]]
+    };
+    assert_eq!(
+        of("float:left;min-width:250px;min-height:80px"),
+        [300.0, 100.0]
+    );
+    assert_eq!(of("width:min-content;max-width:50%"), [300.0, 50.0]);
+    assert_eq!(of("width:max-content;max-width:350px"), [300.0, 50.0]);
+}
+
+/// The width of what is inside follows from the height by a ratio.
+#[test]
+fn heights_make_widths_by_ratio() {
+    let image = "<canvas width=20 height=10 style='height:100%'></canvas>";
+    let of = |style: &str, inside: &str| {
+        at(&format!(
+            "<div style='width:400px'><div id=x style='{style}'>{inside}</div></div>"
+        ))[2]
+    };
+    let grid = "display:grid;width:min-content;height:100px;grid-template-rows:50px";
+    let item = format!("<div style='height:100%'>{image}</div>");
+    assert_eq!(of(grid, &item), 100.0);
+    let flex = "height:100px;width:min-content";
+    let ratio = "<div style='display:flex;height:100%'><div style='aspect-ratio:1/1'></div></div>";
+    assert_eq!(of(flex, ratio), 100.0);
+}
+
+/// What flex items that cannot shrink or grow add to their container.
+#[test]
+fn flex_bases_in_the_size_of_the_content() {
+    let two = "<div style='float:left;width:50px;height:9px'></div>".repeat(2);
+    let of = |style: &str, item: &str| {
+        at(&format!(
+            "<div id=x style='display:flex;{style}'><div style='{item}'>{two}</div></div>"
+        ))[2]
+    };
+    assert_eq!(of("width:min-content", "flex:0 0 auto"), 50.0);
+    assert_eq!(of("width:max-content", "flex:0 0 auto"), 100.0);
+    assert_eq!(of("width:max-content", "flex:0 0 70px"), 70.0);
+    assert_eq!(
+        of("width:max-content", "flex:0 0 0px;border:5px solid"),
+        60.0
+    );
+    assert_eq!(of("width:max-content", "flex:0 0 0px;min-width:0"), 0.0);
+}
+
+/// Sizes that are given do not limit each other by the ratio, and an item
+/// shrinks to what the other size makes of it.
+#[test]
+fn pictures_as_flex_items() {
+    let of = |around: &str, style: &str| {
+        let r = at(&format!(
+            "<div style='display:flex;{around}'><canvas id=x width=10 height=10 style='{style}'>\
+             </canvas></div>"
+        ));
+        [r[2], r[3]]
+    };
+    assert_eq!(
+        of("width:200px", "width:13px;height:20px;min-width:150px"),
+        [150.0, 20.0]
+    );
+    assert_eq!(of("width:1px", "width:100px;height:30px"), [30.0, 30.0]);
+    let column = "flex-direction:column;height:1px";
+    assert_eq!(of(column, "width:30px;height:100px"), [30.0, 30.0]);
+}
+
+#[test]
+fn heights_by_content_do_not_stretch() {
+    let html = "<div style='display:grid;height:100px;width:100px'>\
+                <div id=x style='height:max-content'></div></div>";
+    assert_eq!(at(html), [0.0, 0.0, 100.0, 0.0]);
+}

@@ -2404,3 +2404,51 @@ fn vertical_boxes_without_content_are_as_large_as_told() {
     assert_eq!(size("b"), (50.0, 70.0));
     assert_eq!(size("c"), (0.0, 0.0));
 }
+
+/// An atom has to fit beside floats that start further down.
+#[test]
+fn high_boxes_beside_low_floats() {
+    let atom = "<b style='display:inline-block;width:100px;height:50px;vertical-align:top'";
+    let p = page(&format!(
+        "<div style='width:400px'><div style='float:left;width:250px;height:75px'></div>\
+         <div style='float:right;width:250px;height:75px'></div>{atom}></b> {atom} id=x></b></div>"
+    ));
+    p.at("x", [0.0, 75.0, 100.0, 50.0]);
+}
+
+#[test]
+fn collapsed_rows_take_no_space() {
+    let p = page(
+        "<table style='border-spacing:10px'><tr style='visibility:collapse'><td>a\
+         <tr id=x><td style='height:40px;padding:0;width:30px'></table>",
+    );
+    p.at("x", [10.0, 10.0, 30.0, 40.0]);
+}
+
+#[test]
+fn text_indent_from_the_right() {
+    let p = page(
+        "<div style='direction:rtl;text-indent:50px;width:200px'>\
+         <b id=x style='display:inline-block;width:20px;height:9px'></b></div>",
+    );
+    assert_eq!(p.rect("x").x, 130.0);
+}
+
+/// Without a `viewBox` only the attributes say how large it is.
+#[test]
+fn natural_sizes_of_svg() {
+    let of = |attrs: &str, style: &str| {
+        let p = page(&format!(
+            "<div style='{style}'><svg id=x style='display:block' {attrs}></svg></div>"
+        ));
+        let r = p.rect("x");
+        [r.width, r.height]
+    };
+    assert_eq!(of("", ""), [300.0, 150.0]);
+    assert_eq!(of("viewBox='0 0 4 1'", "width:80px"), [80.0, 20.0]);
+    assert_eq!(of("viewBox='0 0 4 1'", "width:max-content"), [0.0, 0.0]);
+    assert_eq!(
+        of("viewBox='0 0 4 1' height=40", "width:80px"),
+        [160.0, 40.0]
+    );
+}

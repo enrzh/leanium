@@ -746,6 +746,19 @@ impl<'a> Engine<'a> {
         while p != 0 && self.t.b(p).kind == Kind::Inline {
             p = self.t.b(p).parent;
         }
+        if self.t.b(p).kind == Kind::Grid {
+            // The row says it, not the grid.
+            use lean_style::{GridTrack, TrackBreadth, TrackSize};
+            match &self.st(p).rare.grid_template_rows[..] {
+                [] => {}
+                [GridTrack::Size(TrackSize::Breadth(b))] => {
+                    if let TrackBreadth::Length(LengthPercentage::Px(v)) = b {
+                        return Some(finite(*v).max(0.0));
+                    }
+                }
+                _ => return None,
+            }
+        }
         self.height_inside(p, depth + 1)
     }
 

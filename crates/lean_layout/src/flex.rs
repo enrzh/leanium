@@ -1025,8 +1025,11 @@ impl<'a> Engine<'a> {
         let size_h = match height(&l.height) {
             Some((true, v)) => Dimension::percent(v),
             Some((false, v)) => Dimension::length(v),
-            None if l.height == Dim::Stretch => Dimension::stretch(),
-            None => Dimension::auto(),
+            None => match &l.height {
+                Dim::Stretch => Dimension::stretch(),
+                Dim::MinContent | Dim::MaxContent | Dim::FitContent => Dimension::max_content(),
+                _ => Dimension::auto(),
+            },
         };
         let (m, p) = (st.margin(), st.padding());
         let natural = self
@@ -1042,10 +1045,21 @@ impl<'a> Engine<'a> {
         };
         // Limits of one size say nothing about the other if that is given.
         let given = |d: &Dimension| d.into_option().is_some();
-        let ratio = ratio.filter(|_| !(given(&size_w) && given(&size_h)));
+        let both = given(&size_w) && given(&size_h);
+        // Nor does it have a ratio if it is told to fill its area.
+        let fills = grid && ratio.is_some() && b.parent != NONE && {
+            let p = &self.st(b.parent).rare;
+            let to = |own: Align, all: Align| if own == Align::Auto { all } else { own };
+            to(r.justify_self, p.justify_items) == Align::Stretch
+                && to(r.align_self, p.align_items) == Align::Stretch
+                && l.width == Dim::Auto
+                && l.height == Dim::Auto
+                && ![m.top, m.right, m.bottom, m.left].contains(&&LengthOrAuto::Auto)
+        };
+        let ratio = ratio.filter(|_| !both && !fills);
         let align = |a: Align| (a != Align::Auto).then(|| items(a));
         let [justify, own] = self.own_sides(id, grid);
-        let field = matches!(b.kind, Kind::Replaced | Kind::Control);
+        let field = b.kind == Kind::Control || b.kind == Kind::Replaced && natural.is_none();
         let mut s = Style {
             item_is_table: b.kind == Kind::Table,
             item_is_replaced: b.kind == Kind::Replaced,
@@ -1557,7 +1571,10 @@ impl<'a> Engine<'a> {
         let one_line = row && r.flex_wrap == FlexWrap::Nowrap;
         let align = r.align_items;
         // The height of the line, if it does not depend on the content.
-        let line = self.heights(id, None, &e).0.filter(|_| one_line);
+        let line = match one_line {
+            true => self.known_heights(id, &e).0,
+            false => None,
+        };
         let line = line.map(|h| (h - e.y()).max(0.0));
         let (mut widest, mut sum) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
         for &c in &list {
@@ -1581,7 +1598,7 @@ impl<'a> Engine<'a> {
         let (high, most) = match row || r.flex_wrap == FlexWrap::Nowrap {
             true => (None, f32::INFINITY),
             false => {
-                let (high, _, most) = self.heights(id, None, &e);
+                let (high, _, most) = self.known_heights(id, &e);
                 (high, most)
             }
         };

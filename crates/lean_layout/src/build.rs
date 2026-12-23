@@ -1351,18 +1351,38 @@ impl<'a> Builder<'a> {
 
     fn natural(&self, node: NodeId, w: Option<f32>, h: Option<f32>) -> Replaced {
         let image = self.images.element_image(self.doc, node);
-        let (w, h) = match image {
-            Some(i) => (Some(i.size.width.max(0.0)), Some(i.size.height.max(0.0))),
-            None => (w, h),
-        };
+        if let Some(i) = image {
+            return self.picture(i);
+        }
         Replaced {
-            image: image.map(|i| i.id),
+            image: None,
             w,
             h,
             ratio: match (w, h) {
                 (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
                 _ => None,
             },
+            broken: false,
+            video: false,
+            alt: (0, 0),
+        }
+    }
+
+    /// A picture may have only some of the natural dimensions.
+    fn picture(&self, i: ResolvedImage) -> Replaced {
+        let (w, h) = (i.size.width.max(0.0), i.size.height.max(0.0));
+        let known = self.images.intrinsic_size(i.id).unwrap_or(IntrinsicSize {
+            width: Some(w),
+            height: Some(h),
+            ratio: Some(w / h),
+        });
+        let good = |q: &f32| q.is_finite() && *q > 0.0;
+        // The sizes themselves may be those of a denser picture.
+        Replaced {
+            image: Some(i.id),
+            w: known.width.map(|_| w),
+            h: known.height.map(|_| h),
+            ratio: known.ratio.filter(good),
             broken: false,
             video: false,
             alt: (0, 0),
@@ -2197,16 +2217,7 @@ impl<'a> Builder<'a> {
                     self.text(&std::mem::take(&mut text), style, deco, None);
                 }
                 if let Some(i) = self.images.url_image(url) {
-                    let r = Replaced {
-                        image: Some(i.id),
-                        w: Some(i.size.width),
-                        h: Some(i.size.height),
-                        ratio: (i.size.height > 0.0).then(|| i.size.width / i.size.height),
-                        broken: false,
-                        video: false,
-                        alt: (0, 0),
-                    };
-                    let r = self.along(r);
+                    let r = self.along(self.picture(i));
                     let aux = push(&mut self.tree.replaced, r);
                     let inline = self.derive(style, INLINE);
                     let mut rec = BoxRec::new(Kind::Replaced, inline, None);
