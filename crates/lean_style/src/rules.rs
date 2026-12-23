@@ -95,6 +95,8 @@ pub(crate) struct Rule {
     pub condition: u32,
     /// Position of its `@scope` in [`crate::within::Scopes`]; 0 is none.
     pub scope: u32,
+    /// The selector asks for the root of that.
+    pub by_root: bool,
     /// The attributes an element must have; see [`needs`].
     pub needs: u32,
     pub rank: Rank,
