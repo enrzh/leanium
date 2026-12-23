@@ -438,9 +438,11 @@ impl<'a> Engine<'a> {
         if matches!(b.kind, Kind::Row | Kind::RowGroup) {
             e = Edges::default();
         }
-        let bars = crate::finish::gutter(self.t, id, st);
-        for (side, bar) in e.border.iter_mut().zip(bars) {
-            *side += bar;
+        if self.t.bars != 0.0 {
+            let bars = crate::finish::gutter(self.t, id, st);
+            for (side, bar) in e.border.iter_mut().zip(bars) {
+                *side += bar;
+            }
         }
         e
     }

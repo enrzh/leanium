@@ -125,13 +125,17 @@ pub fn hash(info: u32, rtl: bool, text: &str) -> u64 {
         let v = u64::from_le_bytes(*c);
         h = (h.rotate_left(23) ^ v).wrapping_mul(K);
     }
-    if !rest.is_empty() {
-        let mut last = [0; 8];
-        for (to, b) in last.iter_mut().zip(rest) {
-            *to = *b;
-        }
-        h = (h.rotate_left(23) ^ u64::from_le_bytes(last)).wrapping_mul(K);
+    // Two halves that may overlap, or the few bytes there are.
+    let mut last = 0;
+    if let (Some(a), Some(b)) = (rest.first_chunk::<4>(), rest.last_chunk::<4>()) {
+        last = u64::from(u32::from_le_bytes(*a)) << 32 | u64::from(u32::from_le_bytes(*b));
+    } else if let [a, .., b] = rest {
+        let middle = rest[rest.len() / 2];
+        last = u64::from(*a) << 16 | u64::from(middle) << 8 | u64::from(*b);
+    } else if let [a] = rest {
+        last = u64::from(*a);
     }
+    h = (h.rotate_left(23) ^ last).wrapping_mul(K);
     h ^ (h >> 29)
 }
 

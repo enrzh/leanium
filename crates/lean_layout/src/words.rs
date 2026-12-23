@@ -38,6 +38,7 @@ pub struct Words {
 
 impl Words {
     /// The word's range in `sums`, or the slot to put it into.
+    #[inline(always)]
     fn find(&self, info: u32, hash: u32, word: &[u8]) -> Result<(usize, usize), usize> {
         let mask = self.slots.len() - 1;
         let mut i = hash as usize & mask;
@@ -54,8 +55,17 @@ impl Words {
     }
 
     /// Makes room for one more word.
+    #[inline(always)]
     fn reserve(&mut self, bytes: usize) {
-        if self.bytes.len() + bytes > BYTES && !self.words.is_empty() {
+        let full = self.bytes.len() + bytes > BYTES && !self.words.is_empty();
+        if full || self.words.len() * 2 >= self.slots.len() {
+            self.make_room(full);
+        }
+    }
+
+    #[cold]
+    fn make_room(&mut self, full: bool) {
+        if full {
             self.words.clear();
             self.bytes.clear();
             self.sums.clear();
