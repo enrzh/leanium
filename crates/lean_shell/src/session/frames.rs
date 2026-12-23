@@ -253,6 +253,13 @@ impl PageSession<'_> {
         true
     }
 
+    /// The same for text that is being composed.
+    pub(super) fn compose_in_frame(&mut self, text: &str, caret: Option<usize>, done: bool) -> bool {
+        let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
+        self.order(node, Order::Command(Command::Compose { text: text.to_owned(), caret, done }));
+        true
+    }
+
     /// The keyboard has left `old`.
     pub(super) fn focus_left(&mut self, old: Option<NodeId>) {
         if let Some(old) = old {

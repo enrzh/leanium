@@ -230,6 +230,16 @@ pub enum Command {
         /// The clipboard, if the key pastes.
         paste: Option<String>,
     },
+    /// An input method composes text in the focused field.
+    Compose {
+        /// The text so far, in place of the last one; at the end, what it has
+        /// become.
+        text: String,
+        /// Where the caret is in it, in bytes; at its end for `None`.
+        caret: Option<usize>,
+        /// That was all.
+        done: bool,
+    },
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
     Choose(Option<usize>),
@@ -1743,6 +1753,10 @@ impl<'a> PageSession<'a> {
                     self.touched = Some(now);
                 }
                 self.key(key, mods, down, paste);
+            }
+            Command::Compose { text, caret, done } => {
+                self.touched = Some(now);
+                self.compose(text, caret, done);
             }
             Command::Choose(option) => self.choose(option),
             Command::Scroll(x, y) => self.scrolled(x, y),

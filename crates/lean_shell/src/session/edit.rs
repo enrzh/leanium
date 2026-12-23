@@ -109,6 +109,18 @@ impl TextEdit {
         self.anchor = self.caret;
     }
 
+    /// Puts text in place of a range, for an input method. Returns the range
+    /// that it has now. The caret is `caret` bytes into it, or at its end.
+    pub fn replace(&mut self, range: std::ops::Range<usize>, text: &str, caret: Option<usize>) -> std::ops::Range<usize> {
+        let start = boundary(&self.text, range.start);
+        let end = boundary(&self.text, range.end).max(start);
+        let clean = self.clean(text);
+        self.text.replace_range(start..end, &clean);
+        self.caret = start + caret.map_or(clean.len(), |c| boundary(&clean, c));
+        self.anchor = self.caret;
+        start..start + clean.len()
+    }
+
     /// Where a motion leads from the caret.
     fn target(&self, motion: Motion) -> usize {
         let (before, after) = self.text.split_at(self.caret);

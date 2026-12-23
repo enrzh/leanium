@@ -675,7 +675,7 @@ impl Page {
                     list.fill_rect(edge, blue);
                 }
             }
-            if let Some(r) = &overlay.caret {
+            for r in overlay.caret.iter().chain(&overlay.composed) {
                 let [red, green, blue] = overlay.ink;
                 list.fill_rect(at(r), Color::rgb(red, green, blue));
             }

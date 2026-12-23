@@ -70,6 +70,8 @@ pub struct Overlay {
     pub ink: [u8; 3],
     /// Selected text.
     pub selection: Vec<Rect>,
+    /// Lines under text that an input method is still working on.
+    pub composed: Vec<Rect>,
     /// Around the focused element.
     pub ring: Option<Rect>,
     /// Scrollbars of boxes and frames inside the page. Each knows itself what
@@ -84,6 +86,23 @@ pub(super) struct Edit {
     text: TextEdit,
     /// The value when it was last reported by a `change` event.
     reported: String,
+}
+
+/// The area of the characters `from..to`, one rectangle for each line.
+fn lines(stops: &[Stop], from: usize, to: usize, within: impl Fn(f32) -> f32) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut start = stops[from];
+    let mut last = start;
+    for s in &stops[from + 1..=to.max(from)] {
+        if (s.top - start.top).abs() > 1.0 {
+            out.push(Rect::new(start.x, start.top, (within(last.x) - start.x).max(3.0), start.height));
+            start = *s;
+        }
+        last = *s;
+    }
+    let x = within(start.x);
+    out.push(Rect::new(x, start.top, (within(last.x) - x).max(0.0), start.height));
+    out
 }
 
 /// The state of pointer and keyboard.
@@ -120,6 +139,8 @@ pub(super) struct Input {
     pub(super) gesture: Gesture,
     /// The pointer is over an element that can be scrolled.
     pub(super) over_scroller: bool,
+    /// Bytes of the edited text that an input method is still working on.
+    pub(super) composing: Option<std::ops::Range<usize>>,
     /// Scrollbars of elements, and in a frame that of the document.
     pub(super) bars: Bars<Option<NodeId>>,
     /// The button went down on one of them, so script hears nothing of it.
@@ -798,6 +819,10 @@ impl PageSession<'_> {
         if to == self.input.focus {
             return;
         }
+        if let (Some(range), Some(e)) = (&self.input.composing, &self.input.edit) {
+            let text = e.text.text().get(range.clone()).unwrap_or_default().to_owned();
+            self.end_composition(text);
+        }
         self.report_change();
         if self.bridge.is_none() {
             return self.focus_moved(to);
@@ -817,6 +842,7 @@ impl PageSession<'_> {
         let to = to.filter(|&n| self.engine.doc(|d| connected(d, n)));
         let old = std::mem::replace(&mut self.input.focus, to);
         if old != to {
+            self.input.composing = None;
             self.focus_left(old);
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
@@ -1121,15 +1147,20 @@ impl PageSession<'_> {
     fn change_text(&mut self, kind: &str, data: Option<&str>, f: impl FnOnce(&mut TextEdit)) {
         let Some(e) = &self.input.edit else { return };
         let node = e.node;
+        let composing = self.input.composing.is_some();
         let fixed = self.engine.doc(|d| {
             d.attr_by_name(node, "readonly").is_some() || forms::is_disabled(d, node)
         });
         if fixed {
             return;
         }
-        let fields = || EventData::Input { input_type: kind.to_owned(), data: data.map(str::to_owned), is_composing: false };
-        if !self.fire(node, "beforeinput", fields()) {
+        let fields = || EventData::Input { input_type: kind.to_owned(), data: data.map(str::to_owned), is_composing: composing };
+        // What an input method does cannot be prevented.
+        if !self.fire(node, "beforeinput", fields()) && !composing {
             return;
+        }
+        if composing {
+            self.fire(node, "compositionupdate", EventData::Composition { data: data.unwrap_or_default().to_owned() });
         }
         self.sync_edit();
         self.remember(node);
@@ -1151,6 +1182,45 @@ impl PageSession<'_> {
         self.tell_caret();
         self.fire(node, "input", fields());
         self.sync_edit();
+    }
+
+    /// Text from an input method, which replaces what it has sent before.
+    pub(super) fn compose(&mut self, text: String, caret: Option<usize>, done: bool) {
+        if self.compose_in_frame(&text, caret, done) {
+            return;
+        }
+        self.sync_edit();
+        let Some(e) = &self.input.edit else { return };
+        let (node, selected, chosen) = (e.node, e.text.selection(), e.text.selected().to_owned());
+        if self.input.composing.is_none() {
+            if done {
+                // Nothing was seen of it before.
+                if !text.is_empty() {
+                    self.change_text("insertText", Some(&text), |t| t.insert(&text));
+                }
+                return;
+            }
+            self.input.composing = Some(selected);
+            self.fire(node, "compositionstart", EventData::Composition { data: chosen });
+        }
+        // Script may have moved the focus.
+        let Some(range) = self.input.composing.clone() else { return };
+        let mut now = range.clone();
+        self.change_text("insertCompositionText", Some(&text), |t| now = t.replace(range, &text, caret));
+        if self.input.composing.is_some() {
+            self.input.composing = Some(now);
+        }
+        if done {
+            self.end_composition(text);
+        }
+    }
+
+    fn end_composition(&mut self, data: String) {
+        if self.input.composing.take().is_some() {
+            if let Some(node) = self.input.edit.as_ref().map(|e| e.node) {
+                self.fire(node, "compositionend", EventData::Composition { data });
+            }
+        }
     }
 
     fn edit_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
@@ -1285,6 +1355,14 @@ impl PageSession<'_> {
         let count = |offset: usize| e.text.text()[..offset].chars().count();
         let sel = e.text.selection();
         let within = |x: f32| x.clamp(content.x - 1.0, content.right());
+        if let Some(range) = &self.input.composing {
+            let (from, to) = (count(range.start.min(e.text.text().len())), count(range.end.min(e.text.text().len())));
+            let mut marked = lines(&stops, from.min(stops.len() - 1), to.min(stops.len() - 1), within);
+            for r in &mut marked {
+                (r.y, r.height) = (r.y + r.height - 1.0, 1.0);
+            }
+            out.composed = marked;
+        }
         if sel.is_empty() {
             let s = stops[count(e.text.caret()).min(stops.len() - 1)];
             if s.top < content.bottom() {
@@ -1293,17 +1371,7 @@ impl PageSession<'_> {
             return out;
         }
         let (from, to) = (count(sel.start).min(stops.len() - 1), count(sel.end).min(stops.len() - 1));
-        let mut start = stops[from];
-        let mut last = start;
-        for s in &stops[from + 1..=to.max(from)] {
-            if (s.top - start.top).abs() > 1.0 {
-                out.selection.push(Rect::new(start.x, start.top, (within(last.x) - start.x).max(3.0), start.height));
-                start = *s;
-            }
-            last = *s;
-        }
-        let x = within(start.x);
-        out.selection.push(Rect::new(x, start.top, (within(last.x) - x).max(0.0), start.height));
+        out.selection = lines(&stops, from, to, within);
         out
     }
 
