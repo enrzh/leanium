@@ -383,7 +383,10 @@ pub(crate) fn load_images(
     let rules = styles.font_faces();
     let mut jobs: Vec<(Asset, Job)> = Vec::new();
     if opts.load_fonts {
-        jobs.extend(fonts::needed(doc, styles, &[doc.root()]).into_iter().filter_map(|rule| font_job(rules, rule, 0, opts)));
+        let origin = page.url().origin().ascii_serialization();
+        let here = |rule: &usize| context.as_ref().is_some_and(|c| fonts::is_here(c, &origin, &rules[*rule]));
+        let needed = fonts::needed(doc, styles, &[doc.root()]).into_iter().filter(|rule| !here(rule));
+        jobs.extend(needed.filter_map(|rule| font_job(rules, rule, 0, opts)));
     }
     let found = if opts.load_images { find(doc, styles, base, cx, &[doc.root()]) } else { Found::default() };
     let mut seen: HashSet<String> = images.by_url.keys().cloned().collect();

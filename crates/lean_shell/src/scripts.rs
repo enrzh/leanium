@@ -724,6 +724,18 @@ impl Driver {
         }
     }
 
+    /// Before script runs that may draw text on a canvas.
+    fn know_fonts(&self, source: Option<&str>) {
+        let used = {
+            let known = &mut self.services.borrow_mut().canvas_fonts;
+            known.used |= known.waits && source.is_some_and(|s| s.contains("getContext"));
+            known.waits && known.used
+        };
+        if used {
+            self.js.with_document(|doc| self.services.borrow_mut().know_fonts(&self.cx, doc));
+        }
+    }
+
     /// The same if script has looked into the document from elsewhere.
     fn prime_if_seen(&mut self) {
         if !self.hooks.is_empty() && self.js.has_context() {
@@ -1045,7 +1057,8 @@ impl Driver {
                         Ok((text, url)) => {
                             self.report.executed += 1;
                             self.prime();
-                            self.enter(|js| js.run_script(node, &text, &url));
+                            self.know_fonts(Some(&text));
+            self.enter(|js| js.run_script(node, &text, &url));
                             true
                         }
                         Err(_) => false,
@@ -1213,6 +1226,7 @@ impl Driver {
             Source::Module(script) => {
                 self.report.executed += 1;
                 self.prime();
+                self.know_fonts(None);
                 self.enter(|js| js.run_module(&script));
                 let lost = |r: &SubresourceRequest| self.lost_modules.contains(r.url.as_str());
                 (!self.scripts[i].request.as_ref().is_some_and(lost), None)
@@ -1226,6 +1240,7 @@ impl Driver {
             }
             self.report.executed += 1;
             self.let_write(self.scripts[i].when == When::InOrder);
+            self.know_fonts(Some(&text));
             self.enter(|js| js.run_script(node, &text, &url));
             self.let_write(false);
         }
@@ -1459,6 +1474,7 @@ impl Driver {
         }
         self.deliver();
         while self.receive(Duration::ZERO) {}
+        self.know_fonts(None);
         self.mind_workers(Some(self.opts.scripts.budget / 2));
         let mut state = IdleState::Idle;
         // The slice ends between tasks; a single task may take longer.

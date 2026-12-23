@@ -210,6 +210,34 @@ fn pictures_of_others_taint() {
     assert_eq!(page("i.crossOrigin = 'anonymous';").text(), "read,read,read,read");
 }
 
+/// `document.fonts` says at once that all is here, so what draws waits.
+#[test]
+fn text_waits_for_its_web_font() {
+    let Ok(impact) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let draw = "const g = c.getContext('2d'); g.fillStyle = 'black';
+        const width = (f) => { g.font = f; return Math.round(g.measureText('mmmm').width); };
+        const p = document.querySelector('p');
+        document.fonts.load('40px Web').then(() => {
+          p.textContent = [width('40px Web'), width('40px Impact'), width('40px Lost') === width('40px serif')];
+          g.font = '40px \"Web\", serif'; g.fillText('mmmm', 0, 40);
+        });";
+    let page = |style: &str| {
+        shot(
+            &format!("{style}<p style='font-family:Web'>x</p><canvas id=c width=200 height=60></canvas><script>{draw}</script>"),
+            vec![
+                ("/web.ttf", "Content-Type: font/ttf", impact.clone()),
+                ("/other.ttf", "Content-Type: font/ttf", impact.clone()),
+            ],
+        )
+    };
+    let s = page("<style>@font-face{font-family:Web;src:url(gone.ttf),url(web.ttf)}@font-face{font-family:Lost;src:url(gone.ttf)}@font-face{font-family:Other;src:url(other.ttf)}</style>");
+    let text = s.text();
+    let parts: Vec<&str> = text.split(',').collect();
+    assert!(parts[0] == parts[1] && parts[2] == "true", "{text}");
+    // Once for the canvas and the paragraph, and not what nobody uses.
+    assert_eq!((s.hits("/web.ttf"), s.hits("/other.ttf")), (1, 0));
+}
+
 #[test]
 fn a_live_canvas_reports_what_changed() {
     let html = format!(

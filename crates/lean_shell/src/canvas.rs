@@ -24,7 +24,7 @@ use lean_js as js;
 use lean_layout::{ResolvedImage, Size};
 use lean_net::Client;
 use lean_paint::{self as paint, CanvasResources, CanvasStore, DeviceRect, DisplayList, FontContext, ImageId, ImageStore};
-use lean_style::{FilterFunction, Url};
+use lean_style::{FilterFunction, FontFace, Url};
 
 use crate::images;
 use crate::options::{Budget, LoadOptions};
@@ -38,7 +38,7 @@ pub(crate) const HOOK: &str = include_str!("canvas.js");
 /// What `naturalWidth` says to [`HOOK`] if the picture is fetched.
 const FETCHED: u32 = u32::MAX;
 /// A script that draws a picture nobody has sent for yet waits this long.
-const DRAW_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const DRAW_WAIT: Duration = Duration::from_secs(3);
 /// Pictures that scripts of one page may load this way.
 const MAX_PICTURES: usize = 2000;
 /// Bytes of pixels that the canvases of a hidden page keep as they are; those
@@ -418,6 +418,48 @@ pub(crate) struct Loader {
     pub opts: LoadOptions,
 }
 
+/// The web fonts that canvases of a captured page use. A script waits for
+/// `document.fonts` before it draws, but that says at once that all is here.
+/// So what draws or measures text waits for its font.
+#[derive(Default)]
+pub(crate) struct CanvasFonts {
+    /// The page is only captured. One that a user sees must not wait.
+    pub waits: bool,
+    /// There is a canvas, or a script that will make one.
+    pub used: bool,
+    /// What the rules in `faces` were found in.
+    pub signature: u64,
+    pub faces: Vec<FontFace>,
+    /// Those that are here or have failed.
+    pub done: Vec<FontFace>,
+    /// The font that each canvas is set to.
+    set: HashMap<u32, js::CanvasFont>,
+}
+
+impl CanvasFonts {
+    /// The fonts and texts in some commands.
+    pub fn texts(&mut self, id: js::CanvasId, commands: &[js::CanvasCommand]) -> Vec<(js::CanvasFont, String)> {
+        if !commands.iter().any(|c| matches!(c, js::CanvasCommand::Font(_) | js::CanvasCommand::Text { .. })) {
+            return Vec::new();
+        }
+        let mut out: Vec<(js::CanvasFont, String)> = Vec::new();
+        for c in commands {
+            match c {
+                js::CanvasCommand::Font(f) => drop(self.set.insert(id.0, f.clone())),
+                js::CanvasCommand::Text { text, .. } => {
+                    let Some(font) = self.set.get(&id.0) else { continue };
+                    match out.last_mut().filter(|o| o.0 == *font) {
+                        Some(o) => o.1.push_str(text),
+                        None => out.push((font.clone(), text.to_string())),
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// The pictures of `<img>` elements that scripts may draw.
 #[derive(Default)]
 pub(crate) struct Pictures {
@@ -541,7 +583,7 @@ impl Pictures {
             _ => return None,
         }
         p.state = State::Failed;
-        let loader = self.loader.as_ref()?;
+        let loader = self.loader.as_ref().filter(|l| l.opts.load_images)?;
         let key = key(&p.url, p.cors.is_some());
         let image = match self.by_url.get(&key) {
             Some(image) => *image,

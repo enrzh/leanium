@@ -18,10 +18,10 @@ use lean_js::{
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
-use lean_paint::{FontContext, ImageStore, Point};
+use lean_paint::{unpack_font, FontContext, ImageStore, Point};
 use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap};
 
-use crate::canvas::{self, Canvases, Pictures, SharedCanvases};
+use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
@@ -29,9 +29,10 @@ use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::frames::{windows, Frames, Place};
+use crate::images::{body_of, font_job, Asset};
 use crate::incremental::Look;
 use crate::page::ResourceError;
-use crate::pool::Wake;
+use crate::pool::{fetch_one, Wake};
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
 use crate::shadow::{Scoped, Sheets};
@@ -208,6 +209,8 @@ pub(crate) struct Services {
     pub canvases: SharedCanvases,
     /// The pictures that they may draw.
     pub pictures: Pictures,
+    /// The fonts that they draw with.
+    pub canvas_fonts: CanvasFonts,
     /// The documents in this one.
     pub frames: Frames,
 }
@@ -273,6 +276,7 @@ impl Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             pictures: Pictures::default(),
+            canvas_fonts: CanvasFonts::default(),
             frames: Frames::default(),
             sheets: SheetSet::default(),
             signature: 0,
@@ -324,6 +328,50 @@ impl Services {
             sheets_from_cache(doc, cx, &self.css, &mut self.parsed, doc.scripting_enabled());
         self.signature = signature;
         true
+    }
+
+    /// Looks which web fonts there are if canvases may need them.
+    pub fn know_fonts(&mut self, cx: &StyleContext<'static>, doc: &Document) {
+        let signature = self.sign(doc);
+        if !self.canvas_fonts.used || self.canvas_fonts.signature == signature || too_deep(doc) {
+            return;
+        }
+        self.unpack_sheets();
+        let (sheets, _) = sheets_from_cache(doc, cx, &self.css, &mut self.parsed, doc.scripting_enabled());
+        self.canvas_fonts.signature = signature;
+        self.canvas_fonts.faces = sheets.font_faces(cx);
+    }
+
+    /// Fetches the web fonts that a canvas needs for a text, and waits.
+    fn fetch_fonts(&mut self, font: &CanvasFont, text: &str) {
+        let known = &self.canvas_fonts;
+        if known.faces.is_empty() {
+            return;
+        }
+        let Some(loader) = self.pictures.loader.as_ref().filter(|l| l.opts.load_fonts) else { return };
+        let faces: Vec<_> = crate::fonts::needed_by(&known.faces, font, text).into_iter().map(|i| known.faces[i].clone()).collect();
+        let origin = self.page.security.url().origin().ascii_serialization();
+        for face in faces {
+            if self.canvas_fonts.done.contains(&face) {
+                continue;
+            }
+            self.canvas_fonts.done.push(face.clone());
+            let rule = [face];
+            let mut from = 0;
+            while let Some((Asset::Font { source, url, .. }, mut job)) = font_job(&rule, 0, from, &loader.opts) {
+                job.timeout = job.timeout.min(DRAW_WAIT);
+                let fetched = fetch_one(&loader.client, &self.page.security, &job, &loader.budget).and_then(body_of);
+                if let Some(data) = fetched.ok().and_then(|b| unpack_font(b.bytes).ok()) {
+                    let fonts = self.fonts.get_or_insert_with(FontContext::new);
+                    if crate::fonts::register(fonts, &origin, &rule[0], &url, data) {
+                        // Text has other sizes now.
+                        self.boxes.layout = None;
+                        break;
+                    }
+                }
+                from = source + 1;
+            }
+        }
     }
 
     /// Brings the sheets of shadow trees up to date with the document after
@@ -798,11 +846,15 @@ impl JsHost for ShellHost {
     }
 
     fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
+        self.services.borrow_mut().canvas_fonts.used = true;
         self.canvases.borrow_mut().open(id, node, width, height)
     }
 
     fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
         let services = &mut *self.services.borrow_mut();
+        for (font, text) in services.canvas_fonts.texts(id, &commands) {
+            services.fetch_fonts(&font, &text);
+        }
         let (fonts, pictures) = (services.fonts.get_or_insert_with(FontContext::new), &services.pictures);
         self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.here(n).map(|i| i.id));
     }
@@ -829,6 +881,7 @@ impl JsHost for ShellHost {
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
         let services = &mut *self.services.borrow_mut();
+        services.fetch_fonts(font, text);
         Some(canvas::measure(services.fonts.get_or_insert_with(FontContext::new), text, font))
     }
 

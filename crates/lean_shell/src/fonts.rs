@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
+use lean_js::CanvasFont;
 use lean_paint::{FontContext, FontFaceStyle};
 use lean_style::{
     ComputedStyle, Content, ContentItem, Display, FontFace, FontFamily, FontSource, FontStyle, StyleMap,
@@ -198,18 +199,7 @@ pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec
     if faces.is_empty() {
         return Vec::new();
     }
-    let mut families: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, face) in faces.iter().enumerate() {
-        // `lean_paint` knows no widths; of a family that has several, only
-        // the normal one is used.
-        families.entry(face.family.trim().to_lowercase()).or_default().push(i);
-    }
-    for list in families.values_mut() {
-        let normal = |i: &usize| (faces[*i].stretch.0..=faces[*i].stretch.1).contains(&1.0);
-        if list.iter().any(normal) {
-            list.retain(normal);
-        }
-    }
+    let families = by_family(faces);
 
     let mut uses: Vec<Use> = Vec::new();
     // By style; `None` if it names no family that has rules.
@@ -267,28 +257,77 @@ pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec
     }
 
     let mut out = vec![false; faces.len()];
-    for mut u in uses {
-        for family in u.families.text.font_family.iter() {
-            let FontFamily::Named(name) = family else {
-                // The system has every character that is not private.
-                u.characters.keep_private();
-                continue;
-            };
-            let Some(list) = families.get(&name.trim().to_lowercase()) else { continue };
-            let best = list.iter().map(|i| rank(&faces[*i], u.weight, u.italic)).min();
-            let group = || list.iter().filter(|i| Some(rank(&faces[**i], u.weight, u.italic)) == best);
-            for &i in group() {
-                out[i] |= u.characters.intersects(&faces[i].unicode_range);
-            }
-            for &i in group() {
-                u.characters.remove(&faces[i].unicode_range);
-            }
-            if u.characters.is_empty() {
-                break;
-            }
-        }
+    for u in uses {
+        choose(faces, &families, &u.families.text.font_family, (u.weight, u.italic), u.characters, &mut out);
     }
     (0..faces.len()).filter(|i| out[*i]).collect()
+}
+
+/// The faces that a canvas needs for some text, as [`needed`].
+pub(crate) fn needed_by(faces: &[FontFace], font: &CanvasFont, text: &str) -> Vec<usize> {
+    let names: Vec<FontFamily> = font
+        .families
+        .split(',')
+        .map(|n| n.trim().trim_matches(['"', '\'']))
+        .map(|n| match n.to_ascii_lowercase().as_str() {
+            "serif" => FontFamily::Serif,
+            "sans-serif" | "system-ui" => FontFamily::SansSerif,
+            "monospace" => FontFamily::Monospace,
+            _ => FontFamily::Named(n.into()),
+        })
+        .collect();
+    let mut characters = Characters::default();
+    characters.add(text, TextTransform::None);
+    let mut out = vec![false; faces.len()];
+    choose(faces, &by_family(faces), &names, (font.weight, font.italic), characters, &mut out);
+    (0..faces.len()).filter(|i| out[*i]).collect()
+}
+
+/// The rules of each family by its name in small letters.
+fn by_family(faces: &[FontFace]) -> HashMap<String, Vec<usize>> {
+    let mut families: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, face) in faces.iter().enumerate() {
+        // `lean_paint` knows no widths; of a family that has several, only
+        // the normal one is used.
+        families.entry(face.family.trim().to_lowercase()).or_default().push(i);
+    }
+    for list in families.values_mut() {
+        let normal = |i: &usize| (faces[*i].stretch.0..=faces[*i].stretch.1).contains(&1.0);
+        if list.iter().any(normal) {
+            list.retain(normal);
+        }
+    }
+    families
+}
+
+/// Marks the faces that some text needs.
+fn choose(
+    faces: &[FontFace],
+    families: &HashMap<String, Vec<usize>>,
+    names: &[FontFamily],
+    (weight, italic): (u16, bool),
+    mut characters: Characters,
+    out: &mut [bool],
+) {
+    for family in names {
+        let FontFamily::Named(name) = family else {
+            // The system has every character that is not private.
+            characters.keep_private();
+            continue;
+        };
+        let Some(list) = families.get(&name.trim().to_lowercase()) else { continue };
+        let best = list.iter().map(|i| rank(&faces[*i], weight, italic)).min();
+        let group = || list.iter().filter(|i| Some(rank(&faces[**i], weight, italic)) == best);
+        for &i in group() {
+            out[i] |= characters.intersects(&faces[i].unicode_range);
+        }
+        for &i in group() {
+            characters.remove(&faces[i].unicode_range);
+        }
+        if characters.is_empty() {
+            break;
+        }
+    }
 }
 
 /// The first usable source from `from` on, and its position. `format()` rules
@@ -349,6 +388,9 @@ thread_local! {
 
 /// Registers the font of a rule, fetched for a page of `origin`.
 pub(crate) fn register(fonts: &FontContext, origin: &str, rule: &FontFace, url: &str, data: Vec<u8>) -> bool {
+    if has(fonts, origin, rule, url) {
+        return false;
+    }
     let face = descriptors(rule);
     let before = fonts.memory_usage().registered_font_bytes;
     if fonts.register_font_face(data, face.clone()).is_err() {
@@ -362,6 +404,18 @@ pub(crate) fn register(fonts: &FontContext, origin: &str, rule: &FontFace, url: 
         r.bytes = fonts.memory_usage().registered_font_bytes;
     });
     true
+}
+
+/// Whether the font of a rule is registered for a page of `origin`.
+fn has(fonts: &FontContext, origin: &str, rule: &FontFace, url: &str) -> bool {
+    let bytes = fonts.memory_usage().registered_font_bytes;
+    let face = descriptors(rule);
+    REGISTRY.with_borrow(|r| r.origin == origin && r.bytes == bytes && bytes > 0 && r.faces.iter().any(|k| k.url == url && k.face == face))
+}
+
+/// Whether one of the files that a rule names is registered.
+pub(crate) fn is_here(fonts: &FontContext, origin: &str, rule: &FontFace) -> bool {
+    rule.sources.iter().any(|s| matches!(s, FontSource::Url { url, .. } if has(fonts, origin, rule, url)))
 }
 
 /// Before a page is drawn with a context that another page has used: keeps the

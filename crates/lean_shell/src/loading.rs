@@ -361,7 +361,7 @@ impl Loading {
         let (feed, document) = Feed::new(scripting);
         services.borrow_mut().feed = Some(Box::new(feed));
         services.borrow_mut().pictures.loader =
-            opts.load_images.then(|| Loader { client: client.clone(), budget: budget.clone(), opts: (*opts).clone() });
+            (opts.load_images || opts.load_fonts).then(|| Loader { client: client.clone(), budget: budget.clone(), opts: (*opts).clone() });
         let wake = incoming.wake().clone();
         let loading = Loading {
             client: client.clone(),

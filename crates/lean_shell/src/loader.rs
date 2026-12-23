@@ -149,6 +149,7 @@ impl PageLoader {
             cx: &cx,
             services: &services,
         };
+        services.borrow_mut().canvas_fonts.waits = true;
         let (mut loading, mut document) = Loading::new(start, incoming, head.charset, false);
         let patience = Duration::from_millis(50);
         let engine = loop {
