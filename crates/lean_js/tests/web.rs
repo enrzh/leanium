@@ -467,3 +467,29 @@ fn microtasks_see_the_current_script() {
     .unwrap();
     check(&mut js, &[("seen + document.currentScript", "snull")]);
 }
+
+#[test]
+fn globals_made_on_first_use_look_like_the_others() {
+    let (mut js, _host) = page("<p>x");
+    check(
+        &mut js,
+        &[
+            (
+                "const d = Object.getOwnPropertyDescriptor(window, 'URL'); [typeof d.value, d.writable, d.enumerable, d.configurable].join()",
+                "function,true,false,true",
+            ),
+            (
+                "const n = Object.getOwnPropertyDescriptor(window, 'navigator'); [typeof n.value, n.enumerable].join()",
+                "object,true",
+            ),
+            ("'Blob' in window && Object.keys(window).includes('localStorage')", "true"),
+            // What the page puts there stays, and the engine keeps its own.
+            ("Headers = 5; Headers", "5"),
+            ("new Response('a', { headers: { b: 'c' } }).headers.get('b')", "c"),
+            ("delete window.Range; typeof Range + document.createRange().collapsed", "undefinedtrue"),
+            ("new File([], 'a') instanceof Blob && new Request('/x') instanceof Request", "true"),
+            ("localStorage === localStorage && screen === window.screen", "true"),
+            ("new WheelEvent('wheel', { deltaY: 3 }) instanceof MouseEvent", "true"),
+        ],
+    );
+}

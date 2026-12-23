@@ -2,15 +2,15 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of six parts that runtime.rs joins into one function:
+// This is the first of eight parts that runtime.rs joins into one function:
 // prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
 // tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
-// (messages, workers) and prelude_end.js. Classes that
-// few pages use sit behind `lazy`, so V8 only skims them at start.
+// (messages, workers), prelude_canvas.js and prelude_end.js. Classes that not every page uses sit
+// behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
   'use strict';
   const { apply, ownKeys } = Reflect;
-  const { defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
+  const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
   const {
     EventTarget, Node, Document, DocumentFragment, CharacterData, Text, Comment,
@@ -26,26 +26,25 @@
 
   const expose = (name, value) =>
     defineProperty(window, name, { value, writable: true, configurable: true, enumerable: false });
-  // Defines a global whose value is made on first use.
-  const lazy = (name, make) => {
-    let value;
-    const get = () => value ??= make();
-    globals[name] = get;
-    defineProperty(window, name, {
-      get() {
-        expose(name, get());
-        return value;
-      },
-      set(v) { expose(name, v); },
-      configurable: true,
-      enumerable: false,
-    });
+  // Values of globals that are made on first use, and how: name -> function of
+  // the name. Whatever the page does to the property of the window, `the` tells
+  // the real one.
+  const values = create(null);
+  const makers = create(null);
+  const the = (name) => values[name] ?? (values[name] = makers[name](name));
+  const lazy = (names, make, visible = false) => {
+    for (const name of names.split(' ')) {
+      makers[name] = make;
+      native.provide(name, visible);
+    }
   };
-  // Name -> function that returns the value, whatever the page did to the
-  // property of the window.
-  const globals = create(null);
+  // Several that are made together, by a function that returns them all. Most
+  // pages use few interfaces, and each function that exists costs memory.
+  const section = (names, make, visible) => lazy(names, (name) => assign(values, make())[name], visible);
+  // Whether something is an instance of a lazy interface, without making it.
+  const isA = (name, value) => values[name] !== undefined && value instanceof values[name];
   // Gives an object the prototype of a lazy interface.
-  const as = (name, object) => setPrototypeOf(object, globals[name]().prototype);
+  const as = (name, object) => setPrototypeOf(object, the(name).prototype);
   const define = (target, members) => {
     for (const key of ownKeys(members)) {
       const d = Object.getOwnPropertyDescriptor(members, key);
@@ -200,49 +199,62 @@
   });
   expose('Event', Event);
   expose('CustomEvent', CustomEvent);
-  lazy('UIEvent', () => eventClass('UIEvent', Event, { view: null, detail: 0, which: 0 }));
-  const modifiers = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
-  const mouse = {
-    ...modifiers, screenX: 0, screenY: 0, clientX: 0, clientY: 0, pageX: 0, pageY: 0, x: 0, y: 0,
-    offsetX: 0, offsetY: 0, movementX: 0, movementY: 0, button: 0, buttons: 0, relatedTarget: null,
+  // Name -> parent and fields.
+  let eventTable;
+  const makeEventTable = () => {
+    const modifiers = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+    const mouse = {
+      ...modifiers, screenX: 0, screenY: 0, clientX: 0, clientY: 0, pageX: 0, pageY: 0, x: 0, y: 0,
+      offsetX: 0, offsetY: 0, movementX: 0, movementY: 0, button: 0, buttons: 0, relatedTarget: null,
+    };
+    const key = {
+      ...modifiers, key: '', code: '', location: 0, repeat: false, isComposing: false, charCode: 0,
+      keyCode: 0,
+    };
+    const pointer = {
+      pointerId: 0, width: 1, height: 1, pressure: 0, tiltX: 0, tiltY: 0, pointerType: '',
+      isPrimary: false,
+    };
+    return {
+      UIEvent: ['Event', { view: null, detail: 0, which: 0 }],
+      MouseEvent: ['UIEvent', mouse],
+      PointerEvent: ['MouseEvent', pointer],
+      WheelEvent: ['MouseEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 }],
+      DragEvent: ['MouseEvent', { dataTransfer: null }],
+      KeyboardEvent: ['UIEvent', key],
+      FocusEvent: ['UIEvent', { relatedTarget: null }],
+      InputEvent: ['UIEvent', { data: null, inputType: '', isComposing: false }],
+      CompositionEvent: ['UIEvent', { data: '' }],
+      TouchEvent: ['UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
+      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
+      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
+      ClipboardEvent: ['Event', { clipboardData: null }],
+      ProgressEvent: ['Event', { lengthComputable: false, loaded: 0, total: 0 }],
+      MessageEvent: ['Event', { data: null, origin: '', lastEventId: '', source: null, ports: [] }],
+      ErrorEvent: ['Event', { message: '', filename: '', lineno: 0, colno: 0, error: null }],
+      PromiseRejectionEvent: ['Event', { promise: null, reason: undefined }],
+      PopStateEvent: ['Event', { state: null, hasUAVisualTransition: false }],
+      HashChangeEvent: ['Event', { oldURL: '', newURL: '' }],
+      PageTransitionEvent: ['Event', { persisted: false }],
+      StorageEvent: ['Event', { key: null, oldValue: null, newValue: null, url: '', storageArea: null }],
+      SubmitEvent: ['Event', { submitter: null }],
+      FormDataEvent: ['Event', { formData: null }],
+      ToggleEvent: ['Event', { oldState: '', newState: '' }],
+      CloseEvent: ['Event', { wasClean: false, code: 0, reason: '' }],
+      MediaQueryListEvent: ['Event', { media: '', matches: false }],
+      BeforeUnloadEvent: ['Event', {}],
+      SecurityPolicyViolationEvent: ['Event', { blockedURI: '', violatedDirective: '' }],
+    };
   };
-  const key = {
-    ...modifiers, key: '', code: '', location: 0, repeat: false, isComposing: false, charCode: 0,
-    keyCode: 0,
-  };
-  const pointer = {
-    pointerId: 0, width: 1, height: 1, pressure: 0, tiltX: 0, tiltY: 0, pointerType: '',
-    isPrimary: false,
-  };
-  for (const [name, parent, fields] of [
-    ['MouseEvent', 'UIEvent', mouse],
-    ['PointerEvent', 'MouseEvent', pointer],
-    ['WheelEvent', 'MouseEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 }],
-    ['DragEvent', 'MouseEvent', { dataTransfer: null }],
-    ['KeyboardEvent', 'UIEvent', key],
-    ['FocusEvent', 'UIEvent', { relatedTarget: null }],
-    ['InputEvent', 'UIEvent', { data: null, inputType: '', isComposing: false }],
-    ['CompositionEvent', 'UIEvent', { data: '' }],
-    ['TouchEvent', 'UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
-    ['AnimationEvent', 'Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
-    ['TransitionEvent', 'Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
-    ['ClipboardEvent', 'Event', { clipboardData: null }],
-    ['ProgressEvent', 'Event', { lengthComputable: false, loaded: 0, total: 0 }],
-    ['MessageEvent', 'Event', { data: null, origin: '', lastEventId: '', source: null, ports: [] }],
-    ['ErrorEvent', 'Event', { message: '', filename: '', lineno: 0, colno: 0, error: null }],
-    ['PromiseRejectionEvent', 'Event', { promise: null, reason: undefined }],
-    ['PopStateEvent', 'Event', { state: null, hasUAVisualTransition: false }],
-    ['HashChangeEvent', 'Event', { oldURL: '', newURL: '' }],
-    ['PageTransitionEvent', 'Event', { persisted: false }],
-    ['StorageEvent', 'Event', { key: null, oldValue: null, newValue: null, url: '', storageArea: null }],
-    ['SubmitEvent', 'Event', { submitter: null }],
-    ['FormDataEvent', 'Event', { formData: null }],
-    ['ToggleEvent', 'Event', { oldState: '', newState: '' }],
-    ['CloseEvent', 'Event', { wasClean: false, code: 0, reason: '' }],
-    ['MediaQueryListEvent', 'Event', { media: '', matches: false }],
-    ['BeforeUnloadEvent', 'Event', {}],
-    ['SecurityPolicyViolationEvent', 'Event', { blockedURI: '', violatedDirective: '' }],
-  ]) lazy(name, () => eventClass(name, parent === 'Event' ? Event : globals[parent](), fields));
+  values.Event = Event;
+  lazy('UIEvent MouseEvent PointerEvent WheelEvent DragEvent KeyboardEvent FocusEvent '
+    + 'InputEvent CompositionEvent TouchEvent AnimationEvent TransitionEvent ClipboardEvent '
+    + 'ProgressEvent MessageEvent ErrorEvent PromiseRejectionEvent PopStateEvent '
+    + 'HashChangeEvent PageTransitionEvent StorageEvent SubmitEvent FormDataEvent ToggleEvent '
+    + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent', (name) => {
+    const [parent, fields] = (eventTable ??= makeEventTable())[name];
+    return eventClass(name, the(parent), fields);
+  });
 
   // Listener lists, by target and type. Entries live exactly as long as their
   // target, and cycles between a node and its listeners stay collectable.
@@ -479,58 +491,59 @@
   defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
   defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'fullscreenchange']);
 
-  const signalKey = {};
-  class AbortSignal extends EventTarget {
-    #aborted = false; #reason;
-    get aborted() { return this.#aborted; }
-    get reason() { return this.#reason; }
-    throwIfAborted() { if (this.#aborted) throw this.#reason; }
-    constructor(key) {
-      super();
-      if (key !== signalKey) throw new TypeError('Illegal constructor');
-    }
-    static {
-      internals.signal = () => new AbortSignal(signalKey);
-      internals.abort = (s, reason) => {
-        if (s.#aborted) return;
-        s.#aborted = true;
-        s.#reason = reason === undefined
-          ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
-        dispatch(s, new Event('abort'), true);
-      };
-    }
-    static abort(reason) {
-      const s = internals.signal();
-      internals.abort(s, reason);
-      return s;
-    }
-    static timeout(ms) {
-      const s = internals.signal();
-      setTimeout(() => internals.abort(s, new DOMException('signal timed out', 'TimeoutError')), ms);
-      return s;
-    }
-    static any(signals) {
-      const s = internals.signal();
-      for (const other of signals) {
-        if (other.aborted) {
-          internals.abort(s, other.reason);
-          break;
-        }
-        other.addEventListener('abort', () => internals.abort(s, other.reason), { once: true });
+  section('AbortSignal AbortController', () => {
+    const signalKey = {};
+    class AbortSignal extends EventTarget {
+      #aborted = false; #reason;
+      get aborted() { return this.#aborted; }
+      get reason() { return this.#reason; }
+      throwIfAborted() { if (this.#aborted) throw this.#reason; }
+      constructor(key) {
+        super();
+        if (key !== signalKey) throw new TypeError('Illegal constructor');
       }
-      return s;
+      static {
+        internals.signal = () => new AbortSignal(signalKey);
+        internals.abort = (s, reason) => {
+          if (s.#aborted) return;
+          s.#aborted = true;
+          s.#reason = reason === undefined
+            ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
+          dispatch(s, new Event('abort'), true);
+        };
+      }
+      static abort(reason) {
+        const s = internals.signal();
+        internals.abort(s, reason);
+        return s;
+      }
+      static timeout(ms) {
+        const s = internals.signal();
+        setTimeout(() => internals.abort(s, new DOMException('signal timed out', 'TimeoutError')), ms);
+        return s;
+      }
+      static any(signals) {
+        const s = internals.signal();
+        for (const other of signals) {
+          if (other.aborted) {
+            internals.abort(s, other.reason);
+            break;
+          }
+          other.addEventListener('abort', () => internals.abort(s, other.reason), { once: true });
+        }
+        return s;
+      }
     }
-  }
-  class AbortController {
-    #signal = internals.signal();
-    get signal() { return this.#signal; }
-    abort(reason) { internals.abort(this.#signal, reason); }
-  }
-  tag(AbortSignal);
-  tag(AbortController);
-  defineHandlers([AbortSignal.prototype], ['abort']);
-  expose('AbortSignal', AbortSignal);
-  expose('AbortController', AbortController);
+    class AbortController {
+      #signal = internals.signal();
+      get signal() { return this.#signal; }
+      abort(reason) { internals.abort(this.#signal, reason); }
+    }
+    tag(AbortSignal);
+    tag(AbortController);
+    defineHandlers([AbortSignal.prototype], ['abort']);
+    return { AbortSignal, AbortController };
+  });
 
   // ----- additions to the node interfaces -----
 
@@ -545,6 +558,12 @@
   for (const target of [Node, Node.prototype]) {
     for (const name in kinds) defineProperty(target, name, { value: kinds[name], enumerable: true });
   }
+
+  // What the constructors of objects that only the engine makes want to see.
+  const only = {};
+  const guard = (key) => {
+    if (key !== only) throw new TypeError('Illegal constructor');
+  };
 
   const A = Array.prototype;
   define(NodeList.prototype, {
@@ -601,62 +620,60 @@
   };
   for (const cls of [CharacterData, Element, DocumentType]) define(cls.prototype, childNode);
 
-  const SPACE = /[\t\n\f\r ]/;
-  const token = (t) => {
-    t = `${t}`;
-    if (t === '') throw new DOMException('the token must not be empty', 'SyntaxError');
-    if (SPACE.test(t)) {
-      throw new DOMException('the token must not contain whitespace', 'InvalidCharacterError');
+  section('DOMTokenList', () => {
+    const SPACE = /[\t\n\f\r ]/;
+    const token = (t) => {
+      t = `${t}`;
+      if (t === '') throw new DOMException('the token must not be empty', 'SyntaxError');
+      if (SPACE.test(t)) {
+        throw new DOMException('the token must not contain whitespace', 'InvalidCharacterError');
+      }
+      return t;
+    };
+    class DOMTokenList {
+      #element;
+      constructor(key, element) { guard(key); this.#element = element; }
+      get value() { return this.#element.getAttribute('class') ?? ''; }
+      set value(v) { this.#element.setAttribute('class', v); }
+      supports() { return false; }
+      #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
+      get length() { return this.#tokens().length; }
+      item(i) { return this.#tokens()[i] ?? null; }
+      contains(t) { return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
+      add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
+      remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
+      toggle(t, force) {
+        t = token(t);
+        // 3 flips the token and tells which way it went.
+        if (force === undefined) return native.classToken(this.#element, t, 3);
+        const want = !!force;
+        if (native.classToken(this.#element, t, 0) !== want) native.classToken(this.#element, t, want ? 1 : 2);
+        return want;
+      }
+      replace(a, b) {
+        a = token(a);
+        b = token(b);
+        const tokens = this.#tokens();
+        const i = tokens.indexOf(a);
+        if (i < 0) return false;
+        tokens[i] = b;
+        this.value = [...new Set(tokens)].join(' ');
+        return true;
+      }
+      toString() { return this.value; }
+      forEach(f, self) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
+      [Symbol.iterator]() { return this.#tokens().values(); }
     }
-    return t;
-  };
-  const only = {};
-  const guard = (key) => {
-    if (key !== only) throw new TypeError('Illegal constructor');
-  };
-  class DOMTokenList {
-    #element;
-    constructor(key, element) { guard(key); this.#element = element; }
-    get value() { return this.#element.getAttribute('class') ?? ''; }
-    set value(v) { this.#element.setAttribute('class', v); }
-    supports() { return false; }
-    #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
-    get length() { return this.#tokens().length; }
-    item(i) { return this.#tokens()[i] ?? null; }
-    contains(t) { return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
-    add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
-    remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
-    toggle(t, force) {
-      t = token(t);
-      // 3 flips the token and tells which way it went.
-      if (force === undefined) return native.classToken(this.#element, t, 3);
-      const want = !!force;
-      if (native.classToken(this.#element, t, 0) !== want) native.classToken(this.#element, t, want ? 1 : 2);
-      return want;
-    }
-    replace(a, b) {
-      a = token(a);
-      b = token(b);
-      const tokens = this.#tokens();
-      const i = tokens.indexOf(a);
-      if (i < 0) return false;
-      tokens[i] = b;
-      this.value = [...new Set(tokens)].join(' ');
-      return true;
-    }
-    toString() { return this.value; }
-    forEach(f, self) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
-    [Symbol.iterator]() { return this.#tokens().values(); }
-  }
-  tag(DOMTokenList);
-  expose('DOMTokenList', DOMTokenList);
+    tag(DOMTokenList);
+    return { DOMTokenList };
+  });
   const tokenLists = new WeakMap();
 
   define(Element.prototype, {
     get classList() {
       let list = tokenLists.get(this);
       if (list === undefined) {
-        list = new DOMTokenList(only, this);
+        list = new (the('DOMTokenList'))(only, this);
         tokenLists.set(this, list);
       }
       return list;
@@ -713,93 +730,102 @@
     if (url !== null && url !== href && url.split('#')[0] === href.split('#')[0] && url.includes('#')) {
       const old = href;
       moveTo(url);
-      setTimeout(() => dispatch(window, new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url }), true), 0);
+      setTimeout(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true), 0);
       return;
     }
     native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
   };
-  class Location {
-    constructor(key) { guard(key); }
-    toString() { return href; }
-    assign(to) { navigate(to); }
-    replace(to) { navigate(to); }
-    reload() { navigate('(reload)'); }
-    get ancestorOrigins() { return []; }
-  }
-  for (const name of URL_PARTS) {
-    if (name === 'username' || name === 'password') continue;
-    defineProperty(Location.prototype, name, {
-      get: () => parts[name],
-      set(value) {
-        if (name === 'href') navigate(value);
-        else if (name !== 'origin') navigate(native.urlSet(href, name, `${value}`)?.[0] ?? '');
-      },
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  tag(Location);
-  expose('Location', Location);
-  const location = new Location(only);
-  const fixedLocation = { get: () => location, set(v) { navigate(v); }, enumerable: true, configurable: true };
+  section('Location', () => {
+    class Location {
+      constructor(key) { guard(key); }
+      toString() { return href; }
+      assign(to) { navigate(to); }
+      replace(to) { navigate(to); }
+      reload() { navigate('(reload)'); }
+      get ancestorOrigins() { return []; }
+    }
+    for (const name of URL_PARTS) {
+      if (name === 'username' || name === 'password') continue;
+      defineProperty(Location.prototype, name, {
+        get: () => parts[name],
+        set(value) {
+          if (name === 'href') navigate(value);
+          else if (name !== 'origin') navigate(native.urlSet(href, name, `${value}`)?.[0] ?? '');
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    tag(Location);
+    const location = new Location(only);
+    return { Location, location };
+  });
+  const fixedLocation = { get: () => values.location ?? (the('Location'), values.location), set(v) { navigate(v); }, enumerable: true, configurable: true };
   defineProperty(window, 'location', fixedLocation);
   defineProperty(document, 'location', fixedLocation);
 
-  // Only the entry of the page itself; nothing navigates.
-  class History {
-    #state = null; #length = 1;
-    constructor(key) { guard(key); }
-    get length() { return this.#length; }
-    get state() { return this.#state; }
-    scrollRestoration = 'auto';
-    #change(state, url) {
-      if (url !== undefined && url !== null) {
-        const to = native.resolve(`${url}`);
-        if (to === null || !moveTo(to)) {
-          throw new DOMException('the document cannot have this URL', 'SecurityError');
+  section('History', () => {
+    // Only the entry of the page itself; nothing navigates.
+    class History {
+      #state = null; #length = 1;
+      constructor(key) { guard(key); }
+      get length() { return this.#length; }
+      get state() { return this.#state; }
+      scrollRestoration = 'auto';
+      #change(state, url) {
+        if (url !== undefined && url !== null) {
+          const to = native.resolve(`${url}`);
+          if (to === null || !moveTo(to)) {
+            throw new DOMException('the document cannot have this URL', 'SecurityError');
+          }
         }
+        this.#state = state;
       }
-      this.#state = state;
+      pushState(state, title, url) { this.#change(state, url); this.#length++; }
+      replaceState(state, title, url) { this.#change(state, url); }
+      back() {}
+      forward() {}
+      go() {}
     }
-    pushState(state, title, url) { this.#change(state, url); this.#length++; }
-    replaceState(state, title, url) { this.#change(state, url); }
-    back() {}
-    forward() {}
-    go() {}
-  }
-  tag(History);
-  expose('History', History);
+    tag(History);
+    return { History };
+  });
 
-  class Navigator {
-    constructor(key) { guard(key); }
-    get userAgent() { return userAgent; }
-    get appVersion() { return userAgent.replace(/^Mozilla\//, ''); }
-    get appName() { return 'Netscape'; }
-    get appCodeName() { return 'Mozilla'; }
-    get product() { return 'Gecko'; }
-    get platform() { return ''; }
-    get vendor() { return ''; }
-    get language() { return language; }
-    get languages() { return Object.freeze([language]); }
-    get onLine() { return true; }
-    get cookieEnabled() { return true; }
-    get hardwareConcurrency() { return 1; }
-    get maxTouchPoints() { return 0; }
-    get webdriver() { return false; }
-    get productSub() { return '20030107'; }
-    get vendorSub() { return ''; }
-    get doNotTrack() { return null; }
-    get plugins() { return asList('PluginArray', []); }
-    get mimeTypes() { return asList('MimeTypeArray', []); }
-    get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
-    get pdfViewerEnabled() { return false; }
-    javaEnabled() { return false; }
-    get storage() { globals.StorageManager(); return globals.StorageManager.only; }
-    sendBeacon(url, data = null) { return internals.beacon(url, data); }
-    vibrate() { return false; }
-  }
-  tag(Navigator);
-  expose('Navigator', Navigator);
+  section('Navigator', () => {
+    class Navigator {
+      constructor(key) { guard(key); }
+      get userAgent() { return userAgent; }
+      get appVersion() { return userAgent.replace(/^Mozilla\//, ''); }
+      get appName() { return 'Netscape'; }
+      get appCodeName() { return 'Mozilla'; }
+      get product() { return 'Gecko'; }
+      get platform() { return ''; }
+      get vendor() { return ''; }
+      get language() { return language; }
+      get languages() { return Object.freeze([language]); }
+      get onLine() { return true; }
+      get cookieEnabled() { return true; }
+      get hardwareConcurrency() { return 1; }
+      get maxTouchPoints() { return 0; }
+      get webdriver() { return false; }
+      get productSub() { return '20030107'; }
+      get vendorSub() { return ''; }
+      get doNotTrack() { return null; }
+      get plugins() { return asList('PluginArray', []); }
+      get mimeTypes() { return asList('MimeTypeArray', []); }
+      get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
+      get pdfViewerEnabled() { return false; }
+      javaEnabled() { return false; }
+      get storage() { the('StorageManager'); return values.storageManager; }
+      sendBeacon(url, data = null) { return net().beacon(url, data); }
+      vibrate() { return false; }
+    }
+    tag(Navigator);
+    return { Navigator };
+  });
+
+  lazy('history', () => new (the('History'))(only), true);
+  lazy('navigator', () => new (the('Navigator'))(only), true);
 
   // With a clock of the host's, `Date` has to follow it. A proxy still looks
   // like a native function, and all objects keep their prototype.
@@ -815,169 +841,185 @@
     defineProperty(Real.prototype, 'constructor', { value: window.Date });
   };
   followClock();
-  let timeOrigin = Date.now();
-  // Times of the document since the origin. What has not happened is 0.
-  let navigated = null;
-  const timing = {};
-  for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
-    'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
-    'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
-    'loadEventStart', 'loadEventEnd']) timing[name] = timeOrigin;
-  const resetTiming = () => {
-    timeOrigin = Math.round(Date.now() - native.now());
-    for (const name in timing) timing[name] = /^(dom[CI]|load)/.test(name) ? 0 : timeOrigin;
-  };
+  let timeOrigin;
+  const resetTiming = () => { timeOrigin = Math.round(Date.now() - native.now()); };
+  resetTiming();
+  // What the host reports and when, until a page asks for it.
+  let journal = [];
   // Called for events of the document, and with what the host reports.
-  const recorded = (kind, element, name, initiatorType, nextHopProtocol, ...n) => {
+  const recorded = (kind, element, ...more) => {
     const now = native.now();
-    if (n.length === 0) {
-      if (timing[kind]) return;
-      timing[kind] = Math.round(timeOrigin + now);
-      if (navigated === null) return;
-      navigated[kind] = now;
-      if (kind === 'loadEventEnd') {
-        navigated.duration = now;
-        internals.measured?.(navigated);
-      }
-      return;
-    }
-    n = n.map((v) => Math.floor(v * 10) / 10);
-    const common = { name, entryType: kind, startTime: Math.max(0, n[0]), duration: 0 };
-    const toJSON = function toJSON() { return { ...this, toJSON: undefined }; };
-    let made;
-    if (kind === 'paint') made = as('PerformancePaintTiming', { ...common, toJSON });
-    else if (kind === 'largest-contentful-paint') {
-      const held = new WeakRef(element ?? {});
-      made = as('LargestContentfulPaint', {
-        ...common, name: '', url: name, id: element?.id ?? '', size: n[1],
-        renderTime: common.startTime, loadTime: name === '' ? 0 : common.startTime, toJSON,
-      });
-      // The entry does not keep the element.
-      defineProperty(made, 'element', { get: () => (held.deref()?.isConnected ? held.deref() : null), configurable: true });
-    } else {
-      const [start, end, requestStart, responseStart, responseStatus, transferSize, encodedBodySize, decodedBodySize] = n;
-      const early = requestStart && start;
-      const request = {
-        ...common, duration: Math.max(0, end - start), initiatorType, nextHopProtocol, workerStart: 0, redirectStart: 0,
-        redirectEnd: 0, fetchStart: start, domainLookupStart: early, domainLookupEnd: early, connectStart: early,
-        connectEnd: requestStart, secureConnectionStart: early, requestStart, responseStart, responseEnd: end,
-        transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: [],
-        renderBlockingStatus: 'non-blocking', toJSON,
-      };
-      if (kind === 'navigation') {
-        if (navigated !== null) return;
-        resetTiming();
-        for (const key in timing) if (request[key] > 0) timing[key] = Math.round(timeOrigin + request[key]);
-        timing.domLoading = timing.responseStart;
-        navigated = as('PerformanceNavigationTiming', {
-          ...request, initiatorType: 'navigation', duration: 0, unloadEventStart: 0, unloadEventEnd: 0,
-          domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0,
-          loadEventStart: 0, loadEventEnd: 0, type: 'navigate', redirectCount: 0, activationStart: 0,
-        });
-        addEntry(navigated);
+    // Nothing here keeps the element.
+    const held = element && new WeakRef(element);
+    if (journal === null) internals.record(now, kind, held, ...more);
+    else if (journal.length < 1000) journal.push([now, kind, held, ...more]);
+  };
+  section('Performance performance', () => {
+    // Times of the document since the origin. What has not happened is 0.
+    let navigated = null;
+    const timing = {};
+    for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
+      'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
+      'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
+      'loadEventStart', 'loadEventEnd']) timing[name] = 0;
+    const startTiming = () => {
+      for (const name in timing) timing[name] = /^(dom[CI]|load)/.test(name) ? 0 : timeOrigin;
+    };
+    startTiming();
+    internals.record = (now, kind, held, name, initiatorType, nextHopProtocol, ...n) => {
+      if (n.length === 0) {
+        if (timing[kind]) return;
+        timing[kind] = Math.round(timeOrigin + now);
+        if (navigated === null) return;
+        navigated[kind] = now;
+        if (kind === 'loadEventEnd') {
+          navigated.duration = now;
+          internals.measured?.(navigated);
+        }
         return;
       }
-      made = as('PerformanceResourceTiming', request);
-    }
-    addEntry(made);
-    internals.measured?.(made);
-  };
-  const entry = (name, entryType, startTime, duration, detail = null) =>
-    as(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
-      name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
-    });
-  let performance;
-  let addEntry;
-  class Performance extends EventTarget {
-    #marks = new Map(); #measures = [];
-    #loading = []; #resources = []; #room = 250;
-    constructor(key) { guard(key); super(); }
-    #add(e) {
-      if (e.entryType !== 'resource') {
-        if (this.#loading.length < 200) this.#loading.push(e);
-      } else if (this.#resources.length < this.#room) {
-        this.#resources.push(e);
-        if (this.#resources.length === this.#room) later(() => dispatch(this, new Event('resourcetimingbufferfull')));
+      n = n.map((v) => Math.floor(v * 10) / 10);
+      const common = { name, entryType: kind, startTime: Math.max(0, n[0]), duration: 0 };
+      const toJSON = function toJSON() { return { ...this, toJSON: undefined }; };
+      let made;
+      if (kind === 'paint') made = as('PerformancePaintTiming', { ...common, toJSON });
+      else if (kind === 'largest-contentful-paint') {
+        made = as('LargestContentfulPaint', {
+          ...common, name: '', url: name, id: held?.deref()?.id ?? '', size: n[1],
+          renderTime: common.startTime, loadTime: name === '' ? 0 : common.startTime, toJSON,
+        });
+        // The entry does not keep the element.
+        defineProperty(made, 'element', { get: () => (held?.deref()?.isConnected ? held.deref() : null), configurable: true });
+      } else {
+        const [start, end, requestStart, responseStart, responseStatus, transferSize, encodedBodySize, decodedBodySize] = n;
+        const early = requestStart && start;
+        const request = {
+          ...common, duration: Math.max(0, end - start), initiatorType, nextHopProtocol, workerStart: 0, redirectStart: 0,
+          redirectEnd: 0, fetchStart: start, domainLookupStart: early, domainLookupEnd: early, connectStart: early,
+          connectEnd: requestStart, secureConnectionStart: early, requestStart, responseStart, responseEnd: end,
+          transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: [],
+          renderBlockingStatus: 'non-blocking', toJSON,
+        };
+        if (kind === 'navigation') {
+          if (navigated !== null) return;
+          resetTiming();
+          startTiming();
+          for (const key in timing) if (request[key] > 0) timing[key] = Math.round(timeOrigin + request[key]);
+          timing.domLoading = timing.responseStart;
+          navigated = as('PerformanceNavigationTiming', {
+            ...request, initiatorType: 'navigation', duration: 0, unloadEventStart: 0, unloadEventEnd: 0,
+            domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0,
+            loadEventStart: 0, loadEventEnd: 0, type: 'navigate', redirectCount: 0, activationStart: 0,
+          });
+          addEntry(navigated);
+          return;
+        }
+        made = as('PerformanceResourceTiming', request);
       }
+      addEntry(made);
+      internals.measured?.(made);
+    };
+    const entry = (name, entryType, startTime, duration, detail = null) =>
+      as(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
+        name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
+      });
+    let performance;
+    let addEntry;
+    class Performance extends EventTarget {
+      #marks = new Map(); #measures = [];
+      #loading = []; #resources = []; #room = 250;
+      constructor(key) { guard(key); super(); }
+      #add(e) {
+        if (e.entryType !== 'resource') {
+          if (this.#loading.length < 200) this.#loading.push(e);
+        } else if (this.#resources.length < this.#room) {
+          this.#resources.push(e);
+          if (this.#resources.length === this.#room) later(() => dispatch(this, new Event('resourcetimingbufferfull')));
+        }
+      }
+      static { performance = new Performance(only); addEntry = (e) => performance.#add(e); }
+      now() { return native.now(); }
+      get timeOrigin() { return timeOrigin; }
+      get timing() { return timing; }
+      get navigation() { return { type: 0, redirectCount: 0 }; }
+      mark(name, options) {
+        const e = entry(name, 'mark', options?.startTime ?? native.now(), 0, options?.detail);
+        if (this.#marks.size < 10_000) this.#marks.set(e.name, e);
+        internals.measured?.(e);
+        return e;
+      }
+      measure(name, from, to) {
+        const time = (x) => (typeof x === 'number' ? x : this.#marks.get(x)?.startTime);
+        const options = typeof from === 'object' && from !== null;
+        const start = time(options ? from.start : from) ?? 0;
+        const end = time(options ? from.end : to) ?? native.now();
+        const e = entry(name, 'measure', start, end - start, options ? from.detail : null);
+        if (this.#measures.length < 10_000) this.#measures.push(e);
+        internals.measured?.(e);
+        return e;
+      }
+      clearMarks(name) { if (name === undefined) this.#marks.clear(); else this.#marks.delete(`${name}`); }
+      clearMeasures(name) { this.#measures = name === undefined ? [] : this.#measures.filter((e) => e.name !== `${name}`); }
+      clearResourceTimings() { this.#resources = []; }
+      setResourceTimingBufferSize(size) { this.#room = Math.min(size >>> 0, 10_000); }
+      getEntries() { return [...this.#loading, ...this.#resources, ...this.#marks.values(), ...this.#measures].sort((a, b) => a.startTime - b.startTime); }
+      getEntriesByName(name, type) {
+        return this.getEntries().filter((e) => e.name === `${name}` && (type === undefined || e.entryType === type));
+      }
+      getEntriesByType(type) { return this.getEntries().filter((e) => e.entryType === type); }
+      toJSON() { return { timeOrigin }; }
     }
-    static { performance = new Performance(only); addEntry = (e) => performance.#add(e); }
-    now() { return native.now(); }
-    get timeOrigin() { return timeOrigin; }
-    get timing() { return timing; }
-    get navigation() { return { type: 0, redirectCount: 0 }; }
-    mark(name, options) {
-      const e = entry(name, 'mark', options?.startTime ?? native.now(), 0, options?.detail);
-      if (this.#marks.size < 10_000) this.#marks.set(e.name, e);
-      internals.measured?.(e);
-      return e;
-    }
-    measure(name, from, to) {
-      const time = (x) => (typeof x === 'number' ? x : this.#marks.get(x)?.startTime);
-      const options = typeof from === 'object' && from !== null;
-      const start = time(options ? from.start : from) ?? 0;
-      const end = time(options ? from.end : to) ?? native.now();
-      const e = entry(name, 'measure', start, end - start, options ? from.detail : null);
-      if (this.#measures.length < 10_000) this.#measures.push(e);
-      internals.measured?.(e);
-      return e;
-    }
-    clearMarks(name) { if (name === undefined) this.#marks.clear(); else this.#marks.delete(`${name}`); }
-    clearMeasures(name) { this.#measures = name === undefined ? [] : this.#measures.filter((e) => e.name !== `${name}`); }
-    clearResourceTimings() { this.#resources = []; }
-    setResourceTimingBufferSize(size) { this.#room = Math.min(size >>> 0, 10_000); }
-    getEntries() { return [...this.#loading, ...this.#resources, ...this.#marks.values(), ...this.#measures].sort((a, b) => a.startTime - b.startTime); }
-    getEntriesByName(name, type) {
-      return this.getEntries().filter((e) => e.name === `${name}` && (type === undefined || e.entryType === type));
-    }
-    getEntriesByType(type) { return this.getEntries().filter((e) => e.entryType === type); }
-    toJSON() { return { timeOrigin }; }
-  }
-  tag(Performance);
-  expose('Performance', Performance);
+    tag(Performance);
+    const known = journal;
+    journal = null;
+    for (const event of known) internals.record(...event);
+    return { Performance, performance };
+  });
 
   // ----- storage -----
 
-  let storedBy;
-  class Storage {
-    #items = new Map();
-    #bytes = 0;
-    static { storedBy = (s) => s.#bytes; }
-    constructor(key) { guard(key); }
-    get length() { return this.#items.size; }
-    key(i) { return [...this.#items.keys()][i] ?? null; }
-    getItem(k) { return this.#items.get(`${k}`) ?? null; }
-    setItem(k, v) {
-      k = `${k}`;
-      v = `${v}`;
-      const old = this.#items.get(k);
-      const grown = this.#bytes + v.length + (old === undefined ? k.length : -old.length);
-      if (grown > 5_000_000) throw new DOMException('the quota has been exceeded', 'QuotaExceededError');
-      this.#bytes = grown;
-      this.#items.set(k, v);
+  const storageParts = () => {
+    let storedBy;
+    class Storage {
+      #items = new Map();
+      #bytes = 0;
+      static { storedBy = (s) => s.#bytes; }
+      constructor(key) { guard(key); }
+      get length() { return this.#items.size; }
+      key(i) { return [...this.#items.keys()][i] ?? null; }
+      getItem(k) { return this.#items.get(`${k}`) ?? null; }
+      setItem(k, v) {
+        k = `${k}`;
+        v = `${v}`;
+        const old = this.#items.get(k);
+        const grown = this.#bytes + v.length + (old === undefined ? k.length : -old.length);
+        if (grown > 5_000_000) throw new DOMException('the quota has been exceeded', 'QuotaExceededError');
+        this.#bytes = grown;
+        this.#items.set(k, v);
+      }
+      removeItem(k) {
+        k = `${k}`;
+        const old = this.#items.get(k);
+        if (old === undefined) return;
+        this.#bytes -= k.length + old.length;
+        this.#items.delete(k);
+      }
+      clear() { this.#items.clear(); this.#bytes = 0; }
     }
-    removeItem(k) {
-      k = `${k}`;
-      const old = this.#items.get(k);
-      if (old === undefined) return;
-      this.#bytes -= k.length + old.length;
-      this.#items.delete(k);
-    }
-    clear() { this.#items.clear(); this.#bytes = 0; }
-  }
-  tag(Storage);
-  lazy('StorageManager', () => {
+    tag(Storage);
+    const localStorage = new Storage(only);
+    const sessionStorage = new Storage(only);
     class StorageManager {
       constructor(key) { guard(key); }
       async estimate() {
-        const usage = [window.localStorage, window.sessionStorage].reduce((n, s) => n + storedBy(s) * 2, 0);
+        const usage = [localStorage, sessionStorage].reduce((n, s) => n + storedBy(s) * 2, 0);
         return { usage, quota: 20_000_000 };
       }
       async persist() { return false; }
       async persisted() { return false; }
     }
     tag(StorageManager);
-    globals.StorageManager.only = new StorageManager(only);
-    return StorageManager;
-  });
-  expose('Storage', Storage);
-
+    return { Storage, StorageManager, localStorage, sessionStorage, storageManager: new StorageManager(only) };
+  };
+  section('Storage StorageManager', storageParts);
+  section('localStorage sessionStorage', storageParts, true);

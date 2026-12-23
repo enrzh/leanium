@@ -371,3 +371,45 @@ fn long_tasks_do_not_pile_up_garbage() {
     check(&mut js, &[("e.textContent", "text 99999")]);
     assert!(js.take_mutations().overflowed);
 }
+
+#[test]
+fn setting_an_attribute_to_what_it_is() {
+    let (mut js, _host) = page("<p id=a title=x>");
+    check(
+        &mut js,
+        &[
+            ("const e = document.querySelector('p'); for (let i = 0; i < 9; i++) e.setAttribute('title', 'x'); e.title", "x"),
+            ("for (let i = 0; i < 9; i++) e.setAttribute('title', i % 2 ? 'y' : 'z'); e.title", "z"),
+            // Observers hear of it all the same.
+            (
+                "const o = new MutationObserver(() => {}); o.observe(e, { attributes: true, attributeOldValue: true });
+                 e.setAttribute('title', 'z'); e.setAttribute('title', 'z'); o.takeRecords().map((r) => r.oldValue).join()",
+                "z,z",
+            ),
+            ("o.disconnect(); e.setAttribute('title', '\\ufffd'); e.setAttribute('title', '\\ud800'); e.title.charCodeAt(0)", "65533"),
+            ("try { e.setAttribute('', '') } catch (x) { x.name }", "InvalidCharacterError"),
+        ],
+    );
+}
+
+#[test]
+fn selectors_with_ids() {
+    let (mut js, _host) =
+        page("<div id=a><p id=b class=c><i></i></p><p id=d></p></div><p id=d class=c></p>");
+    check(
+        &mut js,
+        &[
+            ("const q = (s, r = document) => [...r.querySelectorAll(s)].map((e) => e.localName + (e.id || '')).join(); q('#a p')", "pb,pd"),
+            ("q('#d')", "pd,pd"),
+            ("q('#a #d, #b i')", "i,pd"),
+            ("q('#zz p, #a > .c')", "pb"),
+            ("q('p', a)", "pb,pd"),
+            ("q('#a p', a)", "pb,pd"),
+            ("q('#a i', b)", "i"),
+            ("q('#d', b)", ""),
+            ("const f = a.cloneNode(true); q('#b i', f) + q('#a p', f)", "ipb,pd"),
+            ("const e = b; e.id = 'n'; q('#b') + q('#n i')", "i"),
+            ("e.id = 'b'; e.remove(); q('#b i') + q('#b, p')", "pd,pd"),
+        ],
+    );
+}

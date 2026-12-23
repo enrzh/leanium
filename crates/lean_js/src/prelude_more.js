@@ -3,22 +3,23 @@
 
   // Lists that native code or the parts before make as arrays: with one of
   // these prototypes they pass for what a browser returns.
-  const listClasses = {};
-  const listClass = (name) => (listClasses[name] ??= (() => {
+  const listClass = (name) => {
     const cls = illegal(name, Array);
     define(cls.prototype, { item(i) { return this[i] ?? null; } });
     // `map` and the like return plain arrays.
     defineProperty(cls, Symbol.species, { value: Array });
     return cls;
-  })());
-  for (const name of ['StyleSheetList', 'CSSRuleList', 'FileList', 'DOMRectList', 'TouchList', 'TextTrackList',
-    'TextTrackCueList', 'HTMLOptionsCollection', 'HTMLFormControlsCollection', 'RadioNodeList', 'DOMStringList',
-    'MediaList', 'PluginArray', 'MimeTypeArray']) lazy(name, () => listClass(name));
-  const asList = (name, array) => setPrototypeOf(array, listClass(name).prototype);
+  };
+  lazy('StyleSheetList CSSRuleList FileList DOMRectList TouchList TextTrackList TextTrackCueList '
+    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList MediaList PluginArray '
+    + 'MimeTypeArray SVGTransformList', listClass);
+  // For lists of nodes that no native code keeps.
+  makers.NodeList = listClass;
+  const asList = (name, array) => setPrototypeOf(array, the(name).prototype);
 
   // Interfaces of objects that only the engine makes. `what` is the parent, if
   // that is not Object.
-  globals.EventTarget = () => EventTarget;
+  values.EventTarget = EventTarget;
   for (const [names, parent] of [
     ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges MediaError Touch '
       + 'AbstractRange UserActivation PerformanceEntry '
@@ -32,7 +33,7 @@
       + 'CSSNamespaceRule CSSLayerStatementRule CSSPropertyRule', 'CSSRule'],
     ['CSSConditionRule CSSLayerBlockRule', 'CSSGroupingRule'],
     ['CSSMediaRule CSSSupportsRule CSSContainerRule', 'CSSConditionRule'],
-  ]) for (const name of names.split(' ')) lazy(name, () => illegal(name, globals[parent]?.()));
+  ]) lazy(names, (name) => illegal(name, parent && the(parent)));
 
   // The elements of SVG. What layout knows is their box.
   const lengths = (proto, list) => {
@@ -56,18 +57,17 @@
     const text = element.getAttribute(attribute) ?? '';
     let list = [];
     try {
-      list = [...text.matchAll(/\w+\s*\([^)]*\)/g)].map(([t]) => ({ matrix: new window.DOMMatrix(t), type: 1 }));
+      list = [...text.matchAll(/\w+\s*\([^)]*\)/g)].map(([t]) => ({ matrix: new (the('DOMMatrix'))(t), type: 1 }));
     } catch { /* What cannot be parsed counts as nothing. */ }
     asList('SVGTransformList', list);
     define(list, {
       get numberOfItems() { return list.length; },
       getItem: (i) => list[i],
       consolidate: () => (list.length === 0 ? null
-        : { type: 1, matrix: list.reduce((m, t) => m.multiply(t.matrix), new window.DOMMatrix()) }),
+        : { type: 1, matrix: list.reduce((m, t) => m.multiply(t.matrix), new (the('DOMMatrix'))()) }),
     });
     return { baseVal: list, animVal: list };
   };
-  lazy('SVGTransformList', () => listClass('SVGTransformList'));
   const box = 'x y width height';
   Object.assign(members, {
     SVGGraphicsElement(p) {
@@ -83,7 +83,7 @@
     SVGGeometryElement(p) {
       define(p, {
         getTotalLength() { return 0; },
-        getPointAtLength() { return new window.DOMPoint(); },
+        getPointAtLength() { return new (the('DOMPoint'))(); },
         isPointInFill() { return false; },
         isPointInStroke() { return false; },
       });
@@ -93,15 +93,15 @@
       define(p, {
         get viewBox() {
           const v = (this.getAttribute('viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
-          const rect = v.length === 4 && !v.some(Number.isNaN) ? new DOMRect(...v) : new DOMRect();
+          const rect = v.length === 4 && !v.some(Number.isNaN) ? newRect(...v) : newRect();
           return { baseVal: rect, animVal: rect };
         },
-        createSVGPoint() { return new window.DOMPoint(); },
-        createSVGRect() { return new DOMRect(); },
-        createSVGMatrix() { return new window.DOMMatrix(); },
+        createSVGPoint() { return new (the('DOMPoint'))(); },
+        createSVGRect() { return newRect(); },
+        createSVGMatrix() { return new (the('DOMMatrix'))(); },
         getElementById(id) { return this.querySelector(`#${CSS.escape(id)}`); },
         get currentScale() { return 1; },
-        get currentTranslate() { return new window.DOMPoint(); },
+        get currentTranslate() { return new (the('DOMPoint'))(); },
         getCurrentTime() { return 0; },
         setCurrentTime() {}, pauseAnimations() {}, unpauseAnimations() {}, forceRedraw() {},
         animationsPaused() { return false; },
@@ -111,7 +111,7 @@
     SVGAElement(p) {
       string(p, 'rel download hreflang type ping referrerPolicy');
       tokenProperty(p, 'relList', 'rel');
-      define(p, { get target() { return new SVGAnimatedString(only, this, 'target'); } });
+      define(p, { get target() { return new (the('SVGAnimatedString'))(only, this, 'target'); } });
     },
     SVGCircleElement(p) { lengths(p, 'cx cy r'); },
     SVGEllipseElement(p) { lengths(p, 'cx cy rx ry'); },
@@ -168,7 +168,7 @@
     return VTTCue;
   });
   const makeTrack = (kind, label, language, id = '') => {
-    const track = new (globals.TextTrack())(only);
+    const track = new (the('TextTrack'))(only);
     const cues = asList('TextTrackCueList', []);
     define(cues, { getCueById: (name) => cues.find((c) => c.id === `${name}`) ?? null });
     define(track, {
@@ -286,7 +286,7 @@
     setAttributeNodeNS(attr) { return this.setAttributeNode(attr); },
   });
   define(Document.prototype, {
-    createAttributeNS(ns, name) { return new Attr(only, null, `${name}`, ''); },
+    createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, ''); },
     queryCommandState() { return false; },
     queryCommandIndeterm() { return false; },
     queryCommandValue() { return ''; },
@@ -367,12 +367,12 @@
       const members = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
       delete members.constructor;
       delete members[Symbol.toStringTag];
-      return create(globals[name]().prototype, members);
+      return create(the(name).prototype, members);
     })();
     setPrototypeOf(doc, inertPrototypes[name]);
   };
   const { HTMLDocument } = window;
-  globals.HTMLDocument = () => HTMLDocument;
+  values.HTMLDocument = HTMLDocument;
   tag(HTMLDocument);
   for (const cls of [Node, Document, HTMLDocument, DocumentFragment, DocumentType, CharacterData, Text,
     Comment, Element, HTMLElement, SVGElement, ShadowRoot]) inheritStatics(cls.prototype);
@@ -557,4 +557,4 @@
   };
   let cryptoParts;
   const cryptography = () => cryptoParts ??= makeCrypto();
-  for (const name of ['CryptoKey', 'SubtleCrypto']) lazy(name, () => cryptography()[name]);
+  lazy('CryptoKey SubtleCrypto', (name) => cryptography()[name]);

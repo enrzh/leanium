@@ -273,6 +273,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
                 &hooks.layout,
                 &hooks.draw,
                 &hooks.timing,
+                &hooks.provide,
             ]
             .iter()
             .map(|h| match h {

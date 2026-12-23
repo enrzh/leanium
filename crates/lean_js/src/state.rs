@@ -206,6 +206,9 @@ pub(crate) struct Hooks {
     pub draw: Option<v8::Global<v8::Function>>,
     /// `(name)` or `(kind, element, texts and numbers)`, see `timing.rs`.
     pub timing: Option<v8::Global<v8::Function>>,
+    /// `(name)`: the value of a global that is made on first use, see
+    /// `html::provide`.
+    pub provide: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -238,6 +241,7 @@ impl Hooks {
             layout: function(15),
             draw: function(16),
             timing: function(17),
+            provide: function(18),
         }
     }
 }

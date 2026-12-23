@@ -17,15 +17,15 @@
     // Interfaces that can be cloned: what they consist of, and back.
     const portable = {
       __proto__: null,
-      Blob: [(b) => [internals.blobBytes(b), b.type], ([bytes, type]) => new Blob(only, { bytes, type })],
+      Blob: [(b) => [internals.blobBytes(b), b.type], ([bytes, type]) => new (the('Blob'))(only, { bytes, type })],
       File: [(b) => [internals.blobBytes(b), b.type, b.name, b.lastModified],
-        ([bytes, type, name, lastModified]) => new File(only, name, { bytes, type, lastModified })],
+        ([bytes, type, name, lastModified]) => new (the('File'))(only, name, { bytes, type, lastModified })],
       DOMException: [(e) => [e.message, e.name], (p) => new DOMException(...p)],
-      DOMRect: [(r) => [r.x, r.y, r.width, r.height], (p) => new DOMRect(...p)],
-      DOMRectReadOnly: [(r) => [r.x, r.y, r.width, r.height], (p) => new DOMRectReadOnly(...p)],
-      DOMPoint: [(r) => [r.x, r.y, r.z, r.w], (p) => new DOMPoint(...p)],
-      DOMPointReadOnly: [(r) => [r.x, r.y, r.z, r.w], (p) => new DOMPointReadOnly(...p)],
-      ImageData: [(i) => [i.data, i.width, i.height], (p) => new (globals.ImageData())(...p)],
+      DOMRect: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRect'))(...p)],
+      DOMRectReadOnly: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRectReadOnly'))(...p)],
+      DOMPoint: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPoint'))(...p)],
+      DOMPointReadOnly: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPointReadOnly'))(...p)],
+      ImageData: [(i) => [i.data, i.width, i.height], (p) => new (the('ImageData'))(...p)],
     };
     const interfaceOf = (v) => {
       for (let p = getPrototypeOf(v); p !== null && p !== objectPrototype; p = getPrototypeOf(p)) {
@@ -60,7 +60,7 @@
       };
       const special = (v, name) => {
         const entry = portable[name];
-        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
+        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob?.(v)) refuse(v);
         const made = entry[0](v);
         if (mode === OUT) {
           const c = keep(v, {});
@@ -199,7 +199,7 @@
     const remote = new Map();
     const fireMessage = (target, message, more) => {
       const ports = Object.freeze([...message.ports]);
-      dispatch(target, new (globals.MessageEvent())('message', { ...more, data: message.data, ports }), true);
+      dispatch(target, new (the('MessageEvent'))('message', { ...more, data: message.data, ports }), true);
     };
     const deliverNext = (pipe) => {
       if (pipe.started && pipe.queue.length !== 0) fireMessage(pipe.target, pipe.queue.shift());
@@ -369,7 +369,7 @@
             // As with connections, the object is there and reports that its
             // script cannot be loaded, so pages take the way they have for that.
             native.log(3, `no worker for ${to}: ${made}`);
-            later(() => dispatch(this, new (globals.ErrorEvent())('error', { cancelable: true, message: made }), true));
+            later(() => dispatch(this, new (the('ErrorEvent'))('error', { cancelable: true, message: made }), true));
             return;
           }
           this.#id = made[0];
@@ -406,7 +406,7 @@
           if (native.resolve(`${url}`) === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           super();
           native.log(3, `SharedWorker is not supported yet: ${url}`);
-          later(() => dispatch(this, new (globals.ErrorEvent())('error', { cancelable: true, message: 'workers are not supported' }), true));
+          later(() => dispatch(this, new (the('ErrorEvent'))('error', { cancelable: true, message: 'workers are not supported' }), true));
         }
         get port() { return this.#port; }
       }
@@ -433,7 +433,7 @@
           return;
         }
         case 1:
-          if (pipe) dispatch(pipe.target, new (globals.MessageEvent())('messageerror'), true);
+          if (pipe) dispatch(pipe.target, new (the('MessageEvent'))('messageerror'), true);
           return;
         case 2:
           remote.delete(id);
@@ -447,7 +447,7 @@
         case 4: {
           const worker = workers.get(id);
           const [message, filename, lineno, colno] = args;
-          return worker !== undefined && !dispatch(worker, new (globals.ErrorEvent())('error', { cancelable: true, message, filename, lineno, colno }), true);
+          return worker !== undefined && !dispatch(worker, new (the('ErrorEvent'))('error', { cancelable: true, message, filename, lineno, colno }), true);
         }
         default: {
           const worker = workers.get(id);
@@ -487,7 +487,7 @@
         expose(cls, f);
         return f.prototype;
       };
-      const pageNavigator = new Navigator(only);
+      const pageNavigator = the('navigator');
       const members = {};
       for (const key of ['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',
         'languages', 'onLine', 'hardwareConcurrency']) {
@@ -534,5 +534,5 @@
   };
   let workParts;
   const work = () => workParts ??= makeWork();
-  for (const name of ['structuredClone', 'MessagePort', 'MessageChannel']) lazy(name, () => work()[name]);
-  for (const name of ['BroadcastChannel', 'Worker', 'SharedWorker']) lazy(name, () => work()[`make${name}`]());
+  lazy('structuredClone MessagePort MessageChannel', (name) => work()[name]);
+  lazy('BroadcastChannel Worker SharedWorker', (name) => work()[`make${name}`]());

@@ -208,6 +208,20 @@ pub(crate) fn get_attribute(q: Quick) -> Answer {
     }
 }
 
+/// Setting the value that is there already.
+#[inline(always)]
+pub(crate) fn set_attribute(q: Quick) -> Answer {
+    let state = &*q.shared().state.try_borrow().ok()?;
+    // Not worth a look if the last value was a new one. A policy may have to
+    // refuse what is there.
+    if !state.strings.same_attribute || state.policy.on || state.hears_of_attributes() {
+        return None;
+    }
+    let old = attribute(q, state)??;
+    let same = state.strings.known_value(old)?;
+    (same.word(&q) == q.arg(1)?).then_some(())
+}
+
 #[inline(always)]
 pub(crate) fn has_attribute(q: Quick) -> Answer {
     let state = q.shared().state.try_borrow().ok()?;

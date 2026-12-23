@@ -68,6 +68,7 @@ pub(crate) fn to_text(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Opti
 
 const NAME_SLOTS: usize = 512;
 const VALUE_SLOTS: usize = 512;
+pub(crate) const VALID_NAMES: usize = 64;
 /// Longer attribute values are not worth keeping alive in the cache.
 const MAX_CACHED_VALUE: usize = 128;
 /// Bound for the tag name table; pages use a few dozen names.
@@ -174,6 +175,10 @@ pub(crate) struct StringCaches {
     absent: u16,
     /// Whether the last `textContent` that script set was there already.
     pub same_text: bool,
+    /// The same of `setAttribute`.
+    pub same_attribute: bool,
+    /// Some atoms that are valid names of attributes; the empty one is not.
+    pub valid_names: [Atom; VALID_NAMES],
 }
 
 #[inline(always)]
@@ -192,6 +197,8 @@ impl StringCaches {
             tags: Default::default(),
             absent: 0,
             same_text: false,
+            same_attribute: false,
+            valid_names: [Atom::EMPTY; VALID_NAMES],
         }
     }
 

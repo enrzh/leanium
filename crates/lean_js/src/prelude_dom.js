@@ -261,7 +261,7 @@
       const type = at === undefined ? 1
         : { import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, supports: 12 }[at] ?? 0;
       const kind = at === undefined ? 'Style' : ruleClasses[at.replace(/^-[a-z]+-/, '')] ?? '';
-      const r = create(globals[`CSS${kind}Rule`]().prototype);
+      const r = create(the(`CSS${kind}Rule`).prototype);
       define(r, { cssText: text, type, parentStyleSheet: sheet, parentRule: null });
       const inner = brace < 0 ? '' : text.slice(brace + 1, text.lastIndexOf('}'));
       if (type === 1 || type === 5) {
@@ -276,7 +276,7 @@
       return r;
     };
     // Rules of a <style> live in its text, so changes here reach the page.
-    class CSSStyleSheet extends globals.StyleSheet() {
+    class CSSStyleSheet extends the('StyleSheet') {
       #owner; #text = ''; #rules = null; #seen = null;
       disabled = false;
       constructor(key, owner) {
@@ -343,7 +343,7 @@
   const sheetOf = (element) => {
     if (!element.isConnected) return null;
     let sheet = sheets.get(element);
-    if (!sheet) sheets.set(element, (sheet = new window.CSSStyleSheet(only, element)));
+    if (!sheet) sheets.set(element, (sheet = new (the('CSSStyleSheet'))(only, element)));
     return sheet;
   };
   // Adopted sheets become <style> elements at the end of the head; that is how
@@ -411,49 +411,53 @@
 
   // ----- boxes -----
 
-  class DOMRectReadOnly {
-    constructor(x = 0, y = 0, width = 0, height = 0) {
-      this.x = x;
-      this.y = y;
-      this.width = width;
-      this.height = height;
+  section('DOMRectReadOnly DOMRect', () => {
+    class DOMRectReadOnly {
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+      }
+      get left() { return Math.min(this.x, this.x + this.width); }
+      get top() { return Math.min(this.y, this.y + this.height); }
+      get right() { return Math.max(this.x, this.x + this.width); }
+      get bottom() { return Math.max(this.y, this.y + this.height); }
+      toJSON() {
+        const { x, y, width, height, top, right, bottom, left } = this;
+        return { x, y, width, height, top, right, bottom, left };
+      }
+      static fromRect(r) { return new this(r?.x, r?.y, r?.width, r?.height); }
     }
-    get left() { return Math.min(this.x, this.x + this.width); }
-    get top() { return Math.min(this.y, this.y + this.height); }
-    get right() { return Math.max(this.x, this.x + this.width); }
-    get bottom() { return Math.max(this.y, this.y + this.height); }
-    toJSON() {
-      const { x, y, width, height, top, right, bottom, left } = this;
-      return { x, y, width, height, top, right, bottom, left };
-    }
-    static fromRect(r) { return new this(r?.x, r?.y, r?.width, r?.height); }
-  }
-  class DOMRect extends DOMRectReadOnly {}
-  tag(DOMRectReadOnly);
-  tag(DOMRect);
-  expose('DOMRectReadOnly', DOMRectReadOnly);
-  expose('DOMRect', DOMRect);
+    class DOMRect extends DOMRectReadOnly {}
+    tag(DOMRectReadOnly);
+    tag(DOMRect);
+    return { DOMRectReadOnly, DOMRect };
+  });
+  let Rect;
+  const newRect = (x, y, width, height) => new (Rect ??= the('DOMRect'))(x, y, width, height);
   const boxOf = (element) => {
     const r = native.rect(element);
-    return r === undefined ? new DOMRect() : new DOMRect(r[0], r[1], r[2], r[3]);
+    return r === undefined ? newRect() : newRect(r[0], r[1], r[2], r[3]);
   };
 
-  class DOMPointReadOnly {
-    constructor(x = 0, y = 0, z = 0, w = 1) {
-      this.x = x;
-      this.y = y;
-      this.z = z;
-      this.w = w;
+  section('DOMPointReadOnly DOMPoint', () => {
+    class DOMPointReadOnly {
+      constructor(x = 0, y = 0, z = 0, w = 1) {
+        this.x = x;
+        this.y = y;
+        this.z = z;
+        this.w = w;
+      }
+      matrixTransform(m) { return new (the('DOMMatrix'))(m).transformPoint(this); }
+      toJSON() { return { ...this }; }
+      static fromPoint(p) { return new this(p?.x, p?.y, p?.z, p?.w); }
     }
-    matrixTransform(m) { return new window.DOMMatrix(m).transformPoint(this); }
-    toJSON() { return { ...this }; }
-    static fromPoint(p) { return new this(p?.x, p?.y, p?.z, p?.w); }
-  }
-  class DOMPoint extends DOMPointReadOnly {}
-  for (const cls of [DOMPointReadOnly, DOMPoint]) {
-    tag(cls);
-    expose(cls.name, cls);
-  }
+    class DOMPoint extends DOMPointReadOnly {}
+    tag(DOMPointReadOnly);
+    tag(DOMPoint);
+    return { DOMPointReadOnly, DOMPoint };
+  });
 
   // Sixteen numbers in column order, as `matrix3d()` lists them.
   const makeMatrix = () => {
@@ -535,7 +539,7 @@
       }
       transformPoint({ x = 0, y = 0, z = 0, w = 1 } = {}) {
         const m = this.#m;
-        return new DOMPoint(...[0, 1, 2, 3].map((r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w));
+        return new (the('DOMPoint'))(...[0, 1, 2, 3].map((r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w));
       }
       toFloat64Array() { return new Float64Array(this.#m); }
       toFloat32Array() { return new Float32Array(this.#m); }
@@ -565,13 +569,10 @@
     tag(DOMMatrix);
     return DOMMatrix;
   };
-  for (const name of ['DOMMatrix', 'DOMMatrixReadOnly', 'WebKitCSSMatrix']) {
-    lazy(name, () => {
-      const matrix = makeMatrix();
-      for (const alias of ['DOMMatrix', 'DOMMatrixReadOnly', 'WebKitCSSMatrix']) expose(alias, matrix);
-      return matrix;
-    });
-  }
+  section('DOMMatrix DOMMatrixReadOnly WebKitCSSMatrix', () => {
+    const DOMMatrix = makeMatrix();
+    return { DOMMatrix, DOMMatrixReadOnly: DOMMatrix, WebKitCSSMatrix: DOMMatrix };
+  });
 
   const isViewport = (element) => element === document.documentElement
     || (element === document.body && document.compatMode === 'BackCompat');
@@ -606,58 +607,59 @@
 
   // ----- attributes as objects -----
 
-  class Attr {
-    #element; #name; #value;
-    constructor(key, element, name, value) {
-      guard(key);
-      this.#element = element;
-      this.#name = name;
-      this.#value = value;
-    }
-    get name() { return this.#name; }
-    get nodeName() { return this.#name; }
-    get localName() { return this.#name.slice(this.#name.indexOf(':') + 1); }
-    get prefix() { return this.#name.includes(':') ? this.#name.split(':')[0] : null; }
-    get namespaceURI() { return null; }
-    get nodeType() { return 2; }
-    get specified() { return true; }
-    get ownerElement() { return this.#element; }
-    get value() { return this.#element?.getAttribute(this.#name) ?? this.#value; }
-    set value(v) {
-      this.#value = `${v}`;
-      this.#element?.setAttribute(this.#name, v);
-    }
-    get nodeValue() { return this.value; }
-    set nodeValue(v) { this.value = v; }
-    get textContent() { return this.value; }
-    set textContent(v) { this.value = v; }
-    cloneNode() { return new Attr(only, null, this.#name, this.value); }
-  }
-  tag(Attr);
-  expose('Attr', Attr);
-  // A snapshot; it does not follow later changes.
-  class NamedNodeMap {
-    #element;
-    constructor(key, element) {
-      guard(key);
-      this.#element = element;
-      const names = element.getAttributeNames();
-      names.forEach((name, i) => { this[i] = new Attr(only, element, name, ''); });
-      defineProperty(this, 'length', { value: names.length });
-      for (const name of names) {
-        if (!(name in this)) defineProperty(this, name, { value: this.getNamedItem(name), configurable: true });
+  section('Attr NamedNodeMap', () => {
+    class Attr {
+      #element; #name; #value;
+      constructor(key, element, name, value) {
+        guard(key);
+        this.#element = element;
+        this.#name = name;
+        this.#value = value;
       }
+      get name() { return this.#name; }
+      get nodeName() { return this.#name; }
+      get localName() { return this.#name.slice(this.#name.indexOf(':') + 1); }
+      get prefix() { return this.#name.includes(':') ? this.#name.split(':')[0] : null; }
+      get namespaceURI() { return null; }
+      get nodeType() { return 2; }
+      get specified() { return true; }
+      get ownerElement() { return this.#element; }
+      get value() { return this.#element?.getAttribute(this.#name) ?? this.#value; }
+      set value(v) {
+        this.#value = `${v}`;
+        this.#element?.setAttribute(this.#name, v);
+      }
+      get nodeValue() { return this.value; }
+      set nodeValue(v) { this.value = v; }
+      get textContent() { return this.value; }
+      set textContent(v) { this.value = v; }
+      cloneNode() { return new Attr(only, null, this.#name, this.value); }
     }
-    item(i) { return this[i] ?? null; }
-    getNamedItem(name) { return this.#element.getAttributeNode(name); }
-    getNamedItemNS(ns, name) { return this.#element.getAttributeNode(name); }
-    setNamedItem(attr) { return this.#element.setAttributeNode(attr); }
-    setNamedItemNS(attr) { return this.#element.setAttributeNode(attr); }
-    removeNamedItem(name) { return this.#element.removeAttributeNode(this.getNamedItem(name)); }
-  }
-  define(NamedNodeMap.prototype, { [Symbol.iterator]: A.values });
-  tag(NamedNodeMap);
-  expose('NamedNodeMap', NamedNodeMap);
+    tag(Attr);
+    // A snapshot; it does not follow later changes.
+    class NamedNodeMap {
+      #element;
+      constructor(key, element) {
+        guard(key);
+        this.#element = element;
+        const names = element.getAttributeNames();
+        names.forEach((name, i) => { this[i] = new Attr(only, element, name, ''); });
+        defineProperty(this, 'length', { value: names.length });
+        for (const name of names) {
+          if (!(name in this)) defineProperty(this, name, { value: this.getNamedItem(name), configurable: true });
+        }
+      }
+      item(i) { return this[i] ?? null; }
+      getNamedItem(name) { return this.#element.getAttributeNode(name); }
+      getNamedItemNS(ns, name) { return this.#element.getAttributeNode(name); }
+      setNamedItem(attr) { return this.#element.setAttributeNode(attr); }
+      setNamedItemNS(attr) { return this.#element.setAttributeNode(attr); }
+      removeNamedItem(name) { return this.#element.removeAttributeNode(this.getNamedItem(name)); }
+    }
+    define(NamedNodeMap.prototype, { [Symbol.iterator]: A.values });
+    tag(NamedNodeMap);
+    return { Attr, NamedNodeMap };
+  });
 
   // ----- data-* -----
 
@@ -895,9 +897,9 @@
   define(Element.prototype, {
     get style() { return styleOf(this); },
     set style(v) { styleOf(this).cssText = v; },
-    get attributes() { return new NamedNodeMap(only, this); },
+    get attributes() { return new (the('NamedNodeMap'))(only, this); },
     getAttributeNode(name) {
-      return this.hasAttribute(name) ? new Attr(only, this, `${name}`, '') : null;
+      return this.hasAttribute(name) ? new (the('Attr'))(only, this, `${name}`, '') : null;
     },
     setAttributeNode(attr) {
       const old = this.getAttributeNode(attr.name);
@@ -922,7 +924,7 @@
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
       const r = native.rect(this);
-      return asList('DOMRectList', r === undefined ? [] : [new DOMRect(...r)]);
+      return asList('DOMRectList', r === undefined ? [] : [newRect(...r)]);
     },
     get clientWidth() { return clientBox(this, 6) ?? (isViewport(this) ? innerWidth : Math.round(boxOf(this).width)); },
     get clientHeight() { return clientBox(this, 7) ?? (isViewport(this) ? innerHeight : Math.round(boxOf(this).height)); },
@@ -998,7 +1000,7 @@
   const focusEvents = (target, names, relatedTarget) => {
     for (const name of names) {
       const bubbles = name.startsWith('focus') && name !== 'focus';
-      dispatch(target, new (globals.FocusEvent())(name, { bubbles, composed: true, relatedTarget }), true);
+      dispatch(target, new (the('FocusEvent'))(name, { bubbles, composed: true, relatedTarget }), true);
     }
   };
   const focusable = (e) => e.hasAttribute('tabindex') || e.isContentEditable
@@ -1035,23 +1037,25 @@
   };
   define(HTMLElement.prototype, focusMembers);
   define(SVGElement.prototype, focusMembers);
-  class SVGAnimatedString {
-    #element; #name;
-    constructor(key, element, name) {
-      guard(key);
-      this.#element = element;
-      this.#name = name;
+  section('SVGAnimatedString', () => {
+    class SVGAnimatedString {
+      #element; #name;
+      constructor(key, element, name) {
+        guard(key);
+        this.#element = element;
+        this.#name = name;
+      }
+      get baseVal() { return this.#element.getAttribute(this.#name) ?? ''; }
+      set baseVal(v) { this.#element.setAttribute(this.#name, v); }
+      get animVal() { return this.baseVal; }
     }
-    get baseVal() { return this.#element.getAttribute(this.#name) ?? ''; }
-    set baseVal(v) { this.#element.setAttribute(this.#name, v); }
-    get animVal() { return this.baseVal; }
-  }
-  tag(SVGAnimatedString);
-  expose('SVGAnimatedString', SVGAnimatedString);
+    tag(SVGAnimatedString);
+    return { SVGAnimatedString };
+  });
   define(SVGElement.prototype, {
-    get className() { return new SVGAnimatedString(only, this, 'class'); },
+    get className() { return new (the('SVGAnimatedString'))(only, this, 'class'); },
     get href() {
-      return new SVGAnimatedString(only, this, this.hasAttribute('href') ? 'href' : 'xlink:href');
+      return new (the('SVGAnimatedString'))(only, this, this.hasAttribute('href') ? 'href' : 'xlink:href');
     },
     get ownerSVGElement() { return this.parentElement?.closest('svg') ?? null; },
     get viewportElement() { return this.ownerSVGElement; },
@@ -1103,7 +1107,7 @@
       const old = this.checked;
       if (type === 'checkbox') this.checked = !old;
       if (type === 'radio') this.checked = true;
-      const event = new window.PointerEvent('click', { bubbles: true, cancelable: true, composed: true });
+      const event = new (the('PointerEvent'))('click', { bubbles: true, cancelable: true, composed: true });
       const kept = dispatch(this, event, false);
       if (type === 'checkbox' || type === 'radio') {
         if (!kept) this.checked = old;
@@ -1118,7 +1122,7 @@
       if (!definition || definition.disabled.has('internals') || internalsOf.has(this)) {
         throw new DOMException('the element cannot have internals, or has them already', 'NotSupportedError');
       }
-      return new ElementInternals(only, this);
+      return new (the('ElementInternals'))(only, this);
     },
   });
 
@@ -1129,62 +1133,64 @@
     const id = element.getAttribute('form');
     return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
   };
-  class ElementInternals {
-    #element; #value = null; #flags = {}; #message = '';
-    constructor(key, element) {
-      guard(key);
-      this.#element = element;
-      internalsOf.set(element, this);
+  section('ElementInternals', () => {
+    class ElementInternals {
+      #element; #value = null; #flags = {}; #message = '';
+      constructor(key, element) {
+        guard(key);
+        this.#element = element;
+        internalsOf.set(element, this);
+      }
+      static {
+        // What goes into a FormData.
+        internals.formValue = (i) => i.#value;
+      }
+      states = new Set();
+      #inForm() {
+        if (definitions.get(this.#element.localName)?.formAssociated) return this.#element;
+        throw new DOMException('the element is not form-associated', 'NotSupportedError');
+      }
+      get shadowRoot() { return native.shadowRoot(this.#element, true); }
+      get form() { return formOwner(this.#inForm()); }
+      get labels() {
+        const { id } = this.#inForm();
+        const root = this.#element.getRootNode();
+        const byId = id && root.querySelectorAll ? [...root.querySelectorAll(`label[for="${CSS.escape(id)}"]`)] : [];
+        const around = this.#element.closest('label');
+        return asList('NodeList', around && !byId.includes(around) ? [around, ...byId] : byId);
+      }
+      get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
+      get validity() {
+        this.#inForm();
+        const flags = this.#flags;
+        const state = {};
+        for (const name of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
+          'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError']) state[name] = !!flags[name];
+        state.valid = !Object.values(state).includes(true);
+        return as('ValidityState', state);
+      }
+      get validationMessage() { this.#inForm(); return this.#message; }
+      setFormValue(value) {
+        this.#inForm();
+        this.#value = value ?? null;
+      }
+      setValidity(flags = {}, message = '') {
+        this.#inForm();
+        const bad = Object.values(flags).some(Boolean);
+        if (bad && !message) throw new TypeError('a message is required for a flag that is set');
+        this.#flags = { ...flags };
+        this.#message = bad ? `${message}` : '';
+      }
+      checkValidity() {
+        if (this.validity.valid) return true;
+        dispatch(this.#element, new Event('invalid', { cancelable: true }), true);
+        return false;
+      }
+      reportValidity() { return this.checkValidity(); }
     }
-    static {
-      // What goes into a FormData.
-      internals.formValue = (i) => i.#value;
-    }
-    states = new Set();
-    #inForm() {
-      if (definitions.get(this.#element.localName)?.formAssociated) return this.#element;
-      throw new DOMException('the element is not form-associated', 'NotSupportedError');
-    }
-    get shadowRoot() { return native.shadowRoot(this.#element, true); }
-    get form() { return formOwner(this.#inForm()); }
-    get labels() {
-      const { id } = this.#inForm();
-      const root = this.#element.getRootNode();
-      const byId = id && root.querySelectorAll ? [...root.querySelectorAll(`label[for="${CSS.escape(id)}"]`)] : [];
-      const around = this.#element.closest('label');
-      return asList('NodeList', around && !byId.includes(around) ? [around, ...byId] : byId);
-    }
-    get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
-    get validity() {
-      this.#inForm();
-      const flags = this.#flags;
-      const state = {};
-      for (const name of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
-        'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError']) state[name] = !!flags[name];
-      state.valid = !Object.values(state).includes(true);
-      return as('ValidityState', state);
-    }
-    get validationMessage() { this.#inForm(); return this.#message; }
-    setFormValue(value) {
-      this.#inForm();
-      this.#value = value ?? null;
-    }
-    setValidity(flags = {}, message = '') {
-      this.#inForm();
-      const bad = Object.values(flags).some(Boolean);
-      if (bad && !message) throw new TypeError('a message is required for a flag that is set');
-      this.#flags = { ...flags };
-      this.#message = bad ? `${message}` : '';
-    }
-    checkValidity() {
-      if (this.validity.valid) return true;
-      dispatch(this.#element, new Event('invalid', { cancelable: true }), true);
-      return false;
-    }
-    reportValidity() { return this.checkValidity(); }
-  }
-  tag(ElementInternals);
-  expose('ElementInternals', ElementInternals);
+    tag(ElementInternals);
+    return { ElementInternals };
+  });
 
   define(Text.prototype, { get assignedSlot() { return native.assignedSlot(this); } });
   define(ShadowRoot.prototype, {
@@ -1260,300 +1266,303 @@
     if (typeof callback !== 'function') throw new TypeError("parameter 1 is not of type 'Function'");
     return callback;
   };
-  const mutationObservers = new Map();
-  let lastObserver = 0;
-  const mutationKinds = ['childList', 'attributes', 'characterData'];
-  class MutationRecord {
-    constructor(key, [kind, target, added, removed, previous, next, name, old]) {
-      guard(key);
-      this.type = mutationKinds[kind];
-      this.target = target;
-      this.addedNodes = added ?? [];
-      this.removedNodes = removed ?? [];
-      this.previousSibling = previous;
-      this.nextSibling = next;
-      this.attributeName = name;
-      this.attributeNamespace = null;
-      this.oldValue = old;
-    }
-  }
-  tag(MutationRecord);
-  expose('MutationRecord', MutationRecord);
-  const recordsOf = (id) => native.records(id).map((r) => {
-    const record = new MutationRecord(only, r);
-    for (const list of [record.addedNodes, record.removedNodes]) {
-      defineProperty(list, 'item', { value: (i) => list[i] ?? null });
-    }
-    return record;
-  });
-  class MutationObserver {
-    #id = ++lastObserver; #callback;
-    constructor(callback) { this.#callback = callbackArg(callback); }
-    observe(target, options = {}) {
-      if (!(target instanceof Node)) throw new TypeError("parameter 1 is not of type 'Node'");
-      const filter = options.attributeFilter;
-      const attributes = options.attributes ?? (filter !== undefined || options.attributeOldValue !== undefined);
-      const data = options.characterData ?? options.characterDataOldValue !== undefined;
-      if (!options.childList && !attributes && !data) {
-        throw new TypeError("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
-      }
-      const bits = (options.childList ? 1 : 0) | (attributes ? 2 : 0) | (data ? 4 : 0)
-        | (options.subtree ? 8 : 0) | (options.attributeOldValue ? 16 : 0)
-        | (options.characterDataOldValue ? 32 : 0);
-      native.observe(this.#id, target, bits, filter && [...filter].map(String));
-      mutationObservers.set(this.#id, { observer: this, callback: this.#callback });
-    }
-    disconnect() {
-      native.disconnect(this.#id);
-      mutationObservers.delete(this.#id);
-    }
-    takeRecords() { return recordsOf(this.#id); }
-  }
-  tag(MutationObserver);
-  expose('MutationObserver', MutationObserver);
-  expose('WebKitMutationObserver', MutationObserver);
-  const deliver = () => {
-    for (const id of native.waiting()) {
-      const entry = mutationObservers.get(id);
-      const records = recordsOf(id);
-      if (entry === undefined || records.length === 0) continue;
-      try {
-        apply(entry.callback, entry.observer, [records, entry.observer]);
-      } catch (e) {
-        native.report(e);
+  section('MutationRecord MutationObserver WebKitMutationObserver', () => {
+    const mutationObservers = new Map();
+    let lastObserver = 0;
+    const mutationKinds = ['childList', 'attributes', 'characterData'];
+    class MutationRecord {
+      constructor(key, [kind, target, added, removed, previous, next, name, old]) {
+        guard(key);
+        this.type = mutationKinds[kind];
+        this.target = target;
+        this.addedNodes = added ?? [];
+        this.removedNodes = removed ?? [];
+        this.previousSibling = previous;
+        this.nextSibling = next;
+        this.attributeName = name;
+        this.attributeNamespace = null;
+        this.oldValue = old;
       }
     }
-  };
-
-  // Observers of layout. Native code decides what is new and calls `onLayout`;
-  // it also knows which targets there are, so that none is kept from being
-  // collected. With a host that knows no layout, each is reported once, in a
-  // task of its own.
-  const watchers = new Map(); // id -> function that takes entries
-  let lastWatcher = 0;
-  let sweepWatchers = 64;
-  const onLayout = (id, list) => watchers.get(id)?.(list);
-  const watching = (id, receive) => {
-    if (watchers.has(id)) return;
-    if (watchers.size >= sweepWatchers) {
-      // All targets of some may have been freed.
-      for (const old of watchers.keys()) if (!native.watches(old)) watchers.delete(old);
-      sweepWatchers = Math.max(64, watchers.size * 2);
+    tag(MutationRecord);
+    const recordsOf = (id) => native.records(id).map((r) => {
+      const record = new MutationRecord(only, r);
+      for (const list of [record.addedNodes, record.removedNodes]) {
+        defineProperty(list, 'item', { value: (i) => list[i] ?? null });
+      }
+      return record;
+    });
+    class MutationObserver {
+      #id = ++lastObserver; #callback;
+      constructor(callback) { this.#callback = callbackArg(callback); }
+      observe(target, options = {}) {
+        if (!(target instanceof Node)) throw new TypeError("parameter 1 is not of type 'Node'");
+        const filter = options.attributeFilter;
+        const attributes = options.attributes ?? (filter !== undefined || options.attributeOldValue !== undefined);
+        const data = options.characterData ?? options.characterDataOldValue !== undefined;
+        if (!options.childList && !attributes && !data) {
+          throw new TypeError("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
+        }
+        const bits = (options.childList ? 1 : 0) | (attributes ? 2 : 0) | (data ? 4 : 0)
+          | (options.subtree ? 8 : 0) | (options.attributeOldValue ? 16 : 0)
+          | (options.characterDataOldValue ? 32 : 0);
+        native.observe(this.#id, target, bits, filter && [...filter].map(String));
+        mutationObservers.set(this.#id, { observer: this, callback: this.#callback });
+      }
+      disconnect() {
+        native.disconnect(this.#id);
+        mutationObservers.delete(this.#id);
+      }
+      takeRecords() { return recordsOf(this.#id); }
     }
-    watchers.set(id, receive);
-  };
-  const unwatch = (id, target) => {
-    native.unwatch(id, target);
-    if (!native.watches(id)) watchers.delete(id);
-  };
-  const reportOnce = (make, deliver) => {
-    const targets = new Set();
-    const seen = new WeakSet();
-    let waiting = [];
-    return {
-      add(target) {
-        targets.add(target);
-        if (seen.has(target)) return;
-        seen.add(target);
-        if (waiting.push(target) === 1) later(deliver);
-      },
-      remove(target) {
-        if (target) targets.delete(target);
-        else targets.clear();
-      },
-      take() {
-        const list = waiting.filter((t) => targets.has(t)).map(make);
-        waiting = [];
-        return list;
-      },
+    tag(MutationObserver);
+    internals.deliver = () => {
+      for (const id of native.waiting()) {
+        const entry = mutationObservers.get(id);
+        const records = recordsOf(id);
+        if (entry === undefined || records.length === 0) continue;
+        try {
+          apply(entry.callback, entry.observer, [records, entry.observer]);
+        } catch (e) {
+          native.report(e);
+        }
+      }
     };
-  };
-  const needElement = (target) => {
-    if (!(target instanceof Element)) throw new TypeError("parameter 1 is not of type 'Element'");
-  };
-  const parseMargin = (text) => {
-    const sides = `${text ?? '0px'}`.trim().split(/\s+/).map((side) => {
-      const m = side === '' ? [0, 0, 'px'] : /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(side);
-      if (m === null) throw new DOMException('a margin must be given in pixels or percent', 'SyntaxError');
-      return [Number(m[1]), m[2].toLowerCase()];
-    });
-    if (sides.length > 4) throw new DOMException('a margin has at most four sides', 'SyntaxError');
-    const [top, right = top, bottom = top, left = right] = sides;
-    return [top, right, bottom, left];
-  };
-  const showMargin = (sides) => sides.map((side) => side.join('')).join(' ');
-  class IntersectionObserverEntry {
-    constructor(key, target, time, isIntersecting, ratio, bounds, part, root) {
-      guard(key);
-      this.target = target;
-      this.time = time;
-      this.isIntersecting = isIntersecting;
-      this.isVisible = false;
-      this.intersectionRatio = ratio;
-      this.boundingClientRect = bounds;
-      this.intersectionRect = part;
-      this.rootBounds = root;
-    }
-  }
-  // Pages look for these on the prototype to see whether they are supported.
-  define(IntersectionObserverEntry.prototype, { isIntersecting: false, intersectionRatio: 0 });
-  tag(IntersectionObserverEntry);
-  expose('IntersectionObserverEntry', IntersectionObserverEntry);
-  class IntersectionObserver {
-    #id = ++lastWatcher; #callback; #root; #margin; #scrollMargin; #thresholds; #records = []; #once = null;
-    constructor(callback, options) {
-      this.#callback = callbackArg(callback);
-      const root = options?.root ?? null;
-      if (root !== null && !(root instanceof Element) && root !== document) {
-        throw new TypeError("'root' is neither an element nor the document");
+    return { MutationRecord, MutationObserver, WebKitMutationObserver: MutationObserver };
+  });
+
+  section('IntersectionObserverEntry IntersectionObserver ResizeObserver', () => {
+    // Observers of layout. Native code decides what is new and calls `onLayout`;
+    // it also knows which targets there are, so that none is kept from being
+    // collected. With a host that knows no layout, each is reported once, in a
+    // task of its own.
+    const watchers = new Map(); // id -> function that takes entries
+    const DOMRectReadOnly = the('DOMRectReadOnly');
+    let lastWatcher = 0;
+    let sweepWatchers = 64;
+    internals.onLayout = (id, list) => watchers.get(id)?.(list);
+    const watching = (id, receive) => {
+      if (watchers.has(id)) return;
+      if (watchers.size >= sweepWatchers) {
+        // All targets of some may have been freed.
+        for (const old of watchers.keys()) if (!native.watches(old)) watchers.delete(old);
+        sweepWatchers = Math.max(64, watchers.size * 2);
       }
-      this.#root = root;
-      this.#margin = parseMargin(options?.rootMargin);
-      this.#scrollMargin = parseMargin(options?.scrollMargin);
-      const thresholds = options?.threshold ?? 0;
-      const list = typeof thresholds === 'object' ? Array.from(thresholds, Number) : [Number(thresholds)];
-      if (!list.every(Number.isFinite)) throw new TypeError('a threshold is not a finite number');
-      if (!list.every((t) => t >= 0 && t <= 1)) throw new RangeError('a threshold must be between 0 and 1');
-      this.#thresholds = Object.freeze(list.length ? list.sort((a, b) => a - b) : [0]);
-    }
-    observe(target) {
-      needElement(target);
-      const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
-      if (native.watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
-        watching(this.#id, (list) => {
-          for (const [node, time, on, ratio, ...r] of list) {
-            const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
-              new DOMRectReadOnly(r[0], r[1], r[2], r[3]), new DOMRectReadOnly(r[4], r[5], r[6], r[7]),
-              new DOMRectReadOnly(r[8], r[9], r[10], r[11]));
-            if (this.#records.push(record) === 1) native.task(() => this.#deliver());
-          }
-        });
-        return;
-      }
-      this.#once ??= reportOnce((t) => {
-        const box = boxOf(t);
-        return new IntersectionObserverEntry(only, t, native.now(), true, 1, box, box,
-          new DOMRectReadOnly(0, 0, innerWidth, innerHeight));
-      }, () => this.#deliver());
-      this.#once.add(target);
-    }
-    #deliver() {
-      const records = this.takeRecords();
-      if (records.length) apply(this.#callback, this, [records, this]);
-    }
-    takeRecords() {
-      const records = this.#once?.take() ?? this.#records;
-      this.#records = [];
-      return records;
-    }
-    unobserve(target) {
-      needElement(target);
-      this.#once?.remove(target);
-      unwatch(this.#id, target);
-    }
-    disconnect() {
-      this.#once?.remove();
-      this.#records = [];
-      unwatch(this.#id);
-    }
-    get root() { return this.#root; }
-    get rootMargin() { return showMargin(this.#margin); }
-    get scrollMargin() { return showMargin(this.#scrollMargin); }
-    get thresholds() { return this.#thresholds; }
-    get delay() { return 0; }
-    get trackVisibility() { return false; }
-  }
-  tag(IntersectionObserver);
-  expose('IntersectionObserver', IntersectionObserver);
-  const resizeEntry = (target, [left, top, width, height], border, vertical) => {
-    const size = (w, h) => Object.freeze([as('ResizeObserverSize',
-      vertical ? { inlineSize: h, blockSize: w } : { inlineSize: w, blockSize: h })]);
-    return as('ResizeObserverEntry', {
-      target, contentRect: new DOMRectReadOnly(left, top, width, height),
-      borderBoxSize: Object.freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
-      contentBoxSize: size(width, height),
-      devicePixelContentBoxSize: size(Math.round(width * pixelRatio), Math.round(height * pixelRatio)),
-    });
-  };
-  const resizeBoxes = ['content-box', 'border-box', 'device-pixel-content-box'];
-  class ResizeObserver {
-    #id = ++lastWatcher; #callback; #once = null;
-    constructor(callback) { this.#callback = callbackArg(callback); }
-    observe(target, options) {
-      needElement(target);
-      const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
-      if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
-      if (native.watchSize(this.#id, target, box)) {
-        watching(this.#id, (list) => this.#deliver(list.map(([node, x, y, w, h, inline, block, vertical]) =>
-          resizeEntry(node, [x, y, w, h], [inline, block], vertical !== 0))));
-        return;
-      }
-      this.#once ??= reportOnce((t) => {
-        const { width, height } = boxOf(t);
-        return resizeEntry(t, [0, 0, width, height], [width, height], false);
-      }, () => this.#deliver(this.#once.take()));
-      this.#once.add(target);
-    }
-    #deliver(entries) {
-      if (entries.length) apply(this.#callback, this, [entries, this]);
-    }
-    unobserve(target) {
-      needElement(target);
-      this.#once?.remove(target);
-      unwatch(this.#id, target);
-    }
-    disconnect() {
-      this.#once?.remove();
-      unwatch(this.#id);
-    }
-  }
-  tag(ResizeObserver);
-  expose('ResizeObserver', ResizeObserver);
-  let entryTypes;
-  const supported = () => entryTypes ??= Object.freeze(native.reportsPerformance()
-    ? ['largest-contentful-paint', 'mark', 'measure', 'navigation', 'paint', 'resource'] : ['mark', 'measure']);
-  class PerformanceObserver {
-    #callback; #types = new Set(); #records = [];
-    constructor(callback) { this.#callback = callbackArg(callback); }
-    static #observers = new Set();
-    static #seen(entry) {
-      for (const o of PerformanceObserver.#observers) o.#take(entry);
-    }
-    #take(entry) {
-      if (this.#types.has(entry.entryType) && this.#records.push(entry) === 1) later(() => this.#deliver());
-    }
-    #deliver() {
-      const records = this.takeRecords().sort((a, b) => a.startTime - b.startTime);
-      if (records.length === 0) return;
-      const list = as('PerformanceObserverEntryList', {
-        getEntries: () => [...records],
-        getEntriesByName: (name, type) => records.filter((e) => e.name === name && (type === undefined || e.entryType === type)),
-        getEntriesByType: (type) => records.filter((e) => e.entryType === type),
+      watchers.set(id, receive);
+    };
+    const unwatch = (id, target) => {
+      native.unwatch(id, target);
+      if (!native.watches(id)) watchers.delete(id);
+    };
+    const reportOnce = (make, deliver) => {
+      const targets = new Set();
+      const seen = new WeakSet();
+      let waiting = [];
+      return {
+        add(target) {
+          targets.add(target);
+          if (seen.has(target)) return;
+          seen.add(target);
+          if (waiting.push(target) === 1) later(deliver);
+        },
+        remove(target) {
+          if (target) targets.delete(target);
+          else targets.clear();
+        },
+        take() {
+          const list = waiting.filter((t) => targets.has(t)).map(make);
+          waiting = [];
+          return list;
+        },
+      };
+    };
+    const needElement = (target) => {
+      if (!(target instanceof Element)) throw new TypeError("parameter 1 is not of type 'Element'");
+    };
+    const parseMargin = (text) => {
+      const sides = `${text ?? '0px'}`.trim().split(/\s+/).map((side) => {
+        const m = side === '' ? [0, 0, 'px'] : /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(side);
+        if (m === null) throw new DOMException('a margin must be given in pixels or percent', 'SyntaxError');
+        return [Number(m[1]), m[2].toLowerCase()];
       });
-      apply(this.#callback, this, [list, this]);
-    }
-    observe(options) {
-      const types = options?.entryTypes ?? (options?.type === undefined ? null : [options.type]);
-      if (types === null) throw new TypeError('either `entryTypes` or `type` is needed');
-      if (options.entryTypes) this.#types.clear();
-      for (const type of types) {
-        if (!PerformanceObserver.supportedEntryTypes.includes(type)) continue;
-        this.#types.add(type);
-        if (options.buffered) for (const entry of performance.getEntriesByType(type)) this.#take(entry);
+      if (sides.length > 4) throw new DOMException('a margin has at most four sides', 'SyntaxError');
+      const [top, right = top, bottom = top, left = right] = sides;
+      return [top, right, bottom, left];
+    };
+    const showMargin = (sides) => sides.map((side) => side.join('')).join(' ');
+    class IntersectionObserverEntry {
+      constructor(key, target, time, isIntersecting, ratio, bounds, part, root) {
+        guard(key);
+        this.target = target;
+        this.time = time;
+        this.isIntersecting = isIntersecting;
+        this.isVisible = false;
+        this.intersectionRatio = ratio;
+        this.boundingClientRect = bounds;
+        this.intersectionRect = part;
+        this.rootBounds = root;
       }
-      internals.measured = PerformanceObserver.#seen;
-      if (this.#types.size) PerformanceObserver.#observers.add(this);
     }
-    disconnect() {
-      PerformanceObserver.#observers.delete(this);
-      this.#types.clear();
-      this.#records = [];
+    // Pages look for these on the prototype to see whether they are supported.
+    define(IntersectionObserverEntry.prototype, { isIntersecting: false, intersectionRatio: 0 });
+    tag(IntersectionObserverEntry);
+    class IntersectionObserver {
+      #id = ++lastWatcher; #callback; #root; #margin; #scrollMargin; #thresholds; #records = []; #once = null;
+      constructor(callback, options) {
+        this.#callback = callbackArg(callback);
+        const root = options?.root ?? null;
+        if (root !== null && !(root instanceof Element) && root !== document) {
+          throw new TypeError("'root' is neither an element nor the document");
+        }
+        this.#root = root;
+        this.#margin = parseMargin(options?.rootMargin);
+        this.#scrollMargin = parseMargin(options?.scrollMargin);
+        const thresholds = options?.threshold ?? 0;
+        const list = typeof thresholds === 'object' ? Array.from(thresholds, Number) : [Number(thresholds)];
+        if (!list.every(Number.isFinite)) throw new TypeError('a threshold is not a finite number');
+        if (!list.every((t) => t >= 0 && t <= 1)) throw new RangeError('a threshold must be between 0 and 1');
+        this.#thresholds = Object.freeze(list.length ? list.sort((a, b) => a - b) : [0]);
+      }
+      observe(target) {
+        needElement(target);
+        const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
+        if (native.watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
+          watching(this.#id, (list) => {
+            for (const [node, time, on, ratio, ...r] of list) {
+              const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
+                new DOMRectReadOnly(r[0], r[1], r[2], r[3]), new DOMRectReadOnly(r[4], r[5], r[6], r[7]),
+                new DOMRectReadOnly(r[8], r[9], r[10], r[11]));
+              if (this.#records.push(record) === 1) native.task(() => this.#deliver());
+            }
+          });
+          return;
+        }
+        this.#once ??= reportOnce((t) => {
+          const box = boxOf(t);
+          return new IntersectionObserverEntry(only, t, native.now(), true, 1, box, box,
+            new DOMRectReadOnly(0, 0, innerWidth, innerHeight));
+        }, () => this.#deliver());
+        this.#once.add(target);
+      }
+      #deliver() {
+        const records = this.takeRecords();
+        if (records.length) apply(this.#callback, this, [records, this]);
+      }
+      takeRecords() {
+        const records = this.#once?.take() ?? this.#records;
+        this.#records = [];
+        return records;
+      }
+      unobserve(target) {
+        needElement(target);
+        this.#once?.remove(target);
+        unwatch(this.#id, target);
+      }
+      disconnect() {
+        this.#once?.remove();
+        this.#records = [];
+        unwatch(this.#id);
+      }
+      get root() { return this.#root; }
+      get rootMargin() { return showMargin(this.#margin); }
+      get scrollMargin() { return showMargin(this.#scrollMargin); }
+      get thresholds() { return this.#thresholds; }
+      get delay() { return 0; }
+      get trackVisibility() { return false; }
     }
-    takeRecords() { return this.#records.splice(0); }
-    static get supportedEntryTypes() { return supported(); }
-  }
-  tag(PerformanceObserver);
-  expose('PerformanceObserver', PerformanceObserver);
+    tag(IntersectionObserver);
+    const resizeEntry = (target, [left, top, width, height], border, vertical) => {
+      const size = (w, h) => Object.freeze([as('ResizeObserverSize',
+        vertical ? { inlineSize: h, blockSize: w } : { inlineSize: w, blockSize: h })]);
+      return as('ResizeObserverEntry', {
+        target, contentRect: new DOMRectReadOnly(left, top, width, height),
+        borderBoxSize: Object.freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
+        contentBoxSize: size(width, height),
+        devicePixelContentBoxSize: size(Math.round(width * pixelRatio), Math.round(height * pixelRatio)),
+      });
+    };
+    const resizeBoxes = ['content-box', 'border-box', 'device-pixel-content-box'];
+    class ResizeObserver {
+      #id = ++lastWatcher; #callback; #once = null;
+      constructor(callback) { this.#callback = callbackArg(callback); }
+      observe(target, options) {
+        needElement(target);
+        const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
+        if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
+        if (native.watchSize(this.#id, target, box)) {
+          watching(this.#id, (list) => this.#deliver(list.map(([node, x, y, w, h, inline, block, vertical]) =>
+            resizeEntry(node, [x, y, w, h], [inline, block], vertical !== 0))));
+          return;
+        }
+        this.#once ??= reportOnce((t) => {
+          const { width, height } = boxOf(t);
+          return resizeEntry(t, [0, 0, width, height], [width, height], false);
+        }, () => this.#deliver(this.#once.take()));
+        this.#once.add(target);
+      }
+      #deliver(entries) {
+        if (entries.length) apply(this.#callback, this, [entries, this]);
+      }
+      unobserve(target) {
+        needElement(target);
+        this.#once?.remove(target);
+        unwatch(this.#id, target);
+      }
+      disconnect() {
+        this.#once?.remove();
+        unwatch(this.#id);
+      }
+    }
+    tag(ResizeObserver);
+    return { IntersectionObserverEntry, IntersectionObserver, ResizeObserver };
+  });
+  section('PerformanceObserver', () => {
+    let entryTypes;
+    const supported = () => entryTypes ??= Object.freeze(native.reportsPerformance()
+      ? ['largest-contentful-paint', 'mark', 'measure', 'navigation', 'paint', 'resource'] : ['mark', 'measure']);
+    class PerformanceObserver {
+      #callback; #types = new Set(); #records = [];
+      constructor(callback) { this.#callback = callbackArg(callback); }
+      static #observers = new Set();
+      static #seen(entry) {
+        for (const o of PerformanceObserver.#observers) o.#take(entry);
+      }
+      #take(entry) {
+        if (this.#types.has(entry.entryType) && this.#records.push(entry) === 1) later(() => this.#deliver());
+      }
+      #deliver() {
+        const records = this.takeRecords().sort((a, b) => a.startTime - b.startTime);
+        if (records.length === 0) return;
+        const list = as('PerformanceObserverEntryList', {
+          getEntries: () => [...records],
+          getEntriesByName: (name, type) => records.filter((e) => e.name === name && (type === undefined || e.entryType === type)),
+          getEntriesByType: (type) => records.filter((e) => e.entryType === type),
+        });
+        apply(this.#callback, this, [list, this]);
+      }
+      observe(options) {
+        const types = options?.entryTypes ?? (options?.type === undefined ? null : [options.type]);
+        if (types === null) throw new TypeError('either `entryTypes` or `type` is needed');
+        if (options.entryTypes) this.#types.clear();
+        for (const type of types) {
+          if (!PerformanceObserver.supportedEntryTypes.includes(type)) continue;
+          this.#types.add(type);
+          if (options.buffered) for (const entry of the('performance').getEntriesByType(type)) this.#take(entry);
+        }
+        internals.measured = PerformanceObserver.#seen;
+        if (this.#types.size) PerformanceObserver.#observers.add(this);
+      }
+      disconnect() {
+        PerformanceObserver.#observers.delete(this);
+        this.#types.clear();
+        this.#records = [];
+      }
+      takeRecords() { return this.#records.splice(0); }
+      static get supportedEntryTypes() { return supported(); }
+    }
+    tag(PerformanceObserver);
+    return { PerformanceObserver };
+  });
 
   // ----- custom elements -----
 
@@ -1653,367 +1662,371 @@
       }
     }
   };
-  const validName = /^(?!(?:annotation-xml|color-profile|font-face(?:-(?:src|uri|format|name))?|missing-glyph)$)[a-z][^A-Z\s/>]*-[^A-Z\s/>]*$/;
-  class CustomElementRegistry {
-    constructor(key) { guard(key); }
-    define(name, constructor, options) {
-      name = `${name}`;
-      if (typeof constructor !== 'function') throw new TypeError("parameter 2 is not of type 'Function'");
-      if (!validName.test(name)) {
-        throw new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError');
+  section('CustomElementRegistry', () => {
+    const validName = /^(?!(?:annotation-xml|color-profile|font-face(?:-(?:src|uri|format|name))?|missing-glyph)$)[a-z][^A-Z\s/>]*-[^A-Z\s/>]*$/;
+    class CustomElementRegistry {
+      constructor(key) { guard(key); }
+      define(name, constructor, options) {
+        name = `${name}`;
+        if (typeof constructor !== 'function') throw new TypeError("parameter 2 is not of type 'Function'");
+        if (!validName.test(name)) {
+          throw new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError');
+        }
+        if (definitions.has(name) || byConstructor.has(constructor)) {
+          throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
+        }
+        if (options?.extends) {
+          native.log(3, `customized built-in elements are not supported: ${name}`);
+          return;
+        }
+        const { prototype } = constructor;
+        if (typeof prototype !== 'object' || prototype === null) throw new TypeError('the constructor has no prototype');
+        const callback = (key) => {
+          const f = prototype[`${key}Callback`];
+          if (f !== undefined && typeof f !== 'function') throw new TypeError(`${key}Callback is not a function`);
+          return f;
+        };
+        const definition = {
+          name, constructor, prototype,
+          connected: callback('connected'),
+          disconnected: callback('disconnected'),
+          adopted: callback('adopted'),
+          attributeChanged: callback('attributeChanged'),
+          observed: new Set(),
+          disabled: new Set([...constructor.disabledFeatures ?? []].map(String)),
+          formAssociated: constructor.formAssociated ? Object : undefined,
+        };
+        if (definition.attributeChanged) {
+          definition.observed = new Set([...constructor.observedAttributes ?? []].map(String));
+        }
+        if (definition.formAssociated) {
+          definition.formAssociated = callback('formAssociated') ?? Object;
+          definition.formDisabled = callback('formDisabled');
+          definition.formReset = callback('formReset');
+          formNames.push(name);
+        }
+        if (definitions.has(name)) throw new DOMException(`"${name}" was defined meanwhile`, 'NotSupportedError');
+        if (definitions.size === 0) {
+          define(Document.prototype, {
+            createElement(tagName, options) {
+              const definition = definitions.get(tagName) ?? definitions.get(`${tagName}`.toLowerCase());
+              if (definition === undefined) return apply(nativeCreate, this, [tagName, options]);
+              try {
+                return new definition.constructor();
+              } catch (e) {
+                native.report(e);
+                const element = apply(nativeCreate, this, [tagName]);
+                upgraded.set(element, null);
+                return element;
+              }
+            },
+          });
+        }
+        definitions.set(name, definition);
+        byConstructor.set(constructor, definition);
+        native.defineElement(name);
+        upgradeTree(document, name);
+        defined.get(name)?.resolve(constructor);
       }
-      if (definitions.has(name) || byConstructor.has(constructor)) {
-        throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
+      get(name) { return definitions.get(name)?.constructor; }
+      getName(constructor) { return byConstructor.get(constructor)?.name ?? null; }
+      upgrade(root) { upgradeTree(root); }
+      whenDefined(name) {
+        const definition = definitions.get(name);
+        if (definition) return Promise.resolve(definition.constructor);
+        if (!validName.test(name)) {
+          return Promise.reject(new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError'));
+        }
+        let d = defined.get(name);
+        if (d === undefined) defined.set(name, (d = Promise.withResolvers()));
+        return d.promise;
       }
-      if (options?.extends) {
-        native.log(3, `customized built-in elements are not supported: ${name}`);
-        return;
-      }
-      const { prototype } = constructor;
-      if (typeof prototype !== 'object' || prototype === null) throw new TypeError('the constructor has no prototype');
-      const callback = (key) => {
-        const f = prototype[`${key}Callback`];
-        if (f !== undefined && typeof f !== 'function') throw new TypeError(`${key}Callback is not a function`);
-        return f;
-      };
-      const definition = {
-        name, constructor, prototype,
-        connected: callback('connected'),
-        disconnected: callback('disconnected'),
-        adopted: callback('adopted'),
-        attributeChanged: callback('attributeChanged'),
-        observed: new Set(),
-        disabled: new Set([...constructor.disabledFeatures ?? []].map(String)),
-        formAssociated: constructor.formAssociated ? Object : undefined,
-      };
-      if (definition.attributeChanged) {
-        definition.observed = new Set([...constructor.observedAttributes ?? []].map(String));
-      }
-      if (definition.formAssociated) {
-        definition.formAssociated = callback('formAssociated') ?? Object;
-        definition.formDisabled = callback('formDisabled');
-        definition.formReset = callback('formReset');
-        formNames.push(name);
-      }
-      if (definitions.has(name)) throw new DOMException(`"${name}" was defined meanwhile`, 'NotSupportedError');
-      if (definitions.size === 0) {
-        define(Document.prototype, {
-          createElement(tagName, options) {
-            const definition = definitions.get(tagName) ?? definitions.get(`${tagName}`.toLowerCase());
-            if (definition === undefined) return apply(nativeCreate, this, [tagName, options]);
-            try {
-              return new definition.constructor();
-            } catch (e) {
-              native.report(e);
-              const element = apply(nativeCreate, this, [tagName]);
-              upgraded.set(element, null);
-              return element;
-            }
-          },
-        });
-      }
-      definitions.set(name, definition);
-      byConstructor.set(constructor, definition);
-      native.defineElement(name);
-      upgradeTree(document, name);
-      defined.get(name)?.resolve(constructor);
     }
-    get(name) { return definitions.get(name)?.constructor; }
-    getName(constructor) { return byConstructor.get(constructor)?.name ?? null; }
-    upgrade(root) { upgradeTree(root); }
-    whenDefined(name) {
-      const definition = definitions.get(name);
-      if (definition) return Promise.resolve(definition.constructor);
-      if (!validName.test(name)) {
-        return Promise.reject(new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError'));
-      }
-      let d = defined.get(name);
-      if (d === undefined) defined.set(name, (d = Promise.withResolvers()));
-      return d.promise;
-    }
-  }
-  tag(CustomElementRegistry);
-  expose('CustomElementRegistry', CustomElementRegistry);
+    tag(CustomElementRegistry);
+    return { CustomElementRegistry };
+  });
+  lazy('customElements', () => new (the('CustomElementRegistry'))(only), true);
 
   // ----- walking the tree -----
 
-  const NodeFilter = {
-    FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1,
-    SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64,
-    SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
-  };
-  expose('NodeFilter', NodeFilter);
-  const judge = (walker, node) => {
-    if (!((walker.whatToShow >>> (node.nodeType - 1)) & 1)) return 3;
-    const f = walker.filter;
-    if (!f) return 1;
-    return Number(typeof f === 'function' ? f(node) : f.acceptNode(node));
-  };
-  class TreeWalker {
-    #root;
-    constructor(key, root, whatToShow, filter) {
-      guard(key);
-      this.#root = root;
-      this.whatToShow = whatToShow;
-      this.filter = filter;
-      this.currentNode = root;
-    }
-    get root() { return this.#root; }
-    nextNode() {
-      let node = this.currentNode;
-      let result = 1;
-      for (;;) {
-        let next = result === 2 ? null : node.firstChild;
-        while (!next) {
-          if (node === this.#root) return null;
-          next = node.nextSibling;
-          if (!next) {
-            node = node.parentNode;
-            if (!node) return null;
-          }
-        }
-        node = next;
-        result = judge(this, node);
-        if (result === 1) return (this.currentNode = node);
+  section('NodeFilter TreeWalker NodeIterator', () => {
+    const NodeFilter = {
+      FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1,
+      SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64,
+      SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
+    };
+    const judge = (walker, node) => {
+      if (!((walker.whatToShow >>> (node.nodeType - 1)) & 1)) return 3;
+      const f = walker.filter;
+      if (!f) return 1;
+      return Number(typeof f === 'function' ? f(node) : f.acceptNode(node));
+    };
+    class TreeWalker {
+      #root;
+      constructor(key, root, whatToShow, filter) {
+        guard(key);
+        this.#root = root;
+        this.whatToShow = whatToShow;
+        this.filter = filter;
+        this.currentNode = root;
       }
-    }
-    previousNode() {
-      let node = this.currentNode;
-      while (node !== this.#root) {
-        let previous = node.previousSibling;
-        while (previous) {
-          node = previous;
-          const result = judge(this, node);
-          if (result !== 2 && node.lastChild) {
-            previous = node.lastChild;
-            continue;
+      get root() { return this.#root; }
+      nextNode() {
+        let node = this.currentNode;
+        let result = 1;
+        for (;;) {
+          let next = result === 2 ? null : node.firstChild;
+          while (!next) {
+            if (node === this.#root) return null;
+            next = node.nextSibling;
+            if (!next) {
+              node = node.parentNode;
+              if (!node) return null;
+            }
           }
+          node = next;
+          result = judge(this, node);
           if (result === 1) return (this.currentNode = node);
-          previous = node.previousSibling;
         }
-        node = node.parentNode;
-        if (!node) return null;
-        if (judge(this, node) === 1) return (this.currentNode = node);
       }
-      return null;
-    }
-    parentNode() {
-      let node = this.currentNode;
-      while (node && node !== this.#root) {
-        node = node.parentNode;
-        if (node && judge(this, node) === 1) return (this.currentNode = node);
-      }
-      return null;
-    }
-    #child(first, step) {
-      const visit = (node) => {
-        for (; node; node = node[step]) {
-          const result = judge(this, node);
-          if (result === 1) return node;
-          if (result === 3) {
-            const inner = visit(node[first]);
-            if (inner) return inner;
+      previousNode() {
+        let node = this.currentNode;
+        while (node !== this.#root) {
+          let previous = node.previousSibling;
+          while (previous) {
+            node = previous;
+            const result = judge(this, node);
+            if (result !== 2 && node.lastChild) {
+              previous = node.lastChild;
+              continue;
+            }
+            if (result === 1) return (this.currentNode = node);
+            previous = node.previousSibling;
           }
+          node = node.parentNode;
+          if (!node) return null;
+          if (judge(this, node) === 1) return (this.currentNode = node);
         }
         return null;
-      };
-      const node = visit(this.currentNode[first]);
-      if (node) this.currentNode = node;
-      return node;
-    }
-    firstChild() { return this.#child('firstChild', 'nextSibling'); }
-    lastChild() { return this.#child('lastChild', 'previousSibling'); }
-    #sibling(step) {
-      let node = this.currentNode;
-      if (node === this.#root) return null;
-      while ((node = node[step])) if (judge(this, node) === 1) return (this.currentNode = node);
-      return null;
-    }
-    nextSibling() { return this.#sibling('nextSibling'); }
-    previousSibling() { return this.#sibling('previousSibling'); }
-  }
-  tag(TreeWalker);
-  expose('TreeWalker', TreeWalker);
-  class NodeIterator {
-    #walker; #started = false;
-    constructor(key, root, whatToShow, filter) {
-      guard(key);
-      this.#walker = new TreeWalker(only, root, whatToShow, filter);
-    }
-    get root() { return this.#walker.root; }
-    get referenceNode() { return this.#walker.currentNode; }
-    nextNode() {
-      if (!this.#started) {
-        this.#started = true;
-        if (judge(this.#walker, this.root) === 1) return this.root;
       }
-      return this.#walker.nextNode();
+      parentNode() {
+        let node = this.currentNode;
+        while (node && node !== this.#root) {
+          node = node.parentNode;
+          if (node && judge(this, node) === 1) return (this.currentNode = node);
+        }
+        return null;
+      }
+      #child(first, step) {
+        const visit = (node) => {
+          for (; node; node = node[step]) {
+            const result = judge(this, node);
+            if (result === 1) return node;
+            if (result === 3) {
+              const inner = visit(node[first]);
+              if (inner) return inner;
+            }
+          }
+          return null;
+        };
+        const node = visit(this.currentNode[first]);
+        if (node) this.currentNode = node;
+        return node;
+      }
+      firstChild() { return this.#child('firstChild', 'nextSibling'); }
+      lastChild() { return this.#child('lastChild', 'previousSibling'); }
+      #sibling(step) {
+        let node = this.currentNode;
+        if (node === this.#root) return null;
+        while ((node = node[step])) if (judge(this, node) === 1) return (this.currentNode = node);
+        return null;
+      }
+      nextSibling() { return this.#sibling('nextSibling'); }
+      previousSibling() { return this.#sibling('previousSibling'); }
     }
-    previousNode() { return this.#walker.previousNode(); }
-    detach() {}
-  }
-  tag(NodeIterator);
-  expose('NodeIterator', NodeIterator);
+    tag(TreeWalker);
+    class NodeIterator {
+      #walker; #started = false;
+      constructor(key, root, whatToShow, filter) {
+        guard(key);
+        this.#walker = new TreeWalker(only, root, whatToShow, filter);
+      }
+      get root() { return this.#walker.root; }
+      get referenceNode() { return this.#walker.currentNode; }
+      nextNode() {
+        if (!this.#started) {
+          this.#started = true;
+          if (judge(this.#walker, this.root) === 1) return this.root;
+        }
+        return this.#walker.nextNode();
+      }
+      previousNode() { return this.#walker.previousNode(); }
+      detach() {}
+    }
+    tag(NodeIterator);
+    return { NodeFilter, TreeWalker, NodeIterator };
+  });
 
   // ----- ranges and selections -----
 
-  const lengthOf = (node) => (node instanceof CharacterData ? node.length : node.childNodes.length);
-  const indexOf = (node) => {
-    let i = 0;
-    while ((node = node.previousSibling)) i++;
-    return i;
-  };
-  // Boundary points are not adjusted when the tree changes under them.
-  class Range {
-    #start = [document, 0]; #end = [document, 0];
-    get startContainer() { return this.#start[0]; }
-    get startOffset() { return this.#start[1]; }
-    get endContainer() { return this.#end[0]; }
-    get endOffset() { return this.#end[1]; }
-    get collapsed() { return this.#start[0] === this.#end[0] && this.#start[1] === this.#end[1]; }
-    get commonAncestorContainer() {
-      let node = this.#start[0];
-      while (node && !node.contains(this.#end[0])) node = node.parentNode;
-      return node;
-    }
-    #fix() { if (Range.#compare(this.#start, this.#end) > 0) return true; return false; }
-    static #compare([a, i], [b, j]) {
-      if (a === b) return Math.sign(i - j);
-      const position = native.position(a, b);
-      if (position & 16) { // b is inside a
-        let child = b;
-        while (child.parentNode !== a) child = child.parentNode;
-        return indexOf(child) < i ? 1 : -1;
+  section('Range Selection', () => {
+    const lengthOf = (node) => (node instanceof CharacterData ? node.length : node.childNodes.length);
+    const indexOf = (node) => {
+      let i = 0;
+      while ((node = node.previousSibling)) i++;
+      return i;
+    };
+    // Boundary points are not adjusted when the tree changes under them.
+    class Range {
+      #start = [document, 0]; #end = [document, 0];
+      get startContainer() { return this.#start[0]; }
+      get startOffset() { return this.#start[1]; }
+      get endContainer() { return this.#end[0]; }
+      get endOffset() { return this.#end[1]; }
+      get collapsed() { return this.#start[0] === this.#end[0] && this.#start[1] === this.#end[1]; }
+      get commonAncestorContainer() {
+        let node = this.#start[0];
+        while (node && !node.contains(this.#end[0])) node = node.parentNode;
+        return node;
       }
-      if (position & 8) {
-        let child = a;
-        while (child.parentNode !== b) child = child.parentNode;
-        return indexOf(child) < j ? -1 : 1;
-      }
-      return position & 4 ? -1 : 1;
-    }
-    setStart(node, offset) { this.#start = [node, offset]; if (this.#fix()) this.#end = this.#start; }
-    setEnd(node, offset) { this.#end = [node, offset]; if (this.#fix()) this.#start = this.#end; }
-    setStartBefore(node) { this.setStart(node.parentNode, indexOf(node)); }
-    setStartAfter(node) { this.setStart(node.parentNode, indexOf(node) + 1); }
-    setEndBefore(node) { this.setEnd(node.parentNode, indexOf(node)); }
-    setEndAfter(node) { this.setEnd(node.parentNode, indexOf(node) + 1); }
-    selectNode(node) { this.setStartBefore(node); this.setEndAfter(node); }
-    selectNodeContents(node) { this.#start = [node, 0]; this.#end = [node, lengthOf(node)]; }
-    collapse(toStart = false) { if (toStart) this.#end = this.#start; else this.#start = this.#end; }
-    cloneRange() {
-      const r = new Range();
-      r.#start = this.#start;
-      r.#end = this.#end;
-      return r;
-    }
-    compareBoundaryPoints(how, other) {
-      return Range.#compare(how === 0 || how === 3 ? this.#start : this.#end,
-        how === 0 || how === 1 ? other.#start : other.#end);
-    }
-    #take(remove) {
-      const out = document.createDocumentFragment();
-      const [a, i] = this.#start;
-      const [b, j] = this.#end;
-      const visit = (node, into) => {
-        const from = [node, 0];
-        const to = [node, lengthOf(node)];
-        if (Range.#compare(to, this.#start) <= 0 && node !== a) return;
-        if (Range.#compare(from, this.#end) >= 0 && node !== b) return;
-        const whole = Range.#compare(from, this.#start) >= 0 && Range.#compare(to, this.#end) <= 0;
-        if (node instanceof CharacterData) {
-          const s = node === a ? i : 0;
-          const e = node === b ? j : node.length;
-          const copy = node.cloneNode();
-          copy.data = node.data.slice(s, e);
-          into.appendChild(copy);
-          if (remove) if (whole && node !== a && node !== b) node.remove(); else node.deleteData(s, e - s);
-        } else if (whole && node !== a && node !== b) into.appendChild(remove ? node : node.cloneNode(true));
-        else {
-          const copy = node.cloneNode(false);
-          into.appendChild(copy);
-          for (const child of [...node.childNodes]) visit(child, copy);
+      #fix() { if (Range.#compare(this.#start, this.#end) > 0) return true; return false; }
+      static #compare([a, i], [b, j]) {
+        if (a === b) return Math.sign(i - j);
+        const position = native.position(a, b);
+        if (position & 16) { // b is inside a
+          let child = b;
+          while (child.parentNode !== a) child = child.parentNode;
+          return indexOf(child) < i ? 1 : -1;
         }
-      };
-      const root = this.commonAncestorContainer;
-      if (root instanceof CharacterData) visit(root, out);
-      else {
-        const list = [...root.childNodes];
-        list.forEach((child, k) => {
-          if ((root === a && k < i) || (root === b && k >= j)) return;
-          visit(child, out);
-        });
+        if (position & 8) {
+          let child = a;
+          while (child.parentNode !== b) child = child.parentNode;
+          return indexOf(child) < j ? -1 : 1;
+        }
+        return position & 4 ? -1 : 1;
       }
-      if (remove) this.collapse(true);
-      return out;
+      setStart(node, offset) { this.#start = [node, offset]; if (this.#fix()) this.#end = this.#start; }
+      setEnd(node, offset) { this.#end = [node, offset]; if (this.#fix()) this.#start = this.#end; }
+      setStartBefore(node) { this.setStart(node.parentNode, indexOf(node)); }
+      setStartAfter(node) { this.setStart(node.parentNode, indexOf(node) + 1); }
+      setEndBefore(node) { this.setEnd(node.parentNode, indexOf(node)); }
+      setEndAfter(node) { this.setEnd(node.parentNode, indexOf(node) + 1); }
+      selectNode(node) { this.setStartBefore(node); this.setEndAfter(node); }
+      selectNodeContents(node) { this.#start = [node, 0]; this.#end = [node, lengthOf(node)]; }
+      collapse(toStart = false) { if (toStart) this.#end = this.#start; else this.#start = this.#end; }
+      cloneRange() {
+        const r = new Range();
+        r.#start = this.#start;
+        r.#end = this.#end;
+        return r;
+      }
+      compareBoundaryPoints(how, other) {
+        return Range.#compare(how === 0 || how === 3 ? this.#start : this.#end,
+          how === 0 || how === 1 ? other.#start : other.#end);
+      }
+      #take(remove) {
+        const out = document.createDocumentFragment();
+        const [a, i] = this.#start;
+        const [b, j] = this.#end;
+        const visit = (node, into) => {
+          const from = [node, 0];
+          const to = [node, lengthOf(node)];
+          if (Range.#compare(to, this.#start) <= 0 && node !== a) return;
+          if (Range.#compare(from, this.#end) >= 0 && node !== b) return;
+          const whole = Range.#compare(from, this.#start) >= 0 && Range.#compare(to, this.#end) <= 0;
+          if (node instanceof CharacterData) {
+            const s = node === a ? i : 0;
+            const e = node === b ? j : node.length;
+            const copy = node.cloneNode();
+            copy.data = node.data.slice(s, e);
+            into.appendChild(copy);
+            if (remove) if (whole && node !== a && node !== b) node.remove(); else node.deleteData(s, e - s);
+          } else if (whole && node !== a && node !== b) into.appendChild(remove ? node : node.cloneNode(true));
+          else {
+            const copy = node.cloneNode(false);
+            into.appendChild(copy);
+            for (const child of [...node.childNodes]) visit(child, copy);
+          }
+        };
+        const root = this.commonAncestorContainer;
+        if (root instanceof CharacterData) visit(root, out);
+        else {
+          const list = [...root.childNodes];
+          list.forEach((child, k) => {
+            if ((root === a && k < i) || (root === b && k >= j)) return;
+            visit(child, out);
+          });
+        }
+        if (remove) this.collapse(true);
+        return out;
+      }
+      cloneContents() { return this.#take(false); }
+      extractContents() { return this.#take(true); }
+      deleteContents() { this.#take(true); }
+      insertNode(node) {
+        let [parent, offset] = this.#start;
+        if (parent instanceof CharacterData) {
+          const rest = parent.splitText(offset);
+          rest.parentNode.insertBefore(node, rest);
+        } else parent.insertBefore(node, parent.childNodes[offset] ?? null);
+      }
+      surroundContents(parent) {
+        parent.appendChild(this.extractContents());
+        this.insertNode(parent);
+      }
+      createContextualFragment(html) {
+        const c = this.#start[0];
+        return native.fragment(html, c instanceof Element ? c : c.parentElement ?? document);
+      }
+      getBoundingClientRect() {
+        const c = this.commonAncestorContainer;
+        const e = c instanceof Element ? c : c?.parentElement;
+        return e ? boxOf(e) : newRect();
+      }
+      getClientRects() { return [this.getBoundingClientRect()]; }
+      toString() { return this.#take(false).textContent; }
+      detach() {}
     }
-    cloneContents() { return this.#take(false); }
-    extractContents() { return this.#take(true); }
-    deleteContents() { this.#take(true); }
-    insertNode(node) {
-      let [parent, offset] = this.#start;
-      if (parent instanceof CharacterData) {
-        const rest = parent.splitText(offset);
-        rest.parentNode.insertBefore(node, rest);
-      } else parent.insertBefore(node, parent.childNodes[offset] ?? null);
+    for (const target of [Range, Range.prototype]) {
+      ['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'].forEach((name, value) =>
+        defineProperty(target, name, { value, enumerable: true }));
     }
-    surroundContents(parent) {
-      parent.appendChild(this.extractContents());
-      this.insertNode(parent);
+    tag(Range);
+    class Selection {
+      #range = null;
+      constructor(key) { guard(key); }
+      get rangeCount() { return this.#range ? 1 : 0; }
+      get isCollapsed() { return this.#range?.collapsed ?? true; }
+      get type() { return this.#range ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
+      get anchorNode() { return this.#range?.startContainer ?? null; }
+      get anchorOffset() { return this.#range?.startOffset ?? 0; }
+      get focusNode() { return this.#range?.endContainer ?? null; }
+      get focusOffset() { return this.#range?.endOffset ?? 0; }
+      getRangeAt() {
+        if (!this.#range) throw new DOMException('the index is out of range', 'IndexSizeError');
+        return this.#range;
+      }
+      addRange(range) { this.#range ??= range; }
+      removeRange(range) { if (this.#range === range) this.#range = null; }
+      removeAllRanges() { this.#range = null; }
+      empty() { this.#range = null; }
+      collapse(node, offset = 0) {
+        this.#range = null;
+        if (!node) return;
+        this.#range = new Range();
+        this.#range.setStart(node, offset);
+        this.#range.collapse(true);
+      }
+      selectAllChildren(node) { this.#range = new Range(); this.#range.selectNodeContents(node); }
+      setBaseAndExtent(a, i, b, j) { this.#range = new Range(); this.#range.setStart(a, i); this.#range.setEnd(b, j); }
+      containsNode() { return false; }
+      toString() { return this.#range ? this.#range.toString() : ''; }
     }
-    createContextualFragment(html) {
-      const c = this.#start[0];
-      return native.fragment(html, c instanceof Element ? c : c.parentElement ?? document);
-    }
-    getBoundingClientRect() {
-      const c = this.commonAncestorContainer;
-      const e = c instanceof Element ? c : c?.parentElement;
-      return e ? boxOf(e) : new DOMRect();
-    }
-    getClientRects() { return [this.getBoundingClientRect()]; }
-    toString() { return this.#take(false).textContent; }
-    detach() {}
-  }
-  for (const target of [Range, Range.prototype]) {
-    ['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'].forEach((name, value) =>
-      defineProperty(target, name, { value, enumerable: true }));
-  }
-  tag(Range);
-  expose('Range', Range);
-  class Selection {
-    #range = null;
-    constructor(key) { guard(key); }
-    get rangeCount() { return this.#range ? 1 : 0; }
-    get isCollapsed() { return this.#range?.collapsed ?? true; }
-    get type() { return this.#range ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
-    get anchorNode() { return this.#range?.startContainer ?? null; }
-    get anchorOffset() { return this.#range?.startOffset ?? 0; }
-    get focusNode() { return this.#range?.endContainer ?? null; }
-    get focusOffset() { return this.#range?.endOffset ?? 0; }
-    getRangeAt() {
-      if (!this.#range) throw new DOMException('the index is out of range', 'IndexSizeError');
-      return this.#range;
-    }
-    addRange(range) { this.#range ??= range; }
-    removeRange(range) { if (this.#range === range) this.#range = null; }
-    removeAllRanges() { this.#range = null; }
-    empty() { this.#range = null; }
-    collapse(node, offset = 0) {
-      this.#range = null;
-      if (!node) return;
-      this.#range = new Range();
-      this.#range.setStart(node, offset);
-      this.#range.collapse(true);
-    }
-    selectAllChildren(node) { this.#range = new Range(); this.#range.selectNodeContents(node); }
-    setBaseAndExtent(a, i, b, j) { this.#range = new Range(); this.#range.setStart(a, i); this.#range.setEnd(b, j); }
-    containsNode() { return false; }
-    toString() { return this.#range ? this.#range.toString() : ''; }
-  }
-  tag(Selection);
-  expose('Selection', Selection);
-  const selection = new Selection(only);
-  const getSelection = () => selection;
+    tag(Selection);
+    const selection = new Selection(only);
+    return { Range, Selection, selection };
+  });
+  const getSelection = () => values.selection ?? (the('Selection'), values.selection);
 
   // ----- the document -----
 
@@ -2068,34 +2081,34 @@
     dressAs(type === 'text/html' ? 'HTMLDocument' : 'XMLDocument', doc);
     return doc;
   };
-  class DOMImplementation {
-    constructor(key) { guard(key); }
-    hasFeature() { return true; }
-    createHTMLDocument(title) {
-      return inertDocument(title === undefined ? '' : `<title>${`${title}`.replace(/[<&]/g, (c) => `&#${c.charCodeAt()};`)}</title>`);
+  section('DOMImplementation DOMParser XMLSerializer', () => {
+    class DOMImplementation {
+      constructor(key) { guard(key); }
+      hasFeature() { return true; }
+      createHTMLDocument(title) {
+        return inertDocument(title === undefined ? '' : `<title>${`${title}`.replace(/[<&]/g, (c) => `&#${c.charCodeAt()};`)}</title>`);
+      }
+      createDocument(ns, name) { return inertDocument(name ? `<${name}></${name}>` : '', 'application/xml'); }
+      createDocumentType() { return document.doctype; }
     }
-    createDocument(ns, name) { return inertDocument(name ? `<${name}></${name}>` : '', 'application/xml'); }
-    createDocumentType() { return document.doctype; }
-  }
-  tag(DOMImplementation);
-  expose('DOMImplementation', DOMImplementation);
-  const implementation = new DOMImplementation(only);
-  class DOMParser {
-    parseFromString(text, type) { return inertDocument(`${text}`, `${type}`); }
-  }
+    tag(DOMImplementation);
+    const implementation = new DOMImplementation(only);
+    class DOMParser {
+      parseFromString(text, type) { return inertDocument(`${text}`, `${type}`); }
+    }
+    tag(DOMParser);
+    class XMLSerializer {
+      serializeToString(node) {
+        if (node instanceof Element) return node.outerHTML;
+        const box = apply(nativeCreate, document, ['div']);
+        box.appendChild(node.cloneNode(true));
+        return box.innerHTML;
+      }
+    }
+    tag(XMLSerializer);
+    return { DOMImplementation, DOMParser, XMLSerializer, implementation };
+  });
   define(Document, { parseHTMLUnsafe(html) { return inertDocument(`${html}`, 'text/html', true); } });
-  tag(DOMParser);
-  expose('DOMParser', DOMParser);
-  class XMLSerializer {
-    serializeToString(node) {
-      if (node instanceof Element) return node.outerHTML;
-      const box = apply(nativeCreate, document, ['div']);
-      box.appendChild(node.cloneNode(true));
-      return box.innerHTML;
-    }
-  }
-  tag(XMLSerializer);
-  expose('XMLSerializer', XMLSerializer);
 
   const cookies = new Map();
   const CSS = {
@@ -2151,7 +2164,7 @@
       else if (cookies.size < 200 && pair.length < 4096) cookies.set(name, pair.slice(at + 1).trim());
     },
     get referrer() { return ''; },
-    get domain() { return location.hostname; },
+    get domain() { return parts.hostname; },
     set domain(v) {},
     get characterSet() { return 'UTF-8'; },
     get charset() { return 'UTF-8'; },
@@ -2173,24 +2186,24 @@
       for (let n = this.firstChild; n; n = n.nextSibling) if (n.nodeType === 10) return n;
       return null;
     },
-    get implementation() { return implementation; },
+    get implementation() { return values.implementation ?? (the('DOMImplementation'), values.implementation); },
     get styleSheets() {
       const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
       return asList('StyleSheetList', all);
     },
     get adoptedStyleSheets() { return adoptedBy(document).proxy; },
     set adoptedStyleSheets(v) { adoptedBy(document).replace(v); },
-    get fonts() { return fonts; },
+    get fonts() { return values.fonts ?? (the('FontFace'), values.fonts); },
     get timeline() { return { currentTime: native.now() }; },
     hasFocus() { return true; },
     createEvent(kind) {
       const name = legacyEvents[`${kind}`.toLowerCase()];
-      return name ? new window[name]('') : new Event('');
+      return name ? new (the(name))('') : new Event('');
     },
-    createRange() { return new Range(); },
-    createTreeWalker(root, show = 0xffffffff, filter = null) { return new TreeWalker(only, root, show, filter); },
-    createNodeIterator(root, show = 0xffffffff, filter = null) { return new NodeIterator(only, root, show, filter); },
-    createAttribute(name) { return new Attr(only, null, `${name}`.toLowerCase(), ''); },
+    createRange() { return new (the('Range'))(); },
+    createTreeWalker(root, show = 0xffffffff, filter = null) { return new (the('TreeWalker'))(only, root, show, filter); },
+    createNodeIterator(root, show = 0xffffffff, filter = null) { return new (the('NodeIterator'))(only, root, show, filter); },
+    createAttribute(name) { return new (the('Attr'))(only, null, `${name}`.toLowerCase(), ''); },
     createCDATASection(text) { return this.createTextNode(text); },
     createProcessingInstruction(target, data) { return this.createComment(`?${target} ${data}?`); },
     importNode(node, deep = false) {
@@ -2236,29 +2249,31 @@
     clear() {},
   });
 
-  // Fonts of the page load with its style sheets, not from script.
-  class FontFace {
-    constructor(family, source, descriptors) {
-      Object.assign(this, { style: 'normal', weight: 'normal', status: 'loaded', ...descriptors });
-      this.family = `${family}`;
-      this.loaded = Promise.resolve(this);
+  section('FontFace', () => {
+    // Fonts of the page load with its style sheets, not from script.
+    class FontFace {
+      constructor(family, source, descriptors) {
+        Object.assign(this, { style: 'normal', weight: 'normal', status: 'loaded', ...descriptors });
+        this.family = `${family}`;
+        this.loaded = Promise.resolve(this);
+      }
+      load() { return this.loaded; }
     }
-    load() { return this.loaded; }
-  }
-  tag(FontFace);
-  expose('FontFace', FontFace);
-  const fonts = new EventTarget();
-  const fontSet = new Set();
-  define(fonts, {
-    status: 'loaded',
-    ready: Promise.resolve(fonts),
-    check: () => true,
-    load: async () => [],
-    add(f) { fontSet.add(f); return fonts; },
-    delete: (f) => fontSet.delete(f),
-    clear: () => fontSet.clear(),
-    has: (f) => fontSet.has(f),
-    forEach: (f) => fontSet.forEach(f),
-    get size() { return fontSet.size; },
-    [Symbol.iterator]: () => fontSet.values(),
+    tag(FontFace);
+    const fonts = new EventTarget();
+    const fontSet = new Set();
+    define(fonts, {
+      status: 'loaded',
+      ready: Promise.resolve(fonts),
+      check: () => true,
+      load: async () => [],
+      add(f) { fontSet.add(f); return fonts; },
+      delete: (f) => fontSet.delete(f),
+      clear: () => fontSet.clear(),
+      has: (f) => fontSet.has(f),
+      forEach: (f) => fontSet.forEach(f),
+      get size() { return fontSet.size; },
+      [Symbol.iterator]: () => fontSet.values(),
+    });
+    return { FontFace, fonts };
   });

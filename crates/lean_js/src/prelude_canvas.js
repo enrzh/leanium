@@ -234,12 +234,12 @@
           if (id === 0) throw new DOMException('there is no canvas', 'InvalidStateError');
           return { element: null, id, width, height };
         };
-        if (source instanceof Blob) {
+        if (isA('Blob', source)) {
           image = open(0, 0);
           const size = native.canvasDecode(image.id, internals.blobBytes(source));
           if (size === undefined) throw new DOMException('the picture cannot be decoded', 'InvalidStateError');
           [image.width, image.height] = size;
-        } else if (source instanceof globals.ImageData()) {
+        } else if (source instanceof the('ImageData')) {
           image = open(source.width, source.height);
           native.canvasWrite(image.id, source.data, source.width, 0, 0, 0, 0, source.width, source.height);
         } else {
@@ -642,7 +642,7 @@
       resetTransform() { this.setTransform(1, 0, 0, 1, 0, 0); }
       getTransform() {
         const { a, b, c, d, e, f } = this.#c.s;
-        return new (globals.DOMMatrix())([a, b, c, d, e, f]);
+        return new (the('DOMMatrix'))([a, b, c, d, e, f]);
       }
 
       get fillStyle() { return this.#c.s.fill; }
@@ -829,7 +829,7 @@
         putImage(this.#c.id, image, sx, sy, sw, sh, dx, dy, dw, dh);
       }
       createImageData(a, b) {
-        const { ImageData } = { ImageData: globals.ImageData() };
+        const { ImageData } = { ImageData: the('ImageData') };
         if (typeof a === 'object') return new ImageData(a.width, a.height);
         const [w, h] = [Math.trunc(a), Math.trunc(b)].map(Math.abs);
         if (!finite(w, h)) throw new TypeError('a size is not a finite number');
@@ -847,10 +847,10 @@
         if (native.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
         const bytes = native.canvasRead(id, x, y, w, h);
         if (bytes === undefined) throw new RangeError('the area is too large');
-        return new (globals.ImageData())(new Uint8ClampedArray(bytes.buffer), w, h);
+        return new (the('ImageData'))(new Uint8ClampedArray(bytes.buffer), w, h);
       }
       putImageData(image, x, y, left = 0, top = 0, width = image?.width, height = image?.height) {
-        if (!(image instanceof globals.ImageData())) throw new TypeError("parameter 1 is not of type 'ImageData'");
+        if (!(image instanceof the('ImageData'))) throw new TypeError("parameter 1 is not of type 'ImageData'");
         [x, y, left, top, width, height] = [x, y, left, top, width, height].map((v) => Math.trunc(Number(v)));
         if (!finite(x, y, left, top, width, height)) throw new TypeError('a number is not finite');
         if (width < 0) [left, width] = [left + width, -width];
@@ -906,7 +906,7 @@
       if (native.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
       return native.canvasEncode(id, `${type ?? 'image/png'}`.toLowerCase(), quality);
     };
-    const blobOf = (file) => (file === undefined ? null : new Blob(only, { bytes: file[1], type: file[0] }));
+    const blobOf = (file) => (file === undefined ? null : new (the('Blob'))(only, { bytes: file[1], type: file[0] }));
     class OffscreenCanvas extends EventTarget {
       #width; #height;
       constructor(width, height) {
@@ -978,6 +978,6 @@
   const exposeCanvas = () => {
     drawsCanvas = native.drawsCanvas();
     if (!drawsCanvas) return;
-    for (const name of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D', 'CanvasGradient', 'CanvasPattern',
-      'Path2D', 'TextMetrics', 'ImageBitmap', 'OffscreenCanvas', 'createImageBitmap']) lazy(name, () => canvas2d()[name]);
+    lazy('CanvasRenderingContext2D OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics '
+      + 'ImageBitmap OffscreenCanvas createImageBitmap', (name) => canvas2d()[name]);
   };

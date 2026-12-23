@@ -12,7 +12,7 @@
 
 use lean_dom::{atoms as a, Atom};
 
-use crate::bindings::Templates;
+use crate::bindings::{Args, Ret, Scope, Templates};
 use crate::ffi;
 use crate::strings::js_name;
 
@@ -374,6 +374,7 @@ fn decorate_hook<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::F
 /// Notes the callbacks that [`install`] hands to V8, for snapshots.
 pub(crate) fn record_references() {
     crate::snapshot::record_lazy(lazy_interface);
+    crate::snapshot::record_lazy(provided);
 }
 
 /// Defines the interfaces on `window` as properties that resolve on first use.
@@ -406,5 +407,45 @@ fn lazy_interface(
     let decorate = decorate_hook(scope);
     if let Some(function) = constructor(scope, row as usize, decorate) {
         rv.set(function.into());
+    }
+}
+
+/// `(name, visible)`: defines a global whose value the prelude makes when a
+/// page first reads it. Without a function per name, as an accessor would need.
+pub(crate) fn provide(scope: Scope, args: Args, _rv: Ret) {
+    let Ok(name) = v8::Local::<v8::Name>::try_from(args.get(0)) else {
+        return;
+    };
+    let visible = args.get(1).is_true();
+    let window = scope.get_current_context().global(scope);
+    // Fails only for a page that has closed its global object.
+    let _ = window.set_lazy_data_property_with_data(
+        scope,
+        name,
+        provided,
+        v8::undefined(scope).into(),
+        match visible {
+            true => v8::PropertyAttribute::NONE,
+            false => v8::PropertyAttribute::DONT_ENUM,
+        },
+        v8::SideEffectType::HasNoSideEffect,
+        v8::SideEffectType::HasSideEffect,
+    );
+}
+
+fn provided(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    _args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let provide = {
+        let state = ffi::shared(scope).state.borrow();
+        let hook = state.hooks.provide.as_ref();
+        hook.map(|f| v8::Local::new(scope, f))
+    };
+    let this = v8::undefined(scope).into();
+    if let Some(value) = provide.and_then(|f| f.call(scope, this, &[name.into()])) {
+        rv.set(value);
     }
 }

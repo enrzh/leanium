@@ -339,6 +339,20 @@ impl State {
         first
     }
 
+    /// Makes [`TreeIndex::known_id`] ready for what is below `root`. False if
+    /// it does not tell of those: they are not in the document, or in a shadow
+    /// tree.
+    pub fn indexes_ids_of(&mut self, root: NodeId) -> bool {
+        self.index.ensure(&self.doc, &mut self.wrappers);
+        if !self.index.bit(root) || in_shadow_tree(&self.doc, root) {
+            return false;
+        }
+        if self.index.ids.is_none() {
+            self.element_by_id(Atom::EMPTY);
+        }
+        true
+    }
+
     /// `insertBefore`/`appendChild`, with the checks of the DOM standard that
     /// `lean_dom` leaves to its callers.
     pub fn insert(
@@ -610,8 +624,20 @@ impl State {
         Ok(())
     }
 
+    /// Whether setting an attribute to the value it has can have effects:
+    /// custom elements and observers are told each time.
+    #[inline(always)]
+    pub fn hears_of_attributes(&self) -> bool {
+        self.observers.active() || !self.index.custom.is_empty()
+    }
+
     pub fn set_attribute(&mut self, el: NodeId, name: Atom, value: &str) -> Result<(), DomError> {
         if self.doc.attr(el, name) == Some(value) {
+            // Nothing changes, but some want to hear of it all the same.
+            if self.hears_of_attributes() {
+                self.before_attribute(el, name);
+                self.log.old = None;
+            }
             return Ok(());
         }
         self.index.ensure(&self.doc, &mut self.wrappers);

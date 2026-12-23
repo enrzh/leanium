@@ -22,8 +22,9 @@ use crate::quick;
 use crate::scripts::settle;
 use crate::shadow;
 use crate::snapshot;
+use crate::selector::{Lookup, SelectorList};
 use crate::state::State;
-use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
+use crate::strings::{js_name, js_str, to_js_string, to_text, with_str, VALID_NAMES};
 use crate::web;
 use crate::workers;
 
@@ -433,7 +434,9 @@ impl Templates {
         element
             .quick(quick::get_attribute)
             .method(s, "getAttribute", 1, get_attribute);
-        element.method(s, "setAttribute", 2, set_attribute);
+        element
+            .quick(quick::set_attribute)
+            .method(s, "setAttribute", 2, set_attribute);
         element.method(s, "removeAttribute", 1, remove_attribute);
         element
             .quick(quick::has_attribute)
@@ -685,6 +688,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "fetch", start_fetch);
     add(s, natives, "environment", environment);
     add(s, natives, "hooks", set_hooks);
+    add(s, natives, "provide", crate::html::provide);
     add(s, natives, "now", performance_now);
     add(s, natives, "unixTime", unix_time);
     add(s, natives, "idleTime", idle_time);
@@ -1578,11 +1582,30 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
         let lower = doc.is_html_element(node);
         let name = strings
             .atom(scope, doc, name, lower, true)
-            .filter(|&n| valid_attribute_name(doc.atom_str(n)));
+            .filter(|&n| {
+                // Names are few, and most are used again and again.
+                let known = &mut strings.valid_names[n.index() as usize % VALID_NAMES];
+                *known == n && n != lean_dom::Atom::EMPTY || {
+                    let valid = valid_attribute_name(doc.atom_str(n));
+                    if valid {
+                        *known = n;
+                    }
+                    valid
+                }
+            });
         if let Some(name) = name {
             let shared = ffi::shared(scope);
             // Cannot fail: the receiver is a live element.
             let _ = with_str(scope, value, |value| {
+                // A lone surrogate reads as U+FFFD, but is not the same.
+                let same = state.doc.attr(node, name) == Some(value)
+                    && !(name == atoms::STYLE && state.policy.on)
+                    && !state.hears_of_attributes()
+                    && !value.contains('\u{FFFD}');
+                state.strings.same_attribute = same;
+                if same {
+                    return Ok(());
+                }
                 if name == atoms::STYLE
                     && state.policy.on
                     && !policy::admit_style_attribute(shared, value)
@@ -1594,6 +1617,12 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
                     state.set_attribute(node, name, value)
                 }
             });
+            if state.strings.same_attribute {
+                if let Some(old) = state.doc.attr(node, name) {
+                    state.strings.keep(scope, old, value);
+                }
+                return;
+            }
         }
         name.is_some()
     };
@@ -1709,7 +1738,7 @@ fn change_class(scope: Scope, args: Args, mut rv: Ret) {
 fn with_selector<R>(
     scope: &mut v8::PinScope,
     args: &Args,
-    f: impl FnOnce(&mut State, &crate::selector::SelectorList) -> R,
+    f: impl FnOnce(&mut State, &SelectorList) -> R,
 ) -> Option<R> {
     let source = to_js_string(scope, args.get(0))?;
     let result = {
@@ -1732,14 +1761,32 @@ fn with_selector<R>(
     }
 }
 
+/// The first or all elements below `root` that match.
+fn select(
+    state: &mut State,
+    list: &SelectorList,
+    root: NodeId,
+    all: bool,
+) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    let known = list.has_id() && state.indexes_ids_of(root);
+    let ids = |id| match state.index.known_id(id).filter(|_| known) {
+        None => Lookup::Unknown,
+        Some(None) => Lookup::Nobody,
+        Some(Some(only)) => Lookup::Only(only),
+    };
+    list.search(&state.doc, root, ids, |n| {
+        found.push(n);
+        all
+    });
+    found
+}
+
 fn query_selector(scope: Scope, args: Args, mut rv: Ret) {
     let Some(root) = this(&args) else { return };
     let found = with_selector(scope, &args, |state, list| match list.as_id() {
         Some(id) if root == state.doc.root() => state.element_by_id(id),
-        _ => {
-            let found = list.query(&state.doc, root).next();
-            found
-        }
+        _ => select(state, list, root, false).pop(),
     });
     if let Some(found) = found {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -1749,7 +1796,7 @@ fn query_selector(scope: Scope, args: Args, mut rv: Ret) {
 
 fn query_selector_all(scope: Scope, args: Args, mut rv: Ret) {
     let Some(root) = this(&args) else { return };
-    let found = with_selector(scope, &args, |state, list| list.query_all(&state.doc, root));
+    let found = with_selector(scope, &args, |state, list| select(state, list, root, true));
     let Some(nodes) = found else { return };
     let id = ffi::shared(scope)
         .state

@@ -614,66 +614,167 @@ impl SelectorList {
 
     /// Whether the element matches. `scope` is what `:scope` refers to.
     pub fn matches(&self, doc: &Document, el: NodeId, scope: NodeId) -> bool {
-        self.0.iter().any(|c| {
-            let last = c.compounds.len() - 1;
-            matches_compound(&c.compounds[last], doc, el, scope)
-                && matches_left(c, last, doc, el, scope) == Outcome::Match
-        })
+        self.0.iter().any(|c| c.matches(doc, el, scope))
     }
 
-    /// The names, if the whole selector is a single `tag`.
-    fn as_tag(&self) -> Option<(Atom, Atom)> {
-        match self.0.as_slice() {
-            [c] if c.compounds.len() == 1 => match c.compounds[0].as_slice() {
-                [Simple::Type(exact, lower)] => Some((*exact, *lower)),
-                _ => None,
-            },
-            _ => None,
-        }
+    /// Whether [`search`](SelectorList::search) will ask for ids.
+    pub fn has_id(&self) -> bool {
+        let is_id = |s: &Simple| matches!(s, Simple::Id(_));
+        self.0
+            .iter()
+            .any(|c| c.compounds.iter().flatten().any(is_id))
     }
 
-    /// All of [`SelectorList::query`].
-    pub fn query_all(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
-        let Some((exact, lower)) = self.as_tag() else {
-            return self.query(doc, root).collect();
-        };
-        let mut found = Vec::new();
-        let mut next = doc.first_child(root);
-        while let Some(node) = next {
-            let tag = doc.tag(node);
-            if tag
-                == Some(if exact == lower || doc.is_html_element(node) {
-                    lower
-                } else {
-                    exact
-                })
-            {
-                found.push(node);
-            }
-            next = doc.first_child(node).or_else(|| {
-                let mut at = node;
-                loop {
-                    if at == root {
-                        return None;
-                    }
-                    match doc.next_sibling(at) {
-                        None => at = doc.parent(at)?,
-                        next => return next,
-                    }
-                }
-            });
-        }
-        found
-    }
-
-    /// The matching elements below `root` in document order.
-    pub fn query<'a>(
-        &'a self,
-        doc: &'a Document,
+    /// Calls `found` for the matching elements below `root` in document order,
+    /// until it returns false. `ids` tells the only element with an id in the
+    /// tree of `root`; see [`Lookup`].
+    pub fn search(
+        &self,
+        doc: &Document,
         root: NodeId,
-    ) -> impl Iterator<Item = NodeId> + 'a {
-        doc.descendants(root)
-            .filter(move |&n| doc.is_element(n) && self.matches(doc, n, root))
+        mut ids: impl FnMut(Atom) -> Lookup,
+        mut found: impl FnMut(NodeId) -> bool,
+    ) {
+        if let [c] = self.0.as_slice() {
+            if let ([compound], true) = (c.compounds.as_slice(), c.combinators.is_empty()) {
+                if let [Simple::Type(exact, lower)] = compound.as_slice() {
+                    let (exact, lower) = (*exact, *lower);
+                    // Two loops, as this one is worth it.
+                    if exact == lower {
+                        walk(doc, root, |n| doc.tag(n) != Some(lower) || found(n));
+                    } else {
+                        walk(doc, root, |n| {
+                            let name = if doc.is_html_element(n) { lower } else { exact };
+                            doc.tag(n) != Some(name) || found(n)
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        if !self.has_id() {
+            walk(doc, root, |n| {
+                doc.tag(n).is_none() || !self.matches(doc, n, root) || found(n)
+            });
+            return;
+        }
+        // Where the matches of each selector can be. Ids are few and known, so
+        // most selectors with one need no look at the rest of the document.
+        let mut area = None;
+        let mut live = 0;
+        let dead = |place: &Place| matches!(place, Place::Nowhere);
+        let places: Vec<Place> = if doc.quirks_mode() == QuirksMode::Quirks {
+            Vec::new()
+        } else {
+            self.0.iter().map(|c| c.place(&mut ids)).collect()
+        };
+        for place in &places {
+            if !dead(place) {
+                live += 1;
+                area = Some(place);
+            }
+        }
+        if live == 0 && !places.is_empty() {
+            return;
+        }
+        let test = |n: NodeId| {
+            self.0
+                .iter()
+                .enumerate()
+                .any(|(i, c)| !places.get(i).is_some_and(dead) && c.matches(doc, n, root))
+        };
+        match area.filter(|_| live == 1) {
+            Some(&Place::At(e)) => {
+                if e != root && contains(doc, root, e) && test(e) {
+                    found(e);
+                }
+            }
+            Some(&Place::Below(e)) if e == root || contains(doc, root, e) => {
+                walk(doc, e, |n| doc.tag(n).is_none() || !test(n) || found(n));
+            }
+            Some(&Place::Below(e)) if !contains(doc, e, root) => {}
+            _ => walk(doc, root, |n| doc.tag(n).is_none() || !test(n) || found(n)),
+        }
+    }
+}
+
+/// Which element has an id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// There may be several, or nobody knows.
+    Unknown,
+    Nobody,
+    Only(NodeId),
+}
+
+/// Where the elements are that a selector can match.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Anywhere,
+    Nowhere,
+    At(NodeId),
+    Below(NodeId),
+}
+
+/// Calls `f` for everything below `root` in document order, until it returns
+/// false.
+#[inline(always)]
+fn walk(doc: &Document, root: NodeId, mut f: impl FnMut(NodeId) -> bool) {
+    let mut next = doc.first_child(root);
+    while let Some(node) = next {
+        if !f(node) {
+            return;
+        }
+        next = doc.first_child(node).or_else(|| {
+            let mut at = node;
+            loop {
+                if at == root {
+                    return None;
+                }
+                match doc.next_sibling(at) {
+                    None => at = doc.parent(at)?,
+                    next => return next,
+                }
+            }
+        });
+    }
+}
+
+fn contains(doc: &Document, root: NodeId, node: NodeId) -> bool {
+    root == node || doc.ancestors(node).any(|n| n == root)
+}
+
+impl Complex {
+    #[inline(always)]
+    fn matches(&self, doc: &Document, el: NodeId, scope: NodeId) -> bool {
+        let last = self.compounds.len() - 1;
+        matches_compound(&self.compounds[last], doc, el, scope)
+            && matches_left(self, last, doc, el, scope) == Outcome::Match
+    }
+
+    fn place(&self, ids: &mut impl FnMut(Atom) -> Lookup) -> Place {
+        let mut place = Place::Anywhere;
+        let mut inside = true;
+        for (i, compound) in self.compounds.iter().enumerate().rev() {
+            if let Some(combinator) = self.combinators.get(i) {
+                inside &= matches!(combinator, Combinator::Child | Combinator::Descendant);
+            }
+            for simple in compound {
+                let Simple::Id(id) = simple else { continue };
+                match ids(*id) {
+                    Lookup::Nobody => return Place::Nowhere,
+                    Lookup::Only(e) if matches!(place, Place::Anywhere) && inside => {
+                        place = if i + 1 == self.compounds.len() {
+                            Place::At(e)
+                        } else {
+                            Place::Below(e)
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        place
     }
 }
 
@@ -814,7 +915,25 @@ mod tests {
     fn count(html: &str, selector: &str) -> usize {
         let mut doc = lean_dom::parse_html(html.as_bytes(), None);
         let list = parse(selector, &mut doc, &FastSet::default()).unwrap();
-        list.query(&doc, doc.root()).count()
+        let all = |list: &SelectorList, ids: &dyn Fn(Atom) -> Lookup| {
+            let mut found = Vec::new();
+            list.search(&doc, doc.root(), ids, |n| {
+                found.push(n);
+                true
+            });
+            found
+        };
+        let slow = all(&list, &|_| Lookup::Unknown);
+        let quick = all(&list, &|id| {
+            let mut with = doc.descendants(doc.root()).filter(|&n| doc.id(n) == Some(id));
+            match (with.next(), with.next()) {
+                (None, _) => Lookup::Nobody,
+                (Some(n), None) => Lookup::Only(n),
+                _ => Lookup::Unknown,
+            }
+        });
+        assert_eq!(slow, quick, "{selector}");
+        slow.len()
     }
 
     #[test]
@@ -850,6 +969,14 @@ mod tests {
             ("p:has(+ span)", 1),
             ("p:has(b)", 0),
             ("p:hover, :focus", 0),
+            ("#a p", 2),
+            ("#a > p + p", 1),
+            ("#a b, #zz p, #a", 2),
+            ("#a ~ p", 1),
+            ("#a + p, #zz", 1),
+            ("body #a #a", 0),
+            ("body #a", 1),
+            ("#a :not(#a)", 4),
         ] {
             assert_eq!(count(html, selector), n, "{selector}");
         }
@@ -896,6 +1023,6 @@ mod tests {
             &FastSet::default(),
         )
         .unwrap();
-        assert_eq!(list.query(&doc, doc.root()).count(), 0);
+        list.search(&doc, doc.root(), |_| Lookup::Unknown, |_| panic!("a match"));
     }
 }

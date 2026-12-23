@@ -259,7 +259,7 @@
         get length() { return this.elements.length; },
         submit() { native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
-          const event = new window.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter });
+          const event = new (the('SubmitEvent'))('submit', { bubbles: true, cancelable: true, submitter });
           if (dispatch(this, event, true)) this.submit();
         },
         reset() {

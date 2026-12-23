@@ -23,17 +23,19 @@
     assert(ok, ...args) { if (!ok) native.log(4, `Assertion failed: ${args.map(show).join(' ')}`); },
   };
 
-  class MediaQueryList extends EventTarget {
-    #media;
-    constructor(key, media) { guard(key); super(); this.#media = media; }
-    get media() { return this.#media; }
-    get matches() { return native.media(this.#media); }
-    addListener(f) { this.addEventListener('change', f); }
-    removeListener(f) { this.removeEventListener('change', f); }
-  }
-  tag(MediaQueryList);
-  expose('MediaQueryList', MediaQueryList);
-  defineHandlers([MediaQueryList.prototype], ['change']);
+  section('MediaQueryList', () => {
+    class MediaQueryList extends EventTarget {
+      #media;
+      constructor(key, media) { guard(key); super(); this.#media = media; }
+      get media() { return this.#media; }
+      get matches() { return native.media(this.#media); }
+      addListener(f) { this.addEventListener('change', f); }
+      removeListener(f) { this.removeEventListener('change', f); }
+    }
+    tag(MediaQueryList);
+    defineHandlers([MediaQueryList.prototype], ['change']);
+    return { MediaQueryList };
+  });
 
   // Idle callbacks: number -> function and when it can wait no longer.
   const idle = new Map();
@@ -64,14 +66,12 @@
   };
   define(window, {
     window, self: window, frames: window, parent: window, top: window, length: 0,
-    navigator: new Navigator(only), performance, fetch, history: new History(only),
-    customElements: new CustomElementRegistry(only),
+    fetch,
     screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
-    localStorage: new Storage(only), sessionStorage: new Storage(only),
     crossOriginIsolated: false,
     closed: false, opener: null, frameElement: null, name: '', status: '',
     getComputedStyle, getSelection, CSS,
-    matchMedia: (media) => new MediaQueryList(only, `${media}`),
+    matchMedia: (media) => new (the('MediaQueryList'))(only, `${media}`),
     scrollTo(...args) { scroll(null, false, args); },
     scroll(...args) { scroll(null, false, args); },
     scrollBy(...args) { scroll(null, true, args); },
@@ -119,20 +119,20 @@
       configurable: true,
     });
   }
+  lazy('screen', () => as('Screen', {
+    width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
+    colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0, isExtended: false,
+    orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {} }),
+  }), true);
+  lazy('visualViewport', () => as('VisualViewport', {
+    width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
+    onresize: null, onscroll: null, onscrollend: null,
+  }), true);
   // What depends on the page's URL and the embedder's settings. A context from
   // a snapshot is made without them and gets them from `configure`.
   const applyEnvironment = () => define(window, {
     innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
     devicePixelRatio: pixelRatio,
-    screen: as('Screen', {
-      width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
-      colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0, isExtended: false,
-      orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {} }),
-    }),
-    visualViewport: as('VisualViewport', {
-      width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
-      onresize: null, onscroll: null, onscrollend: null,
-    }),
     origin: parts.origin, isSecureContext: parts.protocol !== 'http:',
   });
   applyEnvironment();
@@ -172,25 +172,25 @@
     (name, message) => new DOMException(message, name),
     (target, type, bubbles, cancelable) => dispatch(target,
       new Event(type, { bubbles, cancelable, composed: composedTypes.test(type) }), true),
-    fetchDone,
-    deliver,
+    (...args) => values.fetchParts?.fetchDone(...args),
+    () => internals.deliver?.(),
     reactions,
     decorate,
     construct,
     hideUnslotted,
     configure,
     (message, filename, lineno, colno, error) => !dispatch(window,
-      new window.ErrorEvent('error', { cancelable: true, message, filename, lineno, colno, error }), true),
+      new (the('ErrorEvent'))('error', { cancelable: true, message, filename, lineno, colno, error }), true),
     (promise, reason) => !dispatch(window,
-      new window.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason }), true),
+      new (the('PromiseRejectionEvent'))('unhandledrejection', { cancelable: true, promise, reason }), true),
     (...args) => work().receive(...args),
     (url, worker, type, bytes) => {
       if (worker === undefined) {
         const blob = objectUrls.get(withoutFragment(url));
-        return blob instanceof Blob ? [blob.type, internals.blobBytes(blob)] : undefined;
+        return isA('Blob', blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
       }
       if (bytes !== undefined) {
-        const blob = new Blob(only, { bytes, type });
+        const blob = new (the('Blob'))(only, { bytes, type });
         blobOwners.set(url, worker);
         objectUrls.set(url, blob);
         return;
@@ -198,10 +198,11 @@
       if (blobOwners.get(url) === worker) forgetBlob(url);
     },
     onSocket,
-    onArrived,
-    onLayout,
+    () => values.fetchParts?.onArrived(),
+    (id, list) => internals.onLayout?.(id, list),
     () => canvasParts?.flush(),
     recorded,
+    the,
   );
   if (startUrl !== 'about:blank') finish();
 })
