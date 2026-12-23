@@ -17,6 +17,7 @@ harfrust = "0.16"
 skrifa = "0.50"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image-webp = "0.2.5" # MIT OR Apache-2.0; what `image` uses, for its lossy encoder
 # JPEG at 1/2, 1/4 or 1/8 size without decoding all of it.
 jpeg-decoder = { version = "0.3", default-features = false }
 # PNG row by row. The same version that `image` uses.

@@ -1398,6 +1398,53 @@ fn files_have_the_type_asked_for() {
     assert_eq!(CanvasSurface::new(1, 1).decode(b"no picture", 100), None);
 }
 
+#[test]
+fn webp_files_trade_looks_for_size() {
+    // Odd sizes, soft colours, an edge and transparency.
+    let (w, h) = (163u32, 97u32);
+    let picture = |alpha: bool| {
+        let mut s = CanvasSurface::new(w, h);
+        let data: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let wave = ((x as f32 / 19.0).sin() * (y as f32 / 17.0).cos() * 60.0 + 128.0) as u8;
+                let a = if alpha && x > 100 { (y * 2) as u8 } else { 255 };
+                [wave, (x + y / 2) as u8, if x >= 64 { 200 } else { 40 }, a]
+            })
+            .collect();
+        s.write([0, 0, w, h], &data);
+        s
+    };
+    for alpha in [false, true] {
+        let s = picture(alpha);
+        let want = s.read([0, 0, w, h]).unwrap();
+        // Mean error of premultiplied colours, and size.
+        let test = |q: Option<f64>| {
+            let (kind, file) = s.encode("image/webp", q).unwrap();
+            assert_eq!(kind, "image/webp");
+            let mut back = CanvasSurface::new(1, 1);
+            assert_eq!(back.decode(&file, 1 << 20), Some((w, h)));
+            let got = back.read([0, 0, w, h]).unwrap();
+            let mut sum = 0.0;
+            for (a, b) in want.chunks(4).zip(got.chunks(4)) {
+                assert!(a[3].abs_diff(b[3]) <= 1, "transparency has no loss");
+                for i in 0..3 {
+                    let e = (f64::from(a[i]) - f64::from(b[i])) * f64::from(a[3]) / 255.0;
+                    sum += e * e;
+                }
+            }
+            ((sum / f64::from(w * h * 3)).sqrt(), file.len())
+        };
+        let (low, usual, best) = (test(Some(0.2)), test(None), test(Some(1.0)));
+        println!("alpha {alpha}: low {low:?}, usual {usual:?}, best {best:?}");
+        assert!(best.0 < 0.8, "{best:?}");
+        assert!(usual.0 < 8.0 && usual.0 < low.0, "{usual:?} {low:?}");
+        assert!(low.1 < usual.1 && usual.1 < best.1);
+        assert_eq!(usual, test(Some(0.8)));
+        assert_eq!(usual, test(Some(7.0)));
+    }
+}
+
 // --- Text ---
 
 fn font(size: f32) -> CanvasFont {

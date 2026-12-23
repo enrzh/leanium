@@ -12,6 +12,7 @@ mod ink;
 mod store;
 mod text;
 mod types;
+mod webp;
 
 pub(crate) use draw::{add_path, path_bounds};
 pub use store::{CanvasMemory, CanvasStore};
@@ -984,14 +985,13 @@ impl CanvasSurface {
         self.finish();
     }
 
-    /// Makes a file: `image/png`, `image/jpeg` over black, or `image/webp`
-    /// without loss. Any other type gives a PNG. `quality` is from 0 to 1 and
-    /// matters for JPEG only. Returns the type and the content; `None` if the
+    /// Makes a file: `image/png`, `image/jpeg` over black, or `image/webp`.
+    /// Any other type gives a PNG. `quality` is from 0 to 1 and matters for
+    /// JPEG and WebP; a WebP file with quality 1 has no loss. Returns the type and the content; `None` if the
     /// canvas has no pixels or is too large for the format.
     pub fn encode(&self, kind: &str, quality: Option<f64>) -> Option<(&'static str, Vec<u8>)> {
         use image::codecs::jpeg::JpegEncoder;
         use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        use image::codecs::webp::WebPEncoder;
         use image::{ExtendedColorType::Rgb8, ExtendedColorType::Rgba8, ImageEncoder};
         let (w, h) = self.size();
         if !drawable(w, h) {
@@ -1011,19 +1011,16 @@ impl CanvasSurface {
                     to.copy_from_slice(&from[..3]);
                 }
             }
-            let quality = quality.filter(|q| (0.0..=1.0).contains(q)).unwrap_or(0.92);
-            let quality = (quality * 100.0).round().max(1.0) as u8;
+            let quality = percent(quality, 0.92).max(1);
             let encoder = JpegEncoder::new_with_quality(&mut out, quality);
             encoder.write_image(&rgb, w, h, Rgb8).ok()?;
             return Some(("image/jpeg", out));
         }
         let pixels = self.read([0, 0, w, h])?;
         if kind.eq_ignore_ascii_case("image/webp") {
-            let encoder = WebPEncoder::new_lossless(&mut out);
-            if encoder.write_image(&pixels, w, h, Rgba8).is_ok() {
-                return Some(("image/webp", out));
+            if let Some(file) = webp::encode(&pixels, w, h, percent(quality, 0.8)) {
+                return Some(("image/webp", file));
             }
-            out.clear();
         }
         PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
             .write_image(&pixels, w, h, Rgba8)
@@ -1043,6 +1040,11 @@ impl CanvasSurface {
         self.finish();
         Some(size)
     }
+}
+
+fn percent(quality: Option<f64>, usual: f64) -> u8 {
+    let quality = quality.filter(|q| (0.0..=1.0).contains(q)).unwrap_or(usual);
+    (quality * 100.0).round() as u8
 }
 
 fn drawable(w: u32, h: u32) -> bool {
