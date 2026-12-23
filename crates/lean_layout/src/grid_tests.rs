@@ -292,6 +292,16 @@ fn baselines_in_flex_containers() {
     assert_eq!(of("baseline", line, empty), 30.0);
 }
 
+/// The middle of vertical lines is that of their height, whatever the font.
+#[test]
+fn baselines_in_the_middle_of_vertical_lines() {
+    let html = "<div style='display:flex;align-items:last baseline;width:200px;writing-mode:vertical-rl'>\
+         <div style='margin-left:20px;padding-left:20px;font-size:20px;line-height:20px;\
+         align-self:first baseline;writing-mode:vertical-lr'>a<br>b</div>\
+         <div id=x style='font-size:30px;line-height:30px'>a<br>b</div></div>";
+    assert_eq!(at(html)[0], 35.0);
+}
+
 #[test]
 fn table_parts_in_a_line_get_a_table() {
     let html = "<span><b style='display:table-cell;width:30px;height:10px'></b>\

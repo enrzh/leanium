@@ -557,6 +557,7 @@ fn what_is_supported() {
     assert!(!supports_condition("selector(:frob)"));
     assert!(!supports_condition("("));
     assert!(supports_selector(":heading(1), a:lang('de') > b"));
+    assert!(supports_selector("video:playing") && supports_selector("video:paused"));
     assert!(!supports_selector("a::frob") && !supports_selector("a,") && !supports_selector(""));
     assert!(is_style_rule("a > b { color: red }") && is_style_rule("a{"));
     for bad in [
