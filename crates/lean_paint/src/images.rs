@@ -7,6 +7,7 @@
 //! [`crate::decode`] makes the reduced sizes without a full-size copy where the
 //! format allows it.
 
+use crate::anim::{self, Animation, Index as FrameIndex, PixelRect};
 use crate::canvas2d::CanvasCell;
 use crate::glyphs::QuickState;
 use crate::decode;
@@ -21,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tiny_skia::PixmapRef;
 
 /// Identifies an image in an [`ImageStore`]. Ids are never reused.
@@ -47,6 +48,41 @@ impl fmt::Display for ImageError {
 }
 
 impl std::error::Error for ImageError {}
+
+/// How often an animation plays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoopCount {
+    /// For ever.
+    Infinite,
+    /// This many plays in all, at least one. A GIF that says "repeat n times"
+    /// plays `n + 1` times; one without that extension plays once.
+    Times(u32),
+}
+
+/// What an animated image is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AnimationInfo {
+    /// Frames that are used (at most 8192).
+    pub frames: u32,
+    /// How often it plays.
+    pub loops: LoopCount,
+    /// One play, with delays of 10 ms or less counted as 100 ms.
+    pub loop_duration: Duration,
+}
+
+/// The answer of [`ImageStore::animate`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AnimationStep {
+    /// Where the picture is different from before, in its natural pixels;
+    /// `None` if nothing changed.
+    pub changed: Option<PixelRect>,
+    /// When to call again, on the clock that was passed in. `None` if the
+    /// picture does not change by itself any more (not visible, a still, or
+    /// the last play is over).
+    pub next_due: Option<Duration>,
+    /// The last frame of the last play is shown.
+    pub finished: bool,
+}
 
 /// Bytes held by an [`ImageStore`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -127,6 +163,8 @@ pub(crate) struct Entry {
     pub vector: Option<IntrinsicSize>,
     /// For the text in an SVG document.
     fonts: Option<Arc<SvgFonts>>,
+    /// The frames of an animated GIF, PNG or WebP.
+    animation: Option<Arc<FrameIndex>>,
 }
 
 impl Entry {
@@ -142,6 +180,7 @@ impl Entry {
             height,
             vector: None,
             fonts: None,
+            animation: None,
         }
     }
 }
@@ -330,6 +369,10 @@ struct Inner {
     memory: ImageMemory,
     decodes: Decodes,
     inline: Inline,
+    /// Animations that are being shown, by image.
+    playing: HashMap<ImageId, Animation, QuickState>,
+    /// When each animation began, on the clock of the caller.
+    began: HashMap<ImageId, Duration, QuickState>,
 }
 
 /// Inline SVG fragments that are in the store.
@@ -369,6 +412,8 @@ impl ImageStore {
                 memory: ImageMemory::default(),
                 decodes: Decodes::new(decoded_budget),
                 inline: Inline::default(),
+                playing: HashMap::default(),
+                began: HashMap::default(),
             }),
             nested: DecodedImages::new(decoded_budget),
         }
@@ -388,8 +433,12 @@ impl ImageStore {
             return self.add_svg(encoded);
         }
         let (width, height) = decode::size(&encoded)?;
+        // Not with a turned picture: the frames would not fit.
+        let animation = FrameIndex::open(&encoded)
+            .filter(|i| (i.width, i.height) == (width, height))
+            .map(Arc::new);
         let inner = &mut *self.inner.borrow_mut();
-        Ok(inner.insert(Entry::new(Source::File(encoded), width, height)))
+        Ok(inner.insert(Entry { animation, ..Entry::new(Source::File(encoded), width, height) }))
     }
 
     fn add_svg(&self, encoded: Arc<[u8]>) -> Result<ImageId, ImageError> {
@@ -551,11 +600,79 @@ impl ImageStore {
         }))
     }
 
+    /// Whether an image is an animation (GIF, APNG or WebP with at least two
+    /// frames), and how long it plays. See [`crate::anim`](crate) for how a
+    /// page drives it.
+    pub fn animation_info(&self, id: ImageId) -> Option<AnimationInfo> {
+        let inner = self.inner.borrow();
+        let index = inner.entries.get(&id)?.animation.as_ref()?;
+        Some(AnimationInfo {
+            frames: index.frames.len() as u32,
+            loops: index.plays.map_or(LoopCount::Infinite, LoopCount::Times),
+            loop_duration: Duration::from_millis(index.duration()),
+        })
+    }
+
+    /// Shows the frame of an animated image that is due at `now`.
+    ///
+    /// `now` is any monotonic clock of the caller; the first call for an
+    /// image defines its start. `visible` is the smallest size, in device
+    /// pixels, that the image is painted at, or `None` if it is not painted
+    /// (scrolled out, hidden tab, `display: none`): then nothing is decoded,
+    /// its canvas is freed, and the picture shows its first frame if it is
+    /// painted anyway. A call with a size decodes at most the frames needed to
+    /// get from the frame shown to the one that is due, and fewer if the
+    /// picture covers itself (see the module docs). Images that are not
+    /// animations ignore the call.
+    ///
+    /// The result says which part of the picture changed, and when to call
+    /// again. Display lists keep naming the same [`ImageId`]; paint the part
+    /// of the page where the image is shown again (with the usual tiles for
+    /// pictures, since the pixels are new) and take new
+    /// [`RasterAssets`](crate::RasterAssets).
+    pub fn animate(&self, id: ImageId, now: Duration, visible: Option<(f32, f32)>) -> AnimationStep {
+        let none = AnimationStep { changed: None, next_due: None, finished: false };
+        let inner = &mut *self.inner.borrow_mut();
+        let Some(entry) = inner.entries.get_mut(&id) else { return none };
+        let (Some(index), Source::File(file)) = (entry.animation.clone(), entry.source.clone()) else {
+            return none;
+        };
+        let began = *inner.began.entry(id).or_insert(now);
+        let Some(min) = visible else {
+            if inner.playing.remove(&id).is_some() {
+                inner.decodes.take(entry.serial);
+                entry.serial = serial();
+            }
+            return none;
+        };
+        let scale = anim::scale_for((index.width, index.height), min);
+        if inner.playing.get(&id).is_some_and(|p| p.scale().den > scale.den) {
+            inner.playing.remove(&id);
+        }
+        let playing = inner.playing.entry(id).or_insert_with(|| Animation::new(file, index.clone(), scale));
+        let t = now.saturating_sub(began).as_millis().min(u128::from(u64::MAX >> 1)) as u64;
+        let (frame, next, finished) = index.at(t);
+        let shown = playing.show(frame);
+        if shown.changed.is_some() {
+            inner.decodes.take(entry.serial);
+            entry.serial = serial();
+        }
+        let next_due = if shown.partial {
+            Some(now + Duration::from_millis(1))
+        } else {
+            next.map(|ms| began + Duration::from_millis(ms))
+        };
+        AnimationStep { changed: shown.changed, next_due, finished: finished && !shown.partial }
+    }
+
     /// An image for use on any thread. It stays valid after
     /// [`remove`](Self::remove).
     pub(crate) fn share(&self, id: ImageId) -> Option<Entry> {
         let inner = self.inner.borrow();
         let entry = inner.entries.get(&id)?;
+        if let Some(playing) = inner.playing.get(&id) {
+            return Some(Entry { source: Source::Raw(playing.canvas().clone()), ..entry.clone() });
+        }
         let Source::Canvas(cell) = &entry.source else {
             return Some(entry.clone());
         };
@@ -573,6 +690,8 @@ impl ImageStore {
         let Some(entry) = inner.entries.remove(&id) else {
             return;
         };
+        inner.playing.remove(&id);
+        inner.began.remove(&id);
         match &entry.source {
             Source::File(e) => {
                 inner.memory.encoded_bytes -= e.len();
@@ -601,7 +720,15 @@ impl ImageStore {
     /// Drops least recently used decoded pixels until at most `keep` bytes
     /// remain (0 for all). Returns the bytes freed.
     pub fn trim_decoded(&self, keep: usize) -> usize {
-        let freed = self.inner.borrow_mut().decodes.trim(keep);
+        let freed = {
+            let inner = &mut *self.inner.borrow_mut();
+            let mut freed = inner.decodes.trim(keep);
+            // Animations are rebuilt by the next call of `animate`.
+            if inner.animation_bytes() > keep.saturating_sub(inner.decodes.bytes()) {
+                freed += inner.drop_animations();
+            }
+            freed
+        };
         freed + self.nested.trim(keep.saturating_sub(self.inner.borrow().decodes.bytes()))
     }
 
@@ -609,7 +736,7 @@ impl ImageStore {
     pub fn memory_usage(&self) -> ImageMemory {
         let inner = self.inner.borrow();
         ImageMemory {
-            decoded_bytes: inner.decodes.bytes() + self.nested.bytes(),
+            decoded_bytes: inner.decodes.bytes() + self.nested.bytes() + inner.animation_bytes(),
             ..inner.memory
         }
     }
@@ -618,6 +745,9 @@ impl ImageStore {
     fn form(&self, id: ImageId, form: impl FnOnce(&Entry) -> Form) -> Option<Arc<Pixels>> {
         let inner = &mut *self.inner.borrow_mut();
         let entry = inner.entries.get(&id)?;
+        if let Some(playing) = inner.playing.get(&id) {
+            return Some(playing.canvas().clone());
+        }
         let file = match &entry.source {
             Source::File(f) => f,
             Source::Raw(p) => return Some(p.clone()),
@@ -663,6 +793,24 @@ impl Images for ImageStore {
 }
 
 impl Inner {
+    /// Bytes of the canvases of animations that are shown.
+    fn animation_bytes(&self) -> usize {
+        self.playing.values().map(|p| p.bytes()).sum()
+    }
+
+    /// Stops all animations and frees their memory; the pictures show their
+    /// first frames again until `animate` is called.
+    fn drop_animations(&mut self) -> usize {
+        let bytes = self.animation_bytes();
+        for id in std::mem::take(&mut self.playing).into_keys() {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                self.decodes.take(entry.serial);
+                entry.serial = serial();
+            }
+        }
+        bytes
+    }
+
     fn insert(&mut self, entry: Entry) -> ImageId {
         match &entry.source {
             Source::File(f) => self.memory.encoded_bytes += f.len(),

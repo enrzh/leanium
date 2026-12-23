@@ -15,10 +15,58 @@
 //!
 //! Otherwise all caches live in [`FontContext`] and [`ImageStore`]. Each has a byte
 //! budget, and `memory_usage()` reports what it holds.
+//!
+//! # Animated pictures
+//!
+//! GIF, APNG and animated WebP files with at least two frames are animations
+//! ([`ImageStore::animation_info`]). Painted as they are, they show their first
+//! frame. To play one, the page driver (`lean_shell`'s session, or
+//! `lean_window`'s page thread) does this, on the thread that owns the
+//! [`ImageStore`]:
+//!
+//! 1. Once per frame it makes (and when a timer for an animation fires), it
+//!    finds the animated images that are *painted*: image boxes that are in
+//!    the document, not `display: none` or `visibility: hidden`, whose
+//!    rectangle meets the viewport (plus a margin of a view), and of a tab that
+//!    is shown. For each it asks
+//!    `images.animate(id, now, Some((w, h)))`, where `now` is the time since
+//!    any fixed start (a monotonic clock; the same one on every call), and
+//!    `(w, h)` is the largest size in device pixels at which any of its boxes
+//!    is painted. For all other animated images, and for all of them when the
+//!    tab is hidden, it calls `animate(id, now, None)`; that frees the canvas
+//!    and decodes nothing. It must do so at least once when an image leaves
+//!    the view or the tab is hidden, not on every frame.
+//! 2. Where [`AnimationStep::changed`] is `Some`, the boxes of that image have
+//!    new pixels. The page driver asks layout for the boxes that show the
+//!    image, maps the changed rectangle (natural pixels of the picture) to
+//!    each box (scale by box size over natural size, round outwards), and
+//!    marks that device rectangle dirty. Raster then repaints the tiles under
+//!    it. The tiles' stamp must change for them (the images are new pixels
+//!    under the same [`ImageId`]), and [`RasterAssets`] have to be taken again
+//!    for the lists, since they hold the frame that was current. Nothing else
+//!    is invalid: no layout, no style, no new display list.
+//! 3. The driver keeps the smallest [`AnimationStep::next_due`] of all and
+//!    sets one timer for it (the event loop's timer, not a thread per image).
+//!    `None` means that picture needs no timer. When the timer fires: step 1.
+//! 4. With `lean_window`, the hidden-tab state drops decoded images and calls
+//!    [`ImageStore::purge_decoded`] (or the memory pressure handler
+//!    [`ImageReclaim`] does); this drops the canvases as well, and the
+//!    pictures show frame one until `animate` is called again, which it is as
+//!    soon as they are visible. Time does not stop while an animation is hidden:
+//!    when it comes back, the frame that is due then is shown.
+//!
+//! Memory per animated picture: the canvas, 4 bytes per pixel at the size it
+//! is painted at (at most 64 MiB), the rectangle under a frame that is
+//! disposed of by restoring (only for those), and while a frame is decoded
+//! that frame, at the same size. The index of the frames takes about 60 bytes
+//! per frame. [`ImageMemory::decoded_bytes`] includes the canvases. CPU: only
+//! the frames that are due are decoded, at most 16 megapixels of frames per
+//! call.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod anim;
 mod canvas;
 mod canvas2d;
 mod clip_path;
@@ -67,7 +115,10 @@ pub use fonts::{
     GenericFamily,
 };
 pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
-pub use images::{DecodedImages, ImageError, ImageId, ImageMemory, ImageStore, Undecoded};
+pub use anim::PixelRect;
+pub use images::{
+    AnimationInfo, AnimationStep, DecodedImages, ImageError, ImageId, ImageMemory, ImageStore, LoopCount, Undecoded,
+};
 pub use nested::NestedList;
 pub use raster::{encode_png, render, render_region, RenderError};
 pub use reclaim::{FontReclaim, ImageReclaim};
