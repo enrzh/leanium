@@ -6,7 +6,7 @@
 //! computed. Results are then reduced to shared groups and shared styles.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::mem::{size_of, take};
 use std::rc::{Rc, Weak};
@@ -26,7 +26,9 @@ use crate::matching::{
 };
 use crate::parse::Env;
 use crate::properties::*;
-use crate::rules::{cannot_match, AtomCache, FastMap, Mix, Origin, Rank, Rule, RuleSet};
+use crate::rules::{
+    cannot_match, AtomCache, FastMap, Keyed, Mix, Origin, PageMap, Rank, Rule, RuleSet,
+};
 use crate::scope::{ScopeRules, Shadows};
 use crate::scoped::{Scope, ScopedSheets};
 use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tree};
@@ -225,7 +227,7 @@ pub(crate) type News = (Rc<Stylesheet>, Vec<bool>);
 
 impl Basis {
     pub fn new(doc: &Document, cx: &StyleContext, sheets: &SheetSet) -> Self {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = Keyed::default();
         sheets.layers.ranks().hash(&mut h);
         for v in [cx.device_pixel_ratio, cx.default_font_size] {
             v.to_bits().hash(&mut h);
@@ -241,7 +243,7 @@ impl Basis {
                 .entries
                 .iter()
                 .map(|e| {
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    let mut h = Keyed::default();
                     e.layers.hash(&mut h);
                     if e.sheet.has_own_scope() {
                         e.owner.map(NodeId::index).hash(&mut h);
@@ -802,7 +804,7 @@ impl<T: Field + PartialEq> Pool<T> {
     }
 
     fn find(&mut self, rc: Rc<T>) -> Rc<T> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = Keyed::default();
         rc.feed(&mut h);
         let (h, items) = (h.finish(), &mut self.items);
         let same = |n: u32| {
@@ -909,8 +911,8 @@ pub(crate) struct Styler {
     pub scopes: Scopes,
     /// `blocks` beyond this come from attributes and may be dropped.
     pub rule_blocks: usize,
-    inline: HashMap<Box<str>, u32>,
-    hints: HashMap<Box<str>, u32>,
+    inline: PageMap<Box<str>, u32>,
+    hints: PageMap<Box<str>, u32>,
     pub hint_cx: HintContext,
     pub attr_env: Rc<Env>,
     /// The style and the set of what is asked of containers.
@@ -962,8 +964,8 @@ impl Styler {
             blocks: Vec::new(),
             scopes: Scopes::default(),
             rule_blocks: 0,
-            inline: HashMap::new(),
-            hints: HashMap::new(),
+            inline: PageMap::default(),
+            hints: PageMap::default(),
             hint_cx: HintContext::new(tree.doc, attr_env.clone()),
             attr_env,
             results: FastMap::default(),
@@ -987,7 +989,7 @@ impl Styler {
             explicit: Bits::default(),
             sized: Bits::default(),
             names: NamesUsed::default(),
-            registry: Registry::new(),
+            registry: Registry::default(),
             pools,
             key: String::new(),
             live_styles: 0,
@@ -1061,6 +1063,7 @@ impl Styler {
                     pseudo,
                     condition,
                     needs: crate::rules::needs(selector),
+                    by_root: rule.scope != 0 && crate::selector::asks_for_scope(selector),
                     scope: match rule.scope {
                         0 => 0,
                         s => scopes + s as u32,
@@ -1084,8 +1087,8 @@ impl Styler {
     fn forget_attr_blocks(&mut self) {
         self.results = FastMap::default();
         self.variables = RefCell::default();
-        self.inline = HashMap::new();
-        self.hints = HashMap::new();
+        self.inline = PageMap::default();
+        self.hints = PageMap::default();
         self.blocks.truncate(self.rule_blocks);
         self.cache_bytes = 0;
     }
