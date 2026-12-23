@@ -10,7 +10,7 @@ use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Preflights, SubresourceRequest};
 use super::frame::Framing;
-use super::navigate::{FormRules, Initiator};
+use super::navigate::{Confinement, FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
 use super::timing::Timings;
@@ -35,6 +35,8 @@ pub struct PageSecurity {
     pub(super) framing: Option<Arc<Framing>>,
     /// Set for a document that is in another one and has its URL here.
     pub(super) inner: Option<Arc<Inner>>,
+    /// The sandbox of the tab, which is among the policies too.
+    pub(super) tab: Confinement,
     /// `content` of the `<meta>` policies already in `policies`.
     seen_meta: Vec<String>,
     shared: Arc<Shared>,
@@ -101,6 +103,7 @@ impl PageSecurity {
             local: url.scheme() == "file",
             framing: None,
             inner: None,
+            tab: Confinement::default(),
             seen_meta: Vec::new(),
             shared: Arc::default(),
         }
@@ -435,7 +438,7 @@ impl PageSecurity {
 
     /// For a load that a link or script of this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator { url: self.url.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None }
+        Initiator { url: self.url.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone() }
     }
 
     /// For a load that a form of this page starts. The policies of the page

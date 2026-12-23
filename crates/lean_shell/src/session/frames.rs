@@ -15,7 +15,7 @@ use super::{
 };
 use crate::frames::Goal;
 use crate::bars::Bar;
-use crate::frames::{Lead, News, Order, Place, Status, Step, ACTIVATION, TOP};
+use crate::frames::{Asker, News, Order, Place, Status, Step, Whom, TOP};
 use crate::options::Viewport;
 
 /// Movements of the wheel closer than this belong together.
@@ -69,18 +69,14 @@ impl PageSession<'_> {
             let desk = &mut *desk.borrow_mut();
             let notes = std::mem::take(&mut desk.notes);
             self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
-            (frames.take_news(), std::mem::take(&mut desk.leads))
+            (frames.take_news(), desk.take_leads(frames.seat.me))
         };
         for (node, news) in news {
             self.frame_told(node, news);
         }
-        let is_top = self.services.borrow().frames.seat.me == TOP;
-        for Lead { id, to, step } in leads {
-            if id == TOP && is_top {
-                self.updates.push(Update::Navigate { to, new_tab: false, replace: step != Step::New });
-            } else {
-                self.services.borrow().frames.lead(id, to, step);
-            }
+        for lead in leads {
+            let own = self.services.borrow().frames.lead(lead);
+            self.updates.extend(own.map(|(to, step)| Update::Navigate { to, new_tab: false, replace: step != Step::New }));
         }
         if self.services.borrow().frames.is_asking() {
             self.engine.doc(|doc| {
@@ -113,7 +109,7 @@ impl PageSession<'_> {
 
     fn is_led_away(&self) -> bool {
         let services = self.services.borrow();
-        services.frames.seat.me == TOP && services.frames.seat.group.is_leaving() || !services.frames.desk.borrow().leads.is_empty()
+        services.frames.seat.me == TOP && services.frames.seat.group.is_leaving() || services.frames.has_leads()
     }
 
     /// Whether [`follow_frames`](Self::follow_frames) has something to do.
@@ -196,7 +192,7 @@ impl PageSession<'_> {
 
     /// Passes on what the pointer does if it is over a frame, or was pressed
     /// there. Returns whether it is.
-    pub(super) fn mouse_in_frame(&mut self, kind: MouseKind, hit: Option<HitResult>, mods: Mods, now: Instant) -> bool {
+    pub(super) fn mouse_in_frame(&mut self, kind: MouseKind, hit: Option<HitResult>, mods: Mods) -> bool {
         let held = self.input.frame.filter(|_| self.input.frame_buttons > 0);
         let over = held.or(hit.map(|h| h.node)).filter(|&n| self.frame(n).is_some());
         let over = if kind == MouseKind::Leave && held.is_none() { None } else { over };
@@ -210,7 +206,6 @@ impl PageSession<'_> {
         match kind {
             MouseKind::Down(_) => {
                 self.input.frame_buttons += 1;
-                self.touch(now);
                 self.input.selection = None;
                 self.focus_frame(node);
             }
@@ -294,22 +289,12 @@ impl PageSession<'_> {
 
     /// Has another document of the page replaced, if this one may do that.
     pub(super) fn lead(&mut self, id: u32, to: Navigation) {
-        let (touched, me) = {
-            let s = self.services.borrow();
-            (s.touched.is_some_and(|at| at.elapsed() < ACTIVATION), s.frames.seat.me)
+        let own = {
+            let services = self.services.borrow();
+            let lead = Asker::of(&services).lead(Whom::Window(id), to, Step::New, false);
+            lead.and_then(|l| services.frames.lead(l))
         };
-        let allowed = match id {
-            _ if id == me => true,
-            TOP => self.security.may_leave_page(touched),
-            _ => self.services.borrow().frames.seat.group.may_lead(me, id),
-        };
-        if !allowed {
-            return self.security.warn("a frame may not lead the page around it elsewhere".into());
-        }
-        if id == me {
-            return self.updates.push(Update::Navigate { to, new_tab: false, replace: false });
-        }
-        self.services.borrow().frames.lead(id, to, Step::New);
+        self.updates.extend(own.map(|(to, _)| Update::Navigate { to, new_tab: false, replace: false }));
     }
 
     pub(super) fn navigation(&self, to: Url, post: Option<FormBody>, referrer: Option<ReferrerPolicy>, form: bool) -> Navigation {

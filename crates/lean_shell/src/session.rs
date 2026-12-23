@@ -143,6 +143,19 @@ impl Default for SessionOptions {
     }
 }
 
+impl Command {
+    /// Whether the user has done something that shows a will of his own, so that
+    /// script may open a window for it. Escape is for getting rid of things.
+    pub(crate) fn is_activation(&self) -> bool {
+        match self {
+            Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
+            Command::Key { key, down, .. } => *down && *key != Key::Escape,
+            Command::Compose { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 /// Where to go.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Navigation {
@@ -423,7 +436,13 @@ impl Arrived {
         let url = Url::parse(&response.final_url).unwrap_or(url);
         let security = match frame {
             Some(frame) => frame.document(&url, &response.headers, space),
-            None => PageSecurity::new(&url, &response.headers, space),
+            None => {
+                let mut page = PageSecurity::new(&url, &response.headers, space);
+                if let Some(by) = &load.initiator {
+                    page.confine_tab(&by.sandbox);
+                }
+                page
+            }
         };
         security.set_cache_mode(load.cache_mode_of_parts());
         security.note_navigation(began, response.status);
@@ -1762,17 +1781,16 @@ impl<'a> PageSession<'a> {
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
         }
+        if command.is_activation() {
+            self.touch(now);
+        }
         match command {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
-                if down && key != Key::Escape {
-                    self.touch(now);
-                }
                 self.key(key, mods, down, paste);
             }
             Command::Compose { text, caret, done } => {
-                self.touch(now);
                 self.compose(text, caret, done);
             }
             Command::Choose(option) => self.choose(option),
@@ -2967,7 +2985,10 @@ impl<'a> PageSession<'a> {
         if new_tab && self.sandboxed("allow-popups") {
             return;
         }
-        let to = self.navigation(to, post, referrer, form);
+        let mut to = self.navigation(to, post, referrer, form);
+        if let Some(by) = to.initiator.as_mut().filter(|_| new_tab) {
+            by.sandbox = self.security.sandbox_of_popups();
+        }
         self.updates.push(Update::Navigate { to, new_tab, replace });
     }
 

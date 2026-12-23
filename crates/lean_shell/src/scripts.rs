@@ -1173,11 +1173,11 @@ impl Driver {
     /// what its scripts want of them.
     fn mind_frames(&mut self) {
         self.follow_frames();
-        let leads = std::mem::take(&mut self.services.borrow().frames.desk.borrow_mut().leads);
         {
             let frames = &self.services.borrow().frames;
+            let leads = frames.desk.borrow_mut().take_leads(frames.seat.me);
             // The page itself stays where it is, as with a link.
-            leads.into_iter().filter(|l| l.id != frames.seat.me).for_each(|l| frames.lead(l.id, l.to, l.step));
+            leads.into_iter().for_each(|l| drop(frames.lead(l)));
         }
         if self.services.borrow().frames.is_asking() {
             grant(&self.js, &self.services);

@@ -29,7 +29,7 @@ use crate::computed::computed_value;
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::web_storage::{WebStorage, Whose};
-use crate::frames::{blank, BlankOrigin, Goal, Lead, Step};
+use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
 use crate::session::forms::{self, Submission};
 use crate::session::Navigation;
 use crate::frames::{windows, Frames, Place};
@@ -1078,7 +1078,14 @@ impl JsHost for ShellHost {
         // Those of the shell show up with the next look at the document.
         self.services.borrow_mut().frames.stale = true;
         let origin = || self.services.borrow().blank_origin(view.document, element, &self.cx, self.clock, self.layout_budget);
-        windows::may_open(view, element).then(|| blank(Some(origin())))
+        windows::may_open(view, element).then(|| {
+            let (me, desk) = {
+                let frames = &self.services.borrow().frames;
+                (frames.seat.me, frames.desk.clone())
+            };
+            desk.borrow_mut().open(&self.services);
+            blank(Some(origin()), desk, Whom::Within(me, element))
+        })
     }
 
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
@@ -1091,10 +1098,11 @@ impl JsHost for ShellHost {
         let Some(Submission { url, body, window }) = to else { return true };
         // The page itself stays where it is.
         let Goal::Window(id) = services.frames.goal(&window) else { return false };
-        if page.allows_form_action(&url) && services.frames.seat.group.may_lead(services.frames.seat.me, id) {
+        if page.allows_form_action(&url) {
             let initiator = Some(page.as_form_initiator());
             let to = Navigation { url: url.into(), post: body, initiator, ..Navigation::default() };
-            services.frames.desk.borrow_mut().leads.push(Lead { id, to, step: Step::New });
+            let lead = Asker::of(services).lead(Whom::Window(id), to, Step::New, false);
+            lead.into_iter().for_each(|l| services.frames.desk.borrow_mut().post(l));
         }
         true
     }

@@ -365,11 +365,8 @@ impl PageSession<'_> {
             }
             _ => {}
         }
-        if self.mouse_in_frame(kind, hit, mods, now) {
+        if self.mouse_in_frame(kind, hit, mods) {
             return;
-        }
-        if matches!(kind, MouseKind::Down(_)) {
-            self.touch(now);
         }
         match (kind, hit) {
             (MouseKind::Move, Some(_)) => {

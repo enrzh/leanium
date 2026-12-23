@@ -16,6 +16,7 @@ use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Requ
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
+use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
 use super::page::{short, Inner, PageSecurity};
 
@@ -218,11 +219,8 @@ impl Embedding {
     }
 
     fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
-        let known: Vec<Policy> = self.framing.sandbox.iter().filter(|s| !page.policies.contains(s)).cloned().collect();
-        page.policies.extend(known);
-        if !self.keeps_origin() {
-            page.origin = Origin::opaque();
-        }
+        page.confine(&self.framing.sandbox);
+        page.tab = self.by.tab.clone();
         page.secure |= self.framing.secure;
         page.framing = Some(self.framing.clone());
         page
@@ -264,6 +262,38 @@ impl PageSecurity {
     /// Begins the keys of what is cached for this document.
     pub(crate) fn cache_site(&self) -> String {
         self.partition().map_or_else(|| self.origin.site(), |p| p.key)
+    }
+
+    /// Puts the document into sandboxes.
+    fn confine(&mut self, sandboxes: &[Policy]) {
+        for s in sandboxes {
+            if !self.policies.contains(s) {
+                self.policies.push(s.clone());
+            }
+        }
+        if !self.origin.is_opaque() && self.is_sandboxed("allow-same-origin") {
+            self.origin = Origin::opaque();
+        }
+    }
+
+    /// The same for a page in a tab that a sandboxed document has opened.
+    pub(crate) fn confine_tab(&mut self, tab: &Confinement) {
+        self.confine(&tab.0);
+        self.tab = tab.clone();
+    }
+
+    /// The sandbox of the tabs that the document opens.
+    pub(crate) fn sandbox_of_popups(&self) -> Confinement {
+        if !self.is_sandboxed("allow-popups-to-escape-sandbox") {
+            return Confinement::default();
+        }
+        Confinement(self.policies.iter().filter(|p| p.is_sandbox()).map(Policy::only_sandbox).collect())
+    }
+
+    /// Whether the document is in a sandbox, or is one. What it may lead
+    /// elsewhere then is only what is in it, and the page if that is allowed.
+    pub(crate) fn is_boxed(&self) -> bool {
+        self.policies.iter().any(Policy::is_sandbox)
     }
 
     /// Whether a sandbox around or of this document takes something away.

@@ -27,6 +27,21 @@ pub struct Initiator {
     pub space: AddressSpace,
     /// The page sends a form.
     pub form: Option<FormRules>,
+    /// What the documents of the tab are confined by.
+    pub sandbox: Confinement,
+}
+
+/// The sandbox of a tab that a sandboxed document has opened without
+/// `allow-popups-to-escape-sandbox`. It holds for all that is shown there because
+/// a page has led to it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Confinement(pub(super) Vec<Policy>);
+
+impl Confinement {
+    /// Whether there is one.
+    pub fn is_some(&self) -> bool {
+        !self.0.is_empty()
+    }
 }
 
 /// The rules of a page for where its forms go.
@@ -41,7 +56,7 @@ impl Initiator {
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
-        Initiator { url, referrer_policy: ReferrerPolicy::NoReferrer, space, form: None }
+        Initiator { url, referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default() }
     }
 }
 

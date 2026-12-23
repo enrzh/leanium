@@ -382,7 +382,7 @@ impl Page {
     /// Wants to show something else. The document around has the last word: its
     /// element and policies may be others by now.
     fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, step: Step) {
-        self.seat.group.ask(self.seat.me, Wish { to, inline, step });
+        self.seat.group.ask(self.seat.me, Wish { to, inline, step, at: self.seat.group.tick() });
     }
 
     /// Does what is due. Returns when there is more to do, or what comes after
@@ -466,10 +466,9 @@ impl Page {
         self.weighed = false;
         match order {
             Order::Command(command) => {
-                if matches!(command, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { down: true, .. }) {
+                self.focused |= matches!(command, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { down: true, .. });
+                if command.is_activation() {
                     self.touched = Some(now);
-                    self.focused = true;
-                    self.session.touch(now);
                 }
                 self.session.command(command, now);
             }

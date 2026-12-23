@@ -50,6 +50,8 @@ pub(crate) struct Wish {
     pub to: Navigation,
     pub inline: Option<Arc<Inline>>,
     pub step: Step,
+    /// When, see [`Group::tick`].
+    pub at: u64,
 }
 
 /// What a frame is to show.

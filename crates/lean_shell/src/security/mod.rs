@@ -72,7 +72,7 @@ pub use fetch::{
     fetch_subresource, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 pub use integrity::integrity_matches;
-pub use navigate::{FormRules, Initiator};
+pub use navigate::{Confinement, FormRules, Initiator};
 pub(crate) use ahead::Ahead;
 pub(crate) use frame::Embedding;
 pub(crate) use fetch::{preconnect, stream_subresource, Carriage, Part};

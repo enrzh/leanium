@@ -37,10 +37,6 @@ fn html(headers: &str, body: &str) -> Reply {
     (200, format!("content-type: text/html\n{headers}"), format!("<!doctype html>{body}"))
 }
 
-fn open_to_all(kind: &str, body: &str) -> Reply {
-    (200, format!("content-type: {kind}\naccess-control-allow-origin: *"), body.to_owned())
-}
-
 struct Server {
     addr: SocketAddr,
     log: Arc<Mutex<Vec<Seen>>>,
@@ -285,7 +281,6 @@ fn plain() -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
 
 /// The sandbox counts when a lazy frame is loaded, not when it was found.
 #[test]
-#[ignore = "review2: a lazy frame keeps its old embedding"]
 fn a_sandbox_set_before_a_lazy_frame_loads() {
     let w = framing("", "<div id=d style='height:9000px'></div><iframe id=f loading=lazy src=/lazy></iframe>", plain());
     open(&w, "http://a.test/", |p| {
@@ -299,7 +294,6 @@ fn a_sandbox_set_before_a_lazy_frame_loads() {
 }
 
 #[test]
-#[ignore = "review2: a lazy frame keeps its old embedding"]
 fn a_policy_set_before_a_lazy_frame_loads() {
     let w = framing("", "<div id=d style='height:9000px'></div><iframe id=f loading=lazy src=http://b.test/lazy></iframe>", plain());
     open(&w, "http://a.test/", |p| {
@@ -471,13 +465,11 @@ fn a_sandboxed_guest_leads_no_sibling_by_script() {
 }
 
 #[test]
-#[ignore = "review2: targets ignore the sandbox"]
 fn a_sandboxed_guest_leads_no_sibling_by_link() {
     assert_eq!(leads_beside("const a = document.createElement('a'); a.href = 'http://c.test/led'; a.target = 'beside'; document.body.append(a); a.click()"), 0);
 }
 
 #[test]
-#[ignore = "review2: targets ignore the sandbox"]
 fn a_sandboxed_guest_leads_no_sibling_by_form() {
     assert_eq!(leads_beside("const a = document.createElement('form'); a.action = 'http://c.test/led'; a.target = 'beside'; document.body.append(a); a.submit()"), 0);
 }
@@ -491,7 +483,6 @@ fn clickable() -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
 
 /// Escape is no sign that the user wants anything.
 #[test]
-#[ignore = "review2: Escape counts as a click in frames"]
 fn escape_is_no_activation() {
     let w = framing("", LEAVING, clickable());
     open(&w, "http://a.test/", |p| {
@@ -552,7 +543,6 @@ fn an_empty_frame_has_the_referrer_of_its_guest() {
 }
 
 #[test]
-#[ignore = "review2: a frame nobody has looked at speaks for the page"]
 fn a_new_empty_frame_has_the_referrer_of_its_guest() {
     assert_eq!(referrer_of_an_empty_frame("setTimeout(() => { const e2 = document.createElement('iframe'); document.body.append(e2);
         e2.contentWindow.eval(\"parent.parent.frames[1].location = 'http://b.test/led'\") }, 300)"), "-");
@@ -571,7 +561,7 @@ fn after_two(first: &str, second: &str) -> String {
 }
 
 #[test]
-#[ignore = "review2: src beats a later location"]
+#[ignore = "review2: lean_js must call frame_source_set for new values too (media.rs, source_set)"]
 fn the_last_wins_src_then_location() {
     assert_eq!(after_two("f.src = '/two'", "n.location = '/three'"), "/three");
 }
@@ -621,7 +611,6 @@ fn location_while_a_stranger_is_replaced() {
 
 /// `contentWindow.location` of a frame that has shown nothing yet.
 #[test]
-#[ignore = "review2: an empty frame cannot be led by location"]
 fn location_of_an_empty_frame() {
     let w = framing("", "<iframe id=f name=n></iframe>", |_| html("", &tells("tell(location.pathname)")));
     open(&w, "http://a.test/", |p| {
@@ -755,5 +744,112 @@ fn the_history_of_a_frame() {
         go(p, "n.history.back()", "http://a.test /2 http://a.test/1");
         go(p, "n.location.reload()", "http://a.test /2 http://a.test/1");
         go(p, "n.history.forward()", "http://a.test /4 http://a.test/3");
+    });
+}
+
+// ----- popups, names and refreshes -----
+
+/// Where a click in a sandboxed guest opens a tab.
+fn popup_of(flags: &str, how: &str) -> (World, Option<Navigation>) {
+    let page = LEAVING.replace("allow-same-origin allow-popups allow-top-navigation-by-user-activation", flags);
+    let body = format!("<body style='height:100px'>{}", tells(&format!("addEventListener('click', () => {{ {how} }}); tell('in')")));
+    let w = framing("", &page, move |r| match path(r).as_str() {
+        "in" => html("", &body),
+        _ => html("", "<title>-</title><a id=a href=/next>x</a><script>0</script>"),
+    });
+    let to = open(&w, "http://a.test/", |p| {
+        p.hears("null in");
+        p.linger();
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            p.s.command(Command::Mouse { kind, point: (20.0, 50.0), mods: Mods::default() }, p.now);
+        }
+        p.linger();
+        p.leaves()
+    });
+    (w, to)
+}
+
+const LINK: &str = "const a = document.createElement('a'); a.href = 'http://a.test/new'; a.target = '_blank'; document.body.append(a); a.click()";
+
+/// A tab that a sandboxed guest opens is under the same sandbox, and stays so
+/// wherever its pages lead, unless the sandbox lets popups escape. Its requests
+/// say that it is nobody.
+#[test]
+fn popups_inherit_the_sandbox() {
+    const ASK: &str = "(async () => { let s; try { s = localStorage.length } catch (e) { s = e.name }
+        await fetch('/ask', { method: 'POST' }).catch(() => 0); document.title = s })(); 0";
+    let state = |w: &World, p: &mut Page| {
+        w.outside.take();
+        p.eval(ASK);
+        p.until("document.title === '-'", "false");
+        let log = w.outside.take();
+        (p.eval("document.title"), log.iter().find(|r| r.url.ends_with("/ask")).unwrap().header("origin").to_owned())
+    };
+    let nobody = ("SecurityError".to_owned(), "null".to_owned());
+    for how in ["window.open('http://a.test/new')", LINK] {
+        let (w, to) = popup_of("allow-popups", how);
+        let to = to.expect("a tab");
+        assert_eq!(to.url, "http://a.test/new");
+        let next = open_at(&w, &to, |p| {
+            assert_eq!(state(&w, p), nobody, "{how}");
+            p.eval("a.click(); 0");
+            p.leaves().unwrap()
+        });
+        open_at(&w, &next, |p| assert_eq!(state(&w, p), nobody));
+
+        let (w, to) = popup_of("allow-popups allow-popups-to-escape-sandbox", how);
+        open_at(&w, &to.unwrap(), |p| assert_eq!(state(&w, p), ("0".to_owned(), "http://a.test".to_owned())));
+        assert!(popup_of("", how).1.is_none(), "{how}");
+    }
+}
+
+fn open_at<R>(w: &World, to: &Navigation, f: impl FnOnce(&mut Page) -> R) -> R {
+    let options = SessionOptions { script_cookies: Some(w.jar.clone()), ..SessionOptions::default() };
+    visit_with(&w.client, to, options, f)
+}
+
+#[test]
+fn a_sandboxed_guest_leads_no_sibling_by_name() {
+    assert_eq!(leads_beside("try { window.open('http://c.test/led', 'beside') } catch {}"), 0);
+}
+
+/// The name of a frame leads there, not to a new tab.
+#[test]
+fn window_open_with_the_name_of_a_frame() {
+    let w = framing("", "<iframe id=f name=n src=/one></iframe>", |_| html("", &tells("tell(location.pathname)")));
+    open(&w, "http://a.test/", |p| {
+        p.hears("http://a.test /one");
+        p.eval("heard.length = 0; f.sandbox = 'allow-scripts'; window.open('/two', 'n'); 0");
+        p.hears("null /two");
+        assert!(p.leaves().is_none());
+    });
+}
+
+/// `<meta http-equiv=refresh>` gets nobody out of a sandbox.
+#[test]
+fn a_refresh_stays_in_the_frame() {
+    let w = framing("", "<iframe sandbox=allow-scripts src=/in></iframe>", |r| match path(r).as_str() {
+        "in" => html("", &format!("<meta http-equiv=refresh content='0; url=http://a.test/after'>{}", tells("tell('in')"))),
+        _ => html("", &tells(&format!("{REACH} tell(side())"))),
+    });
+    open(&w, "http://a.test/", |p| {
+        p.until("heard[0]", "null in");
+        p.linger();
+        assert!(p.leaves().is_none());
+        assert!(matches!(&*p.eval("heard.slice(1).join()"), "" | "null far"));
+    });
+}
+
+/// Thousands of leads leave one request for each frame.
+#[test]
+fn a_flood_of_leads() {
+    let w = framing("", "<iframe id=f name=n src=/one></iframe>", |_| html("", &tells("tell(location.pathname)")));
+    open(&w, "http://a.test/", |p| {
+        p.hears("http://a.test /one");
+        w.outside.take();
+        p.eval("for (let i = 0; i < 5000; i++) { n.location = '/n' + i; const e = document.createElement('iframe'); document.body.append(e);
+            if (e.contentWindow) e.contentWindow.location = '/gone'; e.remove() } 0");
+        p.until("heard.at(-1)", "http://a.test /n4999");
+        assert!(w.outside.take().len() <= 2);
     });
 }

@@ -23,7 +23,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Instant;
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
@@ -33,22 +32,25 @@ use lean_js::{
 
 use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
-use super::{Lead, Step, ACTIVATION};
+use super::{Asker, Lead, Step, Whom};
 use crate::clock::Clock;
 use crate::engine::Js;
 use crate::script_host::Services;
+use crate::security::ReferrerPolicy;
 use crate::session::{decode, js_string, random_name, resolve_link, Navigation};
 
 /// Empty frames that are made before script asks for them. They show in
 /// `window.length`.
 const MAX_EMPTY: usize = 64;
+/// Frames that are led elsewhere at the same time.
+const MAX_LEADS: usize = 200;
 
 /// What the stand-ins of an engine have to say.
 #[derive(Default)]
 pub(crate) struct Desk {
     /// Starts the messages of `frames.js`.
     secret: String,
-    pub leads: Vec<Lead>,
+    leads: Vec<Lead>,
     /// The real documents of the engine.
     reals: BTreeSet<u32>,
     /// What empty documents begin with that are not made yet.
@@ -57,6 +59,9 @@ pub(crate) struct Desk {
     pub notes: Vec<String>,
     /// Whose script runs in a frame of the engine.
     speakers: BTreeMap<FrameId, Speaker>,
+    /// Documents whose script has asked for the window of an empty frame, which
+    /// may not be among the speakers yet.
+    opened: Vec<Weak<RefCell<Services>>>,
 }
 
 /// A document whose script may lead others elsewhere.
@@ -79,37 +84,71 @@ impl Desk {
         speaker.is_some_and(|s| s.own && s.services.as_ptr() == Rc::as_ptr(services))
     }
 
-    /// Where a script leads the document `to`: with the referrer of its own
-    /// document, and only if that may do so now. What the script engine has
-    /// checked are the sandboxes; whether the user has just clicked is known
-    /// here, for each document on its own.
-    pub fn judge(&self, to: u32, request: &NavigationRequest) -> Option<Lead> {
-        let speaker = self.speakers.get(&request.initiator).cloned();
-        // An empty document that nobody has looked at yet belongs to one of
-        // those of the engine, which all have one origin.
-        let speaker = speaker.or_else(|| self.speakers.values().find(|s| s.own).map(|s| Speaker { own: false, ..s.clone() }))?;
-        let services = speaker.services.upgrade()?;
-        let services = services.borrow();
-        let (page, seat) = (&services.page.security, &services.frames.seat);
-        let touched = speaker.own && services.touched.is_some_and(|at: Instant| at.elapsed() < ACTIVATION);
-        let allowed = match to {
-            _ if to == seat.me && speaker.own => true,
-            TOP => page.may_leave_page(touched) && (touched || !request.needs_activation),
-            _ => seat.group.may_lead(seat.me, to),
+    /// Script has asked for the window of a new empty frame in a document.
+    pub fn open(&mut self, services: &Rc<RefCell<Services>>) {
+        self.opened.retain(|o| o.strong_count() > 0 && o.as_ptr() != Rc::as_ptr(services));
+        self.opened.push(Rc::downgrade(services));
+    }
+
+    /// Where a script leads another document: with the referrer of its own, and
+    /// only if that may do so now. What the script engine has checked are the
+    /// sandboxes; what else counts is known here, for each document on its own.
+    pub fn judge(&self, whom: Whom, request: &NavigationRequest) -> Option<Lead> {
+        let speaker = self.speakers.get(&request.initiator);
+        let own = speaker.is_some_and(|s| s.own);
+        // Without a number yet, it is an empty document that script has just
+        // made in one of these.
+        let askers: Vec<_> = match speaker {
+            Some(s) => s.services.upgrade().into_iter().collect(),
+            None => self.opened.iter().filter_map(Weak::upgrade).collect(),
         };
-        if !allowed {
-            page.warn("a frame may not lead the page around it elsewhere".into());
-            return None;
-        }
-        let url = resolve_link(page.url(), page.url(), request.url)?;
-        let mut initiator = page.as_initiator();
-        // It may have given itself another one of its origin.
-        if let Some(own) = Url::parse(request.initiator_url).ok().filter(|u| speaker.own && !matches!(u.scheme(), "about" | "data")) {
-            initiator.url = own;
-        }
         let step = if request.kind == NavigationKind::Push { Step::New } else { Step::Same };
-        let to_url = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
-        Some(Lead { id: to, to: to_url, step })
+        let mut lead = None;
+        for services in &askers {
+            let services = services.borrow();
+            let asker = if own { Asker::of(&services) } else { Asker::within(&services) };
+            let page = &services.page.security;
+            let mut initiator = page.as_initiator();
+            // It may have given itself another one of its origin.
+            if let Some(url) = Url::parse(request.initiator_url).ok().filter(|u| own && !matches!(u.scheme(), "about" | "data")) {
+                initiator.url = url;
+            }
+            if askers.len() > 1 {
+                // Nobody knows which. All of them must be allowed to, and none
+                // is named.
+                initiator.referrer_policy = ReferrerPolicy::NoReferrer;
+            }
+            let url = resolve_link(page.url(), page.url(), request.url)?;
+            let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
+            lead = Some(asker.lead(whom, to, step, request.needs_activation)?);
+        }
+        lead
+    }
+
+    /// Keeps a lead until the session of a document looks. Only the last one for
+    /// each frame counts.
+    pub fn post(&mut self, lead: Lead) {
+        self.leads.retain(|l| l.whom != lead.whom);
+        if self.leads.len() >= MAX_LEADS {
+            self.leads.remove(0);
+        }
+        self.leads.push(lead);
+    }
+
+    fn is_for(lead: &Lead, me: u32) -> bool {
+        !matches!(lead.whom, Whom::Within(around, _) if around != me)
+    }
+
+    pub fn has_leads(&self, me: u32) -> bool {
+        self.leads.iter().any(|l| Desk::is_for(l, me))
+    }
+
+    /// Takes the leads that the session of `me` can pass on. Which frame is that
+    /// of an element is only known to the document around it.
+    pub fn take_leads(&mut self, me: u32) -> Vec<Lead> {
+        let (mine, others) = std::mem::take(&mut self.leads).into_iter().partition(|l| Desk::is_for(l, me));
+        self.leads = others;
+        mine
     }
 }
 
@@ -152,8 +191,8 @@ impl JsHost for StandIn {
 
     fn navigate(&mut self, request: &NavigationRequest) -> bool {
         let desk = &mut *self.desk.borrow_mut();
-        let lead = desk.judge(self.id, request);
-        desk.leads.extend(lead);
+        let lead = desk.judge(Whom::Window(self.id), request);
+        lead.into_iter().for_each(|l| desk.post(l));
         true
     }
 
@@ -196,8 +235,8 @@ struct Known {
 /// there. It has the origin of the document around it, but nobody finds
 /// anything in it, and no script runs there: which sandbox and which policies
 /// hold for the frame now is not known here.
-fn hollow() -> FrameInit {
-    blank(None)
+fn hollow(desk: &Rc<RefCell<Desk>>, id: u32) -> FrameInit {
+    blank(None, desk.clone(), Whom::Window(id))
 }
 
 /// The documents of the page in one engine.
@@ -319,7 +358,7 @@ impl Windows {
             // An empty document is as it was with the first one.
             (k.origin, k.stirs, k.hollow) = (None, false, true);
             self.desk.borrow_mut().speakers.remove(&k.frame);
-            let _ = js.navigate_frame(k.frame, hollow());
+            let _ = js.navigate_frame(k.frame, hollow(&self.desk, id));
         }
     }
 
@@ -449,7 +488,7 @@ impl Windows {
         let is_blank = origin.is_some();
         let init = || {
             if spot.origin.is_none() && mine {
-                return blank(origin);
+                return blank(origin, self.desk.clone(), Whom::Window(spot.id));
             }
             let (url, target) = place_of(&spot.origin);
             let host = StandIn {

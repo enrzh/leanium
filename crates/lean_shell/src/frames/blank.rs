@@ -7,10 +7,12 @@ use std::rc::Rc;
 use lean_dom::NodeId;
 use lean_js::{
     CanvasFont, CanvasTextMetrics, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, JsHost, LogLevel,
-    ScrollBehavior, ScrollBox, ScrollIntoView,
+    NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
 
+use super::windows::Desk;
+use super::Whom;
 use crate::script_host::{Services, ShellHost};
 
 /// Pixels of its pictures; nobody loads any.
@@ -24,10 +26,12 @@ pub(crate) struct Origin {
     pub budget: std::time::Duration,
 }
 
-/// The host. Styles and layout are made when script first asks for them.
+/// The host. What leads it elsewhere is for the document around it. Styles and layout are made when script first asks for them.
 pub(crate) struct Blank {
     origin: Option<Origin>,
     shell: Option<ShellHost>,
+    desk: Rc<RefCell<Desk>>,
+    me: Whom,
 }
 
 impl Blank {
@@ -43,10 +47,10 @@ impl Blank {
 /// The document, under the policies of the page around it and the sandbox of
 /// its element. Without `origin`, nothing in it can be measured and no script
 /// runs.
-pub(crate) fn blank(origin: Option<Origin>) -> FrameInit {
+pub(crate) fn blank(origin: Option<Origin>, desk: Rc<RefCell<Desk>>, me: Whom) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
     let page = origin.as_ref().map(|o| o.page.security.clone());
-    let host = Blank { origin, shell: None };
+    let host = Blank { origin, shell: None, desk, me };
     let document = lean_dom::parse_html(b"", None);
     let init = FrameInit { viewport, ..FrameInit::new(Box::new(host), document, "about:blank") };
     let Some(page) = page else { return init };
@@ -56,6 +60,13 @@ pub(crate) fn blank(origin: Option<Origin>) -> FrameInit {
 
 impl JsHost for Blank {
     fn log(&mut self, _: LogLevel, _: &str) {}
+
+    fn navigate(&mut self, request: &NavigationRequest) -> bool {
+        let desk = &mut *self.desk.borrow_mut();
+        let lead = desk.judge(self.me, request);
+        lead.into_iter().for_each(|l| desk.post(l));
+        true
+    }
 
     fn styles_shadow_trees(&mut self) -> bool {
         self.origin.is_some() || self.shell.is_some()
