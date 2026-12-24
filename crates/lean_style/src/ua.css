@@ -124,6 +124,14 @@ dialog:modal, [popover]:popover-open { -lean-overlay: 1 !important }
 ::backdrop { display: block; position: fixed; inset: 0; -lean-overlay: 1 !important }
 dialog::backdrop { background: rgba(0, 0, 0, .1) }
 [popover]:popover-open::backdrop { pointer-events: none !important; background: transparent }
+:fullscreen:not(:root) {
+  -lean-overlay: 1 !important; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important;
+  min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
+  width: 100% !important; height: 100% !important; transform: none !important; object-fit: contain
+}
+iframe:fullscreen { border: none !important; padding: 0 !important }
+:fullscreen:not(:root)::backdrop { background: black }
+:root:fullscreen::backdrop { display: none !important }
 marquee { display: inline-block; text-align: start }
 
 [dir=ltr i] { direction: ltr }
