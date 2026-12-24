@@ -83,7 +83,7 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 200,
+        std::mem::size_of::<TextStyle>() <= 208,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
@@ -1668,7 +1668,10 @@ fn effects_and_misc() {
         VerticalAlign::Length(LengthPercentage::Percent(0.25))
     );
     assert_eq!(s.text.white_space, WhiteSpace::PreWrap);
-    assert_eq!((r.object_fit, r.line_clamp), (ObjectFit::Cover, Some(3)));
+    assert_eq!(
+        (r.object_fit, s.extra().line_clamp),
+        (ObjectFit::Cover, Some(3))
+    );
     assert_eq!(r.clip.as_ref().unwrap().top, px(1.0));
 }
 
@@ -2729,4 +2732,163 @@ fn boxes_taken_out_of_lines() {
     assert!(of("position: absolute; display: inline"));
     assert!(!of("position: absolute; display: block"));
     assert!(!of("display: inline"));
+}
+
+// ----- properties that few pages set -----
+
+#[test]
+fn rare_properties_cost_nothing_until_used() {
+    let s = inline("color: red; display: flex");
+    assert!(s.text.fine.is_none() && s.rare.extra.is_none());
+    assert_eq!(*s.fine(), FineStyle::default());
+    assert_eq!(*s.extra(), ExtraStyle::default());
+    // The initial values do not count.
+    let s = inline("font: 12px serif; resize: none; caret-color: auto");
+    assert!(s.text.fine.is_none() && s.rare.extra.is_none());
+}
+
+#[test]
+fn values_as_scripts_see_them() {
+    for (property, value, want) in [
+        ("color-scheme", "only light", "light only"),
+        (
+            "font-feature-settings",
+            "\"tnum\", \"liga\" off, \"tnum\" 2",
+            "\"liga\" 0, \"tnum\" 2",
+        ),
+        (
+            "font-variation-settings",
+            "\"wght\" 450.5",
+            "\"wght\" 450.5",
+        ),
+        (
+            "font-variant-numeric",
+            "tabular-nums slashed-zero",
+            "tabular-nums slashed-zero",
+        ),
+        (
+            "font-variant",
+            "small-caps lining-nums",
+            "small-caps lining-nums",
+        ),
+        ("text-underline-offset", "0.25em", "4px"),
+        ("-webkit-text-stroke", "2px red", "2px rgb(255, 0, 0)"),
+        ("-webkit-text-fill-color", "currentcolor", "rgb(0, 0, 0)"),
+        ("touch-action", "pan-y pan-x", "pan-x pan-y"),
+        ("resize", "vertical", "vertical"),
+        ("perspective", "2em", "32px"),
+        (
+            "border-image",
+            "url(a.png) 30 fill / 2px 1 / 3px round",
+            "url(\"a.png\") 30 fill / 2px 1 / 3px round",
+        ),
+        ("text-box", "trim-both cap alphabetic", "cap alphabetic"),
+        (
+            "offset",
+            "path(\"m 1 2 h 3\") 50% auto 45deg",
+            "path(\"M 1 2 H 4\") 50% auto 45deg",
+        ),
+        (
+            "shape-outside",
+            "circle(50%) padding-box",
+            "circle(50% at 50% 50%) padding-box",
+        ),
+        ("zoom", "150%", "1.5"),
+        ("white-space", "wrap", "normal"),
+        ("white-space", "preserve nowrap", "pre"),
+        ("grid-template-areas", "\"a .b\" \".a.\"", ""),
+        (
+            "grid-template-areas",
+            "\"a.b\"\"a...b\"",
+            "\"a . b\" \"a . b\"",
+        ),
+        ("margin", "1px 2px 1px", "1px 2px"),
+        (
+            "font",
+            "italic 12px/2 \"A B\", serif",
+            "italic 12px / 2 \"A B\", serif",
+        ),
+        (
+            "transition",
+            "opacity 1s ease-in, left 0s 2s",
+            "opacity 1s ease-in, left 0s 2s",
+        ),
+        ("background", "red", "rgb(255, 0, 0)"),
+        ("opacity", "calc(25% + 25%)", "0.5"),
+        (
+            "text-shadow",
+            "1px 1px calc(1px - 3px)",
+            "rgb(0, 0, 0) 1px 1px 0px",
+        ),
+    ] {
+        let s = inline(&format!("{property}: {value}"));
+        let got = property_value(&s, property).unwrap_or_default();
+        let want = if want.is_empty() { "none" } else { want };
+        assert_eq!(got, want, "{property}: {value}");
+    }
+    // Every longhand has a text but one.
+    let s = ComputedStyle::default();
+    for name in [
+        "cursor", "contain", "quotes", "content", "clip", "mask", "columns", "border",
+    ] {
+        assert!(property_value(&s, name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn fine_properties_inherit_and_fonts_reset_them() {
+    let doc = parse_html(
+        b"<style>div { font-feature-settings: 'tnum'; caret-color: red; resize: both }
+          i { font: 20px serif }</style><div><b></b><i></i></div>",
+        None,
+    );
+    let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    let of = |tag: &str| {
+        let is = |n: &NodeId| {
+            doc.tag_name(*n)
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        };
+        map.get(doc.descendants(doc.root()).find(is).unwrap())
+            .unwrap()
+            .clone()
+    };
+    let (b, i) = (of("b"), of("i"));
+    assert_eq!(b.fine().font_feature_settings.len(), 1);
+    assert_eq!(b.fine().caret_color, Some(Color::Rgba(RED)));
+    assert_eq!(b.extra().resize, Resize::None);
+    assert!(i.fine().font_feature_settings.is_empty());
+    assert!(i.fine().caret_color.is_some());
+}
+
+#[test]
+fn colours_go_by_the_colour_scheme() {
+    let of = |css: &str, dark: bool| {
+        let doc = parse_html(
+            format!("<p style='{css}; color: light-dark(red, blue)'>").as_bytes(),
+            None,
+        );
+        let mut cx = StyleContext::new(800.0, 600.0);
+        cx.color_scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        let map = compute_styles(&doc, &cx);
+        let p = doc
+            .descendants(doc.root())
+            .find(|n| doc.tag(*n) == Some(lean_dom::atoms::P));
+        map.get(p.unwrap()).unwrap().text.color
+    };
+    assert_eq!(of("", true), RED);
+    assert_eq!(of("color-scheme: light dark", true), BLUE);
+    assert_eq!(of("color-scheme: light dark", false), RED);
+    assert_eq!(of("color-scheme: dark", false), BLUE);
+    assert_eq!(of("color-scheme: light", true), RED);
+}
+
+#[test]
+fn what_nobody_paints_is_not_supported() {
+    assert!(supports_property("text-box", "trim-both cap alphabetic"));
+    assert!(!supports_property("offset-path", "none"));
+    assert!(supports_property("touch-action", "none"));
 }

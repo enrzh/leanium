@@ -1507,7 +1507,7 @@ impl<'a> Painter<'a> {
     /// Draws what stands after some text at the end of its line.
     fn after(&mut self, info: u32, f: &Frag, end: f32, y: f32, ink: Color) {
         if f.hyphen {
-            let text = self.st(f.id).text.hyphenate_character.clone();
+            let text = self.st(f.id).fine().hyphenate_character.clone();
             self.runs(info, text.as_deref().unwrap_or("-"), f, end, y, ink, None);
         }
         if f.ellipsis {

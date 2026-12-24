@@ -1191,7 +1191,10 @@ impl Styler {
         let doc = tree.doc;
         if tree.flat {
             let kids = |n| doc.flat_children(n).filter(|n| doc.is_element(*n));
-            self.visit(tree, root, skip_hidden, source, map, kids);
+            match self.clock {
+                None => self.visit::<false, _>(tree, root, skip_hidden, source, map, kids),
+                Some(_) => self.visit::<true, _>(tree, root, skip_hidden, source, map, kids),
+            }
         } else {
             // The next one is looked up when it is its turn. After the last,
             // nobody asks again: it would start over.
@@ -1205,12 +1208,15 @@ impl Styler {
                     last
                 })
             };
-            self.visit(tree, root, skip_hidden, source, map, kids);
+            match self.clock {
+                None => self.visit::<false, _>(tree, root, skip_hidden, source, map, kids),
+                Some(_) => self.visit::<true, _>(tree, root, skip_hidden, source, map, kids),
+            }
         }
     }
 
     /// Visits the tree in document order with an explicit stack.
-    fn visit<K: Iterator<Item = NodeId>>(
+    fn visit<const MOVES: bool, K: Iterator<Item = NodeId>>(
         &mut self,
         tree: &Tree,
         root: NodeId,
@@ -1230,8 +1236,11 @@ impl Styler {
             self.trim_caches(CACHE_BUDGET);
             let found = source.find(cur);
             let parent = open.last().map(|o| o.1);
-            let was = self.was(cur, hidden.last().copied());
-            let s = self.element(doc, cur, parent, &found, source.lists(), Some(was));
+            let mut was = Was::NOTHING;
+            if MOVES {
+                was = self.was(cur, hidden.last().copied());
+            }
+            let s = self.element::<MOVES>(doc, cur, parent, &found, source.lists(), &was);
             map.index[cur.index()] = s.element;
             map.elements += 1;
             if s.pseudo != [NONE; PSEUDOS] {
@@ -1243,7 +1252,7 @@ impl Styler {
             if !(skip_hidden && self.is_hidden(s.element)) {
                 let mut kids = kids(cur);
                 if let Some(child) = kids.next() {
-                    if self.clock.is_some() {
+                    if MOVES {
                         let own = self.is_hidden(s.element);
                         hidden.push((was.hidden.0, was.hidden.1 || own));
                     }
@@ -1262,7 +1271,9 @@ impl Styler {
                 }
                 source.close(*mark);
                 open.pop();
-                hidden.pop();
+                if MOVES {
+                    hidden.pop();
+                }
             }
         }
     }
@@ -1272,11 +1283,8 @@ impl Styler {
     /// state from before in it.
     fn was(&self, id: NodeId, around: Option<(bool, bool)>) -> Was {
         let mut was = Was {
-            styles: Styled {
-                element: NONE,
-                pseudo: [NONE; PSEUDOS],
-            },
             hidden: around.unwrap_or_default(),
+            ..Was::NOTHING
         };
         if let Some(b) = &self.before {
             was.styles = Styled {
@@ -1309,14 +1317,14 @@ impl Styler {
     }
 
     /// The styles for an element with these matches.
-    pub fn element(
+    pub fn element<const MOVES: bool>(
         &mut self,
         doc: &Document,
         id: NodeId,
         parent: Option<u32>,
         found: &Found,
         lists: &Lists,
-        was: Option<Was>,
+        was: &Was,
     ) -> Styled {
         let (mut hint, mut inline) = (NONE, NONE);
         if found.attrs {
@@ -1333,14 +1341,13 @@ impl Styler {
                 inside = Some(size);
             }
         }
-        // Without a clock nothing moves.
-        let was = was.filter(|_| self.clock.is_some());
-        if let Some(was) = was {
+        // Without a clock nothing moves, nor on pages that do not ask for it.
+        if MOVES && (self.has_motion || self.animations.is_some()) {
             if let Some(a) = &mut self.animations {
                 a.note_parent(parent);
             }
             if self.may_move(id, 0, parent, element) {
-                element = self.animated(id, 0, key, element, inside, was, lists);
+                element = self.animated(doc, id, 0, key, element, inside, *was, lists);
             }
         }
         if parent == NONE {
@@ -1362,7 +1369,6 @@ impl Styler {
         }
         // Also of those without a box, which may get one from a container query.
         let mut inside = [0; PSEUDOS];
-        let hidden = self.is_hidden(element);
         let mut pseudo = |which: usize| {
             let list = found.pseudo[which];
             if list == 0 {
@@ -1384,13 +1390,14 @@ impl Styler {
             if which == 4 {
                 i = self.letter(i);
             }
-            if let Some(mut was) = was {
+            if MOVES && (self.has_motion || self.animations.is_some()) {
                 if let Some(a) = &mut self.animations {
                     a.note_parent(element);
                 }
                 if self.may_move(id, which + 1, element, i) {
-                    was.hidden.1 |= hidden;
-                    i = self.animated(id, which + 1, key, i, None, was, lists);
+                    let mut was = *was;
+                    was.hidden.1 |= self.is_hidden(element);
+                    i = self.animated(doc, id, which + 1, key, i, None, was, lists);
                 }
             }
             match self.styles[i as usize].rare.content {

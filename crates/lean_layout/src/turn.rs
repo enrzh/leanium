@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use lean_paint::{Affine, CornerRadii, Orientation, Rect};
 use lean_style::{
-    BorderStyle, ComputedStyle, CornerRadius, Display, LengthPercentage, List, Shadow,
+    BorderStyle, ComputedStyle, CornerRadius, Display, ExtraStyle, LengthPercentage, List, Shadow,
     TextCombineUpright, TextOrientation, TextStyle, TransformOp, WritingMode,
 };
 
@@ -363,11 +363,16 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
     r.column_rule_color = from.column_rule_color;
     r.column_fill = from.column_fill;
     r.text_overflow = from.text_overflow.clone();
-    r.line_clamp = from.line_clamp;
-    r.block_ellipsis = from.block_ellipsis.clone();
-    r.continue_ = from.continue_;
-    r.box_orient = from.box_orient;
-    r.text_box_trim = from.text_box_trim;
+    if let Some(from) = &from.extra {
+        r.extra = Some(Rc::new(ExtraStyle {
+            text_box_trim: from.text_box_trim,
+            line_clamp: from.line_clamp,
+            block_ellipsis: from.block_ellipsis.clone(),
+            continue_: from.continue_,
+            box_orient: from.box_orient,
+            ..Default::default()
+        }));
+    }
     out
 }
 

@@ -9,7 +9,7 @@ use lean_paint::visual_order;
 use lean_style::{
     BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, LineBreak,
     OverflowWrap, Position, TextAlign, TextAlignLast, TextBoxTrim, TextJustify, TextOverflow,
-    TextStyle, TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
+    TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
@@ -383,7 +383,7 @@ impl Engine<'_> {
         }
         let style = self.style_on(id, s.lead);
         let info = self.texts.index(style, self.styles, self.fonts);
-        let hyphen = st.text.hyphenate_character.clone();
+        let hyphen = st.fine().hyphenate_character.clone();
         let hyphen = hyphen.as_deref().unwrap_or("-");
         let runs = self.texts.shape(info, false, hyphen, self.fonts);
         runs.iter().map(|r| r.advance).sum()
@@ -528,7 +528,7 @@ impl Engine<'_> {
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
-                        _ if st.text.line_break == LineBreak::Anywhere => Some(true),
+                        _ if st.fine().line_break == LineBreak::Anywhere => Some(true),
                         (WordBreak::BreakWord, _)
                         | (_, OverflowWrap::BreakWord | OverflowWrap::Anywhere) => Some(false),
                         _ => None,
@@ -673,7 +673,10 @@ impl Engine<'_> {
                 let st = &self.st(k.id).text;
                 let lang = st.lang.as_ref().map_or("", |l| l);
                 let part = k.off as usize..(k.off + k.len) as usize;
-                let rule = (st.line_break, st.word_break == WordBreak::BreakAll);
+                let rule = (
+                    self.st(k.id).fine().line_break,
+                    st.word_break == WordBreak::BreakAll,
+                );
                 crate::breaks::soften(text, part, rule, lang, &mut |i| {
                     more.push((i as u32, false))
                 });
@@ -1212,7 +1215,7 @@ impl Engine<'_> {
                 TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft
             )
         };
-        let left = left(st.text.text_align) && left(align_last(&st.text));
+        let left = left(st.text.text_align) && left(align_last(st));
         let plain = |k: &Item| match k.is {
             Is::Text | Is::Break | Is::Close | Is::Abs => true,
             Is::Atom | Is::Float => false,
@@ -1283,7 +1286,7 @@ impl Engine<'_> {
                 filled: false,
             },
             align: st.text.text_align,
-            align_last: align_last(&st.text),
+            align_last: align_last(st),
             ellipsis: self.t.b(owner).has(CLIP)
                 && self.st(owner).rare.text_overflow != TextOverflow::Clip,
             dots: match &self.st(owner).rare.text_overflow {
@@ -1557,7 +1560,7 @@ impl Engine<'_> {
         cx.ellipsis = true;
         cx.dots = Some(
             self.st(root)
-                .rare
+                .extra()
                 .block_ellipsis
                 .clone()
                 .unwrap_or_else(|| "".into()),
@@ -2109,7 +2112,7 @@ impl Engine<'_> {
         // Horizontal placement.
         let room = r - l;
         let mut spread = justify && room - pen > 0.0;
-        if spread && self.st(cx.id).text.text_justify == TextJustify::None {
+        if spread && self.st(cx.id).fine().text_justify == TextJustify::None {
             spread = false;
         }
         if s.bidi {
@@ -2234,12 +2237,12 @@ impl Engine<'_> {
     /// Applies `text-box-trim` to an inline box on a line of block `id`.
     #[inline]
     fn trim_box(&mut self, e: &mut Entry, o: &Open, id: u32) {
-        let trim = self.st(o.id).rare.text_box_trim;
+        let trim = self.st(o.id).extra().text_box_trim;
         if trim == TextBoxTrim::None {
             return;
         }
         let (over, under) = self.text_edges(o.style);
-        let mut sides = [trim != TextBoxTrim::End, trim != TextBoxTrim::Start];
+        let mut sides = [trim != TextBoxTrim::TrimEnd, trim != TextBoxTrim::TrimStart];
         if self.t.turns && Turn::inside(self.st(id)) == Turn::LeftRight {
             sides.reverse();
         }
@@ -2476,8 +2479,8 @@ impl Entry {
 }
 
 /// Alignment of lines at the end of a paragraph.
-fn align_last(st: &TextStyle) -> TextAlign {
-    match (st.text_align_last, st.text_align) {
+fn align_last(st: &ComputedStyle) -> TextAlign {
+    match (st.fine().text_align_last, st.text.text_align) {
         (TextAlignLast::Auto | TextAlignLast::MatchParent, TextAlign::Justify) => TextAlign::Start,
         (TextAlignLast::Auto | TextAlignLast::MatchParent, a) => a,
         (TextAlignLast::Start, _) => TextAlign::Start,

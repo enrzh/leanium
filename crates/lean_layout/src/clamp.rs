@@ -27,11 +27,12 @@ pub struct Clamp {
 /// Whether a block with this style leaves out what comes after some lines.
 pub fn clamps(st: &ComputedStyle) -> bool {
     let r = &st.rare;
-    match r.continue_ {
+    let x = st.extra();
+    match x.continue_ {
         Continue::Auto => false,
         Continue::Legacy => {
-            r.line_clamp.is_some()
-                && r.box_orient == BoxOrient::Vertical
+            x.line_clamp.is_some()
+                && x.box_orient == BoxOrient::Vertical
                 && r.column_count.is_none()
                 && r.column_width.is_none()
         }
@@ -58,8 +59,8 @@ impl Engine<'_> {
         flow: &mut dyn FnMut(&mut Self, &mut Flow, bool),
     ) {
         let st = self.st(id);
-        let limit = limit.filter(|_| st.rare.continue_ != Continue::Legacy);
-        let mut left = st.rare.line_clamp.unwrap_or(u32::MAX).max(1);
+        let limit = limit.filter(|_| st.extra().continue_ != Continue::Legacy);
+        let mut left = st.extra().line_clamp.unwrap_or(u32::MAX).max(1);
         // Layout could not go on in the middle of this.
         if let Some(p) = &mut self.pace {
             p.hold += 1;

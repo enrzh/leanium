@@ -266,11 +266,19 @@ macro_rules! keyword_parsers {
     )*};
 }
 keyword_parsers! {
+    skip_ink: SkipInk, text_align_last: TextAlignLast, text_justify: TextJustify, text_rendering: TextRendering,
+    line_break: LineBreak, font_kerning: FontKerning, optical_sizing: OpticalSizing,
+    font_variant_position: FontVariantPosition, font_variant_emoji: FontVariantEmoji, font_smoothing: FontSmoothing,
+    print_color_adjust: PrintColorAdjust, forced_color_adjust: ForcedColorAdjust, interpolate_size: InterpolateSize,
+    text_box_trim: TextBoxTrim, resize: Resize, overflow_anchor: OverflowAnchor, field_sizing: FieldSizing,
+    backface_visibility: BackfaceVisibility, transform_style: TransformStyle, transform_box: TransformBox,
+    box_decoration_break: BoxDecorationBreak, vector_effect: VectorEffect, mask_type: MaskType,
+    mask_border_mode: MaskBorderMode, baseline_source: BaselineSource,
     position: Position, float: Float, clear: Clear, box_sizing: BoxSizing, overflow: Overflow,
     scroll_behavior: ScrollBehavior, overscroll_behavior: OverscrollBehavior, snap_stop: SnapStop,
     snap_axis: SnapAxis, snap_edge: SnapEdge, scrollbar_width: ScrollbarWidth,
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
-    text_align_last: TextAlignLast, text_justify: TextJustify, line_break: LineBreak, white_space: WhiteSpace, word_break: WordBreak,
+       white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
@@ -279,7 +287,7 @@ keyword_parsers! {
     content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
-    continue_: Continue, box_orient: BoxOrient, text_box_trim: TextBoxTrim, flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
+    continue_: Continue, box_orient: BoxOrient,  flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
     object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
 }
@@ -651,7 +659,7 @@ pub(crate) fn positive(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> {
     }
 }
 
-fn peek<'i>(input: &mut Parser<'i>) -> Option<Token<'i>> {
+pub(crate) fn peek<'i>(input: &mut Parser<'i>) -> Option<Token<'i>> {
     let state = input.state();
     let t = input.next().ok().cloned();
     input.reset(&state);
@@ -661,6 +669,14 @@ fn peek<'i>(input: &mut Parser<'i>) -> Option<Token<'i>> {
 /// A length without percentages.
 pub(crate) fn length(input: &mut Parser, cx: &Cx) -> Res<f32> {
     match length_percentage(input, cx)? {
+        LengthPercentage::Px(v) => Ok(v),
+        _ => err(),
+    }
+}
+
+/// A length that is not negative; calculations stop at 0.
+pub(crate) fn positive_length(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    match positive(input, cx)? {
         LengthPercentage::Px(v) => Ok(v),
         _ => err(),
     }
@@ -703,7 +719,15 @@ fn fraction(input: &mut Parser, cx: &Cx) -> Res<f32> {
     if let Ok(p) = input.try_parse(|i| i.expect_percentage()) {
         return Ok(finite(p));
     }
-    number(input, cx)
+    if !matches!(peek(input), Some(Token::Function(_))) {
+        return number(input, cx);
+    }
+    input
+        .try_parse(|i| number(i, cx))
+        .or_else(|_| match length_percentage(input, cx)? {
+            LengthPercentage::Percent(v) => Ok(v),
+            _ => err(),
+        })
 }
 
 pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
@@ -1097,7 +1121,9 @@ pub(crate) fn font_weight(input: &mut Parser, cx: &Cx) -> Res<u16> {
     }) {
         return Ok(w);
     }
+    let calc = matches!(peek(input), Some(Token::Function(_)));
     let n = number(input, cx)?;
+    let n = if calc { n.clamp(1.0, 1000.0) } else { n };
     if (1.0..=1000.0).contains(&n) {
         Ok(n as u16)
     } else {
@@ -1204,66 +1230,6 @@ pub(crate) fn max_lines(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
     match integer(input, cx)? {
         n if n > 0 => Ok(Some(n as u32)),
         _ => err(),
-    }
-}
-
-pub(crate) fn text_box_edge(input: &mut Parser, _: &Cx) -> Res<TextBoxEdge> {
-    if try_word(input, "auto") {
-        return Ok(TextBoxEdge::Auto);
-    }
-    let edge = |s: &str, words: &[&'static str]| {
-        let word = words.iter().find(|w| s.eq_ignore_ascii_case(w));
-        word.copied()
-    };
-    const OVER: [&str; 5] = ["text", "ideographic", "ideographic-ink", "cap", "ex"];
-    const UNDER: [&str; 4] = ["text", "ideographic", "ideographic-ink", "alphabetic"];
-    let Some(over) = try_ident(input, |s| edge(s, &OVER)) else {
-        ident(input, |s| edge(s, &["alphabetic"]))?;
-        return Ok(TextBoxEdge::Alphabetic);
-    };
-    let under = try_ident(input, |s| edge(s, &UNDER));
-    let under = under.unwrap_or(match over {
-        "cap" | "ex" => "text",
-        both => both,
-    });
-    TextBoxEdge::from_edges(over, under)
-        .ok_or(())
-        .or_else(|()| err())
-}
-
-/// `None` is `auto`.
-pub(crate) fn hyphenate_character(input: &mut Parser, _: &Cx) -> Res<Option<ThinStr>> {
-    if try_word(input, "auto") {
-        return Ok(None);
-    }
-    Ok(Some(input.expect_string()?.as_ref().into()))
-}
-
-/// `hanging-punctuation`: 1 is `first`, 2 `last`, 4 `force-end` and 8
-/// `allow-end`.
-pub(crate) fn hanging_punctuation(input: &mut Parser, _: &Cx) -> Res<u8> {
-    if try_word(input, "none") {
-        return Ok(0);
-    }
-    let mut out = 0;
-    while !input.is_exhausted() {
-        let word = input.expect_ident_cloned()?;
-        let is = |s: &str| word.eq_ignore_ascii_case(s);
-        let bit = match () {
-            _ if is("first") => 1,
-            _ if is("last") => 2,
-            _ if is("force-end") => 4,
-            _ if is("allow-end") => 8,
-            _ => return err(),
-        };
-        if out & bit != 0 || bit > 2 && out > 3 {
-            return err();
-        }
-        out |= bit;
-    }
-    match out {
-        0 => err(),
-        v => Ok(v),
     }
 }
 
@@ -2639,14 +2605,11 @@ fn shadow(input: &mut Parser, cx: &Cx, is_box: bool) -> Res<Shadow> {
         {
             let l = lengths.get_or_insert([0.0; 4]);
             l[1] = length(input, cx)?;
-            for slot in l.iter_mut().skip(2).take(if is_box { 2 } else { 1 }) {
-                match input.try_parse(|i| length(i, cx)) {
-                    Ok(v) => *slot = v,
-                    Err(_) => break,
+            if let Ok(v) = input.try_parse(|i| positive_length(i, cx)) {
+                l[2] = v;
+                if is_box {
+                    l[3] = input.try_parse(|i| length(i, cx)).unwrap_or(0.0);
                 }
-            }
-            if l[2] < 0.0 {
-                return err();
             }
         } else if col.is_none() {
             col = Some(color(input, cx)?);
@@ -2818,7 +2781,9 @@ fn filter_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<FilterFunction> {
         match i.is_exhausted() {
             true => Ok(1.0),
             false => {
+                let calc = matches!(peek(i), Some(Token::Function(_)));
                 let v = fraction(i, cx)?;
+                let v = if calc { v.max(0.0) } else { v };
                 (v >= 0.0)
                     .then_some(v.min(most))
                     .ok_or_else(|| ParseError::custom(()))
@@ -2973,7 +2938,7 @@ pub(crate) fn is_path_data(text: &str) -> bool {
     true
 }
 
-fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
+pub(crate) fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
     let radius = |i: &mut Parser| -> Res<ShapeRadius> {
         if try_word(i, "closest-side") {
             return Ok(ShapeRadius::ClosestSide);
@@ -2981,13 +2946,7 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
         if try_word(i, "farthest-side") {
             return Ok(ShapeRadius::FarthestSide);
         }
-        let r = length_percentage(i, cx)?;
-        let negative = r.to_px().is_some_and(|r| r < 0.0);
-        if negative {
-            err()
-        } else {
-            Ok(ShapeRadius::Length(r))
-        }
+        positive(i, cx).map(ShapeRadius::Length)
     };
     let centre = |i: &mut Parser| -> Res<Position2D> {
         if try_word(i, "at") {
@@ -3081,7 +3040,10 @@ pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>
 }
 
 /// One to four values for the sides or corners, clockwise.
-fn four<T: Clone>(input: &mut Parser, mut one: impl FnMut(&mut Parser) -> Res<T>) -> Res<[T; 4]> {
+pub(crate) fn four<T: Clone>(
+    input: &mut Parser,
+    mut one: impl FnMut(&mut Parser) -> Res<T>,
+) -> Res<[T; 4]> {
     let a = one(input)?;
     let mut or = |d: &T| input.try_parse(&mut one).unwrap_or_else(|_| d.clone());
     let b = or(&a);
@@ -3690,12 +3652,36 @@ pub(crate) fn fit_tolerance(input: &mut Parser, cx: &Cx) -> Res<FitTolerance> {
     positive(input, cx).map(FitTolerance::Length)
 }
 
+/// The names and the runs of dots, which need no space around them.
+fn area_cells(row: &str) -> Res<Vec<&str>> {
+    let mut out = Vec::new();
+    for word in row.split_ascii_whitespace() {
+        let mut rest = word;
+        while let Some(first) = rest.chars().next() {
+            let kind = |c: char| match c {
+                '.' => 0,
+                '-' | '_' | '0'..='9' | 'a'..='z' | 'A'..='Z' => 1,
+                c if !c.is_ascii() => 1,
+                _ => 2,
+            };
+            if kind(first) == 2 {
+                return err();
+            }
+            let end = rest.find(|c| kind(c) != kind(first));
+            let (cell, more) = rest.split_at(end.unwrap_or(rest.len()));
+            out.push(cell);
+            rest = more;
+        }
+    }
+    Ok(out)
+}
+
 /// Builds the areas from one string per row.
 pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
     let mut areas: Vec<GridArea> = Vec::new();
     let mut columns = 0;
     for (r, row) in rows.iter().enumerate() {
-        let cells: Vec<&str> = row.split_ascii_whitespace().collect();
+        let cells = area_cells(row)?;
         if cells.is_empty() || (r > 0 && cells.len() != columns) {
             return err();
         }
@@ -3723,7 +3709,7 @@ pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
     }
     // Every area must be a filled rectangle.
     let mut cells = vec![0u32; areas.len()];
-    for name in rows.iter().flat_map(|r| r.split_ascii_whitespace()) {
+    for name in rows.iter().flat_map(|r| area_cells(r).unwrap_or_default()) {
         if let Some(i) = areas.iter().position(|a| &*a.name == name) {
             cells[i] += 1;
         }

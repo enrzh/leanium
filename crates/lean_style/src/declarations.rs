@@ -408,6 +408,38 @@ fn is_shape(text: &str) -> bool {
     shapes.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
+/// Properties that scripts can read and animate, but that nobody lays out or
+/// paints yet. A page that asks first gets to know, so that it can do without.
+const AWAITED: &[&str] = &[
+    "border-image",
+    "corner-shape",
+    "field-sizing",
+    "font-palette",
+    "font-size-adjust",
+    "hanging-punctuation",
+    "interpolate-size",
+    "mask-border",
+    "offset",
+    "overflow-clip-margin",
+    "shape-image-threshold",
+    "shape-margin",
+    "shape-outside",
+    "text-emphasis",
+    "view-transition-name",
+    "zoom",
+];
+
+/// Whether a property, or the shorthand that it belongs to, is one of these.
+fn is_awaited(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("-webkit-").unwrap_or(&name);
+    let part = |a: &&str| {
+        name.strip_prefix(*a)
+            .is_some_and(|r| r.is_empty() || r.starts_with('-'))
+    };
+    AWAITED.iter().any(|a| part(a))
+}
+
 /// Shapes and filters that are not painted; they only change the order of
 /// layers and where fixed boxes belong.
 fn only_stacks(name: &str, text: &str) -> bool {
@@ -513,5 +545,7 @@ pub(crate) fn parse_style_attribute(text: &str, env: &Rc<Env>) -> Block {
 /// `CSS.supports(name, value)`.
 pub fn supports_property(name: &str, value: &str) -> bool {
     // Pages have to know that these are not painted.
-    !only_stacks(name, value) && BlockBuilder::new(Rc::default()).add(name, value)
+    !is_awaited(name)
+        && !only_stacks(name, value)
+        && BlockBuilder::new(Rc::default()).add(name, value)
 }

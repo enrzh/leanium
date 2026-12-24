@@ -830,3 +830,134 @@ fn the_host_can_ask_for_less_motion() {
         assert_eq!(width.as_deref(), Some(want));
     }
 }
+
+/// Whether `reach` has the box at all times, as a script would see it.
+fn stays_within(css: &str, inner: &str) -> Reach {
+    let size = (40.0, 20.0);
+    let mut p = Page::new(&format!("<style>{css}</style><p id=a {inner}>x"));
+    let r = p.map.reach(p.id("a"), AnimatedPart::Element, size);
+    let r = r.unwrap_or_else(|| panic!("no bound: {css}"));
+    for at in 0..=400 {
+        p.tick(f64::from(at) * 5.0);
+        let s = p.style("a");
+        let o = &s.rare.transform_origin;
+        let o = (o.x.resolve(size.0), o.y.resolve(size.1));
+        for (x, y) in [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0)] {
+            let (mut x, mut y) = (x - o.0, y - o.1);
+            let all: Vec<TransformOp> = s.transforms().cloned().collect();
+            for op in all.iter().rev() {
+                (x, y) = match op {
+                    TransformOp::Matrix([a, b, c, d, e, f]) => {
+                        (a * x + c * y + e, b * x + d * y + f)
+                    }
+                    TransformOp::Translate(u, v) => (x + u.resolve(size.0), y + v.resolve(size.1)),
+                    TransformOp::Scale(u, v) => (x * u, y * v),
+                    TransformOp::Rotate(a) => {
+                        let (sin, cos) = a.to_radians().sin_cos();
+                        (x * cos - y * sin, x * sin + y * cos)
+                    }
+                    TransformOp::Skew(u, v) => {
+                        (x + u.to_radians().tan() * y, y + v.to_radians().tan() * x)
+                    }
+                };
+            }
+            let (x, y) = (x + o.0, y + o.1);
+            let fits = x >= r.left - 0.01
+                && x <= r.right + 0.01
+                && y >= r.top - 0.01
+                && y <= r.bottom + 0.01;
+            assert!(fits, "{x} {y} at {at} is not in {r:?} of {css}");
+        }
+    }
+    r
+}
+
+#[test]
+fn how_far_transforms_reach() {
+    let run = "#a { animation: k 1s infinite linear }";
+    let r = stays_within(
+        &format!("{run} @keyframes k {{ to {{ rotate: 360deg }} }}"),
+        "",
+    );
+    let half = 500f32.sqrt();
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    assert!(near(r.left, 20.0 - half) && near(r.right, 20.0 + half));
+    assert!(near(r.top, 10.0 - half) && near(r.bottom, 10.0 + half));
+    let still = stays_within("#a { transform: translate(50%, 5px) }", "");
+    assert_eq!(
+        still,
+        Reach {
+            left: 20.0,
+            top: 5.0,
+            right: 60.0,
+            bottom: 25.0
+        }
+    );
+    for frames in [
+        "from { transform: translateX(-100%) } to { transform: translateX(300%) }",
+        "0% { transform: scale(0) } 30% { transform: scale(3, 2) } to { transform: none }",
+        "from { transform: rotate(30deg) translate(90px) } to { transform: translate(9px) skewX(40deg) }",
+        "from { transform: matrix(1, 0, 0, 1, 0, 0) } to { transform: matrix(-1, 2, 3, 4, 5, 6) }",
+        "from { transform: matrix(1, 0, 0, 0, 0, 0) } to { transform: scale(3) rotate(9deg) }",
+        "from { transform-origin: 0 0; scale: 2 } to { transform-origin: 100% 300%; rotate: 90deg }",
+        "from { translate: 10px 90px } 50% { rotate: -200deg } to { transform: skew(20deg, 50deg) }",
+        "50% { animation-timing-function: cubic-bezier(0.1, -3, 0.9, 4); transform: translateY(9px) }",
+        "50% { animation-timing-function: steps(3, jump-both); translate: 5px; transform: scale(2) }",
+        "50% { animation-timing-function: linear(0, 3 20%, -2 60%, 1); transform: rotate(1turn) }",
+    ] {
+        let start = "transform: rotate(10deg)";
+        stays_within(&format!("{run} @keyframes k {{ {frames} }}"), "");
+        stays_within(&format!("#a {{ {start} }} {run} @keyframes k {{ {frames} }}"), "");
+        let sum = "#a { animation: j 700ms infinite alternate, k 1s infinite;
+            animation-composition: replace, add; translate: 3px }
+            @keyframes j { from { transform: scale(2) } to { transform: rotate(80deg) scale(3) } }";
+        if !frames.starts_with("50%") && !frames.starts_with("from { translate") && !frames.contains("rotate: 90deg") {
+            stays_within(&format!("{sum} @keyframes k {{ {frames} }}"), "");
+        }
+    }
+    let p = Page::new(&format!(
+        "<style>{run} @keyframes k {{ to {{ transform: skewX(200deg) }} }}</style><p id=a>x"
+    ));
+    let part = AnimatedPart::Element;
+    assert_eq!(p.map.reach(p.id("a"), part, (9.0, 9.0)), None);
+}
+
+#[test]
+fn everything_again_without_a_list_of_changes() {
+    let mut p = Page::new(
+        "<style>.m { animation: k 1s linear both } @keyframes k { from { left: 0 } to { left: 100px } }
+         .t { transition: width 1s linear; width: 0 } .t.on { width: 100px }</style>
+         <div id=a class=m></div><div id=b class=t></div><p id=c class=m></p>",
+    );
+    p.tick(500.0);
+    let (b, c) = (p.id("b"), p.id("c"));
+    p.doc.set_attr(b, "class", "t on").unwrap();
+    p.map.restyle_all(&p.doc, &p.cx, &p.sheets);
+    p.tick(750.0);
+    assert_eq!(p.get("a", "left"), "75px");
+    assert_eq!(p.get("b", "width"), "25px");
+
+    // Ids of nodes that are gone go to others.
+    let a = p.id("a");
+    let body = p.doc.parent(a).unwrap();
+    p.doc.remove(a).unwrap();
+    p.doc.remove(c).unwrap();
+    let new = p.doc.create_element("i");
+    assert_eq!(new, c, "an element with another name is noticed");
+    p.doc.append_child(body, new).unwrap();
+    p.doc.set_attr(new, "id", "c").unwrap();
+    p.doc.set_attr(new, "class", "m").unwrap();
+    let new = p.doc.create_element("div");
+    assert_eq!(new, a);
+    p.doc.append_child(body, new).unwrap();
+    p.doc.set_attr(new, "id", "a").unwrap();
+    p.doc.set_attr(new, "class", "m").unwrap();
+    p.map.forget_freed([a]);
+    p.map.restyle_all(&p.doc, &p.cx, &p.sheets);
+    assert_eq!(p.get("a", "left"), "0px");
+    assert_eq!(p.get("c", "left"), "0px");
+    assert_eq!(p.get("b", "width"), "25px");
+    let events = p.tick(1000.0);
+    assert!(!events.iter().any(|e| e.contains("cancel")), "{events:?}");
+    assert_eq!(p.get("a", "left"), "25px");
+}

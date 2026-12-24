@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use lean_style::{ComputedStyle, TextBoxTrim};
+use lean_style::{ComputedStyle, TextBoxEdge, TextBoxTrim, TextEdge};
 
 use crate::boxes::*;
 use crate::engine::Engine;
@@ -23,7 +23,7 @@ pub struct Trim {
 pub fn any(styles: &[Rc<ComputedStyle>]) -> bool {
     styles
         .iter()
-        .any(|s| s.rare.text_box_trim != TextBoxTrim::None)
+        .any(|s| s.extra().text_box_trim != TextBoxTrim::None)
 }
 
 /// The block with the first or last line of `id`: only the first or last block
@@ -54,14 +54,14 @@ pub fn find_trims(t: &mut Tree, styles: &[Rc<ComputedStyle>]) {
     let mut found = Vec::new();
     for id in 0..t.boxes.len() as u32 {
         let b = t.b(id);
-        let trim = styles[b.style as usize].rare.text_box_trim;
+        let trim = styles[b.style as usize].extra().text_box_trim;
         // Anonymous boxes share the style of the box around them.
         let own = b.node != 0 || b.parent == NONE || t.b(b.parent).style != b.style;
         if trim == TextBoxTrim::None || !own || !matches!(b.kind, Kind::Block | Kind::Cell) {
             continue;
         }
         for end in [false, true] {
-            let ok = trim == TextBoxTrim::Both || (trim == TextBoxTrim::End) == end;
+            let ok = trim == TextBoxTrim::TrimBoth || (trim == TextBoxTrim::TrimEnd) == end;
             if let Some(at) = line_at(t, id, end).filter(|_| ok) {
                 found.push((at, end));
             }
@@ -81,23 +81,26 @@ impl Engine<'_> {
     /// How far the edges for `text-box-edge` are above and below the baseline.
     pub fn text_edges(&mut self, style: u32) -> (f32, f32) {
         let info = self.font(style);
-        let text = self.styles[style as usize].text.clone();
+        let edge = self.styles[style as usize].fine().text_box_edge;
         let m = self
             .fonts
             .primary_font(self.texts.request(&info), info.size)
             .map(|id| self.fonts.metrics(id, info.size))
             .unwrap_or_default();
-        let (over, under) = text.text_box_edge.edges();
+        let (over, under) = match edge {
+            TextBoxEdge::Auto => (TextEdge::Text, TextEdge::Text),
+            TextBoxEdge::Edges(a, b) => (a, b),
+        };
         let over = match over {
-            "cap" => m.cap_height - info.drop,
-            "ex" => m.x_height - info.drop,
+            TextEdge::Cap => m.cap_height - info.drop,
+            TextEdge::Ex => m.x_height - info.drop,
             // Fonts say little about ideographs: they fill the square on
             // top of the descent.
-            "ideographic" | "ideographic-ink" => info.size - info.descent,
+            TextEdge::Ideographic | TextEdge::IdeographicInk => info.size - info.descent,
             _ => info.ascent,
         };
         let under = match under {
-            "alphabetic" => info.drop,
+            TextEdge::Alphabetic => info.drop,
             _ => info.descent,
         };
         (over, under)
