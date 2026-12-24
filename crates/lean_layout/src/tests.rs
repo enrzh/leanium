@@ -1656,6 +1656,54 @@ fn lines_that_stay_together_in_columns() {
 }
 
 #[test]
+fn everything_in_an_element_is_larger() {
+    let html = |z: &str| {
+        format!(
+            "<style>body{{margin:0;font:10px/20px sans-serif}} #a{{{z};width:100px;padding:5px}}
+             #b{{width:50%;height:10px;zoom:2}}</style>
+             <div id=a><div id=b></div><i id=i style='display:inline-block;width:1em;height:3px'></i>
+             <canvas id=c width=20 height=10></canvas></div><p id=n style='margin:0'>x"
+        )
+    };
+    let p = page(&html("zoom:1.5"));
+    p.at("a", [0.0, 0.0, 165.0, 75.0]);
+    // Percentages are those of a room that is larger already.
+    p.at("b", [7.5, 7.5, 75.0, 30.0]);
+    let i = p.rect("i");
+    assert_eq!((i.width, i.height), (15.0, 4.5));
+    let c = p.rect("c");
+    assert_eq!((c.width, c.height), (30.0, 15.0));
+    assert_eq!(p.rect("n").height, 20.0);
+    // Updates see it come, change and go.
+    let doc = |z| lean_dom::parse_html(html(z).as_bytes(), None);
+    let cx = lean_style::StyleContext::new(800.0, 600.0);
+    let first = doc("zoom:1");
+    let styles = lean_style::compute_styles(&first, &cx);
+    let mut live = layout_document(
+        &first,
+        &styles,
+        &fonts(),
+        &NoImages,
+        Size::new(800.0, 600.0),
+    );
+    for (z, w) in [
+        ("zoom:1", 110.0),
+        ("zoom:2", 220.0),
+        ("zoom:.5", 55.0),
+        ("zoom:1", 110.0),
+    ] {
+        let doc = doc(z);
+        let styles = lean_style::compute_styles(&doc, &cx);
+        let n = doc
+            .descendants(doc.root())
+            .find(|n| doc.attr(*n, lean_dom::atoms::ID) == Some("a"));
+        let n = n.unwrap();
+        live.update(&doc, &styles, &fonts(), &NoImages, &[Change::Inserted(n)]);
+        assert_eq!(live.node_rect(n).unwrap().width, w, "{z}");
+    }
+}
+
+#[test]
 fn which_line_a_block_stands_on() {
     let y = |style: &str| {
         let p = page(&format!(

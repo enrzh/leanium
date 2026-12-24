@@ -390,10 +390,12 @@ impl Engine<'_> {
         let rtl = self.st(id).text.direction == Direction::Rtl;
         let span_x = |c: &Cell| {
             let (a, z) = (xs[c.col as usize], xs[(c.col + c.cols) as usize] - gx);
+            // Rounding must not make it less than nothing.
+            let room = (z - a).max(0.0);
             if rtl {
-                (w - z, z - a)
+                (w - z, room)
             } else {
-                (a, z - a)
+                (a, room)
             }
         };
 

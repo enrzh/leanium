@@ -83,6 +83,10 @@ pub fn layout_near(
     relevant: &[NodeId],
 ) -> LayoutResult {
     let auto = |s: &std::rc::Rc<ComputedStyle>| is_auto(s);
+    // With `zoom`, all of the page is laid out with every change anyway.
+    if styles.has_zoom() {
+        return crate::layout_document(doc, styles, fonts, images, viewport);
+    }
     let any = styles.styles().iter().any(auto);
     let skips = Skips {
         on: any,
@@ -129,7 +133,7 @@ impl LayoutResult {
         relevant: &[NodeId],
     ) -> Updated {
         let mut out = Updated::Nothing;
-        if self.pending.is_some() || !styles.styles().iter().any(|s| is_auto(s)) {
+        if self.pending.is_some() || self.zoomed || !styles.styles().iter().any(|s| is_auto(s)) {
             return out;
         }
         let all = Inputs {

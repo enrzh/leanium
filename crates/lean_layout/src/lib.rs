@@ -321,6 +321,8 @@ pub struct LayoutResult {
     pub(crate) flat: bool,
     /// What is known about elements that move.
     pub(crate) moves: apart::Moves,
+    /// The styles are not those of the map: something has a `zoom`.
+    pub(crate) zoomed: bool,
     /// The next version of the page, if it is not finished.
     pub(crate) pending: Option<Box<slices::Pending>>,
 }
@@ -360,7 +362,10 @@ pub(crate) fn lay_out(
     keep: bool,
     skips: skip::Skips,
 ) -> (LayoutResult, engine::Memory) {
+    let zoomed = styles.zoomed(doc);
+    let styles = zoomed.as_ref().unwrap_or(styles);
     let mut page = build_boxes(doc, styles, images, clean(viewport), skips);
+    page.zoomed = zoomed.is_some();
     let memory = {
         let mut engine = engine::Engine::new(
             &mut page.tree,
@@ -413,6 +418,7 @@ pub(crate) fn build_boxes(
         flat: styles.is_flat(),
         moves: Default::default(),
         pending: None,
+        zoomed: false,
     }
 }
 
@@ -590,6 +596,9 @@ impl LayoutResult {
             images,
         };
         let viewport = clean(viewport);
+        if let Some(u) = self.zoom(&all, changes, viewport) {
+            return u;
+        }
         while self.pending.is_some() {
             let never = &mut || false;
             if let Progress::Done(u) = slices::advance(self, &all, changes, viewport, 0, never) {
@@ -661,6 +670,27 @@ impl LayoutResult {
             slices::LONG,
             should_yield,
         )
+    }
+
+    /// The whole update of a page with a `zoom` somewhere, which has styles of
+    /// its own every time. `None` for others.
+    pub(crate) fn zoom(
+        &mut self,
+        all: &slices::Inputs,
+        changes: &[Change],
+        size: Size,
+    ) -> Option<Updated> {
+        if !self.zoomed && !all.map.has_zoom() {
+            return None;
+        }
+        if self.pending.take().is_none() && changes.is_empty() && size == self.viewport {
+            return Some(Updated::Nothing);
+        }
+        let page = layout_document(all.doc, all.map, all.fonts, all.images, size);
+        let scrolled = std::mem::replace(self, page);
+        self.scrolled = scrolled.scrolled;
+        self.rebuilt = Some("zoom");
+        Some(Updated::Rebuilt)
     }
 
     /// The viewport of the layout that [`resize_until`](Self::resize_until)

@@ -147,7 +147,7 @@ impl Painter<'_> {
                 };
                 let known = picture.is_some() || !matches!(image, BackgroundImage::Url(_));
                 let origin = area(nth(&m.mask_origin, i));
-                let t = tiling(&l, picture.map(|p| p.1), origin).filter(|_| known);
+                let t = tiling(&l, picture.map(|p| zoomed(st, p.1)), origin).filter(|_| known);
                 let composite = match nth(&m.mask_composite, i) {
                     Some(lean_style::MaskComposite::Subtract) => MaskComposite::Subtract,
                     Some(lean_style::MaskComposite::Intersect) => MaskComposite::Intersect,
@@ -287,7 +287,7 @@ impl Painter<'_> {
             | BackgroundImage::ConicGradient(_) => None,
             _ => return,
         };
-        let natural = picture.map(|p| p.1);
+        let natural = picture.map(|p| zoomed(st, p.1));
         let picture = picture.map(|p| p.0);
         let Some(t) = tiling(l, natural, area) else {
             return;
@@ -347,6 +347,18 @@ impl Painter<'_> {
         } else {
             self.list.tiled_gradient(area, t, kind, repeating, &stops);
         }
+    }
+}
+
+/// The size of a picture in an element with `zoom`.
+fn zoomed(st: &ComputedStyle, size: IntrinsicSize) -> IntrinsicSize {
+    match st.extra().zoom {
+        1.0 => size,
+        z => IntrinsicSize {
+            width: size.width.map(|v| v * z),
+            height: size.height.map(|v| v * z),
+            ratio: size.ratio,
+        },
     }
 }
 
