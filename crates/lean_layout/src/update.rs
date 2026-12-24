@@ -195,6 +195,10 @@ impl Index {
     pub fn new(r: &LayoutResult, doc: &Document) -> Self {
         let mut styles = HashMap::with_capacity(r.styles.len());
         for (i, st) in r.styles.iter().enumerate() {
+            // These are exchanged without anyone being told.
+            if r.moves.owns(i as u32) {
+                continue;
+            }
             styles.entry(Rc::as_ptr(st) as usize).or_insert(i as u32);
         }
         let mut nodes = PageVec::new();
@@ -436,6 +440,7 @@ impl<'a> Update<'a> {
     ) -> Self {
         let old = std::mem::replace(&mut r.viewport, viewport);
         let resized = old != viewport || unfinished;
+        let moved = r.moves.forget();
         Update {
             nodes: Nodes {
                 doc: all.doc,
@@ -455,7 +460,7 @@ impl<'a> Update<'a> {
             old,
             unfinished,
             done: HashSet::new(),
-            finish: false,
+            finish: moved,
             // What does not depend on the size is remembered.
             again: resized,
             counts: None,
@@ -503,6 +508,9 @@ impl<'a> Update<'a> {
         }
         if self.b(0).kind == Kind::Flex {
             return Err("vertical page");
+        }
+        if !self.r.tree.trims.is_empty() || crate::trims::any(self.map.styles()) {
+            return Err("trimmed lines");
         }
         let first = self.r.index.is_none();
         if first {
@@ -679,7 +687,7 @@ impl<'a> Update<'a> {
 
     /// Does what is left to do after [`apply`](Self::apply).
     fn run(&mut self) {
-        if self.out == Updated::Nothing {
+        if self.out == Updated::Nothing && !self.finish {
             return;
         }
         if self.again {
@@ -1666,6 +1674,8 @@ impl<'a> Update<'a> {
         t.boxes.truncate(m.boxes);
         t.pieces.retain(|id, _| (*id as usize) < m.boxes);
         t.leads.retain(|id, _| (*id as usize) < m.boxes);
+        t.hidden.retain(|id| (*id as usize) < m.boxes);
+        t.dots.retain(|id, _| (*id as usize) < m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
         t.lines.truncate(m.lines);
@@ -1870,6 +1880,14 @@ impl<'a> Update<'a> {
             || st.rare.aspect_ratio.ratio.is_some()
         {
             return Err(Stop::Climb(p, "a container that is special"));
+        }
+        // Its lines are counted with others.
+        let mut up = p;
+        while !self.b(up).has(BFC) && self.b(up).parent != NONE {
+            up = self.b(up).parent;
+        }
+        if crate::clamp::clamps(self.st(up)) {
+            return Err(Stop::Climb(up, "a container with some of its lines"));
         }
         // Lines across those of the container are as long as it is high.
         if self.r.tree.children(p).any(|k| self.crosses(k, p)) {
@@ -2125,8 +2143,14 @@ impl<'a> Update<'a> {
             st.rare.aspect_ratio.ratio.is_some()
         };
         let ratios = gone.iter().map(|&id| self.b(id)).filter(ratio).count();
+        // The old one was measured with what is left out now, not then.
+        let left_out = |&id: &u32| {
+            let st = self.st(id);
+            st.rare.content_visibility == lean_style::ContentVisibility::Auto
+        };
         let same_widths = widths
             .is_some_and(|(a, b)| old != NONE && new != NONE && close(a.0, b.0) && close(a.1, b.1))
+            && !gone.iter().any(left_out)
             && self.r.tree.boxes[mark.boxes..].iter().filter(ratio).count() == ratios;
         let lines_before = before.iter().any(|&b| self.has_line(b));
         let fresh = &self.r.tree.boxes[mark.boxes..];
@@ -2938,7 +2962,7 @@ impl<'a> Update<'a> {
         }
         debug_assert_eq!(self.flags_for(id, &old), b.flags & STYLED, "{b:?}");
         let clipped = id == self.r.root.0 && build::clips(&old) != build::clips(&st);
-        self.restyle(id, b.style, new);
+        self.r.restyle(id, b.style, new);
         let flags = self.flags_for(id, &st);
         let rec = self.r.tree.m(id);
         rec.flags = rec.flags & !STYLED | flags;
@@ -3042,26 +3066,28 @@ impl<'a> Update<'a> {
         }
         false
     }
+}
 
+impl LayoutResult {
     /// Gives a box, its text and its anonymous boxes another style.
-    fn restyle(&mut self, id: u32, old: u32, new: u32) {
-        self.r.tree.m(id).style = new;
-        self.r.tree.ordered |= self.st(id).rare.order != 0;
+    pub(crate) fn restyle(&mut self, id: u32, old: u32, new: u32) {
+        self.tree.m(id).style = new;
+        self.tree.ordered |= self.styles[new as usize].rare.order != 0;
         // Styles to replace: that of the element, and those derived from it.
         let mut map = vec![(old, new)];
         let mut stack = vec![id];
         while let Some(at) = stack.pop() {
-            if self.b(at).kind == Kind::Text {
+            if self.tree.b(at).kind == Kind::Text {
                 continue;
             }
             let own = |b: &BoxRec| b.kind == Kind::Text || b.node == 0;
-            let t = &self.r.tree;
+            let t = &self.tree;
             let kids: Vec<u32> = t.children(at).filter(|k| own(t.b(*k))).collect();
             for k in kids {
-                let style = self.b(k).style;
+                let style = self.tree.b(k).style;
                 let mut next = map.iter().find(|m| m.0 == style).map(|m| m.1);
                 if next.is_none() {
-                    let r = &mut *self.r;
+                    let r = &mut *self;
                     let from = r.derived.iter().find_map(|(d, v)| {
                         let base = map.iter().find(|m| m.0 == d.0)?;
                         (*v == style).then_some((base.1, d.1))
@@ -3073,8 +3099,10 @@ impl<'a> Update<'a> {
                     }
                 }
                 if let Some(n) = next {
-                    self.r.tree.m(k).style = n;
-                    self.index().memory.forget(k);
+                    self.tree.m(k).style = n;
+                    if let Some(i) = &mut self.index {
+                        i.memory.forget(k);
+                    }
                     stack.push(k);
                 }
             }

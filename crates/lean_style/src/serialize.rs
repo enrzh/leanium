@@ -523,6 +523,18 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         | AlignSelf(v) => v.as_str().into();
         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle | ColumnRuleStyle
         | OutlineStyle(v) => v.as_str().into();
+        BoxOrient(v) => v.as_str().into();
+        TextOverflow(v) => match v {
+            crate::values::TextOverflow::Clip => "clip".into(),
+            crate::values::TextOverflow::Ellipsis => "ellipsis".into(),
+            crate::values::TextOverflow::String(s) => string(&s),
+        };
+        BlockEllipsis(v) => match v.as_deref() {
+            None => "no-ellipsis".into(),
+            Some("\u{2026}") => "auto".into(),
+            Some(s) => string(s),
+        };
+        Continue(v) => v.as_str().into();
         TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
         ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
         PerspectiveOrigin(v) => position(&v);
@@ -538,7 +550,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         BackgroundBlendMode(v) => keywords!(v, "normal");
         OffsetAnchor(v) => v.map_or("auto".into(), |v| position(&v));
         ScrollBehavior | ScrollbarGutter | TextUnderlinePosition | ScrollSnapStop | ScrollbarWidth | OverscrollBehaviorX | OverscrollBehaviorY
-        | ContainerType | FontVariantCaps | ImageRendering | ListStylePosition | ColumnFill | ColumnSpan | TextOverflow | CaptionSide | EmptyCells | TableLayout | Hyphens
+        | ContainerType | FontVariantCaps | ImageRendering | ListStylePosition | ColumnFill | ColumnSpan | CaptionSide | EmptyCells | TableLayout | Hyphens
         | OverflowWrap | TextAlign | TextWrapMode | TextWrapStyle | WhiteSpace | WordBreak
         | TextDecorationStyle | Cursor | UserSelect | Direction | TextCombineUpright
         | TextOrientation | UnicodeBidi | WritingMode | FontStyle | BreakBefore | BreakAfter
@@ -645,7 +657,9 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         FontSize | WordSpacing | BorderTopWidth | BorderRightWidth | BorderBottomWidth
         | BorderLeftWidth | ColumnRuleWidth | OutlineWidth | OutlineOffset | ScrollMarginTop
         | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft(v) => px(v);
-        Opacity | FlexGrow | FlexShrink | TabSize(v) => number(v);
+        Opacity | FlexGrow | FlexShrink(v) => number(v);
+        // Less than zero is a distance.
+        TabSize(v) => if v < 0.0 { px(-v) } else { number(v) };
         FontWeight(v) => v.to_string();
         FontStretch(v) => format!("{}%", number(v * 100.0));
         Order(v) => v.to_string();

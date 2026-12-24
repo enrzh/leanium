@@ -428,12 +428,12 @@ pub fn with_shadow_trees(html: &str) -> Document {
 }
 
 /// A page that changes together with its document.
-struct Live {
-    doc: Document,
+pub struct Live {
+    pub doc: Document,
     sheets: lean_style::SheetSet,
     scoped: lean_style::ScopedSheets,
-    styles: lean_style::StyleMap,
-    page: LayoutResult,
+    pub styles: lean_style::StyleMap,
+    pub page: LayoutResult,
     size: Size,
     /// Interrupts the layout, if there is one.
     stops: Option<Random>,
@@ -446,7 +446,7 @@ struct Live {
 
 /// Effects on whole boxes. Only some seeds have them, so that the documents
 /// of the others stay as they are.
-const EFFECTS: &[&str] = &[
+pub const EFFECTS: &[&str] = &[
     "filter:drop-shadow(3px 90px 2px red)",
     "filter:none",
     "backdrop-filter:blur(3px)",
@@ -485,7 +485,7 @@ const PAINT_PROPS: &[&str] = &[
 ];
 
 impl Live {
-    fn new(html: &str) -> Self {
+    pub fn new(html: &str) -> Self {
         // Some depend on the window; the others are as they were.
         let doc = with_shadow_trees(html);
         let mut cx = lean_style::StyleContext::new(800.0, 600.0);
@@ -582,7 +582,7 @@ impl Live {
     }
 
     /// Does `edit`, which returns what it changed.
-    fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
+    pub fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
         let mut changes = edit(&mut self.doc);
         changes.extend(self.raise());
         for m in self.doc.take_mutations() {
@@ -652,7 +652,7 @@ impl Live {
     }
 
     /// How the page differs from one that is laid out from scratch.
-    fn difference(&self) -> Option<String> {
+    pub fn difference(&self) -> Option<String> {
         if self.page.pending_viewport().is_some() {
             return None;
         }
@@ -953,6 +953,22 @@ const FIRST_LINES: &str =
     p+p::first-line{text-decoration:underline;line-height:40px;color:blue}\
     td::first-line{font-weight:bold} li:hover::first-line,.a::first-line{font-size:9px}</style>";
 
+/// Rules for white space, breaks and edges of lines.
+const SPACES: &str = "<style>div{white-space:pre-wrap;text-align:right;tab-size:31px} \
+    p{word-break:break-all;text-align-last:justify;hyphenate-character:'='} \
+    ul{line-break:anywhere;white-space:break-spaces} li{word-break:keep-all;text-align:justify} \
+    b{overflow-wrap:anywhere;text-box:trim-end cap alphabetic} pre{tab-size:3;text-align:center} \
+    table{line-break:loose;text-transform:capitalize full-width}</style>";
+/// Lines that end at their letters.
+const TRIMS: &str = "<style>div{text-box:text} p{text-box:trim-end cap alphabetic} \
+    b{text-box:ex} li:hover{text-box:trim-start}</style>";
+
+/// Blocks that show some of their lines.
+const CLAMPS: &str = "<style>div{line-clamp:3} p{max-height:50px;continue:collapse} \
+    section{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2} \
+    ul{line-clamp:2 ' (more)'} li:hover{line-clamp:1} td{line-clamp:no-ellipsis 2} \
+    article{text-overflow:'--';overflow:hidden;white-space:nowrap}</style>";
+
 const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1fr [a] 2fr 30px;gap:3px;\
     justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
     ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
@@ -973,6 +989,11 @@ const LANES: &str = "<style>div{display:grid-lanes;grid-template-columns:repeat(
     grid-lanes-direction:row track-reverse;padding:0 5px} li+li{grid-row:span 2} \
     div>div>div{display:grid;grid-template-rows:1fr 2fr} b{display:grid;grid:subgrid/subgrid} \
     [style*=flex]{flex-wrap:balance} span span{display:table-cell}</style>";
+
+/// Blocks at a side of their containers, some with crossing lines.
+const SIDES: &str = "<style>div{justify-items:center} [style*=width]{justify-self:safe end} li{justify-self:self-start;direction:rtl} \
+    p{justify-self:stretch;writing-mode:vertical-rl} b{align-self:end;justify-self:left} ul{direction:rtl;height:30px;align-content:unsafe end} \
+    span{align-self:center}</style>";
 
 /// Items on common baselines in both directions, some with crossing lines.
 const BASELINES: &str = "<style>div{display:grid;grid:auto 30px/auto 1fr auto;align-items:last baseline;padding:1px 3px} \
@@ -1035,9 +1056,10 @@ fn random_updates(interrupted: bool) {
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
     // The last ones were about the room for scrollbars, about aligned
-    // content, about last baselines of grids inside of grids and about widths
-    // that depend on the height of the window.
-    let last = [41_060_964, 71_092_858, 2_868_924, 9_258_531];
+    // content, about last baselines of grids inside of grids, about widths
+    // that depend on the height of the window and about content that is left
+    // out from then on.
+    let last = [41_060_964, 71_092_858, 2_868_924, 9_258_531, 14_305_477];
     let known = FOUND.into_iter().chain(FOUND_LATER).chain(last);
     let known = known.filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
@@ -1077,7 +1099,9 @@ fn random_updates(interrupted: bool) {
                 _ if FOUND.contains(&seed) || FOUND_LATER.contains(&seed) => "",
                 1 => SUBGRIDS,
                 2 => LANES,
+                0 => SIDES,
                 3 => BASELINES,
+                6 => [SPACES, TRIMS, CLAMPS][(seed / 9 % 3) as usize],
                 5 | 8 => FIRST_LINES,
                 _ => "",
             };

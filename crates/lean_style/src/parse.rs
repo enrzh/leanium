@@ -278,7 +278,7 @@ keyword_parsers! {
     scroll_behavior: ScrollBehavior, overscroll_behavior: OverscrollBehavior, snap_stop: SnapStop,
     snap_axis: SnapAxis, snap_edge: SnapEdge, scrollbar_width: ScrollbarWidth,
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
-    text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
+       white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
@@ -287,7 +287,7 @@ keyword_parsers! {
     content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
-    text_overflow: TextOverflow, flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
+    continue_: Continue, box_orient: BoxOrient,  flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
     object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
 }
@@ -1196,6 +1196,43 @@ pub(crate) fn spacing(input: &mut Parser, cx: &Cx) -> Res<f32> {
     })
 }
 
+pub(crate) fn text_overflow(input: &mut Parser, _: &Cx) -> Res<TextOverflow> {
+    let one = |i: &mut Parser| -> Res<TextOverflow> {
+        if try_word(i, "clip") {
+            Ok(TextOverflow::Clip)
+        } else if try_word(i, "ellipsis") {
+            Ok(TextOverflow::Ellipsis)
+        } else {
+            Ok(TextOverflow::String(i.expect_string()?.as_ref().into()))
+        }
+    };
+    // With two values the second one is for the end.
+    let first = one(input)?;
+    Ok(input.try_parse(one).unwrap_or(first))
+}
+
+/// The text of `auto` is an ellipsis; `None` is `no-ellipsis`.
+pub(crate) fn block_ellipsis(input: &mut Parser, _: &Cx) -> Res<Option<ThinStr>> {
+    if try_word(input, "no-ellipsis") {
+        return Ok(None);
+    }
+    if try_word(input, "auto") {
+        return Ok(Some("\u{2026}".into()));
+    }
+    Ok(Some(input.expect_string()?.as_ref().into()))
+}
+
+/// `max-lines`.
+pub(crate) fn max_lines(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
+    if try_word(input, "none") {
+        return Ok(None);
+    }
+    match integer(input, cx)? {
+        n if n > 0 => Ok(Some(n as u32)),
+        _ => err(),
+    }
+}
+
 pub(crate) fn text_align(input: &mut Parser, cx: &Cx) -> Res<TextAlign> {
     use TextAlign::*;
     if let Some(a) = try_ident(input, TextAlign::from_keyword) {
@@ -1235,8 +1272,42 @@ pub(crate) fn text_indent(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> 
     Ok(v)
 }
 
+/// A length is stored as a negative number.
 pub(crate) fn tab_size(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    positive_number(input, cx)
+    if let Ok(n) = input.try_parse(|i| positive_number(i, cx)) {
+        return Ok(n);
+    }
+    match positive(input, cx)? {
+        LengthPercentage::Px(v) => Ok(if v > 0.0 { -v } else { 0.0 }),
+        _ => err(),
+    }
+}
+
+pub(crate) fn text_transform(input: &mut Parser, _: &Cx) -> Res<TextTransform> {
+    let one = input.try_parse(|i| {
+        let t = ident(i, TextTransform::from_keyword)?;
+        i.expect_exhausted().map(|_| t).or_else(|_| err())
+    });
+    if one.is_ok() {
+        return one;
+    }
+    let (mut case, mut wide, mut kana) = (0, false, false);
+    while !input.is_exhausted() {
+        let word = input.expect_ident_cloned()?;
+        let is = |s: &str| word.eq_ignore_ascii_case(s);
+        match () {
+            _ if case == 0 && is("uppercase") => case = 1,
+            _ if case == 0 && is("lowercase") => case = 2,
+            _ if case == 0 && is("capitalize") => case = 3,
+            _ if !wide && is("full-width") => wide = true,
+            _ if !kana && is("full-size-kana") => kana = true,
+            _ => return err(),
+        }
+    }
+    match (case, wide, kana) {
+        (0, false, false) => err(),
+        _ => Ok(TextTransform::from_parts(case, wide, kana)),
+    }
 }
 
 pub(crate) fn border_spacing(input: &mut Parser, cx: &Cx) -> Res<BorderSpacing> {
@@ -1315,6 +1386,10 @@ pub(crate) fn url_or_none(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<str>>> {
         BackgroundImage::Url(u) => Ok(Some(u)),
         _ => Ok(None),
     }
+}
+
+pub(crate) fn list_image(input: &mut Parser, cx: &Cx) -> Res<Option<ThinStr>> {
+    Ok(url_or_none(input, cx)?.map(|u| (&*u).into()))
 }
 
 pub(crate) fn text_decoration_line(input: &mut Parser, _: &Cx) -> Res<TextDecorationLine> {
@@ -3298,10 +3373,12 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
             None => return err(),
         }
     };
-    if !allowed(a) || guarded && a.safe().is_none() {
-        return err();
+    match a.guarded(safe) {
+        _ if !allowed(a) => err(),
+        Some(with) if guarded => Ok(with),
+        None if guarded => err(),
+        _ => Ok(a),
     }
-    Ok(a.safe().filter(|_| safe).unwrap_or(a))
 }
 
 fn is_space(a: Align) -> bool {
@@ -3322,6 +3399,10 @@ pub(crate) fn align_items(input: &mut Parser, _: &Cx) -> Res<Align> {
 }
 
 pub(crate) fn align_self(input: &mut Parser, _: &Cx) -> Res<Align> {
+    if try_word(input, "anchor-center") {
+        // Without an anchor it is the same.
+        return Ok(Align::Center);
+    }
     align(input, |a| !is_space(a))
 }
 

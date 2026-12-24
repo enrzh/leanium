@@ -676,10 +676,16 @@ impl Blend {
                 LetterSpacing | WordSpacing | OutlineOffset | ScrollMarginTop | ScrollMarginRight
                 | ScrollMarginBottom | ScrollMarginLeft;
             |a: &f32, b: &f32| Some(self.positive(*a, *b)) =>
-                FontSize | FontStretch | TabSize | BorderTopWidth | BorderRightWidth
+                FontSize | FontStretch | BorderTopWidth | BorderRightWidth
                 | BorderBottomWidth | BorderLeftWidth | FlexGrow | FlexShrink | ColumnRuleWidth
                 | OutlineWidth | TextStrokeWidth | Zoom;
             |a: &f32, b: &f32| Some(self.num(*a, *b).clamp(0.0, 1.0)) => Opacity | ShapeImageThreshold;
+            // Less than zero is a distance, which does not mix with numbers.
+            |a: &f32, b: &f32| match (*a < 0.0, *b < 0.0) {
+                (false, false) => Some(self.positive(*a, *b)),
+                (true, true) => Some(-self.positive(-*a, -*b)),
+                _ => None,
+            } => TabSize;
             |a: &Option<f32>, b: &Option<f32>| match (a, b) {
                 (Some(a), Some(b)) => Some(Some(self.num(*a, *b))),
                 _ => None,

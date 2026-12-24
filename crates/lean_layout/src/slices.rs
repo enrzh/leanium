@@ -250,6 +250,7 @@ impl LayoutResult {
             shown: self.shown.clone(),
             scrolled: self.scrolled.clone(),
             index: self.index.take(),
+            moves: self.moves.clone(),
             pending: None,
             ..*self
         }

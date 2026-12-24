@@ -119,7 +119,8 @@ fn safe_alignment_keeps_the_start_in_reach() {
     assert_eq!(at("justify-content:center", abs), (-20.0, 0.0));
     assert_eq!(at("justify-content:safe center", abs), (0.0, 0.0));
     let between = "position:absolute;inset:0;justify-self:";
-    assert_eq!(at("", &format!("{between}end")).0, -40.0);
+    assert_eq!(at("", &format!("{between}unsafe end")).0, -40.0);
+    assert_eq!(at("", &format!("{between}end")).0, 0.0);
     assert_eq!(at("", &format!("{between}safe end")).0, 0.0);
     assert_eq!(at("", &format!("{between}safe end;width:60px")).0, 40.0);
 }

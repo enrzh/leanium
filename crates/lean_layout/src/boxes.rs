@@ -54,9 +54,10 @@ pub const BFC: u16 = 1 << 4;
 pub const PCT_H: u16 = 1 << 5;
 /// Painted by the stacking context instead of its parent.
 pub const LAYER: u16 = 1 << 6;
-/// Piece of a split inline box without its left edge.
+/// Piece of a split inline box without its left edge. Any other box without a
+/// node is that of a `::before` then.
 pub const NO_START: u16 = 1 << 7;
-/// Piece of a split inline box without its right edge.
+/// Piece of a split inline box without its right edge, or an `::after`.
 pub const NO_END: u16 = 1 << 8;
 /// Has an outside list marker.
 pub const MARKER: u16 = 1 << 9;
@@ -422,6 +423,12 @@ pub struct Tree {
     pub lettered: HashSet<u32>,
     /// Styles on first lines, by box, see `leads.rs`.
     pub leads: HashMap<u32, crate::leads::Lead>,
+    /// Boxes that do not show, with all that is inside, see `clamp.rs`.
+    pub hidden: HashSet<u32>,
+    /// What texts end with where they are cut off, if not an ellipsis.
+    pub dots: HashMap<u32, lean_style::ThinStr>,
+    /// Blocks whose lines end at their letters, see `trims.rs`.
+    pub trims: HashMap<u32, crate::trims::Trim>,
     /// Text boxes that show only a part of their node, and which.
     pub pieces: HashMap<u32, (u32, u32)>,
 }
@@ -564,6 +571,9 @@ impl Tree {
             + self.lettered.capacity() * 5
             + self.pieces.capacity() * 13
             + self.leads.capacity() * 13
+            + self.trims.capacity() * 7
+            + self.hidden.capacity() * 5
+            + self.dots.capacity() * 13
             + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
     }
 

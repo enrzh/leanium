@@ -90,7 +90,6 @@ shorthands! {
     ];
     TextEmphasis "text-emphasis" | "-webkit-text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
     TextStroke "-webkit-text-stroke" => [TextStrokeWidth, TextStrokeColor];
-    TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
     BorderImage "border-image" | "-webkit-border-image" => [
         BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat,
     ];
@@ -118,6 +117,9 @@ shorthands! {
     ScrollPadding "scroll-padding" => [ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft];
     ScrollPaddingInline "scroll-padding-inline" => [ScrollPaddingLeft, ScrollPaddingRight];
     ScrollPaddingBlock "scroll-padding-block" => [ScrollPaddingTop, ScrollPaddingBottom];
+    ShortLineClamp "line-clamp" => [LineClamp, BlockEllipsis, Continue];
+    OldLineClamp "-webkit-line-clamp" => [LineClamp, BlockEllipsis, Continue];
+    TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
@@ -152,7 +154,6 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("-webkit-column-break-before", P::BreakBefore),
     ("-webkit-column-break-after", P::BreakAfter),
     ("-webkit-column-break-inside", P::BreakInside),
-    ("line-clamp", P::LineClamp),
     ("-webkit-margin-start", P::MarginLeft),
     ("-webkit-margin-end", P::MarginRight),
     ("-webkit-padding-start", P::PaddingLeft),
@@ -426,6 +427,8 @@ const PREFIXED: &[PropertyId] = &[
     P::BoxShadow,
     P::Appearance,
     P::Hyphens,
+    P::HyphenateCharacter,
+    P::LineBreak,
     P::FlexDirection,
     P::FlexWrap,
     P::FlexGrow,
@@ -721,6 +724,33 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 false => ContainerType::Normal,
             };
             out.push(Value::ContainerType(kind));
+            Ok(())
+        }
+        S::ShortLineClamp | S::OldLineClamp => {
+            let old = s == S::OldLineClamp;
+            let dots = || Some("\u{2026}".into());
+            let (mut lines, mut ellipsis, mut rest) = (None, None, Continue::Auto);
+            if !p::try_word(i, "none") {
+                while set(&mut lines, i, |i| match p::max_lines(i, cx)? {
+                    Some(n) => Ok(n),
+                    None => err(),
+                }) || !old && set(&mut ellipsis, i, |i| p::block_ellipsis(i, cx))
+                {}
+                if lines.is_none() && ellipsis.is_none() {
+                    return err();
+                }
+                let legacy = !old && p::try_word(i, "-webkit-legacy");
+                rest = match old || legacy {
+                    true => Continue::Legacy,
+                    false => Continue::Collapse,
+                };
+                ellipsis = ellipsis.or_else(|| Some(dots()));
+            }
+            out.extend([
+                Value::LineClamp(lines),
+                Value::BlockEllipsis(ellipsis.flatten()),
+                Value::Continue(rest),
+            ]);
             Ok(())
         }
         S::TextWrap => {
@@ -1388,7 +1418,7 @@ fn list_style(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         if try_word(i, "none") {
             nones += 1;
         } else if !(set(&mut position, i, |i| p::list_style_position(i, cx))
-            || set(&mut image, i, |i| p::url_or_none(i, cx))
+            || set(&mut image, i, |i| p::list_image(i, cx))
             || set(&mut kind, i, |i| p::list_style_type(i, cx)))
         {
             return err();

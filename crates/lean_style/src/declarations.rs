@@ -424,7 +424,6 @@ const AWAITED: &[&str] = &[
     "shape-image-threshold",
     "shape-margin",
     "shape-outside",
-    "text-box",
     "text-emphasis",
     "view-transition-name",
     "zoom",
