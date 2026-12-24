@@ -275,6 +275,6 @@
       if (to !== '') if (id === ownFrame) navigate(to); else steer(id, to, 0);
       return viewOf(id);
     }
-    if (!native.openWindow(to, target, `${features}`)) native.log(3, 'window.open is not supported here');
+    if (!rare(8).openWindow(to, target, `${features}`)) native.log(3, 'window.open is not supported here');
     return null;
   };

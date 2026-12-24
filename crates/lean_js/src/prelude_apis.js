@@ -359,7 +359,7 @@
           }
           // The host answers with `restored`.
           travelling = mine;
-          if (!native.historyGo(i - at)) refuse('InvalidStateError', 'there is no history');
+          if (!rare(8).historyGo(i - at)) refuse('InvalidStateError', 'there is no history');
         });
       }
       back(options) {
@@ -403,7 +403,7 @@
           guard(key);
           this.#text = text;
           // `eval` compiles what is in it.
-          if (name === 'TrustedScript') native.codeLike(this, text);
+          if (name === 'TrustedScript') rare(5).codeLike(this, text);
         }
         static { isOf[name] = (v) => typeof v === 'object' && v !== null && #text in v; }
         toString() { return this.#text; }
@@ -657,8 +657,8 @@
   section('UserActivation', () => {
     class UserActivation {
       constructor(key) { guard(key); }
-      get hasBeenActive() { return native.activation(0) > 0; }
-      get isActive() { return native.activation(0) > 1; }
+      get hasBeenActive() { return rare(8).activation(0) > 0; }
+      get isActive() { return rare(8).activation(0) > 1; }
     }
     tag(UserActivation);
     return { UserActivation, userActivation: new UserActivation(only) };

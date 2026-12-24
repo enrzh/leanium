@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use lean_dom::{atoms, Document, NodeId};
 
-use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::fastmap::FastMap;
@@ -1859,7 +1859,7 @@ fn history_length(scope: Scope, _args: Args, mut rv: Ret) {
     }
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "post", post);
     add_native(s, natives, "posted", posted);
     add_native(s, natives, "peer", peer);

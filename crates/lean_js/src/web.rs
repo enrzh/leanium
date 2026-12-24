@@ -5,8 +5,7 @@ use lean_dom::{Atom, DomError, NodeId, NodeKind, ParseLimits, XmlError};
 use url::Url;
 
 use crate::bindings::{
-    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
-};
+    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::ffi;
 use crate::host::WriteOutcome;
 use crate::limits::throw_too_many_nodes;
@@ -19,7 +18,7 @@ use crate::state::{Shared, State};
 use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
 
 /// Adds the functions of this module to the object only the prelude sees.
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     macro_rules! add {
         ($($name:literal: $f:expr,)*) => {$(crate::bindings::add_native(s, natives, $name, $f);)*};
     }

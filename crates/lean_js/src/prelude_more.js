@@ -355,7 +355,7 @@
       }
       async writeText(text) {
         if (arguments.length === 0) throw new TypeError('there is no text');
-        if (!native.writeClipboard(`${text}`)) throw refused();
+        if (!rare(6).writeClipboard(`${text}`)) throw refused();
       }
       async write(items) {
         items = [...items];
@@ -461,8 +461,8 @@
   }
 
   define(DocumentType.prototype, {
-    get publicId() { return native.doctypePart(this, 0); },
-    get systemId() { return native.doctypePart(this, 1); },
+    get publicId() { return rare(5).doctypePart(this, 0); },
+    get systemId() { return rare(5).doctypePart(this, 1); },
   });
   // Documents without a window are fragments (see `inertDocument`). They keep
   // the functions of one, which look at what they are called on, but are
@@ -514,12 +514,12 @@
     };
     const fromBase64Url = (text) => {
       try {
-        return Uint8Array.from(native.atob(`${text}`.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+        return Uint8Array.from(rare(8).atob(`${text}`.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
       } catch {
         return fail('DataError', 'the key is not in base64url');
       }
     };
-    const toBase64Url = (bytes) => native.btoa(String.fromCharCode(...bytes))
+    const toBase64Url = (bytes) => rare(8).btoa(String.fromCharCode(...bytes))
       .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
     const hexOf = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -630,7 +630,7 @@
         const all = usagesOf(name, usages);
         const bits = algorithm.length ?? (name === 'HMAC' ? [512, 512, 1024, 1024][hashOf(algorithm.hash)] : 0);
         if (!Number.isInteger(bits / 8) || bits <= 0 || bits > 65536) fail('OperationError', 'a key cannot have this length');
-        return makeSecret(name, algorithm, native.random(bits / 8), extractable, all);
+        return makeSecret(name, algorithm, rare(8).random(bits / 8), extractable, all);
       }
       async sign(algorithm, key, data) {
         nameOf(['HMAC'], algorithm, 'algorithm');

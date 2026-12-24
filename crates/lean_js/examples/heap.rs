@@ -24,6 +24,9 @@ fn main() {
         let [used, total, physical, bytecode, malloced] =
             [m.heap_used, m.heap_total, m.heap_physical, m.bytecode, m.malloced].map(|b| b >> 10);
         println!("{what}: used {used} KB, total {total}, resident {physical}, bytecode {bytecode}, malloc {malloced}");
+        for (name, used, size) in js.heap_spaces().iter().filter(|s| s.2 > 0) {
+            println!("    {name}: {} of {} KB", used >> 10, size >> 10);
+        }
     };
     print("new", &mut js);
     js.collect_garbage();

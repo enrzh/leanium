@@ -19,8 +19,7 @@ use lean_dom::{
 };
 
 use crate::bindings::{
-    add_native, check, node_arg, return_node, throw_dom, throw_type_error, wrap, Args, Ret, Scope,
-};
+    add_native, check, node_arg, return_node, throw_dom, throw_type_error, wrap, Args, Ret, Scope, Natives};
 use crate::ffi;
 use crate::limits::{reserve_nodes, throw_too_many_nodes};
 use crate::mutation::MutationRecord;
@@ -1537,7 +1536,7 @@ fn iterate(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// Adds the functions of this module to the object only the prelude sees.
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "rangeNew", range_new);
     add_native(s, natives, "rangeGet", range_get);
     add_native(s, natives, "rangeSet", range_set);

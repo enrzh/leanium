@@ -82,7 +82,11 @@
     let form = value;
     const last = value.charCodeAt(value.length - 1);
     if (name === 'opacity') form = value.replace(/^(?:0(?:\.\d{0,4}[1-9])?|1)$/, '\0');
-    else if (last === 120 || last === 37 || (last === 41 && name === 'transform' && moving.test(value))) form = value.replace(NUMBERS, '\0');
+    else if (last === 41 ? name === 'transform' && moving.test(value) : !value.includes('(') && /\d(?:px|%)/.test(value)) {
+      form = value.replace(NUMBERS, '\0');
+      // `1px 1px` may be shown as `1px`, unlike `1px 2px`.
+      if (last !== 41 && /(?:^| )(\d[\d.]*(?:px|%)) (?:.* )?\1(?: |$)/.test(value)) form = value;
+    }
     let all = known.get(name);
     if (all === undefined) {
       if (known.size > 200 || name.startsWith('--')) return native.cssValue(name, value);
@@ -718,7 +722,7 @@
         if (this.#owner) native.sheetText(this.#owner, text, false);
         else this.#text = text;
         for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
-        if (sheetIds.has(this)) native.adoptSheets(null, [sheetIds.get(this)], [text]);
+        if (sheetIds.has(this)) rare(8).adoptSheets(null, [sheetIds.get(this)], [text]);
       }
       // The rules have changed, and stay the objects they are.
       #rewrite() {
@@ -799,7 +803,7 @@
         if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++lastSheet);
         return sheetIds.get(sheet);
       });
-      native.adoptSheets(owner, ids, sheets.map((sheet) => sheet.text));
+      rare(8).adoptSheets(owner, ids, sheets.map((sheet) => sheet.text));
     };
     const proxy = new Proxy(list, {
       set(target, key, value) {
@@ -1031,7 +1035,7 @@
   const putAttribute = (element, attr) => {
     const uri = attr.namespaceURI;
     if (uri === null) element.setAttribute(attr.name, attributeText(attr));
-    else native.setAttributeNS(element, uri, attr.name, attributeText(attr));
+    else rare(5).setAttributeNS(element, uri, attr.name, attributeText(attr));
   };
   section('Attr NamedNodeMap', () => {
     class Attr {
@@ -1049,7 +1053,7 @@
       #colon() { return this.namespaceURI === null ? -1 : this.#name.indexOf(':'); }
       get localName() { return this.#name.slice(this.#colon() + 1); }
       get prefix() { return this.#colon() < 0 ? null : this.#name.slice(0, this.#colon()); }
-      get namespaceURI() { return this.#element ? native.attributeUri(this.#element, this.#name) : this.#uri; }
+      get namespaceURI() { return this.#element ? rare(5).attributeUri(this.#element, this.#name) : this.#uri; }
       get nodeType() { return 2; }
       get specified() { return true; }
       get ownerElement() { return this.#element; }
@@ -1385,9 +1389,9 @@
   };
   const { setAttribute } = Element.prototype;
   define(Node.prototype, {
-    normalize() { native.normalize(this); },
+    normalize() { rare(5).normalize(this); },
     isSameNode(other) { need(arguments, 1); return this === other; },
-    isEqualNode(other) { need(arguments, 1); return other != null && native.equal(this, other) === true; },
+    isEqualNode(other) { need(arguments, 1); return other != null && rare(5).equal(this, other) === true; },
     compareDocumentPosition(other) { need(arguments, 1); return native.position(this, other); },
     get baseURI() { return native.resolve('') ?? href; },
     lookupNamespaceURI(prefix) { need(arguments, 1); return namespaceOf(scopeOf(this), prefix == null || prefix === '' ? null : `${prefix}`); },
@@ -1422,7 +1426,7 @@
     replaceData(at, count, text) { need(arguments, 3); native.replaceData(this, at, count, text); },
   });
   define(Text.prototype, {
-    splitText(at) { need(arguments, 1); return native.splitText(this, at); },
+    splitText(at) { need(arguments, 1); return rare(5).splitText(this, at); },
     get wholeText() {
       let first = this;
       while (first.previousSibling instanceof Text) first = first.previousSibling;
@@ -1469,7 +1473,7 @@
       if (!xmlName.test(name)) throw new DOMException('that is no name', 'InvalidCharacterError');
     };
     define(cls.prototype, {
-      get target() { return native.instructionTarget(this); },
+      get target() { return rare(5).instructionTarget(this); },
       get sheet() { return null; },
       hasAttributes() { return partsOf(this.data).size > 0; },
       getAttributeNames() { return [...partsOf(this.data).keys()]; },
@@ -1526,9 +1530,9 @@
   const need = (args, n) => {
     if (args.length < n) throw new TypeError(`${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present`);
   };
-  const byNamespace = (root, ns, name) => native.byNamespace(root, `${ns ?? ''}`, `${name}`);
+  const byNamespace = (root, ns, name) => rare(5).byNamespace(root, `${ns ?? ''}`, `${name}`);
   for (const { prototype } of [Element, Document, DocumentFragment]) {
-    define(prototype, { moveBefore(node, child) { native.moveBefore(this, node, child); } });
+    define(prototype, { moveBefore(node, child) { rare(5).moveBefore(this, node, child); } });
   }
 
   const { matches } = Element.prototype;
@@ -1570,7 +1574,7 @@
       need(arguments, 3);
       // Most have no namespace, and those are watched.
       if ((ns == null || ns === '') && /^(?!xmlns$)[^:A-Z]+$/.test(name)) apply(setAttribute, this, [name, value]);
-      else native.setAttributeNS(this, ns ?? null, name, value);
+      else rare(5).setAttributeNS(this, ns ?? null, name, value);
     },
     removeAttributeNS(ns, name) { need(arguments, 2); native.attributeNS(this, ns, name, 2); },
     hasAttributeNS(ns, name) { need(arguments, 2); return native.attributeNS(this, ns, name, 0) !== null; },
@@ -1583,7 +1587,7 @@
     insertAdjacentElement(where, element) { need(arguments, 2); return insertAt(this, where, element); },
     insertAdjacentText(where, text) { need(arguments, 2); insertAt(this, where, document.createTextNode(text)); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
-    getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
       const r = native.rect(this);
@@ -1608,9 +1612,9 @@
     scrollBy(...args) { scroll(scrolled(this), true, args); },
     scrollIntoView(how) {
       const { block = how === false ? 'end' : 'start', inline = 'nearest', behavior } = Object(how);
-      native.scrollIntoView(this, aligns.indexOf(`${block}`), aligns.indexOf(`${inline}`), behaviors.indexOf(`${behavior}`));
+      rare(8).scrollIntoView(this, aligns.indexOf(`${block}`), aligns.indexOf(`${inline}`), behaviors.indexOf(`${behavior}`));
     },
-    scrollIntoViewIfNeeded() { native.scrollIntoView(this, 3, 3, 0); },
+    scrollIntoViewIfNeeded() { rare(8).scrollIntoView(this, 3, 3, 0); },
     checkVisibility(options) {
       if (native.rect(this) === undefined) return false;
       if ((options?.visibilityProperty || options?.checkVisibilityCSS)
@@ -1720,7 +1724,7 @@
   // ----- fullscreen -----
 
   const fullscreenIn = (root) => {
-    const now = native.fullscreen(0);
+    const now = rare(8).fullscreen(0);
     if (now === null || !now.isConnected) return null;
     const seen = native.retarget(now, root);
     return seen.getRootNode() === root ? seen : null;
@@ -1734,8 +1738,8 @@
       reject(new TypeError('the element cannot fill the screen'));
     };
     internals.fullscreenChanged = (to) => {
-      const old = native.fullscreen(0);
-      native.fullscreen(3, to);
+      const old = rare(8).fullscreen(0);
+      rare(8).fullscreen(3, to);
       if (old !== to) fire('fullscreenchange', to ?? old);
       const all = waiting;
       waiting = [];
@@ -1747,20 +1751,20 @@
         if (navigationUI !== undefined && !['auto', 'show', 'hide'].includes(`${navigationUI}`)) throw new TypeError(`'${navigationUI}' is not a kind of navigation UI`);
         const possible = element.isConnected && element.ownerDocument === document && element.localName !== 'dialog'
           && /^http:\/\/www\.w3\.org\/(?:1999\/xhtml|2000\/svg|1998\/Math\/MathML)$/.test(element.namespaceURI)
-          && !native.topLayer(0).includes(element) && native.fullscreen(1);
-        if (possible && native.fullscreen(0) === element) return resolve();
+          && !native.topLayer(0).includes(element) && rare(8).fullscreen(1);
+        if (possible && rare(8).fullscreen(0) === element) return resolve();
         if (!possible) return refuse(element, reject);
         // The host may answer at once.
         const one = [element, resolve, reject];
         waiting.push(one);
-        if (native.fullscreen(2, element)) return undefined;
+        if (rare(8).fullscreen(2, element)) return undefined;
         waiting = waiting.filter((w) => w !== one);
         return refuse(element, reject);
       }),
       leave: (doc) => new Promise((resolve, reject) => {
-        if (doc !== document || native.fullscreen(0) === null) throw new TypeError('no element fills the screen');
+        if (doc !== document || rare(8).fullscreen(0) === null) throw new TypeError('no element fills the screen');
         waiting.push([null, resolve, reject]);
-        if (!native.fullscreen(2, null)) internals.fullscreenChanged(null);
+        if (!rare(8).fullscreen(2, null)) internals.fullscreenChanged(null);
       }),
     };
   })();
@@ -2007,16 +2011,16 @@
 
   define(Text.prototype, { get assignedSlot() { return native.assignedSlot(this); } });
   define(ShadowRoot.prototype, {
-    get host() { return native.rootInfo(this)[0]; },
-    get mode() { return native.rootInfo(this)[1] ? 'closed' : 'open'; },
-    get delegatesFocus() { return native.rootInfo(this)[2]; },
-    get slotAssignment() { return native.rootInfo(this)[3] ? 'manual' : 'named'; },
-    get clonable() { return native.rootInfo(this)[4]; },
-    get serializable() { return native.rootInfo(this)[5]; },
-    get innerHTML() { return native.getHTML(this, false, []); },
+    get host() { return rare(5).rootInfo(this)[0]; },
+    get mode() { return rare(5).rootInfo(this)[1] ? 'closed' : 'open'; },
+    get delegatesFocus() { return rare(5).rootInfo(this)[2]; },
+    get slotAssignment() { return rare(5).rootInfo(this)[3] ? 'manual' : 'named'; },
+    get clonable() { return rare(5).rootInfo(this)[4]; },
+    get serializable() { return rare(5).rootInfo(this)[5]; },
+    get innerHTML() { return rare(5).getHTML(this, false, []); },
     set innerHTML(html) { native.setMarkup(this, html); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
-    getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     get activeElement() {
       const active = native.focused(0);
       if (active === null) return null;
@@ -2043,7 +2047,7 @@
     if (definitions.get(host.localName)?.disabled.has('shadow')) {
       throw new DOMException('the element does without a shadow root', 'NotSupportedError');
     }
-    const root = native.attachShadow(host, mode === 'closed', !!init.delegatesFocus,
+    const root = rare(5).attachShadow(host, mode === 'closed', !!init.delegatesFocus,
       init.slotAssignment === 'manual', !!init.clonable, !!init.serializable);
     if (!shadowNoted && !native.stylesShadows()) {
       shadowNoted = true;
@@ -2057,7 +2061,7 @@
   const hideUnslotted = () => {
     if (native.stylesShadows()) return;
     // An empty tree means that the component did not get to render.
-    for (const host of native.shadowHosts()) {
+    for (const host of rare(5).shadowHosts()) {
       const visible = new Set();
       for (const slot of native.shadowRoot(host, true).querySelectorAll('slot')) {
         if (!slot.closest('[hidden]')) visible.add(slot.getAttribute('name') ?? '');
@@ -2162,14 +2166,14 @@
       if (watchers.has(id)) return;
       if (watchers.size >= sweepWatchers) {
         // All targets of some may have been freed.
-        for (const old of watchers.keys()) if (!native.watches(old)) watchers.delete(old);
+        for (const old of watchers.keys()) if (!rare(8).watches(old)) watchers.delete(old);
         sweepWatchers = Math.max(64, watchers.size * 2);
       }
       watchers.set(id, receive);
     };
     const unwatch = (id, target) => {
-      native.unwatch(id, target);
-      if (!native.watches(id)) watchers.delete(id);
+      rare(8).unwatch(id, target);
+      if (!rare(8).watches(id)) watchers.delete(id);
     };
     const reportOnce = (make, deliver) => {
       const targets = new Set();
@@ -2246,7 +2250,7 @@
           rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds,
         })) return;
         const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
-        if (native.watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
+        if (rare(8).watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
           watching(this.#id, (list) => {
             for (const [node, time, on, ratio, ...r] of list) {
               const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
@@ -2312,7 +2316,7 @@
         if (!(target instanceof Element) && observeElsewhere(this, 'ResizeObserver', this.#callback, target, options)) return;
         const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
         if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
-        if (native.watchSize(this.#id, target, box)) {
+        if (rare(8).watchSize(this.#id, target, box)) {
           watching(this.#id, (list) => this.#deliver(list.map(([node, x, y, w, h, inline, block, vertical]) =>
             resizeEntry(node, [x, y, w, h], [inline, block], vertical !== 0))));
           return;
@@ -2641,7 +2645,7 @@
         // What is neither accepted, rejected nor skipped has no children to
         // look at for the first and the last child.
         const ask = this.#ask && (where === 1 || where === 2) ? (node) => this.#ask(node) || 2 : this.#ask;
-        const found = native.walk(this.#root, this.#show, this.#current, where, ask);
+        const found = rare(5).walk(this.#root, this.#show, this.#current, where, ask);
         if (found) this.#current = found;
         return found;
       }
@@ -2663,15 +2667,15 @@
         this.#show = whatToShow >>> 0;
         this.#ask = asker(filter);
         this.#filter = filter ?? null;
-        this.#id = native.iterator(this, root, this.#show);
+        this.#id = rare(5).iterator(this, root, this.#show);
       }
       get root() { return this.#root; }
       get whatToShow() { return this.#show; }
       get filter() { return this.#filter; }
-      get referenceNode() { return native.iteratorAt(this.#id, false); }
-      get pointerBeforeReferenceNode() { return native.iteratorAt(this.#id, true); }
-      nextNode() { return native.iterate(this.#id, true, this.#ask); }
-      previousNode() { return native.iterate(this.#id, false, this.#ask); }
+      get referenceNode() { return rare(5).iteratorAt(this.#id, false); }
+      get pointerBeforeReferenceNode() { return rare(5).iteratorAt(this.#id, true); }
+      nextNode() { return rare(5).iterate(this.#id, true, this.#ask); }
+      previousNode() { return rare(5).iterate(this.#id, false, this.#ask); }
       detach() {}
     }
     tag(NodeIterator);
@@ -2719,15 +2723,15 @@
       #id;
       constructor(key, id) {
         super(only);
-        this.#id = native.rangeNew(this, key === only ? id : undefined);
+        this.#id = rare(7).rangeNew(this, key === only ? id : undefined);
       }
-      #set(how, node, offset) { if (native.rangeSet(this.#id, how, node, offset)) selected(); }
-      get startContainer() { return native.rangeGet(this.#id, 0); }
-      get startOffset() { return native.rangeGet(this.#id, 1); }
-      get endContainer() { return native.rangeGet(this.#id, 2); }
-      get endOffset() { return native.rangeGet(this.#id, 3); }
-      get collapsed() { return native.rangeGet(this.#id, 5); }
-      get commonAncestorContainer() { return native.rangeGet(this.#id, 4); }
+      #set(how, node, offset) { if (rare(7).rangeSet(this.#id, how, node, offset)) selected(); }
+      get startContainer() { return rare(7).rangeGet(this.#id, 0); }
+      get startOffset() { return rare(7).rangeGet(this.#id, 1); }
+      get endContainer() { return rare(7).rangeGet(this.#id, 2); }
+      get endOffset() { return rare(7).rangeGet(this.#id, 3); }
+      get collapsed() { return rare(7).rangeGet(this.#id, 5); }
+      get commonAncestorContainer() { return rare(7).rangeGet(this.#id, 4); }
       setStart(node, offset) { this.#set(0, node, offset); }
       setEnd(node, offset) { this.#set(1, node, offset); }
       setStartBefore(node) { this.#set(2, node); }
@@ -2746,22 +2750,22 @@
         if (arguments.length < 2) throw new TypeError('2 arguments required');
         how = Math.trunc(Number(how)) & 65535;
         if (how > 3) throw new DOMException('there is no such comparison', 'NotSupportedError');
-        return native.rangeOrder(this.#id, how, other.#id);
+        return rare(7).rangeOrder(this.#id, how, other.#id);
       }
-      comparePoint(node, offset) { return native.rangePoint(this.#id, node, offset, 0); }
-      isPointInRange(node, offset) { return native.rangePoint(this.#id, node, offset, 1); }
-      intersectsNode(node) { return native.rangePoint(this.#id, node, 0, 2); }
-      cloneContents() { return native.rangeTake(this.#id, 0); }
-      extractContents() { return native.rangeTake(this.#id, 1); }
-      deleteContents() { native.rangeTake(this.#id, 2); }
-      insertNode(node) { native.rangeInsert(this.#id, node, false); }
-      surroundContents(parent) { native.rangeInsert(this.#id, parent, true); }
+      comparePoint(node, offset) { return rare(7).rangePoint(this.#id, node, offset, 0); }
+      isPointInRange(node, offset) { return rare(7).rangePoint(this.#id, node, offset, 1); }
+      intersectsNode(node) { return rare(7).rangePoint(this.#id, node, 0, 2); }
+      cloneContents() { return rare(7).rangeTake(this.#id, 0); }
+      extractContents() { return rare(7).rangeTake(this.#id, 1); }
+      deleteContents() { rare(7).rangeTake(this.#id, 2); }
+      insertNode(node) { rare(7).rangeInsert(this.#id, node, false); }
+      surroundContents(parent) { rare(7).rangeInsert(this.#id, parent, true); }
       createContextualFragment(html) {
         const node = this.startContainer;
         return native.fragment(html, node instanceof Element ? node : node.parentElement ?? document);
       }
       #boxes() {
-        const all = native.rangeRects(this.#id);
+        const all = rare(7).rangeRects(this.#id);
         if (all !== undefined) return Array.from({ length: all.length / 4 }, (_, i) => newRect(...all.slice(i * 4, i * 4 + 4)));
         // The host does not know: that of the element around it.
         const node = this.commonAncestorContainer;
@@ -2777,11 +2781,11 @@
         const top = Math.min(...large.map((r) => r.top));
         return newRect(left, top, Math.max(...large.map((r) => r.right)) - left, Math.max(...large.map((r) => r.bottom)) - top);
       }
-      toString() { return native.rangeGet(this.#id, 6); }
+      toString() { return rare(7).rangeGet(this.#id, 6); }
       detach() {}
       // Makes it the selection, or nothing; returns whether that is possible.
       static select(range, backward) {
-        const done = native.select(range?.#id, backward);
+        const done = rare(7).select(range?.#id, backward);
         if (done) selected();
         return done;
       }
@@ -2807,7 +2811,7 @@
       constructor(key) { guard(key); }
       // `[range, whether the focus is its start]`, or nothing.
       get #now() {
-        const now = native.selection();
+        const now = rare(7).selection();
         return now && [now[2] ?? new Range(only, now[0]), now[1] === 2, now[1]];
       }
       #need() {
@@ -2815,7 +2819,7 @@
         if (!now) throw new DOMException('nothing is selected', 'InvalidStateError');
         return now;
       }
-      get rangeCount() { return native.selection() ? 1 : 0; }
+      get rangeCount() { return rare(7).selection() ? 1 : 0; }
       get isCollapsed() { return this.#now?.[0].collapsed ?? true; }
       get type() { return this.rangeCount ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
       get direction() {
@@ -2847,14 +2851,14 @@
       }
       addRange(range) {
         if (!(range instanceof Range)) throw new TypeError('the parameter is not a Range');
-        if (!native.selection()) select(range, false);
+        if (!rare(7).selection()) select(range, false);
       }
       removeRange(range) {
         if (!(range instanceof Range)) throw new TypeError('the parameter is not a Range');
         if (this.#now?.[0] !== range) throw new DOMException('the range is not selected', 'NotFoundError');
         select();
       }
-      removeAllRanges() { if (native.selection()) select(); }
+      removeAllRanges() { if (rare(7).selection()) select(); }
       empty() { this.removeAllRanges(); }
       collapse(node, offset = 0) {
         if (node == null) return this.removeAllRanges();
@@ -2883,7 +2887,7 @@
       }
       setBaseAndExtent(a, i, b, j) { select(...between(a, i, b, j)); }
       deleteFromDocument() { this.#now?.[0].deleteContents(); }
-      containsNode(node, partly = false) { return native.selectionHas(node, partly); }
+      containsNode(node, partly = false) { return rare(7).selectionHas(node, partly); }
       // Moving by characters, words and lines takes layout.
       modify() {}
       toString() { return `${this.#now?.[0] ?? ''}`; }
@@ -2901,7 +2905,7 @@
   const inert = new WeakMap();
   const XHTML = 'http://www.w3.org/1999/xhtml';
   const inertDocument = (markup, type = 'text/html') => {
-    const doc = native.parseDocument(markup, type);
+    const doc = rare(5).parseDocument(markup, type);
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);
     return dressInert(doc, type);
   };
@@ -2971,7 +2975,7 @@
       createCDATASection: {
         value(data) {
           if (isHtml) throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError');
-          return native.madeBy(doc, native.nodeOf(4, data));
+          return native.madeBy(doc, rare(5).nodeOf(4, data));
         },
       },
     });
@@ -2994,11 +2998,11 @@
     if (doc.contentType !== 'text/html') throw new DOMException('script cannot write XML documents', 'InvalidStateError');
   };
   const openDocument = () => {
-    const url = native.mayOpen();
+    const url = rare(8).mayOpen();
     if (url === null) return;
     // Those of the engine are attached to other objects.
     for (const target of [...native.heardNodes(), document, window]) forgetListeners(target);
-    native.openDocument(url);
+    rare(5).openDocument(url);
     if (url !== href) {
       href = url;
       splitUrl();
@@ -3011,7 +3015,7 @@
     state.parsed = state.text.length;
     doc.replaceChildren();
     // These documents are fragments, which cannot take a doctype.
-    for (const node of [...native.parseDocument(state.text, 'text/html').childNodes]) {
+    for (const node of [...rare(5).parseDocument(state.text, 'text/html').childNodes]) {
       if (node.nodeType !== 10) doc.appendChild(node);
     }
   };
@@ -3042,7 +3046,7 @@
       }
       createDocumentType(name, publicId, systemId) {
         need(arguments, 3);
-        return native.madeBy(this.#document, native.doctype(name, publicId, systemId));
+        return native.madeBy(this.#document, rare(5).doctype(name, publicId, systemId));
       }
     }
     tag(DOMImplementation);
@@ -3054,7 +3058,7 @@
     class XMLSerializer {
       serializeToString(node) {
         if (!isNode(node)) throw new TypeError('the parameter is not a node');
-        return native.serializeXml(node);
+        return rare(5).serializeXml(node);
       }
     }
     tag(XMLSerializer);
@@ -3128,7 +3132,7 @@
   legacyEvents.textevent = 'TextEvent';
   // By the numbers in `collections.rs`.
   const list = (set) => ({
-    get() { return native.elementSet(this, set); },
+    get() { return rare(5).elementSet(this, set); },
     enumerable: true,
     configurable: true,
   });
@@ -3156,7 +3160,7 @@
       if (gone) cookies.delete(name);
       else if (cookies.size < 200 && pair.length < 4096) cookies.set(name, pair.slice(at + 1).trim());
     },
-    get referrer() { return native.player(5); },
+    get referrer() { return rare(8).player(5); },
     get domain() { return parts.hostname; },
     set domain(v) {},
     get characterSet() { return native.encoding(0); },
@@ -3167,7 +3171,7 @@
     get visibilityState() { return 'visible'; },
     get hidden() { return false; },
     get fullscreenElement() { return fullscreenIn(this); },
-    get fullscreenEnabled() { return this === document && native.fullscreen(1); },
+    get fullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
     get pointerLockElement() { return null; },
     get activeElement() {
       const active = native.focused(0);
@@ -3211,7 +3215,7 @@
     createCDATASection(text) { throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError'); },
     createProcessingInstruction(target, data) {
       if (!xmlName.test(target = `${target}`)) throw new DOMException('the target is not a name', 'InvalidCharacterError');
-      return native.nodeOf(7, data, target);
+      return rare(5).nodeOf(7, data, target);
     },
     importNode(node, deep = false) {
       need(arguments, 1);
@@ -3248,7 +3252,7 @@
       x = Number(x);
       y = Number(y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('the place is not a number');
-      return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : native.elementsAt(x, y);
+      return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : rare(8).elementsAt(x, y);
     },
     // The character at a place, as far as the host knows where text is.
     caretPositionFromPoint(x, y) {
@@ -3283,10 +3287,10 @@
       text = text.join('');
       canWrite(this);
       if (inert.has(this)) return writeInert(this, text);
-      const kind = native.writeKind();
+      const kind = rare(5).writeKind();
       if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
       if (kind === 1) openDocument();
-      if (!native.write(text)) native.log(3, 'document.write puts its markup behind the running script');
+      if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
     },
     writeln(...text) { this.write(...text, '\n'); },
     open(...args) {
@@ -3300,7 +3304,7 @@
     },
     close() {
       canWrite(this);
-      if (!inert.has(this)) native.closeDocument();
+      if (!inert.has(this)) rare(5).closeDocument();
       else if (writtenInert.has(this)) {
         parseInert(this, writtenInert.get(this));
         writtenInert.delete(this);
@@ -3337,7 +3341,7 @@
       ready = new Promise((resolve) => { done = resolve; });
     };
     internals.fontsChanged = () => {
-      const now = native.fontsLoading(0);
+      const now = rare(8).fontsLoading(0);
       if (now && !loading) {
         loading = true;
         if (done === null) wait();

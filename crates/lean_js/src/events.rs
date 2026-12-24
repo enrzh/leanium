@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 
-use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::ffi;
 use crate::host::UserState;
@@ -1737,7 +1737,7 @@ fn set_playing(scope: Scope, args: Args, _rv: Ret) {
     }
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "playing", set_playing);
     add_native(s, natives, "listened", listened);
     add_native(s, natives, "pointer", pointer);

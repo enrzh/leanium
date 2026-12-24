@@ -173,7 +173,7 @@
       if (source instanceof Element) {
         const name = source.localName;
         if (name === 'img') {
-          const size = native.imageSize(source);
+          const size = rare(8).imageSize(source);
           return size === undefined ? null : { element: source, id: 0, width: size[0], height: size[1] };
         }
         if (name === 'video' || name === 'image') return null;
@@ -960,7 +960,7 @@
         const parts = [];
         // Whole groups of three bytes, so that the parts fit together.
         for (let i = 0; i < bytes.length; i += 24_576) {
-          parts.push(native.btoa(apply(String.fromCharCode, null, bytes.subarray(i, i + 24_576))));
+          parts.push(rare(8).btoa(apply(String.fromCharCode, null, bytes.subarray(i, i + 24_576))));
         }
         return `data:${kind};base64,${parts.join('')}`;
       },

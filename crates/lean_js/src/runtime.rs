@@ -1615,6 +1615,20 @@ impl JsRuntime {
         out
     }
 
+    /// The parts of the V8 heap: name, bytes in use, and bytes taken from the
+    /// system, which are whole pages of 256 KB.
+    pub fn heap_spaces(&mut self) -> Vec<(String, usize, usize)> {
+        let entered = Entered::new(&mut self.isolate);
+        let count = entered.0.number_of_heap_spaces();
+        (0..count)
+            .filter_map(|i| entered.0.get_heap_space_statistics(i))
+            .map(|s| {
+                let name = s.space_name().to_string_lossy().into_owned();
+                (name, s.space_used_size(), s.space_size())
+            })
+            .collect()
+    }
+
     /// Heap statistics and the size of the binding tables.
     pub fn memory_usage(&mut self) -> JsMemory {
         let (heap, code) = {

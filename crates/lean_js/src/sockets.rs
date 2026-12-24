@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::bindings::{Args, Ret, Scope};
+use crate::bindings::{Args, Ret, Scope, Natives};
 use crate::event_loop::Call;
 use crate::ffi;
 use crate::host::FetchWorker;
@@ -337,7 +337,7 @@ pub(crate) fn end_all(shared: &Shared) {
 // ----- natives -----
 
 /// Adds the functions of this module to the object only the prelude sees.
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     macro_rules! add {
         ($($name:literal: $f:expr,)*) => {$(crate::bindings::add_native(s, natives, $name, $f);)*};
     }

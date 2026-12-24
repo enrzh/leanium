@@ -15,7 +15,7 @@
     // 0 if nobody knows.
     const pictureState = (image) => {
       const own = pictures.get(image)?.state;
-      return own === LOADING ? own : native.player(0, image) || own || 0;
+      return own === LOADING ? own : rare(8).player(0, image) || own || 0;
     };
     const awaitPicture = (image) => {
       for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
@@ -33,7 +33,7 @@
         let entry = pictures.get(image);
         if (entry?.state !== LOADING) {
           // One of the markup.
-          native.player(0, image, true);
+          rare(8).player(0, image, true);
           entry = awaitPicture(image);
         }
         entry.waiting.push({ yes, no });
@@ -80,7 +80,7 @@
       }
       return s;
     };
-    const tell = (s, what, ...args) => { if (s.id !== 0) native.player(what, s.id, ...args); };
+    const tell = (s, what, ...args) => { if (s.id !== 0) rare(8).player(what, s.id, ...args); };
     const close = (s) => {
       tell(s, CLOSE);
       s.id = 0;
@@ -91,7 +91,7 @@
       if (held) busy.add(el);
       else busy.delete(el);
       const plays = held && !s.paused;
-      if (s.plays !== plays) native.playing(el, s.plays = plays);
+      if (s.plays !== plays) rare(8).playing(el, s.plays = plays);
     };
 
     // Tasks of the element; those that wait are dropped when it loads again.
@@ -153,7 +153,7 @@
       s.src = url;
       const preload = el.hasAttribute('autoplay') || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
       const blob = s.object === null ? undefined : internals.blobBytes(s.object);
-      s.id = native.player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
+      s.id = rare(8).player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
       if (s.id === 0) return false;
       if (s.rate !== 1 || !s.pitch) tell(s, RATE, s.rate, s.pitch);
       if (s.muted || s.volume !== 1) tell(s, VOLUME, s.muted ? 0 : s.volume);
@@ -166,7 +166,7 @@
         const src = n.getAttribute('src');
         const type = n.getAttribute('type') ?? '';
         const url = src ? native.resolve(src) : null;
-        if (url !== null && (type === '' || native.player(2, type) > 0) && open(el, s, url, type)) return;
+        if (url !== null && (type === '' || rare(8).player(2, type) > 0) && open(el, s, url, type)) return;
         const failed = n;
         queue(s, () => send(failed, 'error'));
       }
@@ -282,7 +282,7 @@
       }
       if (ready < 4) return;
       event(el, s, 'canplaythrough');
-      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && native.player(3, el, s.muted || s.volume === 0)) {
+      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && rare(8).player(3, el, s.muted || s.volume === 0)) {
         begin(el, s);
         notifyPlaying(el, s);
         tell(s, PLAY);
@@ -475,13 +475,13 @@
         return v === 'none' || v === 'auto' ? v : v === '' ? 'auto' : 'metadata';
       },
       set preload(v) { this.setAttribute('preload', v); },
-      canPlayType(type) { return ['', 'maybe', 'probably'][native.player(2, `${type}`)]; },
+      canPlayType(type) { return ['', 'maybe', 'probably'][rare(8).player(2, `${type}`)]; },
       load() { load(this, stateOf(this, false)); },
       play() {
         return new Promise((yes, no) => {
           const s = stateOf(this);
           if (s.error?.code === 4) return no(unplayable());
-          if (s.paused && !native.player(3, this, s.muted || s.volume === 0)) {
+          if (s.paused && !rare(8).player(3, this, s.muted || s.volume === 0)) {
             return no(new DOMException('play() needs a gesture of the user first', 'NotAllowedError'));
           }
           s.promises.push({ yes, no });
@@ -543,7 +543,7 @@
       native.task(() => {
         told = true;
         const { title = '', artist = '', album = '', artwork = [] } = shown ?? {};
-        native.player(4, title, artist, album, artwork.flatMap((a) => [a.src, a.sizes, a.type]),
+        rare(8).player(4, title, artist, album, artwork.flatMap((a) => [a.src, a.sizes, a.type]),
           ['none', 'paused', 'playing'].indexOf(state), [...handlers.keys()], position ?? []);
       });
     };

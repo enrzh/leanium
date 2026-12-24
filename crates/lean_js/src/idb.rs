@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::bindings::{add_native, throw_dom, throw_type_error, Args, Ret, Scope};
+use crate::bindings::{add_native, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
 use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction};
 use crate::ffi;
 use crate::messages;
@@ -990,7 +990,7 @@ fn settle(scope: Scope, _args: Args, _rv: Ret) {
     ffi::shared(scope).settle.set(true);
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "idbKey", key);
     add_native(s, natives, "idbValue", value);
     add_native(s, natives, "idbOpen", open);

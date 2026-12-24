@@ -33,7 +33,7 @@
       #media;
       constructor(key, media) { guard(key); super(); this.#media = media; }
       get media() { return this.#media; }
-      get matches() { return native.media(this.#media); }
+      get matches() { return rare(8).media(this.#media); }
       addListener(f) { this.addEventListener('change', f); }
       removeListener(f) { this.removeEventListener('change', f); }
     }
@@ -49,7 +49,7 @@
   // One period: those asked for by now, as long as there is time.
   const beIdle = () => {
     const last = lastIdle;
-    const time = native.idleTime();
+    const time = rare(8).idleTime();
     const end = native.now() + time;
     const step = () => {
       const now = native.now();

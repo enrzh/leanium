@@ -8,7 +8,7 @@
 
 use lean_dom::NodeId;
 
-use crate::bindings::{add_native, coarse, node_arg, wrap, Args, Ret, Scope};
+use crate::bindings::{add_native, coarse, node_arg, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop::{self, Call};
 use crate::events::{self, Arg, Listening};
 use crate::ffi;
@@ -335,7 +335,7 @@ impl JsRuntime {
 
 // ----- functions for the prelude -----
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "animates", animates);
     add_native(s, natives, "time", time);
     add_native(s, natives, "nextFrame", next_frame);

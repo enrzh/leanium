@@ -594,17 +594,7 @@ impl Templates {
         // Every object from a template has a field, see `ffi::is_wrapper`.
         natives.set_internal_field_count(1);
         let global = v8::ObjectTemplate::new(s);
-        natives_into(s, natives);
-        web::natives_into(s, natives);
-        shadow::natives_into(s, natives);
-        crate::streams::natives_into(s, natives);
-        crate::layout::natives_into(s, natives);
-        crate::frames::natives_into(s, natives);
-        crate::files::natives_into(s, natives);
-        crate::writing::natives_into(s, natives);
-        crate::events::natives_into(s, natives);
-        crate::media::natives_into(s, natives);
-        crate::bindings::add_native(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
+        all_natives(s, Natives { template: natives, group: 0 });
         window_functions(s, global);
 
         let interfaces = [
@@ -806,54 +796,124 @@ fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s>
     i
 }
 
+/// An object with functions for the prelude that is being made, and which of
+/// the groups of `RARE` it is for; all others are group 0.
+#[derive(Clone, Copy)]
+pub(crate) struct Natives<'s> {
+    pub template: v8::Local<'s, v8::ObjectTemplate>,
+    group: u32,
+}
+
+/// The group of parts that have all their functions.
+const ALL: u32 = u32::MAX;
+
+/// Functions that most pages do not need. Each costs 170 bytes in every
+/// document, so they are made in groups, when the prelude asks for one with
+/// `rare(group)`.
+const RARE: &[(u32, &str)] = &[
+    (
+        5,
+        "doctype doctypePart byNamespace nodeOf serializeXml instructionTarget attributeUri \
+         setAttributeNS parseDocument openDocument closeDocument write writeKind runUrl \
+         codeLike normalize equal moveBefore splitText elementSet walk iterate iterator \
+         iteratorAt getHTML shadowHosts rootInfo assignSlot assigned attachShadow composedPath",
+    ),
+    (
+        6,
+        "closePort startPort ports posted post broadcast join leave worker terminate import \
+         isModule send close shareBlob chosenFiles filesSet readFile writeClipboard",
+    ),
+    (
+        7,
+        "rangeGet rangeInsert rangeNew rangeOrder rangePoint rangeRects rangeSet rangeTake \
+         select selection selectionHas",
+    ),
+    (
+        8,
+        "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
+         watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
+         random adoptSheets openWindow maySteer mayOpen historyGo historyPush \
+         historyLength",
+    ),
+];
+
+fn group_of(name: &str) -> u32 {
+    let has = |(_, names): &&(u32, &str)| names.split(' ').any(|n| n == name);
+    RARE.iter().find(has).map_or(0, |r| r.0)
+}
+
 /// Adds a function to the object only the prelude sees. It is no constructor,
 /// which would take an object for its prototype.
 pub(crate) fn add_native(
     s: &v8::PinScope<'_, '_, ()>,
-    natives: v8::Local<v8::ObjectTemplate>,
+    natives: Natives,
     name: &str,
     callback: impl Native,
 ) {
+    if natives.group != ALL && natives.group != group_of(name) {
+        return;
+    }
     let callback = guarded(callback);
     snapshot::record_function(callback);
     let f = v8::FunctionTemplate::builder(callback)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(s);
-    natives.set(js_name(s, name).into(), f.into());
+    natives.template.set(js_name(s, name).into(), f.into());
 }
 
 /// `native.part(number)`: an object with functions that few pages use, so that
 /// the others do without them.
 fn native_part(scope: Scope, args: Args, mut rv: Ret) {
-    let natives = v8::ObjectTemplate::new(scope);
-    natives.set_internal_field_count(1);
+    let template = v8::ObjectTemplate::new(scope);
+    template.set_internal_field_count(1);
+    let natives = Natives {
+        template,
+        group: ALL,
+    };
     match args.get(0).uint32_value(scope) {
+        Some(group @ 5..) => all_natives(scope, Natives { template, group }),
         Some(0) => crate::idb::natives_into(scope, natives),
         Some(1) => crate::canvas::natives_into(scope, natives),
         Some(2) => crate::sockets::natives_into(scope, natives),
         Some(4) => crate::animations::natives_into(scope, natives),
         _ => crate::crypto::natives_into(scope, natives),
     }
-    if let Some(part) = natives.new_instance(scope) {
+    if let Some(part) = template.new_instance(scope) {
         rv.set(part.into());
     }
 }
 
+fn all_natives(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
+    natives_into(s, natives);
+    web::natives_into(s, natives);
+    shadow::natives_into(s, natives);
+    crate::streams::natives_into(s, natives);
+    crate::layout::natives_into(s, natives);
+    crate::frames::natives_into(s, natives);
+    crate::files::natives_into(s, natives);
+    crate::writing::natives_into(s, natives);
+    crate::events::natives_into(s, natives);
+    crate::media::natives_into(s, natives);
+}
+
 /// Functions only the prelude sees.
-fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     use add_native as add;
     add(s, natives, "eventPath", event_path);
     add(s, natives, "part", native_part);
+    add(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
     add(s, natives, "cssValue", crate::animations::css_value);
-    let class_token = ffi::quick(quick::class_token, guarded(class_token));
-    snapshot::record_raw(class_token);
-    natives.set(
-        js_name(s, "classToken").into(),
-        v8::FunctionTemplate::builder_raw(class_token)
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(s)
-            .into(),
-    );
+    if natives.group == 0 {
+        let class_token = ffi::quick(quick::class_token, guarded(class_token));
+        snapshot::record_raw(class_token);
+        natives.template.set(
+            js_name(s, "classToken").into(),
+            v8::FunctionTemplate::builder_raw(class_token)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(s)
+                .into(),
+        );
+    }
     crate::ranges::natives_into(s, natives);
     add(s, natives, "nodeOf", create_xml_node);
     add(s, natives, "byNamespace", by_namespace);
