@@ -7,6 +7,7 @@ Everything listens on 127.0.0.1. Prints "PORTS {json}" when the servers answer a
 input is closed, so nothing is left over when the tool that started it is gone.
 """
 import json
+import multiprocessing.context
 import os
 import signal
 import socket
@@ -17,6 +18,25 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCHEMES = {"http": 2, "http-local": 1, "http-public": 1, "https": 2, "https-local": 1, "https-public": 1, "h2": 1, "ws": 1, "wss": 1}
+
+
+class Never:
+    """Stands in for the event that asks a server to stop: nobody sets it, `end` kills the group.
+
+    A real one is five named semaphores, and killing the group also kills the process that would unlink them. macOS
+    has 10,000 of them and frees them only when it restarts; without one, no program can make a semaphore.
+    """
+    def set(self):
+        end()
+
+    def is_set(self):
+        return False
+
+    def wait(self, timeout=None):
+        while timeout is None:
+            time.sleep(3600)
+        time.sleep(timeout)
+        return False
 
 
 def free_ports(n):
@@ -106,6 +126,7 @@ def main():
     # `python wpt serve`, but with -I the checkout has to be put on the path here
     sys.path.append(checkout)
     os.chdir(checkout)
+    multiprocessing.context.BaseContext.Event = lambda self: Never()
     from tools.wpt import wpt
     wpt.main("wpt", ["--venv", sys.prefix, "--skip-venv-setup", "serve", "--config", path])
 
