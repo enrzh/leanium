@@ -3382,3 +3382,188 @@ fn styles_of_borders_and_of_outlines() {
     assert_eq!(get("outline: hidden", "outline-style"), "none");
     assert_ne!(get("outline: auto 1px", "outline-style"), "none");
 }
+
+#[test]
+fn calculations_with_all_types() {
+    for (value, want) in [
+        ("calc(10px * 6 / 2)", 30.0),
+        ("calc(2px * sqrt(100000000))", 20000.0),
+        ("calc(1px * (3s / 100ms))", 30.0),
+        ("calc(1px * (1turn / 90deg))", 4.0),
+        ("calc(1px * (32px / 1em))", 2.0),
+        ("calc(5px * sign(1ms))", 5.0),
+        ("round(17px, 5px)", 15.0),
+        ("round(up, 17px, 5px)", 20.0),
+        ("round(to-zero, -17px, 5px)", -15.0),
+        ("round(down, 0.3px, 0.1px)", 0.3),
+        ("mod(-18px, 5px)", 2.0),
+        ("rem(-18px, 5px)", -3.0),
+        ("calc(10px * progress(5, 0, 10))", 5.0),
+        ("calc(10px * progress(20, 0, 10))", 10.0),
+        ("calc(10px * progress(no-clamp 20, 0, 10))", 20.0),
+        ("clamp(none, 30px, 20px)", 20.0),
+        ("clamp(20px, 3px, none)", 20.0),
+        ("clamp(none, 3px, none)", 3.0),
+        ("calc-mix(10px 25%, 30px)", 25.0),
+        ("calc(1px * NaN)", 0.0),
+        ("calc(1px * tan(45deg))", 1.0),
+        ("calc(1px * cos(90deg))", 0.0),
+        ("hypot(-3px)", 3.0),
+        // Whether a zero is negative shows below a fraction.
+        ("max(-7px, 1px / (1 / -infinity))", -7.0),
+    ] {
+        let own = inline(&format!("left: {value}"));
+        let LengthOrAuto::Length(LengthPercentage::Px(v)) = own.layout.left else {
+            panic!("{value}: {:?}", own.layout.left);
+        };
+        assert!((v - want).abs() < 1e-3, "{value}: {v}");
+    }
+    for value in [
+        "calc(1px * 1px)",
+        "calc(1px / 1s)",
+        "calc(1px + 1)",
+        "calc(1 / 1px)",
+        "round(1px)",
+        "round(1px, 1s)",
+        "progress(1px, 0px, 2px)",
+        "clamp(1px, none, 2px)",
+        "min()",
+        "calc-mix(1px, 1s)",
+    ] {
+        assert_eq!(
+            inline(&format!("left: {value}")).layout.left,
+            LengthOrAuto::Auto,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn percentages_inside_of_functions() {
+    for (value, want) in [
+        ("calc(100% / round(100% / 100px))", 100.0),
+        ("calc(100% * mod(100% / 160px, 1))", 200.0),
+        ("calc(100% * sign(50% - 150px))", 400.0),
+        ("calc(100% / abs(100% / -100px))", 100.0),
+        ("calc(1px * round(100% / 100px))", 4.0),
+        ("calc(100% / round(100% / 100px) + 10px)", 110.0),
+        ("hypot(75%, 400px)", 500.0),
+        // Nothing of it is a number.
+        ("calc(100% / (50% - 200px) * 0px)", 0.0),
+    ] {
+        let own = inline(&format!("width: {value}"));
+        let Size::Length(l) = &own.layout.width else {
+            panic!("{value}: {:?}", own.layout.width);
+        };
+        assert!(
+            (l.resolve(400.0) - want).abs() < 1e-3,
+            "{value}: {}",
+            l.resolve(400.0)
+        );
+    }
+}
+
+#[test]
+fn calculations_as_scripts_see_them() {
+    for (property, value, want) in [
+        (
+            "width",
+            "calc(1vmin + 10px + 10%)",
+            "calc(10% + 10px + 1vmin)",
+        ),
+        ("width", "calc(-10px + 1em)", "calc(1em - 10px)"),
+        ("width", "calc(1vmin - 10px)", "calc(-10px + 1vmin)"),
+        (
+            "width",
+            "calc(calc(2 * calc(calc(3)) + 4) * 10px)",
+            "calc(100px)",
+        ),
+        (
+            "width",
+            "calc((min(10px, 20%) + max(1rem, 2%)) * 2)",
+            "calc(2 * (min(10px, 20%) + max(1rem, 2%)))",
+        ),
+        ("width", "min(1px)", "calc(1px)"),
+        ("width", "min(10%, 2px, 1px)", "min(10%, 1px)"),
+        ("width", "calc(1px * infinity)", "calc(infinity * 1px)"),
+        ("width", "calc(1px * NaN)", "calc(NaN * 1px)"),
+        ("opacity", "round(up, 1.5, 1)", "calc(2)"),
+        ("rotate", "calc(1turn / 2)", "calc(180deg)"),
+    ] {
+        let got = check_declaration(property, value);
+        assert_eq!(
+            got,
+            DeclarationCheck::Valid(want.into()),
+            "{property}: {value}"
+        );
+    }
+}
+
+#[test]
+fn style_queries_that_compare() {
+    let holds = |query: &str| {
+        let p = sheet(&format!(
+            "#x {{ font-size: 20px; --n: 3; --l: 11px; --t: 1s; --minus: -1 }}\
+             @container {query} {{ #y {{ left: 1px }} }}"
+        ));
+        p.style("y").layout.left == px(1.0)
+    };
+    for q in [
+        "style(5 >= calc(3 + 1))",
+        "style(0 = 0px)",
+        "style(1em = 20px)",
+        "style(3turn > 3deg)",
+        "style(3 <= --n)",
+        "style(--l > 3px)",
+        "style(--t <= 1000ms)",
+        "style(--minus = -1)",
+        "style(1 < --n <= 3)",
+        "style(calc(var(--n) + 1) > var(--none, 3))",
+        "style(--n: var(--n))",
+        "style((--n: 4) or (--n > 2))",
+        "(width > 1px), style(--n: 3)",
+        "style(--n: 4), style(--n: 3)",
+    ] {
+        assert!(holds(q), "{q}");
+    }
+    for q in [
+        "style(3px > 3px)",
+        "style(0 = 0deg)",
+        "style(3px > 1)",
+        "style(1px >= 1%)",
+        "style(1 < --n > 2)",
+        "style(--n + 1 >= 1)",
+        "style(calc(--n + 1) >= 1)",
+        "style(--none > 0)",
+        "not style(--none > 0)",
+        // One unknown part is enough.
+        "style((unknown) or (--n: 3))",
+        "style(--n: 3) or foo(1)",
+        // The whole rule is invalid.
+        "style(--n: 3),",
+        ", style(--n: 3)",
+        "initial style(--n: 3)",
+    ] {
+        assert!(!holds(q), "{q}");
+    }
+    holds(&"style(--n: 3), ".repeat(5000));
+}
+
+#[test]
+fn functions_with_percentages_under_zoom() {
+    let page = sheet(
+        "p { zoom: 2; padding-left: round(up, 50%, 10px);
+             padding-right: calc(3px * (50% / 1px)); padding-top: calc(10px + 10%) }",
+    );
+    let map = page.map.zoomed(&page.doc).unwrap();
+    let p = page
+        .doc
+        .descendants(page.doc.root())
+        .find(|n| page.doc.tag(*n) == Some(lean_dom::atoms::P))
+        .unwrap();
+    // As in a box of half the size, and then twice as large.
+    let l = &map.get(p).unwrap().layout;
+    assert_eq!(l.padding_left.resolve(100.0), 60.0);
+    assert_eq!(l.padding_right.resolve(100.0), 150.0);
+    assert_eq!(l.padding_top.resolve(100.0), 30.0);
+}

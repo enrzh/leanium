@@ -609,7 +609,7 @@ impl SheetParser<'_> {
             if input.is_exhausted() {
                 return err();
             }
-            let query = StyleQuery::parse(input, self.query.as_ref());
+            let query = StyleQuery::parse(input, self.query.as_ref())?;
             return Ok(AtRule::Container(query));
         }
         if is("starting-style") {
