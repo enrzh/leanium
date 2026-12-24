@@ -675,8 +675,6 @@ impl Stream {
 
     /// Adds a run in the given font size, or a larger one if more than the
     /// glyphs is drawn.
-    // By itself the loop over the glyphs has all registers.
-    #[inline(never)]
     pub fn text(
         &mut self,
         run: &NewRun,
