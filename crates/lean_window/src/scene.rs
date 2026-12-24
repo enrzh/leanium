@@ -128,6 +128,12 @@ pub struct Scene {
     behind: AtomicBool,
 }
 
+/// A part of a band in CSS px, with a pixel more on each side for smooth edges.
+fn css(r: PxRect, scale: f32) -> Rect {
+    let px = |v: i32| (f64::from(v) / f64::from(scale)) as f32;
+    Rect::new(px(r.x - 1), px(r.y - 1), px(r.w + 2), px(r.h + 2))
+}
+
 impl Scene {
     /// An empty scene.
     pub fn new(geometry: Geometry) -> Scene {
@@ -186,22 +192,18 @@ impl Scene {
         let columns = geometry.content.0.div_ceil(TILE) as usize;
         let known = self.lock().rows.get(&row).map(|r| r.band.clone());
         // Compared without the lock. Nobody else puts rows in.
-        let changed = known.map(|k| band.list.changed_area(&k.list));
+        let part = |i: usize| {
+            let (width, height) = tile_size(geometry.content, i as u32, row);
+            css(PxRect::new((i as u32 * TILE) as i32 + geometry.shift, 0, width as i32, height as i32), geometry.scale)
+        };
+        let changed = known.map(|k| band.list.changed_parts(&k.list, &(0..columns).map(part).collect::<Vec<_>>()));
         let mut c = self.lock();
         let old = c.rows.remove(&row);
         let row_now = match (changed, old) {
-            (Some(None), Some(old)) => Row { stale: false, ..old },
-            (Some(Some(area)), Some(old)) => {
+            (Some(changed), Some(old)) if !changed.contains(&true) => Row { stale: false, ..old },
+            (Some(changed), Some(old)) => {
                 let mut stamps = old.stamps.clone();
-                // A pixel more on each side for smooth edges.
-                let edge = |v: f32| f64::from(v) * f64::from(geometry.scale) - f64::from(geometry.shift);
-                let (left, right) = (edge(area.x) - 1.0, edge(area.right()) + 1.0);
-                for (i, s) in stamps.iter_mut().enumerate() {
-                    let start = i as f64 * f64::from(TILE);
-                    if left < start + f64::from(TILE) && right > start {
-                        *s = stamp();
-                    }
-                }
+                stamps.iter_mut().zip(changed).filter(|(_, c)| *c).for_each(|(s, _)| *s = stamp());
                 Row { band: Arc::new(band), stamps, before: old.stamps, stale: false }
             }
             _ => Row {
@@ -222,26 +224,23 @@ impl Scene {
             c.layers = Some(Vec::new());
             return;
         };
-        let changed = old.first().map(|l| band.list.changed_area(&l.band.list));
+        let changed = old.first().map(|l| {
+            let places: Vec<Rect> = parts.iter().map(|r| css(*r, band.scale)).collect();
+            band.list.changed_parts(&l.band.list, &places)
+        });
         let band = Arc::new(band);
-        let same = |rect: &PxRect| {
+        let same = |(i, rect): (usize, &PxRect)| {
             let l = old.iter().find(|l| l.rect == *rect && l.band.scale == band.scale)?;
-            let touched = changed.as_ref()?.is_some_and(|a| {
-                let edge = |v: f32| f64::from(v) * f64::from(band.scale);
-                edge(a.x) - 1.0 < f64::from(rect.x + rect.w)
-                    && edge(a.right()) + 1.0 > f64::from(rect.x)
-                    && edge(a.y) - 1.0 < f64::from(rect.y + rect.h)
-                    && edge(a.bottom()) + 1.0 > f64::from(rect.y)
-            });
+            let touched = changed.as_ref()?.get(i).copied()?;
             (!touched).then_some(l.key)
         };
-        let layer = |rect: &PxRect| Layer {
+        let layer = |(i, rect): (usize, &PxRect)| Layer {
             rect: *rect,
-            key: same(rect).unwrap_or_else(|| TileKey::layer(stamp())),
+            key: same((i, rect)).unwrap_or_else(|| TileKey::layer(stamp())),
             before: None,
             band: band.clone(),
         };
-        c.layers = Some(parts.iter().map(layer).collect());
+        c.layers = Some(parts.iter().enumerate().map(layer).collect());
     }
 
     /// Puts in the parts that move, in the order of painting, in place of all

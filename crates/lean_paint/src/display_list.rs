@@ -1311,6 +1311,78 @@ impl DisplayList {
         })
     }
 
+    /// Which of some rectangles this list and `other` may paint differently.
+    ///
+    /// Finer than [`changed_area`](Self::changed_area) if things far from each
+    /// other have changed: what is painted in a part depends on the commands
+    /// that reach it and their order, so only those are compared.
+    pub fn changed_parts(&self, other: &Self, parts: &[Rect]) -> Vec<bool> {
+        let Some(area) = self.changed_area(other) else {
+            return vec![false; parts.len()];
+        };
+        let mut out: Vec<bool> = parts.iter().map(|p| meets(p, &area)).collect();
+        let open: Vec<usize> = (0..parts.len()).filter(|i| out[*i]).collect();
+        if !(2..=64).contains(&open.len()) {
+            return out;
+        }
+        let reach = self.filter_reach().max(other.filter_reach());
+        let near: Vec<Rect> = open.iter().map(|i| parts[*i].inflate(reach)).collect();
+        let images = self.changed_images(other);
+        let (Some(a), Some(b)) = (self.commands_in(&near), other.commands_in(&near)) else {
+            return out;
+        };
+        for ((i, near), (a, b)) in open.into_iter().zip(&near).zip(a.iter().zip(&b)) {
+            let same = |((x, s), (y, t)): (&(Command, Affine), &(Command, Affine))| {
+                let (Command::List(i), Command::List(j)) = (x, y) else {
+                    return self.same_command(x, other, y);
+                };
+                let pair = self.nested.get(*i as usize).zip(other.nested.get(*j as usize));
+                // Transforms are commands, too, so that both are in one place.
+                s == t
+                    && pair.is_some_and(|(k, l)| {
+                        k.same_place(l) && k.changed_area(l).is_none_or(|r| !meets(&s.map_rect(&r), near))
+                    })
+            };
+            out[i] = images.is_some_and(|r| meets(&r, near)) || a.len() != b.len() || !a.iter().zip(b).all(same);
+        }
+        out
+    }
+
+    /// For each part the commands that reach it, with the transform they are
+    /// in, and the ranges around them. `None` if the list is wrong. There can
+    /// be up to 64 parts.
+    fn commands_in(&self, parts: &[Rect]) -> Option<Vec<Vec<(Command, Affine)>>> {
+        let mut out = vec![Vec::new(); parts.len()];
+        let add = |out: &mut Vec<Vec<_>>, to: u64, c: (Command, Affine)| {
+            out.iter_mut().enumerate().filter(|(i, _)| to >> i & 1 == 1).for_each(|(_, v)| v.push(c));
+        };
+        // Open ranges, and the parts that have them already: those in which
+        // nothing is painted do not count.
+        let mut open: Vec<(Command, Affine, u64)> = Vec::new();
+        let mut nesting = Nesting::default();
+        let (mut ts, mut stack) = (Affine::IDENTITY, Vec::new());
+        for command in self.packed() {
+            nesting.see(&command);
+            match command.nesting() {
+                1 => open.push((command, ts, 0)),
+                -1 => add(&mut out, open.pop()?.2, (command, Affine::IDENTITY)),
+                _ => {
+                    let bounds = self.bounds(&command).map(|b| ts.map_rect(&b));
+                    let known = bounds.filter(|b| (b.x + b.y + b.width + b.height).is_finite());
+                    let touches = |p: &Rect| known.is_none_or(|b| meets(&b, p));
+                    let to = parts.iter().enumerate().fold(0, |m, (i, p)| m | u64::from(touches(p)) << i);
+                    for (c, t, has) in &mut open {
+                        add(&mut out, to & !*has, (*c, *t));
+                        *has |= to;
+                    }
+                    add(&mut out, to, (command, ts));
+                }
+            }
+            self.follow(&command, &mut ts, &mut stack);
+        }
+        nesting.is_whole().then_some(out)
+    }
+
     /// Where images are that both lists draw, but need at another size.
     fn changed_images(&self, other: &Self) -> Option<Rect> {
         if !self.repeats_images() && !other.repeats_images() {
@@ -1656,6 +1728,11 @@ impl DisplayList {
             _ => return None,
         })
     }
+}
+
+/// Whether two rectangles have a point in common, also at their edges.
+fn meets(a: &Rect, b: &Rect) -> bool {
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
 }
 
 /// The gradient line for a CSS angle (0 points up, 90 points right), sized so
