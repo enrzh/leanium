@@ -97,6 +97,12 @@ fn updates(html: &str, what: &str, rounds: usize) {
             .expect("text");
         vec![StyleChange::text(node)]
     };
+    let word: Edit = |doc, p, i| {
+        let is_text = |n: &NodeId| doc.text(*n).is_some_and(|t| !t.trim().is_empty());
+        let node = doc.descendants(p).find(is_text).expect("text");
+        doc.set_text(node, ["6", "9"][i % 2]).expect("text");
+        vec![StyleChange::text(node)]
+    };
     fn style(doc: &mut Document, p: NodeId, style: &str) -> Vec<StyleChange> {
         let change = StyleChange::attribute(doc, p, "style");
         doc.set_attr(p, "style", style).expect("element");
@@ -121,6 +127,7 @@ fn updates(html: &str, what: &str, rounds: usize) {
         vec![change]
     };
     let edits = [
+        ("word", word),
         ("text", text),
         ("color", color),
         ("width", width),
