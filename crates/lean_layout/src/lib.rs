@@ -46,6 +46,8 @@ mod grid_tests;
 mod hit;
 #[cfg(test)]
 mod hit_tests;
+#[cfg(test)]
+mod hostile;
 mod inline;
 mod leads;
 mod letter;

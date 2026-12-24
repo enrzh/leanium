@@ -1691,7 +1691,7 @@ impl<'a> Engine<'a> {
 
     pub fn set_size(&mut self, id: u32, w: f32, h: f32) {
         let b = self.t.m(id);
-        b.w = w;
+        b.w = finite(w).max(0.0);
         b.h = finite(h).max(0.0);
     }
 

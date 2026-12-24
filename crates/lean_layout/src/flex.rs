@@ -381,10 +381,11 @@ fn length(l: &LengthPercentage, basis: Option<f32>) -> (bool, f32) {
     }
 }
 
+/// For paddings and gaps, which are never negative, whatever is calculated.
 fn lp(l: &LengthPercentage, basis: Option<f32>) -> Lp {
     match length(l, basis) {
-        (true, v) => Lp::percent(v),
-        (false, v) => Lp::length(v),
+        (true, v) => Lp::percent(v.max(0.0)),
+        (false, v) => Lp::length(v.max(0.0)),
     }
 }
 

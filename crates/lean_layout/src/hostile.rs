@@ -1,0 +1,373 @@
+//! Tests with random documents whose sizes are negative, zero, or beyond
+//! what anything can hold. What they look like does not matter, but any
+//! panic would end the process.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use lean_dom::NodeId;
+use lean_paint::{Point, Rect};
+use lean_style::StyleChange;
+
+use crate::boxes::Kind;
+use crate::random::{random_html, smallest, Live, Random, PROPS};
+use crate::tests::fonts;
+use crate::{BoxIndex, Size, TextPosition, View};
+
+/// Lengths that are put into every property of [`LONG`].
+const LENGTHS: &[&str] = &[
+    "0",
+    "-1px",
+    "-100px",
+    "1e9px",
+    "-1e9px",
+    "1e30%",
+    "-1e30%",
+    "1e38px",
+    "-1e38px",
+    "1e-30px",
+    "calc(1px * infinity)",
+    "calc(-1px * infinity)",
+    "calc(1px * NaN)",
+    "calc(1e38% + 1e38px)",
+    "calc(100% - 1e9px)",
+    "1e9em",
+    "99999999999vw",
+    "50%",
+    "7px",
+];
+
+/// Properties with a length for `@`.
+const LONG: &[&str] = &[
+    "width:@",
+    "height:@",
+    "width:@;height:@",
+    "min-width:@",
+    "min-height:@",
+    "max-width:@",
+    "max-height:@",
+    "margin:@",
+    "margin:0 @ 0 0",
+    "margin:0 0 0 @",
+    "margin:@ 0 0",
+    "margin:0 0 @",
+    "padding:@",
+    "padding-left:@",
+    "border:@ solid red",
+    "border-radius:@",
+    "border-radius:@ 3px/9px @",
+    "border-spacing:@",
+    "outline:@ dashed red;outline-offset:@",
+    "border:@ double red",
+    "border:@ dotted red",
+    "box-shadow:@ @ 3px @ red",
+    "box-shadow:inset 1px 2px @ @ red",
+    "text-shadow:@ @ 2px red",
+    "font-size:@",
+    "line-height:@",
+    "letter-spacing:@",
+    "word-spacing:@",
+    "text-indent:@",
+    "vertical-align:@",
+    "tab-size:@;white-space:pre",
+    "position:absolute;left:@",
+    "position:absolute;inset:@",
+    "position:relative;top:@;left:@",
+    "position:sticky;top:@;bottom:@",
+    "position:fixed;right:@;width:@",
+    "flex-basis:@",
+    "display:flex;gap:@",
+    "display:flex;flex-wrap:wrap;gap:@;width:@",
+    "display:grid;gap:@;grid-template-columns:@ 1fr @",
+    "display:grid;grid-template-columns:repeat(auto-fill,@)",
+    "display:grid;grid-template-columns:repeat(auto-fit,minmax(@,1fr));width:@",
+    "display:grid;grid-auto-rows:@;grid-template-rows:subgrid",
+    "display:grid-lanes;grid-template-columns:repeat(auto-fill,@);gap:@",
+    "columns:@",
+    "columns:3;column-gap:@;height:@",
+    "columns:@;column-rule:@ solid red;column-gap:@",
+    "float:left;width:50px;height:50px;margin-right:@;shape-outside:circle()",
+    "float:right;width:50px;height:50px;margin:@;shape-outside:ellipse(@ @)",
+    "float:left;width:@;height:@;shape-outside:inset(@ @);shape-margin:@",
+    "float:left;width:50px;height:50px;shape-outside:circle(@ at @ @);shape-margin:@",
+    "float:left;width:50px;height:50px;shape-outside:polygon(@ 0,100% @,0 9px)",
+    "float:right;width:50px;height:50px;padding:@;border-radius:@;shape-outside:content-box",
+    "clip-path:inset(@)",
+    "clip-path:circle(@)",
+    "clip-path:polygon(@ 0,100% @,0 9px)",
+    "clip:rect(@,5px,@,0)",
+    "overflow:clip;overflow-clip-margin:@",
+    "overflow:auto;scroll-padding:@;scroll-margin:@",
+    "transform:translate(@,@)",
+    "translate:@ @",
+    "transform-origin:@ @;transform:rotate(9deg)",
+    "perspective:@;transform:rotateY(20deg)",
+    "background:repeating-linear-gradient(red,blue @)",
+    "background:linear-gradient(red,blue) @ @/@ @",
+    "background:url(a-9x7.png) 3px 3px/@ 2px",
+    "background:url(a-9x7.png) space;background-size:@",
+    "background:url(a-9x7.png) round;background-size:@",
+    "border:9px solid;border-image:url(a-9x7.png) 3/@/@ round",
+    "border:9px solid;border-image:url(a-9x7.png) 3/@ space",
+    "mask:url(a-9x7.png) @ @/@",
+    "filter:blur(@)",
+    "filter:drop-shadow(@ @ @ red)",
+    "backdrop-filter:blur(@)",
+    "object-position:@ @",
+    "contain:size;contain-intrinsic-size:@",
+    "content-visibility:auto;contain-intrinsic-size:auto @",
+    "text-decoration:underline wavy red @;text-underline-offset:@",
+    "-webkit-text-stroke:@ red",
+    "height:stretch(@)",
+    "width:fit-content(@)",
+    "width:calc-size(auto, size * -1e30)",
+    "height:calc-size(auto, size * 1e30 + @)",
+    "min-height:calc-size(auto, size - 1e9px)",
+];
+
+/// Numbers that are just as bad.
+const NUMBERS: &[&str] = &[
+    "zoom:0",
+    "zoom:1e-9",
+    "zoom:1e9",
+    "zoom:1e30",
+    "zoom:.01",
+    "aspect-ratio:0/1",
+    "aspect-ratio:1/0",
+    "aspect-ratio:1e30",
+    "aspect-ratio:1e-30;height:9px",
+    "flex:1e38 1e38 0",
+    "flex:1e-38 0 9px",
+    "flex:0 1e38 9999px",
+    "order:-2147483648",
+    "order:2147483647",
+    "z-index:2147483647;position:relative",
+    "z-index:-2147483648;position:relative",
+    "display:grid;grid-template-columns:1e38fr 1e38fr 0fr",
+    "display:grid;grid-template-columns:repeat(9999999,1px)",
+    "display:grid;grid-template-rows:repeat(3,[a] 1fr [b])",
+    "grid-area:2147483647/-2147483648/span 2147483647/1",
+    "grid-column:-2147483648/2147483647",
+    "grid-row:span 9999/a 9999",
+    "display:grid;grid-template-columns:subgrid;grid-column:span 9999",
+    "columns:2147483647",
+    "column-count:1000;column-gap:0",
+    "column-count:1;height:1e-30px;width:1e9px",
+    "line-height:1e38",
+    "line-height:0",
+    "line-height:1e-30",
+    "tab-size:1e38;white-space:pre",
+    "tab-size:0;white-space:pre",
+    "orphans:2147483647;widows:2147483647",
+    "-webkit-line-clamp:2147483647",
+    "counter-reset:list-item 2147483647",
+    "counter-increment:list-item -2147483648",
+    "counter-increment:x 2147483647",
+    "transform:scale(0)",
+    "transform:scale(1e38)",
+    "transform:scale(1e-38)",
+    "scale:-1e30",
+    "rotate:1e38deg",
+    "transform:matrix(0,0,0,0,1e38,-1e38)",
+    "transform:perspective(1e-30px) rotateX(89deg)",
+    "font-size-adjust:1e30",
+    "initial-letter:1e30",
+    "initial-letter:1e-9",
+    "initial-letter:9999 1",
+    "display:flex;flex-wrap:balance;flex-line-count:65535",
+    "writing-mode:vertical-rl",
+    "writing-mode:vertical-lr;direction:rtl",
+    "overflow:scroll",
+    "overflow:auto;height:0;width:0",
+    "display:flow-root",
+    "border:5px solid",
+    "line-clamp:3",
+    "initial-letter:3",
+    "text-overflow:ellipsis;overflow:hidden;white-space:nowrap;width:0",
+];
+
+/// Attributes of cells, fields and pictures.
+const MARKUP: &[&str] = &[
+    "<table border=9999999999 cellpadding=99999999 cellspacing=99999999><tr><td colspan=9999 rowspan=99999>x<td rowspan=0>y</table>",
+    "<table width=1e30 height=99999999999><col span=9999 width=9999999999><tr><td width=9999999999%>x</table>",
+    "<textarea cols=4294967295 rows=4294967295>a</textarea>",
+    "<input size=4294967295>",
+    "<img width=99999999999 height=0 src=a.png>",
+    "<img width=0 height=99999999999 hspace=99999999999>",
+    "<ol start=-2147483648 reversed><li value=2147483647>a<li>b</ol>",
+    "<progress value=1e308 max=1e-308></progress><meter min=9 max=-9 value=NaN low=5 high=-5></meter>",
+    "<hr size=99999999999 width=-5>",
+    "<marquee scrollamount=99999999999>x</marquee><font size=+99999999999>y</font>",
+    "<svg width=1e38 height=1e-38 viewBox='0 0 1e-30 1e38'><rect width=1e38 height=9 /></svg>",
+    "<svg viewBox='0 0 0 0'><circle r=-5 /></svg><canvas width=4294967295 height=0></canvas>",
+];
+
+fn styles(rng: &mut Random) -> Vec<String> {
+    let mut one = |_| match rng.below(4) {
+        0 => PROPS[rng.below(PROPS.len())].to_owned(),
+        1 => NUMBERS[rng.below(NUMBERS.len())].to_owned(),
+        _ => {
+            let p = LONG[rng.below(LONG.len())];
+            let mut out = String::new();
+            for (i, part) in p.split('@').enumerate() {
+                if i > 0 {
+                    out.push_str(LENGTHS[rng.below(LENGTHS.len())]);
+                }
+                out.push_str(part);
+            }
+            out
+        }
+    };
+    (0..24).map(&mut one).collect()
+}
+
+thread_local! {
+    /// Where the last panic was.
+    static LAST: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Lays out, changes, paints and asks for everything there is; returns what
+/// went wrong.
+fn trouble(html: &str, seed: u64) -> Option<(String, String)> {
+    let start = Instant::now();
+    let done = std::panic::catch_unwind(|| use_it(html, seed));
+    match done {
+        Err(_) => {
+            let at = LAST.with(|l| l.borrow().clone());
+            Some((at.lines().next().unwrap_or("").to_owned(), at))
+        }
+        Ok(Some(what)) => Some(("geometry".into(), what)),
+        Ok(None) if start.elapsed() > Duration::from_secs(6) => {
+            Some(("slow".into(), format!("{:?}", start.elapsed())))
+        }
+        Ok(None) => None,
+    }
+}
+
+fn use_it(html: &str, seed: u64) -> Option<String> {
+    let mut rng = Random(seed ^ 0x77);
+    let mut live = Live::new(html);
+    for step in 0..3 {
+        if step > 0 {
+            let style = styles(&mut rng).swap_remove(0);
+            if rng.below(3) == 0 {
+                let sides = [0.0, 1.0, 333.0, 1e6];
+                live.size = Size::new(sides[rng.below(4)], sides[rng.below(4)]);
+            }
+            live.change(|doc| {
+                let all = doc.descendants(doc.root());
+                let all: Vec<_> = all.filter(|n| doc.is_element(*n)).collect();
+                let node = all[rng.below(all.len())];
+                let c = StyleChange::attribute(doc, node, "style");
+                let old = doc.attr_by_name(node, "style").unwrap_or("").to_owned();
+                doc.set_attr(node, "style", &format!("{old};{style}"))
+                    .unwrap();
+                vec![c]
+            });
+        }
+        for b in &live.page.tree.boxes {
+            let h = if b.kind == Kind::Text { 0.0 } else { b.h };
+            let ok = [b.x, b.y, b.w, h].iter().all(|v| v.is_finite());
+            if !ok || b.w < 0.0 || h < 0.0 {
+                let html = lean_dom::serialize(&live.doc, live.doc.root());
+                return Some(format!("step {step}: {b:?} in {html} {:?}", live.size));
+            }
+        }
+        let (doc, fonts) = (&live.doc, fonts());
+        let size = live.page.content_size();
+        for b in live.page.scroll_boxes() {
+            for to in [(f32::MAX, f32::MAX), (-1e30, 5.0), (f32::NAN, 7.0)] {
+                live.page.scroll_to(b.node, Point::new(to.0, to.1));
+            }
+        }
+        for view in [
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            Rect::new(size.width - 800.0, size.height - 600.0, 800.0, 600.0),
+            Rect::new(0.0, 0.0, size.width, size.height),
+            Rect::new(1e30, -1e30, 0.0, 1e30),
+        ] {
+            live.page.display_list(&fonts, view);
+            live.page.display_view(&fonts, &View::of(view));
+            live.page.sticky_boxes(&fonts, view);
+            for p in [(5.0, 5.0), (1e30, 5.0), (-3.0, 1e9), (f32::NAN, 5.0)] {
+                live.page.hit_test(doc, &fonts, view, Point::new(p.0, p.1));
+            }
+        }
+        live.page.container_sizes(&fonts);
+        let mut index = BoxIndex::default();
+        let mut texts = Vec::new();
+        for n in doc.descendants(doc.root()) {
+            if let Some(r) = live.page.node_rect_with(n, &mut index) {
+                live.page.transformed(n, r, &mut index);
+            }
+            live.page.grid_template(n, true, &mut index);
+            live.page.grid_template(n, false, &mut index);
+            if let Some(t) = doc.text(n) {
+                texts.push((n, t.len()));
+            }
+        }
+        let place = |(node, offset): (NodeId, usize)| TextPosition { node, offset };
+        let pieces: Vec<_> = texts.iter().map(|t| (place((t.0, 0)), place(*t))).collect();
+        let near = Rect::new(0.0, 0.0, 800.0, 600.0);
+        live.page.text_rects(doc, &fonts, &pieces, None);
+        live.page.text_rects(doc, &fonts, &pieces, Some(near));
+        if let (Some(a), Some(b)) = (texts.first(), texts.last()) {
+            live.page.selection_rects(doc, &fonts, place(*a), place(*b));
+        }
+    }
+    None
+}
+
+#[test]
+fn hostile_sizes_do_not_end_the_process() {
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let (rounds, first) = (number("ROUNDS").unwrap_or(300), number("SEED").unwrap_or(1));
+    let old = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() != Some("hostile::hostile_sizes_do_not_end_the_process") {
+            return old(info);
+        }
+        LAST.with(|l| *l.borrow_mut() = info.to_string());
+    }));
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    for seed in first..first + rounds {
+        let mut rng = Random(seed.wrapping_mul(0x9E37_79B9));
+        let props = styles(&mut rng);
+        let props: Vec<&str> = props.iter().map(|p| p.as_str()).collect();
+        let doctype = ["", "<!DOCTYPE html>"][usize::from(seed % 4 > 0)];
+        let mut parts = Vec::new();
+        for _ in 0..1 + rng.below(6) {
+            let steps = 2 + rng.below(8);
+            let html = random_html(&mut rng, &props, steps);
+            parts.extend(html.split_inclusive('>').map(str::to_owned));
+            if rng.below(6) == 0 {
+                parts.push(MARKUP[rng.below(MARKUP.len())].to_owned());
+            }
+            parts.push("</div></p></span></td></table><p>some words".into());
+        }
+        if number("SHOW").is_some() {
+            println!("{seed}");
+        }
+        let whole = |h: &str| format!("{doctype}<body>{h}");
+        let Some((at, _)) = trouble(&whole(&parts.concat()), seed) else {
+            continue;
+        };
+        if failed.contains_key(&at) {
+            continue;
+        }
+        let same = |h: &str| trouble(&whole(h), seed).is_some_and(|t| t.0 == at);
+        let html = match at == "slow" {
+            true => parts.concat(),
+            false => smallest(parts, same),
+        };
+        let what = trouble(&whole(&html), seed).map_or(String::new(), |t| t.1);
+        failed.insert(at, format!("seed {seed}: {what}\n{doctype}{html}"));
+        if failed.len() == 12 {
+            break;
+        }
+    }
+    drop(std::panic::take_hook());
+    let all: Vec<_> = failed.into_values().collect();
+    assert!(all.is_empty(), "{}", all.join("\n\n"));
+}

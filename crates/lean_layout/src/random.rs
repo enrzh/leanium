@@ -445,7 +445,7 @@ pub struct Live {
     scoped: lean_style::ScopedSheets,
     pub styles: lean_style::StyleMap,
     pub page: LayoutResult,
-    size: Size,
+    pub size: Size,
     /// Interrupts the layout, if there is one.
     stops: Option<Random>,
     states: ElementStates,
