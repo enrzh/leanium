@@ -1553,3 +1553,30 @@ fn places_among_the_siblings() {
         );
     }
 }
+
+#[test]
+fn container_queries_about_attributes() {
+    let mut p = Page::new(
+        "<style>
+         #d { --a: bar; --n: 2; color: red;
+              @container style(--a: attr(data-in)) { & { left: 1px } } }
+         @layer x { @container style(--a: attr(data-a type(<custom-ident>))) { b { order: 1 } } }
+         @container style(--n < attr(data-n type(<number>), 1)) { b { z-index: 3 } }
+         @container not style(--a: attr(data-a type(*))) { b { flex-grow: 5 } }
+         </style><div id=d><b id=x></b></div>",
+    );
+    let all = |p: &Page| {
+        ["order", "z-index", "flex-grow"]
+            .map(|n| p.get("x", n))
+            .join(" ")
+    };
+    assert_eq!(all(&p), "0 auto 5");
+    p.set("d", "data-a", "bar");
+    assert_eq!(all(&p), "1 auto 0");
+    p.set("d", "data-n", "4");
+    assert_eq!(all(&p), "1 3 0");
+    p.set("d", "data-n", "no");
+    p.set("d", "data-a", "foo");
+    assert_eq!(all(&p), "0 auto 5");
+    assert_eq!(p.get("d", "color"), "rgb(255, 0, 0)");
+}

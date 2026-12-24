@@ -495,7 +495,11 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         self.flush();
         match prelude {
             AtRule::Container(None) => while input.next().is_ok() {},
-            AtRule::Container(Some(query)) => {
+            AtRule::Container(Some(mut query)) => {
+                let texts = query.take_attributes();
+                if !texts.is_empty() {
+                    self.for_all(&texts);
+                }
                 let outer = self.query.replace(Rc::new(query));
                 self.rules(input, self.condition, self.layer);
                 self.query = outer;
@@ -632,6 +636,25 @@ fn registered(name: Rc<str>, input: &mut Parser) -> Res<Registered> {
 }
 
 impl SheetParser<'_> {
+    /// Adds a rule for all elements, with declarations of its own.
+    fn for_all(&mut self, declarations: &[(String, Rc<str>)]) {
+        let mut builder = BlockBuilder::new(self.builder.env.clone());
+        for (name, text) in declarations {
+            builder.add(name, text);
+        }
+        let none = Namespaces::default();
+        let all = parse_rule_selectors(&mut Parser::new("*"), &none, None, false);
+        if let Ok(selectors) = all {
+            self.sheet.rules.push(StyleRule {
+                selectors,
+                block: Rc::new(builder.finish()),
+                condition: self.condition,
+                layer: self.layer as u16,
+                scope: 0,
+            });
+        }
+    }
+
     fn register(&mut self, rule: Option<Registered>) -> Res<()> {
         match rule {
             Some(rule) => {

@@ -1,6 +1,7 @@
 //! Media queries and `@supports` conditions.
 
 use std::cell::{Cell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use cssparser::{Parser, Token};
@@ -11,10 +12,11 @@ use crate::containers::{Containers, QuerySize, Questions};
 use crate::declarations::Wide;
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
+use crate::rules::Keyed;
 use crate::selector::{supports_strictly, Namespaces};
 use crate::typed;
 use crate::values::ContainerNames;
-use crate::vars::{has_substitution, substitute, Values};
+use crate::vars::{has_attr, has_substitution, substitute, Values};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Deepest nesting of parentheses in a condition.
@@ -253,6 +255,37 @@ impl StyleQuery {
             q.outer = outer.cloned();
         }
         Ok(first)
+    }
+
+    /// Takes out what refers to attributes of the container, which nobody can
+    /// tell from its style. Custom properties with the returned names and
+    /// texts, set for all elements, stand for it.
+    pub fn take_attributes(&mut self) -> Vec<(String, Rc<str>)> {
+        fn visit(c: &mut Condition, f: &mut dyn FnMut(&mut Rc<str>)) {
+            match c {
+                Condition::Not(c) => visit(c, f),
+                Condition::And(v) | Condition::Or(v) => v.iter_mut().for_each(|c| visit(c, f)),
+                Condition::Custom(_, Some(v)) => f(v),
+                Condition::Compare(a, _, b) => [a, b].into_iter().for_each(f),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let mut at = Some(self);
+        while let Some(q) = at {
+            visit(&mut q.condition, &mut |text| {
+                if has_attr(text) {
+                    // Equal ones may share it.
+                    let mut h = Keyed::default();
+                    text.hash(&mut h);
+                    let name = format!("--\u{e000}{:x}", h.finish());
+                    let instead = format!("var({name})").into();
+                    out.push((name, std::mem::replace(text, instead)));
+                }
+            });
+            at = q.next.as_mut().and_then(Rc::get_mut);
+        }
+        out
     }
 
     fn one(input: &mut Parser) -> Res<Option<StyleQuery>> {
