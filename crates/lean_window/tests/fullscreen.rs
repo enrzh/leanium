@@ -552,11 +552,16 @@ fn escape_that_was_seen_before() {
         }
         t.is_out();
         assert_eq!(t.eval("keys.join()"), "", "{comes}");
-        // The next one is the page's again, if this one has ended.
+        // The next one is the page's again.
         if comes != "nothing" {
             t.key("Escape");
-            assert_eq!(t.eval("keys.join()"), "keydownEscape,keyupEscape");
+        } else {
+            // An input method has kept all of it.
+            t.b.key(&k, m, Instant::now() + Duration::from_secs(4));
+            t.b.key_up(&k, m);
         }
+        t.run(50);
+        assert_eq!(t.eval("keys.join()"), "keydownEscape,keyupEscape", "{comes}");
         // And again.
         t.fill();
         t.b.escape_seen();

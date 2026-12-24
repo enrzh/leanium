@@ -46,6 +46,8 @@ use crate::urlbar::{interpret, LineEdit, Motion};
 
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
+/// A key that is held down is heard of again before that.
+const KEY_HELD: Duration = Duration::from_secs(3);
 /// Sizes that follow each other within this time are one movement.
 const RESIZING: Duration = Duration::from_millis(50);
 /// Time for pressing the keys that delete browsing data once more.
@@ -678,8 +680,8 @@ pub struct Browser {
     choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
     /// The page that fills the screen, and the name of the document in it.
     full: Option<(PageId, FullscreenName)>,
-    /// Escape has ended that and is still down.
-    escaped: bool,
+    /// Escape has ended that and was still down then. The release may never come.
+    escaped: Option<Instant>,
     /// The window has the keyboard.
     in_front: bool,
     /// Since when it has shown this tab without a break.
@@ -832,7 +834,7 @@ impl Browser {
             keeper,
             choosing: None,
             full: None,
-            escaped: false,
+            escaped: None,
             find: None,
             sought: String::new(),
             in_front: true,
@@ -1690,7 +1692,7 @@ impl Browser {
     pub fn set_in_front(&mut self, on: bool) {
         self.in_front = on;
         self.in_front_since = Instant::now();
-        self.escaped &= on;
+        self.escaped.take_if(|_| !on);
     }
 
     /// Nothing fills the screen any more. The page is told, not asked, and
@@ -2947,8 +2949,9 @@ impl Browser {
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         // The page does not see this one, so it cannot keep the user in.
-        if *key == Key::Escape && (self.escaped || self.fullscreen().is_some()) {
-            self.escaped = true;
+        self.escaped.take_if(|at| now.saturating_duration_since(*at) >= KEY_HELD);
+        if *key == Key::Escape && (self.escaped.is_some() || self.fullscreen().is_some()) {
+            self.escaped = Some(now);
             self.escape();
             return true;
         }
@@ -2971,7 +2974,7 @@ impl Browser {
     /// release may still come here, and do nothing more.
     pub fn escape_seen(&mut self) {
         if self.fullscreen().is_some() {
-            self.escaped = true;
+            self.escaped = Some(Instant::now());
             self.escape();
         }
     }
@@ -2997,7 +3000,7 @@ impl Browser {
 
     /// A key was released.
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
-        if *key == Key::Escape && std::mem::take(&mut self.escaped) {
+        if *key == Key::Escape && self.escaped.take().is_some() {
             return;
         }
         if *key == Key::Escape && self.fullscreen().is_some() {
