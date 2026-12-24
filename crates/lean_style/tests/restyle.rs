@@ -1151,3 +1151,24 @@ fn an_element_fills_the_screen() {
     assert_eq!(get(&map, a, "width"), "10px");
     assert!(!states.get(a).contains(full) && states.get(root).contains(full));
 }
+
+#[test]
+fn a_thousand_popovers_one_by_one() {
+    let html = "<i popover></i>".repeat(1000);
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let all: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|n| doc.attr(*n, lean_dom::atoms::POPOVER).is_some())
+        .map(|n| (n, ElementState::POPOVER_OPEN))
+        .collect();
+    assert_eq!(all.len(), 1000);
+    let mut states = ElementStates::new();
+    for n in 1..=all.len() {
+        // The new one, and nothing about the others.
+        assert_eq!(states.set_top_layer(&all[..n]).len(), 1);
+        assert_eq!(states.top_layer().len(), n);
+    }
+    states.remove(all[500].0);
+    assert_eq!(states.top_layer().len(), 999);
+    assert_eq!(states.set_top_layer(&[]).len(), 999);
+}
