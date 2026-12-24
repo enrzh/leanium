@@ -22,7 +22,7 @@ use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
 use crate::words::{gaps, until_gap};
-use crate::{LayoutResult, StickyBox, View};
+use crate::{LayoutResult, StickAxis, StickyBox, View};
 
 /// Lines are looked up by position; glyphs may stick out by this much.
 const LINE_SLACK: f32 = 64.0;
@@ -35,6 +35,26 @@ pub struct LastBorder {
     pub widths: [f32; 4],
     /// Unless none can be seen.
     pub sides: Option<[BorderSide; 4]>,
+}
+
+/// How a sticky box moves.
+struct Stick {
+    /// Across and down.
+    axes: [StickAxis; 2],
+    /// What it stays in, in the same coordinates.
+    port: Rect,
+    /// That is the viewport of the window.
+    to_viewport: bool,
+}
+
+impl Stick {
+    fn offset(&self) -> Point {
+        let p = &self.port;
+        Point::new(
+            self.axes[0].offset((p.x, p.right())),
+            self.axes[1].offset((p.y, p.bottom())),
+        )
+    }
 }
 
 /// Records what is visible of a page.
@@ -751,6 +771,12 @@ impl<'a> Painter<'a> {
 
     /// How far a sticky box at (`x`, `y`) moves to stay in view.
     fn stuck(&self, id: u32, x: f32, y: f32) -> Point {
+        self.stick(id, x, y)
+            .map_or(Point::new(0.0, 0.0), |s| s.offset())
+    }
+
+    /// What moves a sticky box at (`x`, `y`); `None` if nothing does.
+    fn stick(&self, id: u32, x: f32, y: f32) -> Option<Stick> {
         let t = self.t;
         let b = *t.b(id);
         // The nearest box that scrolls.
@@ -758,7 +784,7 @@ impl<'a> Painter<'a> {
         let mut p = t.frame_of(id);
         while p != NONE && !(t.b(p).has(CLIP) && crate::finish::scrolls(self.st(p))) {
             if is_inner(self.st(p)) {
-                return Point::new(0.0, 0.0);
+                return None;
             }
             p = t.frame_of(p);
         }
@@ -774,7 +800,7 @@ impl<'a> Painter<'a> {
                 k.h - by[0] - by[2],
             );
         } else if self.turned > 0 {
-            return Point::new(0.0, 0.0);
+            return None;
         }
         // It stays inside its containing block.
         let mut c = t.frame_of(id);
@@ -782,7 +808,7 @@ impl<'a> Painter<'a> {
             c = t.frame_of(c);
         }
         if c == NONE {
-            return Point::new(0.0, 0.0);
+            return None;
         }
         let (dx, dy) = t.offset_to(id, c);
         let (k, e) = (t.b(c), self.edges(c));
@@ -792,43 +818,40 @@ impl<'a> Painter<'a> {
         let margin = st.margin();
         let m = |v: &LengthOrAuto| v.resolve(k.w).unwrap_or(0.0);
         let inset = st.inset();
-        let axis =
-            |at: f32, size: f32, port: (f32, f32), hold: (f32, f32), i: [&LengthOrAuto; 2]| {
-                let start = i[0].resolve(port.1 - port.0);
-                let end = i[1].resolve(port.1 - port.0);
-                let mut to = at;
-                if let Some(v) = end {
-                    to = to.min(port.1 - v - size);
-                }
-                if let Some(v) = start {
-                    to = to.max(port.0 + v);
-                }
-                // The margins at both ends count only as far as there is room.
-                to.max(hold.0.min(at)).min((hold.1 - size).max(at)) - at
-            };
+        let axis = |at, size, room: f32, hold, i: [&LengthOrAuto; 2]| StickAxis {
+            at,
+            size,
+            start: i[0].resolve(room),
+            end: i[1].resolve(room),
+            hold,
+        };
         let (cx, cy) = (x - dx, y - dy);
-        Point::new(
-            axis(
-                x,
-                b.w,
-                (port.x, port.right()),
-                (
-                    cx + all(3) + m(margin.left),
-                    cx + k.w - all(1) - m(margin.right),
+        Some(Stick {
+            axes: [
+                axis(
+                    x,
+                    b.w,
+                    port.right() - port.x,
+                    (
+                        cx + all(3) + m(margin.left),
+                        cx + k.w - all(1) - m(margin.right),
+                    ),
+                    [inset.left, inset.right],
                 ),
-                [inset.left, inset.right],
-            ),
-            axis(
-                y,
-                b.h,
-                (port.y, port.bottom()),
-                (
-                    cy + all(0) + m(margin.top),
-                    cy + k.h - all(2) - m(margin.bottom),
+                axis(
+                    y,
+                    b.h,
+                    port.bottom() - port.y,
+                    (
+                        cy + all(0) + m(margin.top),
+                        cy + k.h - all(2) - m(margin.bottom),
+                    ),
+                    [inset.top, inset.bottom],
                 ),
-                [inset.top, inset.bottom],
-            ),
-        )
+            ],
+            port,
+            to_viewport: p == NONE,
+        })
     }
 
     /// Where the boxes that stick to the viewport are, with what they reach
@@ -848,6 +871,17 @@ impl<'a> Painter<'a> {
             if all.iter().all(|v| **v == LengthOrAuto::Auto) {
                 continue;
             }
+            // Percentages are of a viewport that may change without layout.
+            let laid_out = self.r.viewport;
+            let same = [
+                (self.port.width == laid_out.width, [inset.left, inset.right]),
+                (
+                    self.port.height == laid_out.height,
+                    [inset.top, inset.bottom],
+                ),
+            ];
+            let fixed = |v: &&LengthOrAuto| v.resolve(0.0) == v.resolve(1024.0);
+            let steady = same.iter().all(|(s, i)| *s || i.iter().all(fixed));
             let mut by = None;
             let mut p = self.t.b(id).parent;
             while p != NONE {
@@ -863,11 +897,14 @@ impl<'a> Painter<'a> {
                 }
                 p = b.parent;
             }
+            let alone = by.is_none() && steady;
             let by = by.unwrap_or(Point::new(0.0, 0.0));
             let (x, y) = self.t.offset_to(id, NONE);
             let (x, y) = (x + by.x, y + by.y);
-            let d = self.stuck(id, x, y);
+            let stick = self.stick(id, x, y);
+            let d = stick.as_ref().map_or(Point::new(0.0, 0.0), Stick::offset);
             moved.push((id, Point::new(by.x + d.x, by.y + d.y)));
+            let axes = stick.filter(|_| alone).map(|s| s.axes);
             let b = self.t.b(id);
             let (top, bottom) = self.reach_of(l, 0);
             let (x, y) = (x + d.x, y + d.y);
@@ -875,6 +912,7 @@ impl<'a> Painter<'a> {
                 rect: Rect::new(x, y, b.w, b.h),
                 top: y + top,
                 bottom: y + bottom,
+                axes,
             });
         }
         out

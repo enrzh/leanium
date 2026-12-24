@@ -175,6 +175,53 @@ pub struct StickyBox {
     pub top: f32,
     /// See `top`.
     pub bottom: f32,
+    /// How it moves, across and down, in page coordinates. `None` if the
+    /// scroll position alone does not say where it is: inside of another
+    /// sticky box, or with insets in percent of a viewport that has not the
+    /// size of the layout.
+    pub axes: Option<[StickAxis; 2]>,
+}
+
+/// How a `position: sticky` box moves along one axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickAxis {
+    /// Where its border box begins if it does not stick.
+    pub at: f32,
+    /// The size of its border box.
+    pub size: f32,
+    /// The distance it keeps from the start of the viewport; `None` is `auto`.
+    pub start: Option<f32>,
+    /// The same for the end.
+    pub end: Option<f32>,
+    /// Its containing block without borders, padding, scrollbars and the
+    /// margins of the box, which it does not leave.
+    pub hold: (f32, f32),
+}
+
+impl StickAxis {
+    /// How far the box is from `at` while the viewport goes from `port.0` to
+    /// `port.1`.
+    pub fn offset(&self, port: (f32, f32)) -> f32 {
+        let (at, size, hold) = (self.at, self.size, self.hold);
+        let mut to = at;
+        if let Some(v) = self.end {
+            to = to.min(port.1 - v - size);
+        }
+        if let Some(v) = self.start {
+            to = to.max(port.0 + v);
+        }
+        // The margins at both ends count only as far as there is room.
+        to.max(hold.0.min(at)).min((hold.1 - size).max(at)) - at
+    }
+
+    /// The smallest and the largest [`offset`](Self::offset) there can be.
+    pub fn range(&self) -> (f32, f32) {
+        let up = self.end.map_or(0.0, |_| self.hold.0 - self.at);
+        let down = self
+            .start
+            .map_or(0.0, |_| self.hold.1 - self.size - self.at);
+        (up.min(0.0), down.max(0.0))
+    }
 }
 
 impl View {
