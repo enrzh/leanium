@@ -56,6 +56,22 @@ fn the_offset_is_from_the_baseline_to_the_upper_edge() {
 }
 
 #[test]
+fn thick_lines_grow_away_from_the_text() {
+    let fonts = FontContext::new();
+    let rows = |thickness: f32| {
+        let mut l = DisplayList::new();
+        let d = Decoration { thickness: Some(thickness), ..under(None, true) };
+        add(&mut l, &fonts, "nnn", 20.0, (10.0, 40.0), Color::BLACK, d);
+        let p = draw(&l, &fonts, 80, 90, 1.0);
+        (0..p.height()).filter(|y| !red(&p, *y).is_empty()).collect::<Vec<u32>>()
+    };
+    let (thin, thick) = (rows(1.0), rows(20.0));
+    assert_eq!((thin.len(), thick.len()), (1, 20));
+    assert_eq!(thin[0], thick[0]);
+    assert!(thin[0] >= 40);
+}
+
+#[test]
 fn lines_leave_out_descenders() {
     let fonts = FontContext::new();
     // Small letters are images, large and turned ones are paths.

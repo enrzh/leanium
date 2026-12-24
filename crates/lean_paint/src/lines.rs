@@ -33,9 +33,14 @@ impl Painter<'_> {
             .max(pixel);
         // Whole device pixels keep the line equally strong along the page.
         let thickness = (thickness / pixel).round() * pixel;
+        // Thicker underlines grow away from the text.
+        let usual = match line == DecorationLines::UNDERLINE && d.thickness.is_some() {
+            true => (natural.max(pixel) / pixel).round() * pixel,
+            false => thickness,
+        };
         let (x, w) = (run.origin.x, run.width);
         let offset = d.offset.filter(|_| line == DecorationLines::UNDERLINE);
-        let top = run.origin.y + offset.unwrap_or(center - thickness / 2.0);
+        let top = run.origin.y + offset.unwrap_or(center - usual / 2.0);
         let all = [(x, x + w)];
         let cut;
         let parts = if d.skip_ink && line != DecorationLines::LINE_THROUGH && color.a > 0 {
