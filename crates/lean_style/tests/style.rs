@@ -3436,3 +3436,23 @@ fn styles_of_borders_and_of_outlines() {
     assert_eq!(get("outline: hidden", "outline-style"), "none");
     assert_ne!(get("outline: auto 1px", "outline-style"), "none");
 }
+
+#[test]
+fn text_is_not_cut_while_it_is_edited() {
+    let html = "<style>* { text-overflow: ellipsis }</style><textarea id=t></textarea><p id=p>";
+    let doc = parse_html(html.as_bytes(), None);
+    let node = |id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|&n| doc.attr_by_name(n, "id") == Some(id))
+            .unwrap()
+    };
+    let cut = |id: &str, focused: Option<&str>| {
+        let mut states = ElementStates::new();
+        states.set_focused(&doc, focused.map(node), false);
+        let cx = StyleContext::new(800.0, 600.0).with_states(&states);
+        let map = compute_styles(&doc, &cx);
+        map.get(node(id)).unwrap().rare.text_overflow == lean_style::TextOverflow::Ellipsis
+    };
+    assert!(cut("t", None) && cut("p", Some("p")));
+    assert!(!cut("t", Some("t")));
+}
