@@ -3,7 +3,8 @@
 //! * A page may, unless its own `Permissions-Policy` forbids it.
 //! * A document in a frame may if the one around it may, if the header of that
 //!   one does not leave its origin out, and if the frame lets it: with `allow`
-//!   or `allowfullscreen`, or without either if both are of the same origin.
+//!   or `allowfullscreen`, or without either if both are of the same origin and
+//!   the frame was meant to show that.
 //!   Each document answers for the one below it, so all of a chain have to
 //!   agree.
 //!
@@ -164,7 +165,10 @@ impl Grant {
         match lists.is_empty() {
             false => Grant::Lists(lists),
             true if allowfullscreen => Grant::Lists(vec![List { all: true, origins: Vec::new() }]),
-            true => Grant::Same,
+            // Only for a frame that is meant to show this origin, not for one
+            // that somebody has led here.
+            true if src().as_ref() == Some(own) => Grant::Same,
+            true => Grant::Lists(vec![List::default()]),
         }
     }
 }
@@ -233,6 +237,10 @@ mod tests {
         assert!(to_b("fullscreen").document(&url("https://b.test/2"), &[], None).allows_fullscreen());
         assert!(!to_b("fullscreen").document(&url("https://c.test/"), &[], None).allows_fullscreen());
         assert!(!to_b("fullscreen 'src'").document(&url("https://a.test/"), &[], None).allows_fullscreen());
+        // Without a word, going from there to the origin of the page gives nothing.
+        let silent = |src: &'static str| Embedding::new(&page("https://a.test/", ""), None).with_fullscreen(None, false, move || Some(url(src)));
+        assert!(!silent("https://b.test/").document(&url("https://a.test/"), &[], None).allows_fullscreen());
+        assert!(silent("https://a.test/1").document(&url("https://a.test/2"), &[], None).allows_fullscreen());
     }
 
     #[test]
