@@ -278,16 +278,19 @@ impl Surface {
         softbuffer::Surface::new(&context, window.clone()).map(Surface::Copied).map_err(|e| e.to_string())
     }
 
-    fn draw(&mut self, browser: &mut Browser, window: &Window, (w, h): (NonZeroU32, NonZeroU32), now: Instant) -> Result<(), String> {
+    /// Returns whether there was something new to show. If not, no surface is
+    /// touched, so that those that are not needed can go.
+    fn draw(&mut self, browser: &mut Browser, window: &Window, (w, h): (NonZeroU32, NonZeroU32), now: Instant) -> Result<bool, String> {
         match self {
             #[cfg(target_os = "macos")]
             Surface::Shared(s) => {
                 s.resize(w.get(), h.get());
-                let (pixels, stride, age) = s.frame()?;
-                if browser.draw_on(pixels, stride, age, now) {
+                let is_new = browser.draw_if_new(now, || s.frame())?;
+                if is_new {
                     window.pre_present_notify();
                     s.present();
                 }
+                Ok(is_new)
             }
             Surface::Copied(s) => {
                 s.resize(w, h).map_err(|e| e.to_string())?;
@@ -295,9 +298,9 @@ impl Surface {
                 browser.draw(&mut buffer, now);
                 window.pre_present_notify();
                 buffer.present().map_err(|e| e.to_string())?;
+                Ok(true)
             }
         }
-        Ok(())
     }
 
     /// Nothing has been drawn for a while, or the window cannot be seen.
@@ -445,8 +448,9 @@ impl App {
             o.browser.draw_gpu(gpu, started)?;
         }
         if let Some(surface) = &mut o.surface {
-            surface.draw(&mut o.browser, &o.window, (w, h), started)?;
-            o.calm_at = Some(started + CALM);
+            if surface.draw(&mut o.browser, &o.window, (w, h), started)? {
+                o.calm_at = Some(started + CALM);
+            }
         }
         o.browser.frame_done(started, Instant::now(), self.period);
         // Keep the beat of the display unless this frame was late.

@@ -837,6 +837,75 @@ fn parts_of_frames_are_right_whatever_happens() {
     assert!(t.compared > 100, "only {} of {} frames", t.compared, t.draws);
 }
 
+/// Frames in 1.2 s that are handed over, and those that are drawn. One that is
+/// not handed over would look like what is on screen.
+fn handed_over(body: &str) -> (usize, usize) {
+    let origin = serve(Box::leak(Box::new([("/", &*String::leak(body.into()))])));
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", Browser::complete);
+    let rest = Instant::now();
+    while rest.elapsed() < Duration::from_millis(700) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let (w, size) = (t.size.0 as usize, t.pixels.len());
+    let (mut shown, mut whole) = (vec![0; size], vec![0; size]);
+    t.b.draw_on(&mut shown, w, 0, Instant::now());
+    // That of what `shown` shows, as the next frame sees it.
+    let mut age = 1;
+    let (mut handed, mut drawn, mut same) = (0, 0, 0);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1200) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        let now = Instant::now();
+        t.b.update(now);
+        if !t.b.needs_frame() {
+            continue;
+        }
+        drawn += 1;
+        if t.b.draw_if_new(now, || Ok::<_, ()>((&mut shown[..], w, age))).unwrap() {
+            handed += 1;
+            age = 1;
+        }
+        // The page can change something in between.
+        let changed = t.b.draw_on(&mut whole, w, 0, now);
+        handed += usize::from(changed);
+        if !changed {
+            same += 1;
+            assert!(shown == whole, "frame {drawn} is not what is on screen");
+        }
+        age += 1;
+    }
+    assert!(same + handed >= drawn, "{same} compared");
+    (handed, drawn)
+}
+
+#[test]
+fn only_frames_that_look_different_are_handed_over() {
+    const TURN: &str = "<style>@keyframes r{to{transform:rotate(1turn)}}div{width:80px;height:20px;background:red;margin:100px}</style>";
+    // 1.2 s have 6 steps, and one more can begin before.
+    let (steps, drawn) = handed_over(&format!("{TURN}<div style='animation:r 1.6s steps(8) infinite'></div>"));
+    assert!((3..=8).contains(&steps), "{steps} of {drawn}");
+    // As a control, one that never stands still.
+    let (smooth, _) = handed_over(&format!("{TURN}<div style='animation:r 1.6s linear infinite'></div>"));
+    assert!(smooth > 15, "{smooth}");
+    // Out of view.
+    let (away, drawn) = handed_over(&format!("{TURN}<p style='height:3000px'></p><div style='animation:r 1s linear infinite'></div>"));
+    assert_eq!(away, 0, "of {drawn}");
+    // The page is laid out again, but nothing of it can be seen.
+    let tick = |what: &str, body: &str| format!("<body style='margin:0'>{body}<script>let n=0;setInterval(()=>{{n++;{what}}},20)</script>");
+    for body in [
+        tick("p.textContent=n", "<div style='height:3000px'></div><p id=p>x</p>"),
+        tick("p.textContent=n", "<p id=p>x</p><div style='position:absolute;inset:0;background:#0f0'></div>"),
+        tick("p.style.width=n%50+'px'", "<p id=p style='opacity:0;height:20px'></p>"),
+    ] {
+        let (timer, drawn) = handed_over(&body);
+        assert_eq!(timer, 0, "of {drawn}: {body}");
+        assert!(drawn > 5, "{drawn}: {body}");
+    }
+}
+
 /// Scrolling goes on while a script keeps the page busy.
 /// Documents in frames are painted by the window itself. Scrolling one paints
 /// only the tiles that it is on.

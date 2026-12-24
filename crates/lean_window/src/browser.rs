@@ -569,14 +569,20 @@ impl Drawn {
     /// More than there are surfaces in turn.
     const FRAMES: usize = 8;
 
-    /// Adds a frame. Returns whether it looks different from the one before.
-    fn add(&mut self, whole: PxRect, marks: Vec<Mark>) -> bool {
-        if self.whole != whole {
+    /// Adds a frame, one that looks like the one before only if `always`.
+    /// Returns whether it looks different.
+    fn add(&mut self, whole: PxRect, marks: Vec<Mark>, always: bool) -> bool {
+        // Of the first one nobody has seen anything.
+        let first = self.whole != whole || self.changes.is_empty();
+        if first {
             *self = Drawn { whole, ..Drawn::default() };
         }
         let new = changes(&self.marks, &marks);
-        let differs = !new.is_empty();
+        let differs = first || !new.is_empty();
         self.marks = marks;
+        if !differs && !always {
+            return false;
+        }
         self.changes.truncate(Self::FRAMES - 1);
         self.changes.push_front(new);
         differs
@@ -2989,10 +2995,19 @@ impl Browser {
     /// looks different since is drawn. 0 if nobody knows what they show.
     /// Returns whether the window looks different from the last frame.
     pub fn draw_on(&mut self, pixels: &mut [u32], stride: usize, age: usize, now: Instant) -> bool {
+        self.draw_frame(now, true, || Ok::<_, ()>((pixels, stride, age))) == Ok(true)
+    }
+
+    /// Draws a frame if the window looks different from the last one, and
+    /// returns whether it does. Only then `canvas` is asked for the pixels, the
+    /// stride and the age, as in [`draw_on`](Self::draw_on), and only then the
+    /// frame counts for the age of others.
+    pub fn draw_if_new<'p, E>(&mut self, now: Instant, canvas: impl FnOnce() -> Result<(&'p mut [u32], usize, usize), E>) -> Result<bool, E> {
+        self.draw_frame(now, false, canvas)
+    }
+
+    fn draw_frame<'p, E>(&mut self, now: Instant, always: bool, canvas: impl FnOnce() -> Result<(&'p mut [u32], usize, usize), E>) -> Result<bool, E> {
         let (w, h) = self.size;
-        if stride < w as usize || pixels.len() < stride * h as usize {
-            return false;
-        }
         self.ticked = None;
         let above = self.prepare(now);
         self.dirty = false;
@@ -3006,14 +3021,28 @@ impl Browser {
         // Something has come near, or has become much larger.
         let blurred = self.shown().zip(seen.as_ref()).is_some_and(|(s, seen)| self.tiles.moving.is_blurred(&seen.moving, &sight_of(&s.info, seen.view)));
         let whole = PxRect::new(0, 0, w, h);
-        let differs = self.drawn.add(whole, marks);
-        for part in self.drawn.since(age).unwrap_or_else(|| vec![whole]) {
-            self.paint(&mut Frame::part(pixels, stride, part), seen.as_ref(), &above, now);
+        let differs = self.drawn.add(whole, marks, always);
+        if differs || always {
+            let room = |c: &(&mut [u32], usize, usize)| c.1 >= w as usize && c.0.len() >= c.1 * h as usize;
+            match canvas() {
+                Ok(c) if room(&c) => {
+                    let (pixels, stride, age) = c;
+                    for part in self.drawn.since(age).unwrap_or_else(|| vec![whole]) {
+                        self.paint(&mut Frame::part(pixels, stride, part), seen.as_ref(), &above, now);
+                    }
+                }
+                // Nobody has seen this frame, so the next one is different.
+                Ok(_) => self.drawn = Drawn::default(),
+                Err(e) => {
+                    self.drawn = Drawn::default();
+                    return Err(e);
+                }
+            }
         }
         if blurred {
             self.refresh_tiles();
         }
-        differs
+        Ok(differs)
     }
 
     /// Brings up to date what is drawn in one piece, and returns those pieces
