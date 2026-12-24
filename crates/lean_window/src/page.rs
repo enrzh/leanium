@@ -1150,10 +1150,7 @@ impl Worker<'_, '_> {
             let band = self.laid.same.as_ref().and_then(|s| s.band(row, area)).or_else(|| {
                 let view = View { viewport: self.laid.window(), clip: area, fixed: false };
                 self.session.paint(|result, fonts, images| {
-                    let mut list = match self.laid.apart.is_empty() {
-                        true => result.display_view(fonts, &view),
-                        false => result.split(fonts, &view, &self.laid.apart).page,
-                    };
+                    let mut list = result.display_without(fonts, &view, &self.laid.apart);
                     self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
                     let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
