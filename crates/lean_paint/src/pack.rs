@@ -22,6 +22,7 @@ pub(crate) struct TextStyle {
     pub font: FontId,
     pub size: f32,
     pub color: Color,
+    pub stroke: f32,
     pub decoration: Option<Decoration>,
 }
 
@@ -33,12 +34,36 @@ pub(crate) struct BorderStyle {
 }
 
 impl TextStyle {
+    /// What to pass as the size to [`RunHead::reach`], so that lines and
+    /// outlines that stick out are inside.
+    #[inline]
+    pub fn reach(&self) -> f32 {
+        if self.stroke == 0.0 && self.decoration.is_none() {
+            return self.size;
+        }
+        self.far()
+    }
+
+    #[cold]
+    fn far(&self) -> f32 {
+        // Corners of outlines reach out by the miter limit of 4 at most.
+        let mut far = 2.0 * self.size + 2.0 * self.stroke;
+        if let Some(d) = &self.decoration {
+            let clean = |v: Option<f32>| v.filter(|v| v.is_finite()).unwrap_or(0.0);
+            // A wave has the largest swing.
+            let line = clean(d.offset).abs() + 5.0 * clean(d.thickness).abs() + 4.0;
+            far = far.max(line);
+        }
+        far / 2.0
+    }
+
     /// Whether all bits are the same.
     #[inline]
     fn same(&self, other: &Self) -> bool {
         let differ = (self.font.0 ^ other.font.0)
             | (self.size.to_bits() ^ other.size.to_bits())
             | (color_bits(self.color) ^ color_bits(other.color))
+            | (self.stroke.to_bits() ^ other.stroke.to_bits())
             | u32::from(self.decoration.is_some() ^ other.decoration.is_some());
         differ == 0 && (self.decoration.is_none() || self.decoration == other.decoration)
     }
@@ -642,7 +667,8 @@ impl Stream {
         }
     }
 
-    /// Adds a run in the given font size.
+    /// Adds a run in the given font size, or a larger one if more than the
+    /// glyphs is drawn.
     pub fn text(
         &mut self,
         run: &NewRun,
@@ -1179,6 +1205,7 @@ impl TextRun {
             min: h.min,
             max: h.max,
             decoration: h.style,
+            stroke: style.stroke,
         }
     }
 }

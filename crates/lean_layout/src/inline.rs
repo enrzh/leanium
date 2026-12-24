@@ -7,7 +7,7 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BaselineSource, BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto,
+    BaselineSource, BorderStyle, BoxDecorationBreak, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto,
     LineBreak, OverflowWrap, Position, TextAlign, TextAlignLast, TextBoxTrim, TextJustify,
     TextOverflow, TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
@@ -145,6 +145,15 @@ struct Group {
     at_bottom: bool,
 }
 
+/// An end of a box whose edges are on all of its lines.
+struct Around {
+    off: u32,
+    close: bool,
+    /// The left and right edges of all that are open after it, or the other
+    /// way round from right to left.
+    edges: (f32, f32),
+}
+
 /// Reused buffers.
 #[derive(Default)]
 pub struct Scratch {
@@ -166,6 +175,9 @@ pub struct Scratch {
     rtl: bool,
     /// The text has soft hyphens.
     soft: bool,
+    /// Where boxes with `box-decoration-break: clone` start and end. Their
+    /// edges are on each of their lines.
+    clones: Vec<Around>,
     /// Next item to put on a line.
     next: usize,
     /// The text has the styles of the first line, see `leads.rs`.
@@ -181,6 +193,7 @@ impl Scratch {
         self.items.clear();
         self.atoms.clear();
         self.extras.clear();
+        self.clones.clear();
         self.breaks.clear();
         self.sums.clear();
         self.entries.clear();
@@ -198,6 +211,7 @@ impl Scratch {
         std::mem::swap(&mut self.items, &mut o.items);
         std::mem::swap(&mut self.atoms, &mut o.atoms);
         std::mem::swap(&mut self.extras, &mut o.extras);
+        std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
         self.lead = o.lead;
@@ -227,6 +241,28 @@ impl Scratch {
             self.items[..i].iter().rev().find(content).is_some_and(ok)
         };
         b > 0 && at(b - 1) && at(b)
+    }
+
+    /// The edges that a line ending at `q` has at its end, and the next one at
+    /// its start, because of boxes that go on.
+    #[inline]
+    fn cloned(&self, q: u32) -> (f32, f32) {
+        if self.clones.is_empty() {
+            return (0.0, 0.0);
+        }
+        // Boxes that end here belong to the line before, others to the next.
+        let mut i = self.clones.partition_point(|c| c.off < q);
+        while self.clones.get(i).is_some_and(|c| c.off == q && c.close) {
+            i += 1;
+        }
+        let (start, end) = i.checked_sub(1).map_or((0.0, 0.0), |i| self.clones[i].edges);
+        (end, start)
+    }
+
+    fn clone_edge(&mut self, off: u32, close: bool, (start, end): (f32, f32)) {
+        let (a, b) = self.clones.last().map_or((0.0, 0.0), |c| c.edges);
+        let edges = (a + start, b + end);
+        self.clones.push(Around { off, close, edges });
     }
 
     fn width(&self, a: u32, b: u32) -> f32 {
@@ -449,7 +485,7 @@ impl Engine<'_> {
                     break;
                 }
                 let p = *self.t.b(parent);
-                let w = if p.has(NO_END) {
+                let w = if p.has(NO_END) && !self.clones(parent) {
                     0.0
                 } else {
                     self.edge(parent, basis, self.is_rtl(parent))
@@ -473,6 +509,10 @@ impl Engine<'_> {
                         give: 0.0,
                         close: true,
                     });
+                }
+                if self.clones(parent) {
+                    let (start, end) = self.both_edges(parent, basis);
+                    s.clone_edge(off, true, (-start, -end));
                 }
                 at = p.next;
                 if around == parent {
@@ -504,7 +544,7 @@ impl Engine<'_> {
                 Kind::Inline => {
                     s.bidi |= self.is_rtl(at);
                     item.is = Is::Open;
-                    item.w = if k.has(NO_START) {
+                    item.w = if k.has(NO_START) && !self.clones(at) {
                         0.0
                     } else {
                         self.edge(at, basis, !self.is_rtl(at))
@@ -517,6 +557,10 @@ impl Engine<'_> {
                             give: 0.0,
                             close: false,
                         });
+                    }
+                    if self.clones(at) {
+                        let edges = self.both_edges(at, basis);
+                        s.clone_edge(off, false, edges);
                     }
                     parent = at;
                     at = k.first;
@@ -784,6 +828,38 @@ impl Engine<'_> {
         }
     }
 
+    /// Whether each line of an inline box has all of its edges. A part of it
+    /// between blocks that has nothing in it has none.
+    fn clones(&self, id: u32) -> bool {
+        let extra = self.st(id).rare.extra.as_deref();
+        extra.is_some_and(|x| x.box_decoration_break == BoxDecorationBreak::Clone)
+            && !(self.t.b(id).has(NO_START | NO_END) && self.is_bare(id))
+    }
+
+    /// Whether there are only empty inline boxes in one.
+    #[cold]
+    fn is_bare(&self, id: u32) -> bool {
+        let mut open = vec![id];
+        // Looking at more than a few is not worth it.
+        for _ in 0..32 {
+            let Some(at) = open.pop() else { return true };
+            for k in self.t.children(at) {
+                let has_edges = || self.edge(k, 0.0, true) != 0.0 || self.edge(k, 0.0, false) != 0.0;
+                if self.t.b(k).kind != Kind::Inline || has_edges() || open.len() > 32 {
+                    return false;
+                }
+                open.push(k);
+            }
+        }
+        false
+    }
+
+    /// The edges where an inline box starts and where it ends.
+    fn both_edges(&self, id: u32, basis: f32) -> (f32, f32) {
+        let rtl = self.is_rtl(id);
+        (self.edge(id, basis, !rtl), self.edge(id, basis, rtl))
+    }
+
     /// Shapes `off..end` of the context's text and appends its prefix sums.
     #[allow(clippy::too_many_arguments)]
     fn measure_text(
@@ -978,15 +1054,18 @@ impl Engine<'_> {
                 w - give - trail
             };
             let hyphen = self.hyphen(&s, base, q);
+            let around = s.cloned(p).1 + s.cloned(q).0;
             if !lead || p == 0 {
-                min = min.max(word + hyphen + if p == 0 { indent } else { 0.0 });
+                min = min.max(word + hyphen + around + if p == 0 { indent } else { 0.0 });
             }
             line += w;
             // Preserved spaces there only take no room if there is none.
             let keeps = (forced || q == len) && trail > 0.0 && self.ends_wrapped(q, &s);
             max = max.max(if keeps { line } else { line - trail });
             if forced {
-                line = 0.0;
+                let (end, start) = s.cloned(q);
+                max = max.max(line - trail + end);
+                line = start;
                 if lead {
                     break;
                 }
@@ -1351,7 +1430,7 @@ impl Engine<'_> {
                 if start > 0 {
                     take_extras(&s.extras, &mut extra_at, start, false);
                 }
-                (p, used, trail) = (start, 0.0, 0.0);
+                (p, used, trail) = (start, s.cloned(start).1, 0.0);
             }
             let last = i == s.breaks.len();
             let (q, forced) = s.breaks.get(i).copied().unwrap_or((len, false));
@@ -1405,6 +1484,8 @@ impl Engine<'_> {
                     }
                 }
             }
+            // What boxes that go on need after this piece.
+            let close = s.cloned(q).0;
             // Without what comes next on the line.
             let mut before = (l, r);
             loop {
@@ -1415,7 +1496,7 @@ impl Engine<'_> {
                         (l, r) = space(fl, tall);
                     }
                 }
-                let room = (r - l).min(measure) - indent;
+                let room = (r - l).min(measure) - indent - close;
                 if used + w - tail <= room + EPS || (p == q && start == p) {
                     break;
                 }
@@ -1443,7 +1524,7 @@ impl Engine<'_> {
                         self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
                     }
                     (l, r) = space(fl, strut);
-                    (start, used, indent) = (p, 0.0, 0.0);
+                    (start, used, indent) = (p, s.cloned(p).1, 0.0);
                     if early.is_some() {
                         measure = f32::INFINITY;
                     }
@@ -1476,7 +1557,7 @@ impl Engine<'_> {
                         && s.sums[b as usize] > s.sums[b as usize - 1]
                         && s.cuts(b, None);
                     if ok {
-                        if cut > p && s.width(p, b) + extra > room + EPS {
+                        if cut > p && used + s.width(p, b) + extra > room + EPS {
                             break;
                         }
                         cut = b;
@@ -1514,10 +1595,10 @@ impl Engine<'_> {
                     break;
                 }
                 (l, r) = space(fl, strut);
-                (start, used, trail, indent) = (q, 0.0, 0.0, 0.0);
+                (start, used, trail, indent) = (q, s.cloned(q).1, 0.0, 0.0);
             }
         }
-        if clamp != u32::MAX || cx_lines.ellipsis && least > cw {
+        if clamp != u32::MAX || cx_lines.ellipsis && least > cw || !s.clones.is_empty() {
             least = f32::INFINITY;
         }
         if lines == clamp {
@@ -1910,9 +1991,17 @@ impl Engine<'_> {
             let id = s.open[i].id;
             let mut o = self.open_inline(id, &parent, &mut s.groups, cb, s.lead);
             o.entry = s.entries.len() as u32;
-            let mut e = box_entry(&o, 0.0, false);
+            let mut e = box_entry(&o, pen, false);
             self.trim_box(&mut e, &o, cx.id);
             s.entries.push(e);
+            if !s.clones.is_empty() && self.clones(id) {
+                let w = self.both_edges(id, cx.cw).0;
+                let e = &mut s.entries[o.entry as usize];
+                e.b |= STARTS;
+                let level = e.level;
+                s.entries.push(edge_entry(level, pen, w));
+                pen += w;
+            }
             if !cx.quirks {
                 let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                 add(&mut s.groups, o.group, t, b, &mut empty);
@@ -2049,11 +2138,21 @@ impl Engine<'_> {
                 pen += w;
             }
         }
-        let n = s.entries.len() as u32;
-        for o in &s.open {
+        // The innermost ends first.
+        for i in (0..s.open.len()).rev() {
+            let o = s.open[i];
+            let ends = !s.clones.is_empty() && self.clones(o.id);
+            if ends {
+                let level = s.entries.last().map_or(0, |e| e.level);
+                let w = self.both_edges(o.id, cx.cw).1;
+                s.entries.push(edge_entry(level, pen, w));
+                pen += w;
+            }
+            let n = s.entries.len() as u32;
             if let Some(e) = s.entries.get_mut(o.entry as usize) {
                 e.w = pen - e.x;
                 e.a = n;
+                e.b |= if ends { ENDS } else { 0 };
             }
         }
         if !solid && how == End::Last {
@@ -2263,8 +2362,9 @@ impl Engine<'_> {
             false => (NO_START, NO_END),
             true => (NO_END, NO_START),
         };
-        let starts = e.b & STARTS != 0 && !b.has(no_left);
-        let ends = e.b & ENDS != 0 && !b.has(no_right);
+        let split = b.has(NO_START | NO_END) && !self.clones(e.id);
+        let starts = e.b & STARTS != 0 && !(split && b.has(no_left));
+        let ends = e.b & ENDS != 0 && !(split && b.has(no_right));
         let (mut x, mut w) = (x, e.w);
         if starts {
             x += m[3];
@@ -2497,7 +2597,8 @@ fn align_last(st: &ComputedStyle) -> TextAlign {
 /// Whether an inline box has nothing to paint itself.
 pub fn plain(st: &ComputedStyle) -> bool {
     let v = &st.visual;
-    v.background_color == Color::TRANSPARENT
+    !crate::border_image::has(st)
+        && v.background_color == Color::TRANSPARENT
         && v.background_image.is_empty()
         && v.border_top_width == 0.0
         && v.border_right_width == 0.0

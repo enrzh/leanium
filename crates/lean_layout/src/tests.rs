@@ -105,7 +105,7 @@ impl Page {
         }
         panic!("no element {id}")
     }
-    fn rect(&self, id: &str) -> Rect {
+    pub fn rect(&self, id: &str) -> Rect {
         self.out
             .node_rect(self.node(id))
             .unwrap_or_else(|| panic!("no box for {id}"))
@@ -505,11 +505,10 @@ fn underlines_below() {
     let lines = |css: &str| {
         let list = page(&format!("<u style='font:20px sans-serif;{css}'>agy</u>")).paint();
         let all = list.text_runs().iter();
-        let all = all.filter(|r| {
-            list.decoration(r)
-                .is_some_and(|d| d.lines != lean_paint::DecorationLines::NONE)
-        });
-        all.map(|r| r.origin.y).collect::<Vec<_>>()
+        let all = all.filter_map(|r| Some((r.origin.y, list.decoration(r)?)));
+        let all = all.filter(|(_, d)| d.lines != lean_paint::DecorationLines::NONE);
+        // Without an offset the font says where the line is: close to 2 px.
+        all.map(|(y, d)| y + d.offset.unwrap_or(2.0)).collect::<Vec<_>>()
     };
     let (usual, under) = (lines(""), lines("text-underline-position:under"));
     assert_eq!((usual.len(), under.len()), (1, 1));

@@ -7,7 +7,7 @@ use image::imageops::FilterType;
 use lean_mem::BudgetedCache;
 use skrifa::font::glyph::bitmap::{BitmapSource, Origin, Pixels};
 use skrifa::{DrawMemory, Font, GlyphId, PathSink, ScalerFont};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use tiny_skia::{Path, PathBuilder, PathSegment, Point};
 
@@ -82,6 +82,9 @@ pub(crate) struct GlyphImage {
     pub height: u32,
     /// True for premultiplied RGBA data, false for one coverage byte per pixel.
     pub color: bool,
+    /// The rows last asked for by [`GlyphImage::ink`] and the columns there.
+    /// The lines of a text are at the same height for all of its glyphs.
+    pub band: Cell<[u8; 4]>,
     pub data: Box<[u8]>,
 }
 
@@ -93,6 +96,7 @@ impl GlyphImage {
             width: 0,
             height: 0,
             color: false,
+            band: Cell::default(),
             data: Box::default(),
         }
     }
@@ -342,6 +346,7 @@ fn rasterize_path(path: &Path) -> Option<GlyphImage> {
         width: width as u32,
         height: height as u32,
         color: false,
+        band: Cell::default(),
         data: acc.finish(width),
     })
 }
@@ -508,6 +513,7 @@ fn bitmap_glyph(font: &Font, glyph: u16, ppem: f32) -> Option<GlyphImage> {
         width: dw as u32,
         height: dh as u32,
         color: true,
+        band: Cell::default(),
         data: scaled.into_raw().into_boxed_slice(),
     })
 }

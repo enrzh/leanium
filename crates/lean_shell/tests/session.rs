@@ -253,6 +253,29 @@ fn the_caret_follows_the_pointer() {
 }
 
 #[test]
+fn the_caret_has_a_colour_of_its_own() {
+    let html = "<style>input{color:rgb(1,2,3)}</style><input id=a><input id=b style='caret-color:rgba(255,0,0,.5)'>
+        <input id=c value=WWWW style='caret-color:transparent;-webkit-text-stroke:1px red'><script>0</script>";
+    with(html, |p| {
+        let mut ink = |id: &str| {
+            p.click_on(id);
+            let o = p.s.overlay();
+            assert!(o.caret.is_some(), "{id}");
+            (o.caret_ink, o.ink)
+        };
+        assert_eq!(ink("#a"), ([1, 2, 3, 255], [1, 2, 3]));
+        assert_eq!(ink("#b"), ([255, 0, 0, 128], [1, 2, 3]));
+        assert_eq!(ink("#c"), ([0, 0, 0, 0], [1, 2, 3]));
+        // Outlined letters count once.
+        p.key(Key::Home);
+        let start = p.s.overlay().caret.unwrap().x;
+        p.key(Key::Right);
+        let next = p.s.overlay().caret.unwrap().x;
+        assert!(next > start + 5.0);
+    });
+}
+
+#[test]
 fn boxes_and_buttons_toggle() {
     let html = format!(
         "{LOG}<input type=checkbox id=c><label id=l for=c>label</label><input type=radio name=r id=x checked><input type=radio name=r id=y>
