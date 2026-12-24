@@ -92,6 +92,7 @@ pub use motion::{
     AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, RangeEdge,
     RangeName, Time, TransitionBehavior, TransitionProperty,
 };
+pub use parse::CALC_SIZE;
 pub use properties::{
     BoxStyle, ComputedStyle, ExtraStyle, FineStyle, MotionStyle, PropertyId, RareStyle,
     ScrollStyle, TextStyle, VisualStyle,

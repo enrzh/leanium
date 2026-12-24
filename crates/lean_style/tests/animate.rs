@@ -1365,6 +1365,9 @@ fn times_far_from_zero_are_exact() {
 
 #[test]
 fn sizes_of_the_content_change() {
+    if !CALC_SIZE {
+        return;
+    }
     // For a size of the content of 100px and percentages of 200px, or a text.
     let at_a_quarter = |keywords: bool, a: &str, b: &str| {
         let word = if keywords {

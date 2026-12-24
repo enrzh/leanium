@@ -594,6 +594,11 @@ fn intrinsic(s: &str) -> Option<Size> {
     })
 }
 
+/// Whether the layout asks [`Size::calc_size`]. Until it does, `calc-size()`
+/// and `interpolate-size` are not known: declarations with them are dropped,
+/// and `@supports` says no. Otherwise such a size would be 0.
+pub const CALC_SIZE: bool = false;
+
 /// Which keyword a size may have besides those that all have.
 #[derive(Clone, Copy, PartialEq)]
 enum SizeKind {
@@ -654,10 +659,8 @@ fn length_size(input: &mut Parser, cx: &Cx, kind: SizeKind) -> Res<Size> {
             _ => err(),
         }
     };
-    if input
-        .try_parse(|i| i.expect_function_matching("calc-size"))
-        .is_ok()
-    {
+    let sized = |i: &mut Parser| i.expect_function_matching("calc-size");
+    if CALC_SIZE && input.try_parse(sized).is_ok() {
         return calc_size(input, cx, kind, 0);
     }
     if let Ok(f) = input.try_parse(function) {

@@ -4328,6 +4328,9 @@ fn keywords_that_are_left_after_replacing() {
 
 #[test]
 fn sizes_made_of_others() {
+    if !CALC_SIZE {
+        return;
+    }
     for (property, value, want) in [
         ("width", "calc-size(auto, size)", "calc-size(auto, size)"),
         (
@@ -4461,4 +4464,28 @@ fn sizes_made_of_others() {
     let width = map.get(x.unwrap()).unwrap().layout.width.clone();
     let s = width.calc_size().unwrap().resolve(200.0, 0.0);
     assert_eq!(s, 282.0);
+}
+
+/// As long as the layout does not know it, nobody else does.
+#[test]
+fn sizes_made_of_others_are_known_all_or_nothing() {
+    let page = sheet(
+        "#x { width: 10px; width: calc-size(auto, size); interpolate-size: allow-keywords }
+         #y { --a: calc-size(auto, size); height: 10px; height: var(--a) }
+         @supports (interpolate-size: allow-keywords) { #x { left: 1px } }
+         @supports (width: calc-size(auto, size)) { #x { right: 1px } }",
+    );
+    let (x, y) = (page.style("x"), page.style("y"));
+    let get = |p| property_value(&x, p).unwrap();
+    assert_eq!(get("width") != "10px", CALC_SIZE);
+    assert_eq!(x.layout.width.calc_size().is_some(), CALC_SIZE);
+    assert_eq!(y.layout.height.calc_size().is_some(), CALC_SIZE);
+    assert_eq!(get("left") == "1px", CALC_SIZE);
+    assert_eq!(get("right") == "1px", CALC_SIZE);
+    assert_eq!(
+        supports_property("interpolate-size", "allow-keywords"),
+        CALC_SIZE
+    );
+    let check = check_declaration("interpolate-size", "allow-keywords");
+    assert_eq!(matches!(check, DeclarationCheck::Valid(_)), CALC_SIZE);
 }

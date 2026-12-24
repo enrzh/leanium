@@ -520,6 +520,7 @@ impl Table {
         let long = P::ALL.iter().filter(|id| {
             matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
         });
+        let long = long.filter(|id| crate::parse::CALC_SIZE || **id != P::InterpolateSize);
         let long = long.map(|&id| (id.name(), Property::Long(id)));
         let aliases = ALIASES.iter().map(|&(n, id)| (n, Property::Long(id)));
         let short = Shorthand::NAMES
