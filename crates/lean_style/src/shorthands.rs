@@ -1,6 +1,7 @@
 //! Shorthand properties and the property name table.
 
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::sync::OnceLock;
 
 use cssparser::{ParseError, Parser, Token};
@@ -8,6 +9,7 @@ use cssparser::{ParseError, Parser, Token};
 use crate::more::{self as x, *};
 use crate::parse::{self as p, err, try_word, Cx, Res};
 use crate::properties::{parse_longhand, PropertyId, Value};
+use crate::rules::Keyed;
 use crate::values::*;
 use PropertyId as P;
 
@@ -478,6 +480,98 @@ const PREFIXED: &[PropertyId] = &[
     P::TransitionDelay,
 ];
 
+impl Shorthand {
+    /// So many of the longhands of `font` have a value in it.
+    const FONT_SET: usize = 7;
+
+    /// The longhands that `font` only resets.
+    pub fn font_rest() -> &'static [PropertyId] {
+        &Shorthand::Font.longhands()[Self::FONT_SET..]
+    }
+}
+
+/// All names, in lower case.
+struct Table {
+    /// Positions in `entries` plus one, by hash; 0 is free.
+    slots: Box<[u16]>,
+    entries: Box<[Entry]>,
+}
+
+struct Entry {
+    name: &'static str,
+    property: Property,
+    /// See [`Flow`].
+    logical: bool,
+    /// There is also one with `-webkit-` before it.
+    prefixed: bool,
+}
+
+impl Table {
+    /// Twice as many as there are names, at least.
+    const SLOTS: usize = 1024;
+
+    fn new() -> Table {
+        // The value of the exception is only valid in the built-in sheet.
+        let long = P::ALL.iter().filter(|id| {
+            matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
+        });
+        let long = long.map(|&id| (id.name(), Property::Long(id)));
+        let aliases = ALIASES.iter().map(|&(n, id)| (n, Property::Long(id)));
+        let short = Shorthand::NAMES
+            .iter()
+            .map(|&(n, s)| (n, Property::Short(s)));
+        // The later ones win.
+        let all: HashMap<&'static str, Property> = long.chain(aliases).chain(short).collect();
+        let mut table = Table {
+            slots: vec![0; Self::SLOTS].into(),
+            entries: Box::default(),
+        };
+        assert!(all.len() < Self::SLOTS / 4 * 3);
+        let entry = |(name, property)| Entry {
+            name,
+            property,
+            logical: Property::is_logical(name),
+            prefixed: PREFIXED.iter().any(|id| id.name() == name),
+        };
+        table.entries = all.into_iter().map(entry).collect();
+        for (i, e) in table.entries.iter().enumerate() {
+            let mut at = Table::start(e.name);
+            while table.slots[at] != 0 {
+                at = (at + 1) % Self::SLOTS;
+            }
+            table.slots[at] = i as u16 + 1;
+        }
+        table
+    }
+
+    fn start(name: &str) -> usize {
+        let mut h = Keyed::default();
+        h.write(name.as_bytes());
+        h.finish() as usize % Self::SLOTS
+    }
+
+    fn entry(&self, name: &str) -> Option<&Entry> {
+        let mut at = Table::start(name);
+        loop {
+            // There are always free slots.
+            let i = usize::from(self.slots[at]).checked_sub(1)?;
+            let e = &self.entries[i];
+            if e.name == name {
+                return Some(e);
+            }
+            at = (at + 1) % Self::SLOTS;
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<(Property, bool)> {
+        let own = self.entry(name).or_else(|| {
+            let e = self.entry(name.strip_prefix("-webkit-")?)?;
+            e.prefixed.then_some(e)
+        })?;
+        Some((own.property, own.logical))
+    }
+}
+
 impl Property {
     /// Looks a name up, ASCII case-insensitively.
     pub fn from_name(name: &str) -> Option<Property> {
@@ -486,42 +580,13 @@ impl Property {
 
     /// Also tells whether it is a logical property, see [`Flow`].
     pub fn look_up(name: &str) -> Option<(Property, bool)> {
-        static TABLE: OnceLock<HashMap<String, (Property, bool)>> = OnceLock::new();
-        let table = TABLE.get_or_init(|| {
-            // The value of the exception is only valid in the built-in sheet.
-            let long = P::ALL.iter().filter(|id| {
-                matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
-            });
-            let mut t: HashMap<String, Property> = long
-                .map(|&id| (id.name().to_owned(), Property::Long(id)))
-                .collect();
-            t.extend(
-                ALIASES
-                    .iter()
-                    .map(|&(n, id)| (n.to_owned(), Property::Long(id))),
-            );
-            t.extend(
-                PREFIXED
-                    .iter()
-                    .map(|&id| (format!("-webkit-{}", id.name()), Property::Long(id))),
-            );
-            t.extend(
-                Shorthand::NAMES
-                    .iter()
-                    .map(|&(n, s)| (n.to_owned(), Property::Short(s))),
-            );
-            let logical = |n: String, p| {
-                let logical = Property::is_logical(&n);
-                (n, (p, logical))
-            };
-            t.into_iter().map(|(n, p)| logical(n, p)).collect()
-        });
+        static TABLE: OnceLock<Table> = OnceLock::new();
+        let table = TABLE.get_or_init(Table::new);
         match table.get(name) {
-            Some(p) => Some(*p),
             None if name.bytes().any(|b| b.is_ascii_uppercase()) => {
-                table.get(&name.to_ascii_lowercase()).copied()
+                table.get(&name.to_ascii_lowercase())
             }
-            None => None,
+            found => found,
         }
     }
 
@@ -545,6 +610,19 @@ impl Property {
                 .filter(|&id| id != P::Direction)
                 .for_each(f),
             Property::Short(s) => s.longhands().iter().copied().for_each(f),
+        }
+    }
+
+    /// The properties that a declaration of this one is kept as. They are the
+    /// longhands, but for what `font` only resets there is one for all.
+    pub fn for_each_declared(self, mut f: impl FnMut(PropertyId)) {
+        match self {
+            Property::Short(Shorthand::Font) => {
+                let (set, _) = Shorthand::Font.longhands().split_at(Shorthand::FONT_SET);
+                set.iter().copied().for_each(&mut f);
+                f(P::FontRest);
+            }
+            _ => self.for_each_longhand(f),
         }
     }
 
@@ -865,19 +943,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         S::Font => {
             font(i, cx, out)?;
             // What the shorthand cannot say goes back to the start.
-            out.extend([
-                Value::FontVariantLigatures(LigatureSet::NONE),
-                Value::FontVariantNumeric(NumericSet::NONE),
-                Value::FontVariantEastAsian(EastAsianSet::NONE),
-                Value::FontVariantPosition(FontVariantPosition::Normal),
-                Value::FontVariantEmoji(FontVariantEmoji::Normal),
-                Value::FontKerning(FontKerning::Auto),
-                Value::FontFeatureSettings(List::EMPTY),
-                Value::FontVariationSettings(List::EMPTY),
-                Value::FontSizeAdjust(None),
-                Value::FontLanguageOverride(None),
-                Value::FontOpticalSizing(OpticalSizing::Auto),
-            ]);
+            out.push(Value::FontRest(false));
             Ok(())
         }
         S::FontVariant => {
@@ -1293,12 +1359,12 @@ fn image_border(mask: bool, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Re
         x: BorderRepeat::Stretch,
         y: BorderRepeat::Stretch,
     });
-    let outset = outset.unwrap_or([const { ImageSide::Number(0.0) }; 4]);
+    let outset = outset.unwrap_or(ImageSides::All(ImageSide::Number(0.0)));
     if mask {
         out.extend([
             Value::MaskBorderSource(source),
             Value::MaskBorderSlice(slice.unwrap_or(ImageSlice::NOTHING)),
-            Value::MaskBorderWidth(width.unwrap_or([const { ImageSide::Auto }; 4])),
+            Value::MaskBorderWidth(width.unwrap_or(ImageSides::All(ImageSide::Auto))),
             Value::MaskBorderOutset(outset),
             Value::MaskBorderRepeat(repeat),
             Value::MaskBorderMode(mode.unwrap_or(MaskBorderMode::Alpha)),
@@ -1309,7 +1375,7 @@ fn image_border(mask: bool, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Re
         out.extend([
             Value::BorderImageSource(source),
             Value::BorderImageSlice(slice.unwrap_or(ImageSlice::FULL)),
-            Value::BorderImageWidth(width.unwrap_or([const { ImageSide::Number(1.0) }; 4])),
+            Value::BorderImageWidth(width.unwrap_or(ImageSides::All(ImageSide::Number(1.0)))),
             Value::BorderImageOutset(outset),
             Value::BorderImageRepeat(repeat),
         ]);

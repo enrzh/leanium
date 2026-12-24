@@ -270,7 +270,7 @@ impl BlockBuilder {
             return false;
         }
         if let Some(w) = wide {
-            property.for_each_longhand(|id| out.push(Decl::Wide(id, w, logical)));
+            property.for_each_declared(|id| out.push(Decl::Wide(id, w, logical)));
             return true;
         }
         let has_var = has_substitution(text);
@@ -299,7 +299,7 @@ impl BlockBuilder {
                 env: self.env.clone(),
             })
         });
-        property.for_each_longhand(|id| out.push(Decl::Late(id, late.clone())));
+        property.for_each_declared(|id| out.push(Decl::Late(id, late.clone())));
         true
     }
 }

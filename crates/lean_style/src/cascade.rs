@@ -253,6 +253,14 @@ impl Styler {
                 w.is_some_and(|(m, _)| std::ptr::eq(m.block, extra))
             };
             own.extend(cascade.touched.iter().copied().filter(is));
+            if own.contains(&P::FontRest) {
+                own.retain(|id| *id != P::FontRest);
+                for id in Shorthand::font_rest() {
+                    if !own.contains(id) && cascade.winner(*id).is_none() {
+                        own.push(*id);
+                    }
+                }
+            }
         }
         Computed {
             names,
@@ -353,6 +361,16 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
+                    if id == P::FontRest {
+                        // Those that were set before lose; the others follow
+                        // from this one.
+                        for id in Shorthand::font_rest() {
+                            let at = self.winners[*id as usize] as usize;
+                            if let Some(w) = self.won.get_mut(at.wrapping_sub(1)) {
+                                *w = (*m, d);
+                            }
+                        }
+                    }
                     let at = &mut self.winners[id as usize];
                     match self.won.get_mut((*at as usize).wrapping_sub(1)) {
                         Some(w) => *w = (*m, d),
@@ -421,7 +439,11 @@ impl<'s> Cascade<'s> {
     ) -> Option<(Matched<'s>, &'s Decl)> {
         self.matched.iter().rev().filter(|m| keep(m)).find_map(|m| {
             let mut decls = m.block.normal().iter().rev();
-            let is_it = |d: &&Decl| decl_id(d, self.flow).is_some_and(|d| d.0 == id);
+            let is_rest = Shorthand::font_rest().contains(&id);
+            let is_it = |d: &&Decl| {
+                let own = decl_id(d, self.flow).map(|d| d.0);
+                own == Some(id) || is_rest && own == Some(P::FontRest)
+            };
             let d = decls.find(is_it)?;
             Some((*m, d))
         })
@@ -554,9 +576,29 @@ impl<'c, 's> Resolver<'c, 's> {
         }
     }
 
+    /// What `font` resets, if nothing is declared for it itself.
+    fn reset_font(&mut self, style: &mut ComputedStyle) {
+        // Inheriting is what happens anyway.
+        let resets = !matches!(self.settle(P::FontRest), None | Some(Settled::Inherit));
+        if resets && style.text.fine.is_some() {
+            for id in Shorthand::font_rest() {
+                if self.cascade.winner(*id).is_none() {
+                    style.copy(*id, &self.cascade.styler.initial);
+                }
+            }
+        }
+    }
+
     fn apply(&mut self, id: PropertyId, style: &mut ComputedStyle) {
+        if id == P::FontRest {
+            return self.reset_font(style);
+        }
         match self.settle(id) {
             None => {}
+            // It is reset by `font`.
+            Some(Settled::Value(Value::FontRest(_))) => {
+                style.copy(id, &self.cascade.styler.initial)
+            }
             Some(Settled::Value(v)) => {
                 style.set(&v);
                 if let Some(bit) = modern_bit(id).filter(|_| self.modern) {

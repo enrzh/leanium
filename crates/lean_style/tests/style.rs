@@ -3022,3 +3022,34 @@ fn perspective_and_preserved_space_hold_fixed_boxes() {
     assert!(inline("transform-style: preserve-3d").holds_fixed());
     assert!(!inline("resize: both; transform-style: flat").holds_fixed());
 }
+
+#[test]
+fn font_resets_what_it_does_not_say() {
+    let kerning = |css: &str| {
+        let page = Page::new(&format!(
+            "<style>{css}</style><section style='font-kerning: none; font-optical-sizing: none'><div id=x class=a></div></section>"
+        ));
+        let s = page.style("x");
+        (
+            s.fine().font_kerning.as_str(),
+            s.fine().font_optical_sizing.as_str(),
+        )
+    };
+    for (css, want) in [
+        ("", ("none", "none")),
+        (".a { font: 12px serif }", ("auto", "auto")),
+        (".a { font: inherit }", ("none", "none")),
+        (".a { font: initial }", ("auto", "auto")),
+        (".a { font: var(--no, 12px serif) }", ("auto", "auto")),
+        (".a { font: var(--no) }", ("none", "none")),
+        (".a { font: 12px serif; font-kerning: normal }", ("normal", "auto")),
+        (".a { font-kerning: normal; font: 12px serif }", ("auto", "auto")),
+        (".a { font-kerning: normal; font: inherit }", ("none", "none")),
+        (".a { font-kerning: normal !important; font: 12px serif }", ("normal", "auto")),
+        ("@layer a { .a { font: 12px serif } } .a { font-kerning: revert-layer }", ("auto", "auto")),
+        ("@layer a { .a { font-kerning: normal } } .a { font: revert-layer }", ("normal", "none")),
+        ("@layer a { .a { font-kerning: normal } } .a { font: 1px a; font-kerning: revert-layer }", ("normal", "auto")),
+    ] {
+        assert_eq!(kerning(css), want, "{css}");
+    }
+}

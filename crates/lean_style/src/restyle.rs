@@ -239,6 +239,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::Scroll
         | P::Motion
         | P::ModernColors
+        | P::FontRest
         | P::AnimationName
         | P::AnimationDuration
         | P::AnimationTimingFunction

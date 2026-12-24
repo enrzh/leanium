@@ -10,7 +10,9 @@
 
 use std::rc::Rc;
 
-use crate::more::{self, FloatShape, FontSetting, HyphenLimits, ImageSide, ImageSlice, OffsetPath};
+use crate::more::{
+    self, FloatShape, FontSetting, HyphenLimits, ImageSide, ImageSides, ImageSlice, OffsetPath,
+};
 use crate::parse::{self, finite, from_oklab, to_lp, to_oklab};
 use crate::properties::{PropertyId as P, Value};
 use crate::space::Transforms;
@@ -577,7 +579,7 @@ impl Blend {
         })
     }
 
-    fn image_sides(self, a: &[ImageSide; 4], b: &[ImageSide; 4]) -> Option<[ImageSide; 4]> {
+    fn image_sides(self, a: &ImageSides, b: &ImageSides) -> Option<ImageSides> {
         all([0, 1, 2, 3].map(|i| match (&a[i], &b[i]) {
             (ImageSide::Number(a), ImageSide::Number(b)) => {
                 Some(ImageSide::Number(self.positive(*a, *b)))
@@ -588,6 +590,7 @@ impl Blend {
             (ImageSide::Auto, ImageSide::Auto) => Some(ImageSide::Auto),
             _ => None,
         }))
+        .map(Into::into)
     }
 
     /// Two values of `offset-path`.
@@ -799,7 +802,7 @@ impl Blend {
                     _ => None,
                 }
             } => ShapeOutside;
-            |a: &[ImageSide; 4], b: &[ImageSide; 4]| self.image_sides(a, b) =>
+            |a: &ImageSides, b: &ImageSides| self.image_sides(a, b) =>
                 BorderImageWidth | BorderImageOutset | MaskBorderWidth | MaskBorderOutset;
             |a: &ImageSlice, b: &ImageSlice| {
                 let sides = self.image_sides(&a.sides, &b.sides).filter(|_| a.fill == b.fill);

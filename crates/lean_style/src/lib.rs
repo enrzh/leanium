@@ -82,8 +82,8 @@ pub use media::{supports_condition, MediaQueryList};
 pub use more::{
     ClipMargin, ColorSchemes, EastAsianSet, EmphasisPosition, EmphasisStyle, FloatShape,
     FontPalette, FontSetting, FontSizeAdjust, HangingSet, HyphenLimits, ImageRepeat, ImageSide,
-    ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition, OffsetRotate, TextBoxEdge,
-    TextSizeAdjust, TouchAction,
+    ImageSides, ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition, OffsetRotate,
+    TextBoxEdge, TextSizeAdjust, TouchAction,
 };
 pub use motion::{
     AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, Time,

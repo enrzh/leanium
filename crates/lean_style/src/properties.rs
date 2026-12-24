@@ -52,9 +52,14 @@ macro_rules! longhands {
             // No number in it is ever NaN. With this, equal pointers are enough.
             impl Eq for $Nested {}
 
+            impl Field for $Nested {
+                fn feed<H: Hasher>(&self, h: &mut H) { self.summary(h) }
+                fn heap(&self) -> usize { 0 $(+ self.$nfield.heap())* }
+            }
+
             impl Field for Rc<$Nested> {
                 fn feed<H: Hasher>(&self, h: &mut H) { self.summary(h) }
-                fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
+                fn heap(&self) -> usize { 16 + size_of::<$Nested>() + (**self).heap() }
             }
 
             impl ComputedStyle {
@@ -278,6 +283,9 @@ longhands! {
         /// The number of the innermost container around the content of the
         /// element that queries can ask for its size; 0 is none.
         "-lean-container" container: u16 = 0, Container, internal;
+        /// Always false. In a declaration of `font` it stands for all that
+        /// the shorthand only resets: see `Shorthand::font_rest`.
+        "-lean-font-rest" font_rest: bool = false, FontRest, internal;
         /// What few pages set; see [`ComputedStyle::fine`].
         "-lean-fine" fine: Option<Rc<FineStyle>> = None, Fine, internal;
     }
@@ -717,9 +725,9 @@ longhands! {
         /// Where it is cut.
         "border-image-slice" border_image_slice: ImageSlice = ImageSlice::FULL, BorderImageSlice, x::image_slice;
         /// How wide the parts are.
-        "border-image-width" border_image_width: [ImageSide; 4] = [const { ImageSide::Number(1.0) }; 4], BorderImageWidth, x::image_width;
+        "border-image-width" border_image_width: ImageSides = ImageSides::All(ImageSide::Number(1.0)), BorderImageWidth, x::image_width;
         /// How far it goes out of the box.
-        "border-image-outset" border_image_outset: [ImageSide; 4] = [const { ImageSide::Number(0.0) }; 4], BorderImageOutset, x::image_outset;
+        "border-image-outset" border_image_outset: ImageSides = ImageSides::All(ImageSide::Number(0.0)), BorderImageOutset, x::image_outset;
         /// How the sides are filled.
         "border-image-repeat" border_image_repeat: ImageRepeat = ImageRepeat { x: BorderRepeat::Stretch, y: BorderRepeat::Stretch }, BorderImageRepeat, x::image_repeat;
         /// The same for a mask.
@@ -727,9 +735,9 @@ longhands! {
         /// See `border-image-slice`.
         "mask-border-slice" mask_border_slice: ImageSlice = ImageSlice::NOTHING, MaskBorderSlice, x::image_slice;
         /// See `border-image-width`.
-        "mask-border-width" mask_border_width: [ImageSide; 4] = [const { ImageSide::Auto }; 4], MaskBorderWidth, x::image_width;
+        "mask-border-width" mask_border_width: ImageSides = ImageSides::All(ImageSide::Auto), MaskBorderWidth, x::image_width;
         /// See `border-image-outset`.
-        "mask-border-outset" mask_border_outset: [ImageSide; 4] = [const { ImageSide::Number(0.0) }; 4], MaskBorderOutset, x::image_outset;
+        "mask-border-outset" mask_border_outset: ImageSides = ImageSides::All(ImageSide::Number(0.0)), MaskBorderOutset, x::image_outset;
         /// See `border-image-repeat`.
         "mask-border-repeat" mask_border_repeat: ImageRepeat = ImageRepeat { x: BorderRepeat::Stretch, y: BorderRepeat::Stretch }, MaskBorderRepeat, x::image_repeat;
         /// What of the image is the mask.
@@ -908,14 +916,20 @@ impl FineStyle {
     /// What tells most of these apart, as hashing all of it would cost every
     /// element that inherits one.
     fn summary<H: Hasher>(&self, h: &mut H) {
-        self.color_scheme.feed(h);
-        self.caret_color.feed(h);
-        self.text_fill_color.feed(h);
-        self.text_underline_offset.feed(h);
-        self.font_feature_settings.feed(h);
-        self.font_variation_settings.feed(h);
-        self.font_variant_numeric.feed(h);
-        self.font_smoothing.feed(h);
+        let color = |c: &Color| match c {
+            Color::Current => 0,
+            Color::Rgba(c) => u32::from_ne_bytes([c.r, c.g, c.b, c.a]) | 1,
+        };
+        let first = self.font_variation_settings.first();
+        let few = [
+            self.font_feature_settings.len() as u8,
+            self.font_smoothing as u8,
+            u8::from(self.caret_color.is_some()),
+            u8::from(self.text_underline_offset.is_some()),
+        ];
+        // `+ 0.0` turns -0.0 into 0.0, which compares equal to it.
+        let more = first.map_or(0, |f| (f.value + 0.0).to_bits()) ^ color(&self.text_fill_color);
+        h.write_u64(u64::from(u32::from_ne_bytes(few)) << 32 | u64::from(more));
     }
 }
 
@@ -1146,3 +1160,6 @@ impl ComputedStyle {
         self.visual.background_color.resolve(self.text.color)
     }
 }
+
+// Every declaration has one: what is larger needs a box.
+const _: () = assert!(size_of::<Value>() <= 40);
