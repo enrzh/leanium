@@ -217,13 +217,20 @@ impl Styler {
             rest.apply(P::ColorScheme, &mut style);
         }
         rest.values.dark = style.fine().color_scheme.is_dark(self.dark);
+        let mut parts = false;
         for &id in &cascade.touched {
             match id {
                 P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
+                P::BackgroundPositionX | P::BackgroundPositionY => parts = true,
                 // The `font` shorthand is relative to the parent as a whole.
                 _ if cascade.is_font_shorthand(id) => font.apply(id, &mut style),
                 _ => rest.apply(id, &mut style),
             }
+        }
+        if parts {
+            // They change what the whole has set.
+            rest.apply(P::BackgroundPositionX, &mut style);
+            rest.apply(P::BackgroundPositionY, &mut style);
         }
         cascade.fix_line_widths(&mut style);
         adjust(&mut style, is_root, parent_style);
@@ -253,6 +260,14 @@ impl Styler {
                 w.is_some_and(|(m, _)| std::ptr::eq(m.block, extra))
             };
             own.extend(cascade.touched.iter().copied().filter(is));
+            if own.contains(&P::FontRest) {
+                own.retain(|id| *id != P::FontRest);
+                for id in Shorthand::font_rest() {
+                    if !own.contains(id) && cascade.winner(*id).is_none() {
+                        own.push(*id);
+                    }
+                }
+            }
         }
         Computed {
             names,
@@ -353,6 +368,21 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
+                    let covered: &[P] = match id {
+                        P::FontRest => Shorthand::font_rest(),
+                        P::BackgroundPosition => &[P::BackgroundPositionX, P::BackgroundPositionY],
+                        _ => &[],
+                    };
+                    if !covered.is_empty() {
+                        // Those that were set before lose; the others follow
+                        // from this one.
+                        for id in covered {
+                            let at = self.winners[*id as usize] as usize;
+                            if let Some(w) = self.won.get_mut(at.wrapping_sub(1)) {
+                                *w = (*m, d);
+                            }
+                        }
+                    }
                     let at = &mut self.winners[id as usize];
                     match self.won.get_mut((*at as usize).wrapping_sub(1)) {
                         Some(w) => *w = (*m, d),
@@ -421,7 +451,14 @@ impl<'s> Cascade<'s> {
     ) -> Option<(Matched<'s>, &'s Decl)> {
         self.matched.iter().rev().filter(|m| keep(m)).find_map(|m| {
             let mut decls = m.block.normal().iter().rev();
-            let is_it = |d: &&Decl| decl_id(d, self.flow).is_some_and(|d| d.0 == id);
+            let whole = match Shorthand::font_rest().contains(&id) {
+                true => Some(P::FontRest),
+                false => id.whole(),
+            };
+            let is_it = |d: &&Decl| {
+                let own = decl_id(d, self.flow).map(|d| d.0);
+                own == Some(id) || whole.is_some() && own == whole
+            };
             let d = decls.find(is_it)?;
             Some((*m, d))
         })
@@ -554,9 +591,35 @@ impl<'c, 's> Resolver<'c, 's> {
         }
     }
 
+    /// What `font` resets, if nothing is declared for it itself.
+    fn reset_font(&mut self, style: &mut ComputedStyle) {
+        // Inheriting is what happens anyway.
+        let resets = !matches!(self.settle(P::FontRest), None | Some(Settled::Inherit));
+        if resets && style.text.fine.is_some() {
+            for id in Shorthand::font_rest() {
+                if self.cascade.winner(*id).is_none() {
+                    style.copy(*id, &self.cascade.styler.initial);
+                }
+            }
+        }
+    }
+
     fn apply(&mut self, id: PropertyId, style: &mut ComputedStyle) {
+        if id == P::FontRest {
+            return self.reset_font(style);
+        }
         match self.settle(id) {
             None => {}
+            // It is reset by `font`.
+            Some(Settled::Value(Value::FontRest(_))) => {
+                style.copy(id, &self.cascade.styler.initial)
+            }
+            // It is a part of this.
+            Some(Settled::Value(Value::BackgroundPosition(v))) if id.whole().is_some() => {
+                let mut from = ComputedStyle::default();
+                from.set(&Value::BackgroundPosition(v));
+                style.copy(id, &from);
+            }
             Some(Settled::Value(v)) => {
                 style.set(&v);
                 if let Some(bit) = modern_bit(id).filter(|_| self.modern) {
@@ -566,7 +629,7 @@ impl<'c, 's> Resolver<'c, 's> {
             Some(Settled::Inherit) => {
                 if let Some(e) = self.explicit.filter(|_| !id.inherited()) {
                     let mut all = e.get();
-                    all.add(id);
+                    all.add(id.whole().unwrap_or(id));
                     e.set(all);
                 }
                 style.copy(id, self.parent)

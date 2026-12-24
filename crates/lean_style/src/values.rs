@@ -299,7 +299,7 @@ keywords! {
     TableLayout { Auto = "auto", Fixed = "fixed", }
     /// `border-*-style` and `outline-style`.
     BorderStyle {
-        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid" | "auto",
+        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid",
         Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
     }
     /// One axis of `background-repeat`.
@@ -1143,7 +1143,8 @@ pub struct TextDecorationLine {
     pub line_through: bool,
 }
 
-/// A 2D transform function; 3D functions are reduced to their 2D part.
+/// A transform function in the plane. For the others see
+/// [`SpaceOp`](crate::SpaceOp).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
     /// `matrix(a, b, c, d, e, f)`.

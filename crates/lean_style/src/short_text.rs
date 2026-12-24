@@ -398,8 +398,7 @@ fn place(position: String, size: String) -> String {
 /// Empty if there is something that the shorthand cannot say.
 fn font(s: &ComputedStyle) -> Option<String> {
     let start = ComputedStyle::default();
-    let hidden = Shorthand::Font.longhands().iter().skip(7);
-    let mut hidden = hidden.copied();
+    let mut hidden = Shorthand::font_rest().iter().copied();
     let caps = s.text.font_variant_caps;
     let widths = [
         (0.5, "ultra-condensed"),

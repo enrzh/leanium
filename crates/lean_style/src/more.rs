@@ -612,7 +612,7 @@ impl Field for ImageSide {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSlice {
     /// Numbers and percentages.
-    pub sides: [ImageSide; 4],
+    pub sides: ImageSides,
     /// The middle is painted, too.
     pub fill: bool,
 }
@@ -627,12 +627,46 @@ impl Field for ImageSlice {
     }
 }
 
-impl Field for [ImageSide; 4] {
+/// Four of them, from the top clockwise.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageSides {
+    /// All are the same.
+    All(ImageSide),
+    /// Not all are.
+    Each(Rc<[ImageSide; 4]>),
+}
+
+impl From<[ImageSide; 4]> for ImageSides {
+    fn from(sides: [ImageSide; 4]) -> Self {
+        let [first, rest @ ..] = &sides;
+        match rest.iter().all(|s| s == first) {
+            true => ImageSides::All(first.clone()),
+            false => ImageSides::Each(sides.into()),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ImageSides {
+    type Output = ImageSide;
+    fn index(&self, i: usize) -> &ImageSide {
+        match self {
+            ImageSides::All(side) => side,
+            ImageSides::Each(sides) => &sides[i],
+        }
+    }
+}
+
+impl Field for ImageSides {
     fn feed<H: Hasher>(&self, h: &mut H) {
-        self.iter().for_each(|s| s.feed(h))
+        (0..4).for_each(|i| self[i].feed(h))
     }
     fn heap(&self) -> usize {
-        self.iter().map(Field::heap).sum()
+        match self {
+            ImageSides::All(side) => side.heap(),
+            ImageSides::Each(s) => {
+                16 + size_of::<[ImageSide; 4]>() + s.iter().map(Field::heap).sum::<usize>()
+            }
+        }
     }
 }
 
@@ -647,11 +681,11 @@ pub struct ImageRepeat {
 
 impl ImageSlice {
     pub(crate) const FULL: Self = ImageSlice {
-        sides: [const { ImageSide::Length(LengthPercentage::Percent(1.0)) }; 4],
+        sides: ImageSides::All(ImageSide::Length(LengthPercentage::Percent(1.0))),
         fill: false,
     };
     pub(crate) const NOTHING: Self = ImageSlice {
-        sides: [const { ImageSide::Number(0.0) }; 4],
+        sides: ImageSides::All(ImageSide::Number(0.0)),
         fill: false,
     };
 }
@@ -672,10 +706,13 @@ pub(crate) fn image_slice(input: &mut Parser, cx: &Cx) -> Res<ImageSlice> {
         }
     })?;
     fill = fill || try_word(input, "fill");
-    Ok(ImageSlice { sides, fill })
+    Ok(ImageSlice {
+        sides: sides.into(),
+        fill,
+    })
 }
 
-pub(crate) fn image_width(input: &mut Parser, cx: &Cx) -> Res<[ImageSide; 4]> {
+pub(crate) fn image_width(input: &mut Parser, cx: &Cx) -> Res<ImageSides> {
     four(input, |i| match try_word(i, "auto") {
         true => Ok(ImageSide::Auto),
         false => match i.try_parse(|i| positive_number(i, cx)) {
@@ -683,9 +720,10 @@ pub(crate) fn image_width(input: &mut Parser, cx: &Cx) -> Res<[ImageSide; 4]> {
             Err(_) => positive(i, cx).map(ImageSide::Length),
         },
     })
+    .map(Into::into)
 }
 
-pub(crate) fn image_outset(input: &mut Parser, cx: &Cx) -> Res<[ImageSide; 4]> {
+pub(crate) fn image_outset(input: &mut Parser, cx: &Cx) -> Res<ImageSides> {
     four(input, |i| {
         if let Ok(v) = i.try_parse(|i| positive_number(i, cx)) {
             return Ok(ImageSide::Number(v));
@@ -693,6 +731,7 @@ pub(crate) fn image_outset(input: &mut Parser, cx: &Cx) -> Res<[ImageSide; 4]> {
         let v = positive_length(i, cx)?;
         Ok(ImageSide::Length(LengthPercentage::Px(v)))
     })
+    .map(Into::into)
 }
 
 pub(crate) fn image_repeat(input: &mut Parser, _: &Cx) -> Res<ImageRepeat> {
@@ -1006,7 +1045,7 @@ show! {
         ImageSide::Number(v) => with_unit(*v, ""),
         ImageSide::Length(l) => length_text(l),
     };
-    [ImageSide; 4]: |v, c| crate::short_text::sides(&[0, 1, 2, 3].map(|i| v[i].show(c)));
+    ImageSides: |v, c| crate::short_text::sides(&[0, 1, 2, 3].map(|i| v[i].show(c)));
     ImageSlice: |v, c| format!("{}{}", v.sides.show(c), if v.fill { " fill" } else { "" });
     ImageRepeat: |v, _c| match v.x == v.y {
         true => v.x.as_str().into(),

@@ -10,9 +10,12 @@
 
 use std::rc::Rc;
 
-use crate::more::{self, FloatShape, FontSetting, HyphenLimits, ImageSide, ImageSlice, OffsetPath};
+use crate::more::{
+    self, FloatShape, FontSetting, HyphenLimits, ImageSide, ImageSides, ImageSlice, OffsetPath,
+};
 use crate::parse::{self, finite, from_oklab, to_lp, to_oklab};
 use crate::properties::{PropertyId as P, Value};
+use crate::space::Transforms;
 use crate::values::*;
 
 /// What to do with two values.
@@ -52,7 +55,7 @@ impl Blend {
     }
 
     /// The same for numbers that change nothing when they are 1.
-    fn factor(self, a: f32, b: f32) -> f32 {
+    pub fn factor(self, a: f32, b: f32) -> f32 {
         match self.op {
             Op::Mix(_) => self.num(a, b),
             Op::Add => finite(a * b),
@@ -80,7 +83,7 @@ impl Blend {
         }
     }
 
-    fn is_mix(self) -> bool {
+    pub fn is_mix(self) -> bool {
         matches!(self.op, Op::Mix(_))
     }
 
@@ -576,7 +579,7 @@ impl Blend {
         })
     }
 
-    fn image_sides(self, a: &[ImageSide; 4], b: &[ImageSide; 4]) -> Option<[ImageSide; 4]> {
+    fn image_sides(self, a: &ImageSides, b: &ImageSides) -> Option<ImageSides> {
         all([0, 1, 2, 3].map(|i| match (&a[i], &b[i]) {
             (ImageSide::Number(a), ImageSide::Number(b)) => {
                 Some(ImageSide::Number(self.positive(*a, *b)))
@@ -587,6 +590,7 @@ impl Blend {
             (ImageSide::Auto, ImageSide::Auto) => Some(ImageSide::Auto),
             _ => None,
         }))
+        .map(Into::into)
     }
 
     /// Two values of `offset-path`.
@@ -771,6 +775,9 @@ impl Blend {
             |a: &List<Position2D>, b: &List<Position2D>| {
                 self.repeated(a, b, origin.clone(), |a, b| self.position(a, b))
             } => BackgroundPosition | MaskPosition;
+            |a: &List<LengthPercentage>, b: &List<LengthPercentage>| {
+                self.repeated(a, b, LengthPercentage::Percent(0.0), |a, b| self.length(a, b))
+            } => BackgroundPositionX | BackgroundPositionY;
             |a: &List<crate::values::BackgroundSize>, b: &List<crate::values::BackgroundSize>| {
                 self.repeated(a, b, auto.clone(), |a, b| self.background_size(a, b))
             } => BackgroundSize | MaskSize;
@@ -804,7 +811,7 @@ impl Blend {
                     _ => None,
                 }
             } => ShapeOutside;
-            |a: &[ImageSide; 4], b: &[ImageSide; 4]| self.image_sides(a, b) =>
+            |a: &ImageSides, b: &ImageSides| self.image_sides(a, b) =>
                 BorderImageWidth | BorderImageOutset | MaskBorderWidth | MaskBorderOutset;
             |a: &ImageSlice, b: &ImageSlice| {
                 let sides = self.image_sides(&a.sides, &b.sides).filter(|_| a.fill == b.fill);
@@ -847,8 +854,8 @@ impl Blend {
             |a: &List<Shadow>, b: &List<Shadow>| self.shadows(a, b) => BoxShadow | TextShadow;
             |a: &List<FilterFunction>, b: &List<FilterFunction>| self.filters(a, b) =>
                 Filter | BackdropFilter;
-            |a: &List<TransformOp>, b: &List<TransformOp>| transforms(self, a, b) => Transform;
-            |a: &List<TransformOp>, b: &List<TransformOp>| single(self, a, b) =>
+            |a: &Transforms, b: &Transforms| transforms(self, a, b) => Transform;
+            |a: &Transforms, b: &Transforms| crate::space::single(self, a, b) =>
                 Translate | Rotate | Scale;
             |a: &List<GridTrack>, b: &List<GridTrack>| self.tracks(a, b) =>
                 GridTemplateColumns | GridTemplateRows;
@@ -967,6 +974,8 @@ pub(crate) fn is_padded(id: P) -> bool {
             | P::BoxShadow
             | P::TextShadow
             | P::BackgroundPosition
+            | P::BackgroundPositionX
+            | P::BackgroundPositionY
             | P::BackgroundSize
             | P::MaskPosition
             | P::MaskSize
@@ -1177,25 +1186,13 @@ pub(crate) fn step(by: Blend, a: &TransformOp, b: &TransformOp) -> Option<Transf
     })
 }
 
-/// `translate`, `rotate` or `scale`: at most one function.
-fn single(by: Blend, a: &List<TransformOp>, b: &List<TransformOp>) -> Option<List<TransformOp>> {
-    let (a, b) = match (a.first(), b.first()) {
-        (None, None) => return Some(List::EMPTY),
-        (Some(a), None) => (a.clone(), identity(a)),
-        (None, Some(b)) => (identity(b), b.clone()),
-        (Some(a), Some(b)) => (a.clone(), b.clone()),
-    };
-    Some(vec![step(by, &a, &b)?].into())
-}
-
 /// Lists of functions (CSS Transforms 1, 12).
-fn transforms(
-    by: Blend,
-    a: &List<TransformOp>,
-    b: &List<TransformOp>,
-) -> Option<List<TransformOp>> {
+fn transforms(by: Blend, a: &Transforms, b: &Transforms) -> Option<Transforms> {
+    if !(a.space().is_empty() && b.space().is_empty()) {
+        return crate::space::lists(by, a, b);
+    }
     if by.op == Op::Add {
-        return Some(join(a, b));
+        return Some([&**a, &**b].concat().into());
     }
     let n = a.len().max(b.len());
     let mut out = Vec::with_capacity(n);
@@ -1210,7 +1207,7 @@ fn transforms(
             Some(op) => out.push(op),
             None => {
                 // From here on it is about what the rest does as a whole.
-                let rest = |l: &List<TransformOp>| Whole::of(l.get(i..).unwrap_or(&[]));
+                let rest = |l: &[TransformOp]| Whole::of(l.get(i..).unwrap_or(&[]));
                 let (a, b) = (rest(a)?, rest(b)?);
                 let matrix = Parts::blend(by, &a.matrix, &b.matrix)?;
                 let zero = LengthPercentage::ZERO;
@@ -1262,17 +1259,7 @@ impl Whole {
                     turn([v[0], v[1], v[2], v[3]]);
                 }
                 TransformOp::Translate(x, y) => {
-                    let split = |l: &LengthPercentage| match l {
-                        LengthPercentage::Px(v) => Some((f64::from(*v), 0.0)),
-                        LengthPercentage::Percent(v) => Some((0.0, f64::from(*v))),
-                        LengthPercentage::Calc(n) => match **n {
-                            CalcNode::Linear { px, percent } => {
-                                Some((f64::from(px), f64::from(percent)))
-                            }
-                            _ => None,
-                        },
-                    };
-                    let (x, y) = (split(x)?, split(y)?);
+                    let (x, y) = (crate::space::split(x)?, crate::space::split(y)?);
                     shift(x.0, y.0);
                     let small = |v: f64| v.abs() < 1e-6;
                     if !small(now[1] * x.1) || !small(now[2] * y.1) {
