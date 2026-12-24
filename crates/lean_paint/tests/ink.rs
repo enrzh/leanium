@@ -71,7 +71,7 @@ fn lines_and_places_count() {
     let plain = of(&mut ink, None, 10.0);
     assert!(plain.x > 10.0 && plain.width < 12.0 && plain.bottom() < 101.0, "{plain:?}");
     assert!((of(&mut ink, None, 60.0).x - plain.x - 50.0).abs() < 0.01);
-    let line = Decoration { lines: DecorationLines::UNDERLINE, color: Color::BLACK, style: LineStyle::Solid, thickness: None };
+    let line = Decoration { lines: DecorationLines::UNDERLINE, color: Color::BLACK, style: LineStyle::Solid, thickness: None, offset: None, skip_ink: false };
     let under = of(&mut ink, Some(line), 10.0);
     assert!(under.x == 10.0 && under.width > plain.width + 5.0 && under.bottom() > 105.0, "{under:?}");
 }
