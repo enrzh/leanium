@@ -665,6 +665,17 @@ fn decimal(v: f64) -> String {
 /// Parses a colour. Those that are not written as in CSS Color 3 are also
 /// kept in `cx.exact`.
 pub(crate) fn color(input: &mut Parser, cx: &Cx) -> Res<Color> {
+    // Nearly all of them; there is nothing to convert.
+    let start = input.state();
+    let plain = match input.next()? {
+        Token::Hash(h) | Token::IDHash(h) => hash_rgba(h).map(Color::Rgba),
+        Token::Ident(name) => named_color(name),
+        _ => None,
+    };
+    if let Some(c) = plain {
+        return Ok(c);
+    }
+    input.reset(&start);
     let Some(c) = exact(input, cx, 0)? else {
         return Ok(Color::Current);
     };
@@ -720,16 +731,14 @@ fn known(input: &mut Parser, cx: &Cx, depth: u32) -> Res<Exact> {
     }))
 }
 
+fn hash_rgba(h: &str) -> Option<Rgba> {
+    let (r, g, b, a) = parse_hash_color(h.as_bytes()).ok()?;
+    let a = unit_to_u8(a);
+    Some(Rgba { r, g, b, a })
+}
+
 fn hash_color(h: &str) -> Res<Exact> {
-    match parse_hash_color(h.as_bytes()) {
-        Ok((r, g, b, a)) => Ok(Exact::of(Rgba {
-            r,
-            g,
-            b,
-            a: unit_to_u8(a),
-        })),
-        Err(()) => err(),
-    }
+    hash_rgba(h).map_or_else(err, |c| Ok(Exact::of(c)))
 }
 
 fn named_color(name: &str) -> Option<Color> {
@@ -1480,7 +1489,8 @@ fn replace(style: &mut ComputedStyle, id: PropertyId, own: Option<ExactColor>) {
 /// Before a property gets another value than the inherited one.
 #[inline]
 pub(crate) fn forget(style: &mut ComputedStyle, id: PropertyId) {
-    if style.text.fine.is_some() && id.inherited() && kept(style, id).iter().any(|e| e.id == id) {
+    let fine = style.text.fine.as_ref();
+    if fine.is_some_and(|f| f.exact_text.iter().any(|e| e.id == id)) {
         replace(style, id, None);
     }
 }
