@@ -1372,6 +1372,7 @@ impl Browser {
 
     /// Goes back (-1) or forward (1).
     pub fn traverse(&mut self, delta: isize, now: Instant) {
+        self.leave_fullscreen();
         self.travel(delta, now);
         self.want();
     }

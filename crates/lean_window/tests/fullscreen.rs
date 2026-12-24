@@ -315,6 +315,12 @@ fn whatever_else_the_user_does_leaves() {
     t.fill();
     t.b.navigate(&format!("{origin}/two"), Instant::now());
     assert_eq!(t.b.fullscreen(), None);
+    // Back within the document, as with a button of the mouse.
+    let mut t = Bench::at(&origin);
+    t.eval("history.pushState(1, ''); 1");
+    t.fill();
+    t.b.traverse(-1, Instant::now());
+    t.is_out();
     // The address, and a click into the bar, which does nothing else.
     let mut t = Bench::at(&origin);
     t.fill();
