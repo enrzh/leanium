@@ -658,10 +658,11 @@ pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>], quirks: bool) -> 
             && styles[b.style as usize].layout.height == Size::Auto
 }
 
-/// Whether the content limits the height, even a given one.
+/// Whether the content limits the height, even a given one, or is only a part
+/// of what makes it.
 pub fn content_limits(st: &ComputedStyle) -> bool {
     let key = |s: &Size| matches!(s, Size::MinContent | Size::MaxContent | Size::FitContent);
-    key(&st.layout.min_height) || key(&st.layout.max_height)
+    key(&st.layout.min_height) || key(&st.layout.max_height) || crate::sized::has_height(st)
 }
 
 pub fn percent_height(st: &ComputedStyle) -> bool {

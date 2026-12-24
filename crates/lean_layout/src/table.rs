@@ -276,7 +276,7 @@ impl Engine<'_> {
             ..Default::default()
         };
         match &l.width {
-            Dim::Length(v) if v.has_percent() => {
+            s @ Dim::Length(v) if v.has_percent() && s.calc_size().is_none() => {
                 k.percent = finite(v.resolve(1.0)).clamp(0.0, 1.0);
                 if l.box_sizing == lean_style::BoxSizing::ContentBox {
                     k.edges = e.x();

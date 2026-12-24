@@ -38,8 +38,10 @@ pub(crate) struct Cx<'a> {
     /// Advance of the digit zero and height of an x in em, for `ch` and `ex`.
     pub zero: (f32, f32),
     pub rem: f32,
-    /// The height of a line of the element and of the root element, in px.
-    pub line: (f32, f32),
+    /// The line height in px: of the parent, or of the element once known.
+    pub line: f32,
+    /// That of the root element, unless this is one.
+    pub root_line: Option<f32>,
     pub viewport: (f32, f32),
     /// What `cqw` and `cqh` are a hundredth of.
     pub container: (f32, f32),
@@ -59,6 +61,12 @@ pub(crate) struct Cx<'a> {
     pub vertical: bool,
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
+    /// A length refers to `line`.
+    pub uses_line: Cell<bool>,
+    /// In the calculation of a `calc-size()`, where `size` is a length.
+    pub sized: Cell<bool>,
+    /// A length refers to the font size of the root.
+    pub uses_rem: Cell<bool>,
     /// What the names in a relative colour stand for.
     pub channels: Cell<Option<Channels>>,
     /// A colour was written in another way than those of old, so that it
@@ -68,6 +76,24 @@ pub(crate) struct Cx<'a> {
     pub unitless: Cell<bool>,
     /// In calculations, percentages are of angles.
     pub angles: Cell<bool>,
+}
+
+/// What `line-height: normal` is of the font size where nobody has asked the
+/// font.
+const NORMAL_LINE: f32 = 1.2;
+
+/// The line height of a text in px.
+pub(crate) fn line_of(height: LineHeight, em: f32) -> f32 {
+    finite(match height {
+        LineHeight::Normal => em * NORMAL_LINE,
+        LineHeight::Number(n) => em * n,
+        LineHeight::Px(px) => px,
+    })
+}
+
+/// The same for an element.
+pub(crate) fn line_of_style(s: &crate::ComputedStyle) -> f32 {
+    line_of(s.text.line_height, s.text.font_size)
 }
 
 /// Lengths beyond this are clamped; keeps layout arithmetic finite.
@@ -107,7 +133,8 @@ impl<'a> Cx<'a> {
             em: 16.0,
             zero: (0.5, 0.5),
             rem: 16.0,
-            line: (19.2, 19.2),
+            line: 16.0 * NORMAL_LINE,
+            root_line: Some(16.0 * NORMAL_LINE),
             viewport: (1280.0, 720.0),
             container: (1280.0, 720.0),
             medium: 16.0,
@@ -120,6 +147,9 @@ impl<'a> Cx<'a> {
             sees_viewport: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
+            uses_line: Cell::new(false),
+            sized: Cell::new(false),
+            uses_rem: Cell::new(false),
             channels: Cell::new(None),
             modern: Cell::new(false),
             unitless: Cell::new(false),
@@ -134,6 +164,7 @@ impl<'a> Cx<'a> {
             zero: self.zero,
             rem: self.rem,
             line: self.line,
+            root_line: self.root_line,
             viewport: self.viewport,
             container: self.container,
             medium: self.medium,
@@ -161,13 +192,17 @@ impl<'a> Cx<'a> {
             self.dependent.set(true);
             x
         };
+        let rem = || {
+            self.uses_rem.set(true);
+            dep(self.rem)
+        };
         let u = |s: &str| unit.eq_ignore_ascii_case(s);
         let factor = if u("px") {
             1.0
         } else if u("em") {
             self.em()
         } else if u("rem") {
-            dep(self.rem)
+            rem()
         } else if u("pt") {
             96.0 / 72.0
         } else if u("pc") {
@@ -189,16 +224,24 @@ impl<'a> Cx<'a> {
         } else if u("ic") {
             self.em()
         } else if u("lh") {
-            self.size_relative.set(true);
-            dep(self.line.0)
+            self.em();
+            self.uses_line.set(true);
+            self.line
         } else if u("rex") || u("rch") {
-            dep(self.rem) * 0.5
+            rem() * 0.5
         } else if u("rcap") {
-            dep(self.rem) * 0.7
+            rem() * 0.7
         } else if u("ric") {
-            dep(self.rem)
+            rem()
         } else if u("rlh") {
-            dep(self.line.1)
+            rem();
+            match self.root_line {
+                Some(px) => px,
+                None => {
+                    self.uses_line.set(true);
+                    self.line
+                }
+            }
         } else {
             // Viewport units with optional s/l/d prefix, and container units.
             let b = unit.as_bytes();
@@ -567,8 +610,63 @@ fn intrinsic(s: &str) -> Option<Size> {
     })
 }
 
-/// A length, or `fit-content()` or `stretch()` with one.
-fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
+/// Whether the layout asks [`Size::calc_size`]. Until it does, `calc-size()`
+/// and `interpolate-size` are not known: declarations with them are dropped,
+/// and `@supports` says no. Otherwise such a size would be 0.
+pub const CALC_SIZE: bool = true;
+
+/// Which keyword a size may have besides those that all have.
+#[derive(Clone, Copy, PartialEq)]
+enum SizeKind {
+    Plain,
+    Max,
+    Flex,
+}
+
+/// The inside of a `calc-size()` whose token was consumed.
+fn calc_size(input: &mut Parser, cx: &Cx, kind: SizeKind, depth: usize) -> Res<Size> {
+    /// How many can be inside of each other.
+    const MAX_NESTED: usize = 32;
+    if depth > MAX_NESTED {
+        return err();
+    }
+    input.parse_nested_block(|i| {
+        let word = |s: &str| match () {
+            _ if s.eq_ignore_ascii_case("any") => Some(SizeBasis::Any),
+            _ if s.eq_ignore_ascii_case("content") && kind == SizeKind::Flex => {
+                Some(SizeBasis::Content)
+            }
+            _ if s.eq_ignore_ascii_case("auto") && kind != SizeKind::Max => {
+                Some(SizeBasis::Size(Size::Auto))
+            }
+            _ => intrinsic(s).map(SizeBasis::Size),
+        };
+        let length = |i: &mut Parser, sized: bool| -> Res<CalcNode> {
+            let c = calc::bare(i, cx, sized)?;
+            match c.kind == Kind::LENGTH {
+                true => Ok(c.into_node()),
+                false => err(),
+            }
+        };
+        let basis = if let Some(b) = try_ident(i, word) {
+            b
+        } else if i
+            .try_parse(|i| i.expect_function_matching("calc-size"))
+            .is_ok()
+        {
+            SizeBasis::Size(calc_size(i, cx, kind, depth + 1)?)
+        } else {
+            SizeBasis::Size(Size::Length(to_lp(length(i, false)?)))
+        };
+        i.expect_comma()?;
+        let value = length(i, basis != SizeBasis::Any)?;
+        let node = CalcNode::Sized(Box::new(CalcSize::new(basis, value)));
+        Ok(Size::Length(LengthPercentage::Calc(Rc::new(node))))
+    })
+}
+
+/// A length, or `fit-content()`, `stretch()` or `calc-size()`.
+fn length_size(input: &mut Parser, cx: &Cx, kind: SizeKind) -> Res<Size> {
     let function = |i: &mut Parser| -> Res<Within> {
         let name = i.expect_function()?;
         match () {
@@ -577,6 +675,10 @@ fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
             _ => err(),
         }
     };
+    let sized = |i: &mut Parser| i.expect_function_matching("calc-size");
+    if CALC_SIZE && input.try_parse(sized).is_ok() {
+        return calc_size(input, cx, kind, 0);
+    }
     if let Ok(f) = input.try_parse(function) {
         let l = input.parse_nested_block(|i| positive(i, cx))?;
         return Ok(Size::Length(LengthPercentage::Calc(Rc::new(
@@ -596,7 +698,7 @@ pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx)
+    length_size(input, cx, SizeKind::Plain)
 }
 
 pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
@@ -609,7 +711,7 @@ pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx)
+    length_size(input, cx, SizeKind::Max)
 }
 
 pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
@@ -620,8 +722,8 @@ pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
     }) {
         return Ok(b);
     }
-    Ok(match length_size(input, cx)? {
-        s if s.within().is_some() => FlexBasis::Size(Rc::new(s)),
+    Ok(match length_size(input, cx, SizeKind::Flex)? {
+        s if s.within().is_some() || s.calc_size().is_some() => FlexBasis::Size(Rc::new(s)),
         Size::Length(l) => FlexBasis::Length(l),
         s => FlexBasis::Size(Rc::new(s)),
     })
@@ -660,6 +762,13 @@ pub(crate) fn vertical_align(input: &mut Parser, cx: &Cx) -> Res<VerticalAlign> 
         return Ok(v);
     }
     length_percentage(input, cx).map(VerticalAlign::Length)
+}
+
+pub(crate) fn baseline_shift(input: &mut Parser, cx: &Cx) -> Res<VerticalAlign> {
+    match vertical_align(input, cx)? {
+        v if v.is_shift() => Ok(v),
+        _ => err(),
+    }
 }
 
 /// `thin`, `medium`, `thick` or a length.
@@ -3314,8 +3423,9 @@ pub(crate) fn content(input: &mut Parser, cx: &Cx) -> Res<Content> {
                 };
                 match () {
                     _ if name.eq_ignore_ascii_case("attr") => {
+                        // With more in it, it is replaced before.
                         let attr = i.expect_ident()?.to_ascii_lowercase();
-                        while i.next().is_ok() {}
+                        i.expect_exhausted()?;
                         Ok(ContentItem::Attr(attr.into()))
                     }
                     _ if name.eq_ignore_ascii_case("counter") => {

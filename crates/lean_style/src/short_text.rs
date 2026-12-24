@@ -1,6 +1,7 @@
 //! The computed values of shorthands as text, made of those of their longhands
 //! (CSSOM, 6.7.2).
 
+use crate::motion::RangeEdge;
 use crate::parse;
 use crate::properties::{ComputedStyle, PropertyId as P, Value};
 use crate::serialize::{all, long_value, none_or};
@@ -253,8 +254,33 @@ pub(crate) fn shorthand_value(s: &ComputedStyle, short: Shorthand) -> Option<Str
             }
             parts.join(" ")
         }
+        S::AnimationRange => {
+            let m = s.motion();
+            let (starts, ends) = (&m.animation_range_start, &m.animation_range_end);
+            if starts.len() != ends.len() {
+                return None;
+            }
+            rows(starts.len(), |i| {
+                let edge = |v: &List<RangeEdge>| v.get(i).cloned().unwrap_or(RangeEdge::Normal);
+                let (from, to) = (edge(starts), edge(ends));
+                let first = item(starts, i, Value::AnimationRangeStart, s).unwrap_or_default();
+                // What stands for the end if there is only one value.
+                match crate::motion::implied_end(&from) == to {
+                    true => first,
+                    false => {
+                        let last = item(ends, i, Value::AnimationRangeEnd, s).unwrap_or_default();
+                        format!("{first} {last}")
+                    }
+                }
+            })
+        }
         S::Animation => {
             let m = s.motion();
+            // The shorthand resets these but cannot say them.
+            let normal = |v: &List<RangeEdge>| v.iter().all(|e| *e == RangeEdge::Normal);
+            if !normal(&m.animation_range_start) || !normal(&m.animation_range_end) {
+                return None;
+            }
             let n = m.animation_name.len();
             let one = |i: usize| -> Option<String> {
                 let duration = item(&m.animation_duration, i, Value::AnimationDuration, s)?;

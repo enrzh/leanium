@@ -3378,15 +3378,21 @@ fn references_that_are_not_well_formed() {
         "var(--b,!)",
         "var(--b,;)",
         "var(--b,!important)",
-        "var(b)",
         "var()",
-        "var(--b x)",
+        "var({})",
+        "var({--b} x)",
+        "var(--b {x}, red)",
     ] {
         let p = sheet(&format!(
             "#x {{ color: red; color: {bad}; --a: 1px; --a: {bad}; top: var(--a) }}"
         ));
         let s = p.style("x");
         assert_eq!((s.text.color, &s.layout.top), (RED, &px(1.0)), "{bad}");
+    }
+    // The name is only looked at when it is needed.
+    for late in ["var(b)", "var(--b x)", "var(1px)", "var({--b, --c})"] {
+        let p = sheet(&format!("#x {{ color: red; color: {late} }}"));
+        assert_ne!(p.style("x").text.color, RED, "{late}");
     }
     let p = sheet("#x { color: red; color: var(--a, \"\n) }");
     assert_eq!(p.style("x").text.color, RED);
@@ -3507,64 +3513,6 @@ fn calculations_with_all_types() {
         assert_eq!(
             inline(&format!("left: {value}")).layout.left,
             LengthOrAuto::Auto,
-            "{value}"
-        );
-    }
-}
-
-#[test]
-fn positions_as_scripts_see_them() {
-    for (property, value, said, computed) in [
-        ("align-self", "flex-start", "flex-start", "flow-start"),
-        (
-            "justify-content",
-            "unsafe flex-end",
-            "unsafe flex-end",
-            "unsafe flow-end",
-        ),
-        (
-            "place-self",
-            "normal flex-start",
-            "normal flex-start",
-            "normal flow-start",
-        ),
-        (
-            "place-items",
-            "safe flex-end safe flex-end",
-            "safe flex-end",
-            "safe flow-end",
-        ),
-        (
-            "place-items",
-            "safe center unsafe center",
-            "safe center unsafe center",
-            "safe center unsafe center",
-        ),
-        (
-            "place-self",
-            "last baseline last baseline",
-            "last baseline",
-            "last baseline",
-        ),
-        ("order", "999999999", "999999999", "999999999"),
-        ("order", "-2147483647", "-2147483647", "-2147483647"),
-    ] {
-        let DeclarationCheck::Valid(text) = check_declaration(property, value) else {
-            panic!("{property}: {value}");
-        };
-        assert_eq!(text, said, "{property}: {value}");
-        let s = inline(&format!("{property}: {value}"));
-        assert_eq!(
-            property_value(&s, property).as_deref(),
-            Some(computed),
-            "{value}"
-        );
-    }
-    // What boxes do that nobody aligns can be guarded, for what it is worth.
-    for value in ["safe normal unsafe normal", "normal safe normal"] {
-        let check = check_declaration("place-items", value);
-        assert!(
-            matches!(check, DeclarationCheck::Valid(t) if t == value),
             "{value}"
         );
     }
@@ -3698,4 +3646,920 @@ fn functions_with_percentages_under_zoom() {
     assert_eq!(l.padding_left.resolve(100.0), 60.0);
     assert_eq!(l.padding_right.resolve(100.0), 150.0);
     assert_eq!(l.padding_top.resolve(100.0), 30.0);
+}
+
+#[test]
+fn ranges_insets_and_shifts() {
+    for (css, property, want) in [
+        ("", "animation-range-start", Some("normal")),
+        (
+            "animation-range: entry",
+            "animation-range-end",
+            Some("entry"),
+        ),
+        ("animation-range: entry", "animation-range", Some("entry")),
+        (
+            "animation-range: entry 10% exit",
+            "animation-range",
+            Some("entry 10% exit"),
+        ),
+        ("animation-range: 10px", "animation-range", Some("10px")),
+        (
+            "animation-range: 1em 50%, normal",
+            "animation-range-start",
+            Some("16px, normal"),
+        ),
+        (
+            "animation-range: normal 50%",
+            "animation-range",
+            Some("normal 50%"),
+        ),
+        (
+            "animation-range-start: cover 0%",
+            "animation-range-start",
+            Some("cover"),
+        ),
+        (
+            "animation-range-start: cover 100%",
+            "animation-range-start",
+            Some("cover 100%"),
+        ),
+        (
+            "animation-range-start: 5% cover",
+            "animation-range-start",
+            Some("normal"),
+        ),
+        (
+            "animation-range: entry; animation: a 1s",
+            "animation-range",
+            Some("normal"),
+        ),
+        ("animation: a 1s; animation-range: entry", "animation", None),
+        (
+            "text-decoration-inset: -.5em",
+            "text-decoration-inset",
+            Some("-8px"),
+        ),
+        (
+            "text-decoration-inset: 0 20%",
+            "text-decoration-inset",
+            Some("0px 20%"),
+        ),
+        (
+            "text-decoration-inset: auto 1px",
+            "text-decoration-inset",
+            Some("0px"),
+        ),
+        ("", "baseline-shift", Some("0px")),
+        ("baseline-shift: super", "vertical-align", Some("super")),
+        ("baseline-shift: middle", "vertical-align", Some("baseline")),
+        ("vertical-align: 2px", "baseline-shift", Some("2px")),
+        ("vertical-align: middle", "baseline-shift", Some("0px")),
+        (
+            "vertical-align: 2px; baseline-shift: 3px",
+            "vertical-align",
+            Some("3px"),
+        ),
+        (
+            "baseline-shift: 3px; vertical-align: 2px",
+            "vertical-align",
+            Some("2px"),
+        ),
+        (
+            "baseline-shift: 3px !important; vertical-align: 2px",
+            "vertical-align",
+            Some("3px"),
+        ),
+        (
+            "vertical-align: middle; baseline-shift: 0",
+            "vertical-align",
+            Some("middle"),
+        ),
+    ] {
+        assert_eq!(
+            property_value(&inline(css), property).as_deref(),
+            want,
+            "{css}"
+        );
+    }
+}
+
+/// A sheet with `@property --p` of this syntax and initial value.
+fn registered(syntax: &str, initial: &str, css: &str) -> Page {
+    sheet(&format!(
+        "@property --p {{ syntax: \"{syntax}\"; inherits: false; initial-value: {initial} }}\
+         #x {{ font-size: 10px; line-height: 20px; color: blue }} {css}"
+    ))
+}
+
+#[test]
+fn values_of_registered_properties_are_computed() {
+    for (syntax, initial, value, want) in [
+        ("<length>", "0", "14em", "140px"),
+        ("<length>", "0", "calc(16px - 7em + 10vh)", "-4px"),
+        ("<length>", "0", "10lh", "200px"),
+        ("<length>", "0", "2.54cm", "96px"),
+        ("<length>", "3px", "50%", "3px"),
+        ("<length>", "3px", "tomato", "3px"),
+        ("<length>", "1in", "unset", "96px"),
+        ("<length>", "3px", "revert", "3px"),
+        (
+            "<length-percentage>",
+            "0",
+            "calc(19em - 2%)",
+            "calc(-2% + 190px)",
+        ),
+        ("<length>#", "0", "4em ,9px", "40px, 9px"),
+        ("<length>+", "0", "10px 3em", "10px 30px"),
+        (
+            "<transform-function>",
+            "scale(1)",
+            "translateX(10em)",
+            "translateX(100px)",
+        ),
+        ("<integer>+", "0", "15 calc(2.4) calc(2.6)", "15 2 3"),
+        ("<number>", "0", "calc(24 / 10)", "2.4"),
+        ("<color>", "red", "#badbee33", "rgba(186, 219, 238, 0.2)"),
+        ("<color>", "red", "light-dark(lime, red)", "rgb(0, 255, 0)"),
+        ("*", "a", "tomato", "tomato"),
+        ("tomato | plum | <color>", "plum", "plum", "plum"),
+        ("<angle>", "0deg", "400grad", "360deg"),
+        ("<time>", "0s", "calc(1000ms + 1s)", "2s"),
+        ("<resolution>", "1x", "calc(1dppx + 96dpi)", "2dppx"),
+        ("<string>", "''", "'\"a\" b'", "\"\\\"a\\\" b\""),
+        ("<url>", "url(a)", "url(b)", "url(\"b\")"),
+    ] {
+        let css = format!("#x {{ --p: {value}; --q: var(--p) }}");
+        let s = registered(syntax, initial, &css).style("x");
+        assert_eq!(s.custom_property("--p"), Some(want), "{syntax}: {value}");
+        assert_eq!(s.custom_property("--q"), Some(want), "{syntax}: {value}");
+    }
+    let page = registered("<length>", "10vw", "#x { --p: 1px }");
+    assert_eq!(page.style("x").custom_property("--p"), Some("1px"));
+    assert_eq!(page.style("y").custom_property("--p"), Some("100px"));
+    // Units of the line need the line height, which has units of the font.
+    let s =
+        sheet("#x { font-size: 10px; line-height: 3em; width: 2lh; font-weight: calc(1em / 1px) }");
+    assert_eq!(s.style("x").layout.width, Size::Length(PX(60.0)));
+}
+
+#[test]
+fn what_does_not_register() {
+    let is = |rule: &str, want: Option<&str>| {
+        let s = sheet(rule).style("x");
+        assert_eq!(s.custom_property("--p"), want, "{rule}");
+    };
+    is(
+        "@property --p { initial-value: green; inherits: false }",
+        Some("green"),
+    );
+    is(
+        "@property --p { syntax: '<color>'; initial-value: green }",
+        Some("rgb(0, 128, 0)"),
+    );
+    is(
+        "@property --p { syntax: '<gandalf>'; initial-value: grey }",
+        Some("grey"),
+    );
+    is(
+        "@property --p { syntax: 'gandalf'; initial-value: grey }",
+        None,
+    );
+    is(
+        "@property --p { syntax: '<length>'; initial-value: 10em }",
+        None,
+    );
+    is(
+        "@property --p { syntax: '<length>'; initial-value: 1px; initial-value: red }",
+        None,
+    );
+    is("@property --p <length>: 1in;", Some("96px"));
+    is("@property --p type(<length> | auto): auto;", Some("auto"));
+    is("@property --p : one, two;", Some("one, two"));
+    is("@property --p <length> | auto: auto;", None);
+    is("@property --p <number>; #x { --p: red }", None);
+    is("@property --p <length>: 1px {}", None);
+}
+
+#[test]
+fn registered_properties_in_cycles() {
+    let get = |css: &str, names: &[&str]| -> Vec<String> {
+        let s = registered("<length>", "3px", css).style("x");
+        let one = |n: &&str| match property_value(&s, n) {
+            Some(v) => v,
+            None => s.custom_property(n).unwrap_or("none").into(),
+        };
+        names.iter().map(one).collect()
+    };
+    assert_eq!(
+        get(
+            "#x { --p: 3em; --y: var(--p); font-size: var(--y); --zx: var(--p, 5px); --zy: var(--y, 5px) }",
+            &["--p", "--zx", "--zy", "font-size"],
+        ),
+        ["3px", "3px", "5px", "16px"]
+    );
+    assert_eq!(
+        get("#x { --p: 3em; font-size: var(--p, 42px) }", &["font-size"]),
+        ["16px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 3em; font-size: var(--no, var(--p)) }",
+            &["font-size"]
+        ),
+        ["16px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 2rem; font-size: var(--p) }",
+            &["font-size", "--p"]
+        ),
+        ["32px", "32px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 2px; font-size: var(--p) }",
+            &["font-size", "--p"]
+        ),
+        ["2px", "2px"]
+    );
+    assert_eq!(
+        get("#x { --p: 2em; line-height: var(--p) }", &["line-height"]),
+        ["20px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 2lh; line-height: var(--p, 9px) }",
+            &["line-height", "--p"]
+        ),
+        ["normal", "3px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: var(--a, 10px); --a: var(--p, 20px); left: var(--a, 80px) }",
+            &["--p", "--a", "left"]
+        ),
+        ["3px", "none", "80px"]
+    );
+    let root = sheet(
+        "@property --p { syntax: '<length>'; inherits: true; initial-value: 3px }\
+         html { --p: 2rem; font-size: var(--p) } #x { --p: nolength }",
+    );
+    assert_eq!(root.style("html").text.font_size, 16.0);
+    assert_eq!(root.style("x").custom_property("--p"), Some("3px"));
+    // Long chains take a time in proportion.
+    let mut css = String::from("#x { font-size: var(--c0); --c5000: var(--p); --p: 1em;");
+    (0..5000).for_each(|i| css += &format!("--c{i}: var(--c{});", i + 1));
+    get(&(css + "}"), &["font-size"]);
+}
+
+#[test]
+fn scripts_register_properties() {
+    assert!(Registered::from_script("--p", "<length>", false, None).is_none());
+    assert!(Registered::from_script("--p", "<length>", false, Some("red")).is_none());
+    assert!(Registered::from_script("p", "*", false, None).is_none());
+    assert!(Registered::from_script("--p", "nope nope", false, Some("nope")).is_none());
+    let doc = parse_html(
+        b"<!doctype html><p id=x style='--p: 2em'><b>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(1000.0, 500.0);
+    let mut cache = SheetCache::default();
+    let mut map = StyleMap::default();
+    let get = |map: &StyleMap, tag: &str| {
+        let n = doc
+            .descendants(doc.root())
+            .find(|&n| doc.tag_name(n) == Some(tag));
+        map.get(n.unwrap())
+            .unwrap()
+            .custom_property("--p")
+            .map(String::from)
+    };
+    let mut sheets = cache.collect(&doc, &cx, None);
+    map.restyle(&doc, &cx, &sheets, &[]);
+    assert_eq!(get(&map, "b").as_deref(), Some("2em"));
+    let p = Registered::from_script("--p", "<length>", false, Some(" 1in ")).unwrap();
+    assert_eq!(p.name(), "--p");
+    sheets.register(Rc::new([p]));
+    map.restyle(&doc, &cx, &sheets, &[]);
+    assert_eq!(get(&map, "p").as_deref(), Some("32px"));
+    assert_eq!(get(&map, "b").as_deref(), Some("96px"));
+}
+
+#[test]
+fn positions_as_scripts_see_them() {
+    for (property, value, said, computed) in [
+        ("align-self", "flex-start", "flex-start", "flow-start"),
+        (
+            "justify-content",
+            "unsafe flex-end",
+            "unsafe flex-end",
+            "unsafe flow-end",
+        ),
+        (
+            "place-self",
+            "normal flex-start",
+            "normal flex-start",
+            "normal flow-start",
+        ),
+        (
+            "place-items",
+            "safe flex-end safe flex-end",
+            "safe flex-end",
+            "safe flow-end",
+        ),
+        (
+            "place-items",
+            "safe center unsafe center",
+            "safe center unsafe center",
+            "safe center unsafe center",
+        ),
+        (
+            "place-self",
+            "last baseline last baseline",
+            "last baseline",
+            "last baseline",
+        ),
+        ("order", "999999999", "999999999", "999999999"),
+        ("order", "-2147483647", "-2147483647", "-2147483647"),
+    ] {
+        let DeclarationCheck::Valid(text) = check_declaration(property, value) else {
+            panic!("{property}: {value}");
+        };
+        assert_eq!(text, said, "{property}: {value}");
+        let s = inline(&format!("{property}: {value}"));
+        assert_eq!(
+            property_value(&s, property).as_deref(),
+            Some(computed),
+            "{value}"
+        );
+    }
+    // What boxes do that nobody aligns can be guarded, for what it is worth.
+    for value in ["safe normal unsafe normal", "normal safe normal"] {
+        let check = check_declaration("place-items", value);
+        assert!(
+            matches!(check, DeclarationCheck::Valid(t) if t == value),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn cycles_within_cycles() {
+    // The order in which they are looked at is another one each time.
+    for _ in 0..20 {
+        let s = inline(
+            "--x: var(--a, valid); --a: var(--b, no); --b: var(--c, no); --c: var(--d, no) \
+             var(--a, no); --d: var(--b, no) var(--y); --y: valid; --s: var(--s, no)",
+        );
+        let get = |n| s.custom_property(n).map(|v| v.to_string());
+        for n in ["--a", "--b", "--c", "--d", "--s"] {
+            assert_eq!(get(n), None, "{n}");
+        }
+        assert_eq!(get("--x").as_deref(), Some("valid"));
+        assert_eq!(get("--y").as_deref(), Some("valid"));
+    }
+}
+
+#[test]
+fn values_of_attributes() {
+    let long = "x".repeat(20);
+    for (value, a, want) in [
+        ("attr(data-a)", "abc", Some("\"abc\"")),
+        ("attr(DATA-A raw-string)", "var(--n)", Some("\"var(--n)\"")),
+        ("attr(data-a)", "attr(", Some("\"attr(\"")),
+        ("attr(data-a,)", "a\\", Some("\"a\\\\\"")),
+        ("attr(|data-a)", "abc", Some("\"abc\"")),
+        ("attr(ns|data-a, no)", "abc", Some("no")),
+        ("attr(data-x)", "", Some("\"\"")),
+        ("attr(data-x raw-string)", "", None),
+        ("attr(data-x, b, c)", "", Some("b, c")),
+        ("attr(data-x, {b, c})", "", Some("b, c")),
+        ("attr(data-a px) 11px", "10", Some("10px 11px")),
+        ("attr(data-a px)11px", "10", Some("10px/**/11px")),
+        ("attr(data-a %)", " 10 ", Some("10%")),
+        ("attr(data-a px)", "10px", None),
+        ("attr(data-a px)", "calc(1 + 1)", None),
+        ("attr(data-a px)", "/**/3", None),
+        ("attr(data-a xx, 3px)", "10", Some("3px")),
+        ("attr(data-a string)", "10", None),
+        ("attr(data-a number)", "1e2", Some("1e2")),
+        ("attr(data-a type(<length>))", "3EM", Some("3em")),
+        ("attr(data-a type(<length>), 1px)", "3", Some("1px")),
+        ("attr(data-a type(<length>))", "var(--l, 1px)", Some("7px")),
+        ("attr(data-a type(<number> | auto))", "auto", Some("auto")),
+        ("attr(data-a type(<number> +))", "1", None),
+        ("attr(data-a type(<custom-ident>))", "initial", None),
+        ("attr(data-a type(<number>) &, 30)", "1", Some("30")),
+        ("attr(data-a type(*))", "attr(data-b number) 1", Some("5 1")),
+        ("attr(data-a type(*))", "initial", None),
+        ("attr(data-a type(*), ok)", "\"abc", Some("ok")),
+        ("attr(data-a type(*), ok)", "abc /*", Some("ok")),
+        ("attr(data-a type(*), ok)", "abc \\", Some("ok")),
+        ("attr(data-a type(*), ok)", "a; b", Some("ok")),
+        ("attr(data-a type(*), ok)", "a ! b", Some("ok")),
+        ("attr(data-a type(*), ok)", "a)", Some("ok")),
+        ("attr(data-a type(<url>), ok)", "url(x)", Some("ok")),
+        ("attr(data-a type(<image>), ok)", "url(x)", Some("ok")),
+        ("attr(var(--what))", "4", Some("4")),
+        ("attr(var(--none), ok)", "4", Some("ok")),
+        (
+            "var(attr(data-a type(*)))",
+            "--type",
+            Some("type(<number>)"),
+        ),
+        ("var(attr(data-a), ok)", "--type", Some("ok")),
+        ("var({ var(--name) })", "", Some("type(<number>)")),
+        ("var(--none var(--name), ok)", "", Some("ok")),
+        ("var(var(--none), ok)", "", Some("ok")),
+        ("var(--, ok)", "", Some("ok")),
+        ("attr(var(--two))", "4", None),
+        ("attr(data-a var(--type))", "4", Some("4")),
+        // It leads back to itself, over others or not.
+        (
+            "attr(data-a type(*), 1px)",
+            "attr(data-a type(*), 2px)",
+            Some("1px"),
+        ),
+        ("attr(data-a type(*), 1px)", "attr(data-a)", Some("1px")),
+        (
+            "attr(data-a type(*), 1px)",
+            "attr(data-c type(*), 2px)",
+            Some("1px"),
+        ),
+        ("attr(data-a type(*), 1px)", "var(--p)", None),
+        ("attr(data-a type(*), var(--p))", "3", Some("3")),
+        (
+            "attr(data-a type(*), ok)",
+            "attr(data-a type(*)",
+            Some("ok"),
+        ),
+        ("attr(data-a type(*))", &long, Some(&long)),
+        // What only the engine may write.
+        (
+            "attr(data-a)",
+            "a\u{fdd0}b\u{fdd2}",
+            Some("\"a\u{fffd}b\u{fffd}\""),
+        ),
+    ] {
+        let html = format!(
+            "<!doctype html><style>
+             @property --l {{ syntax: '<length>'; inherits: false; initial-value: 7px }}
+             #x {{ --what: data-a type(<number>); --two: data-a type(<number>), 10;
+                  --type: type(<number>); --name: --type; --p: {value} }}</style>
+             <p id=x data-a='{a}' data-b=5 data-c='attr(data-a type(*), 3px)'>x"
+        );
+        let page = Page::new(&html);
+        let has = page.style("x");
+        assert_eq!(has.custom_property("--p"), want, "{value} with {a:?}");
+    }
+}
+
+#[test]
+fn attributes_in_other_values() {
+    let page = Page::new(
+        "<!doctype html><style>
+         p { width: attr(data-w px, 5px); color: attr(data-c type(<color>), blue) }
+         p::before { content: attr(data-t, 'none'); width: calc(attr(data-w px) * 2) }
+         i::before { content: attr(title) }
+         #e { font-size: 20px; --f: 2em; height: attr(data-h type(*)) }
+         @keyframes k { from, to { width: attr(data-w px) } }
+         </style>
+         <p id=a data-w=10 data-c=red data-t=x></p><p id=b data-w=10 data-c=red data-t=x></p>
+         <p id=c data-w=11></p><p id=d></p>
+         <p id=e data-h='var(--f)'></p>
+         <p id=f style='width: attr(data-w em)' data-w=2></p>
+         <p id=g style='width: attr(data-w em)' data-w=3></p>
+         <p id=k style='width: attr(data-w type(<length>)' data-w=9px></p>
+         <i id=h title=x></i><i id=j title=y></i>",
+    );
+    let width = |n: &str| page.style(n).layout.width.clone();
+    let px = |v: f32| Size::Length(LengthPercentage::Px(v));
+    assert_eq!(width("a"), px(10.0));
+    assert_eq!(width("c"), px(11.0));
+    assert_eq!(width("d"), px(5.0));
+    assert_eq!(width("f"), px(32.0));
+    assert_eq!(width("g"), px(48.0));
+    assert_eq!(width("k"), px(9.0));
+    assert_eq!(page.style("e").layout.height, px(40.0));
+    assert_eq!(page.style("a").text.color, color("red"));
+    assert_eq!(page.style("d").text.color, color("blue"));
+    // The same attributes give one style, and so does a plain `attr(name)`.
+    assert!(Rc::ptr_eq(&page.style("a"), &page.style("b")));
+    let before = |n: &str| page.map.before(page.node(n)).cloned().unwrap();
+    assert_eq!(before("a").layout.width, px(20.0));
+    assert!(Rc::ptr_eq(&before("h"), &before("j")));
+}
+
+#[test]
+fn attributes_do_not_get_into_urls() {
+    let url = "https://a.test/s.png";
+    for (value, a, fine) in [
+        ("url(x.png)", "", true),
+        ("image-set(attr(data-a))", url, false),
+        ("image-set(var(--s))", url, false),
+        ("image-set(var(--typed))", url, false),
+        ("var(attr(data-a type(*)))", "--image", false),
+        ("var(attr(data-a), url(x.png))", "--image", false),
+        ("var(--url)", "--image", false),
+        ("var(--any)", "url(x.png)", false),
+        ("attr(data-a type(*))", "url(x.png)", false),
+        ("attr(data-a type(*))", "url(\"x.png\")", false),
+        ("image-set(url(x.png) attr(data-a x))", "1", false),
+        (
+            "image-set(url(x.png) calc(attr(data-a number) * 1x))",
+            "1",
+            false,
+        ),
+        (
+            "image-set(linear-gradient(attr(data-a type(<color>)), red) 1x)",
+            "red",
+            true,
+        ),
+        (
+            "url(x.png), linear-gradient(attr(data-a type(<color>)), red)",
+            "red",
+            true,
+        ),
+        (
+            "if(style(--any: 3): url(x.png); else: url(y.png))",
+            "3",
+            false,
+        ),
+        (
+            "if(style(--any: 4): url(x.png); else: url(y.png))",
+            "3",
+            false,
+        ),
+        ("if(style(--n > 2): url(x.png))", "3", false),
+        (
+            "if(style(--what: attr(data-a type(*))): url(x.png); else: url(y.png))",
+            "3",
+            false,
+        ),
+        (
+            "if(style(--what): url(x.png); style(--any: 3): url(y.png))",
+            "3",
+            true,
+        ),
+    ] {
+        let page = Page::new(&format!(
+            "<!doctype html><style>
+             @property --typed {{ syntax: '<string>'; inherits: true; initial-value: 'x' }}
+             @property --n {{ syntax: '<number>'; inherits: true; initial-value: 0 }}
+             @property --url {{ syntax: '<url> | none'; inherits: false; initial-value: none }}
+             div {{ --s: attr(data-a); --typed: attr(data-a); --any: attr(data-a type(*));
+                   --n: attr(data-a number); --what: 3; --image: url(x.png) }}
+             #x {{ --url: var(attr(data-a type(*))) }}
+             p {{ background-image: {value} }}</style>
+             <div data-a='{a}'><p id=x data-a='{a}'>x"
+        ));
+        let has = !page.style("x").visual.background_image.is_empty();
+        assert_eq!(has, fine, "{value}");
+    }
+}
+
+#[test]
+fn attributes_with_too_much_to_do() {
+    // Each asks twice for the next one, which would never end.
+    let mut attrs = String::new();
+    for i in 0..60 {
+        let n = i + 1;
+        attrs += &format!(" data-a{i}='attr(data-a{n} type(*)) attr(data-a{n} type(*))'");
+    }
+    let page = Page::new(&format!(
+        "<!doctype html><style>p {{ --p: attr(data-a0 type(*), no) }}</style>
+         <p id=x{attrs} data-a60=''>x"
+    ));
+    assert!(page.style("x").custom_property("--p").is_some());
+    let deep = "(".repeat(5000);
+    for a in [deep.clone(), format!("var(--x, {deep}"), "{[".repeat(3000)] {
+        let page = Page::new(&format!(
+            "<!doctype html><style>p {{ width: attr(data-a type(*), 3px);
+             background: attr(data-a type(*)) }}</style><p id=x data-a='{a}'>x"
+        ));
+        page.style("x");
+    }
+}
+
+#[test]
+fn values_with_conditions() {
+    let html = |value: &str, x: &str| {
+        format!(
+            "<style>
+             @property --n {{ syntax: '<number>'; inherits: true; initial-value: 3 }}
+             @property --l {{ syntax: '<length>'; inherits: false; initial-value: 3px }}
+             #o {{ --i: outer; font-size: 20px }}
+             #x {{ --i: inner; {x}; --p: {value} }}</style><div id=o><p id=x>x"
+        )
+    };
+    for (x, value, want) in [
+        ("--x: 3", "if(style(--x: 3): yes)", Some("yes")),
+        (
+            "--x: 3",
+            "if( style( --x : 3 ) : yes ; else : no)",
+            Some("yes"),
+        ),
+        ("--x: 3", "if(style(--x: 4): yes; else: no;)", Some("no")),
+        ("--x: 3", "if(style(--x: 4): yes)", None),
+        ("--x: 3", "if(style(--x: 3): )", Some("")),
+        (
+            "--x: 3",
+            "if(style(--y): a; style(--x): b; else: c)",
+            Some("b"),
+        ),
+        ("--x: 3", "if(style(--x): {a; b} ; else: c)", Some("a; b")),
+        (
+            "--x: 3",
+            "a if(style(--x):b)if(style(--x):c)",
+            Some("a b/**/c"),
+        ),
+        ("--x: 3", "if(not style(--x: 3): a; else: b)", Some("b")),
+        (
+            "--x: 3",
+            "if(style(--x: 0) or (style(--x)): a; else: b)",
+            Some("a"),
+        ),
+        ("--x: 3", "if(style(--x: initial): a; else: b)", Some("b")),
+        ("--y: 1", "if(style(--x: initial): a; else: b)", Some("a")),
+        ("--x: 3", "if(style(--i: inherit): a; else: b)", Some("b")),
+        (
+            "--i: outer",
+            "if(style(--i: inherit): a; else: b)",
+            Some("a"),
+        ),
+        (
+            "--n: 3",
+            "if(style(--n: calc(1 + 2)): a; else: b)",
+            Some("a"),
+        ),
+        ("--l: 2em", "if(style(--l: 40px): a; else: b)", Some("a")),
+        ("--l: 2em", "if(style(--l >= 40px): a; else: b)", Some("a")),
+        ("--x: 2em", "if(style(--x < 41px): a; else: b)", Some("a")),
+        (
+            "--x: var(--y); --y: 3",
+            "if(style(--x: 3): a; else: b)",
+            Some("a"),
+        ),
+        (
+            "--x: 3; --y: 3",
+            "if(style(--x: var(--y)): a; else: b)",
+            Some("a"),
+        ),
+        ("--y: 3", "if(media(width >= 500px): a; else: b)", Some("a")),
+        ("--y: 3", "if(media(print): a; else: b)", Some("b")),
+        (
+            "--y: 3",
+            "if(media((width < 500px) or (height > 1px)): a; else: b)",
+            Some("a"),
+        ),
+        ("--y: 3", "if(supports(color: red): a; else: b)", Some("a")),
+        (
+            "--y: 3",
+            "if(supports(not (color: rot)): a; else: b)",
+            Some("a"),
+        ),
+        (
+            "--y: 3",
+            "if(unknown(a) or supports(color: rot): a; else: b)",
+            Some("b"),
+        ),
+        ("--y: 3", "if(not unknown(a): a; else: b)", Some("b")),
+        // Not looked at, so no cycle.
+        ("--x: 3", "if(style(--x: 3): a; else: var(--p))", Some("a")),
+        ("--x: 3", "if(style(--x: 4): a; else: var(--p))", None),
+        ("--x: 3", "if(style(--p): a; else: b)", None),
+        ("--x: var(--p)", "if(style(--x): a; else: b)", None),
+        // Not written as it should be.
+        ("--x: 3", "if()", None),
+        ("--x: 3", "if(style(--x))", None),
+        ("--x: 3", "if(style(--x) a; else: b)", None),
+        ("--x: 3", "if(style(--x): a; else: b!)", None),
+    ] {
+        let p = Page::new(&html(value, x));
+        assert_eq!(p.style("x").custom_property("--p"), want, "{x} | {value}");
+    }
+    // In other properties, and in what decides about units.
+    let p = sheet(
+        "#x { --a: 1; color: if(style(--a: 1): red; else: blue);
+         --s: if(style(1em > 1px): 30px; else: 10px); font-size: var(--s);
+         margin: if(style(--a: 2): 1px; else: 2px 3px) }",
+    );
+    let s = p.style("x");
+    assert_eq!(s.text.color, RED);
+    assert_eq!(s.layout.margin_left, px(3.0));
+    assert_eq!(s.text.font_size, 16.0, "a cycle");
+    assert!(supports_condition("color: if(else: red)"));
+    assert!(!supports_condition("color: if(red)"));
+    // Deep and long ones end.
+    let deep = format!("{}x{}", "if(else:".repeat(5000), ")".repeat(5000));
+    let s = inline(&format!(
+        "--a: {deep}; --b: {}",
+        "if(style(--c):x;else:y)".repeat(5000)
+    ));
+    assert_eq!(s.custom_property("--a"), None);
+    assert!(s.custom_property("--b").is_some());
+}
+
+#[test]
+fn deep_values_that_refer_to_deep_values() {
+    // One limit for the nesting in a text and one for the texts are not enough.
+    for (open, close) in [
+        ("(", ")"),
+        ("var(--none, ", ")"),
+        ("if(else: ", ")"),
+        ("if(style(--none: ", "): a; else: b)"),
+        ("if(style((", ")): a; else: b)"),
+        (
+            "if(style((((((((((((((((--none: ",
+            ")))))))))))))))): a; else: b)",
+        ),
+    ] {
+        let mut decls = String::from("--v0: x;");
+        for i in 1..99 {
+            let (open, close) = (open.repeat(45), close.repeat(45));
+            decls += &format!("--v{i}: {open}var(--v{}){close};", i - 1);
+        }
+        let s = inline(&decls);
+        assert_eq!(s.custom_property("--v0"), Some("x"));
+    }
+}
+
+#[test]
+fn keywords_that_are_left_after_replacing() {
+    let p = sheet(
+        "#x { --a: 1; --b: 2; --none: } #y { --a: var(--none) initial; --b: var(--none) inherit;
+         --c: var(--none) unset; --d: x var(--none) initial }",
+    );
+    let s = p.style("y");
+    let get = |n| s.custom_property(n);
+    assert_eq!(
+        (get("--a"), get("--b"), get("--c")),
+        (None, Some("2"), None)
+    );
+    assert!(get("--d").is_some());
+}
+
+#[test]
+fn sizes_made_of_others() {
+    if !CALC_SIZE {
+        return;
+    }
+    for (property, value, want) in [
+        ("width", "calc-size(auto, size)", "calc-size(auto, size)"),
+        (
+            "max-width",
+            "calc-size(max-content, size / 2)",
+            "calc-size(max-content, 0.5 * size)",
+        ),
+        (
+            "max-height",
+            "calc-size(fit-content, 30px + size / 2)",
+            "calc-size(fit-content, 30px + (0.5 * size))",
+        ),
+        (
+            "width",
+            "calc-size(any, 50px + 30%)",
+            "calc-size(any, 30% + 50px)",
+        ),
+        (
+            "width",
+            "calc-size(10px, sign(size) * size)",
+            "calc-size(10px, sign(size) * size)",
+        ),
+        (
+            "width",
+            "calc-size(calc-size(2in, 30px), 25em)",
+            "calc-size(calc-size(192px, 30px), 25em)",
+        ),
+        (
+            "flex-basis",
+            "calc-size(content, size)",
+            "calc-size(content, size)",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Valid(want.into()),
+            "{property}: {value}"
+        );
+    }
+    let deep = format!("{}any{}", "calc-size(".repeat(3000), ", 1px)".repeat(3000));
+    for (property, value) in [
+        ("max-height", "calc-size(auto, size)"),
+        ("width", "calc-size(none, size)"),
+        ("width", "calc-size(content, size)"),
+        ("width", "calc-size(any, size)"),
+        ("width", "calc-size(any, fit-content)"),
+        ("width", "size"),
+        ("width", "calc(50px * sign(size))"),
+        ("width", "calc-size(any, calc-size(any, 10px))"),
+        ("width", "calc(calc-size(auto, size))"),
+        ("width", "min(calc-size(auto, 0px), 1px)"),
+        ("width", "calc-size(30px)"),
+        ("width", "calc-size(0, 0px)"),
+        ("width", "calc-size(0px, 0)"),
+        ("width", "calc-size(auto, size * size)"),
+        ("margin-left", "calc-size(any, 1px)"),
+        ("width", &deep),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Invalid,
+            "{property}: {}",
+            &value[..value.len().min(60)]
+        );
+    }
+    // For a size of 100px and percentages of 200px.
+    let size = |v: &str| {
+        let s = inline(&format!("font-size: 20px; width: {v}"))
+            .layout
+            .width
+            .clone();
+        let c = s.calc_size().unwrap().clone();
+        (c.basis().clone(), c.resolve(100.0, 200.0))
+    };
+    let auto = SizeBasis::Size(Size::Auto);
+    assert_eq!(
+        size("calc-size(auto, size * 2 + 10%)"),
+        (auto.clone(), 220.0)
+    );
+    assert_eq!(size("calc-size(auto, 10px - size)"), (auto.clone(), 0.0));
+    assert_eq!(
+        size("calc-size(auto, min(size, 2em))"),
+        (auto.clone(), 40.0)
+    );
+    assert_eq!(
+        size("calc-size(auto, round(up, size, 70px))"),
+        (auto.clone(), 140.0)
+    );
+    assert_eq!(
+        size("calc-size(calc-size(auto, size + 1px), size * 2)"),
+        (auto, 202.0)
+    );
+    assert_eq!(size("calc-size(any, 1em + 5px)"), (SizeBasis::Any, 25.0));
+    assert_eq!(size("calc-size(50%, size / 4)").1, 25.0);
+    let s = inline("height: calc-size(calc-size(50%, size + 5px), size * 2 + 10%)");
+    let c = s.layout.height.calc_size().unwrap().clone();
+    assert_eq!(
+        (c.resolve(30.0, 100.0), c.resolve_open(30.0)),
+        (120.0, 70.0)
+    );
+    let mut large = "auto".to_owned();
+    for _ in 0..30 {
+        large = format!("calc-size({large}, size * 1e30 + size * size / 1px)");
+    }
+    assert!(size(&large).1.is_finite());
+    let large = large.replace(" + size * size / 1px", "");
+    assert!(size(&large).1.is_finite());
+    let large = large.replace("1e30", "infinity");
+    assert!(size(&large).1.is_finite());
+    // What scripts see is a value that means the same.
+    for v in [
+        "calc-size(auto, size)",
+        "calc-size(min-content, 10% - size * 2 + 1em)",
+        "calc-size(calc-size(50%, size / 4), min(size, 2em) + round(up, size, 7px) * 2)",
+        "calc-size(any, 0px)",
+        "calc-size(calc(10px + 5%), -1 * (size + 3px))",
+    ] {
+        let style = inline(&format!("width: {v}"));
+        let text = property_value(&style, "width").unwrap();
+        let again = inline(&format!("width: {text}"));
+        assert_eq!(again.layout.width, style.layout.width, "{v}: {text}");
+        assert!(again.layout.width.calc_size().is_some(), "{v}: {text}");
+    }
+    // Zoomed, it is as much larger as the size that goes into it.
+    let page = sheet("#x { zoom: 2; width: calc-size(auto, round(up, size, 70px) + 1px) }");
+    let map = page.map.zoomed(&page.doc).unwrap();
+    let x = page.doc.descendants(page.doc.root());
+    let x = { x }.find(|n| page.doc.attr_by_name(*n, "id") == Some("x"));
+    let width = map.get(x.unwrap()).unwrap().layout.width.clone();
+    let s = width.calc_size().unwrap().resolve(200.0, 0.0);
+    assert_eq!(s, 282.0);
+}
+
+/// As long as the layout does not know it, nobody else does.
+#[test]
+fn sizes_made_of_others_are_known_all_or_nothing() {
+    let page = sheet(
+        "#x { width: 10px; width: calc-size(auto, size); interpolate-size: allow-keywords }
+         #y { --a: calc-size(auto, size); height: 10px; height: var(--a) }
+         @supports (interpolate-size: allow-keywords) { #x { left: 1px } }
+         @supports (width: calc-size(auto, size)) { #x { right: 1px } }",
+    );
+    let (x, y) = (page.style("x"), page.style("y"));
+    let get = |p| property_value(&x, p).unwrap();
+    assert_eq!(get("width") != "10px", CALC_SIZE);
+    assert_eq!(x.layout.width.calc_size().is_some(), CALC_SIZE);
+    assert_eq!(y.layout.height.calc_size().is_some(), CALC_SIZE);
+    assert_eq!(get("left") == "1px", CALC_SIZE);
+    assert_eq!(get("right") == "1px", CALC_SIZE);
+    assert_eq!(
+        supports_property("interpolate-size", "allow-keywords"),
+        CALC_SIZE
+    );
+    let check = check_declaration("interpolate-size", "allow-keywords");
+    assert_eq!(matches!(check, DeclarationCheck::Valid(_)), CALC_SIZE);
 }

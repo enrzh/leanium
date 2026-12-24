@@ -10,7 +10,7 @@ use crate::easing::Easing;
 use crate::more::{self as x, *};
 use crate::motion::{
     self as m, AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite,
-    Time, TransitionBehavior, TransitionProperty,
+    RangeEdge, Time, TransitionBehavior, TransitionProperty,
 };
 use crate::parse::{self as p, Cx, Res};
 use crate::space::{matrix, matrix_text, Matrix4, Transforms};
@@ -765,6 +765,8 @@ longhands! {
         "offset-rotate" offset_rotate: OffsetRotate = OffsetRotate { auto: true, angle: 0.0 }, OffsetRotate, x::offset_rotate;
         /// The point of the box that is on the path; `None` is `transform-origin`.
         "offset-anchor" offset_anchor: Option<Position2D> = None, OffsetAnchor, x::auto_position;
+        /// How much shorter the lines at the text are than the text.
+        "text-decoration-inset" text_decoration_inset: DecorationInset = DecorationInset::By(LengthPercentage::ZERO, LengthPercentage::ZERO), TextDecorationInset, x::decoration_inset;
         /// Where rays start.
         "offset-position" offset_position: OffsetPosition = OffsetPosition::Normal, OffsetPosition, x::offset_position;
         /// Lines of SVGs that keep their width.
@@ -849,6 +851,11 @@ longhands! {
         "animation-fill-mode" animation_fill_mode: List<AnimationFill> = List::EMPTY, AnimationFillMode, m::fills;
         /// Initially `replace`.
         "animation-composition" animation_composition: List<Composite> = List::EMPTY, AnimationComposition, m::composites;
+        /// Initially `normal`. Only for timelines that are not the clock,
+        /// which there are none of yet.
+        "animation-range-start" animation_range_start: List<RangeEdge> = List::EMPTY, AnimationRangeStart, |i: &mut Parser, c: &Cx| m::range_edges(i, c, 0.0);
+        /// Initially `normal`.
+        "animation-range-end" animation_range_end: List<RangeEdge> = List::EMPTY, AnimationRangeEnd, |i: &mut Parser, c: &Cx| m::range_edges(i, c, 1.0);
         /// Empty is `all`.
         "transition-property" transition_property: List<TransitionProperty> = List::EMPTY, TransitionProperty, m::transition_property;
         /// Initially 0.
@@ -863,6 +870,7 @@ longhands! {
 
     @ parts {
         "background-position-x" BackgroundPositionX: List<LengthPercentage> = |s: &_| axis(s, |p| &p.x), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.x), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_x);
+        "baseline-shift" BaselineShift: VerticalAlign = |s: &ComputedStyle| s.layout.vertical_align.shift(), |s: &mut ComputedStyle, v: &VerticalAlign| set_shift(s, v), p::baseline_shift;
         "background-position-y" BackgroundPositionY: List<LengthPercentage> = |s: &_| axis(s, |p| &p.y), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.y), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_y);
     }
 }
@@ -984,12 +992,22 @@ fn set_axis(
     }
 }
 
+/// `vertical-align` has one value for both of its parts: a shift takes the
+/// place of an alignment, and none leaves it.
+fn set_shift(s: &mut ComputedStyle, v: &VerticalAlign) {
+    let is_none = matches!(v, VerticalAlign::Length(l) if *l == LengthPercentage::ZERO);
+    if !is_none || s.layout.vertical_align.is_shift() {
+        s.set(&Value::VerticalAlign(v.clone()));
+    }
+}
+
 impl PropertyId {
     /// The longhand that this one is only a part of.
     pub(crate) fn whole(self) -> Option<PropertyId> {
         use PropertyId as P;
         match self {
             P::BackgroundPositionX | P::BackgroundPositionY => Some(P::BackgroundPosition),
+            P::BaselineShift => Some(P::VerticalAlign),
             _ => None,
         }
     }
@@ -1037,7 +1055,8 @@ impl ComputedStyle {
 
     /// The value of a custom property (`--name`, with the dashes).
     pub fn custom_property(&self, name: &str) -> Option<&str> {
-        self.custom.as_ref()?.get(name).map(|v| &**v)
+        let value = self.custom.as_ref()?.get(name);
+        value.map(|v| crate::attr::plain(v))
     }
 
     /// Whether all custom properties have equal values.

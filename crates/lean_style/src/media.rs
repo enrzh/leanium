@@ -5,13 +5,16 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
+use crate::attr;
 use crate::calc::{self, Kind};
 use crate::containers::{Containers, QuerySize, Questions};
+use crate::declarations::Wide;
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
 use crate::selector::{supports_strictly, Namespaces};
+use crate::typed;
 use crate::values::ContainerNames;
-use crate::vars::{has_substitution, substitute};
+use crate::vars::{has_substitution, substitute, Values};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Deepest nesting of parentheses in a condition.
@@ -404,19 +407,26 @@ impl StyleQuery {
         };
         if self.custom {
             let get = |name: &str| parent.custom.as_ref().and_then(|c| c.get(name)).cloned();
+            let env = Env::default();
+            let cx = Cx {
+                em: parent.text.font_size,
+                ..Cx::probe(&env, &parent.text)
+            };
+            let side = |text: &str| quantity(&amount(text, &mut { get }, &Cell::new(false))?, &cx);
             let part = Cell::new(0);
             let leaf = |c: &Condition| {
                 let given = answer.get(part.replace(part.get() + 1));
                 if let Condition::Compare(a, op, b) = c {
-                    return compare(quantity(a, parent, &get)?, *op, quantity(b, parent, &get)?);
+                    return compare(side(a)?, *op, side(b)?);
                 }
                 if let Condition::Custom(name, want) = c {
                     let has = get(name);
+                    let has = has.as_deref().map(attr::plain);
                     let want = match want {
                         Some(v) if has_substitution(v) => {
                             // Without a value it is like `initial`.
-                            let v = substitute(v, &mut |n| get(n));
-                            Some(v.map_or_else(|| "initial".into(), Rc::from))
+                            let v = substitute(v, &mut { get });
+                            Some(v.map_or_else(|| "initial".into(), |v| attr::strip(&v).into()))
                         }
                         want => want.clone(),
                     };
@@ -467,17 +477,23 @@ fn dashed(input: &mut Parser, depth: u32, f: &mut dyn FnMut(&str)) {
 /// A side of a comparison: its value, and of what; `None` is a percentage.
 type Quantity = (Option<Kind>, f64);
 
-fn quantity(
-    text: &str,
-    style: &ComputedStyle,
-    get: &dyn Fn(&str) -> Option<Rc<str>>,
-) -> Option<Quantity> {
-    let own = match () {
-        _ if text.starts_with("--") => get(text)?,
-        _ if has_substitution(text) => substitute(text, &mut |n| get(n))?.into(),
-        _ => text.into(),
+/// The text of a side of a comparison, which may be the name of a property.
+/// `marked` becomes true if it comes from an attribute.
+fn amount(text: &str, values: &mut dyn Values, marked: &Cell<bool>) -> Option<Rc<str>> {
+    let new = match () {
+        _ if text.starts_with("--") => values.var(text)?,
+        _ if has_substitution(text) => substitute(text, values)?.into(),
+        _ => return Some(text.into()),
     };
-    let mut input = Parser::new(&own);
+    if !attr::is_marked(&new) {
+        return Some(new);
+    }
+    marked.set(true);
+    Some(attr::strip(attr::plain(&new)).into())
+}
+
+fn quantity(text: &str, cx: &Cx) -> Option<Quantity> {
+    let mut input = Parser::new(text);
     let start = input.state();
     let percentage = match input.next().ok()? {
         Token::Percentage { unit_value, .. } => Some(f64::from(*unit_value)),
@@ -488,16 +504,131 @@ fn quantity(
         Some(v) => (None, v),
         None => {
             input.reset(&start);
-            let env = Env::default();
-            let cx = Cx {
-                em: style.text.font_size,
-                ..Cx::probe(&env, &style.text)
-            };
-            let c = calc::one(&mut input, &cx).ok()?;
+            let c = calc::one(&mut input, cx).ok()?;
             (Some(c.kind), c.plain()?)
         }
     };
     input.is_exhausted().then_some(out)
+}
+
+/// Whether the condition of a branch in `if()` holds. One that is not
+/// understood does not. `marked` becomes true if an attribute decides about it.
+pub(crate) fn holds_for(text: &str, values: &mut dyn Values, marked: &Cell<bool>) -> bool {
+    let mut input = Parser::new(text);
+    if p::try_word(&mut input, "else") && input.is_exhausted() {
+        return true;
+    }
+    let asked = &*values;
+    let leaf = |i: &mut Parser, function: Option<&str>| {
+        let is = |s: &str| function.is_some_and(|f| f.eq_ignore_ascii_case(s));
+        let known = match () {
+            _ if is("style") => return container_feature(i, function),
+            _ if is("media") => ask_media(i, asked),
+            _ if is("supports") => {
+                let start = i.position();
+                while i.next().is_ok() {}
+                Some(supports_condition(i.slice_from(start).trim()))
+            }
+            _ => None,
+        };
+        while i.next().is_ok() {}
+        known.map_or(Condition::Unknown, Condition::Fixed)
+    };
+    let mut input = Parser::new(text);
+    let Ok(c) = condition(&mut input, 0, &leaf) else {
+        return false;
+    };
+    let values = RefCell::new(values);
+    let leaf = |c: &Condition| {
+        let values = &mut **values.borrow_mut();
+        match c {
+            Condition::Fixed(b) => Some(*b),
+            Condition::Custom(name, want) => Some(is_value(name, want.as_deref(), values, marked)),
+            Condition::Compare(a, op, b) => {
+                let (a, b) = (amount(a, values, marked), amount(b, values, marked));
+                let cx = values.asked()?.cx;
+                compare(quantity(&a?, cx)?, *op, quantity(&b?, cx)?)
+            }
+            _ => None,
+        }
+    };
+    input.is_exhausted() && c.walk(&leaf) == Some(true)
+}
+
+/// What is in `media()`: a feature, a condition or a query.
+fn ask_media(input: &mut Parser, values: &dyn Values) -> Option<bool> {
+    let one = |i: &mut Parser| -> Res<Query> {
+        let c = feature(i, None);
+        match c == Condition::Unknown || !i.is_exhausted() {
+            true => err(),
+            false => Ok(Query {
+                negated: false,
+                media: None,
+                condition: Some(c),
+            }),
+        }
+    };
+    let q = input.try_parse(one).or_else(|_| parse_query(input)).ok()?;
+    let asked = values.asked().filter(|_| input.is_exhausted())?;
+    let of_size = |c: &Condition| matches!(c, Condition::Range(..) | Condition::Landscape(_));
+    if q.condition.as_ref().is_some_and(|c| c.any(&of_size)) {
+        asked.cx.sees_viewport.set(true);
+    }
+    let mut known = true;
+    let holds = asked.styler.is_met(|cx| {
+        let c = q.condition.as_ref();
+        known = c.is_none_or(|c| c.eval(cx).is_some());
+        q.matches(cx)
+    });
+    known.then_some(holds)
+}
+
+/// Whether a custom property is set, or has the value `want`.
+fn is_value(name: &str, want: Option<&str>, values: &mut dyn Values, marked: &Cell<bool>) -> bool {
+    let has = values.var(name);
+    let has = has.as_deref();
+    let note = |text: &str| marked.set(marked.get() || attr::is_marked(text));
+    has.into_iter().for_each(note);
+    let has = has.map(attr::plain);
+    let Some(want) = want else {
+        return has.is_some();
+    };
+    let replaced;
+    let want = match has_substitution(want) {
+        false => want,
+        true => match substitute(want, values) {
+            Some(s) => {
+                note(&s);
+                replaced = attr::strip(&s);
+                replaced.trim()
+            }
+            None => return false,
+        },
+    };
+    let Some(asked) = values.asked() else {
+        return false;
+    };
+    let registry = &asked.styler.registry;
+    if let Some(w) = Wide::from_keyword(want) {
+        let rule = registry.get(name);
+        let from_parent = match w {
+            Wide::Initial => false,
+            Wide::Inherit => true,
+            Wide::Unset => rule.is_none_or(|r| r.inherits),
+            Wide::Revert | Wide::RevertLayer => return false,
+        };
+        let other = match from_parent {
+            true => asked.inherited.and_then(|c| c.get(name)),
+            false => rule.and_then(|r| r.initial.as_ref()),
+        };
+        other.into_iter().for_each(|v| note(v));
+        return has == other.map(|v| attr::plain(v));
+    }
+    let Some(has) = has else { return false };
+    match registry.typed(name) {
+        Some(rule) => typed::compute(&rule.syntax, want, asked.cx).is_some_and(|v| v == has),
+        None => has.split_whitespace().eq(want.split_whitespace()),
+    }
 }
 
 /// `None` if the two cannot be compared.

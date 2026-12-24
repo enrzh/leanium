@@ -33,6 +33,75 @@ keywords! {
     TransitionBehavior { Normal = "normal", AllowDiscrete = "allow-discrete", }
 }
 
+keywords! {
+    /// A part of the way of an element through a scroller.
+    RangeName {
+        Cover = "cover", Contain = "contain", Entry = "entry", Exit = "exit",
+        EntryCrossing = "entry-crossing", ExitCrossing = "exit-crossing", Scroll = "scroll",
+    }
+}
+
+/// An entry of `animation-range-start` and `animation-range-end`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeEdge {
+    /// `normal`: that of the timeline.
+    Normal,
+    /// At some place of a part of the timeline, or of all of it.
+    At(Option<RangeName>, LengthPercentage),
+}
+
+impl Field for RangeEdge {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        if let RangeEdge::At(name, at) = self {
+            name.hash(h);
+            at.feed(h);
+        }
+    }
+}
+
+/// One edge; `whole` is the place that a name alone stands for.
+fn range_edge(i: &mut Parser, cx: &Cx, whole: f32) -> Res<RangeEdge> {
+    if crate::parse::try_word(i, "normal") {
+        return Ok(RangeEdge::Normal);
+    }
+    let name = i.try_parse(|i| ident(i, RangeName::from_keyword)).ok();
+    let at = i.try_parse(|i| crate::parse::length_percentage(i, cx));
+    match (name, at) {
+        (None, Err(e)) => Err(e),
+        (_, Ok(at)) => Ok(RangeEdge::At(name, at)),
+        (_, Err(_)) => Ok(RangeEdge::At(name, LengthPercentage::Percent(whole))),
+    }
+}
+
+pub(crate) fn range_edges(i: &mut Parser, cx: &Cx, whole: f32) -> Res<List<RangeEdge>> {
+    list(i, |i| range_edge(i, cx, whole))
+}
+
+/// The end that a start alone stands for in the shorthand.
+pub(crate) fn implied_end(start: &RangeEdge) -> RangeEdge {
+    match start {
+        RangeEdge::At(Some(name), _) => RangeEdge::At(Some(*name), LengthPercentage::Percent(1.0)),
+        _ => RangeEdge::Normal,
+    }
+}
+
+/// The `animation-range` shorthand.
+pub(crate) fn animation_range(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let all = list(i, |i| {
+        let start = range_edge(i, cx, 0.0)?;
+        let end = i.try_parse(|i| range_edge(i, cx, 1.0));
+        let end = end.unwrap_or_else(|_| implied_end(&start));
+        Ok((start, end))
+    })?;
+    let one = |of: fn(&(RangeEdge, RangeEdge)) -> &RangeEdge| {
+        all.iter().map(|e| of(e).clone()).collect::<Vec<_>>().into()
+    };
+    out.push(Value::AnimationRangeStart(one(|e| &e.0)));
+    out.push(Value::AnimationRangeEnd(one(|e| &e.1)));
+    Ok(())
+}
+
 /// A time in ms.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Time(pub f64);
@@ -77,7 +146,7 @@ impl TransitionProperty {
                 let mut found = false;
                 property.for_each_longhand(|own| {
                     let own = if logical { flow.physical(own) } else { own };
-                    found |= own == id;
+                    found |= own == id || id.whole() == Some(own);
                 });
                 found
             }
@@ -304,6 +373,8 @@ pub(crate) fn animation(input: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Re
         Value::AnimationFillMode(part!(fill, AnimationFill::None)),
         Value::AnimationPlayState(part!(state, AnimationPlayState::Running)),
         Value::AnimationComposition(List::EMPTY),
+        Value::AnimationRangeStart(List::EMPTY),
+        Value::AnimationRangeEnd(List::EMPTY),
     ]);
     Ok(())
 }

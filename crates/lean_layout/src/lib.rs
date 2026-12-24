@@ -65,6 +65,7 @@ mod scroll;
 #[cfg(test)]
 mod scroll_tests;
 mod shape;
+mod sized;
 mod skip;
 mod slices;
 mod subgrid;

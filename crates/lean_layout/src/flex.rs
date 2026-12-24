@@ -20,6 +20,7 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
+use crate::sized::{is_auto, waits, Waits};
 use crate::subgrid::{
     may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found,
     Ghost, Shared,
@@ -575,7 +576,7 @@ pub fn repeats(list: &[GridTrack]) -> bool {
 /// A size without the keywords for sizes of the content.
 fn plain(s: &Dim) -> Dim {
     match s {
-        Dim::Length(_) if s.within().is_none() => s.clone(),
+        Dim::Length(_) if s.within().is_none() && s.calc_size().is_none() => s.clone(),
         _ => Dim::Auto,
     }
 }
@@ -980,18 +981,41 @@ impl<'a> Engine<'a> {
             &l.max_width,
             &l.max_height,
         ];
-        let outside = match functions
-            .iter()
-            .any(|s| matches!(s, Dim::FitContent) || s.within().is_some())
-            || matches!(r.flex_basis, FlexBasis::Size(_))
+        let outside = match functions.iter().any(|s| {
+            matches!(s, Dim::FitContent) || s.within().is_some() || s.calc_size().is_some()
+        }) || matches!(r.flex_basis, FlexBasis::Size(_))
         {
             true => self.margins(id, w.unwrap_or(0.0)),
             false => [0.0; 4],
         };
         let row = self.lies(b.parent);
         let crosses = self.crosses(id);
+        let known = match &r.flex_basis {
+            FlexBasis::Size(s) if !grid && s.calc_size().is_some() => {
+                let v = self.calculated_basis(id, s, (w, h), outside, &e);
+                Some(
+                    if content_box {
+                        v - if row { e.x() } else { e.y() }
+                    } else {
+                        v
+                    }
+                    .max(0.0),
+                )
+            }
+            _ => None,
+        };
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
+                Dim::Length(_) if s.calc_size().is_some() => {
+                    let max = self.content_sizes(id).1;
+                    let room = w.map_or(max, |w| w - outside[1] - outside[3]);
+                    let across = (grid || !row) && self.fills_line(id, grid);
+                    let avail = match waits(s, w.is_some()) {
+                        Some(Waits::Auto) if !across => max.min(room),
+                        _ => room,
+                    };
+                    self.width_value(id, s, w, avail, &e)?
+                }
                 Dim::MinContent => self.content_sizes(id).0,
                 Dim::MaxContent => self.content_sizes(id).1,
                 Dim::Length(_) => match s.within()?.0 {
@@ -1020,6 +1044,7 @@ impl<'a> Engine<'a> {
             })
         };
         let mut width = |s: &Dim| match s {
+            s if s.calc_size().is_some() => keyword(s).map_or(Dimension::auto(), Dimension::length),
             s if s.within().is_some() => filled(s, w, outside[1] + outside[3], e.x())
                 .or_else(|| keyword(s))
                 .map_or(Dimension::auto(), Dimension::length),
@@ -1032,6 +1057,7 @@ impl<'a> Engine<'a> {
         };
         let size_w = width(&l.width);
         let basis = match &r.flex_basis {
+            _ if known.is_some() => known.map(Dimension::length),
             FlexBasis::Size(_) if row && !grid && crosses => Some(Dimension::content()),
             FlexBasis::Size(s) if row && !grid => Some(match &**s {
                 Dim::Stretch => w.map_or(Dimension::content(), |w| {
@@ -1048,6 +1074,7 @@ impl<'a> Engine<'a> {
             _ => Lpa::auto(),
         };
         let limits = [&l.min_width, &l.max_width].map(|s| match s {
+            s if waits(s, w.is_some()) == Some(Waits::Auto) => Lpa::auto(),
             Dim::Auto | Dim::None | Dim::Stretch => Lpa::auto(),
             s => limit(width(s), s),
         });
@@ -1060,6 +1087,22 @@ impl<'a> Engine<'a> {
             limits[0] = Lpa::length(own.max(inner).max(0.0));
         }
         let height = |s: &Dim| match s {
+            s if s.calc_size().is_some() => {
+                let v = match self.length(s, h) {
+                    Some(v) => Some(v - bars[0] - bars[2]),
+                    None if waits(s, h.is_some()) == Some(Waits::Stretch) => h.map(|v| {
+                        let v = (v - outside[0] - outside[2]).max(e.y());
+                        let v = self.sized(id, s, v, h, &e, 1);
+                        if content_box {
+                            v - e.y()
+                        } else {
+                            v
+                        }
+                    }),
+                    None => None,
+                };
+                v.map(|v| (false, v.max(0.0)))
+            }
             s if s.within().is_some() => {
                 filled(s, h, outside[0] + outside[2], e.y()).map(|v| (false, v))
             }
@@ -1081,6 +1124,7 @@ impl<'a> Engine<'a> {
             None => match &l.height {
                 Dim::Stretch => Dimension::stretch(),
                 Dim::MinContent | Dim::MaxContent | Dim::FitContent => Dimension::max_content(),
+                s if s.calc_size().is_some() => Dimension::max_content(),
                 _ => Dimension::auto(),
             },
         };
@@ -1229,6 +1273,60 @@ impl<'a> Engine<'a> {
             };
         }
         s
+    }
+
+    /// The border box size that a `calc-size()` as the flex basis is.
+    #[cold]
+    fn calculated_basis(
+        &mut self,
+        id: u32,
+        s: &Dim,
+        (w, h): (Option<f32>, Option<f32>),
+        outside: [f32; 4],
+        e: &Edges,
+    ) -> f32 {
+        let own = &self.st(id).layout.width;
+        let max = self.content_sizes(id).1;
+        let room = w.map_or(max, |w| (w - outside[1] - outside[3]).max(0.0));
+        if self.lies(self.t.b(id).parent) {
+            // `auto` is what `width` says.
+            let of = match waits(s, w.is_some()) {
+                Some(Waits::Auto) => self.width_value(id, own, w, max, e).unwrap_or(max),
+                _ => return self.width_value(id, s, w, room, e).unwrap_or(max),
+            };
+            return self.sized(id, s, of, w, e, 0);
+        }
+        let of = match waits(s, h.is_some()) {
+            None => 0.0,
+            Some(Waits::Stretch) => h.map_or(0.0, |h| h - outside[0] - outside[2]),
+            Some(_) => {
+                // Only the content tells how high that is.
+                let wide = match is_auto(own) && self.fills_line(id, false) {
+                    true => room,
+                    false => self.outer_sizes(id).1.min(room),
+                };
+                let cb = Cb {
+                    w: w.unwrap_or(0.0),
+                    h,
+                };
+                let high = self.layout_root(id, wide, None, cb, false).h;
+                self.forget(id);
+                high
+            }
+        };
+        self.sized(id, s, of, h, e, 1)
+    }
+
+    /// Whether an item is as wide as its line or area if its width is `auto`.
+    fn fills_line(&self, id: u32, grid: bool) -> bool {
+        let side = self.own_sides(id, grid)[usize::from(!grid)];
+        let side = match (side, self.t.b(id).parent) {
+            (Align::Auto, NONE) => side,
+            (Align::Auto, p) if grid => self.st(p).rare.justify_items,
+            (Align::Auto, p) => self.st(p).rare.align_items,
+            _ => side,
+        };
+        matches!(side, Align::Auto | Align::Normal | Align::Stretch)
     }
 
     /// A grid that `taffy` cannot number.
