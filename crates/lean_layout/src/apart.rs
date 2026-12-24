@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::NodeId;
-use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Ink, Point, Rect};
+use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Ink, Point, Rect, TextRun};
 use lean_style::{AnimatedPart, ComputedStyle};
 
 use crate::boxes::*;
@@ -281,6 +281,18 @@ fn spread(filters: &[Filter]) -> f32 {
     filters.iter().map(one).sum()
 }
 
+/// How far outlines and lines stick out of what letters cover.
+fn around_letters(list: &DisplayList, run: &TextRun) -> f32 {
+    // Corners of outlines reach out by the miter limit of 4 at most.
+    let stroke = 2.0 * run.stroke;
+    let line = list.decoration(run).map_or(0.0, |d| {
+        let clean = |v: Option<f32>| v.filter(|v| v.is_finite()).unwrap_or(0.0).abs();
+        // A wave has the largest swing.
+        clean(d.offset) + 5.0 * clean(d.thickness) + 4.0
+    });
+    stroke.max(line)
+}
+
 /// What a command may touch, in its own coordinates. `None` for those that
 /// draw nothing.
 fn bounds(list: &DisplayList, command: &Command) -> Option<Rect> {
@@ -296,7 +308,7 @@ fn bounds(list: &DisplayList, command: &Command) -> Option<Rect> {
                 to = Point::new(to.x.max(g.x), to.y.max(g.y));
             }
             // Ink rarely leaves two ems around the origin of a glyph.
-            let pad = t.size * 2.0;
+            let pad = t.size * 2.0 + around_letters(list, t);
             let (x, y) = (t.origin.x, t.origin.y);
             between(
                 x + from.x - pad,
@@ -331,9 +343,10 @@ fn covered(list: &DisplayList, command: &Command, ink: &mut Ink) -> Option<Rect>
         return None;
     };
     // The pixels at the edges are covered in part.
-    let r = ink.of(list, list.text_runs().get(i as usize)?)?;
+    let run = list.text_runs().get(i as usize)?;
+    let r = ink.of(list, run)?;
     Some(match r.width > 0.0 && r.height > 0.0 {
-        true => r.inflate(1.0),
+        true => r.inflate(1.0 + around_letters(list, run)),
         false => r,
     })
 }
@@ -601,9 +614,14 @@ impl LayoutResult {
             drop(p);
             for (_, m) in &mut done.out {
                 let mut area: Option<Rect> = None;
-                each_drawn(&m.list, &mut ink, |_, _| true, |_, r| {
-                    area = Some(area.map_or(r, |a| join(a, r)));
-                });
+                each_drawn(
+                    &m.list,
+                    &mut ink,
+                    |_, _| true,
+                    |_, r| {
+                        area = Some(area.map_or(r, |a| join(a, r)));
+                    },
+                );
                 m.area = area.unwrap_or(m.area);
             }
             let off = off_the_page(&page, &done, origin, visible, &mut ink);
@@ -1000,7 +1018,10 @@ fn off_the_page(
     }
     let on_page = |r: &Rect| Rect::new(r.x + origin.x, r.y + origin.y, r.width, r.height);
     let near = |before: usize, r: &Rect| {
-        before > 0 && together.get(before - 1).is_some_and(|t| overlap(t, &on_page(r)))
+        before > 0
+            && together
+                .get(before - 1)
+                .is_some_and(|t| overlap(t, &on_page(r)))
     };
     each_drawn(page, ink, near, |before, r| {
         let r = on_page(&r);

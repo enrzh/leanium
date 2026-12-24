@@ -1412,7 +1412,11 @@ impl<'a> Builder<'a> {
     }
 
     fn replaced(&mut self, node: NodeId, style: u32, class: Class, r: Replaced) {
-        let r = self.along(r);
+        let mut r = self.along(r);
+        let zoom = self.styles[style as usize].extra().zoom;
+        if zoom != 1.0 {
+            (r.w, r.h) = (r.w.map(|v| v * zoom), r.h.map(|v| v * zoom));
+        }
         let i = push(&mut self.tree.replaced, r);
         self.leaf(Kind::Replaced, i, node, style, class);
     }
