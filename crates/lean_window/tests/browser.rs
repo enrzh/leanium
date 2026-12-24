@@ -2197,3 +2197,100 @@ fn a_spinner_in_a_stuck_box_goes_with_it() {
     }
     assert!(seen.contains(&0xff0000) && seen.contains(&0x0000ff), "{seen:x?}");
 }
+
+/// A page whose red box is on the right only while a script measures. `rest` comes
+/// later.
+fn measured(every: &'static str, rest: &'static str, later: Duration) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let _ = s.read(&mut [0; 4096]);
+            let start = "<!doctype html><title>x</title><body style='margin:0'><div id=p style='position:relative;width:100px;height:50px;background:#f00'>\
+                <select id=s style='position:absolute;left:10px;top:10px;width:60px'><option>1<option>2<option>3</select></div>\
+                <script>const m=()=>{p.style.left='200px';p.offsetLeft;p.style.left='0'};EVERY</script>".replace("EVERY", every);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{start}", start.len() + rest.len());
+            let _ = s.flush();
+            std::thread::sleep(later);
+            let _ = write!(s, "{rest}");
+        }
+    });
+    origin
+}
+
+/// The list of a `<select>` is where the page shows the box, not where a script has
+/// measured it.
+#[test]
+fn a_list_opens_where_its_box_is_seen() {
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&measured("setInterval(m,20)", "<p>x", Duration::ZERO), Instant::now());
+    t.until("loaded", |b| b.complete());
+    t.click(20.0, 20.0 + HEIGHT);
+    let paper = |t: &Bench, x: f32| (60..100).all(|y| t.color(x, y as f32, 1.0) == 0xffffff);
+    // The border of the list runs down on the left.
+    let listed = |t: &Bench, from: u32| (from..from + 60).any(|x| !paper(t, x as f32));
+    let start = Instant::now();
+    while !listed(&t, 0) {
+        assert!(start.elapsed() < Duration::from_secs(20), "no list");
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let (mut between, mut there) = (0, 0);
+    let frames = frames_of(&mut t, Duration::from_millis(800), |t| {
+        between += usize::from(listed(t, 205));
+        there += usize::from(listed(t, 0));
+    });
+    assert!(between == 0 && there == frames, "{between} between, {there} there, of {frames}");
+}
+
+/// The first picture does not wait until a page that measures all the time is
+/// complete, and does not show it in between.
+#[test]
+fn a_page_that_measures_is_seen_while_it_loads() {
+    for every in ["", "m()", "setInterval(m,20)", "setInterval(m,0)", "(function f(){m();requestAnimationFrame(f)})()"] {
+        let mut t = Bench::new(1.0);
+        t.b.navigate(&measured(every, "<p id=end>x", Duration::from_secs(3)), Instant::now());
+        let (mut between, mut early) = (0, 0);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2500) {
+            frames_of(&mut t, Duration::from_millis(50), |t| {
+                between += usize::from(t.color(290.0, 5.0, 1.0) == 0xff0000);
+                early += usize::from(t.color(90.0, 5.0, 1.0) == 0xff0000);
+            });
+        }
+        println!("{every:?}: {between} between, {early} before the end, after {:?}", start.elapsed());
+        assert!(between == 0 && early > 0, "{every}: {between} between, {early} before the end");
+    }
+}
+
+/// A long script has had the page laid out in between. Meanwhile the user scrolls
+/// what was there, and what he types arrives after it.
+#[test]
+fn scrolling_and_typing_under_a_script_that_has_measured() {
+    let origin = serve(&[("/", "<body style='margin:0'><p id=p style='position:relative;margin:0;width:50px;height:50px;background:#f00'></p>\
+        <input id=i autofocus><div style='height:5000px'></div><script>i.focus({preventScroll:true})</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", |b| b.complete());
+    t.settle();
+    t.click_on("#i");
+    t.settle();
+    t.b.eval("p.style.left='200px';p.offsetLeft;{const e=performance.now()+800;while(performance.now()<e);}p.style.left='0';'done'");
+    std::thread::sleep(Duration::from_millis(50));
+    t.write("abc");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        let y = (start.elapsed().as_millis() / 20) as f32;
+        t.b.scroll_to(y, Instant::now());
+        t.frame();
+        assert_eq!(t.y(), y);
+        assert_eq!((t.color(20.0, 2.0, 1.0), t.color(220.0, 2.0, 1.0)), (0xff0000, 0xffffff), "at {y}");
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert!(t.b.take_evaluated().is_none(), "the script has not run all the time");
+    t.until("the script", |b| b.settled());
+    t.settle();
+    let _ = t.b.take_evaluated();
+    assert_eq!(t.eval("i.value + ' ' + p.offsetLeft"), "abc 0");
+    assert_eq!((t.color(20.0, 2.0, 1.0), t.color(220.0, 2.0, 1.0)), (0xff0000, 0xffffff));
+}

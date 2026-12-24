@@ -440,6 +440,11 @@ impl Page {
         if paints && now >= self.frame_at && (self.session.wants_animation() || self.session.is_dirty()) {
             self.frame_at = now + FRAME;
             self.session.animate();
+            if self.session.generation() != self.painted.generation {
+                // A script has measured in this frame. It does not wait for more
+                // of the document then, or that would be seen.
+                self.session.hurry();
+            }
             self.session.refresh();
             framed = true;
         }
