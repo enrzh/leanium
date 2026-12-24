@@ -226,7 +226,9 @@ impl Script<'_> {
 /// A call of one of the test functions, with its arguments.
 type Call = (&'static str, Js, Js, Js);
 
-const CALLS: [&str; 7] = [
+const CALLS: [&str; 9] = [
+    "fuzzy_test_computed_color",
+    "fuzzy_test_valid_color",
     "test_valid_value",
     "test_invalid_value",
     "test_computed_value",
@@ -293,6 +295,19 @@ fn calls(page: &str) -> (Vec<Call>, usize) {
         let third = match s.eat(b')') || matches!(second, Some(Js::Other)) {
             true => Js::Other,
             false => s.sum().unwrap_or(Js::Other),
+        };
+        // About `color`, with room for small differences.
+        let fuzzy = match call {
+            "fuzzy_test_computed_color" => Some("test_computed_value"),
+            "fuzzy_test_valid_color" => Some("test_valid_value"),
+            _ => None,
+        };
+        let (call, first, second, third) = match fuzzy {
+            None => (call, first, second, third),
+            Some(call) => {
+                let text = second.unwrap_or(Js::Other);
+                (call, Some(Js::Text("color".into())), first, text)
+            }
         };
         match (first, second) {
             (Some(a), Some(b)) => out.push((call, a, b, third)),
@@ -1006,7 +1021,7 @@ fn declarations_of_the_web_platform_tests() {
                     refused += 1;
                     true
                 }
-                ("test_valid_value", DeclarationCheck::Valid(s)) if want.contains(s) => {
+                ("test_valid_value", DeclarationCheck::Valid(s)) if is_one_of(s, &want) => {
                     right += 1;
                     false
                 }
@@ -1081,7 +1096,7 @@ fn computed_values_of_the_web_platform_tests() {
                     .and_then(|s| crate::property_value(s, &property));
             }
             let kind = match &got {
-                Some(v) if want.contains(v) => 0,
+                Some(v) if is_one_of(v, &want) => 0,
                 Some(_) => 1,
                 None if known => 2,
                 None => 3,
@@ -1101,6 +1116,26 @@ fn computed_values_of_the_web_platform_tests() {
     let [right, wrong, hidden, refused] = sums;
     println!("computed: {right} right, {wrong} wrong, {hidden} not shown, {refused} not taken");
     assert!(right == 0 || right > 3 * wrong, "{right} {wrong}");
+}
+
+/// Colours may differ a little, as in the tests themselves.
+fn is_one_of(got: &str, want: &[String]) -> bool {
+    let words = |s: &str| s.replace(|c: char| c.is_ascii_digit() || c == '.', "");
+    let numbers = |s: &str| -> Vec<f64> {
+        let all = s.split([' ', '(', ',', ')', '%']);
+        all.filter_map(|n| n.parse().ok()).collect()
+    };
+    let is_color = |s: &str| {
+        let known = ["color", "rgb", "hsl", "hwb", "lab", "lch", "oklab", "oklch"];
+        known.iter().any(|k| s.starts_with(k)) && s.contains('(')
+    };
+    want.iter().any(|w| {
+        let near = || {
+            let (a, b) = (numbers(got), numbers(w));
+            a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 0.01)
+        };
+        w == got || is_color(w) && words(got) == words(w) && near()
+    })
 }
 
 /// Whether a value is known, even if nobody shows it yet.

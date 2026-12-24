@@ -126,7 +126,7 @@ enum Item {
     Number(f32, &'static str),
     Integer(i32),
     /// With whether it changes through Oklab.
-    Color(Color, bool),
+    Color(Color, Option<crate::color::Exact>),
     /// With the text, as other functions can stand for the same.
     Transforms(Transforms, String),
     /// With nothing in between; as text.
@@ -141,6 +141,7 @@ impl Item {
             Item::Integer(v) => v.to_string(),
             // It is that of those who use it.
             Item::Color(Color::Current, _) => "currentcolor".into(),
+            Item::Color(_, Some(exact)) => exact.text(),
             Item::Color(c, _) => serialize::color(c.resolve(current)),
             Item::Transforms(_, text) => text.clone(),
             Item::Other(text) => text.clone(),
@@ -219,8 +220,11 @@ fn parse_item(kind: &Type, input: &mut Parser, cx: &Cx) -> Res<Item> {
         },
         Type::Color => {
             cx.modern.set(false);
+            cx.exact.take();
             let color = parse::color(input, cx)?;
-            Item::Color(color, cx.modern.replace(false))
+            let exact = cx.exact.take().pop();
+            cx.modern.set(false);
+            Item::Color(color, exact)
         }
         Type::TransformFunction => {
             let start = input.position();
@@ -355,7 +359,8 @@ pub(crate) fn combine(
                 plain.whole(i64::from(*a), i64::from(*b)).to_string()
             }
             (Item::Color(a, x), Item::Color(b, y)) => {
-                let mixed = by(*x || *y).rgba(a.resolve(current), b.resolve(current));
+                let mixed =
+                    by(x.is_some() || y.is_some()).rgba(a.resolve(current), b.resolve(current));
                 serialize::color(mixed)
             }
             (Item::Transforms(a, _), Item::Transforms(b, _)) => {

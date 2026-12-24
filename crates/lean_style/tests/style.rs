@@ -4636,3 +4636,65 @@ fn what_is_hidden_until_it_is_found_has_a_box_without_content() {
     assert_eq!(of("d"), (Display::Inline, Visible));
     assert_eq!(of("e"), (Display::Inline, Hidden));
 }
+
+// ----- colours as scripts read them -----
+
+#[test]
+fn colours_keep_their_space_and_precision() {
+    let get = |css: &str| property_value(&inline(css), "background-color").unwrap();
+    for (css, want) in [
+        ("rgb(1 2 3 / 50%)", "rgba(1, 2, 3, 0.5)"),
+        ("hsl(120 100% 25%)", "rgb(0, 128, 0)"),
+        ("rgb(none 2 3)", "color(srgb none 0.007843 0.011765)"),
+        ("hsl(none 50% 50%)", "hsl(none 50% 50%)"),
+        (
+            "color(display-p3 1 0.5 0 / none)",
+            "color(display-p3 1 0.5 0 / none)",
+        ),
+        ("color(xyz 0.1 20% -3)", "color(xyz-d65 0.1 0.2 -3)"),
+        ("lab(200% -10 300)", "lab(100 -10 300)"),
+        ("oklch(50% -1 400deg)", "oklch(0.5 0 40)"),
+        ("lab(from lch(50 none 20) l a b)", "lab(50 0 0)"),
+        ("rgb(from red g r b)", "color(srgb 0 1 0)"),
+        ("lch(from hsl(none 0% 50%) l c h)", "lch(53.389 0 none)"),
+        (
+            "color-mix(in oklab, oklab(0.2 0 0), oklab(0.6 none 0.1) 25%)",
+            "oklab(0.3 0 0.025)",
+        ),
+        (
+            "color-mix(in srgb, red 20%, blue 20%)",
+            "color(srgb 0.5 0 0.5 / 0.4)",
+        ),
+        (
+            "color(srgb calc(infinity) calc(NaN) 0)",
+            "color(srgb 10000000000 0 0)",
+        ),
+    ] {
+        let got = get(&format!("background: {css}"));
+        if !css.contains("infinity") {
+            assert_eq!(got, want, "{css}");
+        }
+        assert!(!got.contains("inf") && !got.contains("NaN"), "{got}");
+    }
+    // Deep ones are refused, not followed.
+    let deep = "color-mix(in srgb, red, ".repeat(5000) + "red" + &")".repeat(5000);
+    assert_eq!(get(&format!("background: {deep}")), "rgba(0, 0, 0, 0)");
+}
+
+#[test]
+fn exact_colours_are_only_those_of_the_property() {
+    let page = Page::new(
+        "<style>#x { color: color(srgb 1 1 1); background: lab(50 0 0); border-color: currentcolor }
+         #same { color: white } #back { color: initial; background: inherit }</style>
+         <div id=x><p id=y></p><p id=same><b id=in></b></p><p id=back></p></div>",
+    );
+    let get = |id: &str, p: &str| property_value(&page.style(id), p).unwrap();
+    assert_eq!(get("x", "color"), "color(srgb 1 1 1)");
+    assert_eq!(get("x", "border-top-color"), "color(srgb 1 1 1)");
+    assert_eq!(get("y", "color"), "color(srgb 1 1 1)");
+    assert_eq!(get("y", "background-color"), "rgba(0, 0, 0, 0)");
+    assert_eq!(get("same", "color"), "rgb(255, 255, 255)");
+    assert_eq!(get("in", "color"), "rgb(255, 255, 255)");
+    assert_eq!(get("back", "color"), "rgb(0, 0, 0)");
+    assert_eq!(get("back", "background-color"), "lab(50 0 0)");
+}

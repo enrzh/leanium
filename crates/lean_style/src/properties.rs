@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
 use crate::motion::{
@@ -619,6 +620,8 @@ longhands! {
     /// Text and fonts in detail, and other inherited properties that few
     /// pages set. See [`ComputedStyle::fine`].
     fine: FineStyle in text, inherited = true {
+        /// What scripts read of inherited colours that are more than `Rgba`.
+        "-lean-exact-text" exact_text: List<ExactColor> = List::EMPTY, ExactText, internal;
         /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
         "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Light, dark or both; form controls, scrollbars and `light-dark()` go by it.
@@ -702,6 +705,8 @@ longhands! {
     ;
     /// What few pages set and does not inherit. See [`ComputedStyle::extra`].
     extra: ExtraStyle in rare, inherited = false {
+        /// What scripts read of the other colours that are more than `Rgba`.
+        "-lean-exact-colors" exact_colors: List<ExactColor> = List::EMPTY, ExactColors, internal;
         /// Whether the user can change the size.
         "resize" resize: Resize = Resize::None, Resize, p::resize;
         /// What fingers do without the page.

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::attr::{self, Attributes};
+use crate::color::Exact;
 use crate::containers::{Question, UNITS};
 use crate::declarations::{Block, Custom, Decl, Late, Wide};
 use crate::engine::Styler;
@@ -752,6 +753,9 @@ enum Settled {
     Initial,
 }
 
+/// Colours that change through Oklab, if there are any in a declaration.
+type Modern = Option<Rc<[Exact]>>;
+
 /// The outcome of parsing a [`Late`] declaration for this element.
 enum LateResult {
     Values(Vec<Value>),
@@ -766,11 +770,11 @@ struct Resolver<'c, 's> {
     vars: Option<Rc<CustomProperties>>,
     values: Cx<'c>,
     /// Results by declaration, since a shorthand is asked once per longhand.
-    late: Vec<(*const Late, LateResult, bool)>,
+    late: Vec<(*const Late, LateResult, Modern)>,
     /// Gets the properties that do not inherit by themselves and do here.
     explicit: Option<&'c Cell<IdSet>>,
     /// The last value has a colour that changes through Oklab.
-    modern: bool,
+    modern: Modern,
     /// `values.line` is the line height of the element and not the parent's.
     own_line: bool,
     /// `line-height` refers to itself.
@@ -813,7 +817,7 @@ impl<'c, 's> Resolver<'c, 's> {
             values,
             late: Vec::new(),
             explicit: None,
-            modern: false,
+            modern: None,
             own_line: false,
             no_line: false,
         }
@@ -855,7 +859,8 @@ impl<'c, 's> Resolver<'c, 's> {
         // the one of a whole that this is a part of.
         if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
             if v.id() == id {
-                self.modern = false;
+                self.modern = None;
+                crate::color::forget(style, id);
                 return style.set(v);
             }
         }
@@ -872,8 +877,12 @@ impl<'c, 's> Resolver<'c, 's> {
                 style.copy(id, &from);
             }
             Some(Settled::Value(v)) => {
+                crate::color::forget(style, id);
                 style.set(&v);
-                if let Some(bit) = modern_bit(id).filter(|_| self.modern) {
+                if let Some(all) = &self.modern {
+                    crate::color::keep(style, &v, all);
+                }
+                if let Some(bit) = modern_bit(id).filter(|_| self.modern.is_some()) {
                     style.set(&Value::ModernColors(style.rare.modern_colors | bit));
                 }
             }
@@ -883,9 +892,13 @@ impl<'c, 's> Resolver<'c, 's> {
                     all.add(id.whole().unwrap_or(id));
                     e.set(all);
                 }
-                style.copy(id, self.parent)
+                style.copy(id, self.parent);
+                crate::color::inherit(style, id, self.parent);
             }
-            Some(Settled::Initial) => style.copy(id, &self.cascade.styler.initial),
+            Some(Settled::Initial) => {
+                crate::color::forget(style, id);
+                style.copy(id, &self.cascade.styler.initial)
+            }
         }
     }
 
@@ -896,7 +909,7 @@ impl<'c, 's> Resolver<'c, 's> {
         } else {
             Settled::Initial
         };
-        self.modern = false;
+        self.modern = None;
         let mut winner = self.cascade.winner(id)?;
         // Each round moves to a strictly weaker match.
         loop {
@@ -907,7 +920,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 Decl::Wide(_, w, _) => *w,
                 Decl::Late(own, late) => match self.parse_late(late) {
                     (LateResult::Values(v), modern) => {
-                        let modern = *modern;
+                        let modern = modern.clone();
                         let value = Some(match v.iter().find(|v| v.id() == *own) {
                             Some(v) => Settled::Value(v.clone().moved(id)),
                             None => unset,
@@ -938,7 +951,7 @@ impl<'c, 's> Resolver<'c, 's> {
         }
     }
 
-    fn parse_late(&mut self, late: &Rc<Late>) -> (&LateResult, &bool) {
+    fn parse_late(&mut self, late: &Rc<Late>) -> (&LateResult, &Modern) {
         let key = Rc::as_ptr(late);
         let i = match self.late.iter().position(|l| l.0 == key) {
             Some(i) => i,
@@ -958,7 +971,7 @@ impl<'c, 's> Resolver<'c, 's> {
     }
 
     /// With whether there is a colour that changes through Oklab.
-    fn evaluate(&self, late: &Late) -> (LateResult, bool) {
+    fn evaluate(&self, late: &Late) -> (LateResult, Modern) {
         let replaced;
         let mut text = &*late.text;
         if late.has_var {
@@ -968,11 +981,11 @@ impl<'c, 's> Resolver<'c, 's> {
             match text_now {
                 Some(s) if !attr::is_marked(&s) => replaced = s,
                 Some(s) if attr::allows(&s) => replaced = attr::strip(&s),
-                _ => return (LateResult::Invalid, false),
+                _ => return (LateResult::Invalid, None),
             }
             text = replaced.trim();
             if let Some(w) = Wide::from_keyword(text) {
-                return (LateResult::Wide(w), false);
+                return (LateResult::Wide(w), None);
             }
         }
         let cx = Cx {
@@ -999,8 +1012,11 @@ impl<'c, 's> Resolver<'c, 's> {
             self.values.size_relative.set(true);
         }
         match result {
-            Ok(()) => (LateResult::Values(values), cx.modern.get()),
-            Err(_) => (LateResult::Invalid, false),
+            Ok(()) => {
+                let modern = cx.modern.get().then(|| cx.exact.take().into());
+                (LateResult::Values(values), modern)
+            }
+            Err(_) => (LateResult::Invalid, None),
         }
     }
 }

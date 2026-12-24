@@ -536,6 +536,9 @@ pub(crate) fn long_value(style: &ComputedStyle, id: PropertyId) -> Option<String
     if id.name().starts_with("grid-") || id == PropertyId::FitTolerance {
         return grid_value(style, id.name());
     }
+    if let Some(text) = crate::color::exact_text(style, id) {
+        return Some(text);
+    }
     value_text(style, style.value(id))
 }
 
