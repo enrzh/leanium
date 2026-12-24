@@ -1,4 +1,5 @@
 //! `WebSocket` against a host that plays the network.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -24,6 +25,7 @@ struct Net {
 struct Host(Rc<RefCell<Net>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.0.borrow_mut().log.push(message.to_owned());
     }

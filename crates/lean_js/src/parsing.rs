@@ -290,7 +290,7 @@ fn report_changed(state: &mut State, before: &Before) -> Vec<NodeId> {
             .collect();
         for name in names {
             let element = open.node;
-            state.observers.attribute(&state.doc, element, name, None);
+            state.observers.attribute(&state.doc, element, name, None, None);
             state.record(MutationRecord::Attribute { element, name });
             // Ids and classes are looked up by these.
             state.index.invalidate();

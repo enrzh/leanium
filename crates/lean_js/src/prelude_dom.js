@@ -4,8 +4,8 @@
   expose('event', undefined);
   const later = (f) => { setTimeout(f, 0); };
   const illegal = (name, parent) => {
-    const cls = parent ? { [name]: class extends parent { constructor(...[key]) { guard(key); super(); } } }[name]
-      : { [name]: class { constructor(...[key]) { guard(key); } } }[name];
+    const cls = parent ? { [name]: class extends parent { constructor(key = undefined) { guard(key); super(); } } }[name]
+      : { [name]: class { constructor(key = undefined) { guardHeir(key); } } }[name];
     tag(cls, name);
     return cls;
   };
@@ -118,7 +118,7 @@
     if (CSSStyleDeclaration) return CSSStyleDeclaration;
     CSSStyleDeclaration = class CSSStyleDeclaration {
       #source; #text = null; #map; #computed;
-      constructor(...[key, source, computed = false]) {
+      constructor(key = undefined, source = undefined, computed = false) {
         guard(key);
         this.#source = source;
         this.#computed = computed;
@@ -210,7 +210,7 @@
     let style = styles.get(element);
     if (style === undefined) {
       style = new (styleClass())(only, {
-        read: () => element.getAttribute('style') ?? '',
+        read: () => ownAttr(element, 'style') ?? '',
         write: (text) => native.setStyle(element, text),
       });
       styles.set(element, style);
@@ -330,7 +330,7 @@
         let own = '';
         let loose = '';
         const flush = () => {
-          if (loose !== '') list.push(new classes.CSSNestedDeclarations(only, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
+          if (loose !== '') list.push(new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
           loose = '';
         };
         for (const [text, block] of splitRules(s.body, true)) {
@@ -363,8 +363,8 @@
     const plainBlock = (header, style) => `${header} { ${style && `${style} `}}`;
     class CSSRule {
       #s;
-      constructor(...[key, s, parent, sheet]) {
-        guard(key);
+      constructor(key = undefined, s = undefined, parent = undefined, sheet = undefined) {
+        guardHeir(key);
         this.#s = s;
         s.rule = this;
         s.parent = parent;
@@ -424,7 +424,7 @@
       let made = null;
       if (parts.length === 1 && typeof parts[0] === 'string') made = parse(parts[0], parent, sheet, nests);
       else if (nests && parts.length > 0 && parts.every((p) => typeof p !== 'string' && !p[1]) && parseDeclarations(clean).size > 0) {
-        made = new classes.CSSNestedDeclarations(only, { kind: 'nested', prelude: '', body: clean }, parent, sheet);
+        made = new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: clean }, parent, sheet);
       }
       if (made === null) throw new DOMException('the rule cannot be parsed', 'SyntaxError');
       const kindAt = (i) => (rules[i] ? of(rules[i]).kind : '');
@@ -583,7 +583,7 @@
       const body = hasBlock ? text.slice(brace + 1, closed ? text.lastIndexOf('}') : undefined) : '';
       const at = /^@([a-z-]+)/i.exec(head);
       const source = closed ? text : null;
-      const make = (name, s) => new classes[name](only, { prelude: '', body, nests: nested, source, ...s }, parent, sheet);
+      const make = (name, s) => new classes[name](heir, { prelude: '', body, nests: nested, source, ...s }, parent, sheet);
       if (parent && of(parent).kind === 'keyframes') {
         const key = hasBlock ? keyframe(head) : null;
         return key === null ? null : make('CSSKeyframeRule', { kind: 'keyframe', prelude: key });
@@ -687,7 +687,7 @@
       #owner; #text = ''; #rules = null; #seen = null; #media;
       disabled = false;
       constructor(key = undefined, ...[owner]) {
-        super(only);
+        super(heir);
         this.#owner = key === only ? owner : null;
         if (key !== only && key !== undefined) {
           this.#media = mediaList(typeof key.media === 'string' ? key.media : key.media?.mediaText, () => {});
@@ -1143,23 +1143,23 @@
     const owner = DOMStringMap.owner;
     const datasetTraps = {
       get(t, k) {
-        return (typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null) ?? Reflect.get(t, k);
+        return (typeof k === 'string' ? ownAttr(owner(t), dataName(k)) : null) ?? Reflect.get(t, k);
       },
-      has: (t, k) => (typeof k === 'string' && owner(t).hasAttribute(dataName(k))) || Reflect.has(t, k),
+      has: (t, k) => (typeof k === 'string' && ownAttr(owner(t), dataName(k)) !== null) || Reflect.has(t, k),
       set(t, k, v) {
         if (/-[a-z]/.test(k)) throw new DOMException(`'${k}' is not a valid property name`, 'SyntaxError');
-        owner(t).setAttribute(dataName(k), v);
+        putAttr(owner(t), dataName(k), v);
         return true;
       },
       deleteProperty(t, k) {
-        if (typeof k === 'string') owner(t).removeAttribute(dataName(k));
+        if (typeof k === 'string') dropAttr(owner(t), dataName(k));
         return true;
       },
       ownKeys: (t) => owner(t).getAttributeNames()
         .filter((n) => n.startsWith('data-') && !/[A-Z]/.test(n))
         .map((n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
       getOwnPropertyDescriptor(t, k) {
-        const value = typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null;
+        const value = typeof k === 'string' ? ownAttr(owner(t), dataName(k)) : null;
         return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
       },
       defineProperty(t, k, d) { return datasetTraps.set(t, k, d.value); },
@@ -1212,11 +1212,10 @@
   // a page puts in their place.
   let reflect;
   {
-    const { getAttribute, setAttribute, removeAttribute, toggleAttribute, hasAttribute } = Element.prototype;
     const { exec } = RegExp.prototype;
     const { toLowerCase } = String.prototype;
-    const read = (element, name) => apply(getAttribute, element, [name]);
-    const write = (element, name, value) => { apply(setAttribute, element, [name, value]); };
+    const read = ownAttr;
+    const write = putAttr;
     const pattern = /^[ \t\n\f\r]*([+-]?\d+)/;
     // The rules for parsing integers; NaN if there is none.
     const integerOf = (text) => {
@@ -1241,8 +1240,8 @@
         function get() { return read(this, attribute) ?? ''; },
         function set(v) { write(this, attribute, v === null ? '' : v); })),
       bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-        function get() { return apply(hasAttribute, this, [attribute]); },
-        function set(v) { apply(toggleAttribute, this, [attribute, !!v]); })),
+        function get() { return read(this, attribute) !== null; },
+        function set(v) { flipAttr(this, attribute, !!v); })),
       signed: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
         function get() {
           const n = integerOf(read(this, attribute));
@@ -1293,7 +1292,7 @@
       nullable: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
         function get() { return read(this, attribute); },
         function set(v) {
-          if (v === null || v === undefined) apply(removeAttribute, this, [attribute]);
+          if (v === null || v === undefined) dropAttr(this, attribute);
           else write(this, attribute, v);
         })),
       // One of the keywords, `missing` without the attribute and `invalid` for
@@ -1315,7 +1314,7 @@
             return apply(indexOf, v, ['\u212a']) < 0 ? known[apply(toLowerCase, v, [])] ?? invalid : invalid;
           },
           function set(v) {
-            if (nulls && (v === null || v === undefined)) apply(removeAttribute, this, [attribute]);
+            if (nulls && (v === null || v === undefined)) dropAttr(this, attribute);
             else write(this, attribute, v);
           }));
       },
@@ -1328,12 +1327,12 @@
       let list = lists.get(this);
       if (list === undefined) {
         const element = this;
-        const tokens = () => (element.getAttribute(attribute) ?? '').split(/\s+/).filter(Boolean);
-        const store = (t) => element.setAttribute(attribute, [...new Set(t)].join(' '));
+        const tokens = () => (ownAttr(element, attribute) ?? '').split(/\s+/).filter(Boolean);
+        const store = (t) => putAttr(element, attribute, [...new Set(t)].join(' '));
         list = {
           get length() { return tokens().length; },
-          get value() { return element.getAttribute(attribute) ?? ''; },
-          set value(v) { element.setAttribute(attribute, v); },
+          get value() { return ownAttr(element, attribute) ?? ''; },
+          set value(v) { putAttr(element, attribute, v); },
           item: (i) => tokens()[i] ?? null,
           contains: (t) => tokens().includes(`${t}`),
           add: (...t) => store([...tokens(), ...t]),
@@ -1345,13 +1344,13 @@
           },
           supports: (t) => supported?.includes(`${t}`.toLowerCase()) ?? false,
           forEach: (f) => tokens().forEach(f),
-          toString: () => element.getAttribute(attribute) ?? '',
+          toString: () => ownAttr(element, attribute) ?? '',
           [Symbol.iterator]: () => tokens().values(),
         };
         lists.set(this, list);
       }
       return list;
-    }, function set(v) { this.setAttribute(attribute, v); });
+    }, function set(v) { putAttr(this, attribute, v); });
   };
 
   // ----- nodes -----
@@ -1595,7 +1594,7 @@
     insertAdjacentHTML(where, html) { native.insertMarkup(this, placeOf(where), html); },
     insertAdjacentElement(where, element) { need(arguments, 2); return insertAt(this, where, element); },
     insertAdjacentText(where, text) { need(arguments, 2); insertAt(this, where, document.createTextNode(text)); },
-    setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
+    setHTMLUnsafe(html) { native.setMarkup(this, html, true, 'Element setHTMLUnsafe'); },
     getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
@@ -1685,7 +1684,7 @@
       return false;
     };
     const named = (e, attribute) => {
-      const value = e.getAttribute(attribute);
+      const value = ownAttr(e, attribute);
       if (value === null) return none(e, attribute), null;
       const set = referred?.get(e)?.[attribute];
       if (set !== undefined && value === '') return set.map((r) => r.deref()).filter((x) => x && around(e, x));
@@ -1696,7 +1695,7 @@
     };
     const refer = (e, attribute, list) => {
       for (const x of list) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
-      e.setAttribute(attribute, '');
+      putAttr(e, attribute, '');
       let of = (referred ??= new WeakMap()).get(e);
       if (of === undefined) referred.set(e, of = create(null));
       of[attribute] = list.map((x) => new WeakRef(x));
@@ -1706,7 +1705,7 @@
     accessor(proto, 'ariaActiveDescendantElement',
       function get() { return named(this, attribute)?.[0] ?? null; },
       function set(v) {
-        if (v === null || v === undefined) this.removeAttribute(attribute);
+        if (v === null || v === undefined) dropAttr(this, attribute);
         else refer(this, attribute, [v]);
       });
     words('ariaControlsElements=aria-controls ariaDescribedByElements=aria-describedby ariaDetailsElements=aria-details '
@@ -1724,7 +1723,7 @@
           return of[attribute] = Object.freeze(now);
         },
         function set(v) {
-          if (v === null || v === undefined) this.removeAttribute(attribute);
+          if (v === null || v === undefined) dropAttr(this, attribute);
           else refer(this, attribute, [...v]);
         });
     });
@@ -1784,9 +1783,9 @@
       dispatch(target, new (the('FocusEvent'))(name, { bubbles, composed: true, relatedTarget }), true);
     }
   };
-  const focusable = (e) => e.hasAttribute('tabindex') || e.isContentEditable
+  const focusable = (e) => ownAttr(e, 'tabindex') !== null || e.isContentEditable
     || (/^(input|button|select|textarea)$/.test(e.localName) && !e.disabled)
-    || (/^(a|area)$/.test(e.localName) && e.hasAttribute('href'))
+    || (/^(a|area)$/.test(e.localName) && ownAttr(e, 'href') !== null)
     || /^(iframe|summary)$/.test(e.localName);
   // The element with the focus is known to `events.rs`, as the browser wants to
   // know too. A listener may move it elsewhere in the middle.
@@ -1807,8 +1806,8 @@
     const top = native.topLayer(0);
     for (let i = top.length - 2; i >= 0 && modal === undefined; i -= 2) if (top[i + 1] === 1) modal = top[i];
     for (let x = e; x; x = x.assignedSlot ?? x.parentElement ?? x.getRootNode().host) {
-      if (x === modal) return x.hasAttribute('inert');
-      if (x.hasAttribute('inert') && x instanceof HTMLElement) return true;
+      if (x === modal) return ownAttr(x, 'inert') !== null;
+      if (ownAttr(x, 'inert') !== null && x instanceof HTMLElement) return true;
     }
     return modal !== undefined;
   };
@@ -1825,10 +1824,10 @@
     blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
     get tabIndex() {
-      const n = reflect.integerOf(this.getAttribute('tabindex'));
+      const n = reflect.integerOf(ownAttr(this, 'tabindex'));
       return n >= -0x80000000 && n <= 0x7fffffff ? n : focusable(this) ? 0 : -1;
     },
-    set tabIndex(v) { this.setAttribute('tabindex', v | 0); },
+    set tabIndex(v) { putAttr(this, 'tabindex', v | 0); },
     get nonce() { return native.nonce(this) ?? ''; },
     set nonce(v) { native.nonce(this, `${v}`); },
   };
@@ -1874,27 +1873,29 @@
   }
   define(HTMLElement.prototype, {
     get hidden() {
-      const v = this.getAttribute('hidden');
+      const v = ownAttr(this, 'hidden');
       return v !== null && (/^until-found$/i.test(v) ? 'until-found' : true);
     },
     set hidden(v) {
-      if (typeof v === 'string' && /^until-found$/i.test(v)) this.setAttribute('hidden', 'until-found');
-      else this.toggleAttribute('hidden', !!v);
+      if (typeof v === 'string' && /^until-found$/i.test(v)) putAttr(this, 'hidden', 'until-found');
+      else flipAttr(this, 'hidden', !!v);
     },
-    get draggable() { return this.getAttribute('draggable') === 'true'; },
-    set draggable(v) { this.setAttribute('draggable', !!v); },
-    get spellcheck() { return this.getAttribute('spellcheck') !== 'false'; },
-    set spellcheck(v) { this.setAttribute('spellcheck', !!v); },
-    get translate() { return this.getAttribute('translate') !== 'no'; },
-    set translate(v) { this.setAttribute('translate', v ? 'yes' : 'no'); },
-    get contentEditable() { return this.getAttribute('contenteditable') ?? 'inherit'; },
-    set contentEditable(v) { this.setAttribute('contenteditable', v); },
+    get draggable() { return ownAttr(this, 'draggable') === 'true'; },
+    set draggable(v) { putAttr(this, 'draggable', !!v); },
+    get spellcheck() { return ownAttr(this, 'spellcheck') !== 'false'; },
+    set spellcheck(v) { putAttr(this, 'spellcheck', !!v); },
+    get translate() { return ownAttr(this, 'translate') !== 'no'; },
+    set translate(v) { putAttr(this, 'translate', v ? 'yes' : 'no'); },
+    get contentEditable() { return ownAttr(this, 'contenteditable') ?? 'inherit'; },
+    set contentEditable(v) { putAttr(this, 'contenteditable', v); },
     get isContentEditable() {
-      const v = this.closest('[contenteditable]')?.getAttribute('contenteditable');
+      const holder = this.closest('[contenteditable]');
+      const v = holder ? ownAttr(holder, 'contenteditable') : undefined;
       return v !== undefined && v !== 'false';
     },
     get innerText() { return this.textContent; },
     set innerText(text) {
+      if (internals.typed !== undefined && apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
       this.textContent = '';
       `${text}`.split(/\r\n|\r|\n/).forEach((line, i) => {
         if (i) this.appendChild(document.createElement('br'));
@@ -1938,7 +1939,7 @@
   // Names of the custom elements that take part in forms.
   const formNames = [];
   const formOwner = (element) => {
-    const id = element.getAttribute('form');
+    const id = ownAttr(element, 'form');
     return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
   };
   // `validity` of an element: `flags()` is what is wrong now.
@@ -1951,7 +1952,7 @@
   lazy('ValidityState', () => {
     class ValidityState {
       #flags;
-      constructor(...[key, flags]) { guard(key); this.#flags = flags; }
+      constructor(key = undefined, flags = undefined) { guard(key); this.#flags = flags; }
       static { internals.validityFlag = (v, name) => !!v.#flags()[name]; }
       get valid() {
         const now = this.#flags();
@@ -1995,7 +1996,7 @@
         const around = this.#element.closest('label');
         return native.nodeList(this.#element, around && !byId.includes(around) ? [around, ...byId] : byId);
       }
-      get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
+      get willValidate() { return ownAttr(this.#inForm(), 'disabled') === null; }
       get validity() {
         this.#inForm();
         return validityOf(this.#element, () => this.#flags);
@@ -2013,11 +2014,9 @@
         this.#message = bad ? `${message}` : '';
       }
       checkValidity() {
-        if (this.validity.valid) return true;
-        dispatch(this.#element, new Event('invalid', { cancelable: true }), true);
-        return false;
+        return internals.examine([this.#inForm()]);
       }
-      reportValidity() { return this.checkValidity(); }
+      reportValidity() { return internals.examine([this.#inForm()], true); }
     }
     const said = new WeakMap();
     for (const name of ownKeys(Element.prototype)) {
@@ -2044,8 +2043,8 @@
     get clonable() { return rare(5).rootInfo(this)[4]; },
     get serializable() { return rare(5).rootInfo(this)[5]; },
     get innerHTML() { return rare(5).getHTML(this, false, []); },
-    set innerHTML(html) { native.setMarkup(this, html); },
-    setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
+    set innerHTML(html) { native.setMarkup(this, html, false, 'ShadowRoot innerHTML'); },
+    setHTMLUnsafe(html) { native.setMarkup(this, html, true, 'ShadowRoot setHTMLUnsafe'); },
     getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     get activeElement() {
       const active = native.focused(0);
@@ -2090,12 +2089,12 @@
     for (const host of rare(5).shadowHosts()) {
       const visible = new Set();
       for (const slot of native.shadowRoot(host, true).querySelectorAll('slot')) {
-        if (!slot.closest('[hidden]')) visible.add(slot.getAttribute('name') ?? '');
+        if (!slot.closest('[hidden]')) visible.add(ownAttr(slot, 'name') ?? '');
       }
       for (const child of [...host.childNodes]) {
         if (child instanceof Element) {
-          if (visible.has(child.getAttribute('slot') ?? '')) continue;
-          native.setStyle(child, `${child.getAttribute('style') ?? ''};display:none !important`);
+          if (visible.has(ownAttr(child, 'slot') ?? '')) continue;
+          native.setStyle(child, `${ownAttr(child, 'style') ?? ''};display:none !important`);
         } else if (child instanceof Text && !visible.has('')) {
           child.data = '';
         }
@@ -2114,18 +2113,23 @@
     let lastObserver = 0;
     const mutationKinds = ['childList', 'attributes', 'characterData'];
     class MutationRecord {
-      constructor(key, [kind, target, added, removed, previous, next, name, old]) {
+      // `[kind, target, added, removed, previous, next, name, old]`
+      #r;
+      constructor(key, r) {
         guard(key);
-        this.type = mutationKinds[kind];
-        this.target = target;
-        this.addedNodes = added ?? [];
-        this.removedNodes = removed ?? [];
-        this.previousSibling = previous;
-        this.nextSibling = next;
-        this.attributeName = name;
-        this.attributeNamespace = null;
-        this.oldValue = old;
+        r[2] ??= [];
+        r[3] ??= [];
+        this.#r = r;
       }
+      get type() { return mutationKinds[this.#r[0]]; }
+      get target() { return this.#r[1]; }
+      get addedNodes() { return this.#r[2]; }
+      get removedNodes() { return this.#r[3]; }
+      get previousSibling() { return this.#r[4]; }
+      get nextSibling() { return this.#r[5]; }
+      get attributeName() { return this.#r[6]; }
+      get attributeNamespace() { return this.#r[8]; }
+      get oldValue() { return this.#r[7]; }
     }
     tag(MutationRecord);
     const recordsOf = (id) => native.records(id).map((r) => {
@@ -2442,9 +2446,9 @@
     return definition?.localName === localName ? definition : undefined;
   };
 
-  const attributeChanged = (element, definition, name, old, value) => {
+  const attributeChanged = (element, definition, name, old, value, space) => {
     if (definition.observed.has(name) && definition.attributeChanged) {
-      apply(definition.attributeChanged, element, [name, old, value, null]);
+      apply(definition.attributeChanged, element, [name, old, value, space]);
     }
   };
   const guarded = (f) => {
@@ -2468,28 +2472,36 @@
     }
     upgraded.set(element, definition);
     for (const name of element.getAttributeNames()) {
-      guarded(() => attributeChanged(element, definition, name, null, element.getAttribute(name)));
+      const value = ownAttr(element, name);
+      const attr = value === null ? element.getAttributeNode(name) : null;
+      if (attr === null) guarded(() => attributeChanged(element, definition, name, null, value, null));
+      else guarded(() => attributeChanged(element, definition, attr.localName, null, attr.value, attr.namespaceURI));
     }
   };
   // Called by native code: 0 connected, 1 disconnected, 2 attribute, 3 made as
-  // a copy, 4 moved by `moveBefore`.
-  const reactions = (element, kind, name, old) => {
+  // a copy, 4 moved by `moveBefore`, 5 came from another document.
+  const reactions = (element, kind, name, old, space) => {
     const definition = definitionOf(element);
     if (definition === undefined) {
-      if (kind === 2 && element.localName === 'canvas') canvasParts?.resized(element);
+      if (kind === 2 && space === null && element.localName === 'canvas') canvasParts?.resized(element);
       return;
     }
     let state = upgraded.get(element);
+    if (kind === 5) {
+      // Here `name` and `old` are the documents.
+      if (state?.adopted) apply(state.adopted, element, [name, old]);
+      return;
+    }
     if (state === undefined) {
-      if (kind === 1 || kind === 2) return;
+      if (kind === 1 || kind === 2 || inert.has(element.ownerDocument)) return;
       upgrade(element, definition);
       state = upgraded.get(element);
       if (kind === 0 && !element.isConnected) return;
     }
     if (!state) return;
     if (kind === 2) {
-      attributeChanged(element, state, name, old, element.getAttribute(name));
-      if (name === 'disabled' && state.formAssociated && (old === null) === element.hasAttribute(name)) {
+      attributeChanged(element, state, name, old, native.attributeNS(element, space, name, 0), space);
+      if (space === null && name === 'disabled' && state.formAssociated && (old === null) === (ownAttr(element, name) !== null)) {
         apply(state.formDisabled ?? Object, element, [old === null]);
       }
       return;
@@ -2525,16 +2537,16 @@
       const node = kind === 1 ? apply(createTextNode, document, [data === undefined ? '' : `${data}`])
         : kind === 2 ? apply(createComment, document, [data === undefined ? '' : `${data}`])
           : kind === 3 ? apply(createDocumentFragment, document, [])
-            : dressInert(native.documentOf(null), 'application/xml', 'about:blank');
+            : dressInert(native.documentOf(null, 'application/xml'), Document.prototype);
       const { prototype } = newTarget;
-      if (kind === 4) dressAs(prototype ?? Document.prototype, node);
-      else if (typeof prototype === 'object' && prototype !== null && prototype !== getPrototypeOf(node)) setPrototypeOf(node, prototype);
+      if (typeof prototype === 'object' && prototype !== null && prototype !== getPrototypeOf(node)) setPrototypeOf(node, prototype);
       return node;
     }
     const definition = byConstructor.get(newTarget);
     if (definition === undefined) throw new TypeError('Illegal constructor');
     const extending = definition.localName !== definition.name;
-    if (extending === (data === undefined) || extending && definition.base !== data) throw new TypeError('Illegal constructor');
+    // Of elements without an interface of their own, it is HTMLElement.
+    if ((definition.base ?? HTMLElement.prototype) !== (data ?? HTMLElement.prototype)) throw new TypeError('Illegal constructor');
     const waiting = constructing[constructing.length - 1];
     if (waiting !== undefined && definitionOf(waiting) === definition) {
       constructing[constructing.length - 1] = undefined;
@@ -2559,7 +2571,7 @@
     }
   };
   section('CustomElementRegistry', () => {
-    const validName = /^(?!(?:annotation-xml|color-profile|font-face(?:-(?:src|uri|format|name))?|missing-glyph)$)[a-z][^A-Z\s/>]*-[^A-Z\s/>]*$/;
+    const validName = /^(?!(?:annotation-xml|color-profile|font-face(?:-(?:src|uri|format|name))?|missing-glyph)$)[a-z][^A-Z\0\t\n\f\r />]*-[^A-Z\0\t\n\f\r />]*$/;
     class CustomElementRegistry {
       constructor(key) { guard(key); }
       define(name, constructor, options) {
@@ -2582,7 +2594,7 @@
           }
         }
         const { prototype } = constructor;
-        if (typeof prototype !== 'object' || prototype === null) throw new TypeError('the constructor has no prototype');
+        if (prototype === null || typeof prototype !== 'object' && typeof prototype !== 'function') throw new TypeError('the constructor has no prototype');
         const callback = (key) => {
           const f = prototype[`${key}Callback`];
           if (f !== undefined && typeof f !== 'function') throw new TypeError(`${key}Callback is not a function`);
@@ -2624,28 +2636,40 @@
             rare(8).nameIs(element, is);
             return made(element, definitionOf(element));
           };
+          // What its class makes for a name, if that is an element as it should
+          // be.
+          const build = (definition) => {
+            try {
+              const element = new definition.constructor();
+              if (!isElement(element) || element.namespaceURI !== XHTML) throw new TypeError('the constructor made no element of HTML');
+              if (element.hasAttributes() || element.firstChild !== null || element.parentNode !== null
+                || element.ownerDocument !== document || element.localName !== definition.localName) {
+                throw new DOMException('the constructor made something else than a new element', 'NotSupportedError');
+              }
+              return element;
+            } catch (e) {
+              native.report(e);
+            }
+          };
+          const failed = (element) => {
+            upgraded.set(element, null);
+            return setPrototypeOf(element, window.HTMLUnknownElement.prototype);
+          };
           define(Document.prototype, {
             createElement(tagName, options = undefined) {
               if (arguments.length === 0) need(arguments, 1);
               tagName = `${tagName}`;
               const is = isOf(options);
               const definition = definitions.get(tagName) ?? definitions.get(tagName.toLowerCase());
-              if (definition === undefined || definition.localName !== definition.name || is !== null) {
+              if (definition === undefined || definition.localName !== definition.name || is !== null || inert.has(this)) {
                 return named(apply(nativeCreate, this, [tagName]), is);
               }
-              try {
-                return new definition.constructor();
-              } catch (e) {
-                native.report(e);
-                const element = apply(nativeCreate, this, [tagName]);
-                upgraded.set(element, null);
-                return element;
-              }
+              return build(definition) ?? failed(apply(nativeCreate, this, [tagName]));
             },
             createElementNS(ns, name, options = undefined) {
               if (arguments.length < 2) need(arguments, 2);
               const element = apply(extended.createNS, this, [ns, name]);
-              if (element.namespaceURI !== XHTML) return element;
+              if (element.namespaceURI !== XHTML || inert.has(this)) return element;
               const is = isOf(options);
               return is === null ? made(element, definitionOf(element)) : named(element, is);
             },
@@ -2693,6 +2717,7 @@
       SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64,
       SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048,
     };
+    for (const name in NodeFilter) defineProperty(NodeFilter, name, { writable: false, configurable: false });
     // What native code asks about each node, or `undefined`.
     const asker = (filter) => {
       if (filter == null) return undefined;
@@ -2772,27 +2797,41 @@
 
   // The points of a range are kept by native code, which moves them along when
   // the tree changes; see `ranges.rs`.
-  section('AbstractRange StaticRange Range Selection', () => {
+  section('AbstractRange NodeRange StaticRange Range Selection', () => {
+    let keep;
+    let point;
     class AbstractRange {
-      constructor(key) { guard(key); }
+      // The number of a live range, or the points.
+      #at;
+      constructor(key = undefined) { guardHeir(key); }
+      get startOffset() { return point(this, 1); }
+      get endOffset() { return point(this, 3); }
+      get collapsed() { return point(this, 5); }
+      static {
+        keep = (range, at) => { range.#at = at; };
+        point = (range, i) => {
+          const at = range.#at;
+          return typeof at === 'number' ? rare(7).rangeGet(at, i) : i === 5 ? at[0] === at[2] && at[1] === at[3] : at[i];
+        };
+      }
     }
     tag(AbstractRange);
-    class StaticRange extends AbstractRange {
-      #init;
+    class NodeRange extends AbstractRange {
+      constructor(key = undefined) { guardHeir(key); super(heir); }
+      get startContainer() { return point(this, 0); }
+      get endContainer() { return point(this, 2); }
+    }
+    tag(NodeRange);
+    class StaticRange extends NodeRange {
       constructor(init) {
-        super(only);
+        super(heir);
         const { startContainer, startOffset, endContainer, endOffset } = init;
         for (const node of [startContainer, endContainer]) {
           if (!isNode(node) && !isA('Attr', node)) throw new TypeError('a container is not a node');
           if (node.nodeType === 10 || node.nodeType === 2) throw new DOMException('a range cannot be in a doctype', 'InvalidNodeTypeError');
         }
-        this.#init = [startContainer, startOffset >>> 0, endContainer, endOffset >>> 0];
+        keep(this, [startContainer, startOffset >>> 0, endContainer, endOffset >>> 0]);
       }
-      get startContainer() { return this.#init[0]; }
-      get startOffset() { return this.#init[1]; }
-      get endContainer() { return this.#init[2]; }
-      get endOffset() { return this.#init[3]; }
-      get collapsed() { return this.#init[0] === this.#init[2] && this.#init[1] === this.#init[3]; }
     }
     tag(StaticRange);
     let selecting = false;
@@ -2805,21 +2844,16 @@
         dispatch(document, new Event('selectionchange'), true);
       });
     };
-    class Range extends AbstractRange {
+    class Range extends NodeRange {
       #id;
-      constructor(key, id) {
-        super(only);
-        this.#id = rare(7).rangeNew(this, key === only ? id : undefined);
+      constructor() {
+        super(heir);
+        keep(this, this.#id = rare(7).rangeNew(this, arguments[0] === only ? arguments[1] : undefined));
       }
       #set(how, node, offset) { if (rare(7).rangeSet(this.#id, how, node, offset)) selected(); }
-      get startContainer() { return rare(7).rangeGet(this.#id, 0); }
-      get startOffset() { return rare(7).rangeGet(this.#id, 1); }
-      get endContainer() { return rare(7).rangeGet(this.#id, 2); }
-      get endOffset() { return rare(7).rangeGet(this.#id, 3); }
-      get collapsed() { return rare(7).rangeGet(this.#id, 5); }
       get commonAncestorContainer() { return rare(7).rangeGet(this.#id, 4); }
-      setStart(node, offset) { this.#set(0, node, offset); }
-      setEnd(node, offset) { this.#set(1, node, offset); }
+      setStart(node, offset) { need(arguments, 2); this.#set(0, node, offset); }
+      setEnd(node, offset) { need(arguments, 2); this.#set(1, node, offset); }
       setStartBefore(node) { this.#set(2, node); }
       setStartAfter(node) { this.#set(4, node); }
       setEndBefore(node) { this.#set(3, node); }
@@ -2838,8 +2872,8 @@
         if (how > 3) throw new DOMException('there is no such comparison', 'NotSupportedError');
         return rare(7).rangeOrder(this.#id, how, other.#id);
       }
-      comparePoint(node, offset) { return rare(7).rangePoint(this.#id, node, offset, 0); }
-      isPointInRange(node, offset) { return rare(7).rangePoint(this.#id, node, offset, 1); }
+      comparePoint(node, offset) { need(arguments, 2); return rare(7).rangePoint(this.#id, node, offset, 0); }
+      isPointInRange(node, offset) { need(arguments, 2); return rare(7).rangePoint(this.#id, node, offset, 1); }
       intersectsNode(node) { return rare(7).rangePoint(this.#id, node, 0, 2); }
       cloneContents() { return rare(7).rangeTake(this.#id, 0); }
       extractContents() { return rare(7).rangeTake(this.#id, 1); }
@@ -2980,20 +3014,21 @@
     }
     tag(Selection);
     const selection = new Selection(only);
-    return { AbstractRange, StaticRange, Range, Selection, selection };
+    return { AbstractRange, NodeRange, StaticRange, Range, Selection, selection };
   });
   const getSelection = () => values.selection ?? (the('Selection'), values.selection);
 
   // ----- the document -----
 
-  // A document without a window, for `createHTMLDocument` and `DOMParser`: a
-  // fragment dressed up as one. Its scripts never run.
+  // A document without a window, for `createHTMLDocument` and `DOMParser`: to
+  // native code a fragment. Its scripts never run. With it, what is only known
+  // here: `implementation` and `sheets`.
   const inert = new WeakMap();
   const XHTML = 'http://www.w3.org/1999/xhtml';
-  const inertDocument = (markup, type = 'text/html') => {
-    const doc = rare(5).parseDocument(markup, type);
+  const inertDocument = (markup, type = 'text/html', url = undefined, title = undefined) => {
+    const doc = rare(5).parseDocument(markup, type, url, title);
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);
-    return dressInert(doc, type);
+    return dressInert(doc, the(type === 'text/html' ? 'HTMLDocument' : 'XMLDocument').prototype);
   };
   const setBody = function (body) {
     if (body !== null && !(body instanceof HTMLElement)) throw new TypeError('the parameter is not an HTMLElement');
@@ -3007,77 +3042,13 @@
     else root.appendChild(body);
   };
   defineProperty(Document.prototype, 'body', {
-    ...Object.getOwnPropertyDescriptor(Document.prototype, 'body'), set: setBody,
+    ...getOwnPropertyDescriptor(Document.prototype, 'body'), set: setBody,
   });
-  // `url` is `about:blank` if script made it from nothing.
-  const dressInert = (doc, type, url = document.URL) => {
-    const isHtml = type === 'text/html';
-    inert.set(doc, doc);
-    const part = (...names) => {
-      const root = doc.documentElement;
-      if (root?.localName !== 'html' || root.namespaceURI !== XHTML) return null;
-      return [...root.children].find((c) => names.includes(c.localName) && c.namespaceURI === XHTML) ?? null;
-    };
-    const make = (name) => native.madeBy(doc, isHtml ? apply(nativeCreate, document, [name])
-      : apply(extended.createNS, document, [type === 'application/xhtml+xml' ? XHTML : null, name]));
-    let implementation;
-    defineProperties(doc, {
-      nodeType: { value: 9 },
-      nodeName: { value: '#document' },
-      documentElement: { get: () => doc.firstElementChild, configurable: true },
-      doctype: { get: () => [...doc.childNodes].find((n) => n.nodeType === 10) ?? null },
-      head: { get: () => part('head'), configurable: true },
-      body: { get: () => part('body', 'frameset'), set: setBody, configurable: true },
-      title: {
-        get: () => (doc.querySelector('title')?.textContent ?? '').replace(/[\t\n\f\r ]+/g, ' ').trim(),
-        set(v) {
-          let title = doc.querySelector('title');
-          if (!title) doc.head?.appendChild(title = make('title'));
-          if (title) title.textContent = v;
-        },
-      },
-      contentType: { value: type },
-      defaultView: { value: null },
-      location: { value: null },
-      URL: { value: url },
-      documentURI: { value: url },
-      readyState: { value: 'complete' },
-      compatMode: { value: isHtml && doc.firstChild?.nodeType !== 10 ? 'BackCompat' : 'CSS1Compat' },
-      characterSet: { value: 'UTF-8' },
-      implementation: { get: () => implementation ??= new (the('DOMImplementation'))(only, doc) },
-      cookie: { value: '', writable: true },
-      adoptedStyleSheets: { value: [], writable: true },
-      activeElement: { value: null },
-      createElement: { value: make },
-      charset: { value: 'UTF-8' },
-      inputEncoding: { value: 'UTF-8' },
-      createRange: {
-        value() {
-          const range = document.createRange();
-          range.setStart(doc, 0);
-          return range;
-        },
-      },
-      createCDATASection: {
-        value(data) {
-          if (isHtml) throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError');
-          return native.madeBy(doc, rare(5).nodeOf(4, data));
-        },
-      },
-    });
-    for (const name of ['createElementNS', 'createTextNode', 'createComment', 'createProcessingInstruction',
-      'createDocumentFragment', 'createTreeWalker', 'createNodeIterator', 'createEvent',
-      'createAttributeNS', 'importNode']) {
-      defineProperty(doc, name, { value: (...args) => native.madeBy(doc, document[name](...args)) });
-    }
-    defineProperty(doc, 'adoptNode', { value: (node) => apply(Document.prototype.adoptNode, doc, [node]) });
-    for (const name of ['getElementsByTagName', 'getElementsByClassName']) {
-      defineProperty(doc, name, { value: (x) => doc.querySelectorAll(
-        name === 'getElementsByTagName' ? x : `${x}`.trim().split(/\s+/).map((c) => '.' + CSS.escape(c)).join('')) });
-    }
-    defineProperty(doc, 'getElementsByTagNameNS', { value: { getElementsByTagNameNS(ns, name) { need(arguments, 2); return byNamespace(doc, ns, name); } }.getElementsByTagNameNS });
-    dressAs(the(isHtml ? 'HTMLDocument' : 'XMLDocument').prototype, doc);
-    return doc;
+  const noLocation = { get: () => null, set() {}, enumerable: true };
+  const dressInert = (doc, prototype) => {
+    inert.set(doc, {});
+    if (getPrototypeOf(doc) !== prototype) setPrototypeOf(doc, prototype);
+    return defineProperty(doc, 'location', noLocation);
   };
   // `document.open`, `write` and `close`.
   const canWrite = (doc) => {
@@ -3117,8 +3088,8 @@
       constructor(key, doc) { guard(key); this.#document = doc; }
       hasFeature() { return true; }
       createHTMLDocument(title) {
-        return inertDocument(title === undefined ? '<!DOCTYPE html>'
-          : `<!DOCTYPE html><title>${`${title}`.replace(/[<&]/g, (c) => `&#${c.charCodeAt()};`)}</title>`);
+        return title === undefined ? inertDocument('<!DOCTYPE html>', undefined, 'about:blank')
+          : inertDocument('<!DOCTYPE html><title></title>', undefined, 'about:blank', `${title}`);
       }
       createDocument(ns, name, doctype = null) {
         need(arguments, 2);
@@ -3126,9 +3097,9 @@
         if (doctype !== null && !(doctype instanceof DocumentType)) throw new TypeError('the parameter is not a DocumentType');
         const type = ns === XHTML ? 'application/xhtml+xml' : ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml';
         const root = name === null || name === '' ? null : document.createElementNS(ns, name);
-        const doc = native.documentOf(doctype);
+        const doc = native.documentOf(doctype, type);
         if (root) doc.appendChild(root);
-        return dressInert(doc, type, 'about:blank');
+        return dressInert(doc, the('XMLDocument').prototype);
       }
       createDocumentType(name, publicId, systemId) {
         need(arguments, 3);
@@ -3138,7 +3109,10 @@
     tag(DOMImplementation);
     const implementation = new DOMImplementation(only, document);
     class DOMParser {
-      parseFromString(text, type) { return inertDocument(text, `${type}`); }
+      parseFromString(text, type) {
+        if (internals.typed !== undefined) text = internals.typed('TrustedHTML', text, 'DOMParser parseFromString');
+        return inertDocument(text, `${type}`);
+      }
     }
     tag(DOMParser);
     class XMLSerializer {
@@ -3154,7 +3128,7 @@
     parseHTMLUnsafe(html) {
       // Not like a parsed document: with the shadow roots it declares.
       const doc = inertDocument('');
-      native.setMarkup(doc.documentElement, html, true);
+      native.setMarkup(doc.documentElement, html, true, 'Document parseHTMLUnsafe');
       return doc;
     },
   });
@@ -3227,15 +3201,31 @@
     images: list(0), forms: list(1), links: list(2), scripts: list(3), embeds: list(4), plugins: list(4),
     anchors: list(5), applets: list(6),
   });
+  const localNameOf = getOwnPropertyDescriptor(Element.prototype, 'localName').get;
+  // `document.write`. The text is put together only here, so that what was
+  // checked is what is written.
+  const writeParts = (doc, parts, end) => {
+    let text = '';
+    if (internals.typed !== undefined) text = internals.typedParts(parts, end === '' ? 'Document write' : 'Document writeln', doc);
+    else for (let i = 0; i < parts.length; i++) text += `${parts[i]}`;
+    text += end;
+    canWrite(doc);
+    if (inert.has(doc)) return writeInert(doc, text);
+    const kind = rare(5).writeKind();
+    if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
+    if (kind === 1) openDocument();
+    if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
+  };
   define(Document.prototype, {
     // If the embedder has no cookies, they are kept for the lifetime of the
     // page and never sent.
     get cookie() {
+      if (inert.has(this)) return '';
       return native.cookie() ?? [...cookies].map(([k, v]) => (k ? `${k}=${v}` : v)).join('; ');
     },
     set cookie(text) {
       text = `${text}`;
-      if (native.cookie(text)) return;
+      if (inert.has(this) || native.cookie(text)) return;
       const [pair, ...attributes] = text.split(';');
       const at = pair.indexOf('=');
       const name = at < 0 ? '' : pair.slice(0, at).trim();
@@ -3247,42 +3237,50 @@
       if (gone) cookies.delete(name);
       else if (cookies.size < 200 && pair.length < 4096) cookies.set(name, pair.slice(at + 1).trim());
     },
-    get referrer() { return rare(8).player(5); },
-    get domain() { return parts.hostname; },
+    get referrer() { return inert.has(this) ? '' : rare(8).player(5); },
+    get domain() { return inert.has(this) ? '' : parts.hostname; },
     set domain(v) {},
-    get characterSet() { return native.encoding(0); },
+    get characterSet() { return native.encoding(this); },
     get charset() { return this.characterSet; },
     get inputEncoding() { return this.characterSet; },
-    get contentType() { return 'text/html'; },
+    get contentType() { return native.contentType(this); },
     get lastModified() { return new Date(timeOrigin).toLocaleString('en-US'); },
-    get visibilityState() { return 'visible'; },
-    get hidden() { return false; },
+    get visibilityState() { return inert.has(this) ? 'hidden' : 'visible'; },
+    get hidden() { return inert.has(this); },
     get fullscreenElement() { return fullscreenIn(this); },
     get fullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
     get pointerLockElement() { return null; },
     get activeElement() {
+      if (inert.has(this)) return null;
       const active = native.focused(0);
       return active === null ? this.body : native.retarget(active, document);
     },
     get scrollingElement() { return this.documentElement; },
     get dir() { return this.documentElement?.dir ?? ''; },
-    set dir(v) { this.documentElement?.setAttribute('dir', v); },
+    set dir(v) { if (this.documentElement) putAttr(this.documentElement, 'dir', v); },
     get designMode() { return 'off'; },
     set designMode(v) {},
     get doctype() {
       for (let n = this.firstChild; n; n = n.nextSibling) if (n.nodeType === 10) return n;
       return null;
     },
-    get implementation() { return values.implementation ?? (the('DOMImplementation'), values.implementation); },
+    get implementation() {
+      const own = inert.get(this);
+      if (own) return own.implementation ??= new (the('DOMImplementation'))(only, this);
+      return values.implementation ?? (the('DOMImplementation'), values.implementation);
+    },
     get styleSheets() {
       const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
       return asList('StyleSheetList', all);
     },
-    get adoptedStyleSheets() { return adoptedBy(document).proxy; },
-    set adoptedStyleSheets(v) { adoptedBy(document).replace(v); },
+    get adoptedStyleSheets() { return inert.has(this) ? inert.get(this).sheets ??= [] : adoptedBy(document).proxy; },
+    set adoptedStyleSheets(v) {
+      if (inert.has(this)) inert.get(this).sheets = [...v];
+      else adoptedBy(document).replace(v);
+    },
     get fonts() { return values.fonts ?? (the('FontFace'), values.fonts); },
     get timeline() { return { currentTime: native.now() }; },
-    hasFocus() { return true; },
+    hasFocus() { return !inert.has(this); },
     createEvent(kind) {
       const name = legacyEvents[`${kind}`.toLowerCase()];
       if (!name) throw new DOMException(`there are no events of the kind ${kind}`, 'NotSupportedError');
@@ -3290,31 +3288,41 @@
       internals.uninitialized(event);
       return event;
     },
-    createRange() { return new (the('Range'))(); },
+    createRange() {
+      const range = new (the('Range'))();
+      if (this !== document) range.setStart(this, 0);
+      return range;
+    },
     createTreeWalker(root, show = 0xffffffff, filter = null) { return new (the('TreeWalker'))(only, root, show, filter); },
     createNodeIterator(root, show = 0xffffffff, filter = null) { return new (the('NodeIterator'))(only, root, show, filter); },
     createAttribute(name) {
       need(arguments, 1);
       name = `${name}`;
       if (!/^[^\0\t\n\f\r /=>]+$/.test(name)) throw new DOMException('that is no name of an attribute', 'InvalidCharacterError');
-      return new (the('Attr'))(only, null, (inert.get(this) ?? document).contentType === 'text/html' ? name.toLowerCase() : name, '');
+      return new (the('Attr'))(only, null, this.contentType === 'text/html' ? name.toLowerCase() : name, '');
     },
-    createCDATASection(text) { throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError'); },
+    createCDATASection(text) {
+      need(arguments, 1);
+      if (this.contentType === 'text/html') throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError');
+      text = `${text}`;
+      if (text.includes(']]>')) throw new DOMException('the text would end the section', 'InvalidCharacterError');
+      return native.madeBy(this, rare(5).nodeOf(4, text));
+    },
     createProcessingInstruction(target, data) {
       if (!xmlName.test(target = `${target}`)) throw new DOMException('the target is not a name', 'InvalidCharacterError');
-      return rare(5).nodeOf(7, data, target);
+      return native.madeBy(this, rare(5).nodeOf(7, data, target));
     },
     importNode(node, deep = false) {
       need(arguments, 1);
       const copy = native.madeBy(this, node.cloneNode(deep));
       native.adopt(this, copy);
-      upgradeTree(copy);
+      if (this === document) upgradeTree(copy);
       return copy;
     },
     adoptNode(node) {
       if (node instanceof ShadowRoot) throw new DOMException('a shadow root stays with its host', 'HierarchyRequestError');
       if (native.adopt(this, node)) return node;
-      const from = inert.get(node.getRootNode()) ?? document;
+      const from = node.ownerDocument;
       node.parentNode?.removeChild(node);
       native.madeBy(this, node);
       if (from !== this && definitions.size > 0) {
@@ -3333,9 +3341,10 @@
       need(arguments, 2);
       return byNamespace(this, ns, name);
     },
-    getSelection,
+    getSelection() { return inert.has(this) ? null : getSelection(); },
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
     elementsFromPoint(x, y) {
+      if (inert.has(this)) return [];
       x = Number(x);
       y = Number(y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('the place is not a number');
@@ -3370,16 +3379,8 @@
     queryCommandSupported() { return false; },
     queryCommandEnabled() { return false; },
     exitFullscreen() { return fullscreen().leave(this); },
-    write(...text) {
-      text = text.join('');
-      canWrite(this);
-      if (inert.has(this)) return writeInert(this, text);
-      const kind = rare(5).writeKind();
-      if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
-      if (kind === 1) openDocument();
-      if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
-    },
-    writeln(...text) { this.write(...text, '\n'); },
+    write(...text) { writeParts(this, text, ''); },
+    writeln(...text) { writeParts(this, text, '\n'); },
     open(...args) {
       if (args.length > 2) return window.open(...args);
       canWrite(this);
@@ -3403,8 +3404,8 @@
   for (const [name, attribute] of [['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'],
     ['alinkColor', 'alink'], ['bgColor', 'bgcolor']]) {
     accessor(Document.prototype, name,
-      function get() { return this.body?.getAttribute(attribute) ?? ''; },
-      function set(v) { this.body?.setAttribute(attribute, v === null ? '' : v); });
+      function get() { return (this.body && ownAttr(this.body, attribute)) ?? ''; },
+      function set(v) { if (this.body) putAttr(this.body, attribute, v === null ? '' : v); });
   }
   section('FontFace', () => {
     // Fonts of the page load with its style sheets, not from script.

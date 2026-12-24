@@ -1,5 +1,6 @@
 //! What the runtime does for the security of a page: content security policy,
 //! request options, cookies, muted errors, navigation and the clock.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -40,6 +41,7 @@ struct World {
 struct Host(Rc<RefCell<World>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.0.borrow_mut().log.push(message.to_owned());
     }
@@ -944,7 +946,7 @@ fn replaced_methods_do_not_change_what_is_refused() {
          RegExp.prototype.test = test;
          const values = Array.prototype[Symbol.iterator];
          Array.prototype[Symbol.iterator] = function* () { for (let i = 0; i < this.length; i++) yield i === 10 ? origin : this[i] };
-         new Worker('https://other.example/w.js');
+         try { new Worker('https://other.example/w.js') } catch (e) { console.log(e.name) }
          Array.prototype[Symbol.iterator] = values;
          String.prototype.startsWith = String.prototype.includes = () => false;
          String.prototype.split = () => [];
@@ -953,7 +955,209 @@ fn replaced_methods_do_not_change_what_is_refused() {
     js.run_until_idle(LONG);
     let world = host.0.borrow();
     assert!(world.requests.is_empty());
-    assert!(world.log.iter().any(|l| l.contains("the script has another origin")), "{:?}", world.log);
+    assert!(world.log.iter().any(|l| l.contains("SecurityError")), "{:?}", world.log);
     let files = world.log.iter().filter(|l| l.contains("Not allowed to load local resource")).count();
     assert_eq!(files, 3, "{:?}", world.log);
+}
+
+struct Painter;
+
+impl JsHost for Painter {
+    no_trusted_types!();
+    fn log(&mut self, _: LogLevel, _: &str) {}
+    fn uncaught(&mut self, _: &JsError) {}
+    fn draws_canvas(&mut self) -> bool {
+        true
+    }
+    fn canvas_open(&mut self, _: lean_js::CanvasId, _: Option<NodeId>, _: u32, _: u32) -> bool {
+        true
+    }
+}
+
+/// Every function that a page can replace notes what it sees, while much of the
+/// API is used. None of it may open the way to what is inside.
+#[test]
+fn replaced_functions_see_nothing_from_inside() {
+    const WATCH: &str = r##"
+      const { apply, construct, ownKeys, getPrototypeOf, setPrototypeOf, defineProperty, getOwnPropertyDescriptor } = { ...Object, ...Reflect, apply: Reflect.apply, construct: Reflect.construct, ownKeys: Reflect.ownKeys,
+        getPrototypeOf: Object.getPrototypeOf, setPrototypeOf: Object.setPrototypeOf, defineProperty: Object.defineProperty, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor };
+      var seen = [], from = [], on = false, busy = false, undo = [];
+      const note = (v, where) => { if ((typeof v === 'object' && v !== null || typeof v === 'function' || typeof v === 'symbol') && seen.length < 400000) { const n = seen.length; seen[n] = v; from[n] = where; } };
+      const watch = (holder, name) => {
+        for (const key of ownKeys(holder)) {
+          const d = getOwnPropertyDescriptor(holder, key);
+          if (!d || typeof d.value !== 'function' || !d.configurable && !d.writable || key === 'constructor') continue;
+          const old = d.value, where = `${name}.${String(key)}`;
+          const made = function (...args) {
+            if (on && !busy) {
+              busy = true;
+              note(this, where);
+              for (let i = 0; i < args.length; i++) note(args[i], where);
+              busy = false;
+            }
+            const out = new.target ? construct(old, args, new.target === made ? old : new.target) : apply(old, this, args);
+            if (on && !busy) { busy = true; note(out, where); busy = false; }
+            return out;
+          };
+          try { made.prototype = old.prototype; for (const k of ownKeys(old)) if (!(k in made) || k === 'length') try { defineProperty(made, k, getOwnPropertyDescriptor(old, k)); } catch {} } catch {}
+          try { holder[key] = made; undo[undo.length] = [holder, key, d]; } catch {}
+          if (holder[key] !== made) try { defineProperty(holder, key, { ...d, value: made }); undo[undo.length] = [holder, key, d]; } catch {}
+        }
+      };
+      // The parents of classes, which `super()` looks up each time.
+      const parents = () => {
+        for (const name of ownKeys(globalThis)) {
+          if (typeof name !== 'string' || !/^[A-Z]/.test(name)) continue;
+          const C = globalThis[name];
+          if (typeof C !== 'function') continue;
+          for (let c = C; ;) {
+            const parent = getPrototypeOf(c);
+            if (typeof parent !== 'function' || parent === getPrototypeOf(Function) || parent.hooked) break;
+            const hook = function (...args) {
+              for (let i = 0; i < args.length; i++) note(args[i], `parent of ${name}`);
+              return construct(parent, args, new.target);
+            };
+            hook.hooked = true;
+            hook.prototype = parent.prototype;
+            try { setPrototypeOf(c, hook); } catch { break; }
+            c = parent;
+          }
+        }
+      };
+      const inside = (v) => {
+        try { new TrustedHTML(v, 'x'); return 'the key'; } catch {}
+        try { new Blob(v, { bytes: 5, type: '' }).size.x; if (new Blob(v, { bytes: { length: 77777 }, type: '' }).size === 77777) return 'the key'; } catch {}
+        for (const k of ['requireTypes', 'blobBytes', 'tellHost', 'historyPush', 'setUrl', 'cssNames', 'part', 'readFile', 'evaluate2']) try { if (typeof v[k] === 'function' && ownKeys(v).includes(k)) return `an object with ${k}`; } catch {}
+      };
+      var found = () => {
+        const out = new Set();
+        const all = new Map();
+        for (let i = 0; i < seen.length; i++) if (!all.has(seen[i])) all.set(seen[i], from[i]);
+        for (const [v, where] of [...all]) if (typeof v === 'object' && v !== null) {
+          for (const k of ownKeys(v).slice(0, 50)) { try { const d = getOwnPropertyDescriptor(v, k); const x = d && d.value; if (x !== null && (typeof x === 'object' || typeof x === 'function') && !all.has(x)) all.set(x, `${where} (${String(k)})`); } catch {} }
+        }
+        for (const [v, where] of all) { const what = inside(v); if (what) out.add(`${what}: ${where}`); }
+        return [...out].join('\n');
+      };
+      0"##;
+    const START: &str = r#"
+      TrustedHTML; Blob; CSSStyleSheet; parents();
+      for (const name of ['Array', 'String', 'Number', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'RegExp', 'Date', 'Symbol', 'ArrayBuffer', 'Uint8Array', 'DataView', 'Error', 'Function', 'Iterator', 'EventTarget', 'Event', 'Node', 'Element', 'HTMLElement', 'Document', 'AbortSignal', 'DOMTokenList', 'NodeList']) { const C = globalThis[name]; watch(C, name); if (C.prototype) watch(C.prototype, `${name}.prototype`); }
+      for (const name of ['Object', 'Reflect', 'JSON', 'Math', 'CSS', 'performance', 'console', 'customElements', 'document', 'window']) watch(globalThis[name], name);
+      watch(getPrototypeOf(getPrototypeOf([][Symbol.iterator]())), 'Iterator.prototype'); watch(getPrototypeOf([][Symbol.iterator]()), 'ArrayIterator'); watch(getPrototypeOf(new Map().values()), 'MapIterator'); watch(getPrototypeOf(new Set().values()), 'SetIterator');
+      watch(getPrototypeOf(Uint8Array), 'TypedArray'); watch(getPrototypeOf(Uint8Array.prototype), 'TypedArray.prototype'); watch(Object.prototype, 'Object.prototype');
+      on = true; 0"#;
+    // Each on its own, as one may fail with what is replaced.
+    const USES: &[&str] = &[
+        "d.classList.add('x'); d.classList.toggle('y'); [...d.classList]; d.className = 'a b'; d.classList.replace('a', 'c')",
+        "d.style.color = 'red'; d.style.setProperty('margin', '1px'); d.style.cssText; getComputedStyle(d).color; d.dataset.x = 1; ({ ...d.dataset })",
+        "const s = document.createElement('style'); s.textContent = '@media print { a { color: red } } b { margin: 0; & i { top: 0 } } @layer a; @keyframes k { from { top: 0 } }'; document.head.append(s); for (const r of s.sheet.cssRules) r.cssText; s.sheet.insertRule('u { top: 1px }'); s.sheet.media.mediaText",
+        "const c = new CSSStyleSheet(); c.replaceSync('a { b: c }'); document.adoptedStyleSheets = [c]; document.adoptedStyleSheets.push(new CSSStyleSheet()); document.styleSheets[0]",
+        "const r = new ReadableStream({ start(c) { c.enqueue(1); c.close() } }); const [a, b] = r.tee(); a.getReader().read(); b.cancel()",
+        "const r = new ReadableStream({ type: 'bytes', pull(c) { c.byobRequest?.respond(1) } }); r.getReader({ mode: 'byob' }).read(new Uint8Array(4))",
+        "const t = new TransformStream(); const w = t.writable.getWriter(); w.write(1); t.readable.getReader().read(); new WritableStream({ write() {} }).getWriter().write(2); ReadableStream.from([1, 2]).pipeTo(new WritableStream())",
+        "const f = new File(['ab', new Uint8Array(3)], 'n', { type: 'a/b' }); f.slice(1).text(); f.stream().getReader().read(); new FileReader().readAsText(f); const l = URL.createObjectURL(f); fetch(l); URL.revokeObjectURL(l)",
+        "const p = trustedTypes.createPolicy('p' + Math.random(), { createHTML: (s) => s, createScript: (s) => s }); d.innerHTML = p.createHTML('<b>x</b>'); trustedTypes.isHTML(p.createHTML('x')); eval(p.createScript('1'))",
+        "const a = d.animate([{ opacity: 0 }, { opacity: 1 }], 100); a.pause(); a.effect.getKeyframes(); a.effect.getTiming(); new Animation(new KeyframeEffect(d, null, 5)); document.getAnimations(); document.timeline.currentTime",
+        "const r = document.createRange(); r.selectNode(d); r.cloneRange().toString(); getSelection().addRange(r); getSelection().toString(); new StaticRange({ startContainer: d, startOffset: 0, endContainer: d, endOffset: 0 }); document.createTreeWalker(d).nextNode(); document.createNodeIterator(d).nextNode()",
+        "customElements.define('x-' + Math.random().toString(36).slice(2).replace(/\\d/g, 'a'), class extends HTMLElement { static formAssociated = true; constructor() { super(); this.attachInternals().setFormValue('x') } }); customElements.whenDefined('x-z'); document.createElement('x-z')",
+        "const f = new FormData(); f.append('a', new Blob(['x'])); f.append('b', 'c'); [...f]; new Response(f).text(); new Request('/x', { method: 'POST', body: f, headers: { a: 'b' } }).clone(); Response.json({ a: 1 }).json(); Response.error(); Response.redirect('/y'); new Headers([['a', 'b']]).get('a')",
+        "fetch('/x', { signal: new AbortController().signal }).catch(() => {}); const x = new XMLHttpRequest(); x.open('GET', '/x'); x.setRequestHeader('a', 'b'); x.send(); x.abort(); navigator.sendBeacon('/b', 'x')",
+        "const u = new URL('/a?b=c#d', location.href); u.searchParams.append('e', 'f'); [...u.searchParams]; u.hash = 'x'",
+        "history.pushState({ a: 1 }, '', '#x'); navigation.navigate('#y'); navigation.entries(); navigation.currentEntry.getState(); location.hash = 'z'; history.replaceState(null, '')",
+        "const o = indexedDB.open('d'); o.onupgradeneeded = () => { const s = o.result.createObjectStore('s', { keyPath: 'k' }); s.createIndex('i', 'v'); s.put({ k: 1, v: 2 }); s.openCursor().onsuccess = (e) => e.target.result?.continue(); s.index('i').getAll(IDBKeyRange.only(2)) }; indexedDB.databases()",
+        "caches.open('c').then((c) => c.put('/x', new Response('y')).then(() => c.match('/x'))); localStorage.a = 1; localStorage.getItem('a'); ({ ...localStorage })",
+        "const m = new MessageChannel(); m.port1.onmessage = () => {}; m.port2.postMessage({ a: new Map([[1, new Set([2])]]), b: new Blob(['x']) }); postMessage(1, '*'); structuredClone(new Date()); new BroadcastChannel('x').postMessage(1)",
+        "const o = new MutationObserver(() => {}); o.observe(d, { childList: true, attributes: true }); d.append('x'); d.setAttribute('q', 1); o.takeRecords(); new ResizeObserver(() => {}).observe(d); new IntersectionObserver(() => {}).observe(d); new PerformanceObserver(() => {}).observe({ entryTypes: ['mark'] })",
+        "performance.mark('a'); performance.measure('b', 'a'); performance.getEntries(); performance.now(); performance.timing; performance.toJSON()",
+        "d.addEventListener('q', { handleEvent() {} }, { once: true, signal: new AbortController().signal }); d.dispatchEvent(new CustomEvent('q', { detail: 1, bubbles: true })).x; d.onclick = () => {}; d.click(); new MouseEvent('x', { view: window }); const e = document.createEvent('Event'); e.initEvent('x', true, true); e.composedPath()",
+        "const f = document.createElement('form'); f.innerHTML = '<input name=a required><select name=b><option>1</select><textarea name=c></textarea><button>x</button>'; d.append(f); f.elements.a; f.reportValidity(); f.elements.a.validity.valid; f.elements[1].options[0].selected; new FormData(f); f.reset(); f.requestSubmit()",
+        "const c = document.createElement('canvas'); const x = c.getContext('2d'); x.fillRect(0, 0, 1, 1); x.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'red'); x.measureText('a'); x.getImageData(0, 0, 1, 1); new Path2D('M0 0'); c.toBlob(() => {}); new OffscreenCanvas(1, 1).getContext('2d')",
+        "crypto.getRandomValues(new Uint8Array(4)); crypto.randomUUID(); crypto.subtle?.digest('SHA-256', new Uint8Array(1)); crypto.subtle?.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign'])",
+        "new DOMParser().parseFromString('<p>', 'text/html').querySelector('p'); new XMLSerializer().serializeToString(d); document.implementation.createHTMLDocument('x').title; document.implementation.createDocument(null, 'a', null); document.evaluate('//p', document).iterateNext(); document.createElement('p').attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'",
+        "new TextEncoder().encode('x'); new TextDecoder('utf-16le').decode(new Uint8Array(3), { stream: true }); atob(btoa('x')); new TextDecoderStream()",
+        "matchMedia('(min-width: 1px)').addListener(() => {}); screen.width; visualViewport.width; navigator.userAgent; navigator.userActivation.isActive; navigator.languages; navigator.permissions?.query({ name: 'geolocation' }); new Notification('x'); navigator.clipboard?.writeText('x').catch(() => {})",
+        "scheduler.postTask(() => {}, { priority: 'background' }); scheduler.yield(); new TaskController().setPriority('background'); requestIdleCallback(() => {}); requestAnimationFrame(() => {}); setTimeout(() => {}, 0); queueMicrotask(() => {}); AbortSignal.timeout(5); AbortSignal.any([AbortSignal.abort()])",
+        "const v = document.createElement('video'); v.play().catch(() => {}); v.addTextTrack('subtitles'); v.buffered.length; new Audio(); new Image(); new Option('a'); navigator.mediaSession.metadata = new MediaMetadata({ title: 'x' })",
+        "const i = document.createElement('iframe'); document.body.append(i); i.contentWindow?.document; i.contentWindow?.postMessage(1, '*'); i.remove(); open('/x'); new Worker(URL.createObjectURL(new Blob(['1']))); new WebSocket('wss://example.com/'); new EventSource('/e')",
+        "const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.className.baseVal; s.innerHTML = '<rect width=1 />'; s.firstChild.width.baseVal.value; s.createSVGPoint?.(); new DOMMatrix([1, 0, 0, 1, 0, 0]).inverse(); new DOMRect(1).toJSON(); d.getBoundingClientRect(); d.getClientRects()",
+        "document.cookie = 'a=b'; document.write(''); document.title = 'x'; document.head; document.forms; document.fonts.ready; document.fonts.check('1px x'); new FontFace('x', 'url(x)').load(); document.startViewTransition?.(() => {}); d.popover = 'auto'; d.showPopover(); d.hidePopover()",
+        "new Observable((s) => { s.next(1) }).map((x) => x).subscribe(() => {}); d.when?.('click').take(1).subscribe(); CSS.supports('a', 'b'); CSS.escape('a')",
+    ];
+    for watched_first in [false, true] {
+    let doc = lean_dom::parse_html(b"<body><div id=d class=a></div>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Painter), doc, "https://example.com:8080/a/b?q=1#top").unwrap();
+    check(&mut js, &[(WATCH, "0"), ("var d = document.getElementById('d'); 0", "0")]);
+    for round in 0..2 {
+        if (round == 1) != watched_first {
+            check(&mut js, &[(START, "0")]);
+        }
+        for code in USES {
+            let said = run(&mut js, &format!("try {{ (() => {{ {code} }})(); '' }} catch (e) {{ String(e) }}"));
+            assert_eq!(said, "", "{code}");
+            js.run_until_idle(Duration::from_millis(200));
+        }
+    }
+    let end = "on = false; for (let i = undo.length - 1; i >= 0; i--) defineProperty(undo[i][0], undo[i][1], undo[i][2]); seen.length > 5000";
+    check(&mut js, &[(end, "true"), ("found()", "")]);
+    }
+}
+
+/// The functions of a frame outlive it: they may no more than before.
+#[test]
+fn a_frame_that_is_gone_compiles_nothing() {
+    struct NoEval;
+    impl JsHost for NoEval {
+        no_trusted_types!();
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn has_content_policy(&mut self) -> bool { true }
+        fn allows(&mut self, c: &ContentCheck) -> bool { !matches!(c.kind, ContentKind::Eval | ContentKind::Wasm) }
+    }
+    let doc = || lean_dom::parse_html(b"<body><iframe></iframe>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(NoEval), doc(), "https://example.com/").unwrap();
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let init = || lean_js::FrameInit::new(Box::new(NoEval), doc(), "https://example.com/in");
+    let id = js.create_frame(lean_js::FrameId::MAIN, element, init()).unwrap();
+    run(&mut js, "ran = 0; attempt = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; take = () => { w = frames[0]; ev = w.eval; F = w.Function; W = w.WebAssembly; T = w.setTimeout }; take(); 0");
+    let ways = "[() => ev('(o) => { o.ran = 1 }')(window), () => F('o', 'o.ran = 2')(window), () => F.prototype.constructor('o', 'o.ran = 3')(window), \
+        () => new W.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))].map(attempt).join() + ran";
+    let refused = "EvalError,EvalError,EvalError,CompileError0";
+    assert_eq!(run(&mut js, ways), refused);
+    js.navigate_frame(id, init()).unwrap();
+    assert_eq!(run(&mut js, ways), refused);
+    run(&mut js, "take()");
+    js.drop_frame(id);
+    assert_eq!(run(&mut js, ways), refused);
+    run(&mut js, "attempt(() => T('parent.ran = 4; ran = 4')); 0");
+    js.run_until_idle(std::time::Duration::from_millis(100));
+    assert_eq!(run(&mut js, "ran"), "0");
+}
+
+/// Numbers that natives read may be objects, whose script must find nothing
+/// borrowed.
+#[test]
+fn numbers_may_run_script() {
+    struct Media;
+    impl JsHost for Media {
+        no_trusted_types!();
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn media_open(&mut self, _: &lean_js::DomView, _: lean_js::MediaRequest) -> bool {
+            true
+        }
+    }
+    let doc = lean_dom::parse_html(b"<body><iframe></iframe>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Media), doc, "https://example.com/").unwrap();
+    run(
+        &mut js,
+        "asked = 0; real = Array.prototype.indexOf; \
+         Array.prototype.indexOf = function (...a) { return this[1] === 'metadata' ? { valueOf() { asked++; document.createElement('b'); return 0 } } : real.apply(this, a) }; \
+         a = new Audio(); a.preload = 'none'; a.src = '/x.mp3'; a.load(); 0",
+    );
+    js.run_until_idle(LONG);
+    check(&mut js, &[("asked > 0", "true"), ("s = new Audio(); s.setAttributeNS('urn:x', 'src', '/y.mp3'); s.load(); 0", "0")]);
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let init = lean_js::FrameInit::new(Box::new(Media), lean_dom::parse_html(b"<body>", None), "https://example.com/in");
+    js.create_frame(lean_js::FrameId::MAIN, element, init).unwrap();
+    // The node is gone as it is looked up.
+    check(&mut js, &[("e = document.createElement('div'); try { e.getRootNode({ get composed() { frames[0].document.adoptNode(e); return true } }); 'ok' } catch (x) { x.name }", "InvalidStateError")]);
 }

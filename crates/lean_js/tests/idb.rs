@@ -1,6 +1,10 @@
 //! IndexedDB, from the text of the specification, with the default store and
 //! with one of a host.
 
+#[macro_use]
+#[path = "common/free.rs"]
+mod free;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -21,6 +25,7 @@ struct Host {
 }
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         println!("{message}");
     }

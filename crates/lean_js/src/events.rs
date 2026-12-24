@@ -743,6 +743,10 @@ pub(crate) enum Call {
     TrustedTypes = 21,
     TrustedCode = 22,
     PolicyViolation = 23,
+    Fragment = 24,
+    BodyHandler = 25,
+    TrustedSink = 26,
+    TrustedAttribute = 27,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1471,11 +1475,11 @@ fn listened(scope: Scope, args: Args, _rv: Ret) {
 /// `pointer(element, id, what)`: whether the element has captured the pointer
 /// (0), or lets it do so (1) or stop (2).
 fn pointer(scope: Scope, args: Args, mut rv: Ret) {
+    let id = args.get(1).int32_value(scope).unwrap_or(0);
+    let what = args.get(2).uint32_value(scope).unwrap_or(0);
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let id = args.get(1).int32_value(scope).unwrap_or(0);
-    let what = args.get(2).uint32_value(scope).unwrap_or(0);
     let shared = ffi::shared(scope);
     let all = &mut *shared.pointers.borrow_mut();
     let unused = all.0.is_empty();
@@ -1518,14 +1522,14 @@ fn top_layer(scope: Scope, _args: Args, mut rv: Ret) {
 
 /// `setTop(element, kind)`: puts it at the top, or with 0 takes it out.
 fn set_top(scope: Scope, args: Args, _rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else {
-        return;
-    };
     let kind = match args.get(1).uint32_value(scope) {
         Some(1) => Some(TopLayerKind::Modal),
         Some(2) => Some(TopLayerKind::AutoPopover),
         Some(3) => Some(TopLayerKind::ManualPopover),
         _ => None,
+    };
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
     };
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
@@ -1713,7 +1717,7 @@ fn is_named(
 /// Whether the document has a property for an element with the name.
 fn in_document(
     scope: &mut v8::PinScope,
-    _document: v8::Local<v8::Object>,
+    document: v8::Local<v8::Object>,
     name: v8::Local<v8::Name>,
 ) -> bool {
     use lean_dom::atoms::{EMBED, FORM, ID, IFRAME, IMG, NAME, OBJECT};
@@ -1722,6 +1726,9 @@ fn in_document(
     };
     let name = name.to_rust_string_lossy(scope);
     let state = ffi::shared(scope).state.borrow();
+    if ffi::wrapper_node(document) != Some(state.doc.root()) {
+        return false;
+    }
     let versions = (state.index.tree_version, state.name_version);
     let mut names = state.names.borrow_mut();
     if names.as_ref().is_none_or(|n| n.0 != versions) {

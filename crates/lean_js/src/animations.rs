@@ -174,6 +174,9 @@ pub struct AnimationInfo {
     pub current: Option<f64>,
     /// `playbackRate`
     pub rate: f64,
+    /// Whether it waits for the next frame to begin. Then `start` is `None`
+    /// and `current` where it will begin.
+    pub pending: bool,
     /// `effect.getTiming()`
     pub timing: AnimationTiming,
 }
@@ -509,17 +512,15 @@ fn read_clock(scope: &mut v8::PinScope, args: &Args, at: i32) -> AnimationClock 
 /// the number of the new animation, or `undefined`. The first argument of all
 /// these functions is the element, as it knows its document.
 fn start(scope: Scope, args: Args, mut rv: Ret) {
+    let pseudo = to_text(scope, args.get(1)).unwrap_or_default();
+    let keyframes = read_keyframes(scope, args.get(2));
+    let timing = read_timing(scope, args.get(3));
+    let composite = choice(scope, args.get(4), &COMPOSITES).unwrap_or_default();
+    let clock = read_clock(scope, &args, 5);
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let request = AnimationRequest {
-        node,
-        pseudo: to_text(scope, args.get(1)).unwrap_or_default(),
-        keyframes: read_keyframes(scope, args.get(2)),
-        timing: read_timing(scope, args.get(3)),
-        composite: choice(scope, args.get(4), &COMPOSITES).unwrap_or_default(),
-        clock: read_clock(scope, &args, 5),
-    };
+    let request = AnimationRequest { node, pseudo, keyframes, timing, composite, clock };
     now(scope);
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
@@ -616,7 +617,7 @@ fn info(scope: Scope, args: Args, mut rv: Ret) {
         Some(position(&DIRECTIONS, &t.direction)),
         Some(position(&FILLS, &t.fill)),
     ];
-    let mut out: Vec<v8::Local<v8::Value>> = Vec::with_capacity(12);
+    let mut out: Vec<v8::Local<v8::Value>> = Vec::with_capacity(13);
     for n in numbers {
         out.push(match n {
             Some(n) => v8::Number::new(scope, n).into(),
@@ -624,6 +625,7 @@ fn info(scope: Scope, args: Args, mut rv: Ret) {
         });
     }
     out.push(js_str(scope, &t.easing).into());
+    out.push(v8::Boolean::new(scope, info.pending).into());
     rv.set(v8::Array::new_with_elements(scope, &out).into());
 }
 

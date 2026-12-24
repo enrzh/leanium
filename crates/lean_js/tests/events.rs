@@ -1,6 +1,10 @@
 //! Input from the host: typed events, the pointer, the focus, dialogs,
 //! popovers and what custom elements tell about forms.
 
+#[macro_use]
+#[path = "common/free.rs"]
+mod free;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,6 +25,7 @@ struct Host {
 }
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         println!("{message}");
     }

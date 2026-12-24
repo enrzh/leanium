@@ -729,3 +729,39 @@ fn many_removals_with_a_range_stay_linear() {
     }
     assert_eq!(points(&doc, r), (at(top, 0), at(top, 100_000)));
 }
+
+/// An attribute in a namespace that has no meaning here is found by that
+/// namespace and by its qualified name, never as one without a namespace.
+#[test]
+fn attributes_of_other_namespaces() {
+    let (mut doc, body) = body("<p src=a></p>");
+    let p = doc.first_child(body).unwrap();
+    doc.set_attr_qualified(p, "urn:x", "src", "b").unwrap();
+    doc.set_attr_qualified(p, "urn:x", "onclick", "c").unwrap();
+    doc.set_attr_qualified(p, "urn:y", "y:onclick", "d").unwrap();
+    // The same local name: keeps its prefix.
+    doc.set_attr_qualified(p, "urn:y", "z:onclick", "e").unwrap();
+    assert_eq!((doc.attr_by_name(p, "src"), doc.attr_by_name(p, "onclick")), (Some("a"), None));
+    let all = |doc: &Document, p| {
+        let list = doc.attrs(p).map(|a| {
+            let uri = doc.attr_namespace_uri(p, a.namespace, a.name).unwrap_or("");
+            format!("{uri} {}={}", doc.atom_str(a.name), a.value)
+        });
+        let mut list: Vec<_> = list.collect();
+        list.sort();
+        list.join(";")
+    };
+    let expected = " src=a;urn:x onclick=c;urn:x src=b;urn:y y:onclick=e";
+    assert_eq!(all(&doc, p), expected);
+    let copy = doc.clone_node(p, true);
+    assert_eq!(all(&doc, copy), expected);
+    let mut other = Document::new();
+    let moved = other.import_node(&doc, p, true);
+    assert_eq!(all(&other, moved), expected);
+    doc.remove_attr(p, "src").unwrap();
+    let onclick = doc.atom("onclick").unwrap();
+    doc.remove_attr_ns(p, lean_dom::Namespace::Other, onclick).unwrap();
+    assert_eq!(all(&doc, p), "urn:x src=b;urn:y y:onclick=e");
+    doc.set_attr(p, "src", "f").unwrap();
+    assert_eq!(all(&doc, p), " src=f;urn:x src=b;urn:y y:onclick=e");
+}

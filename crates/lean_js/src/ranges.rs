@@ -542,10 +542,8 @@ impl State {
             self.ranges.text_replaced(node, offset, count, new);
         }
         self.record(MutationRecord::Text { node });
-        if self.policy.on {
-            if let Some(parent) = self.doc.parent(node) {
-                crate::policy::text_changed(self, parent);
-            }
+        if let Some(parent) = self.doc.parent(node) {
+            crate::policy::text_changed(self, parent);
         }
         Ok(())
     }
@@ -1107,11 +1105,12 @@ fn range_order(scope: Scope, args: Args, mut rv: Ret) {
 /// `rangePoint(id, node, offset, how)`: `comparePoint` or, if `how` is 1,
 /// `isPointInRange`; 2 is `intersectsNode`.
 fn range_point(scope: Scope, args: Args, mut rv: Ret) {
+    let (id, how) = (number(scope, &args, 0), number(scope, &args, 3));
+    let offset = number(scope, &args, 2) as usize;
     let Some(node) = node(scope, &args, 1) else {
         return;
     };
-    let (id, how) = (number(scope, &args, 0), number(scope, &args, 3));
-    let p = Boundary::new(node, number(scope, &args, 2) as usize);
+    let p = Boundary::new(node, offset);
     let result = {
         let state = ffi::shared(scope).state.borrow();
         let doc = &state.doc;
@@ -1159,10 +1158,10 @@ fn range_take(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `rangeInsert(id, node, surround)`: `insertNode` and `surroundContents`.
 fn range_insert(scope: Scope, args: Args, _rv: Ret) {
+    let id = number(scope, &args, 0);
     let Some(node) = node(scope, &args, 1) else {
         return;
     };
-    let id = number(scope, &args, 0);
     let surround = args.get(2).is_true();
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -1264,11 +1263,11 @@ fn selection_has(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `replaceData(node, offset, count, text)`
 fn replace_data(scope: Scope, args: Args, _rv: Ret) {
-    let Some(node) = node(scope, &args, 0) else {
-        return;
-    };
     let (offset, count) = (number(scope, &args, 1), number(scope, &args, 2));
     let Some(text) = to_js_string(scope, args.get(3)) else {
+        return;
+    };
+    let Some(node) = node(scope, &args, 0) else {
         return;
     };
     let result = {
@@ -1285,10 +1284,10 @@ fn replace_data(scope: Scope, args: Args, _rv: Ret) {
 
 /// `splitText(node, offset)`
 fn split_text(scope: Scope, args: Args, mut rv: Ret) {
+    let offset = number(scope, &args, 1);
     let Some(node) = node(scope, &args, 0) else {
         return;
     };
-    let offset = number(scope, &args, 1);
     if !reserve_nodes(scope, 1) {
         return;
     }

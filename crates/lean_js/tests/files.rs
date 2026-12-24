@@ -1,5 +1,6 @@
 //! Files in forms.
 
+#[macro_use]
 mod common;
 
 use std::cell::RefCell;
@@ -23,6 +24,7 @@ struct World {
 struct Host(Rc<RefCell<World>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn chosen_files(&mut self, _: &DomView, input: lean_dom::NodeId) -> Option<Vec<ChosenFile>> {
         self.0.borrow().chosen.get(&input).cloned().unwrap_or(Some(Vec::new()))
     }

@@ -34,7 +34,8 @@ pub(crate) enum Change {
         previous: Option<NodeId>,
         next: Option<NodeId>,
     },
-    Attribute(Atom),
+    /// Its local name, and its namespace.
+    Attribute(Atom, Option<Atom>),
     Text,
 }
 
@@ -169,12 +170,19 @@ impl Observers {
         );
     }
 
-    pub fn attribute(&mut self, doc: &Document, target: NodeId, name: Atom, old: Option<String>) {
+    pub fn attribute(
+        &mut self,
+        doc: &Document,
+        target: NodeId,
+        name: Atom,
+        space: Option<Atom>,
+        old: Option<String>,
+    ) {
         let wanted = |options, filter: Option<&Vec<Atom>>| {
-            options & ATTRIBUTES != 0 && filter.is_none_or(|f| f.contains(&name))
+            options & ATTRIBUTES != 0 && filter.is_none_or(|f| space.is_none() && f.contains(&name))
         };
         self.queue(doc, target, old, wanted, OLD_ATTRIBUTE, || {
-            Change::Attribute(name)
+            Change::Attribute(name, space)
         });
     }
 

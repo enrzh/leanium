@@ -116,7 +116,7 @@
     };
     const takeFocus = (element, dialog) => {
       const inside = [element, ...element.querySelectorAll('*')];
-      const wanted = inside.find((e) => e.hasAttribute('autofocus') && focusable(e))
+      const wanted = inside.find((e) => ownAttr(e, 'autofocus') !== null && focusable(e))
         ?? (dialog ? inside.find((e) => e !== element && focusable(e)) : undefined);
       const old = native.focused(0);
       if (wanted) wanted.focus();
@@ -131,7 +131,7 @@
     };
 
     const popoverKind = (element) => {
-      const value = element.getAttribute('popover');
+      const value = ownAttr(element, 'popover');
       if (value === null) return 0;
       return /^(auto|hint)?$/i.test(value) ? AUTO : MANUAL;
     };
@@ -217,7 +217,7 @@
       if (now > MODAL) throw new DOMException('the dialog is an open popover', 'InvalidStateError');
       if (!beforeToggle(dialog, true) || dialog.open || (modal && (!dialog.isConnected || kindOf(dialog) !== 0))) return;
       queueToggle(dialog, true);
-      dialog.setAttribute('open', '');
+      putAttr(dialog, 'open', '');
       if (modal) native.setTop(dialog, MODAL);
       hideAbove(popoverAround(autoPopovers(), dialog), false, true);
       const old = takeFocus(dialog, true);
@@ -228,7 +228,7 @@
       beforeToggle(dialog, false);
       if (!dialog.open) return;
       queueToggle(dialog, false);
-      dialog.removeAttribute('open');
+      dropAttr(dialog, 'open');
       if (kindOf(dialog) === MODAL) native.setTop(dialog, 0);
       if (value !== undefined) returnValues.set(dialog, `${value}`);
       giveBack(dialog);
@@ -252,18 +252,18 @@
     const activateButton = (button) => {
       if (button.disabled || !/^(button|input)$/.test(button.localName)) return false;
       const root = button.getRootNode();
-      const find = (name) => root.getElementById?.(button.getAttribute(name) ?? '') ?? null;
+      const find = (name) => root.getElementById?.(ownAttr(button, name) ?? '') ?? null;
       const target = find('commandfor');
       if (target !== null && button.localName === 'button') {
-        const command = (button.getAttribute('command') ?? '').toLowerCase();
+        const command = (ownAttr(button, 'command') ?? '').toLowerCase();
         if (command === '') return true;
         const event = new (the('CommandEvent'))('command', { cancelable: true, composed: true, command, source: button });
         if (!dispatch(target, event, true)) return true;
         const dialog = target.localName === 'dialog';
         const open = kindOf(target) > MODAL;
         if (dialog && command === 'show-modal') { if (!target.open) target.showModal(); }
-        else if (dialog && command === 'close') closeDialog(target, button.getAttribute('value') ?? undefined);
-        else if (dialog && command === 'request-close') requestClose(target, button.getAttribute('value') ?? undefined);
+        else if (dialog && command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined);
+        else if (dialog && command === 'request-close') requestClose(target, ownAttr(button, 'value') ?? undefined);
         else if (popoverKind(target) !== 0) {
           if (open && /^(toggle|hide)-popover$/.test(command)) hidePopover(target, true);
           else if (!open && /^(toggle|show)-popover$/.test(command)) showPopover(target, button);
@@ -272,7 +272,7 @@
       }
       const popover = find('popovertarget');
       if (popover === null || popoverKind(popover) === 0) return false;
-      const action = (button.getAttribute('popovertargetaction') ?? '').toLowerCase();
+      const action = (ownAttr(button, 'popovertargetaction') ?? '').toLowerCase();
       const open = kindOf(popover) > MODAL;
       if (open && action !== 'show') hidePopover(popover, true);
       else if (!open && action !== 'hide') showPopover(popover, button);

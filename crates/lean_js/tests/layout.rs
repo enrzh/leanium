@@ -1,5 +1,6 @@
 //! Observers of layout, and scrolling, with a host that places elements where
 //! their `data-box` attribute says.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -53,6 +54,7 @@ impl Layout {
 }
 
 impl JsHost for Layout {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.0.borrow_mut().told.push(message.to_owned());
     }

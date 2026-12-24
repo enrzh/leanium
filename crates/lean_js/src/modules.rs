@@ -215,7 +215,11 @@ pub(crate) fn add_script(
                 }
                 key
             };
-            if let Err(message) = compile(scope, &key, url, source) {
+            let made = match policy::admit_taken(scope, node, source) {
+                Ok(other) => compile(scope, &key, url, other.as_deref().unwrap_or(source)),
+                Err(()) => Err("TypeError: the text of the module is no trusted type".to_owned()),
+            };
+            if let Err(message) = made {
                 let mut map = shared.modules.borrow_mut();
                 map.entries.insert(key.clone(), Entry::Failed(message));
             }

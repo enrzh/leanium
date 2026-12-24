@@ -798,6 +798,14 @@ impl JsRuntime {
 
     // ----- scripts and resources -----
 
+    /// Whether script has changed the text of a `<script>` that the parser
+    /// made, or has made it, and no trusted type gave it the text it has. With
+    /// [`TrustedTypes::Required`](crate::TrustedTypes) the embedder refuses an
+    /// import map of which this is true; other scripts are checked here.
+    pub fn is_script_touched(&self, node: NodeId) -> bool {
+        policy::is_touched(&self.shared.state.borrow(), node)
+    }
+
     /// Marks a script element as started, so that moving it does not run it
     /// again. Call it for every script the embedder took from the parsed
     /// document.
@@ -805,6 +813,7 @@ impl JsRuntime {
         let state = &mut *self.shared.state.borrow_mut();
         state.started_scripts.insert(node);
         state.pinned.insert(node);
+        policy::note_taken(&self.shared, state, node);
     }
 
     /// Runs the source of a classic script element, with
@@ -815,6 +824,10 @@ impl JsRuntime {
         }
         self.announce();
         self.with_scope(|scope| {
+            let Ok(other) = policy::admit_taken(scope, node, source) else {
+                return Ok(());
+            };
+            let source = other.as_deref().unwrap_or(source);
             let shared = ffi::shared(scope);
             let written = writing::script_begins(shared, node);
             let result = scripts::run(scope, node, source, url, true);
@@ -825,8 +838,12 @@ impl JsRuntime {
         })
     }
 
-    /// The text of an inline script.
+    /// The text of an inline script. For a module that script inserted, what
+    /// it was at that moment.
     pub fn script_text(&self, node: NodeId) -> String {
+        if let Some(text) = self.shared.state.borrow().module_texts.get(&node) {
+            return text.to_string();
+        }
         self.with_document(|doc| scripts::script_text(doc, node))
     }
 
@@ -852,6 +869,7 @@ impl JsRuntime {
         let alive = {
             let state = &mut *self.shared.state.borrow_mut();
             state.pinned.remove(&node);
+            state.module_texts.remove(&node);
             state.doc.is_alive(node)
         };
         if alive {
@@ -1039,6 +1057,8 @@ impl JsRuntime {
     /// prevented it, or it shows the other URL by itself and
     /// [`JsHost::push_history`](crate::JsHost::push_history) was called for it.
     /// `source` is the link or the button. What script starts asks by itself.
+    /// For another fragment of this document there is
+    /// [`go_to_fragment`](JsRuntime::go_to_fragment).
     pub fn navigate_event(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
         if self.is_bare() {
             return true;
@@ -1052,6 +1072,31 @@ impl JsRuntime {
         !matches!(
             self.call_host(crate::events::Call::Navigate, &args),
             crate::events::Answer::Flag(false)
+        )
+    }
+
+    /// The user goes to another fragment of this document, by a link (`source`)
+    /// or otherwise: `navigate` fires as for
+    /// [`navigate_event`](JsRuntime::navigate_event), but says so, then the
+    /// document has the URL, the host hears of it with
+    /// [`JsHost::push_fragment`](crate::JsHost::push_fragment), and `popstate`
+    /// and `hashchange` follow. All of that is done here; `false` if the page has
+    /// prevented it or shows the place by itself (then there may have been a
+    /// `push_history`). If `url` is that of the document, the entry is replaced.
+    pub fn go_to_fragment(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
+        if self.is_bare() {
+            self.restore_history(url, None);
+            self.shared.host.borrow_mut().push_fragment(url, replace, &[]);
+            return true;
+        }
+        let args = [
+            crate::events::Arg::Text(url),
+            crate::events::Arg::Flag(replace),
+            crate::events::Arg::node(source),
+        ];
+        matches!(
+            self.call_host(crate::events::Call::Fragment, &args),
+            crate::events::Answer::Flag(true)
         )
     }
 
@@ -1710,6 +1755,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.decoders.clear();
     state.requests.clear();
     state.pinned.clear();
+    state.module_texts.clear();
     state.kept.clear();
     state.parsing = None;
     state.base = None;
@@ -1840,6 +1886,8 @@ pub(crate) fn shared_parts(
         heap,
         context: RefCell::default(),
         multi: Cell::new(false),
+        working: Cell::new(0),
+        fresh_ids: Cell::new(false),
         place: Place::default(),
         time_origin: Cell::new(0.0),
         skipped: Rc::default(),

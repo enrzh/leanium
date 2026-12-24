@@ -42,6 +42,32 @@ fn what_an_element_is_made_as_stays() {
     );
 }
 
+/// The attribute counts wherever the element is, the last one set.
+#[test]
+fn handler_attributes_of_any_body() {
+    let (mut js, _) = page("<body onload='window.ran = 1' onfocus='window.ran = 2'>");
+    let one = |name: &str| format!(
+        "e = document.createElement('{name}'); e.setAttribute('onblur', 'return'); const a = typeof e.onblur; e.removeAttribute('onblur'); const b = window.onblur; \
+         window.onblur = null; e = document.createElement('{name}'); e.setAttribute('onblur', 'return'); const c = typeof window.onblur, d = window.onblur === e.onblur; \
+         nop = () => 0; e.onblur = nop; const g = window.onblur === nop; window.onblur = null; [a, b, c, d, g, e.onblur].join()"
+    );
+    let in_block = |name: &str| format!("var e, nop; (() => {{ {} }})()", one(name).replace("[a, b", "return [a, b"));
+    check(
+        &mut js,
+        &[
+            (&in_block("body"), "function,,function,true,true,"),
+            (&in_block("frameset"), "function,,function,true,true,"),
+            // Those of the parser stay, and it fires.
+            ("window.dispatchEvent(new Event('focus')); ran", "2"),
+            ("e = document.createElement('body'); e.setAttribute('onload', 'window.ran = 3'); window.dispatchEvent(new Event('load')); ran", "3"),
+            ("document.body.setAttribute('onload', 'window.ran = 4'); window.dispatchEvent(new Event('load')); ran", "4"),
+            ("e.removeAttribute('onload'); ran = 0; window.dispatchEvent(new Event('load')); ran", "0"),
+            // Neither other elements nor other events, nor a document without a window.
+            ("e.setAttribute('onclick', '1'); document.createElement('p').setAttribute('onload', '1'); new DOMParser().parseFromString('<body>', 'text/html').body.setAttribute('onload', '1'); [window.onclick, window.onload].join()", ","),
+        ],
+    );
+}
+
 #[test]
 fn handlers_of_the_window_on_body() {
     let (mut js, _) = page("<body>");
@@ -84,6 +110,124 @@ fn unknown_elements_and_documents_without_a_window() {
             ("d.title = 'y'; [d.title, d.location, d.body.children.length].join()", "y,,1"),
             ("const list = document.body.classList; document.body.className = 'a b'; [list[1], [...list.entries()].join('|'), DOMTokenList.length, list.toggle.length].join()", "b,0,a|1,b,0,1"),
             ("class A extends HTMLParagraphElement {} customElements.define('a-a', A); class B extends HTMLElement {} customElements.define('b-b', B, { extends: 'p' }); [A, B].map((c) => { try { new c(); return 'made' } catch (e) { return e.name } }).join()", "TypeError,TypeError"),
+        ],
+    );
+}
+
+#[test]
+fn customized_elements_without_an_interface() {
+    let (mut js, _) = page("<body>");
+    check(
+        &mut js,
+        &[
+            ("class A extends HTMLElement {} customElements.define('x-a', A, { extends: 'address' }); [new A().localName, document.createElement('address', { is: 'x-a' }) instanceof A].join()", "address,true"),
+            ("const e = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:address', { is: 'x-a' }); [e instanceof A, e.prefix].join()", "true,p"),
+            ("class B extends HTMLParagraphElement {} customElements.define('x-b', B, { extends: 'address' }); try { new B() } catch (e) { e.name }", "TypeError"),
+            ("class C extends HTMLParagraphElement {} customElements.define('x-c', C); try { new C() } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}
+
+#[test]
+fn documents_without_a_window_are_documents() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("d = document.implementation.createHTMLDocument('t'); x = document.implementation.createDocument(null, 'X'); h = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); 0", "0"),
+            ("[d, x, h].map((d) => [d.URL, d.contentType, d.readyState, d.compatMode, d.nodeType, d.nodeName, d.defaultView, d.location, d.characterSet, d.currentScript, d.activeElement].join()).join(' ')",
+             "about:blank,text/html,complete,CSS1Compat,9,#document,,,UTF-8,, about:blank,application/xml,complete,CSS1Compat,9,#document,,,UTF-8,, about:blank,application/xhtml+xml,complete,CSS1Compat,9,#document,,,UTF-8,,"),
+            ("[d.hasOwnProperty('nodeType'), d.hasOwnProperty('createElement'), d instanceof DocumentFragment, d.implementation === d.implementation, d.implementation === document.implementation, document.nodeType, document.nodeName].join()", "false,false,false,true,false,9,#document"),
+            // Functions work on every document.
+            ("e = document.createElement.call(d, 'I'); [e.localName, e.tagName, e.ownerDocument === d, e.isConnected, d.createTextNode('').ownerDocument === d, d.createComment('').ownerDocument === d, d.createDocumentFragment().ownerDocument === d, document.createElement('i').ownerDocument === document].join()", "i,I,true,false,true,true,true,true"),
+            ("[x, h].map((x) => { const e = x.createElement('Ab'); return [e.localName, e.tagName, e.namespaceURI, e.ownerDocument === x].join() }).join(' ')", "Ab,Ab,,true Ab,Ab,http://www.w3.org/1999/xhtml,true"),
+            ("[x.documentElement.nodeName, h.head, d.head.localName, d.body.localName, d.title, d.getElementsByTagName('title').length, d.querySelector('title').ownerDocument === d].join()", "X,,head,body,t,1,true"),
+            ("d.title = ' a  b '; [d.title, document.title, d.createRange().startContainer === d, d.getSelection(), d.createProcessingInstruction('a', 'b').ownerDocument === d].join()", "a b,,true,,true"),
+            ("d.head.nope = 1; [d.nope, d.cookie, (d.cookie = 'a=b', document.cookie), d.hasFocus(), d.hidden].join()", ",,,false,true"),
+        ],
+    );
+}
+
+#[test]
+fn custom_elements_between_documents() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("log = []; which = (d) => (d === document ? 'main' : d === o ? 'other' : '?'); \
+              class E extends HTMLElement { connectedCallback() { log.push('in') } disconnectedCallback() { log.push('out') } adoptedCallback(a, b) { log.push(which(a) + '>' + which(b)) } } \
+              customElements.define('x-e', E); o = document.implementation.createHTMLDocument(''); take = () => log.splice(0).join(); 0", "0"),
+            ("e = document.createElement('x-e'); o.body.append(e); take()", "main>other,in"),
+            ("o.head.append(e); take()", "out,in"),
+            ("e.remove(); take()", "out"),
+            ("document.body.append(e); take()", "other>main,in"),
+            ("o.body.append(e); take()", "out,main>other,in"),
+            ("document.body.append(e); take()", "out,other>main,in"),
+            ("f = document.createDocumentFragment(); f.append(e); take(); o.body.append(f); take()", "main>other,in"),
+            ("o.createElement('p').append(e); take()", "out"),
+            // Not made by the class there.
+            ("[o.createElement('x-e') instanceof E, o.createElementNS('http://www.w3.org/1999/xhtml', 'x-e') instanceof E].join()", "false,false"),
+            ("o.body.innerHTML = '<x-e></x-e>'; [o.body.firstChild instanceof E, take()].join()", "false,"),
+        ],
+    );
+}
+
+#[test]
+fn names_and_classes_of_custom_elements() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("attempt = (f) => { try { return f() ?? 'ok' } catch (e) { return e.name } }; def = (n) => attempt(() => { const F = function () {}; F.prototype = HTMLElement; customElements.define(n, F) }); 0", "0"),
+            ("[def('a-\\x0b'), def('a-\\u00a0'), def('a-\\0'), def('a- '), def('a-A'), def('a-/'), def('font-face')].join()", "ok,ok,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"),
+            ("seen = []; onerror = (m, u, l, c, e) => { seen.push(e.name); return true }; make = (n, C) => { customElements.define(n, C); const e = document.createElement(n); return [e.localName, e instanceof C, e instanceof HTMLUnknownElement].join() }; 0", "0"),
+            ("make('b-a', class extends HTMLElement { constructor() { super(); this.id = 'x' } })", "b-a,false,true"),
+            ("make('b-b', class extends HTMLElement { constructor() { return new Text('x') } })", "b-b,false,true"),
+            ("make('b-c', class extends HTMLElement { constructor() { return { a: 1 } } })", "b-c,false,true"),
+            ("make('b-d', class extends HTMLElement { constructor() { super(); this.append('x') } })", "b-d,false,true"),
+            ("make('b-e', class extends HTMLElement { constructor() { super(); this.id = 'x'; this.removeAttribute('id') } })", "b-e,true,false"),
+            ("make('b-f', class extends HTMLElement { constructor() { super(); throw new RangeError } })", "b-f,false,true"),
+            ("seen.join()", "NotSupportedError,TypeError,TypeError,NotSupportedError,RangeError"),
+        ],
+    );
+}
+
+#[test]
+fn ranges_records_and_filters_have_getters() {
+    let (mut js, _) = page("<p id=p>text</p>");
+    check(
+        &mut js,
+        &[
+            ("[Object.getPrototypeOf(Range) === NodeRange, Object.getPrototypeOf(NodeRange) === AbstractRange, 'startOffset' in AbstractRange.prototype, Range.length].join()", "true,true,true,0"),
+            ("r = new Range(); r.setStart(p.firstChild, 1); r.setEnd(p.firstChild, 3); s = new StaticRange(r); [r, s].map((r) => [r.startContainer.data, r.startOffset, r.endContainer.data, r.endOffset, r.collapsed].join()).join(' ')", "text,1,text,3,false text,1,text,3,false"),
+            ("[() => r.setStart(p), () => new NodeRange(), () => AbstractRange.prototype.startOffset].map((f) => { try { f(); return 'ok' } catch (e) { return e.name } }).join()", "TypeError,TypeError,TypeError"),
+            ("o = new MutationObserver(() => {}); o.observe(p, { attributes: true, childList: true }); p.title = 'x'; p.append('y'); [m, n] = o.takeRecords(); [m.type, m.target === p, m.attributeName, m.oldValue, n.addedNodes.length, n.removedNodes.length, m.hasOwnProperty('type')].join()", "attributes,true,title,,1,0,false"),
+            ("NodeFilter.SHOW_ALL = 1; NodeFilter.SHOW_ALL", "4294967295"),
+        ],
+    );
+}
+
+/// What an element does goes by its attributes without a namespace.
+#[test]
+fn attributes_in_other_namespaces() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("e = document.createElement('div'); e.setAttributeNS('urn:x', 'title', 'far'); e.title = 'own'; [e.title, e.getAttributeNS('urn:x', 'title'), e.getAttribute('title'), e.getAttributeNS(null, 'title')].join()", "own,far,far,own"),
+            ("e.setAttribute('title', 'new'); [e.title, e.getAttributeNS('urn:x', 'title')].join()", "own,new"),
+            ("e.removeAttribute('title'); [e.getAttributeNS('urn:x', 'title'), e.getAttribute('title')].join()", ",own"),
+            ("e = document.createElement('input'); e.setAttributeNS('urn:x', 'disabled', ''); was = e.disabled; e.disabled = true; [was, e.disabled, e.attributes.length].join()", "false,true,2"),
+            ("e.disabled = false; [e.disabled, e.hasAttribute('disabled'), e.attributes.length].join()", "false,true,1"),
+            ("e = document.createElement('div'); document.body.append(e); e.setAttributeNS('urn:x', 'popover', 'auto'); try { e.showPopover() } catch (x) { x.name }", "NotSupportedError"),
+            ("e.setAttributeNS('urn:x', 'class', 'ghost'); [e.classList.length, e.classList.contains('ghost'), e.className].join()", "0,false,"),
+            ("e.isContentEditable + '' + document.body.isContentEditable", "falsefalse"),
+            ("m = new MutationObserver(() => {}); m.observe(e, { attributes: true, attributeOldValue: true }); e.setAttributeNS('urn:x', 'p:test', '1'); e.setAttributeNS('urn:x', 'q:test', '2'); e.setAttribute('p:test', '3'); e.removeAttributeNS('urn:x', 'test'); e.id = 'i'; m.takeRecords().map((r) => [r.attributeName, r.attributeNamespace, r.oldValue].join('/')).join()", "test/urn:x/,test/urn:x/1,test/urn:x/2,test/urn:x/3,id//"),
+            ("m = new MutationObserver(() => {}); m.observe(e, { attributeFilter: ['test'] }); e.setAttributeNS('urn:x', 'test', '1'); e.setAttribute('b', '1'); m.takeRecords().length", "0"),
+            ("log = []; customElements.define('n-s', class extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback(...v) { log.push(v.join('/')) } }); f = document.createElement('n-s'); f.setAttributeNS('urn:x', 'p:a', '1'); f.setAttribute('a', '2'); f.setAttributeNS('urn:x', 'a', '3'); f.removeAttributeNS('urn:x', 'a'); log.join()", "a//1/urn:x,a//2/,a/1/3/urn:x,a/3//urn:x"),
+            ("log = []; i = document.createElement('div'); i.innerHTML = '<n-t></n-t>'; i.firstChild.setAttributeNS('urn:x', 'p:a', '1'); i.firstChild.setAttribute('a', '2'); customElements.define('n-t', class extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback(...v) { log.push(v.join('/')) } }); customElements.upgrade(i); log.join()", "a//1/urn:x,a//2/"),
+            // The methods of a page are not asked.
+            ("e = document.createElement('div'); e.getAttribute = () => 'x'; e.setAttribute = () => {}; e.title = 't'; e.title", "t"),
         ],
     );
 }

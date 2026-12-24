@@ -584,10 +584,10 @@ fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<f64> {
 }
 
 fn watch(scope: Scope, args: &Args, rv: &mut Ret, what: impl FnOnce() -> What, last: Last) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let Some(node) = node_arg(scope, args.get(1)) else {
         return;
     };
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let shared = ffi::shared(scope);
     if !shared.host.borrow_mut().observes_layout() {
         rv.set_bool(false);
@@ -703,7 +703,8 @@ fn scroll_box(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn body_of(doc: &lean_dom::Document) -> Option<NodeId> {
-    crate::bindings::section(doc, &[lean_dom::atoms::BODY, lean_dom::atoms::FRAMESET])
+    let html = doc.document_element().filter(|&e| doc.tag(e) == Some(lean_dom::atoms::HTML))?;
+    crate::bindings::child_with(doc, html, &[lean_dom::atoms::BODY, lean_dom::atoms::FRAMESET])
 }
 
 /// The element that `offsetLeft` and `offsetTop` of `el` count from; `None` for

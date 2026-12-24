@@ -1,5 +1,6 @@
 //! Windows that live in another runtime.
 
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,6 +19,7 @@ struct Seen {
 struct Host(Rc<RefCell<Seen>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn post_to_remote(&mut self, frame: FrameId, message: WindowMessage) {
         self.0.borrow_mut().messages.push((frame, message));

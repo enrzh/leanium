@@ -22,7 +22,7 @@ use crate::event_loop::{self, Activity, IdleState};
 use crate::ffi;
 use crate::host::{
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest,
-    FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind,
+    FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, TrustedTypes,
 };
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
@@ -100,6 +100,8 @@ pub(crate) enum Report {
     Blob(String, Option<(String, Vec<u8>)>),
     /// Something about a WebSocket.
     Socket(SocketOrder),
+    /// The sink and the start of a text that is no trusted type.
+    Untrusted(String, String),
     /// The last thing it says.
     Ended,
 }
@@ -539,6 +541,7 @@ struct Luggage {
     at: Instant,
     unix_origin: Option<f64>,
     family: Arc<messages::Family>,
+    trusted: TrustedTypes,
 }
 
 fn start(
@@ -556,6 +559,9 @@ fn start(
     let worker = workers.running.get_mut(&id).ok_or_else(gone)?;
     // The host is not borrowed: `worker_script` has returned.
     let unix_origin = shared.host.borrow_mut().unix_time_origin();
+    let trusted = shared.host.borrow_mut().worker_trusted_types(id, &source.url);
+    let own = source.url.starts_with("blob:") || source.url.starts_with("data:");
+    let trusted = trusted.unwrap_or(if own { shared.trusted.get() } else { TrustedTypes::Free });
     let group = match group {
         Some(group) => group,
         None => {
@@ -578,6 +584,7 @@ fn start(
         at: Instant::now(),
         unix_origin,
         family: shared.ports.borrow().family.clone(),
+        trusted,
     };
     // V8 measures its limit from where the isolate is made; the rest is for
     // native code below that. Only what is touched takes memory.
@@ -644,6 +651,7 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             }
         }
         Report::Socket(order) => sockets::on_order(shared, id, order),
+        Report::Untrusted(sink, text) => shared.host.borrow_mut().worker_types_violated(id, &sink, &text),
         Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
         Report::Blob(url, data) => tell_blob(scope, &url, id, data),
         Report::Need { kind, url } => {
@@ -955,6 +963,7 @@ struct WorkerHost {
     at: Instant,
     unix_origin: Option<f64>,
     group: Option<BroadcastGroup>,
+    trusted: TrustedTypes,
 }
 
 impl WorkerHost {
@@ -1017,7 +1026,27 @@ impl JsHost for WorkerHost {
         self.inside.report(Report::Cache(*key, bytes));
     }
     fn has_content_policy(&mut self) -> bool {
-        !self.allow_eval
+        !self.allow_eval || self.trusted != TrustedTypes::Free
+    }
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.trusted
+    }
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        // The page knows only `require-trusted-types-for` of its workers.
+        true
+    }
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+        // A worker has none of its own yet; they would be no freer.
+        Some(self.trusted)
+    }
+    fn worker_types_violated(&mut self, _: u32, sink: &str, text: &str) {
+        self.trusted_types_violated(sink, text);
+    }
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        if self.inside.page.len() < 10_000 {
+            let start = text.chars().take(100).collect();
+            self.inside.report(Report::Untrusted(sink.to_owned(), start));
+        }
     }
     fn allows(&mut self, check: &ContentCheck) -> bool {
         // Modules are asked for as scripts of a worker.
@@ -1101,6 +1130,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         at: luggage.at,
         unix_origin: luggage.unix_origin,
         group: luggage.group,
+        trusted: luggage.trusted,
     };
     let mut js = JsRuntime::for_worker(
         luggage.config,

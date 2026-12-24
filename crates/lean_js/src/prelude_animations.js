@@ -291,7 +291,7 @@
     let state;
     class AnimationEffect {
       #e;
-      constructor(...[key, e]) { guard(key); this.#e = e; }
+      constructor(key = undefined, e = undefined) { guardHeir(key); this.#e = e; }
       getTiming() { return inform(refreshed(this.#e).timing); }
       getComputedTiming() {
         const e = refreshed(this.#e);
@@ -346,7 +346,7 @@
     };
     class KeyframeEffect extends AnimationEffect {
       constructor(target, keyframes = undefined, options) {
-        if (target === only) return void super(only, keyframes);
+        if (target === only) return void super(heir, keyframes);
         need(arguments, 1);
         let e;
         if (arguments.length === 1 && target instanceof KeyframeEffect) {
@@ -366,7 +366,7 @@
           } else if (options !== undefined && options !== null) e.timing.duration = positive(options);
           e.frames = readFrames(keyframes);
         }
-        super(only, e);
+        super(heir, e);
       }
       get target() { return effectState(this).target; }
       set target(v) {
@@ -414,13 +414,13 @@
     class AnimationTimeline {
       #origin;
       // Without an origin, it is that of a document nobody sees.
-      constructor(...[key, origin]) { guard(key); this.#origin = origin; }
+      constructor(key = undefined, origin = undefined) { guardHeir(key); this.#origin = origin; }
       get currentTime() { return this.#origin === null ? null : host.time() - this.#origin; }
       get duration() { return this.#origin === null ? null : null; }
       static { originOf = (timeline) => timeline.#origin; }
     }
     class DocumentTimeline extends AnimationTimeline {
-      constructor(options = undefined, key) { super(only, key === only ? null : finite(options?.originTime ?? 0)); }
+      constructor(options = undefined, key) { super(heir, key === only ? null : finite(options?.originTime ?? 0)); }
     }
     const documentTimeline = new DocumentTimeline();
     const timelines = new WeakMap([[document, documentTimeline]]);
@@ -495,8 +495,16 @@
     };
     // Where it stands, for the host: also with a start, if it does not move.
     const heldAt = (a) => (a.start === null ? a.hold : a.rate === 0 ? currentOf(a) : null);
+    // One that the host was about to begin begins here, as script has changed it.
+    const claim = (a) => {
+      if (!a.byHost) return;
+      a.byHost = false;
+      waiting.add(a);
+      askFrame();
+    };
     // Has the host show what is here.
     const push = (a) => {
+      claim(a);
       clearTimeout(a.timer);
       const { effect } = a;
       if (a.css !== null && a.id !== 0) {
@@ -524,14 +532,26 @@
       const info = host.info(a.effect.target, a.id);
       if (info === undefined) {
         // One that has ended stays so.
+        if (a.byHost) {
+          unwait(a);
+          refuse(a.ready);
+          a.ready = newPromise(true);
+        }
         if (stateOf(a) !== 'finished') a.start = a.hold = null;
         a.id = 0;
         return a;
       }
-      const [start, time, rate, playing, delay, endDelay, duration, iterations, iterationStart, direction, fill, easing] = info;
+      const [start, time, rate, playing, delay, endDelay, duration, iterations, iterationStart, direction, fill, easing, waits] = info;
       a.rate = rate;
       a.start = start === null ? null : start - (a.timeline === null ? 0 : originOf(a.timeline) ?? 0);
       a.hold = start === null || playing === 3 ? time : null;
+      if (waits && a.pending === null) {
+        a.pending = 'play';
+        a.byHost = true;
+        a.ready = newPromise();
+        waiting.add(a);
+        askFrame();
+      } else if (!waits && a.byHost) settleReady(a);
       if (a.effect !== null) {
         a.effect.timing = { delay, direction: DIRECTIONS[direction], duration, easing: easingOf(easing).text, endDelay, fill: FILLS[fill], iterationStart, iterations };
       }
@@ -561,6 +581,7 @@
     const ended = new Set();
     let events = [];
     let asked = false;
+    let again = false;
     let fallback = 0;
     const frame = () => {
       if (!asked) return;
@@ -570,7 +591,11 @@
       for (const a of all) {
         // What is in no window is not shown and has to wait.
         const { target = null } = a.effect ?? {};
-        if (target === null || target.ownerDocument === document) ready(a);
+        if (a.byHost) {
+          // That one begins when the host says so.
+          refresh(a);
+          if (a.byHost) again = waiting.add(a) !== undefined;
+        } else if (target === null || target.ownerDocument === document) ready(a);
         else waiting.add(a);
       }
       const over = [...ended];
@@ -587,6 +612,12 @@
       for (const { a, type, currentTime, timelineTime } of due) {
         dispatch(a.self, new AnimationPlaybackEvent(type, { currentTime, timelineTime }), true);
       }
+      if (!again) return;
+      // Without the clock: if there are no frames, it does not begin either.
+      again = false;
+      if (asked) return;
+      asked = true;
+      host.nextFrame(frame, flush);
     };
     const askFrame = () => {
       if (asked) return;
@@ -611,6 +642,7 @@
     };
     const unwait = (a) => {
       a.pending = null;
+      a.byHost = false;
       waiting.delete(a);
     };
     const ready = (a) => {
@@ -671,7 +703,7 @@
     const settle = (a) => {
       update(a, false);
       if (a.finishing) finishNow(a);
-      push(a);
+      if (!a.byHost) push(a);
     };
     const { queueMicrotask } = window;
 
@@ -751,7 +783,7 @@
     let serial = 0;
     const initial = (self, css) => ({
       self, css, id: 0, label: '', effect: null, effectObject: null, timeline: null, start: null, hold: null, previous: null,
-      rate: 1, nextRate: null, pending: null, ready: newPromise(true), finished: newPromise(), finishing: false,
+      rate: 1, nextRate: null, pending: null, byHost: false, ready: newPromise(true), finished: newPromise(), finishing: false,
       replaced: 'active', timer: 0, serial: ++serial,
     });
     const attach = (a, effect) => {
@@ -766,7 +798,7 @@
       #a;
       constructor(effect = null, timeline = documentTimeline) {
         super();
-        if (effect === only) {
+        if (effect === heir) {
           this.#a = initial(this, timeline);
           return;
         }
@@ -889,6 +921,7 @@
         }
         if (a.pending === null) a.ready = newPromise();
         a.pending = 'pause';
+        a.byHost = false;
         waiting.add(a);
         askFrame();
         update(a, false);
@@ -913,7 +946,7 @@
         const a = own(this);
         const before = stateOf(a);
         a.nextRate = rate;
-        if (a.pending !== null) return;
+        if (a.pending !== null) return void (a.byHost && push(a));
         if (before === 'idle' || before === 'paused') takeRate(a);
         else if (before === 'finished') {
           const now = nowOf(a);
@@ -991,7 +1024,7 @@
 
     // An animation of a style sheet that script sees for the first time.
     const adoptOne = (id, node, pseudo, kind, name) => {
-      const animation = new (kind === 1 ? CSSAnimation : CSSTransition)(only, name);
+      const animation = new (kind === 1 ? CSSAnimation : CSSTransition)(heir, name);
       const a = state(animation);
       a.id = id;
       a.timeline = documentTimeline;

@@ -270,6 +270,11 @@ pub(crate) struct Posted {
 }
 
 impl Place {
+    /// Whether the document is gone, and this only stands for it.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     pub fn is_main(&self) -> bool {
         self.id == 0 && !self.dead
     }
@@ -593,6 +598,18 @@ pub(crate) fn set_waker(shared: &Shared) {
 struct Nobody;
 
 impl JsHost for Nobody {
+    // Nothing runs any more.
+    fn trusted_types(&mut self) -> crate::TrustedTypes {
+        crate::TrustedTypes::Required
+    }
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        false
+    }
+    fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<crate::TrustedTypes> {
+        Some(crate::TrustedTypes::Required)
+    }
+    fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
     fn log(&mut self, _: LogLevel, _: &str) {}
 }
 
@@ -665,6 +682,7 @@ pub(crate) fn realise(scope: &mut v8::PinScope<'_, '_, ()>, shared: &Shared) {
     let context = crate::runtime::make_context(scope).unwrap_or_else(|_| {
         // Out of memory, or the like. In an empty context, nothing works.
         let context = v8::Context::new(scope, v8::ContextOptions::default());
+        context.set_allow_generation_from_strings(false);
         set_number(scope, context, DEAD);
         v8::Global::new(scope, context)
     });
@@ -1056,7 +1074,7 @@ pub(crate) fn routed<'s>(
             .unwrap_or(true)
     };
     if is_home(scope) && own(scope) {
-        callback(scope, args, rv);
+        ffi::shared(scope).working(|| callback(scope, args, rv));
         return crate::html::complete(scope);
     }
     let Some((frames, home)) = here(scope) else {
@@ -1067,7 +1085,7 @@ pub(crate) fn routed<'s>(
         .unwrap_or_else(|| home.clone());
     if may_touch(scope, &home, &target) {
         enter(scope, &target, |scope| {
-            callback(scope, args, rv);
+            target.working(|| callback(scope, args, rv));
             crate::html::complete(scope);
         });
     }
@@ -1129,7 +1147,7 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
     }
     let object = v8::Local::<v8::Object>::try_from(value).ok()?;
     let node = ffi::wrapper_node(object)?;
-    let nodes = {
+    {
         let state = &mut *from.state.borrow_mut();
         if node == state.doc.root() || state.doc.is_shadow_root(node) {
             return None;
@@ -1137,17 +1155,15 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
         if state.doc.parent(node).is_some() {
             state.detach(node);
         }
-        // What the embedder or a running script still refers to stays.
-        let mut nodes = Vec::new();
-        crate::node::subtree(&state.doc, node, &mut nodes);
-        nodes
-    };
+    }
     enter(scope, &from, crate::scripts::settle);
     let (source, target) = (&mut *from.state.borrow_mut(), &mut *to.state.borrow_mut());
     // Reactions may have changed anything.
     if !source.doc.is_alive(node) || source.doc.parent(node).is_some() {
         return None;
     }
+    let mut nodes = Vec::new();
+    crate::node::subtree(&source.doc, node, &mut nodes);
     if !target.may_create(nodes.len()) {
         return None;
     }
@@ -1189,6 +1205,10 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
             ffi::set_field(scope, wrapper.local(scope), 0, new.index() as u32);
             target.wrappers.insert(new, wrapper);
             target.wrappers.detached += 1;
+        }
+        if target.doc.tag(new) == Some(lean_dom::atoms::SCRIPT) {
+            // Nothing is known of its text here.
+            crate::policy::text_changed(target, new);
         }
         if started.contains(&old) {
             target.started_scripts.insert(new);
@@ -1546,6 +1566,16 @@ fn kin(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// The other documents of this origin that `wanted` picks.
+pub(crate) fn kin_with(scope: &v8::PinScope, wanted: impl Fn(&Shared) -> bool) -> Vec<Rc<Shared>> {
+    let Some((frames, home)) = here(scope).filter(|(frames, _)| frames.len() > 1) else {
+        return Vec::new();
+    };
+    let mut all = frames.list(true);
+    all.retain(|s| !Rc::ptr_eq(s, &home) && s.same_origin(&home) && wanted(s));
+    all
+}
+
 /// `kinOf(0, object)`: that of the document an object was made in, if it is
 /// another one of this origin.
 fn kin_of_object(scope: Scope, args: Args, mut rv: Ret) {
@@ -1613,6 +1643,10 @@ pub(crate) fn window_of(
         return;
     };
     let is_document = node == target.state.borrow().doc.root();
+    if !is_document && target.state.borrow().is_document(node) {
+        // One without a window.
+        return;
+    }
     let id = if is_document {
         Some(target.place.id)
     } else {
@@ -1640,6 +1674,9 @@ fn node_kind(scope: Scope, args: Args, mut rv: Ret) {
     use lean_dom::NodeKind;
     let node = node_arg(scope, args.get(0));
     let state = ffi::shared(scope).state.borrow();
+    if node.is_some_and(|n| state.is_document(n)) {
+        return rv.set_uint32(9);
+    }
     rv.set_uint32(match node.and_then(|n| state.doc.kind(n)) {
         Some(NodeKind::Element) => 1,
         Some(NodeKind::Text) => 3,
@@ -1844,7 +1881,8 @@ fn history_go(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(shared.host.borrow_mut().history_go(delta));
 }
 
-/// `historyPush(url, replace, state)`: tells the host of a new entry.
+/// `historyPush(url, replace, state, fragment)`: tells the host of a new entry,
+/// which for a fragment is a place to scroll to.
 fn history_push(scope: Scope, args: Args, _rv: Ret) {
     let Some(url) = to_text(scope, args.get(0)) else {
         return;
@@ -1854,7 +1892,12 @@ fn history_push(scope: Scope, args: Args, _rv: Ret) {
     };
     let replace = args.get(1).is_true();
     let shared = ffi::shared(scope);
-    shared.host.borrow_mut().push_history(&url, replace, &state);
+    let mut host = shared.host.borrow_mut();
+    if args.get(3).is_true() {
+        host.push_fragment(&url, replace, &state);
+    } else {
+        host.push_history(&url, replace, &state);
+    }
 }
 
 /// `historyLength()`: `undefined` if the host does not know.

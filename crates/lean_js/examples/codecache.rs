@@ -5,6 +5,10 @@
 //! `<dir>` holds `index.html` and what the page loads, each file named by the
 //! FNV hash of its URL. URLs without a file are printed, to be fetched.
 
+#[macro_use]
+#[path = "../tests/common/free.rs"]
+mod free;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,6 +33,7 @@ struct Store {
 struct Host(Rc<RefCell<Store>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn uncaught(&mut self, error: &lean_js::JsError) {
         if std::env::var_os("SHOW_ERRORS").is_some() {

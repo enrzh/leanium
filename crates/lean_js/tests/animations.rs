@@ -1,5 +1,6 @@
 //! Web Animations with a host that keeps what it is told, moves animations by
 //! their clock, and has one of a style sheet; and values of `element.style`.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,6 +27,8 @@ struct Stage {
     errors: Vec<String>,
     times: Vec<Option<f64>>,
     checks: usize,
+    /// Those that wait for a frame to begin.
+    waits: Vec<AnimationNumber>,
 }
 
 #[derive(Clone, Default)]
@@ -39,6 +42,7 @@ impl Stage {
 }
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.0.borrow_mut().told.push(message.to_owned());
     }
@@ -69,7 +73,7 @@ impl JsHost for Host {
         Some(s.last)
     }
     fn set_animation_clock(&mut self, _: &DomView, id: AnimationNumber, clock: AnimationClock) {
-        self.0.borrow_mut().all.get_mut(&id).unwrap().0.clock = clock;
+        self.set_clock(id, clock);
     }
     fn set_animation_timing(&mut self, _: &DomView, id: AnimationNumber, timing: AnimationTiming) {
         self.0.borrow_mut().all.get_mut(&id).unwrap().0.timing = timing;
@@ -104,6 +108,7 @@ impl JsHost for Host {
             start: request.clock.start,
             current,
             rate: request.clock.rate,
+            pending: s.waits.contains(&id),
             timing: request.timing.clone(),
         })
     }
@@ -129,6 +134,14 @@ impl JsHost for Host {
         s.times.push(view.timeline());
         s.now += s.slow;
         Some("block".to_owned())
+    }
+}
+
+impl Host {
+    fn set_clock(&mut self, id: AnimationNumber, clock: AnimationClock) {
+        let s = &mut *self.0.borrow_mut();
+        s.waits.retain(|w| *w != id);
+        s.all.get_mut(&id).unwrap().0.clock = clock;
     }
 }
 
@@ -268,6 +281,56 @@ fn animations_of_style_sheets() {
     frame(&mut js, &host, 150.0);
     check(&mut js, &[("log.join()", "done,finish"), ("a.cancel(); a.playState", "idle")]);
     assert_eq!(host.0.borrow().dropped, [7]);
+}
+
+#[test]
+fn what_begins_between_frames_is_pending() {
+    let (mut js, host) = stage();
+    let node = js.with_document(|doc| doc.descendants(doc.root()).find(|&n| doc.attrs(n).next().is_some()).unwrap());
+    let add = |id: AnimationNumber| {
+        let request = AnimationRequest {
+            node,
+            pseudo: String::new(),
+            keyframes: Vec::new(),
+            timing: AnimationTiming { duration: 100.0, ..Default::default() },
+            composite: AnimationComposite::Replace,
+            clock: AnimationClock { start: None, hold: Some(0.0), rate: 1.0 },
+        };
+        let s = &mut *host.0.borrow_mut();
+        s.waits.push(id);
+        s.last = id;
+        s.all.insert(id, (request, AnimationSource::Animation("spin".to_owned())));
+    };
+    const LOOK: &str = "[a.playState, a.pending, a.startTime, a.currentTime].join()";
+    add(1);
+    check(
+        &mut js,
+        &[
+            ("[a] = p.getAnimations(); log = []; a.ready.then((x) => log.push(x === a)); 0", "0"),
+            (LOOK, "running,true,,0"),
+        ],
+    );
+    // A frame in which it does not begin yet.
+    frame(&mut js, &host, 5.0);
+    check(&mut js, &[(LOOK, "running,true,,0"), ("log.join()", "")]);
+    host.clone().set_clock(1, AnimationClock { start: Some(10.0), hold: None, rate: 1.0 });
+    frame(&mut js, &host, 10.0);
+    check(&mut js, &[("log.join()", "true"), (LOOK, "running,false,10,0")]);
+    host.0.borrow_mut().now = 30.0;
+    check(&mut js, &[(LOOK, "running,false,10,20"), ("a.pause(); a.pending + a.playState", "truepaused")]);
+    frame(&mut js, &host, 40.0);
+    check(&mut js, &[(LOOK, "paused,false,,30"), ("a.cancel(); a.playState", "idle")]);
+
+    // Script moves one that has not begun: it still begins with a frame.
+    add(2);
+    check(&mut js, &[("[a] = p.getAnimations(); a.currentTime = 50; [a.pending, a.playState, a.currentTime].join()", "true,running,50")]);
+    frame(&mut js, &host, 60.0);
+    check(&mut js, &[(LOOK, "running,false,10,50"), ("a.cancel(); 0", "0")]);
+    // It is gone before it has begun.
+    add(3);
+    check(&mut js, &[("[a] = p.getAnimations(); log = []; a.ready.catch((e) => log.push(e.name)); a.pending", "true")]);
+    host.0.borrow_mut().all.remove(&3);
+    check(&mut js, &[("[a.playState, a.pending].join()", "idle,false"), ("log.join()", "AbortError")]);
 }
 
 #[test]

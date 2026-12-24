@@ -77,13 +77,16 @@ pub enum Namespace {
     Xml,
     /// `http://www.w3.org/2000/xmlns/`
     XmlNs,
+    /// Of attributes only: any other, see [`Document::attr_namespace_uri`].
+    Other,
 }
 
 impl Namespace {
-    /// The namespace URL; empty for [`Namespace::None`].
+    /// The namespace URL; empty for [`Namespace::None`] and
+    /// [`Namespace::Other`].
     pub fn url(self) -> &'static str {
         match self {
-            Namespace::None => "",
+            Namespace::None | Namespace::Other => "",
             Namespace::Html => "http://www.w3.org/1999/xhtml",
             Namespace::Svg => "http://www.w3.org/2000/svg",
             Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
@@ -95,10 +98,10 @@ impl Namespace {
 
     /// The namespace for a URL, if it is one of the known ones.
     pub fn from_url(url: &str) -> Option<Namespace> {
-        Self::ALL.into_iter().find(|n| n.url() == url)
+        Self::ALL.into_iter().find(|&n| n != Namespace::Other && n.url() == url)
     }
 
-    const ALL: [Namespace; 7] = [
+    const ALL: [Namespace; 8] = [
         Namespace::None,
         Namespace::Html,
         Namespace::Svg,
@@ -106,6 +109,7 @@ impl Namespace {
         Namespace::XLink,
         Namespace::Xml,
         Namespace::XmlNs,
+        Namespace::Other,
     ];
 }
 
@@ -162,7 +166,8 @@ pub struct Doctype {
 /// One attribute of an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttrRef<'a> {
-    /// Local name (`href` for `xlink:href`).
+    /// Local name (`href` for `xlink:href`), or the qualified name in a
+    /// namespace that is [`Namespace::Other`].
     pub name: Atom,
     /// Namespace; [`Namespace::None`] for ordinary attributes.
     pub namespace: Namespace,
@@ -352,6 +357,7 @@ pub struct Document {
     /// Slot 0 is an unused dead node, so an id is its own index.
     nodes: PageVec<Node>,
     free: Option<NodeId>,
+    fresh_ids: bool,
     live: usize,
     /// Slot 0 is unused.
     elements: PageVec<ElementData>,
@@ -372,7 +378,7 @@ pub struct Document {
     pub(crate) followers: Option<Box<LiveStore>>,
     /// Prefixes and unusual namespaces, which only XML and scripts make. The
     /// atom is [`Atom::EMPTY`] for the element itself, else the name of an
-    /// attribute without a [`Namespace`].
+    /// attribute in [`Namespace::Other`].
     names: HashMap<(NodeId, Atom), RareName>,
     quirks: QuirksMode,
     html: bool,
@@ -438,6 +444,7 @@ impl Document {
             followers: None,
             names: HashMap::new(),
             quirks: QuirksMode::NoQuirks,
+            fresh_ids: false,
             html: true,
             scripting: false,
             tracking: false,
@@ -735,7 +742,7 @@ impl Document {
 
     fn alloc(&mut self, node: Node) -> NodeId {
         self.live += 1;
-        if let Some(id) = self.free {
+        if let Some(id) = self.free.filter(|_| !self.fresh_ids) {
             self.free = self.node(id).next;
             *self.node_mut(id) = node;
             return id;
@@ -745,6 +752,13 @@ impl Document {
         let id = NodeId::from_index(self.nodes.len()).expect("node arena exceeds u32 indices");
         self.nodes.push(node);
         id
+    }
+
+    /// Whether new nodes get ids that no node has had before, instead of those
+    /// of nodes that are gone. For as long as somebody holds an id while others
+    /// change the document: it may then name nothing, but never another node.
+    pub fn set_fresh_ids(&mut self, fresh: bool) {
+        self.fresh_ids = fresh;
     }
 
     // ----- creation -----
@@ -1196,6 +1210,12 @@ impl Document {
         id
     }
 
+    /// Whether the element may have attributes in [`Namespace::Other`].
+    #[inline]
+    pub fn has_rare_names(&self, id: NodeId) -> bool {
+        self.node(id).flags & NAMED != 0
+    }
+
     fn rare_name(&self, id: NodeId, attribute: Atom) -> Option<RareName> {
         if self.node(id).flags & NAMED == 0 {
             return None;
@@ -1223,11 +1243,11 @@ impl Document {
 
     /// Sets an attribute by namespace URL and qualified name, as
     /// `setAttributeNS` does. Those of [`Namespace`] are stored with their
-    /// local name, like [`Document::set_attr_ns`] does. Others have no
-    /// [`Namespace`] and the qualified name as their name, so that
-    /// `getAttribute` finds them as it should;
-    /// [`Document::attr_namespace_uri`] has the URL. An empty `uri` stands for
-    /// no namespace.
+    /// local name, like [`Document::set_attr_ns`] does. Others are in
+    /// [`Namespace::Other`] and have the qualified name as their name;
+    /// [`Document::attr_namespace_uri`] has the URL. [`Document::attr`] does
+    /// not find them: they mean nothing to anybody but script. An empty `uri`
+    /// stands for no namespace.
     pub fn set_attr_qualified(
         &mut self,
         id: NodeId,
@@ -1246,8 +1266,17 @@ impl Document {
                 self.set_attr_ns(id, known, name, value)
             }
             None => {
-                let (name, uri) = (self.intern(qualified), self.intern(uri));
-                self.set_attr_ns(id, Namespace::None, name, value)?;
+                let uri = self.intern(uri);
+                // One that is there keeps its prefix.
+                let old = self.attrs(id).find(|a| {
+                    let name = self.atom_str(a.name);
+                    a.namespace == Namespace::Other
+                        && name.split_once(':').map_or(name, |n| n.1) == local
+                        && self.rare_name(id, a.name).is_some_and(|n| n.uri == uri)
+                });
+                let old = old.map(|a| a.name);
+                let name = old.unwrap_or_else(|| self.intern(qualified));
+                self.set_attr_ns(id, Namespace::Other, name, value)?;
                 self.names.insert((id, name), RareName { prefix: Atom::EMPTY, uri });
                 self.node_mut(id).flags |= NAMED;
                 Ok(())
@@ -1259,7 +1288,8 @@ impl Document {
     /// `None` for no namespace.
     pub fn attr_namespace_uri(&self, id: NodeId, namespace: Namespace, name: Atom) -> Option<&str> {
         match namespace {
-            Namespace::None => self.rare_name(id, name).map(|n| self.atom_str(n.uri)),
+            Namespace::None => None,
+            Namespace::Other => self.rare_name(id, name).map(|n| self.atom_str(n.uri)),
             known => Some(known.url()),
         }
     }
@@ -1623,7 +1653,7 @@ impl Document {
         let e = n.a as usize;
         let data = self.elements[e];
         let old = self.slots(id)[index];
-        if n.flags & NAMED != 0 {
+        if namespace == Namespace::Other {
             self.names.remove(&(id, name));
         }
         let noted = self.shadow.is_some()
