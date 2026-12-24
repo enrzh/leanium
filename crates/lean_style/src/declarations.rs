@@ -7,6 +7,7 @@ use cssparser::{
     RuleBodyItemParser, RuleBodyParser, Token,
 };
 
+use crate::calc::has_siblings;
 use crate::media::StyleQuery;
 use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
@@ -76,6 +77,8 @@ pub(crate) struct Block {
     pub starting: bool,
     /// There is an `attr()` in it.
     pub attr: bool,
+    /// There is a `sibling-index()` or `sibling-count()` in it.
+    pub siblings: bool,
 }
 
 impl Block {
@@ -205,6 +208,7 @@ pub(crate) struct BlockBuilder {
     shared: Shared,
     /// There is an `attr()` in one of them.
     attr: bool,
+    siblings: bool,
     /// Whether to fill `dropped`.
     pub collect_dropped: bool,
     /// Declarations that are not understood: whether the name is known, name
@@ -222,6 +226,7 @@ impl BlockBuilder {
             initial: TextStyle::default(),
             shared: Shared::default(),
             attr: false,
+            siblings: false,
             collect_dropped: false,
             dropped: vec![],
         }
@@ -250,6 +255,7 @@ impl BlockBuilder {
             query: None,
             starting: false,
             attr: std::mem::take(&mut self.attr),
+            siblings: std::mem::take(&mut self.siblings),
         }
     }
 
@@ -297,7 +303,10 @@ impl BlockBuilder {
                 return false;
             }
             let custom = self.shared.custom(name, wide, text);
-            self.attr |= matches!(&custom.1, CustomValue::Own(t) if has_attr(t));
+            if let CustomValue::Own(t) = &custom.1 {
+                self.attr |= has_attr(t);
+            }
+            self.siblings |= wide.is_none() && has_siblings(text);
             out.push(Decl::Custom(custom));
             return true;
         };
@@ -318,6 +327,7 @@ impl BlockBuilder {
             if parse_property(property, text, &cx, &mut self.values).is_err() {
                 return false;
             }
+            self.siblings |= cx.sees_siblings.get();
             if !cx.dependent.get() && !cx.modern.get() {
                 out.extend(self.values.drain(..).map(match logical {
                     true => Decl::Logical,
@@ -327,6 +337,7 @@ impl BlockBuilder {
             }
         }
         self.attr |= has_var && has_attr(text);
+        self.siblings |= has_var && has_siblings(text);
         let text = self.shared.text(text);
         let key = (property, logical, Rc::as_ptr(&text).addr());
         let late = self.shared.lates.entry(key).or_insert_with(|| {

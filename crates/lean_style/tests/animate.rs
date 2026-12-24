@@ -1453,3 +1453,103 @@ fn sizes_of_the_content_change() {
     let size = page.style("x").layout.height.clone();
     assert_eq!(size.calc_size().unwrap().resolve(100.0, 0.0), 55.0);
 }
+
+#[test]
+fn places_among_the_siblings_in_keyframes() {
+    let mut p = Page::new(
+        "<style>@keyframes k { from { left: 0 } to { left: calc(100px * sibling-index()) } }
+         p { animation: k 100s -50s linear paused }</style><p id=a><p id=b>",
+    );
+    assert_eq!(
+        (p.get("a", "left"), p.get("b", "left")),
+        ("50px".into(), "100px".into())
+    );
+    let a = p.id("a");
+    let gone = StyleChange::removed(&p.doc, a).unwrap();
+    p.doc.detach(a).unwrap();
+    p.restyle(&[gone]);
+    assert_eq!(p.get("b", "left"), "50px");
+}
+
+#[test]
+fn places_among_the_siblings() {
+    let mut p = Page::new(
+        "<style>
+         @property --n { syntax: '<integer>'; inherits: true; initial-value: 0 }
+         i { z-index: sibling-index(); order: calc(2 * sibling-count()); --own: sibling-index() }
+         i::before { content: ''; left: calc(1px * sibling-index() + 10%) }
+         b { z-index: var(--own); --n: calc(sibling-index() + sibling-count()) }
+         u { order: var(--n) }
+         </style><div id=d><i id=a></i>text<!-- --><i id=b><b id=x></b><b id=y><u id=u></u></b></i><i id=c style='z-index: calc(sibling-index() * 10)'></i></div>",
+    );
+    let get = |p: &Page, id: &str, name: &str| p.get(id, name);
+    let all = |p: &Page| {
+        [
+            ("a", "z-index"),
+            ("b", "z-index"),
+            ("b", "order"),
+            ("c", "z-index"),
+            ("x", "z-index"),
+            ("y", "z-index"),
+            ("u", "order"),
+        ]
+        .map(|(id, name)| get(p, id, name))
+        .join(" ")
+    };
+    assert_eq!(all(&p), "1 2 6 30 1 2 4");
+    let before = |p: &Page, id: &str| {
+        let s = p.map.before(p.id(id)).unwrap();
+        property_value(s, "left").unwrap()
+    };
+    assert_eq!(before(&p, "b"), "calc(10% + 2px)");
+    // One is gone, and one is new.
+    let (a, d) = (p.id("a"), p.id("d"));
+    let gone = StyleChange::removed(&p.doc, a).unwrap();
+    p.doc.detach(a).unwrap();
+    p.restyle(&[gone]);
+    let rest = [("b", "z-index"), ("b", "order"), ("c", "z-index")].map(|(id, n)| get(&p, id, n));
+    assert_eq!(rest.join(" "), "1 4 20");
+    assert_eq!(before(&p, "b"), "calc(10% + 1px)");
+    p.doc.append_child(d, a).unwrap();
+    p.restyle(&[StyleChange::inserted(a)]);
+    assert_eq!(all(&p), "3 1 6 20 1 2 4");
+    // Texts, and where there are no siblings.
+    for (property, value, want) in [
+        (
+            "left",
+            "calc(1em * sibling-index( ))",
+            "calc(1em * sibling-index())",
+        ),
+        (
+            "rotate",
+            "calc(sibling-index() * 2rad * pi)",
+            "calc(360deg * sibling-index())",
+        ),
+        ("z-index", "sibling-count()", "sibling-count()"),
+        ("z-index", "calc(sibling-count())", "sibling-count()"),
+        (
+            "scale",
+            "calc(2 * sibling-index())",
+            "calc(2 * sibling-index())",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Valid(want.into()),
+            "{property}: {value}"
+        );
+    }
+    for (property, value) in [
+        ("left", "calc(1px * sibling-index(1))"),
+        ("left", "calc(10 * sibling-index())"),
+        ("left", "sibling-index()"),
+        ("rotate", "calc(1px * sibling-index())"),
+    ] {
+        assert_eq!(
+            check_declaration(property, value),
+            DeclarationCheck::Invalid,
+            "{value}"
+        );
+    }
+}

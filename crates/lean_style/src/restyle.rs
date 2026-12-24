@@ -649,6 +649,9 @@ impl StyleMap {
         if !marked {
             return self.restyle_whole(doc, cx, sheets);
         }
+        if self.has_siblings || engine.styler.has_siblings {
+            mark_siblings(doc, &mut marks, changes);
+        }
         if let Some(shadows) = &engine.shadows {
             for (m, had_parts) in moved.iter().zip(had_parts) {
                 mark_instance(doc, shadows, &mut marks, m.0, had_parts);
@@ -938,6 +941,7 @@ impl StyleMap {
         let mut complete = true;
         let mut differences = Differences::default();
         styler.shifted.clear();
+        styler.places.clear();
 
         let mut open: Vec<Frame> = Vec::new();
         let mut cur = root;
@@ -1117,6 +1121,8 @@ impl StyleMap {
         swap(&mut self.names, &mut styler.names);
         swap(&mut self.containers, &mut styler.containers);
         swap(&mut self.animations, &mut styler.animations);
+        styler.note_siblings(self.has_siblings);
+        self.has_siblings = styler.has_siblings;
     }
 
     /// Whether the element's current styles inherit something unusual.
@@ -1358,6 +1364,27 @@ fn mark_changes(
     let ok = mark_in_tree(&mut inv, &changes, is_live);
     inv.finish();
     ok
+}
+
+/// Marks all children of elements that have got others.
+fn mark_siblings(doc: &Document, marks: &mut Marks, changes: &[StyleChange]) {
+    let mut parents: Vec<NodeId> = Vec::new();
+    for c in changes {
+        parents.extend(match c {
+            StyleChange::Inserted { node } if doc.is_alive(*node) && doc.is_element(*node) => {
+                doc.parent(*node)
+            }
+            StyleChange::Removed { parent, .. } if doc.is_alive(*parent) => Some(*parent),
+            _ => None,
+        });
+    }
+    parents.sort_unstable();
+    parents.dedup();
+    for p in parents {
+        for n in doc.children(p).filter(|n| doc.is_element(*n)) {
+            marks.mark(doc, n);
+        }
+    }
 }
 
 /// Marks what the changes can affect in the tree they happened in.

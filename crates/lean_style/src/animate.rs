@@ -1554,9 +1554,12 @@ impl Styler {
         match target {
             Some(t) if !t.animations.is_empty() => {
                 let own = t.animations.clone();
-                let mut rules = own.iter().filter_map(|i| all.at(*i)?.rule.as_ref());
+                let rules = own.iter().filter_map(|i| all.at(*i)?.rule.as_ref());
                 let mut key = key;
-                if rules.any(|r| r.frames.iter().any(|f| f.block.attr)) {
+                let frames = rules.flat_map(|r| r.frames.iter().map(|f| &f.block));
+                let asks = frames.fold((false, false), |a, b| (a.0 | b.attr, a.1 | b.siblings));
+                self.note_siblings(asks.1);
+                if asks.0 || asks.1 {
                     key[3] = self.ask_attributes(doc, id, key[3], None);
                 }
                 out = self.compose(&mut all, place, base, key, lists, now);

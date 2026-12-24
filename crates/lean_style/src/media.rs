@@ -903,7 +903,10 @@ fn feature_value(input: &mut Parser, f: Feature) -> Res<f32> {
     let env = Env::default();
     let text = TextStyle::default();
     // Relative lengths in queries refer to the initial font size.
-    let cx = Cx::probe(&env, &text);
+    let cx = Cx {
+        siblings: None,
+        ..Cx::probe(&env, &text)
+    };
     match f {
         Feature::Width | Feature::Height => p::length(input, &cx),
         Feature::AspectRatio => {
@@ -962,6 +965,7 @@ fn range(input: &mut Parser, f: Feature, op: Op, container: bool) -> Res<Conditi
         let cx = Cx {
             em,
             rem,
+            siblings: None,
             ..Cx::probe(&env, &text)
         };
         p::length(input, &cx)

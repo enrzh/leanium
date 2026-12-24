@@ -105,10 +105,20 @@ fn is_calc(name: &str) -> bool {
         .any(|n| name.eq_ignore_ascii_case(n))
 }
 
+/// The functions about the place among the siblings, without arguments.
+const SIBLINGS: [&str; 2] = ["sibling-index", "sibling-count"];
+
+/// Whether a text may have such a function in it. Nobody writes them in any
+/// other case.
+pub(crate) fn has_siblings(text: &str) -> bool {
+    text.contains("sibling-")
+}
+
 /// Whether a function is one of these.
 pub(crate) fn is_math(name: &str) -> bool {
     is_calc(name)
         || name.eq_ignore_ascii_case("calc-mix")
+        || SIBLINGS.iter().any(|n| name.eq_ignore_ascii_case(n))
         || FUNCS.iter().any(|f| name.eq_ignore_ascii_case(f.0))
 }
 
@@ -268,6 +278,8 @@ trait Algebra {
     fn times(&self, a: Self::Value, b: Self::Value) -> Res<Self::Value>;
     fn over(&self, a: Self::Value, b: Self::Value) -> Res<Self::Value>;
     fn apply(&self, f: Func, args: Vec<Self::Value>) -> Res<Self::Value>;
+    /// `sibling-count()` if so, else `sibling-index()`.
+    fn sibling(&self, count: bool) -> Res<Self::Value>;
     /// `calc-mix()`: values, some with a share.
     fn mix(&self, all: Vec<(Self::Value, Option<Self::Value>)>) -> Res<Self::Value>;
 }
@@ -368,6 +380,10 @@ fn function<A: Algebra>(a: &A, name: &str, input: &mut Parser, depth: usize) -> 
                 false => a.mix(all),
             }
         });
+    }
+    if let Some(count) = SIBLINGS.iter().position(|n| name.eq_ignore_ascii_case(n)) {
+        input.parse_nested_block(|i| i.expect_exhausted().map_err(Into::into))?;
+        return a.sibling(count == 1);
     }
     let Some((_, func)) = FUNCS.iter().find(|f| name.eq_ignore_ascii_case(f.0)) else {
         return err();
@@ -656,6 +672,15 @@ impl Algebra for Values<'_, '_> {
         Ok(Calc { kind, val })
     }
 
+    fn sibling(&self, count: bool) -> Res<Calc> {
+        let Some((index, all)) = self.0.siblings else {
+            return err();
+        };
+        self.0.dependent.set(true);
+        self.0.sees_siblings.set(true);
+        Ok(self.number(if count { all } else { index }.into()))
+    }
+
     fn mix(&self, all: Vec<(Calc, Option<Calc>)>) -> Res<Calc> {
         let mut shares = Vec::with_capacity(all.len());
         for (_, share) in &all {
@@ -738,6 +763,8 @@ enum Tree {
     Product(Vec<Tree>),
     Invert(Box<Tree>),
     Function(Func, Vec<Tree>),
+    /// See [`Algebra::sibling`].
+    Sibling(bool),
 }
 
 /// `true` inside of a `calc-size()`.
@@ -759,7 +786,7 @@ pub(crate) fn text(name: &str, input: &mut Parser) -> Option<String> {
     let tree = function(&Texts(false), name, input, 0).ok()?;
     let mut out = String::new();
     match &tree {
-        Tree::Function(..) => tree.write(&mut out, false),
+        Tree::Function(..) | Tree::Sibling(_) => tree.write(&mut out, false),
         tree => {
             out.push_str("calc(");
             tree.write(&mut out, true);
@@ -908,6 +935,10 @@ impl Tree {
                 out.push_str("1 / ");
                 t.write(out, false);
             }
+            Tree::Sibling(count) => {
+                out.push_str(SIBLINGS[usize::from(*count)]);
+                out.push_str("()");
+            }
             Tree::Function(f, args) => {
                 let mut inner = String::new();
                 for (i, t) in args.iter().enumerate() {
@@ -1009,6 +1040,11 @@ impl Algebra for Texts {
             }
             rest.push(t);
         }
+        // Those without a value yet come last.
+        rest.sort_by_key(|t| matches!(t, Tree::Sibling(_)));
+        if let [Tree::Leaf(v, _), Tree::Sibling(_), ..] = &mut rest[..] {
+            *v *= std::mem::replace(&mut factor, 1.0);
+        }
         // A number goes into what it can be multiplied with.
         match &mut rest[..] {
             [] => return Ok(number_tree(factor)),
@@ -1087,6 +1123,10 @@ impl Algebra for Texts {
             _ => &*unit,
         };
         Ok(Tree::Leaf(apply(f, &v), unit.into()))
+    }
+
+    fn sibling(&self, count: bool) -> Res<Tree> {
+        Ok(Tree::Sibling(count))
     }
 
     fn mix(&self, _: Vec<(Tree, Option<Tree>)>) -> Res<Tree> {

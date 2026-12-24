@@ -32,15 +32,26 @@ pub(crate) struct Attributes {
     /// Where those of the present property start in `busy`.
     start: Cell<usize>,
     work: Cell<usize>,
+    /// The place among the siblings and how many there are, if asked for.
+    siblings: Option<(u32, u32)>,
 }
 
 impl Attributes {
-    pub fn new(html: bool, values: Vec<(Rc<str>, Option<Rc<str>>)>) -> Self {
+    pub fn new(
+        html: bool,
+        values: Vec<(Rc<str>, Option<Rc<str>>)>,
+        siblings: Option<(u32, u32)>,
+    ) -> Self {
         Attributes {
             html,
             values,
+            siblings,
             ..Default::default()
         }
+    }
+
+    pub fn siblings(&self) -> (u32, u32) {
+        self.siblings.unwrap_or((1, 1))
     }
 
     /// Another style is computed.

@@ -713,6 +713,7 @@ impl<'c, 's> Resolver<'c, 's> {
             dark: styler.dark,
             body_color: styler.body_color,
             vertical: cascade.flow.mode != WritingMode::HorizontalTb,
+            siblings: Some(cascade.attributes.map_or((1, 1), |a| a.siblings())),
             ..Cx::probe(&styler.attr_env, &parent.text)
         };
         Resolver {

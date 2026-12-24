@@ -63,6 +63,11 @@ pub(crate) struct Cx<'a> {
     pub uses_line: Cell<bool>,
     /// In the calculation of a `calc-size()`, where `size` is a length.
     pub sized: Cell<bool>,
+    /// The place of the element among its siblings, from 1, and how many
+    /// there are, if this is about an element.
+    pub siblings: Option<(u32, u32)>,
+    /// `sibling-index()` or `sibling-count()` was used.
+    pub sees_siblings: Cell<bool>,
     /// A length refers to the font size of the root.
     pub uses_rem: Cell<bool>,
     /// What the names in a relative colour stand for.
@@ -141,6 +146,8 @@ impl<'a> Cx<'a> {
             size_relative: Cell::new(false),
             uses_line: Cell::new(false),
             sized: Cell::new(false),
+            siblings: Some((1, 1)),
+            sees_siblings: Cell::new(false),
             uses_rem: Cell::new(false),
             channels: Cell::new(None),
             modern: Cell::new(false),
@@ -162,6 +169,7 @@ impl<'a> Cx<'a> {
             dark: self.dark,
             body_color: self.body_color,
             vertical: self.vertical,
+            siblings: self.siblings,
             ..Cx::probe(self.env, self.parent)
         }
     }
