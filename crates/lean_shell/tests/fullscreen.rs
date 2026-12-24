@@ -500,6 +500,16 @@ fn the_name_goes_with_the_document() {
     });
 }
 
+/// Script asks an empty document that it has just made, too.
+#[test]
+fn empty_frames_say_whether_they_may() {
+    let made = "globalThis.made = (allow) => { const f = document.createElement('iframe'); if (allow) f.allow = allow; document.body.append(f); return f.contentDocument.fullscreenEnabled }";
+    let both = "made() + ' ' + made(\"fullscreen 'none'\")";
+    visit(&alone(&format!("<script>{made}</script>")), |p| assert_eq!(p.eval(both), "true false"));
+    let refused = serve(vec![("a.test/", "permissions-policy: fullscreen=()\r\n", format!("<body><script>{made}</script>"))]);
+    visit(&refused, |p| assert_eq!(p.eval(both), "false false"));
+}
+
 /// `lean_js` refuses the promise, although it has happened: `fullscreenChanged`
 /// in `prelude_dom.js` compares `null` with the element that is on top now.
 #[test]
@@ -550,13 +560,18 @@ fn a_page_with_many_elements() {
         // Many changes of the top layer, with and without an element below them.
         let raise = |p: &mut Page| {
             let t = Instant::now();
-            p.eval("window.all ??= [...document.querySelectorAll('p')].slice(0, 1000); for (const e of all) { e.popover = 'manual'; e.showPopover() } 1");
+            // In parts, as each script has a budget.
+            for at in (0..1000).step_by(100) {
+                p.eval(&format!("window.all ??= [...document.querySelectorAll('p')].slice(0, 1000); for (const e of all.slice({at}, {at} + 100)) {{ e.popover = 'manual'; e.showPopover() }} 1"));
+            }
             let took = t.elapsed();
             assert_eq!(p.eval("all.filter(e => e.matches(':popover-open')).length"), "1000");
             took
         };
         let without = raise(p);
-        p.eval("for (const e of all) e.hidePopover()");
+        for at in (0..1000).step_by(100) {
+            p.eval(&format!("for (const e of all.slice({at}, {at} + 100)) e.hidePopover()"));
+        }
         p.eval("a.scrollIntoView()");
         p.click(10.0, 10.0);
         p.grant();

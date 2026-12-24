@@ -175,6 +175,10 @@ impl JsHost for Blank {
         }
     }
 
+    fn allows_fullscreen(&mut self) -> bool {
+        self.shell().is_some_and(|s| s.allows_fullscreen())
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         if let Some(shell) = self.shell() {
             shell.element_nonce(node, nonce);

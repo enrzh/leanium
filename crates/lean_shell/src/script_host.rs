@@ -1200,6 +1200,10 @@ impl JsHost for ShellHost {
         self.security().trusted_types_violated(sink, text)
     }
 
+    fn allows_fullscreen(&mut self) -> bool {
+        self.security().allows_fullscreen()
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.security().set_nonce(node, nonce);
     }

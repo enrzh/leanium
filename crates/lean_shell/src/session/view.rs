@@ -874,7 +874,7 @@ impl JsHost for LiveHost {
     }
 
     fn allows_fullscreen(&mut self) -> bool {
-        self.services.borrow().page.security.allows_fullscreen()
+        self.shell.allows_fullscreen()
     }
 
     fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
