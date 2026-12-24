@@ -1628,3 +1628,36 @@ fn script_finds_boxes_that_stick_in_a_scroller() {
         assert_eq!(p.eval("a.scrollIntoView({block:'nearest'});o.scrollTop"), "700");
     });
 }
+
+/// `getComputedStyle` says in px what layout has made of percentages.
+#[test]
+fn script_sees_the_sizes_that_are_used() {
+    let html = "<style>body{margin:0;width:400px}#a{margin:10% 5% auto hypot(0% + 3px,0% + 4px);padding:calc(1% + 2px) 0 0 5%;width:50%}
+        #b{position:relative;height:200px;width:300px;border:5px solid;padding:10px}#c{position:absolute;left:10%;top:25%;margin-left:1px}
+        #g{display:grid;grid-template-columns:100px 100px}</style>
+        <div id=a></div><div id=b><b id=i style='padding-left:10%'>x</b><p id=c>x</p><p id=d style='left:10%;top:10%;position:relative'>y</p></div>
+        <div id=g><p id=e style='margin-left:10%'>z</p></div><p id=h style='display:none;margin-left:calc(10% + 1px);justify-content:flex-start;align-items:flex-end'></p>
+        <script>const of=(e,...n)=>n.map(p=>getComputedStyle(e)[p]).join('|')</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("of(a,'marginLeft','marginTop','marginRight','marginBottom')"), "5px|40px|20px|auto");
+        assert_eq!(p.eval("of(a,'margin','padding','width')"), "40px 20px auto 5px|6px 0px 0px 20px|200px");
+        assert_eq!(p.eval("of(i,'paddingLeft')"), "30px");
+        // Of the box that it is positioned in, with its padding.
+        assert_eq!(p.eval("of(c,'left','top','marginLeft')"), "32px|55px|1px");
+        assert_eq!(p.eval("of(d,'left','top')"), "30px|10%");
+        // Without a box it is what the page says; in a grid only layout knows.
+        assert_eq!(p.eval("of(h,'marginLeft')"), "calc(10% + 1px)");
+        assert_eq!(p.eval("of(e,'marginLeft')"), "10%");
+        assert_eq!(p.eval("of(h,'justifyContent','alignItems')"), "flow-start|flow-end");
+    });
+}
+
+#[test]
+fn many_margins_are_told_in_time() {
+    let html = "<div id=o></div><script>o.innerHTML='<p style=\"margin-left:10%\">a</p>'.repeat(5000)</script>";
+    with(html, |p| {
+        let start = Instant::now();
+        assert_eq!(p.eval("[...document.querySelectorAll('p')].filter(e=>getComputedStyle(e).marginLeft.endsWith('px')).length"), "5000");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    });
+}
