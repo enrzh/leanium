@@ -176,6 +176,10 @@ pub struct Scratch {
     rtl: bool,
     /// The text has soft hyphens.
     soft: bool,
+    /// There may be tabs in the text.
+    tabs: bool,
+    /// Spaces at the end of a line may take room.
+    keeps: bool,
     /// Where boxes with `box-decoration-break: clone` start and end. Their
     /// edges are on each of their lines.
     clones: Vec<Around>,
@@ -204,6 +208,8 @@ impl Scratch {
         self.frags.clear();
         self.bidi = false;
         self.rtl = false;
+        self.tabs = false;
+        self.keeps = false;
         self.next = 0;
     }
 
@@ -215,7 +221,7 @@ impl Scratch {
         std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
-        self.lead = o.lead;
+        (self.lead, self.tabs, self.keeps) = (o.lead, o.tabs, o.keeps);
     }
 
     /// Whether text in `p..q` may be cut between any two characters.
@@ -573,6 +579,7 @@ impl Engine<'_> {
                 Kind::Text | Kind::Break => {
                     let st = self.st(at);
                     let ws = st.text.white_space;
+                    s.keeps |= matches!(ws, WhiteSpace::Pre | WhiteSpace::BreakSpaces);
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
@@ -608,7 +615,7 @@ impl Engine<'_> {
                             item.level = l;
                             s.items.push(item);
                             item.nowrap_before = item.nowrap;
-                            self.measure_text(
+                            s.tabs |= self.measure_text(
                                 (style, b.style),
                                 base,
                                 off,
@@ -793,6 +800,9 @@ impl Engine<'_> {
 
     /// With `white-space: break-spaces` a line can end after every space.
     fn space_breaks(&self, text: &str, s: &mut Scratch) {
+        if !s.keeps {
+            return;
+        }
         let own = |k: &&Item| {
             k.is == Is::Text && self.st(k.id).text.white_space == WhiteSpace::BreakSpaces
         };
@@ -876,15 +886,16 @@ impl Engine<'_> {
         level: u8,
         sums: &mut Vec<f64>,
         line_at: &mut f64,
-    ) {
+    ) -> bool {
         let info = self.texts.index(style, self.styles, self.fonts);
         let (off, end) = (off as usize, end as usize);
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if level.is_multiple_of(2) {
-            if self.texts.widths(info, text, sums, self.fonts) {
+            let tabs = self.texts.widths(info, text, sums, self.fonts);
+            if tabs {
                 self.widen_tabs((style, root), off, end, base, sums, line_at);
             }
-            return;
+            return tabs || self.texts.letters(info) == Letters::Combined;
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = sums.last().copied().unwrap_or(0.0);
@@ -933,6 +944,7 @@ impl Engine<'_> {
             last = *v;
         }
         self.widen_tabs((style, root), off, end, base, sums, line_at);
+        true
     }
 
     /// Moves what follows a tab to the next tab stop.
@@ -1085,6 +1097,10 @@ impl Engine<'_> {
     /// `q` moved back over spaces that take no room at the end of a line.
     fn trimmed(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
         let text = self.t.text.as_bytes();
+        let last = text.get((base + q).wrapping_sub(1) as usize);
+        if p >= q || last.is_some_and(|b| *b > b' ' && *b < 0x80) {
+            return q;
+        }
         let mut e = q;
         while e > p {
             match text.get((base + e - 1) as usize) {
@@ -1099,8 +1115,8 @@ impl Engine<'_> {
                 _ => break,
             }
         }
-        if e == q {
-            return q;
+        if e == q || !s.keeps {
+            return e;
         }
         match self.space_before(q, s) {
             Some(WhiteSpace::Pre | WhiteSpace::BreakSpaces) => {
@@ -2413,21 +2429,22 @@ impl Engine<'_> {
 
     /// Adds the text `a..z` of an item, split at tabs.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn place_text(
         &self,
         s: &mut Scratch,
         base: u32,
         k: &Item,
         o: &Open,
-        a: u32,
+        mut a: u32,
         z: u32,
         pen: &mut f32,
     ) {
         let text = self.t.text.as_bytes();
-        let mut a = a;
         while a < z {
             let tab = |i: &u32| text.get((base + i) as usize) == Some(&b'\t');
-            let stop = (a..z).find(tab).unwrap_or(z);
+            let stop = if s.tabs { (a..z).find(tab) } else { None };
+            let stop = stop.unwrap_or(z);
             if stop > a {
                 let w = s.width(a, stop);
                 s.entries.push(Entry {

@@ -1602,6 +1602,7 @@ impl<'a> Painter<'a> {
 
     /// Draws text, and then its outline if it has one. Returns where it ends.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn inked(
         &mut self,
         info: u32,
@@ -1612,9 +1613,24 @@ impl<'a> Painter<'a> {
         stroke: Option<(f32, Color)>,
         d: Option<Decoration>,
     ) -> f32 {
-        let Some((width, color)) = stroke else {
-            return self.runs(info, text, f, x, y, ink, d);
-        };
+        match stroke {
+            None => self.runs(info, text, f, x, y, ink, d),
+            Some(stroke) => self.outlined(info, text, f, (x, y), ink, stroke, d),
+        }
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn outlined(
+        &mut self,
+        info: u32,
+        text: &str,
+        f: &Frag,
+        (x, y): (f32, f32),
+        ink: Color,
+        (width, color): (f32, Color),
+        d: Option<Decoration>,
+    ) -> f32 {
         // The line through the text is above both.
         let only = |through: bool| {
             let d = d?;
@@ -1747,7 +1763,12 @@ impl<'a> Painter<'a> {
             return self.standing(info, text, f, Point::new(x, y), c, d);
         }
         if !f.rtl {
-            return self.line_of_words(info, text, f.h, Point::new(x, y), c, d);
+            let at = Point::new(x, y);
+            // Lines go through Chinese and such, whose letters reach far down.
+            return match d.is_some_and(|d| d.skip_ink) && !text.is_ascii() {
+                false => self.line_of_words::<false>(info, text, f.h, at, c, d),
+                true => self.line_of_words::<true>(info, text, f.h, at, c, d),
+            };
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = x;
@@ -1871,7 +1892,7 @@ impl<'a> Painter<'a> {
 
     /// Draws left-to-right text from the same pieces it was measured in (see
     /// `words.rs`), with `extra` room at every one of its [`gaps`].
-    fn line_of_words(
+    fn line_of_words<const SKIPS: bool>(
         &mut self,
         info: u32,
         text: &str,
@@ -1885,14 +1906,14 @@ impl<'a> Painter<'a> {
         // Start of the run that is being collected, and the end of the text.
         let (mut from, mut pen) = (0.0f32, 0.0f32);
         let mut font: Option<(lean_paint::FontId, f32)> = None;
-        // Lines go through Chinese and such, whose letters reach far down.
-        let skips = d.is_some_and(|d| d.skip_ink) && !text.is_ascii();
+        // Whether the line goes through what is collected.
         let mut solid = false;
-        let line = |solid: bool| {
-            d.map(|d| Decoration {
+        let line = |solid: bool| match SKIPS {
+            false => d,
+            true => d.map(|d| Decoration {
                 skip_ink: d.skip_ink && !solid,
                 ..d
-            })
+            }),
         };
         let bytes = text.as_bytes();
         let mut i = 0;
@@ -1935,8 +1956,11 @@ impl<'a> Painter<'a> {
                 }
             };
             for r in runs {
-                let part = || word.get(r.text_range.clone()).unwrap_or("");
-                let ends = skips && part().chars().any(is_wide) != solid;
+                let mut ends = false;
+                if SKIPS {
+                    let part = word.get(r.text_range.clone()).unwrap_or("");
+                    ends = part.chars().any(is_wide) != solid;
+                }
                 let new = (r.font_id, r.size_px);
                 if let Some((id, size)) = font.filter(|f| *f != new || ends) {
                     let origin = Point::new(at.x + from, at.y);
@@ -1953,15 +1977,18 @@ impl<'a> Painter<'a> {
                 }
                 solid ^= ends;
                 font = Some(new);
+                // Its own variables, which can stay in registers.
+                let (start, mut x) = (from, pen);
                 glyphs.extend(r.glyphs.iter().map(|g| {
-                    let x = pen - from + g.x_offset;
-                    pen += g.x_advance;
+                    let at = x - start + g.x_offset;
+                    x += g.x_advance;
                     PositionedGlyph {
-                        x,
+                        x: at,
                         y: g.y_offset,
                         id: g.id,
                     }
                 }));
+                pen = x;
             }
             pen += more;
         }
