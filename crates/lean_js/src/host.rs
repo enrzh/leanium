@@ -5,6 +5,10 @@ use std::time::Instant;
 
 use lean_dom::{Document, NodeId};
 
+use crate::animations::{
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber,
+    AnimationRequest, AnimationTiming, CssValue,
+};
 use crate::files::{ChosenFile, InputFile};
 use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{CodeCache, CodeCacheKey};
@@ -274,6 +278,7 @@ pub struct DomView<'a> {
     pub(crate) index: &'a TreeIndex,
     pub(crate) sheets: &'a AdoptedSheets,
     pub(crate) live: &'a Live,
+    pub(crate) time: Option<f64>,
 }
 
 impl DomView<'_> {
@@ -804,6 +809,125 @@ pub trait JsHost {
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let _ = (view, node, property);
         None
+    }
+
+    /// Whether the host knows a value of a CSS property or a custom property:
+    /// what `element.style` and keyframes take, and how they show it. `property`
+    /// is in lower case, a longhand or a shorthand, and `value` comes without
+    /// `!important`. With [`CssValue::Unchecked`], the default, all of them stay
+    /// as script has written them.
+    fn css_value(&mut self, property: &str, value: &str) -> CssValue {
+        let _ = (property, value);
+        CssValue::Unchecked
+    }
+
+    /// Whether the host moves what [`animate`](JsHost::animate) tells it to,
+    /// and calls
+    /// [`JsRuntime::deliver_animations`](crate::JsRuntime::deliver_animations)
+    /// with each frame. While it does not, animations of script have all their
+    /// times, promises and events, but nothing is seen of them. Asked when a
+    /// page first uses animations.
+    fn animates(&mut self) -> bool {
+        false
+    }
+
+    /// Script starts an animation. It comes above all others of the element and
+    /// has an effect at once: styles that script asks for afterwards are those
+    /// at the time of [`DomView::timeline`]. Its clock counts, not when this is
+    /// called. Returns its number, or `None` if there are too many.
+    ///
+    /// The host reports an
+    /// [`AnimationEventKind::Finish`](crate::AnimationEventKind::Finish) once
+    /// it is over, and keeps it until
+    /// [`drop_animation`](JsHost::drop_animation) or until the element is freed.
+    fn animate(&mut self, view: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
+        let _ = (view, request);
+        None
+    }
+
+    /// An animation starts, stops, or goes on elsewhere: from now on it has
+    /// this clock. Also for those of style sheets, whose `animation-play-state`
+    /// does not count any more then.
+    fn set_animation_clock(&mut self, view: &DomView, id: AnimationNumber, clock: AnimationClock) {
+        let _ = (view, id, clock);
+    }
+
+    /// `effect.updateTiming()`
+    fn set_animation_timing(
+        &mut self,
+        view: &DomView,
+        id: AnimationNumber,
+        timing: AnimationTiming,
+    ) {
+        let _ = (view, id, timing);
+    }
+
+    /// `effect.setKeyframes()`, or another `effect.composite`.
+    fn set_animation_keyframes(
+        &mut self,
+        view: &DomView,
+        id: AnimationNumber,
+        keyframes: Vec<AnimationKeyframe>,
+        composite: AnimationComposite,
+    ) {
+        let _ = (view, id, keyframes, composite);
+    }
+
+    /// The keyframes of an animation of a style sheet, for
+    /// `effect.getKeyframes()`.
+    fn animation_keyframes(
+        &mut self,
+        view: &DomView,
+        id: AnimationNumber,
+    ) -> Vec<AnimationKeyframe> {
+        let _ = (view, id);
+        Vec::new()
+    }
+
+    /// What there is to know about an animation at the time of
+    /// [`DomView::timeline`]. `None` if it is gone.
+    fn animation(&mut self, view: &DomView, id: AnimationNumber) -> Option<AnimationInfo> {
+        let _ = (view, id);
+        None
+    }
+
+    /// The animations and transitions of an element, or of the document for
+    /// `None`, that run or still have an effect, in the order in which they are
+    /// applied. With `below`, also those of its pseudo-elements and of what is
+    /// in it. The host brings the styles up to date before.
+    fn animations(
+        &mut self,
+        view: &DomView,
+        node: Option<NodeId>,
+        below: bool,
+    ) -> Vec<AnimationNumber> {
+        let _ = (view, node, below);
+        Vec::new()
+    }
+
+    /// `commitStyles()`: names and values of the properties the animation
+    /// changes, as its element has them now with it and those below it.
+    fn animation_styles(
+        &mut self,
+        view: &DomView,
+        id: AnimationNumber,
+    ) -> Option<Vec<(String, String)>> {
+        let _ = (view, id);
+        None
+    }
+
+    /// `persist()`: the host never removes this animation because others hide
+    /// it, and if it has done so, the animation has its effect again.
+    fn persist_animation(&mut self, view: &DomView, id: AnimationNumber) {
+        let _ = (view, id);
+    }
+
+    /// An animation is cancelled, or is over and nobody can ask for it any more:
+    /// it has no effect from now on and is forgotten. Nothing is reported for
+    /// it. Also called for one of a style sheet that script cancels; it comes
+    /// back only with another `animation-name`.
+    fn drop_animation(&mut self, id: AnimationNumber) {
+        let _ = id;
     }
 
     /// `document.write` was called while the embedder parses the document,

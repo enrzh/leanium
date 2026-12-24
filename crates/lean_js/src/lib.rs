@@ -72,6 +72,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod animations;
 mod bindings;
 mod canvas;
 mod canvas_color;
@@ -124,6 +125,11 @@ mod web;
 mod workers;
 mod writing;
 
+pub use animations::{
+    AnimationClock, AnimationComposite, AnimationDirection, AnimationEvent, AnimationEventKind,
+    AnimationFill, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationPlayState,
+    AnimationRequest, AnimationSource, AnimationTiming, CssValue,
+};
 pub use canvas::{
     CanvasCommand, CanvasComposite, CanvasFont, CanvasGradient, CanvasGradientKind, CanvasId,
     CanvasLine, CanvasPaint, CanvasSource, CanvasTextMetrics,

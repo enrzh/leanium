@@ -707,6 +707,8 @@ pub(crate) enum Call {
     Navigate = 14,
     FormControl = 15,
     DocumentNamed = 16,
+    Animated = 17,
+    AnimationEvent = 18,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -877,7 +879,7 @@ impl JsRuntime {
         }
     }
 
-    fn is_heard(&self, target: EventTarget, name: &str) -> bool {
+    pub(crate) fn is_heard(&self, target: EventTarget, name: &str) -> bool {
         self.listening(name) != Listening::No || self.has_handler(target, name)
     }
 

@@ -70,9 +70,44 @@
   const cssNames = () => native.cssNames().split(' ');
   const cssNameSet = () => (cssNameSet.set ??= new Set(cssNames()));
 
+  // A value as CSSOM shows it, or `undefined` if the property does not take it.
+  // Pages set the same few properties over and over: what the host has said is
+  // kept, and of a length or a translation only its form, as the numbers in it
+  // make no difference. Only numbers that are written as they are shown count.
+  const NUMBERS = /(?<![\d.\w])(?<!-(?=0(?!\.)))(?:0|[1-9]\d{0,4})(?:\.\d?[1-9])?(?=px|%|deg|\))/g;
+  const moving = /^(?:translate(?:3d|[XYZ])?|rotate|scale)\([^()]*\)$/;
+  const known = new Map();
+  const checkedValue = (name, value) => {
+    if (value.length > 60) return native.cssValue(name, value);
+    let form = value;
+    const last = value.charCodeAt(value.length - 1);
+    if (name === 'opacity') form = value.replace(/^(?:0(?:\.\d{0,4}[1-9])?|1)$/, '\0');
+    else if (last === 120 || last === 37 || (last === 41 && name === 'transform' && moving.test(value))) form = value.replace(NUMBERS, '\0');
+    let all = known.get(name);
+    if (all === undefined) {
+      if (known.size > 200 || name.startsWith('--')) return native.cssValue(name, value);
+      known.set(copied(name), all = new Map());
+    }
+    const found = all.get(form);
+    if (found !== undefined) return found === true ? value : found === null ? undefined : found;
+    const text = native.cssValue(name, value);
+    // Those with long numbers do not come again.
+    if (form !== value ? text !== value : /\d{4}/.test(value)) return text;
+    if (all.size > 50) all.clear();
+    all.set(copied(form), text === value ? true : text ?? null);
+    return text;
+  };
+  const checked = (map) => {
+    for (const [name, one] of map) {
+      const value = checkedValue(name, one[0]);
+      if (value === undefined) map.delete(name);
+      else one[0] = value;
+    }
+    return map;
+  };
+
   // The declarations of a `style` attribute, a CSS rule, or (read only) the
-  // computed values of an element. Values are stored as given; what the engine
-  // does not understand it skips when it styles the page.
+  // computed values of an element.
   let CSSStyleDeclaration;
   const styleClass = () => {
     if (CSSStyleDeclaration) return CSSStyleDeclaration;
@@ -87,11 +122,13 @@
         if (this.#computed) return new Map();
         const text = this.#source.read();
         if (text !== this.#text) {
-          this.#map = parseDeclarations(text);
+          this.#map = this.#parse(text);
           this.#text = text;
         }
         return this.#map;
       }
+      // Descriptors, as in `@font-face`, are not properties.
+      #parse(text) { return this.#source.loose ? parseDeclarations(text) : checked(parseDeclarations(text)); }
       #write(map) {
         this.#map = map;
         this.#text = formatDeclarations(map);
@@ -110,7 +147,8 @@
         if (!name.startsWith('--')) name = name.toLowerCase();
         value = value === null ? '' : `${value}`.trim();
         if (value === '') return void this.removeProperty(name);
-        if (splitCss(value, ';').length > 1 || /!\s*important$/i.test(value)) return;
+        if (value.includes(';') && splitCss(value, ';').length > 1 || value.includes('!') && /!\s*important$/i.test(value)) return;
+        if (!this.#source.loose && (value = checkedValue(name, value)) === undefined) return;
         const map = this.#read();
         const old = map.get(name);
         priority = priority ? 'important' : '';
@@ -136,7 +174,7 @@
         return old;
       }
       get cssText() { return formatDeclarations(this.#read()); }
-      set cssText(text) { if (!this.#computed) this.#write(parseDeclarations(`${text}`)); }
+      set cssText(text) { if (!this.#computed) this.#write(this.#parse(`${text}`)); }
       get length() { return this.#read().size; }
       get parentRule() { return this.#source.rule ?? null; }
       item(i) { return [...this.#read().keys()][i] ?? ''; }
@@ -275,6 +313,7 @@
     };
     const declarations = (s) => s.style ??= new (styleClass())(only, {
       rule: s.rule,
+      loose: s.kind === 'font-face' || s.kind === 'page',
       read: () => s.body,
       write: (t) => { s.body = t; changed(s); },
     });
@@ -1587,8 +1626,6 @@
     get shadowRoot() { return native.shadowRoot(this, false); },
     attachShadow(init) { return attachShadow(this, init); },
     get assignedSlot() { return native.assignedSlot(this); },
-    animate() { return finishedAnimation(); },
-    getAnimations() { return []; },
     async requestFullscreen() { throw new TypeError('fullscreen is not supported'); },
     requestPointerLock() {},
   });
@@ -1679,23 +1716,6 @@
         });
     });
   }
-
-  // Animations jump to their end: the page is shown at rest.
-  const finishedAnimation = () => {
-    const animation = as('Animation', new EventTarget());
-    defineHandlers([animation], ['finish', 'cancel']);
-    define(animation, {
-      playState: 'finished', currentTime: 0, playbackRate: 1, effect: null, pending: false,
-      play() {}, pause() {}, cancel() {}, reverse() {}, commitStyles() {}, persist() {},
-      updatePlaybackRate() {}, finish() {},
-    });
-    animation.finished = animation.ready = Promise.resolve(animation);
-    later(() => {
-      const event = new Event('finish');
-      dispatch(animation, event, true);
-    });
-    return animation;
-  };
 
   const focusEvents = (target, names, relatedTarget) => {
     for (const name of names) {
@@ -1939,7 +1959,6 @@
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
     elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); },
     getSelection: () => getSelection(),
-    getAnimations() { return []; },
   });
   defineHandlers([ShadowRoot.prototype], ['slotchange']);
   let shadowNoted = false;
@@ -2976,6 +2995,7 @@
   });
 
   const cookies = new Map();
+  const takes = (name, value) => (name.startsWith('--') || cssNameSet().has(name)) && native.cssValue(name, value) !== undefined;
   // The condition of `@supports`: whether it holds, and `null` for what is
   // none.
   const supported = (text, depth = 0) => {
@@ -2994,7 +3014,7 @@
       if (name === 'selector') one = native.selectorText(inner, false) !== undefined;
       else if (name === '') {
         const property = /^\s*(-{0,2}[a-z][\w-]*)\s*:\s*\S/i.exec(inner)?.[1].toLowerCase();
-        one = property ? property.startsWith('--') || cssNameSet().has(property) : supported(inner, depth + 1);
+        one = property ? takes(property, inner.slice(inner.indexOf(':') + 1).replace(/!\s*important\s*$/i, '')) : supported(inner, depth + 1);
         if (one === null) return null;
       }
       if (not) one = !one;
@@ -3017,10 +3037,9 @@
       if (c === '-' && all.length === 1) return '\\-';
       return code >= 128 || /[\w-]/.test(c) ? c : `\\${c}`;
     }),
-    // Knows the names of properties, not which values the engine handles.
     supports(property, value) {
-      if (value !== undefined) return property.startsWith('--') || cssNameSet().has(`${property}`.toLowerCase());
       property = `${property}`;
+      if (value !== undefined) return takes(property.startsWith('--') ? property : property.toLowerCase(), `${value}`);
       return (supported(property) ?? supported(`(${property})`)) === true;
     },
   };
@@ -3181,7 +3200,6 @@
       }
       return new (the('CaretPosition'))(only, element, 0);
     },
-    getAnimations() { return []; },
     execCommand() { return false; },
     queryCommandSupported() { return false; },
     queryCommandEnabled() { return false; },

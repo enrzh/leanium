@@ -35,7 +35,7 @@
     ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges Touch '
       + 'PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
-    ['Animation Screen ScreenOrientation VisualViewport', 'EventTarget'],
+    ['Screen ScreenOrientation VisualViewport', 'EventTarget'],
     ['PerformanceMark PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
       + 'PerformanceLongTaskTiming PerformanceEventTiming LargestContentfulPaint LayoutShift', 'PerformanceEntry'],
     ['PerformanceNavigationTiming', 'PerformanceResourceTiming'],

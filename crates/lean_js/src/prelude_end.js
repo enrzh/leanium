@@ -241,6 +241,13 @@
         if (found.length > 1) return asList('HTMLCollection', found);
         return found[0]?.localName === 'iframe' ? found[0].contentWindow : found[0];
       }
+      if (call === 17) return internals.animations?.reported(name);
+      if (call === 18) {
+        const [, target, type, transition, title, elapsedTime, pseudoElement, id] = arguments;
+        const init = { bubbles: true, elapsedTime, pseudoElement, animation: internals.animations?.byId(id) ?? null };
+        init[transition ? 'propertyName' : 'animationName'] = title;
+        return dispatch(target, new (the(transition ? 'TransitionEvent' : 'AnimationEvent'))(type, init), true);
+      }
       return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
     },
   );

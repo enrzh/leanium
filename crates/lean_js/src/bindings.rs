@@ -831,6 +831,7 @@ fn native_part(scope: Scope, args: Args, mut rv: Ret) {
         Some(0) => crate::idb::natives_into(scope, natives),
         Some(1) => crate::canvas::natives_into(scope, natives),
         Some(2) => crate::sockets::natives_into(scope, natives),
+        Some(4) => crate::animations::natives_into(scope, natives),
         _ => crate::crypto::natives_into(scope, natives),
     }
     if let Some(part) = natives.new_instance(scope) {
@@ -843,6 +844,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     use add_native as add;
     add(s, natives, "eventPath", event_path);
     add(s, natives, "part", native_part);
+    add(s, natives, "cssValue", crate::animations::css_value);
     let class_token = ffi::quick(quick::class_token, guarded(class_token));
     snapshot::record_raw(class_token);
     natives.set(

@@ -205,6 +205,11 @@ pub(crate) struct State {
     pub limits: JsLimits,
     /// Nodes made by the running task.
     pub created: usize,
+    /// The time of `document.timeline`, on the clock of the host. It stands
+    /// still during a task or a frame, once somebody has asked for it.
+    pub timeline: Option<f64>,
+    /// Whether the host moves animations of script.
+    pub animates: bool,
     /// Bytes of source text compiled so far.
     pub source_bytes: usize,
     /// An empty list, kept for its memory.
@@ -351,6 +356,8 @@ impl State {
             limits: JsLimits::default(),
             live: Rc::default(),
             created: 0,
+            timeline: None,
+            animates: false,
             source_bytes: 0,
             scratch: Vec::new(),
         }
@@ -400,6 +407,13 @@ impl State {
         }
     }
 
+    /// Another task begins.
+    #[inline]
+    pub fn new_task(&mut self) {
+        self.created = 0;
+        self.timeline = None;
+    }
+
     /// The document for a host that answers a question about it.
     pub fn view(&mut self) -> crate::host::DomView<'_> {
         self.note_slots();
@@ -411,6 +425,7 @@ impl State {
             live: &self.live,
             version: self.version,
             log: &self.log,
+            time: self.timeline,
         }
     }
 

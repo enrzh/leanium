@@ -242,12 +242,9 @@
     const cls = { [name]: class extends parent {} }[name];
     for (const key in fields) {
       const fallback = fields[key];
-      defineProperty(cls.prototype, key, {
-        get() { return internals.field(this, key) ?? fallback; },
-        enumerable: true,
-        configurable: true,
-      });
+      define(cls.prototype, { get [key]() { return internals.field(this, key) ?? fallback; } });
     }
+    defineProperty(cls, 'length', { value: 1 });
     tag(cls, name);
     return cls;
   };
@@ -322,8 +319,8 @@
       CompositionEvent: ['UIEvent', { data: '' }],
       TextEvent: ['UIEvent', { data: '' }],
       TouchEvent: ['UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
-      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
-      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
+      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
+      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
       ClipboardEvent: ['Event', { clipboardData: null }],
       ProgressEvent: ['Event', { lengthComputable: false, loaded: 0, total: 0 }],
       MessageEvent: ['Event', { data: null, origin: '', lastEventId: '', source: null, ports: [] }],
