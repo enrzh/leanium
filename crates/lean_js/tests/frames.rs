@@ -120,6 +120,8 @@ fn nodes_move_between_documents() {
             ("c.outerHTML", "<p id=\"p\">outside</p>"),
             ("document.adoptNode(inner.document.body.firstChild).ownerDocument === document", "true"),
             ("inner.document.body.childNodes.length", "0"),
+            // A script that ran does not run again elsewhere.
+            ("window.ran = 0; var s = document.createElement('script'); s.textContent = 'top.ran = (top.ran | 0) + 1'; document.body.append(s); inner.document.body.append(s); s.remove(); document.body.append(s); s.remove(); ran", "1"),
             // It must not go into itself through the other document.
             ("try { inner.document.body.appendChild(inner.document.documentElement) } catch (e) { e.name }", "HierarchyRequestError"),
         ],
@@ -1000,8 +1002,12 @@ const LEFT: &[(&str, &str)] = &[
      "document.body.append(document.createElement('p')); w.nextNode()"),
     ("top.r = new top.ReadableStream({ pull: LEAD })", "r.getReader().read()"),
     ("top.r = new top.ReadableStream({ cancel: LEAD })", "r.cancel()"),
+    ("top.r = new top.ReadableStream({ start(c) { top.c = c } }, { highWaterMark: 9, size: LEAD })", "try { c.enqueue(1) } catch {}"),
+    ("top.r = top.ReadableStream.from({ [Symbol.asyncIterator]: () => ({ next: LEAD }) })", "r.getReader().read().catch(() => 0)"),
+    ("top.r = top.ReadableStream.from({ [Symbol.asyncIterator]: () => ({ next() {}, return: LEAD }) })", "r.cancel().catch(() => 0)"),
+    ("top.p = top.trustedTypes.createPolicy('x', { createHTML: LEAD })", "p.createHTML('x')"),
     ("top.r = new top.WritableStream({ write: LEAD })", "r.getWriter().write(1)"),
-    ("top.r = new top.TransformStream({ transform: LEAD })", "r.writable.getWriter().write(1)"),
+    ("top.r = new top.TransformStream({ transform: LEAD })", "r.readable.getReader().read(); r.writable.getWriter().write(1)"),
     ("top.r = new top.Observable(LEAD)", "r.subscribe()"),
     ("top.r = new top.Observable((s) => { top.s = s }); top.r.subscribe(LEAD)", "s.next(1)"),
     ("top.r = new top.Observable((s) => { top.s = s }); top.r.map(LEAD).subscribe()", "s.next(1)"),

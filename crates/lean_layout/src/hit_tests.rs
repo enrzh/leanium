@@ -305,6 +305,123 @@ fn a_picture_of_the_page_shows_sticky_boxes_unscrolled() {
     assert_eq!(fills(&p, VIEW, 2), fills(&p, all, 2));
 }
 
+/// What scripts are told is where things are painted.
+#[test]
+fn sticky_boxes_can_be_measured() {
+    let css = "<style>body{margin:0;height:3000px}#s{overflow:auto;height:100px;width:300px}
+        #o,#i,#x{position:sticky;top:0} #x{background:#010000;height:9px;width:50px}
+        .f{height:60px}</style>";
+    let tall = "<div style='height:900px'></div>";
+    let inner = format!("<div class=f></div><div id=x></div>{tall}");
+    let pages = [
+        // By the window, and by a box that scrolls.
+        inner.clone(),
+        format!("<div id=s>{inner}</div>"),
+        format!("<div id=s><section>{inner}</section>{tall}</div>"),
+        // One in another: it only moves by what is missing.
+        format!(
+            "<div id=s><div class=f></div><div id=o><div class=f></div>{inner}</div>{tall}</div>"
+        ),
+        format!("<div id=o style='height:500px'>{inner}</div>{tall}"),
+        // A box that scrolls and sticks.
+        format!("<div class=f></div><div id=o><div id=s>{inner}</div></div>{tall}"),
+        // Turned, fixed, and from below.
+        format!(
+            "<div style='transform:scale(2);transform-origin:0 0'><div id=s>{inner}</div></div>"
+        ),
+        format!("<div style='position:fixed;top:20px'><div id=s>{inner}</div></div>"),
+        format!("<div id=s>{tall}<div id=x style='top:auto;bottom:5px'></div></div>"),
+        // Nothing to stick to inside of a transform.
+        format!("<div style='transform:translateY(9px)'>{inner}</div>"),
+    ];
+    for html in pages {
+        let mut p = page(&format!("{css}{html}"));
+        for (scroll, inside) in [
+            (0.0, 0.0),
+            (0.0, 75.0),
+            (90.0, 0.0),
+            (90.0, 130.0),
+            (700.0, 700.0),
+        ] {
+            let s = p
+                .doc
+                .descendants(p.doc.root())
+                .find(|n| p.doc.attr_by_name(*n, "id") == Some("s"));
+            let by = match s {
+                Some(s) => p.out.scroll_to(s, Point::new(0.0, inside)).y,
+                None => 0.0,
+            };
+            let x = find(&p, "x");
+            let window = Rect::new(0.0, scroll, 800.0, 600.0);
+            // All that is painted, wherever it is in the window.
+            let view = View {
+                viewport: window,
+                clip: Rect::new(0.0, 0.0, 800.0, 6000.0),
+                fixed: true,
+            };
+            let list = p.out.display_view(&fonts(), &view);
+            let turn = if html.contains("scale(2)") { 2.0 } else { 1.0 };
+            let painted = list.commands().iter().find_map(|c| match c {
+                Command::FillRect(r, c) if c.r == 1 => Some(r.y),
+                _ => None,
+            });
+            let index = &mut Default::default();
+            let r = p.out.node_rect(x).unwrap();
+            let seen = p.out.transformed(x, r, index).y - by * turn;
+            let seen = seen + p.out.stuck(&fonts(), x, window, index).y;
+            let fixed = html.contains("fixed");
+            let seen = seen + if fixed { scroll } else { 0.0 };
+            // Not if it is scrolled out of sight.
+            let Some(y) = painted else { continue };
+            let y = match html.contains("translateY") {
+                true => y + 9.0,
+                false => y * turn,
+            };
+            assert!(
+                (y - seen).abs() < 0.01,
+                "{y} {seen} at {scroll}, {inside}: {html}"
+            );
+        }
+    }
+    // The inner one follows from the outer one, which is moved by 70.
+    let html = "<div id=s><div class=f></div><div id=o style='height:500px'><div class=f></div>
+        <div id=x></div></div><div style='height:900px'></div></div>";
+    let mut p = page(&format!("{css}{html}"));
+    p.out.scroll_to(find(&p, "s"), Point::new(0.0, 130.0));
+    let at = |id| {
+        p.out
+            .stuck(&fonts(), find(&p, id), VIEW, &mut Default::default())
+            .y
+    };
+    assert_eq!((at("o"), at("x")), (70.0, 70.0));
+}
+
+/// The numbers are those of Chrome 158.
+#[test]
+fn sticky_boxes_in_boxes_that_scroll() {
+    let css = "<style>body{margin:0}#s{overflow:auto;height:100px;width:200px;padding:7px;border:2px solid}
+        .f{height:60px}.t{height:900px}#o,#x{position:sticky;top:0}#x{height:9px}</style>";
+    let at = [0.0, 70.0, 130.0, 400.0, 2000.0];
+    for (inside, want) in [
+        ("<div class=f></div><div id=x></div><div class=t></div>", [69, 9, 9, 9, 9]),
+        ("<div class=f></div><div id=o style='height:500px'><div class=f></div><div id=x></div></div>
+          <div class=t></div>", [129, 69, 69, 69, 9]),
+        ("<section><div class=f></div><div id=x></div><div class=t></div></section>", [69, 9, 9, 9, 9]),
+        ("<div class=t></div><div id=x style='top:auto;bottom:0'></div>", [100; 5]),
+        ("<div id=x style='height:120px'></div><div class=t></div>", [9, 9, 9, 9, -11]),
+    ] {
+        let mut p = page(&format!("{css}<div id=s>{inside}</div>"));
+        let x = find(&p, "x");
+        let got = at.map(|to| {
+            let s = find(&p, "s");
+            let by = p.out.scroll_to(s, Point::new(0.0, to)).y;
+            let stuck = p.out.stuck(&fonts(), x, VIEW, &mut Default::default()).y;
+            (p.out.node_rect(x).unwrap().y - by + stuck).round() as i32
+        });
+        assert_eq!(got, want, "{inside}");
+    }
+}
+
 #[test]
 fn table_heads_stick() {
     let rows = "<tr><td>x".repeat(100);

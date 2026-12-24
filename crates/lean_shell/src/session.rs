@@ -1076,7 +1076,8 @@ impl<'a> PageSession<'a> {
         let start = Start { client, budget: &live_budget, opts: Rc::new(opts.clone()), page_url: page_url.clone(), cx: &cx, services: &services };
         let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
-            cx,
+            // There has been no frame.
+            cx: StyleContext { between_frames: options.animations, ..cx },
             url: None,
             states: ElementStates::new(),
             styles: None,
@@ -2326,6 +2327,7 @@ impl<'a> PageSession<'a> {
         }
         if m.overflowed {
             self.look_again(&m);
+            self.acquit_all();
             self.pending.all = true;
             self.pending.more_freed = true;
             self.pending.layout = true;

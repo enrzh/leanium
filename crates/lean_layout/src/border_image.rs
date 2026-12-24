@@ -33,7 +33,12 @@ pub fn outset(st: &ComputedStyle) -> [f32; 4] {
         return [0.0; 4];
     };
     let v = &st.visual;
-    let widths = [v.border_top_width, v.border_right_width, v.border_bottom_width, v.border_left_width];
+    let widths = [
+        v.border_top_width,
+        v.border_right_width,
+        v.border_bottom_width,
+        v.border_left_width,
+    ];
     outsets(x, widths)
 }
 
@@ -89,22 +94,36 @@ fn along(room: f32, tile: f32, how: BorderRepeat) -> Option<Along> {
 
 /// The parts of a picture of a size, cut at `cuts`, on borders of some widths
 /// around the inside of `area`.
-fn parts(size: (f32, f32), slice: &ImageSlice, cuts: [f32; 4], w: [f32; 4], area: Rect, how: [BorderRepeat; 2]) -> Vec<Part> {
+fn parts(
+    size: (f32, f32),
+    slice: &ImageSlice,
+    cuts: [f32; 4],
+    w: [f32; 4],
+    area: Rect,
+    how: [BorderRepeat; 2],
+) -> Vec<Part> {
     // From left to right and from top to bottom: before, between, after.
     let line = |long: f32, a: f32, b: f32| [(0.0, a), (a, (long - a - b).max(0.0)), (long - b, b)];
-    let (from_x, from_y) = (line(size.0, cuts[3], cuts[1]), line(size.1, cuts[0], cuts[2]));
+    let (from_x, from_y) = (
+        line(size.0, cuts[3], cuts[1]),
+        line(size.1, cuts[0], cuts[2]),
+    );
     let (to_x, to_y) = (line(area.width, w[3], w[1]), line(area.height, w[0], w[2]));
     // How much a part is scaled by the border that it is next to.
     let scale = |i: usize| match cuts[i] > 0.0 && w[i] > 0.0 {
         true => Some(w[i] / cuts[i]),
         false => None,
     };
-    let middle = (scale(0).or(scale(2)).unwrap_or(1.0), scale(3).or(scale(1)).unwrap_or(1.0));
+    let middle = (
+        scale(0).or(scale(2)).unwrap_or(1.0),
+        scale(3).or(scale(1)).unwrap_or(1.0),
+    );
     let mut out = Vec::with_capacity(9);
     for (row, column) in (0..3).flat_map(|row| (0..3).map(move |column| (row, column))) {
         let ((sx, sw), (sy, sh)) = (from_x[column], from_y[row]);
         let ((dx, dw), (dy, dh)) = (to_x[column], to_y[row]);
-        if (row, column) == (1, 1) && !slice.fill || !(sw > 0.0 && sh > 0.0 && dw > 0.0 && dh > 0.0) {
+        if (row, column) == (1, 1) && !slice.fill || !(sw > 0.0 && sh > 0.0 && dw > 0.0 && dh > 0.0)
+        {
             continue;
         }
         let stretch = BorderRepeat::Stretch;
@@ -184,7 +203,8 @@ impl Painter<'_> {
         }
         // Opposite sides do not overlap.
         let fits = |room: f32, a: f32, b: f32| if a + b > room { room / (a + b) } else { 1.0 };
-        let shrink = fits(area.width, widths[1], widths[3]).min(fits(area.height, widths[0], widths[2]));
+        let shrink =
+            fits(area.width, widths[1], widths[3]).min(fits(area.height, widths[0], widths[2]));
         let widths = widths.map(|w| w * shrink);
         let place = match turn {
             Turn::None => area,
@@ -209,11 +229,18 @@ impl Painter<'_> {
             if let Some((image, _)) = picture {
                 // The parts are in pixels of the picture.
                 let (kx, ky) = (image.size.width / size.0, image.size.height / size.1);
-                let src = Rect::new(p.src.x * kx, p.src.y * ky, p.src.width * kx, p.src.height * ky);
+                let src = Rect::new(
+                    p.src.x * kx,
+                    p.src.y * ky,
+                    p.src.width * kx,
+                    p.src.height * ky,
+                );
                 if p.tiling.repeat_x || p.tiling.repeat_y {
-                    self.list.tiled_part(image.id, Some(src), p.area, p.tiling, sampling(st));
+                    self.list
+                        .tiled_part(image.id, Some(src), p.area, p.tiling, sampling(st));
                 } else {
-                    self.list.image(image.id, p.tiling.tile, Some(src), sampling(st));
+                    self.list
+                        .image(image.id, p.tiling.tile, Some(src), sampling(st));
                 }
             } else if let Some(((kind, stops), repeating)) = &shape {
                 // The gradient is that of the whole picture, moved and scaled.
@@ -233,7 +260,10 @@ impl Painter<'_> {
                     ..p.tiling
                 };
                 match tiling.repeat_x || tiling.repeat_y {
-                    true => self.list.tiled_gradient(back(p.area), tiling, *kind, *repeating, stops),
+                    true => {
+                        self.list
+                            .tiled_gradient(back(p.area), tiling, *kind, *repeating, stops)
+                    }
                     false => self.list.gradient(p.src, *kind, *repeating, stops),
                 }
                 self.list.pop_transform();

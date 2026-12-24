@@ -19,6 +19,9 @@
 //! with `position: sticky` is in one place of it. When such a box has to be
 //! somewhere else after scrolling, the page sends another scene, in which only
 //! the rows that the box leaves or enters are recorded again.
+//!
+//! Most of these boxes are not in the rows at all: if nothing is painted above
+//! them, the window has a picture of each and moves it by itself.
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -29,8 +32,8 @@ use std::time::{Duration, Instant};
 use lean_mem::MemoryPressure;
 use lean_net::{CancelHandle, Client};
 use lean_sys::{current_job, Job};
-use lean_layout::{StickyBox, View};
-use lean_paint::{RasterAssets, Rect};
+use lean_layout::{Apart, Moving, StickyBox, View};
+use lean_paint::{DisplayList, RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
@@ -40,7 +43,8 @@ use lean_shell::{relieve, TabStorage, Viewport};
 use crate::fixed;
 use crate::pages;
 use crate::raster::Raster;
-use crate::scene::{row_area, Band, Geometry, Scene};
+use crate::moving;
+use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::TILE;
 
@@ -57,11 +61,20 @@ const UNSHOWN: Duration = Duration::from_millis(250);
 const PREPARE: Duration = Duration::from_millis(4);
 /// Time for recording more rows before the page looks for other work.
 const SLICE: Duration = Duration::from_millis(2);
+/// Most bytes for the pictures of all that moves on top of a page.
+const PICTURES: usize = 16 << 20;
 /// Views that are recorded ahead of the current one, and half as many behind:
 /// at a fast 5000 px/s this lasts for half a second of script.
 const AHEAD: u32 = 4;
 /// A page whose next timer is at least this far away counts as quiet.
 const QUIET: Duration = Duration::from_millis(50);
+/// Counting the memory of a page takes about a millisecond, so it is not done
+/// more often than this,
+const REPORTS: Duration = Duration::from_secs(1);
+/// and only after the page had nothing to do for this time,
+const CALM: Duration = Duration::from_millis(200);
+/// unless the figures are this old. What gives up memory is told at once.
+const STALE: Duration = Duration::from_secs(5);
 
 /// Identifies a loaded document; unique in the process.
 pub type PageId = u64;
@@ -450,6 +463,7 @@ fn run(
             boxes: Vec::new(),
             scroll: (0.0, 0.0),
             sticky: Vec::new(),
+            apart: Vec::new(),
             same: None,
         },
         session,
@@ -463,12 +477,19 @@ fn run(
         direction: 1,
         prepared: false,
         report: true,
+        reported: None,
+        acted: now,
         forms,
         spent: now - started,
     };
     w.start();
     w.serve();
     *fonts = w.session.close();
+}
+
+/// When memory figures are sent again.
+fn report_due(last: Instant, acted: Instant) -> Instant {
+    (last + REPORTS).max((acted + CALM).min(last + STALE))
 }
 
 /// The current layout.
@@ -482,8 +503,67 @@ struct Laid {
     scroll: (f32, f32),
     /// The boxes that stick to the window, as they are at that position.
     sticky: Vec<StickyBox>,
+    /// Those that are not on the page but move on top of it.
+    apart: Vec<Apart>,
     /// If only sticky boxes have moved: the scene before.
     same: Option<Same>,
+}
+
+impl Laid {
+    /// The part of the page that the rows are recorded for.
+    fn window(&self) -> Rect {
+        Rect::new(self.scroll.0, self.scroll.1, self.viewport.width, self.viewport.height)
+    }
+
+    /// The sticky boxes that are painted on the page.
+    fn stuck<'a>(&'a self, all: &'a [StickyBox]) -> impl Iterator<Item = &'a StickyBox> {
+        all.iter().filter(|b| b.part.is_none_or(|p| !self.apart.iter().any(|a| (a.node, a.part) == p)))
+    }
+
+    /// All places of the page where something can move.
+    fn reach(&self) -> Rect {
+        let (w, h) = self.scene.geometry().content;
+        let scale = self.scene.geometry().scale;
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        for r in self.sticky.iter().map(swept).chain(self.apart.iter().map(|a| a.reach).filter(|r| r.height > 0.0)) {
+            (top, bottom) = (top.min(r.y), bottom.max(r.bottom()));
+        }
+        let (top, bottom) = (top.max(0.0), bottom.min(h as f32 / scale));
+        Rect::new(0.0, top, w as f32 / scale, (bottom - top).max(0.0))
+    }
+
+    /// The names of those that can really move on top of the page.
+    fn can_move(&self, layers: &[MovingLayer]) -> Vec<u64> {
+        // Sticky boxes that stay on the page are in other places later. It is
+        // not known which of the two is above the other.
+        let stuck: Vec<Rect> = self.stuck(&self.sticky).filter(|b| b.axes.is_none_or(|a| a.iter().any(|a| a.range() != (0.0, 0.0)))).map(swept).collect();
+        let is = |l: &MovingLayer, n, p| MovingLayer::id_of(n, p) == l.id;
+        let place = |l: &MovingLayer| {
+            let sticks = self.sticky.iter().find(|b| b.part.is_some_and(|(n, p)| is(l, n, p))).map(swept);
+            sticks.or_else(|| self.apart.iter().find(|a| is(l, a.node, a.part)).map(|a| a.reach))
+        };
+        let free = |l: &&MovingLayer| place(l).is_none_or(|r| !stuck.iter().any(|s| s.y < r.bottom() && r.y < s.bottom() && s.x < r.right() && r.x < s.right()));
+        // What is in a box that does not scroll is in its picture.
+        let mut can: Vec<&MovingLayer> = layers.iter().filter(|l| !l.fixed).filter(free).collect();
+        can.sort_by_key(|l| l.stick.is_none());
+        let mut room = PICTURES;
+        can.retain(|l| {
+            let left = room.checked_sub(moving::cost(l.area, self.viewport.device_pixel_ratio));
+            room = left.unwrap_or(room);
+            left.is_some()
+        });
+        can.iter().map(|l| l.id).collect()
+    }
+}
+
+/// All places that a sticky box can be in.
+fn swept(b: &StickyBox) -> Rect {
+    let Some([x, y]) = b.axes else { return Rect::new(-1e9, -1e9, 2e9, 2e9) };
+    let (left, right) = x.range();
+    let (up, down) = y.range();
+    let (top, bottom) = (b.top - b.rect.y, b.bottom - b.rect.y);
+    let (top, bottom) = ((y.at + top + up).max(-1e9), (y.at + bottom + down).min(1e9));
+    Rect::new(x.at + left, top, x.size + right - left, bottom - top)
 }
 
 /// A scene that another one has most rows in common with.
@@ -536,6 +616,10 @@ struct Worker<'a, 'p> {
     prepared: bool,
     /// Memory figures changed since they were last sent.
     report: bool,
+    /// When that was. `None` if the next ones are urgent.
+    reported: Option<Instant>,
+    /// When the page last had something to do.
+    acted: Instant,
     /// What is still to be filled in.
     forms: Vec<FormValue>,
     /// Time the last update of the page took.
@@ -580,6 +664,7 @@ impl Worker<'_, '_> {
                 (request, rows, s.shown)
             };
             if let Some((number, request)) = request {
+                self.acted = Instant::now();
                 self.answer(number, request);
                 continue;
             }
@@ -659,7 +744,9 @@ impl Worker<'_, '_> {
                     self.session.restore_form(forms);
                     continue;
                 }
-                self.rest();
+                let report = self.rest(now);
+                self.sleep(until.into_iter().chain(report).min(), quiet);
+                continue;
             }
             self.sleep(until, quiet);
         }
@@ -684,15 +771,33 @@ impl Worker<'_, '_> {
         s.quiet = false;
     }
 
-    /// Before sleeping: sends memory figures.
-    fn rest(&mut self) {
+    /// Before sleeping: sends memory figures, or tells when to do so.
+    fn rest(&mut self, now: Instant) -> Option<Instant> {
         if self.visible && !std::mem::replace(&mut self.prepared, true) {
             self.session.prepare();
         }
-        if std::mem::take(&mut self.report) {
-            let memory = self.session.memory();
-            self.post.send(PageEvent::Memory(memory));
+        if !self.report {
+            return None;
         }
+        let due = self.reported.map(|last| report_due(last, self.acted));
+        if due.is_some_and(|t| t > now) {
+            return due;
+        }
+        (self.report, self.reported) = (false, Some(now));
+        let memory = self.session.memory();
+        self.post.send(PageEvent::Memory(memory));
+        None
+    }
+
+    /// The page may take more or less memory than before.
+    fn changed(&mut self) {
+        self.report = true;
+        self.acted = Instant::now();
+    }
+
+    /// The page gave up memory. The window may be waiting for that.
+    fn report_now(&mut self) {
+        (self.report, self.reported) = (true, None);
     }
 
     /// After an attempt to freeze the page.
@@ -700,7 +805,7 @@ impl Worker<'_, '_> {
         let frozen = self.session.is_frozen();
         if frozen {
             lean_sys::release_free_memory();
-            self.report = true;
+            self.report_now();
         }
         self.post.send(PageEvent::Frozen(frozen));
     }
@@ -752,7 +857,7 @@ impl Worker<'_, '_> {
             }
             Request::Relieve(pressure) => {
                 relieve(pressure, None, Some(&mut self.session));
-                self.report = true;
+                self.report_now();
             }
             Request::Part => {
                 let hold = self.session.hold();
@@ -773,17 +878,19 @@ impl Worker<'_, '_> {
     /// Drops everything that can be made again.
     fn hide(&mut self) {
         self.laid.scene.clear();
+        self.session.set_apart([]);
         self.laid.same = None;
         self.unfilled = false;
         self.session.drop_caches();
         lean_sys::release_free_memory();
-        self.report = true;
+        self.report_now();
     }
 
     /// Records again what [`hide`](Self::hide) has dropped.
     fn unhide(&mut self) {
         self.prepared = false;
         self.record_layers();
+        self.record_moving(false);
         self.unfilled = true;
         self.laid.scene.announce();
         (self.post.waker)();
@@ -798,12 +905,13 @@ impl Worker<'_, '_> {
         } else if self.visible && self.has_drawn() && !self.laid.scene.is_behind() {
             self.repaint();
         }
+        self.follow();
         if overlay != self.overlay {
             self.overlay = overlay.clone();
             self.post.send(PageEvent::Overlay(overlay));
         }
         for update in self.session.take_updates() {
-            self.report = true;
+            self.changed();
             self.post.send(PageEvent::Update(self.command, update));
         }
     }
@@ -846,6 +954,7 @@ impl Worker<'_, '_> {
         self.laid.same = None;
         if layers {
             self.record_layers();
+            self.record_moving(true);
         }
         let view = self.view();
         self.record(rows.into_iter().filter(|r| view.contains(r)).collect());
@@ -858,14 +967,15 @@ impl Worker<'_, '_> {
     /// shows it.
     fn moved(&self) -> bool {
         let laid = &self.laid;
-        if !self.visible || laid.sticky.is_empty() || laid.scroll == self.session.scroll() {
+        if !self.visible || laid.scroll == self.session.scroll() || laid.stuck(&laid.sticky).next().is_none() {
             return false;
         }
         let window = self.window();
         let now = self.session.paint(|result, fonts, _| result.sticky_boxes(fonts, window));
         let seen = |b: &StickyBox| b.top < window.bottom() && b.bottom > window.y;
         let now = now.unwrap_or_default();
-        laid.sticky.iter().zip(&now).any(|(a, b)| a != b && (seen(a) || seen(b)))
+        let mut pairs = laid.stuck(&laid.sticky).zip(laid.stuck(&now));
+        pairs.any(|(a, b)| a != b && (seen(a) || seen(b)))
     }
 
     /// The part of the page that can be seen at the current scroll position.
@@ -889,7 +999,7 @@ impl Worker<'_, '_> {
 
     /// Sends a scene. `same` if only sticky boxes differ from the one before.
     fn send(&mut self, overlay: Overlay, same: bool) {
-        self.report = true;
+        self.changed();
         let viewport = self.laid.viewport;
         let boxes = match same {
             true => std::mem::take(&mut self.laid.boxes),
@@ -933,17 +1043,21 @@ impl Worker<'_, '_> {
                 boxes,
                 scroll: (window.x, window.y),
                 sticky,
+                apart: Vec::new(),
                 same: None,
             },
         );
         if same {
-            let pairs = old.sticky.iter().zip(&self.laid.sticky).filter(|(a, b)| a != b);
+            self.laid.apart = old.apart;
+            let laid = &self.laid;
+            let pairs = laid.stuck(&old.sticky).zip(laid.stuck(&laid.sticky)).filter(|(a, b)| a != b);
             let except = pairs.flat_map(|(a, b)| [(a.top, a.bottom), (b.top, b.bottom)]).collect();
             self.laid.same = Some(Same { scene: old.scene, except });
         }
         if self.visible {
             if !same {
                 self.record_layers();
+                self.record_moving(false);
             }
             let view = self.view();
             self.record(view.clone().collect());
@@ -1037,10 +1151,9 @@ impl Worker<'_, '_> {
             }
             let area = row_area(&g, row);
             let band = self.laid.same.as_ref().and_then(|s| s.band(row, area)).or_else(|| {
-                let (v, (x, y)) = (self.laid.viewport, self.laid.scroll);
-                let view = View { viewport: Rect::new(x, y, v.width, v.height), clip: area, fixed: false };
+                let view = View { viewport: self.laid.window(), clip: area, fixed: false };
                 self.session.paint(|result, fonts, images| {
-                    let mut list = result.display_view(fonts, &view);
+                    let mut list = result.display_without(fonts, &view, &self.laid.apart);
                     self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
                     let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
@@ -1049,8 +1162,74 @@ impl Worker<'_, '_> {
             });
             if let Some(band) = band {
                 scene.put(row, band);
-                self.report = true;
+                (self.report, self.acted) = (true, Instant::now());
             }
+        }
+    }
+
+    /// Finds out which parts of the page can move on top of it, and records
+    /// them. Rows are recorded without those from then on, so this comes first.
+    /// `again` if the rows stay, which lack those of the last time.
+    fn record_moving(&mut self, again: bool) {
+        if !again {
+            let laid = &mut self.laid;
+            laid.apart = laid.sticky.iter().filter_map(Apart::sticky).collect();
+            // A box that sticks as well is painted with the page when it fades.
+            let sticks = |a: &Apart| laid.sticky.iter().any(|b| b.part == Some((a.node, a.part)));
+            laid.apart.extend(self.session.may_be_apart().into_iter().filter(|a| !sticks(a)));
+        }
+        let scale = self.laid.viewport.device_pixel_ratio;
+        let mut layers = Vec::new();
+        while !self.laid.apart.is_empty() {
+            let laid = &self.laid;
+            // One answer for all rows.
+            let view = View { viewport: laid.window(), clip: laid.reach(), fixed: false };
+            let found = self.session.paint(|result, fonts, images| {
+                let split = result.split(fonts, &view, &laid.apart);
+                let band = |mut list: DisplayList| {
+                    self.session.nest_frames(&mut list);
+                    list.shrink_to_fit();
+                    let assets = RasterAssets::new(&list, fonts, images);
+                    Arc::new(Band { list: Arc::new(list), assets, scale, page: current_job() })
+                };
+                let layer = |m: Moving| MovingLayer {
+                    id: MovingLayer::id_of(m.node, m.part),
+                    band: band(m.list),
+                    area: m.area,
+                    matrix: m.matrix,
+                    stick: m.stick,
+                    opacity: m.opacity,
+                    clip: m.clip,
+                    fixed: m.fixed,
+                };
+                split.moving.into_iter().map(layer).collect::<Vec<_>>()
+            });
+            layers = found.unwrap_or_default();
+            // The others have been found to be on the page.
+            let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
+            self.laid.apart.retain(|a| ids.contains(&MovingLayer::id_of(a.node, a.part)));
+            let keep = self.laid.can_move(&layers);
+            if keep.len() == layers.len() {
+                break;
+            }
+            // What is on the page now may cover some of the rest.
+            self.laid.apart.retain(|a| keep.contains(&MovingLayer::id_of(a.node, a.part)));
+            layers.clear();
+        }
+        self.laid.scene.put_moving(layers);
+        // Of these, the page need not be painted when they move by themselves.
+        self.session.set_apart(self.laid.apart.iter().filter(|a| !a.sticky).map(|a| (a.node, a.part)));
+    }
+
+    /// Moves what the window has pictures of, without a new layout.
+    fn follow(&mut self) {
+        let mut any = false;
+        for m in self.session.take_moved() {
+            any |= self.laid.scene.move_layer(MovingLayer::id_of(m.piece.0, m.piece.1), m.matrix, m.opacity);
+        }
+        if any && self.visible {
+            self.laid.scene.announce();
+            (self.post.waker)();
         }
     }
 
@@ -1068,5 +1247,20 @@ impl Worker<'_, '_> {
             Some((parts, band)) => laid.scene.put_layers(&parts, Some(band)),
             None => laid.scene.put_layers(&[], None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_is_counted_when_the_page_is_calm() {
+        let last = Instant::now();
+        let ms = |n| last + Duration::from_millis(n);
+        assert_eq!(report_due(last, last), ms(1000));
+        assert_eq!(report_due(last, ms(1500)), ms(1700));
+        // A page that never rests is counted all the same.
+        assert_eq!(report_due(last, ms(60_000)), ms(5000));
     }
 }

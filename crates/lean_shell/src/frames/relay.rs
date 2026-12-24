@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -62,6 +62,18 @@ impl JsHost for Relay {
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
         self.0.borrow_mut().allows(check)
+    }
+
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.0.borrow_mut().trusted_types()
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.0.borrow_mut().allows_trusted_policy(name, again)
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        self.0.borrow_mut().trusted_types_violated(sink, text)
     }
 
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
@@ -190,6 +202,10 @@ impl JsHost for Relay {
 
     fn request_fullscreen(&mut self, view: &DomView, element: Option<NodeId>) -> bool {
         self.0.borrow_mut().request_fullscreen(view, element)
+    }
+
+    fn show_picker(&mut self, view: &DomView, element: NodeId) {
+        self.0.borrow_mut().show_picker(view, element)
     }
 
     fn css_value(&mut self, property: &str, value: &str) -> CssValue {

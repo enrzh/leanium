@@ -107,12 +107,13 @@ pub struct AnimationKeyframe {
 ///
 /// With a `start`, its time is `(now - start) * rate`. Without one it stands
 /// still at `hold`, whether it is paused or waits for the next frame to start;
-/// one of the two is always there.
+/// one of the two is always there. With a rate of 0 there may be both, and
+/// `hold` counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AnimationClock {
     /// `startTime`
     pub start: Option<f64>,
-    /// `currentTime`, if there is no start.
+    /// `currentTime`, if there is no start or the rate is 0.
     pub hold: Option<f64>,
     /// `playbackRate`
     pub rate: f64,
@@ -264,7 +265,7 @@ impl DomView<'_> {
     /// The time of `document.timeline` for the running script, on the clock of
     /// [`JsHost::now`](crate::JsHost::now): styles that script asks for have to
     /// be those of this time. `None` if script has not asked for animations;
-    /// then any time will do.
+    /// then any time will do. Once it has, each task has a time from its start.
     pub fn timeline(&self) -> Option<f64> {
         self.time
     }
@@ -280,7 +281,8 @@ impl JsRuntime {
     /// animations to `time` and before
     /// [`run_animation_frame`](JsRuntime::run_animation_frame), and also with
     /// no events. `time` is on the clock of [`JsHost::now`](crate::JsHost::now).
-    /// It costs nothing if there is nothing to tell.
+    /// It costs nothing if there is nothing to tell. The frame that follows has
+    /// the same time.
     pub fn deliver_animations(&mut self, time: f64, events: &[AnimationEvent]) {
         if self.is_bare() {
             return;
@@ -316,6 +318,7 @@ impl JsRuntime {
             self.call_at(time, events::Call::AnimationEvent, &args);
         }
         if ours {
+            self.shared().state.borrow_mut().frame_time = Some(time);
             self.call_at(time, events::Call::Animated, &[Arg::List(told)]);
             self.call_at(time, events::Call::Animated, &[]);
         }
@@ -357,6 +360,15 @@ fn animates(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     shared.state.borrow_mut().animates = true;
     rv.set_bool(shared.host.borrow_mut().animates());
+}
+
+/// A task begins. If script has asked for animations, its timeline has the time
+/// of now, so that styles and animations agree whoever asks first.
+#[inline]
+pub(crate) fn begin_task(scope: &v8::Isolate) {
+    if ffi::shared(scope).state.borrow().animates {
+        now(scope);
+    }
 }
 
 /// The time of the timeline on the clock of the host. It is that of the frame,

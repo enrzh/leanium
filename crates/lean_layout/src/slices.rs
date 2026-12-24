@@ -194,6 +194,9 @@ pub fn advance(
     least: usize,
     ask: &mut dyn FnMut() -> bool,
 ) -> Progress {
+    if let Some(u) = r.zoom(all, changes, viewport) {
+        return Progress::Done(u);
+    }
     let mut p = match r.pending.take() {
         Some(mut p) => {
             if !changes.is_empty() || p.page.viewport != viewport {

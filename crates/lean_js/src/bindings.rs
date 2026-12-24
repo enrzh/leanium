@@ -741,7 +741,16 @@ impl Templates {
         v8::Global<v8::FunctionTemplate>,
         v8::Global<v8::ObjectTemplate>,
     ) {
-        let template = v8::FunctionTemplate::new(scope, illegal_constructor);
+        // Classes of customized built-in elements are made from these.
+        let template = match name.strip_prefix("HTML") {
+            Some(rest) if rest.ends_with("Element") => {
+                let name = js_name(scope, name);
+                v8::FunctionTemplate::builder(construct_html_element)
+                    .data(name.into())
+                    .build(scope)
+            }
+            _ => v8::FunctionTemplate::new(scope, illegal_constructor),
+        };
         template.set_class_name(js_name(scope, name));
         if let Some(parent) = parent {
             template.inherit(v8::Local::new(scope, parent));
@@ -832,7 +841,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random adoptSheets openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated trustScript adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -943,6 +952,11 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "nonce", element_nonce);
     add(s, natives, "encoding", encoding);
     add(s, natives, "codeLike", policy::code_like);
+    add(s, natives, "allowsTypes", policy::allows_types);
+    add(s, natives, "typesViolated", policy::types_violated);
+    add(s, natives, "trustScript", policy::trust_script);
+    add(s, natives, "isOf", is_of);
+    add(s, natives, "nameIs", name_is);
     add(s, natives, "setStyle", set_style);
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
@@ -1018,7 +1032,7 @@ fn new_wrapper<'s>(
     let t = ffi::shared(scope).templates.get()?;
     if state.doc.is_html_element(node) {
         let tag = state.doc.tag(node)?;
-        if let Some(template) = crate::html::instance_template(scope, tag) {
+        if let Some(template) = crate::html::instance_template(scope, tag, state.doc.atom_str(tag)) {
             let object = template.new_instance(scope)?;
             return Some(adopt_wrapper(scope, state, node, object));
         }
@@ -1190,8 +1204,17 @@ fn construct_own_node(scope: Scope, args: Args, mut rv: Ret, kind: i32) {
         return throw_type_error(scope, "Illegal constructor");
     };
     let this = v8::undefined(scope).into();
+    // For elements, the interface that was called, unless it is `HTMLElement`.
+    let given = if kind == 0 {
+        let name = v8::Local::<v8::String>::try_from(args.data()).ok();
+        let name = name.map(|n| n.to_rust_string_lossy(scope));
+        name.and_then(|n| crate::html::prototype_named(scope, &n))
+            .unwrap_or(this)
+    } else {
+        args.get(0)
+    };
     let kind = v8::Integer::new(scope, kind).into();
-    if let Some(node) = construct.call(scope, this, &[args.new_target(), kind, args.get(0)]) {
+    if let Some(node) = construct.call(scope, this, &[args.new_target(), kind, given]) {
         rv.set(node);
     }
 }
@@ -2088,6 +2111,29 @@ fn get_attribute(scope: Scope, args: Args, mut rv: Ret) {
     match value {
         Some(value) => rv.set(value.into()),
         None => rv.set_null(),
+    }
+}
+
+/// `isOf(element)`: what the element was made with as `is`, or `null`.
+fn is_of(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let state = &*ffi::shared(scope).state.borrow();
+    let is = match state.made_as.get(&node) {
+        Some(is) => is.as_deref(),
+        None => state.doc.attr(node, atoms::IS),
+    };
+    match is {
+        Some(is) => rv.set(js_str(scope, is).into()),
+        None => rv.set_null(),
+    }
+}
+
+/// `nameIs(element, name)`: script made it with this `is`.
+fn name_is(scope: Scope, args: Args, _rv: Ret) {
+    let node = node_arg(scope, args.get(0));
+    if let (Some(node), Some(is)) = (node, to_text(scope, args.get(1))) {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        state.made_as.insert(node, Some(is.into()));
     }
 }
 

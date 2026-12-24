@@ -62,7 +62,7 @@ impl Transforms {
         }
     }
 
-    fn all(&self) -> Vec<SpaceOp> {
+    pub(crate) fn all(&self) -> Vec<SpaceOp> {
         match self.space() {
             [] => self.iter().cloned().map(SpaceOp::Flat).collect(),
             all => all.to_vec(),

@@ -396,6 +396,8 @@
     let make;
     const kinds = {};
     const isOf = {};
+    const textOf = {};
+    let ruleOf;
     for (const name of ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL']) {
       const cls = { [name]: class {
         #text;
@@ -405,7 +407,10 @@
           // `eval` compiles what is in it.
           if (name === 'TrustedScript') rare(5).codeLike(this, text);
         }
-        static { isOf[name] = (v) => typeof v === 'object' && v !== null && #text in v; }
+        static {
+          isOf[name] = (v) => typeof v === 'object' && v !== null && #text in v;
+          textOf[name] = (v) => v.#text;
+        }
         toString() { return this.#text; }
         toJSON() { return this.#text; }
       } }[name];
@@ -417,6 +422,7 @@
       constructor(key, name, rules) { guard(key); this.#name = name; this.#rules = rules; }
       get name() { return this.#name; }
       static {
+        ruleOf = (policy, rule) => policy.#rules[rule];
         make = (policy, rule, kind, args) => {
           const f = policy.#rules[rule];
           if (typeof f !== 'function') throw new TypeError(`the policy '${policy.#name}' has no ${rule}`);
@@ -430,6 +436,7 @@
       createScriptURL(input, ...more) { return make(this, 'createScriptURL', 'TrustedScriptURL', [input, ...more]); }
     }
     let defaultPolicy = null;
+    const names = new Set();
     const emptyHTML = new kinds.TrustedHTML(only, '');
     const emptyScript = new kinds.TrustedScript(only, '');
     // Element, attribute and what it takes.
@@ -447,16 +454,20 @@
     const htmlNamespace = 'http://www.w3.org/1999/xhtml';
     class TrustedTypePolicyFactory {
       constructor(key) { guard(key); }
-      createPolicy(name, rules) {
+      createPolicy(name, rules = undefined) {
+        need(arguments, 1);
         name = `${name}`;
+        const again = names.has(name);
+        if (!rare(8).allowsTypes(name, again)) throw new TypeError(`the content security policy forbids a policy '${name}'`);
         if (name === 'default' && defaultPolicy !== null) throw new TypeError("there is a policy 'default' already");
-        const own = {};
+        const own = { __proto__: null };
         for (const rule of ['createHTML', 'createScript', 'createScriptURL']) {
           const f = rules?.[rule];
           if (f !== undefined && f !== null) own[rule] = callbackArg(f);
         }
         const policy = new TrustedTypePolicy(only, name, own);
         if (name === 'default') defaultPolicy = policy;
+        names.add(name);
         return policy;
       }
       isHTML(v) { return isOf.TrustedHTML(v); }
@@ -482,6 +493,126 @@
     }
     tag(TrustedTypePolicy);
     tag(TrustedTypePolicyFactory);
+
+    // ----- `require-trusted-types-for 'script'` -----
+
+    // 0 if the document does not have it, 1 if it is only reported, 2 if it is
+    // enforced.
+    let level = 0;
+    const rules = { TrustedHTML: 'createHTML', TrustedScript: 'createScript', TrustedScriptURL: 'createScriptURL' };
+    // The text of a value of this kind; of others, what the default policy
+    // makes of it.
+    const compliant = internals.compliant = (kind, value, sink) => {
+      if (isOf[kind](value)) return textOf[kind](value);
+      value = `${value}`;
+      if (level === 0) return value;
+      const rule = defaultPolicy === null ? undefined : ruleOf(defaultPolicy, rules[kind]);
+      const text = rule === undefined ? null : apply(rule, undefined, [value, kind, sink]) ?? null;
+      if (text !== null) return `${text}`;
+      rare(8).typesViolated(sink, value);
+      if (level === 2) throw new TypeError(`this document requires ${kind} for '${sink}'`);
+      return value;
+    };
+    const SVG = 'http://www.w3.org/2000/svg';
+    const MATHML = 'http://www.w3.org/1998/Math/MathML';
+    const XLINK = 'http://www.w3.org/1999/xlink';
+    // What an attribute takes and what it is called in reports, or undefined.
+    const kindOf = (element, ns, name) => {
+      const { localName, namespaceURI } = element;
+      if (ns === null && begins(name, 'on')) {
+        const known = namespaceURI === XHTML || namespaceURI === SVG || namespaceURI === MATHML;
+        return known && (name in window || name in HTMLElement.prototype || name in SVGElement.prototype) ? ['TrustedScript', `Element ${name}`] : undefined;
+      }
+      if (localName === 'script') {
+        if (namespaceURI === XHTML && ns === null && name === 'src') return ['TrustedScriptURL', 'HTMLScriptElement src'];
+        if (namespaceURI === SVG && (ns === null || ns === XLINK) && name === 'href') return ['TrustedScriptURL', 'SVGScriptElement href'];
+      }
+      if (localName === 'iframe' && namespaceURI === XHTML && ns === null && name === 'srcdoc') return ['TrustedHTML', 'HTMLIFrameElement srcdoc'];
+      return undefined;
+    };
+    // Puts the check before everything that makes script of text. Until a
+    // document asks for it, all of that is as if there were none.
+    const guardSinks = () => {
+      const method = (target, name, check) => {
+        const old = target?.[name];
+        if (typeof old !== 'function') return;
+        const made = { [name](...args) {
+          check(args, this);
+          return apply(old, this, args);
+        } }[name];
+        defineProperty(made, 'length', { value: old.length, configurable: true });
+        const now = Object.getOwnPropertyDescriptor(target, name);
+        if (now === undefined || now.configurable) defineProperty(target, name, { value: made, writable: true, enumerable: true, configurable: true });
+      };
+      const setter = (proto, name, set, from = proto) => {
+        const old = Object.getOwnPropertyDescriptor(from, name);
+        if (old?.set === undefined) return;
+        const it = { set [name](v) { set(this, v, old.set); } };
+        defineProperty(proto, name, { get: old.get, set: Object.getOwnPropertyDescriptor(it, name).set, enumerable: true, configurable: true });
+      };
+      const orEmpty = (v) => (v === null ? '' : v);
+      const plain = (proto, name, kind, sink, empty = false) => setter(proto, name,
+        (it, v, set) => apply(set, it, [compliant(kind, empty ? orEmpty(v) : v, sink)]));
+      const first = (at, kind, sink) => (args) => { if (args.length > at) args[at] = compliant(kind, args[at], sink); };
+      const E = Element.prototype;
+      plain(E, 'innerHTML', 'TrustedHTML', 'Element innerHTML', true);
+      plain(E, 'outerHTML', 'TrustedHTML', 'Element outerHTML', true);
+      plain(ShadowRoot.prototype, 'innerHTML', 'TrustedHTML', 'ShadowRoot innerHTML', true);
+      method(E, 'insertAdjacentHTML', first(1, 'TrustedHTML', 'Element insertAdjacentHTML'));
+      method(E, 'setHTMLUnsafe', first(0, 'TrustedHTML', 'Element setHTMLUnsafe'));
+      method(ShadowRoot.prototype, 'setHTMLUnsafe', first(0, 'TrustedHTML', 'ShadowRoot setHTMLUnsafe'));
+      method(the('Range').prototype, 'createContextualFragment', first(0, 'TrustedHTML', 'Range createContextualFragment'));
+      method(the('DOMParser').prototype, 'parseFromString', first(0, 'TrustedHTML', 'DOMParser parseFromString'));
+      method(Document, 'parseHTMLUnsafe', first(0, 'TrustedHTML', 'Document parseHTMLUnsafe'));
+      const { write } = Document.prototype;
+      for (const name of ['write', 'writeln']) {
+        method(Document.prototype, name, () => {});
+        defineProperty(Document.prototype, name, { value: { [name](...parts) {
+          const trusted = parts.every(isOf.TrustedHTML);
+          const text = parts.map((p) => (isOf.TrustedHTML(p) ? textOf.TrustedHTML(p) : `${p}`)).join('');
+          apply(write, this, [(trusted ? text : compliant('TrustedHTML', text, `Document ${name}`)) + (name === 'write' ? '' : '\n')]);
+        } }[name], writable: true, enumerable: true, configurable: true });
+      }
+      const attribute = (element, ns, name, value) => {
+        const found = kindOf(element, ns, name);
+        return found === undefined ? value : compliant(found[0], value, found[1]);
+      };
+      method(E, 'setAttribute', (args, it) => {
+        if (args.length < 2) return;
+        args[0] = `${args[0]}`;
+        args[1] = attribute(it, null, it.namespaceURI === XHTML ? args[0].toLowerCase() : args[0], args[1]);
+      });
+      method(E, 'setAttributeNS', (args, it) => {
+        if (args.length < 3) return;
+        const [ns] = args;
+        const name = args[1] = `${args[1]}`;
+        args[2] = attribute(it, ns === null || ns === undefined || ns === '' ? null : `${ns}`, name.slice(name.indexOf(':') + 1), args[2]);
+      });
+      plain(window.HTMLIFrameElement.prototype, 'srcdoc', 'TrustedHTML', 'HTMLIFrameElement srcdoc');
+      const script = window.HTMLScriptElement.prototype;
+      plain(script, 'src', 'TrustedScriptURL', 'HTMLScriptElement src');
+      const content = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set;
+      const text = (name, from) => setter(script, name, (it, v) => {
+        v = compliant('TrustedScript', orEmpty(v), `HTMLScriptElement ${name}`);
+        apply(content, it, [v]);
+        rare(8).trustScript(it, v);
+      }, from);
+      text('text', script);
+      text('textContent', Node.prototype);
+      text('innerText', HTMLElement.prototype);
+      const scope = inWorker ? 'WorkerGlobalScope' : 'Window';
+      for (const name of ['setTimeout', 'setInterval']) {
+        method(window, name, (args) => { if (args.length > 0 && typeof args[0] !== 'function') args[0] = compliant('TrustedScript', args[0], `${scope} ${name}`); });
+      }
+    };
+    internals.requireTypes = (now) => {
+      const before = level;
+      level = now;
+      if (before === 0 && now > 0 && !internals.typed) {
+        internals.typed = compliant;
+        guardSinks();
+      }
+    };
     return { ...kinds, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes: new TrustedTypePolicyFactory(only) };
   });
 

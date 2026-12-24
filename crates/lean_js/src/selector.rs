@@ -1483,7 +1483,12 @@ pub(crate) fn is_defined(doc: &Document, el: NodeId, custom: &FastSet<Atom>) -> 
     let Some(tag) = doc.tag(el).filter(|_| doc.is_html_element(el)) else {
         return true;
     };
-    !doc.atom_str(tag).contains('-') || custom.contains(&tag)
+    if doc.atom_str(tag).contains('-') {
+        return custom.contains(&tag);
+    }
+    // One of HTML that says which class it is for.
+    let is = doc.attrs(el).find(|a| doc.atom_str(a.name) == "is");
+    is.is_none_or(|is| custom.iter().any(|&name| doc.atom_str(name) == is.value))
 }
 
 pub(crate) fn has_class(doc: &Document, el: NodeId, class: Atom) -> bool {

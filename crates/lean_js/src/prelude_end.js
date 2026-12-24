@@ -253,6 +253,27 @@
         return internals.fullscreenChanged(name);
       }
       if (call === 20) return internals.isValid(name);
+      if (call === 21) {
+        the('trustedTypes');
+        return internals.requireTypes(name);
+      }
+      if (call === 22) {
+        // Source text that is about to be compiled; nothing if it may not.
+        the('trustedTypes');
+        try {
+          return internals.compliant('TrustedScript', name, arguments[2]);
+        } catch {
+          return undefined;
+        }
+      }
+      if (call === 23) {
+        const [, target, disposition, statusCode, lineNumber, columnNumber, documentURI, referrer, blockedURI, effectiveDirective,
+          originalPolicy, sourceFile, sample] = arguments;
+        return dispatch(target ?? (inWorker ? window : document), new (the('SecurityPolicyViolationEvent'))('securitypolicyviolation', {
+          bubbles: true, composed: true, disposition, statusCode, lineNumber, columnNumber, documentURI, referrer, blockedURI,
+          violatedDirective: effectiveDirective, effectiveDirective, originalPolicy, sourceFile, sample,
+        }), true);
+      }
       return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
     },
   );

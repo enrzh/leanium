@@ -36,10 +36,22 @@
       + 'PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
     ['Screen ScreenOrientation VisualViewport', 'EventTarget'],
-    ['PerformanceMark PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
+    ['PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
       + 'PerformanceLongTaskTiming PerformanceEventTiming LargestContentfulPaint LayoutShift', 'PerformanceEntry'],
     ['PerformanceNavigationTiming', 'PerformanceResourceTiming'],
   ]) lazy(names, (name) => illegal(name, parent && the(parent)));
+
+  lazy('PerformanceMark', () => {
+    class PerformanceMark extends the('PerformanceEntry') {
+      constructor(name, options = undefined) {
+        need(arguments, 1);
+        the('performance');
+        return internals.marked(name, options);
+      }
+    }
+    tag(PerformanceMark);
+    return PerformanceMark;
+  });
 
   // The elements of SVG. What layout knows is their box.
   const lengths = (proto, list) => {
@@ -452,14 +464,6 @@
     tag(DataTransfer);
     return DataTransfer;
   });
-  for (const [name, size] of [['CountQueuingStrategy', () => 1], ['ByteLengthQueuingStrategy', (chunk) => chunk.byteLength]]) {
-    lazy(name, () => {
-      const cls = { [name]: class { constructor({ highWaterMark }) { this.highWaterMark = +highWaterMark; } get size() { return size; } } }[name];
-      tag(cls, name);
-      return cls;
-    });
-  }
-
   define(DocumentType.prototype, {
     get publicId() { return rare(5).doctypePart(this, 0); },
     get systemId() { return rare(5).doctypePart(this, 1); },

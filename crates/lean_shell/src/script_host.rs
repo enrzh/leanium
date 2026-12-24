@@ -17,7 +17,7 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, TopLayerKind, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
@@ -1057,7 +1057,24 @@ fn is_prefetch(request: &FetchRequest) -> bool {
     })
 }
 
+/// What script may know of the state of an element.
+pub(crate) fn user_state(s: ElementState) -> UserState {
+    UserState {
+        hover: s.contains(ElementState::HOVER),
+        active: s.contains(ElementState::ACTIVE),
+        focus_visible: s.contains(ElementState::FOCUS_VISIBLE),
+        user_valid: s.contains(ElementState::USER_VALID),
+        user_invalid: s.contains(ElementState::USER_INVALID),
+        target: s.contains(ElementState::TARGET),
+        fullscreen: false,
+    }
+}
+
 impl JsHost for ShellHost {
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        self.services.try_borrow().map(|s| user_state(s.states.get(node))).unwrap_or_default()
+    }
+
     fn history_go(&mut self, delta: i32) -> bool {
         self.services.borrow_mut().past.go(delta);
         true

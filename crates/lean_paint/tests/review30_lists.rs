@@ -280,6 +280,27 @@ fn repaint(old: &[Op], new: &[Op], p: &Pictures, scale: f32, tile: u32) -> (u8, 
     (off, (i as u32 / 4 % SIZE, i as u32 / 4 / SIZE), area)
 }
 
+/// The same with the tiles that `changed_parts` names.
+fn repaint_parts(old: &[Op], new: &[Op], p: &Pictures, scale: f32, tile: u32) -> (u8, (u32, u32)) {
+    let (a, b) = (list(old, p), list(new, p));
+    let (mut shown, want) = (region(&a, p, scale, ALL), region(&b, p, scale, ALL));
+    let tiles: Vec<(u32, u32)> = (0..SIZE).step_by(tile as usize).flat_map(|y| (0..SIZE).step_by(tile as usize).map(move |x| (x, y))).collect();
+    let part = |&(x, y): &(u32, u32)| {
+        let side = tile as f32 + 2.0;
+        Rect::new((x as f32 - 1.0) / scale, (y as f32 - 1.0) / scale, side / scale, side / scale)
+    };
+    let changed = b.changed_parts(&a, &tiles.iter().map(part).collect::<Vec<_>>());
+    for ((x, y), _) in tiles.iter().zip(changed).filter(|t| t.1) {
+        for y in *y..(y + tile).min(SIZE) {
+            let at = ((y * SIZE + x) * 4) as usize;
+            let len = tile.min(SIZE - x) as usize * 4;
+            shown[at..][..len].copy_from_slice(&want[at..][..len]);
+        }
+    }
+    let (i, off) = shown.iter().zip(&want).map(|(s, w)| s.abs_diff(*w)).enumerate().max_by_key(|d| d.1).unwrap();
+    (off, (i as u32 / 4 % SIZE, i as u32 / 4 / SIZE))
+}
+
 fn rounds(small: u64) -> u64 {
     std::env::var("REVIEW30_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(small)
 }
@@ -310,6 +331,8 @@ fn stale(seed: u64, n: u64, use_it: &dyn Fn(&[Op], &[Op]) -> bool) -> usize {
         tried += 1;
         let scale = [1.0, 1.25, 2.0, 0.5][d.roll(4) as usize];
         let (off, at, area) = repaint(&old, &new, &p, scale, [8, 1, 32][d.roll(3) as usize]);
+        let parts = repaint_parts(&old, &new, &p, scale, [10, 16, 32][d.roll(3) as usize]);
+        let (off, at) = if parts.0 > off { parts } else { (off, at) };
         if off > 2 {
             bad += 1;
             let text = format!("{i}: {off} at {at:?}, scale {scale}, {area:?}\n  {old:?}\n  {new:?}");
@@ -542,4 +565,22 @@ fn filters_are_as_soft_as_their_transform_makes_them() {
         near(soft(Affine::scale(4.0, 1.0), false, &how(1.0)), even, "wide");
         near(soft(turn.concat(&Affine::scale(4.0, 1.0)), true, &how(1.0)), even, "turned");
     }
+}
+
+/// Two boxes at both sides move, as those with `position: sticky` do.
+#[test]
+fn what_is_between_two_changes_stays() {
+    let p = pictures();
+    let column = |x: f32| Rect::new(x, 0.0, 20.0, 80.0);
+    let page = |y: f32, inner: Color| {
+        let side = |x: f32| Op::Clip(column(x), vec![Op::Fill(Rect::new(x + 5.0, y, 8.0, 8.0), Color::BLACK)]);
+        let middle = Op::List(column(40.0), Point::new(40.0, 0.0), vec![Op::Fill(Rect::new(5.0, 5.0, 5.0, 5.0), inner)]);
+        list(&[side(0.0), Op::Opacity(0.5, vec![middle, Op::Fill(Rect::new(25.0, 9.0, 9.0, 9.0), Color::BLACK)]), side(60.0)], &p)
+    };
+    let red = Color::rgb(255, 0, 0);
+    let parts = [0.0, 20.0, 40.0, 60.0].map(|x| Rect::new(x + 1.0, 0.0, 18.0, 80.0));
+    let changed = |a: &DisplayList, b: &DisplayList| b.changed_parts(a, &parts);
+    assert_eq!(changed(&page(3.0, red), &page(3.0, red)), [false; 4]);
+    assert_eq!(changed(&page(3.0, red), &page(9.0, red)), [true, false, false, true]);
+    assert_eq!(changed(&page(3.0, red), &page(9.0, Color::BLACK)), [true, false, true, true]);
 }

@@ -184,6 +184,15 @@ pub enum FragKind {
     Atom,
 }
 
+/// On which side of a text something stands for what is cut off, like an
+/// ellipsis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dots {
+    No,
+    Right,
+    Left,
+}
+
 /// A piece of a line.
 #[derive(Clone, Copy, Debug)]
 pub struct Frag {
@@ -197,8 +206,8 @@ pub struct Frag {
     pub h: f32,
     pub kind: FragKind,
     pub rtl: bool,
-    /// The text continues with an ellipsis.
-    pub ellipsis: bool,
+    /// The text is cut off.
+    pub ellipsis: Dots,
     /// A word is cut here; a hyphen follows.
     pub hyphen: bool,
 }
