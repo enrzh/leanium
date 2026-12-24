@@ -115,7 +115,7 @@ pub(crate) fn paint(
         b: region.y.saturating_add_unsigned(region.height),
     };
     let ts = Affine::scale(scale, scale);
-    let whole = with_backdrops(list, ts, rect);
+    let (whole, beyond) = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
@@ -133,7 +133,7 @@ pub(crate) fn paint(
         alpha: 1.0,
         scanner: scratch::scanner(),
         needs: image_needs(list, images, ts),
-        beyond: beyond(list, &ts),
+        beyond,
         blurred: None,
         depth: 0,
     };
@@ -232,7 +232,9 @@ struct Painter<'a> {
     /// Largest size each raster image is drawn at anywhere in the list, and
     /// what of it can be seen.
     needs: HashMap<ImageId, Need, QuickState>,
-    /// See [`beyond`].
+    /// How much more than its visible part a group is painted with. What can be
+    /// seen of a clip depends on the tile, and a backdrop in the group must
+    /// not: it repeats the edges of the surface.
     beyond: i32,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
@@ -240,39 +242,30 @@ struct Painter<'a> {
     depth: usize,
 }
 
-/// How much more than its visible part a group is painted with. What can be
-/// seen of a clip depends on the tile, and a backdrop in the group must not:
-/// it repeats the edges of the surface.
-fn beyond(list: &DisplayList, ts: &Affine) -> i32 {
-    match list.has_backdrops() && ts.is_finite() {
-        true => (list.filter_reach() * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32,
-        false => 0,
-    }
-}
-
 /// The region with what gets into it through blurred backdrops: boxes that
-/// go on outside of it need the pixels there.
-fn with_backdrops(list: &DisplayList, ts: Affine, region: IRect) -> IRect {
+/// go on outside of it need the pixels there. Also tells how far away from
+/// where they show these pixels are at most.
+fn with_backdrops(list: &DisplayList, ts: Affine, region: IRect) -> (IRect, i32) {
     if !list.has_backdrops() {
-        return region;
+        return (region, 0);
     }
     let mut boxes = Vec::new();
     backdrop_boxes(list, ts, 0, 0, &mut boxes);
     // From the last one, as each may take pixels from those before it. One
     // by one, or boxes that only are close to each other would add up.
-    let mut wanted = vec![region];
+    let mut wanted = vec![(region, 0i32)];
     for b in boxes.iter().rev() {
-        let parts = wanted.iter().map(|w| w.inflate(b.spread).intersect(&b.place));
-        let hit = parts.filter(|p| !p.is_empty()).fold(IRect::EMPTY, |a, p| if a.is_empty() { p } else { a.union(&p) });
-        if !hit.is_empty() {
-            let more = hit.inflate(b.reach).intersect(&b.place);
+        let parts = wanted.iter().map(|(w, far)| (w.inflate(b.spread).intersect(&b.place), *far));
+        let hit = parts.filter(|p| !p.0.is_empty()).reduce(|a, p| (a.0.union(&p.0), a.1.max(p.1)));
+        if let Some((hit, far)) = hit {
+            let more = (hit.inflate(b.reach).intersect(&b.place), far.saturating_add(b.spread).saturating_add(b.reach));
             match wanted.len() < 32 {
                 true => wanted.push(more),
-                false => wanted[31] = wanted[31].union(&more),
+                false => wanted[31] = (wanted[31].0.union(&more.0), wanted[31].1.max(more.1)),
             }
         }
     }
-    wanted.iter().fold(region, |all, w| all.union(w))
+    wanted.iter().fold((region, 0), |all, w| (all.0.union(&w.0), all.1.max(w.1)))
 }
 
 /// A box that blurs what is below it.
@@ -310,8 +303,7 @@ fn backdrop_boxes(list: &DisplayList, mut ts: Affine, mut spread: i32, depth: us
                 let Some(b) = list.backdrops().get(n as usize) else {
                     continue;
                 };
-                let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
-                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32;
+                let reach = filters_reach(list.filters(b.filters), &ts);
                 if reach > 0 && ts.is_finite() {
                     let place = ts.map_rect(&b.shape.rect).round_out();
                     out.push(BackdropBox { place, reach, spread });
@@ -319,8 +311,7 @@ fn backdrop_boxes(list: &DisplayList, mut ts: Affine, mut spread: i32, depth: us
             }
             Command::PushFilter(n) => {
                 groups.push(spread);
-                let steps = list.filters(n).iter();
-                spread += steps.map(|f| filter_reach(f, ts.max_scale())).sum::<i32>();
+                spread = spread.saturating_add(filters_reach(list.filters(n), &ts));
             }
             Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => groups.push(spread),
             Command::PopLayer => spread = groups.pop().unwrap_or(outer),
@@ -532,8 +523,10 @@ impl<'a> Skipping<'a> {
 
 /// How many pixels a filter spreads its input at a scale. Offsets may be
 /// turned, so that they count in all directions.
-fn filter_reach(filter: &Filter, scale: f32) -> i32 {
-    (filter.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32
+fn filters_reach(filters: &[Filter], ts: &Affine) -> i32 {
+    let scale = ts.reach();
+    let one = |f: &Filter| (f.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32;
+    filters.iter().fold(0, |all, f| all.saturating_add(one(f)))
 }
 
 impl Painter<'_> {
@@ -710,7 +703,7 @@ impl Painter<'_> {
                     alpha: self.alpha,
                     scanner: std::mem::take(&mut self.scanner),
                     needs: image_needs(&n.list, images, ts),
-                    beyond: beyond(&n.list, &ts),
+                    beyond: if n.list.has_backdrops() { self.beyond } else { 0 },
                     blurred: self.blurred.take(),
                     depth: self.depth + 1,
                 };
@@ -837,19 +830,13 @@ impl Painter<'_> {
     fn push_filter(&mut self, start: u32, filters: u32) -> u32 {
         let steps = self.list.filters(filters);
         let (end, bounds, _) = self.measure_group(start);
-        let k = self.ts.max_scale();
         // The result, and what goes into the visible part of it.
-        let mut all = bounds;
-        let mut reach = 0;
-        for f in steps {
-            let r = filter_reach(f, k);
-            all = all.inflate(r);
-            reach += r;
-        }
+        let reach = filters_reach(steps, &self.ts);
+        let all = bounds.inflate(reach);
         if bounds.is_empty() || all.intersect(&self.clip.rect).is_empty() || !self.ts.is_finite() {
             return end;
         }
-        let area = all.intersect(&self.clip.rect.inflate(reach + self.beyond));
+        let area = all.intersect(&self.clip.rect.inflate(reach.saturating_add(self.beyond)));
         if self.layers.len() >= MAX_LAYERS
             || !self.begin_group(area, Effect::Filter(filters, self.ts))
         {
@@ -880,10 +867,8 @@ impl Painter<'_> {
     /// Filters what is below a box.
     fn backdrop(&mut self, b: &Backdrop) {
         let shape = &b.shape;
-        let k = self.ts.max_scale();
         let steps = self.list.filters(b.filters);
-        let reach: f32 = steps.iter().map(|f| f.reach() * k).sum();
-        let reach = reach.min(MAX_SIGMA * 3.0).ceil() as i32;
+        let reach = filters_reach(steps, &self.ts);
         let place = self.ts.map_rect(&shape.rect).snap();
         // Nothing from outside of the box gets in; its edges are repeated.
         let from = place
@@ -1009,8 +994,7 @@ impl Painter<'_> {
                     groups.push((std::mem::replace(&mut area, IRect::EMPTY), 0));
                 }
                 Command::PushFilter(n) => {
-                    let steps = self.list.filters(n).iter();
-                    let reach = steps.map(|f| filter_reach(f, ts.max_scale())).sum();
+                    let reach = filters_reach(self.list.filters(n), &ts);
                     groups.push((std::mem::replace(&mut area, IRect::EMPTY), reach));
                 }
                 Command::PopLayer => match groups.pop() {
@@ -2001,7 +1985,8 @@ impl Painter<'_> {
 
 /// Runs `w` x `h` pixels through filters, whose lengths are mapped by `ts`.
 pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &[Filter], ts: &Affine) {
-    let k = ts.mean_scale();
+    let (across, down) = ts.spreads();
+    let soft = |sigma: f32| [across, down].map(|k| blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA)));
     for f in filters {
         if let Some(m) = f.matrix() {
             m.apply(pixels);
@@ -2009,8 +1994,7 @@ pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &
         }
         match *f {
             Filter::Blur(sigma) => {
-                let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
-                blur_pixels(pixels, w, h, &boxes);
+                blur_pixels(pixels, w, h, &soft(sigma));
             }
             Filter::DropShadow {
                 offset,
@@ -2019,8 +2003,7 @@ pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &
             } => {
                 let mut cover = scratch::zeros(pixels.len());
                 cover.iter_mut().zip(pixels.iter()).for_each(|(c, p)| *c = p[3]);
-                let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
-                blur(&mut cover, w, h, &boxes);
+                blur_unevenly(&mut cover, w, h, &soft(sigma));
                 let Some(color) = visible(color) else {
                     continue;
                 };
@@ -2358,13 +2341,13 @@ pub(crate) fn blur_boxes(sigma: f32) -> [(usize, usize); 3] {
 }
 
 /// Blurs the four channels of premultiplied pixels.
-fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usize); 3]) {
+fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[[(usize, usize); 3]; 2]) {
     let mut plane = scratch::zeros(pixels.len());
     for i in 0..4 {
         for (v, p) in plane.iter_mut().zip(pixels.iter()) {
             *v = p[i];
         }
-        blur(&mut plane, w, h, boxes);
+        blur_unevenly(&mut plane, w, h, boxes);
         for (v, p) in plane.iter().zip(pixels.iter_mut()) {
             p[i] = *v;
         }

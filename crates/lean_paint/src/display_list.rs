@@ -1202,7 +1202,7 @@ impl DisplayList {
             for command in self.packed() {
                 self.follow(&command, &mut ts, &mut stack);
                 if matches!(command, Command::PushFilter(_) | Command::Backdrop(_) | Command::List(_)) {
-                    scale = scale.max(ts.max_scale());
+                    scale = scale.max(ts.reach());
                 }
             }
         }

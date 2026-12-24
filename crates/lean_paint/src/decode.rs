@@ -474,8 +474,10 @@ struct CutOff<'a> {
 impl<'a> CutOff<'a> {
     fn new(data: &'a [u8]) -> Option<Self> {
         const ALPHA_OR_ANIMATION: u8 = 0x12;
+        let len = u32::from_le_bytes(*data.get(4..)?.first_chunk()?) as usize;
         let head = data.get(12..)?.strip_prefix(b"VP8X\x0a\0\0\0")?.first_chunk::<10>()?;
-        if head[0] & ALPHA_OR_ANIMATION != 0 {
+        let ends_early = len > data.len() - 8;
+        if !ends_early || head[0] & ALPHA_OR_ANIMATION != 0 || chunk(data, b"VP8L").is_some() {
             return None;
         }
         let side = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], 0]) + 1;
