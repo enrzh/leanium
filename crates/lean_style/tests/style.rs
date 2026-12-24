@@ -4862,6 +4862,43 @@ fn each_side_of_a_border_has_its_own_colour() {
 }
 
 #[test]
+fn the_screen_is_not_the_viewport() {
+    let mut cx = StyleContext::new(400.0, 300.0);
+    let is = |cx: &StyleContext, q: &str| MediaQueryList::parse(q).matches(cx);
+    assert!(is(
+        &cx,
+        "(device-width: 400px) and (device-aspect-ratio: 4/3)"
+    ));
+    cx.screen = Some((1000.0, 500.0));
+    assert!(is(
+        &cx,
+        "(device-width: 1000px) and (min-device-height: 500px)"
+    ));
+    assert!(is(
+        &cx,
+        "(device-aspect-ratio: 2/1) and (width: 400px) and (aspect-ratio: 4/3)"
+    ));
+    assert!(!is(&cx, "(max-device-width: 999px)"));
+    // Of televisions only.
+    for no in [
+        "(scan)",
+        "(scan: progressive)",
+        "(resolution: -3dpi)",
+        "not all and (resolution: -3dpi)",
+    ] {
+        assert!(!is(&cx, no), "{no}");
+    }
+    for yes in [
+        "not all and (scan)",
+        "(display-state: normal)",
+        "(resizable)",
+        "not all and (prefers-bold-text)",
+    ] {
+        assert!(is(&cx, yes), "{yes}");
+    }
+}
+
+#[test]
 fn addresses_are_trimmed_as_the_url_standard_says() {
     let log = RefCell::new(Vec::new());
     let loader = |url: &str| -> Option<LoadedCss> {

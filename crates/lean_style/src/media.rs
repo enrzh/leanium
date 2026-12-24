@@ -73,6 +73,9 @@ enum Feature {
     Width,
     Height,
     AspectRatio,
+    ScreenWidth,
+    ScreenHeight,
+    ScreenRatio,
     /// Device pixels per CSS px.
     Resolution,
     /// The same as a number.
@@ -182,10 +185,14 @@ impl Condition {
         let (w, h) = cx.viewport;
         match self {
             Condition::Range(f, op, v) => {
+                let screen = cx.screen.unwrap_or(cx.viewport);
                 let actual = match f {
                     Feature::Width => w,
                     Feature::Height => h,
                     Feature::AspectRatio => w / h.max(f32::MIN_POSITIVE),
+                    Feature::ScreenWidth => screen.0,
+                    Feature::ScreenHeight => screen.1,
+                    Feature::ScreenRatio => screen.0 / screen.1.max(f32::MIN_POSITIVE),
                     Feature::Resolution | Feature::PixelRatio => cx.device_pixel_ratio,
                     Feature::Known(v) => f32::from(*v),
                 };
@@ -918,9 +925,12 @@ fn range_name(name: &str, container: bool) -> Option<Feature> {
         });
     }
     Some(match () {
-        _ if is("width") || is("device-width") => Feature::Width,
-        _ if is("height") || is("device-height") => Feature::Height,
-        _ if is("aspect-ratio") || is("device-aspect-ratio") => Feature::AspectRatio,
+        _ if is("width") => Feature::Width,
+        _ if is("height") => Feature::Height,
+        _ if is("aspect-ratio") => Feature::AspectRatio,
+        _ if is("device-width") => Feature::ScreenWidth,
+        _ if is("device-height") => Feature::ScreenHeight,
+        _ if is("device-aspect-ratio") => Feature::ScreenRatio,
         _ if is("resolution") => Feature::Resolution,
         _ if is("-webkit-device-pixel-ratio") => Feature::PixelRatio,
         _ if is("color") => Feature::Known(8),
@@ -942,8 +952,10 @@ fn feature_value(input: &mut Parser, f: Feature) -> Res<f32> {
         ..Cx::probe(&env, &text)
     };
     match f {
-        Feature::Width | Feature::Height => p::length(input, &cx),
-        Feature::AspectRatio => {
+        Feature::Width | Feature::Height | Feature::ScreenWidth | Feature::ScreenHeight => {
+            p::length(input, &cx)
+        }
+        Feature::AspectRatio | Feature::ScreenRatio => {
             let a = p::positive_number(input, &cx)?;
             let b = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
                 p::positive_number(input, &cx)?
@@ -975,8 +987,8 @@ pub(crate) fn resolution(input: &mut Parser, cx: &Cx) -> Res<f32> {
     match input.next()?.clone() {
         Token::Ident(w) if w.eq_ignore_ascii_case("infinite") => Ok(f32::INFINITY),
         Token::Dimension { value, unit, .. } => match dots(&unit) {
-            Some(d) => Ok(value * d),
-            None => err(),
+            Some(d) if value >= 0.0 => Ok(value * d),
+            _ => err(),
         },
         Token::Function(name) => {
             p::calculated(&name, Kind::RESOLUTION, input, cx).map(calc::settle)
@@ -1132,12 +1144,17 @@ const KEYWORDS: &[(&str, &str, &str)] = &[
     ("update", "none slow fast", "fast"),
     (
         "display-mode",
-        "fullscreen standalone minimal-ui browser picture-in-picture window-controls-overlay",
+        "fullscreen standalone minimal-ui browser picture-in-picture window-controls-overlay application unframed",
         "browser",
     ),
     ("overflow-block", "none scroll paged", "scroll"),
     ("overflow-inline", "none scroll", "scroll"),
-    ("scan", "interlace progressive", "progressive"),
+    // Only of what a television shows.
+    ("scan", "interlace progressive", "none"),
+    ("prefers-bold-text", "no-preference bold", "no-preference"),
+    ("display-state", "fullscreen maximized minimized normal", "normal"),
+    ("resizable", "false true", "true"),
+    ("navigation-controls", "none back-button", "back-button"),
     ("-ms-high-contrast", "none active", "none"),
 ];
 
