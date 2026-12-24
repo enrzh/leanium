@@ -15,6 +15,8 @@ use crate::values::{Color, Field, List, Rgba};
 
 /// Colours in colours in colours.
 const MAX_DEPTH: u32 = 32;
+/// Colours in one `color-mix()`.
+const MAX_MIXED: usize = 64;
 
 type Vec3 = [f64; 3];
 type Matrix = [Vec3; 3];
@@ -1070,6 +1072,9 @@ fn color_mix(i: &mut Parser, cx: &Cx, depth: u32) -> Res<Exact> {
             p => Ok((c, p.map(f64::from))),
         }
     })?;
+    if all.len() > MAX_MIXED {
+        return err();
+    }
     // Those without a share divide what is left.
     let given: f64 = all.iter().filter_map(|c| c.1).sum();
     let open = all.iter().filter(|c| c.1.is_none()).count();

@@ -1580,3 +1580,25 @@ fn container_queries_about_attributes() {
     assert_eq!(all(&p), "0 auto 5");
     assert_eq!(p.get("d", "color"), "rgb(255, 0, 0)");
 }
+
+#[test]
+fn halves_of_colour_steps_go_up() {
+    let starts = [0.0, 0.1, 17.3, 1234.567, 98_765.432_1].into_iter();
+    let cases = [
+        ("black", "orange", 0.3, "rgb(77, 50, 0)"),
+        ("black", "orange", 1.5, "rgb(255, 248, 0)"),
+        ("yellow", "green", 0.3, "rgb(179, 217, 0)"),
+        ("yellow", "green", 1.5, "rgb(0, 65, 0)"),
+    ];
+    for (start, (from, to, at, want)) in starts.flat_map(|s| cases.map(|c| (s, c))) {
+        // Half of the time is `at` of the way.
+        let y = (8.0 * at - 1.0) / 6.0;
+        let mut p = Page::new(&format!(
+            "<style>#a {{ color: {from}; transition: color 100s cubic-bezier(0, {y}, 1, {y}) -50s }}\
+             .on {{ color: {to} !important }}</style><p id=a>x"
+        ));
+        p.tick(start);
+        p.set("a", "class", "on");
+        assert_eq!(p.get("a", "color"), want, "{from} {to} {at} {start}");
+    }
+}

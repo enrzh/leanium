@@ -4808,3 +4808,11 @@ fn the_old_names_of_system_colours() {
     }
     assert!(!supports_condition("(color: Menus)"));
 }
+
+#[test]
+fn a_mix_of_too_many_colours_is_refused() {
+    let mix = |n: usize| format!("(color: color-mix(in srgb{}))", ", red".repeat(n));
+    assert!(supports_condition(&mix(64)));
+    assert!(!supports_condition(&mix(65)));
+    assert!(!supports_condition(&mix(100_000)));
+}
