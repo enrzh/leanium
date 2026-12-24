@@ -23,6 +23,7 @@ pub(crate) enum Wide {
     Unset,
     Revert,
     RevertLayer,
+    RevertRule,
 }
 
 impl Wide {
@@ -33,6 +34,7 @@ impl Wide {
             _ if s.eq_ignore_ascii_case("unset") => Wide::Unset,
             _ if s.eq_ignore_ascii_case("revert") => Wide::Revert,
             _ if s.eq_ignore_ascii_case("revert-layer") => Wide::RevertLayer,
+            _ if s.eq_ignore_ascii_case("revert-rule") => Wide::RevertRule,
             _ => return None,
         })
     }
@@ -178,7 +180,8 @@ impl Shared {
         let (value, key) = match value {
             Some(Wide::Initial) => (CustomValue::Initial, 0),
             Some(Wide::Inherit) => (CustomValue::Inherit, 1),
-            Some(_) => (CustomValue::Unset, 2),
+            Some(Wide::Unset) => (CustomValue::Unset, 2),
+            Some(w) => (CustomValue::Back(w), 3 + w as usize),
             None => {
                 let text = self.text(text);
                 let key = Rc::as_ptr(&text).addr();

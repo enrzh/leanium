@@ -4489,3 +4489,58 @@ fn sizes_made_of_others_are_known_all_or_nothing() {
     let check = check_declaration("interpolate-size", "allow-keywords");
     assert_eq!(matches!(check, DeclarationCheck::Valid(_)), CALC_SIZE);
 }
+
+#[test]
+fn goes_back_to_the_rule_before() {
+    let color = |css: &str| {
+        let p = sheet(css);
+        let x = p.style("x");
+        let of = |name| property_value(&x, name).unwrap_or_default();
+        format!(
+            "{} {} {}",
+            of("z-index"),
+            of("order"),
+            x.custom_property("--a").unwrap_or_default()
+        )
+    };
+    for (css, want) in [
+        ("#x { z-index: 1 } #x { z-index: 2; z-index: revert-rule }", "1 0 "),
+        // By strength, not by place.
+        ("#x { z-index: 1 } #x#x#x { z-index: revert-rule } #x#x { z-index: 2 }", "2 0 "),
+        // Several, and to nothing.
+        (
+            "#x { z-index: 1; order: revert-rule } #x { z-index: revert-rule } #x { z-index: revert-rule }",
+            "1 0 ",
+        ),
+        // Across layers, and with the other keywords.
+        (
+            "@layer { #x { z-index: 1 } } @layer { #x { z-index: 2 } #x { z-index: revert-layer } }
+             @layer { #x { z-index: revert-rule; order: 3 } } @layer { #x { order: revert-rule } }",
+            "1 3 ",
+        ),
+        // Important ones go back to normal ones, wherever they are.
+        ("#x { z-index: revert-rule !important; z-index: 5 } #x { z-index: 1 }", "1 0 "),
+        (
+            "#x { z-index: 1 !important } #x { z-index: revert-rule !important } #x { z-index: 2 }",
+            "1 0 ",
+        ),
+        // Custom properties, and after `var()`.
+        ("#x { --a: 1 } #x { --a: 2; --a: revert-rule }", "auto 0 1"),
+        ("#x { --a: 1 } #x { --a: revert }", "auto 0 "),
+        (
+            "@layer { #x { --a: 1 } } @layer { #x { --a: 2 } #x { --a: revert-layer } }",
+            "auto 0 1",
+        ),
+        ("#x { --a: 1 } #x { --a: 2 !important; --a: revert-rule !important }", "auto 0 1"),
+        ("#x { --a: 1; z-index: 4 } #x { z-index: var(--b, revert-rule) }", "4 0 1"),
+        ("div { --a: 1 } #x { --a: revert-layer }", "auto 0 "),
+    ] {
+        assert_eq!(color(css), want, "{css}");
+    }
+    let p = Page::new("<style>#x { z-index: 1; --a: 1 }</style><p id=x style='z-index: revert-rule; --a: revert-layer'>");
+    let x = p.style("x");
+    assert_eq!(property_value(&x, "z-index").unwrap(), "1");
+    assert_eq!(x.custom_property("--a").unwrap(), "1");
+    let check = check_declaration("color", "Revert-Rule");
+    assert_eq!(check, DeclarationCheck::Valid("revert-rule".into()));
+}

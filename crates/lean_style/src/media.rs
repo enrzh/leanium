@@ -615,7 +615,7 @@ fn is_value(name: &str, want: Option<&str>, values: &mut dyn Values, marked: &Ce
             Wide::Initial => false,
             Wide::Inherit => true,
             Wide::Unset => rule.is_none_or(|r| r.inherits),
-            Wide::Revert | Wide::RevertLayer => return false,
+            Wide::Revert | Wide::RevertLayer | Wide::RevertRule => return false,
         };
         let other = match from_parent {
             true => asked.inherited.and_then(|c| c.get(name)),

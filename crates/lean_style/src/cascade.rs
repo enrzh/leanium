@@ -27,6 +27,25 @@ struct Matched<'s> {
     block: &'s Block,
 }
 
+/// Those with important declarations, the strongest last.
+fn by_importance<'s>(matched: &[Matched<'s>]) -> Vec<Matched<'s>> {
+    let mut important: Vec<Matched> = matched
+        .iter()
+        .filter(|m| !m.block.important().is_empty())
+        .copied()
+        .collect();
+    // Importance reverses the order of origins, contexts and layers.
+    important.sort_by_key(|m| {
+        (
+            m.origin == Origin::UserAgent,
+            u32::MAX - m.context,
+            m.origin == Origin::Inline,
+            u32::MAX - m.layer,
+        )
+    });
+    important
+}
+
 impl Matched<'_> {
     /// Orders cascade layers, for normal declarations.
     fn layer_order(&self) -> (bool, bool, u32, bool, u32) {
@@ -365,7 +384,7 @@ struct Cascade<'s> {
     won: Vec<(Matched<'s>, &'s Decl)>,
     touched: Vec<PropertyId>,
     /// Declarations with custom properties among them, weakest first.
-    custom: Vec<&'s [Decl]>,
+    custom: Vec<(Matched<'s>, &'s [Decl])>,
     /// See [`Computed::names`].
     names: Cell<Names>,
     /// There is a block that will not stay where it is.
@@ -420,21 +439,7 @@ impl<'s> Cascade<'s> {
         for m in matched {
             c.take(m, m.block.normal());
         }
-        let mut important: Vec<Matched> = matched
-            .iter()
-            .filter(|m| !m.block.important().is_empty())
-            .copied()
-            .collect();
-        // Importance reverses the order of origins, contexts and layers.
-        important.sort_by_key(|m| {
-            (
-                m.origin == Origin::UserAgent,
-                u32::MAX - m.context,
-                m.origin == Origin::Inline,
-                u32::MAX - m.layer,
-            )
-        });
-        for m in &important {
+        for m in &by_importance(matched) {
             c.take(m, m.block.important());
         }
         c
@@ -478,7 +483,7 @@ impl<'s> Cascade<'s> {
             }
         }
         if custom {
-            self.custom.push(decls);
+            self.custom.push((*m, decls));
         }
     }
 
@@ -490,7 +495,7 @@ impl<'s> Cascade<'s> {
             // Many elements have the same rules for them, and little else in
             // common.
             let inherited = parent.custom.as_ref();
-            let from = self.custom.iter().map(|d| d.as_ptr() as usize);
+            let from = self.custom.iter().map(|d| d.1.as_ptr() as usize);
             let key: Box<[usize]> =
                 std::iter::once(inherited.map_or(0, |c| Rc::as_ptr(c) as usize))
                     .chain(from)
@@ -523,7 +528,7 @@ impl<'s> Cascade<'s> {
             return true;
         }
         let registry = &self.styler.registry;
-        let mut all = self.custom.iter().flat_map(|d| d.iter());
+        let mut all = self.custom.iter().flat_map(|d| d.1.iter());
         !self.custom.is_empty()
             && registry.has_types()
             && all.any(|d| matches!(d, Decl::Custom(c) if registry.typed(&c.0).is_some()))
@@ -564,12 +569,76 @@ impl<'s> Cascade<'s> {
     /// The custom properties that are declared, by name.
     fn declared(&self) -> PageMap<&'s str, &'s Custom> {
         let mut declared = PageMap::default();
-        for d in self.custom.iter().flat_map(|d| d.iter()) {
+        let mut back = false;
+        for d in self.custom.iter().flat_map(|d| d.1.iter()) {
             if let Decl::Custom(c) = d {
+                back |= matches!(c.1, CustomValue::Back(_));
                 declared.insert(&*c.0, &**c);
             }
         }
+        if back {
+            declared.retain(|name, c| match c.1 {
+                CustomValue::Back(_) => {
+                    let below = self.below(name);
+                    below.inspect(|b| *c = b).is_some()
+                }
+                _ => true,
+            });
+        }
         declared
+    }
+
+    /// The declaration that a custom property goes back to.
+    fn below(&self, name: &str) -> Option<&'s Custom> {
+        let find = |decls: &'s [Decl]| {
+            decls.iter().rev().find_map(|d| match d {
+                Decl::Custom(c) if *c.0 == *name => Some(&**c),
+                _ => None,
+            })
+        };
+        let mut all = self.custom.iter().rev();
+        let (mut own, mut found) = all.find_map(|(m, d)| Some((m, find(d)?)))?;
+        // Each round moves to a weaker one.
+        while let CustomValue::Back(wide) = found.1 {
+            (own, found) = all.find_map(|(m, d)| {
+                let is_normal = std::ptr::eq(m.block.normal(), *d);
+                let fits = match wide {
+                    Wide::RevertRule => !std::ptr::eq(m.block, own.block),
+                    Wide::RevertLayer => is_normal && m.layer_order() < own.layer_order(),
+                    _ => is_normal && m.origin == Origin::UserAgent,
+                };
+                Some((m, find(d).filter(|_| fits)?))
+            })?;
+        }
+        Some(found)
+    }
+
+    /// The next weaker declaration, important or not, in another rule.
+    fn rollback_rule(
+        &self,
+        id: PropertyId,
+        from: &Matched,
+        decl: &Decl,
+    ) -> Option<(Matched<'s>, &'s Decl)> {
+        let is_it = |d: &Decl| std::ptr::eq(d, decl);
+        let place = self
+            .matched
+            .iter()
+            .position(|m| std::ptr::eq(m.block, from.block));
+        if !from.block.important().iter().any(is_it) {
+            let weaker = self.matched.get(..place?)?;
+            return self.last_of(weaker.iter().rev(), id, Block::normal);
+        }
+        let important = by_importance(&self.matched);
+        let own = important
+            .iter()
+            .position(|m| std::ptr::eq(m.block, from.block))?;
+        let weaker = important.get(..own)?.iter().rev();
+        self.last_of(weaker, id, Block::important).or_else(|| {
+            let others = self.matched.iter().rev();
+            let others = others.filter(|m| !std::ptr::eq(m.block, from.block));
+            self.last_of(others, id, Block::normal)
+        })
     }
 
     /// The strongest normal declaration among weaker matches.
@@ -578,8 +647,22 @@ impl<'s> Cascade<'s> {
         id: PropertyId,
         keep: impl Fn(&Matched) -> bool,
     ) -> Option<(Matched<'s>, &'s Decl)> {
-        self.matched.iter().rev().filter(|m| keep(m)).find_map(|m| {
-            let mut decls = m.block.normal().iter().rev();
+        let weaker = self.matched.iter().rev().filter(|m| keep(m));
+        self.last_of(weaker, id, Block::normal)
+    }
+
+    /// The first of these matches that says something, and its last word.
+    fn last_of<'m>(
+        &self,
+        mut matches: impl Iterator<Item = &'m Matched<'s>>,
+        id: PropertyId,
+        part: fn(&Block) -> &[Decl],
+    ) -> Option<(Matched<'s>, &'s Decl)>
+    where
+        's: 'm,
+    {
+        matches.find_map(|m| {
+            let mut decls = part(m.block).iter().rev();
             let whole = match Shorthand::font_rest().contains(&id) {
                 true => Some(P::FontRest),
                 false => id.whole(),
@@ -839,6 +922,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 Wide::RevertLayer => self
                     .cascade
                     .rollback(id, |o| o.layer_order() < m.layer_order()),
+                Wide::RevertRule => self.cascade.rollback_rule(id, &m, decl),
             };
             match next {
                 Some(w) => winner = w,
