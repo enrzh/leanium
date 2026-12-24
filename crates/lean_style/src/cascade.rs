@@ -148,7 +148,7 @@ impl Styler {
             direction: parent_style.text.direction,
         };
         let mut cascade = Cascade::new(self, &matched, guess, extra.is_some());
-        let turns = |id: P| cascade.winners[id as usize].is_some();
+        let turns = |id: P| cascade.winner(id).is_some();
         if turns(P::WritingMode) || cascade.has_flow && turns(P::Direction) {
             let vars = cascade.variables(parent_style);
             let mut resolver = Resolver::new(&cascade, parent_style, &vars, is_root);
@@ -212,6 +212,11 @@ impl Styler {
         if is_root {
             rest.values.rem = size;
         }
+        if cascade.winner(P::ColorScheme).is_some() {
+            // Colours can depend on it.
+            rest.apply(P::ColorScheme, &mut style);
+        }
+        rest.values.dark = style.fine().color_scheme.is_dark(self.dark);
         for &id in &cascade.touched {
             match id {
                 P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
@@ -226,7 +231,7 @@ impl Styler {
         if quirky != 0 {
             // Margins from anywhere else are ordinary ones.
             let own = |id| {
-                let w = cascade.winners[id as usize];
+                let w = cascade.winner(id);
                 w.is_some_and(|(m, _)| m.origin == Origin::UserAgent)
             };
             let top = if own(P::MarginTop) { 1 } else { 0 };
@@ -244,7 +249,7 @@ impl Styler {
         let mut own = Vec::new();
         if let Some(extra) = extra {
             let is = |id: &P| {
-                let w = cascade.winners[*id as usize];
+                let w = cascade.winner(*id);
                 w.is_some_and(|(m, _)| std::ptr::eq(m.block, extra))
             };
             own.extend(cascade.touched.iter().copied().filter(is));
@@ -272,7 +277,9 @@ struct Cascade<'s> {
     /// There is a logical property.
     has_flow: bool,
     /// By property: which match won, and its declaration.
-    winners: [Option<(Matched<'s>, &'s Decl)>; PROPERTY_COUNT],
+    /// The position in `won` and `touched` plus one; 0 is none.
+    winners: [u16; PROPERTY_COUNT],
+    won: Vec<(Matched<'s>, &'s Decl)>,
     touched: Vec<PropertyId>,
     /// Declarations with custom properties among them, weakest first.
     custom: Vec<&'s [Decl]>,
@@ -295,15 +302,24 @@ fn decl_id(d: &Decl, flow: Flow) -> Option<(PropertyId, bool)> {
     Some((id, logical))
 }
 
+/// Room for the properties of most elements.
+const SOME: usize = 32;
+
 impl<'s> Cascade<'s> {
+    fn winner(&self, id: PropertyId) -> Option<(Matched<'s>, &'s Decl)> {
+        let at = self.winners[id as usize] as usize;
+        self.won.get(at.wrapping_sub(1)).copied()
+    }
+
     fn new(styler: &'s Styler, matched: &[Matched<'s>], flow: Flow, fresh: bool) -> Self {
         let mut c = Cascade {
             styler,
             matched: matched.to_vec(),
             flow,
             has_flow: false,
-            winners: [None; PROPERTY_COUNT],
-            touched: Vec::new(),
+            winners: [0; PROPERTY_COUNT],
+            won: Vec::with_capacity(SOME),
+            touched: Vec::with_capacity(SOME),
             custom: Vec::new(),
             names: Cell::default(),
             fresh,
@@ -337,8 +353,14 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
-                    if self.winners[id as usize].replace((*m, d)).is_none() {
-                        self.touched.push(id);
+                    let at = &mut self.winners[id as usize];
+                    match self.won.get_mut((*at as usize).wrapping_sub(1)) {
+                        Some(w) => *w = (*m, d),
+                        None => {
+                            self.won.push((*m, d));
+                            self.touched.push(id);
+                            *at = self.won.len() as u16;
+                        }
                     }
                 }
                 None => {
@@ -406,7 +428,7 @@ impl<'s> Cascade<'s> {
     }
 
     fn is_font_shorthand(&self, id: PropertyId) -> bool {
-        matches!(self.winners[id as usize],
+        matches!(self.winner(id),
             Some((_, Decl::Late(_, l))) if l.property == Property::Short(Shorthand::Font))
     }
 
@@ -435,7 +457,7 @@ impl<'s> Cascade<'s> {
             ),
         ];
         for (id, width, line) in sides {
-            let unset = match self.winners[id as usize] {
+            let unset = match self.winner(id) {
                 None => true,
                 Some((_, Decl::Wide(_, w, _))) => *w != Wide::Inherit,
                 _ => false,
@@ -561,7 +583,7 @@ impl<'c, 's> Resolver<'c, 's> {
             Settled::Initial
         };
         self.modern = false;
-        let mut winner = self.cascade.winners[id as usize]?;
+        let mut winner = self.cascade.winner(id)?;
         // Each round moves to a strictly weaker match.
         loop {
             let (m, decl) = winner;

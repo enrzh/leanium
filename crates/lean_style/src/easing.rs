@@ -93,6 +93,41 @@ impl Easing {
         }
     }
 
+    /// The least and the largest output for the inputs from `a` to `b`. May be
+    /// a bit more than that.
+    pub(crate) fn range(&self, a: f64, b: f64) -> (f64, f64) {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut add = |v: f64| (low, high) = (low.min(v), high.max(v));
+        for x in [a, b] {
+            add(self.at(x, false));
+            add(self.at(x, true));
+        }
+        let curve = match self {
+            Easing::CubicBezier(p) => Some(p.map(f64::from)),
+            Easing::Points(all) => {
+                all.iter().for_each(|p| add(f64::from(p.1)));
+                None
+            }
+            // These only go up.
+            _ => None,
+        };
+        if let Some([_, y1, _, y2]) = curve {
+            // Where the slope of y is 0: at² + bt + c, a third of it.
+            let (a, b, c) = (1.0 + 3.0 * (y1 - y2), 2.0 * (y2 - 2.0 * y1), y1);
+            let y = |t: f64| {
+                let u = 1.0 - t;
+                3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
+            };
+            let root = (b * b - 4.0 * a * c).sqrt();
+            for t in [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a), -c / b] {
+                if (0.0..=1.0).contains(&t) {
+                    add(y(t));
+                }
+            }
+        }
+        (low, high)
+    }
+
     /// How many jumps `steps()` has.
     fn jumps(&self) -> f64 {
         match self {

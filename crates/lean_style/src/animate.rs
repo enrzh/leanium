@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::rc::Rc;
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{Atom, Document, NodeId};
 
 use crate::cascade::{adjust, modern_bit, whole_pixels, With};
 use crate::collect::SheetSet;
@@ -27,6 +27,7 @@ use crate::map::{PseudoStyles, StyleMap, NONE, PSEUDOS};
 use crate::matching::Lists;
 use crate::motion::*;
 use crate::properties::{ComputedStyle, MotionStyle, PropertyId as P, Value};
+use crate::reach::{Points, Reach, Way, MAX_WAYS};
 use crate::restyle::{damage, Damage, StyleChange};
 use crate::rules::FastMap;
 use crate::shorthands::Flow;
@@ -628,6 +629,86 @@ impl Track {
         (a, a + 1)
     }
 
+    /// Pairs of keyframes that something can be between, for the progress of
+    /// the whole, with how far on the way from one to the other it can be.
+    fn segments(&self, p: (f64, f64)) -> impl Iterator<Item = (usize, usize, (f64, f64))> + '_ {
+        let n = self.frames.len();
+        let alone = (n == 1).then_some((0, 0, (0.0, 0.0)));
+        let apart = |i: &usize| self.frames[i + 1].at > self.frames[*i].at;
+        let last = (0..n.saturating_sub(1)).rev().find(apart);
+        let pairs = (0..n.saturating_sub(1)).map(move |i| {
+            let (a, b) = (&self.frames[i], &self.frames[i + 1]);
+            let size = b.at - a.at;
+            if size <= 0.0 {
+                return (i, i + 1, (0.0, 1.0));
+            }
+            // Beyond the ends the first and the last ones go on.
+            let from = if i == 0 { a.at.min(p.0) } else { a.at };
+            let to = match Some(i) == last {
+                true => b.at.max(p.1),
+                false => b.at,
+            };
+            let way = |v: f64| (v - a.at) / size;
+            let (low, high) = a.easing.range(way(from), way(to));
+            (i, i + 1, (low.min(0.0), high.max(1.0)))
+        });
+        alone.into_iter().chain(pairs)
+    }
+
+    /// Adds what this makes of a transform property, on top of all that can be
+    /// below it. `None` if there is no bound, or if it is not worth it.
+    fn ways(
+        &self,
+        p: (f64, f64),
+        size: (f32, f32),
+        base: &[TransformOp],
+        all: &mut Vec<Way>,
+    ) -> Option<()> {
+        let below = take(all);
+        // What a keyframe does not say comes from below, if that is one value.
+        let base = Some(base).filter(|_| below.len() == 1);
+        fn list<'a>(f: &'a Frame, base: Option<&'a [TransformOp]>) -> Option<&'a [TransformOp]> {
+            match &f.value {
+                Some(Val::Long(v)) => steps(v),
+                Some(_) => None,
+                None => base,
+            }
+        }
+        let op = |f: &Frame| match f.value {
+            Some(_) => f.composite,
+            None => Composite::Replace,
+        };
+        let mut own: Vec<Way> = Vec::new();
+        for (a, b, at) in self.segments(p) {
+            let (x, y) = (&self.frames[a], &self.frames[b]);
+            if [x, y].iter().any(|f| op(f) == Composite::Accumulate) {
+                return None;
+            }
+            match (list(x, base), list(y, base)) {
+                (Some(from), Some(to)) if op(x) == op(y) => {
+                    let mut now = vec![Way::at(from, size)?, Way::at(to, size)?];
+                    now.extend(Way::mix(from, to, at, size)?);
+                    match op(x) {
+                        Composite::Replace => own.append(&mut now),
+                        // The part below is the same on both sides.
+                        _ => {
+                            for b in &below {
+                                own.extend(now.iter().map(|n| b.then(n)));
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            if own.len() + below.len() > MAX_WAYS {
+                return None;
+            }
+        }
+        all.extend(below);
+        all.append(&mut own);
+        Some(())
+    }
+
     /// Whether nothing below is to be seen at this progress.
     fn covers(&self, p: f64) -> bool {
         let (a, b) = self.segment(p);
@@ -685,6 +766,14 @@ enum Cost {
     Restyle,
 }
 
+/// The functions of a transform property.
+fn steps(value: &Value) -> Option<&[TransformOp]> {
+    match value {
+        Value::Transform(v) | Value::Translate(v) | Value::Rotate(v) | Value::Scale(v) => Some(v),
+        _ => None,
+    }
+}
+
 fn is_transform(id: P) -> bool {
     matches!(id, P::Transform | P::Translate | P::Rotate | P::Scale)
 }
@@ -713,6 +802,9 @@ struct Target {
     inherits: bool,
     /// What the keyframes were computed for.
     made_for: Option<(ResultKey, u64)>,
+    /// What the element was when it was styled, to notice some of those that
+    /// are others now.
+    tag: Option<Atom>,
 }
 
 /// Keyframes with the values that they have for some style: many elements and
@@ -786,6 +878,16 @@ pub(crate) struct Was {
     pub hidden: (bool, bool),
 }
 
+impl Was {
+    pub const NOTHING: Was = Was {
+        styles: Styled {
+            element: NONE,
+            pseudo: [NONE; PSEUDOS],
+        },
+        hidden: (false, false),
+    };
+}
+
 impl Animations {
     fn get(&self, id: AnimationId) -> Result<&Animation, AnimationError> {
         let found = self.all.get(id.index as usize).and_then(Option::as_ref);
@@ -827,6 +929,7 @@ impl Animations {
             cost: Cost::Restyle,
             inherits: false,
             made_for: None,
+            tag: None,
         });
         if target.animations.len() >= MAX_PER_ELEMENT {
             self.free.push(index);
@@ -1049,6 +1152,29 @@ impl Animations {
                 }
             }
         }
+    }
+
+    /// Forgets what is about a node that is gone; its number can be that of
+    /// another one by now, so nobody gets to know.
+    fn forget(&mut self, node: u32) {
+        for part in 0..AnimatedPart::ALL.len() as u8 {
+            let key = Key { node, part };
+            let Some(t) = self.targets.remove(&key) else {
+                continue;
+            };
+            for i in t.animations {
+                self.remove(i);
+            }
+            self.dirty.remove(&key);
+        }
+    }
+
+    /// Forgets the events that would go to nodes that are gone. What is about
+    /// an `Animation` that a script has stays.
+    fn forget_events(&mut self, gone: &HashSet<NodeId>) {
+        use AnimationEventKind::*;
+        let kept = |e: &AnimationEvent| matches!(e.kind, Finish | Cancel | Remove);
+        self.events.retain(|e| kept(e) || !gone.contains(&e.node));
     }
 
     pub fn is_owned(&self, style: u32) -> bool {
@@ -1291,6 +1417,7 @@ impl Styler {
     #[allow(clippy::too_many_arguments)]
     pub fn animated(
         &mut self,
+        doc: &Document,
         id: NodeId,
         part: usize,
         key: ResultKey,
@@ -1345,8 +1472,12 @@ impl Styler {
             }
         }
 
-        let target = all.targets.get(&place);
+        let target = all.targets.get_mut(&place);
         let mut out = base;
+        let target = target.map(|t| {
+            t.tag = doc.tag(id);
+            &*t
+        });
         match target {
             Some(t) if !t.animations.is_empty() => {
                 out = self.compose(&mut all, place, base, key, lists, now);
@@ -2375,6 +2506,124 @@ impl StyleMap {
         own.chain(pseudo.map(PseudoStyles::index))
             .filter_map(NodeId::from_index)
             .collect()
+    }
+
+    /// Forgets nodes that were freed ([`Document::remove`]), as they are not
+    /// the ones that have these ids now: their styles, from which nothing may
+    /// change over time any more, and their animations, without events. Call
+    /// this before [`restyle_all`](Self::restyle_all), which cannot know.
+    pub fn forget_freed(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        let gone: HashSet<NodeId> = nodes.into_iter().collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.forget_styles(&gone);
+        if let Some(all) = &mut self.animations {
+            gone.iter().for_each(|n| all.forget(n.index() as u32));
+            all.forget_events(&gone);
+        }
+    }
+
+    /// Forgets the animations of nodes that are clearly others than before.
+    pub(crate) fn forget_strangers(&mut self, doc: &Document) {
+        let Some(all) = &self.animations else {
+            return;
+        };
+        let strange = |t: &&Target| {
+            let now = t.key.id().filter(|n| doc.is_alive(*n));
+            now.is_none_or(|n| t.tag.is_some() && t.tag != doc.tag(n))
+        };
+        let gone: Vec<NodeId> = all
+            .targets
+            .values()
+            .filter(strange)
+            .filter_map(|t| t.key.id())
+            .collect();
+        self.forget_freed(gone);
+    }
+
+    /// Ends the animations from style sheets of nodes that were taken out of
+    /// the document.
+    pub(crate) fn end_removed(&mut self, node: NodeId, now: Option<f64>) {
+        let Some(all) = &mut self.animations else {
+            return;
+        };
+        for part in 0..AnimatedPart::ALL.len() {
+            all.cancel_css(Key::of(node, part), now.unwrap_or(0.0));
+        }
+    }
+
+    /// Where a box of an element, or of a pseudo-element of it, can be with
+    /// all that its animations do to `translate`, `rotate`, `scale`,
+    /// `transform` and `transform-origin`, now, later and before they start
+    /// or after they end, as far as they are known by now. `size` is that of
+    /// the box that percentages refer to. It can be larger than needed.
+    ///
+    /// `None` if there is no bound that is of any use, or if the element has
+    /// no style yet.
+    pub fn reach(&self, node: NodeId, part: AnimatedPart, size: (f32, f32)) -> Option<Reach> {
+        let place = Key::of(node, AnimatedPart::ALL.iter().position(|p| *p == part)?);
+        let target = self.animations.as_ref();
+        let target = target.and_then(|a| Some((&**a, a.targets.get(&place)?)));
+        let base = match target {
+            Some((_, t)) if t.base != NONE => t.base,
+            _ => match place.part {
+                0 => self.style_index(node)?,
+                part => self.pseudos(node)[part as usize - 1],
+            },
+        };
+        let base = &**self.styles.get(base as usize)?;
+        let mut tracks: Vec<(&Animation, &Track)> = Vec::new();
+        if let Some((all, t)) = target {
+            for a in t.animations.iter().filter_map(|i| all.at(*i)) {
+                // Its values come with the next styles.
+                tracks.extend(a.tracks.as_ref()?.iter().map(|t| (a, t)));
+            }
+        }
+        let of = |id: P| {
+            let is = |t: &&(&Animation, &Track)| t.1.prop == Prop::Long(id);
+            tracks.iter().filter(is).copied().collect::<Vec<_>>()
+        };
+
+        let (mut x, mut y) = {
+            let o = &base.rare.transform_origin;
+            let (x, y) = (
+                f64::from(o.x.resolve(size.0)),
+                f64::from(o.y.resolve(size.1)),
+            );
+            ((x, x), (y, y))
+        };
+        for (a, t) in of(P::TransformOrigin) {
+            let places = t.frames.iter().map(|f| match (&f.value, f.composite) {
+                (Some(Val::Long(Value::TransformOrigin(o))), Composite::Replace) => {
+                    Some((o.x.resolve(size.0).into(), o.y.resolve(size.1).into()))
+                }
+                _ => None,
+            });
+            let places: Vec<(f64, f64)> = places.collect::<Option<_>>()?;
+            for (i, j, (from, to)) in t.segments(a.timing.easing.range(0.0, 1.0)) {
+                for t in [from, to] {
+                    let (p, q) = (places[i], places[j]);
+                    let (u, v) = (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t);
+                    x = (x.0.min(u), x.1.max(u));
+                    y = (y.0.min(v), y.1.max(v));
+                }
+            }
+        }
+
+        let mut points = Points::of(size);
+        points.shift((x, y), true);
+        for id in [P::Transform, P::Scale, P::Rotate, P::Translate] {
+            let value = base.value(id);
+            let own = steps(&value)?;
+            let mut ways = vec![Way::at(own, size)?];
+            for (a, t) in of(id) {
+                t.ways(a.timing.easing.range(0.0, 1.0), size, own, &mut ways)?;
+            }
+            points = points.by(&ways);
+        }
+        points.shift((x, y), false);
+        points.reach()
     }
 
     /// Ends the animations of elements that have no style any more.

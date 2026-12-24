@@ -225,9 +225,10 @@ impl Script<'_> {
 /// A call of one of the test functions, with its arguments.
 type Call = (&'static str, Js, Js, Js);
 
-const CALLS: [&str; 6] = [
+const CALLS: [&str; 7] = [
     "test_valid_value",
     "test_invalid_value",
+    "test_computed_value",
     "test_interpolation",
     "test_no_interpolation",
     "test_not_animatable",
@@ -694,11 +695,15 @@ impl Runner {
             v.is_empty()
                 || p.starts_with("--")
                 || crate::parse::is_css_wide(v) && Property::look_up(p).is_some()
-                || supports_property(p, v)
+                || takes(p, v)
         };
         let sizes = self.css.contains("interpolate-size") || self.name.contains("interpolate-size");
         if sizes || !used.iter().all(fits) {
             self.score.unknown += n;
+            if let Some((p, v)) = used.iter().find(|u| !fits(u)) {
+                let new = Property::look_up(p).is_none();
+                println!("lacks {n} {p}{}", if new { "" } else { v });
+            }
             return;
         }
 
@@ -964,6 +969,7 @@ fn declarations_of_the_web_platform_tests() {
     all.sort();
     let show = std::env::var("WPT_SHOW").ok();
     let (mut right, mut wrong, mut refused, mut kept, mut unknown) = (0, 0, 0, 0, 0);
+    let mut by_property: BTreeMap<String, usize> = BTreeMap::new();
     for path in all {
         let Ok(page) = std::fs::read_to_string(&path) else {
             continue;
@@ -981,6 +987,7 @@ fn declarations_of_the_web_platform_tests() {
             let bad = match (kind, &answer) {
                 (_, DeclarationCheck::Unchecked) => {
                     unknown += 1;
+                    *by_property.entry(property.clone()).or_default() += 1;
                     false
                 }
                 ("test_invalid_value", DeclarationCheck::Invalid) => {
@@ -1010,9 +1017,92 @@ fn declarations_of_the_web_platform_tests() {
             }
         }
     }
+    for (p, n) in by_property {
+        println!("unknown-by {n} {p}");
+    }
     println!(
         "declarations: {right} right, {wrong} shown differently, {refused} refused, \
          {kept} taken that are invalid, {unknown} of unknown properties"
     );
     assert!(right == 0 || right > 4 * wrong);
+}
+
+/// What scripts see as the computed value, where that does not need a layout.
+#[test]
+fn computed_values_of_the_web_platform_tests() {
+    let root = std::env::var("LEANIUM_WPT").unwrap_or("/Volumes/Predator/Caches/wpt".into());
+    let mut all = Vec::new();
+    files(&Path::new(&root).join("css"), &["computed"], &mut all);
+    all.sort();
+    let show = std::env::var("WPT_SHOW").ok();
+    let mut sums = [0; 4];
+    let mut by_property: BTreeMap<String, [usize; 4]> = BTreeMap::new();
+    for path in all {
+        let Ok(page) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path.display().to_string();
+        let shown = show.as_ref().is_some_and(|s| name.contains(&**s));
+        let mut calls = calls(&page).0;
+        calls.retain(|c| c.0 == "test_computed_value");
+        if calls.is_empty() {
+            continue;
+        }
+        let mut doc = lean_dom::parse_html(page.as_bytes(), None);
+        let Some(target) = doc
+            .descendants(doc.root())
+            .find(|n| doc.attr_by_name(*n, "id") == Some("target"))
+        else {
+            continue;
+        };
+        let cx = StyleContext::new(800.0, 600.0);
+        for (_, property, value, text) in calls {
+            let (property, value) = (property.text(), value.text());
+            let want: Vec<String> = match &text {
+                Js::List(all) => all.iter().map(Js::text).collect(),
+                Js::Other => vec![value.clone()],
+                t => vec![t.text()],
+            };
+            let mut got = None;
+            let known = matches!(
+                check_declaration(&property, &value),
+                DeclarationCheck::Valid(_)
+            );
+            if known {
+                let text = format!("{property}: {value}");
+                doc.set_attr(target, "style", &text).unwrap();
+                let map = crate::compute_styles(&doc, &cx);
+                got = map
+                    .get(target)
+                    .and_then(|s| crate::property_value(s, &property));
+            }
+            let kind = match &got {
+                Some(v) if want.contains(v) => 0,
+                Some(_) => 1,
+                None if known => 2,
+                None => 3,
+            };
+            sums[kind] += 1;
+            by_property.entry(property.clone()).or_default()[kind] += 1;
+            if shown && kind != 0 {
+                println!("{name}: computed {property}: {value} is {got:?} not {want:?} ({kind})");
+            }
+        }
+    }
+    for (p, n) in &by_property {
+        if n[1] + n[2] + n[3] > 0 {
+            println!("computed-by {} {} {} {} {p}", n[0], n[1], n[2], n[3]);
+        }
+    }
+    let [right, wrong, hidden, refused] = sums;
+    println!("computed: {right} right, {wrong} wrong, {hidden} not shown, {refused} not taken");
+    assert!(right == 0 || right > 3 * wrong, "{right} {wrong}");
+}
+
+/// Whether a value is known, even if nobody shows it yet.
+fn takes(property: &str, value: &str) -> bool {
+    matches!(
+        check_declaration(property, value),
+        DeclarationCheck::Valid(_)
+    )
 }

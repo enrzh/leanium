@@ -10,6 +10,7 @@
 
 use std::rc::Rc;
 
+use crate::more::{self, FloatShape, FontSetting, HyphenLimits, ImageSide, ImageSlice, OffsetPath};
 use crate::parse::{self, finite, from_oklab, to_lp, to_oklab};
 use crate::properties::{PropertyId as P, Value};
 use crate::values::*;
@@ -575,6 +576,52 @@ impl Blend {
         })
     }
 
+    fn image_sides(self, a: &[ImageSide; 4], b: &[ImageSide; 4]) -> Option<[ImageSide; 4]> {
+        all([0, 1, 2, 3].map(|i| match (&a[i], &b[i]) {
+            (ImageSide::Number(a), ImageSide::Number(b)) => {
+                Some(ImageSide::Number(self.positive(*a, *b)))
+            }
+            (ImageSide::Length(a), ImageSide::Length(b)) => {
+                self.length_up(a, b).map(ImageSide::Length)
+            }
+            (ImageSide::Auto, ImageSide::Auto) => Some(ImageSide::Auto),
+            _ => None,
+        }))
+    }
+
+    /// Two values of `offset-path`.
+    fn way(self, a: &OffsetPath, b: &OffsetPath) -> Option<OffsetPath> {
+        match (a, b) {
+            (OffsetPath::Shape(a, x), OffsetPath::Shape(b, y)) if x == y => {
+                self.shape(a, b).map(|s| OffsetPath::Shape(s, *x))
+            }
+            (
+                OffsetPath::Ray {
+                    angle,
+                    size,
+                    contain,
+                    at,
+                },
+                OffsetPath::Ray {
+                    angle: to,
+                    size: size2,
+                    contain: contain2,
+                    at: at2,
+                },
+            ) if size == size2 && contain == contain2 => Some(OffsetPath::Ray {
+                angle: self.num(*angle, *to),
+                size: *size,
+                contain: *contain,
+                at: match (at, at2) {
+                    (Some(a), Some(b)) => Some(self.position(a, b)?),
+                    (None, None) => None,
+                    _ => return None,
+                },
+            }),
+            _ => None,
+        }
+    }
+
     /// Path data with the same commands.
     fn path(self, a: &str, b: &str) -> Option<String> {
         let (a, b) = (path_steps(a)?, path_steps(b)?);
@@ -586,17 +633,20 @@ impl Blend {
             if c != d || a.len() != b.len() {
                 return None;
             }
+            if !out.is_empty() {
+                out.push(' ');
+            }
             out.push(*c);
             for (i, (a, b)) in a.iter().zip(b).enumerate() {
                 let v = match i {
                     // The flags of an arc.
                     3 | 4 if *c == 'A' && self.is_mix() => {
                         let v = self.num(*a, *b);
-                        f32::from(v != 0.0)
+                        f32::from(v > 0.0)
                     }
                     _ => self.num(*a, *b),
                 };
-                out.push_str(&format!("{}{v}", if i == 0 { "" } else { " " }));
+                out.push_str(&format!(" {v}"));
             }
         }
         Some(out)
@@ -628,8 +678,8 @@ impl Blend {
             |a: &f32, b: &f32| Some(self.positive(*a, *b)) =>
                 FontSize | FontStretch | TabSize | BorderTopWidth | BorderRightWidth
                 | BorderBottomWidth | BorderLeftWidth | FlexGrow | FlexShrink | ColumnRuleWidth
-                | OutlineWidth;
-            |a: &f32, b: &f32| Some(self.num(*a, *b).clamp(0.0, 1.0)) => Opacity;
+                | OutlineWidth | TextStrokeWidth | Zoom;
+            |a: &f32, b: &f32| Some(self.num(*a, *b).clamp(0.0, 1.0)) => Opacity | ShapeImageThreshold;
             |a: &Option<f32>, b: &Option<f32>| match (a, b) {
                 (Some(a), Some(b)) => Some(Some(self.num(*a, *b))),
                 _ => None,
@@ -637,7 +687,7 @@ impl Blend {
             |a: &Option<f32>, b: &Option<f32>| match (a, b) {
                 (Some(a), Some(b)) => Some(Some(self.positive(*a, *b))),
                 _ => None,
-            } => ColumnWidth;
+            } => ColumnWidth | Perspective;
             |a: &Option<u32>, b: &Option<u32>| match (a, b) {
                 (Some(a), Some(b)) => {
                     let v = self.whole(i64::from(*a), i64::from(*b)).max(1);
@@ -648,6 +698,9 @@ impl Blend {
             |a: &u16, b: &u16| {
                 Some(self.whole(i64::from(*a), i64::from(*b)).clamp(1, 1000) as u16)
             } => FontWeight;
+            |a: &u16, b: &u16| {
+                Some(self.whole(i64::from(*a), i64::from(*b)).clamp(1, 65_535) as u16)
+            } => Orphans | Widows;
             |a: &i32, b: &i32| Some(self.whole(i64::from(*a), i64::from(*b)) as i32) => Order;
             |a: &crate::values::ZIndex, b: &crate::values::ZIndex| match (a, b) {
                 (crate::values::ZIndex::Index(a), crate::values::ZIndex::Index(b)) => {
@@ -659,11 +712,11 @@ impl Blend {
             |a: &Rgba, b: &Rgba| Some(self.rgba(*a, *b)) => Color;
             |a: &crate::values::Color, b: &crate::values::Color| Some(self.color(*a, *b)) =>
                 BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor
-                | BackgroundColor | TextDecorationColor | ColumnRuleColor | OutlineColor;
+                | BackgroundColor | TextEmphasisColor | TextFillColor | TextStrokeColor | TapHighlightColor | TextDecorationColor | ColumnRuleColor | OutlineColor;
             |a: &Option<crate::values::Color>, b: &Option<crate::values::Color>| match (a, b) {
                 (Some(a), Some(b)) => Some(Some(self.color(*a, *b))),
                 _ => None,
-            } => AccentColor;
+            } => AccentColor | CaretColor;
             |a: &Option<Rc<[crate::values::Color; 2]>>, b: &Option<Rc<[crate::values::Color; 2]>>| {
                 match (a, b) {
                     (Some(a), Some(b)) => {
@@ -672,9 +725,9 @@ impl Blend {
                     _ => None,
                 }
             } => ScrollbarColor;
-            |a: &LengthPercentage, b: &LengthPercentage| self.length(a, b) => TextIndent;
+            |a: &LengthPercentage, b: &LengthPercentage| self.length(a, b) => TextIndent | OffsetDistance;
             |a: &LengthPercentage, b: &LengthPercentage| self.length_up(a, b) =>
-                PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | RowGap | ColumnGap;
+                PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | RowGap | ColumnGap | ShapeMargin;
             |a: &LengthOrAuto, b: &LengthOrAuto| self.auto(a, b) =>
                 MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right | Bottom | Left;
             |a: &LengthOrAuto, b: &LengthOrAuto| self.auto_up(a, b) =>
@@ -708,7 +761,7 @@ impl Blend {
                 BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius
                 | BorderBottomLeftRadius;
             |a: &Position2D, b: &Position2D| self.position(a, b) =>
-                TransformOrigin | ObjectPosition;
+                TransformOrigin | ObjectPosition | PerspectiveOrigin;
             |a: &List<Position2D>, b: &List<Position2D>| {
                 self.repeated(a, b, origin.clone(), |a, b| self.position(a, b))
             } => BackgroundPosition | MaskPosition;
@@ -718,6 +771,73 @@ impl Blend {
             |a: &List<crate::values::BackgroundImage>, b: &List<crate::values::BackgroundImage>| {
                 self.images(a, b)
             } => BackgroundImage | MaskImage;
+            |a: &Option<LengthPercentage>, b: &Option<LengthPercentage>| {
+                self.length(a.as_ref()?, b.as_ref()?).map(Some)
+            } => TextUnderlineOffset;
+            |a: &Option<Position2D>, b: &Option<Position2D>| {
+                self.position(a.as_ref()?, b.as_ref()?).map(Some)
+            } => OffsetAnchor;
+            |a: &more::OffsetPosition, b: &more::OffsetPosition| match (a, b) {
+                (more::OffsetPosition::At(a), more::OffsetPosition::At(b)) => {
+                    self.position(a, b).map(more::OffsetPosition::At)
+                }
+                _ => None,
+            } => OffsetPosition;
+            |a: &more::OffsetRotate, b: &more::OffsetRotate| (a.auto == b.auto).then(|| more::OffsetRotate {
+                auto: a.auto,
+                angle: self.num(a.angle, b.angle),
+            }) => OffsetRotate;
+            |a: &Option<Rc<OffsetPath>>, b: &Option<Rc<OffsetPath>>| {
+                self.way(a.as_ref()?, b.as_ref()?).map(|w| Some(Rc::new(w)))
+            } => OffsetPath;
+            |a: &Option<Rc<FloatShape>>, b: &Option<Rc<FloatShape>>| {
+                match (&**a.as_ref()?, &**b.as_ref()?) {
+                    (FloatShape::Shape(a, x), FloatShape::Shape(b, y)) if x == y => {
+                        self.shape(a, b).map(|s| Some(Rc::new(FloatShape::Shape(s, *x))))
+                    }
+                    _ => None,
+                }
+            } => ShapeOutside;
+            |a: &[ImageSide; 4], b: &[ImageSide; 4]| self.image_sides(a, b) =>
+                BorderImageWidth | BorderImageOutset | MaskBorderWidth | MaskBorderOutset;
+            |a: &ImageSlice, b: &ImageSlice| {
+                let sides = self.image_sides(&a.sides, &b.sides).filter(|_| a.fill == b.fill);
+                sides.map(|sides| ImageSlice { sides, fill: a.fill })
+            } => BorderImageSlice | MaskBorderSlice;
+            |a: &more::TextSizeAdjust, b: &more::TextSizeAdjust| match (a, b) {
+                (more::TextSizeAdjust::Factor(a), more::TextSizeAdjust::Factor(b)) => {
+                    Some(more::TextSizeAdjust::Factor(self.positive(*a, *b)))
+                }
+                _ => None,
+            } => TextSizeAdjust;
+            |a: &Option<more::FontSizeAdjust>, b: &Option<more::FontSizeAdjust>| {
+                let (a, b) = (a.as_ref()?, b.as_ref()?);
+                (a.metric == b.metric).then_some(())?;
+                Some(Some(more::FontSizeAdjust {
+                    metric: a.metric,
+                    value: Some(self.positive(a.value?, b.value?)),
+                }))
+            } => FontSizeAdjust;
+            |a: &List<FontSetting>, b: &List<FontSetting>| {
+                let same = a.len() == b.len() && !a.is_empty();
+                let one = |(a, b): (&FontSetting, &FontSetting)| {
+                    let value = self.num(a.value, b.value);
+                    (a.tag == b.tag).then_some(FontSetting { tag: a.tag, value })
+                };
+                let all = a.iter().zip(b.iter()).map(one);
+                same.then(|| all.collect::<Option<Vec<_>>>())?.map(Into::into)
+            } => FontVariationSettings;
+            |a: &HyphenLimits, b: &HyphenLimits| {
+                let one = |i: usize| match (a.0[i], b.0[i]) {
+                    (Some(a), Some(b)) => {
+                        let v = self.whole(a.into(), b.into());
+                        Some(Some(v.clamp(0, 65_535) as u16))
+                    }
+                    (None, None) => Some(None),
+                    _ => None,
+                };
+                Some(HyphenLimits([one(0)?, one(1)?, one(2)?]))
+            } => HyphenateLimitChars;
             |a: &List<Shadow>, b: &List<Shadow>| self.shadows(a, b) => BoxShadow | TextShadow;
             |a: &List<FilterFunction>, b: &List<FilterFunction>| self.filters(a, b) =>
                 Filter | BackdropFilter;
@@ -908,6 +1028,19 @@ fn terms(l: &LengthPercentage) -> usize {
     }
 }
 
+/// Path data with absolute coordinates, as scripts see it.
+pub(crate) fn absolute_path(text: &str) -> Option<String> {
+    let one = |(c, v): (char, Vec<f32>)| {
+        let v = v.iter().map(|v| crate::serialize::with_unit(*v, ""));
+        std::iter::once(c.to_string())
+            .chain(v)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let all = path_steps(text)?.into_iter().map(one);
+    Some(all.collect::<Vec<_>>().join(" "))
+}
+
 /// The commands of path data in absolute coordinates, with a letter each. The
 /// text was checked when it was parsed.
 fn path_steps(text: &str) -> Option<Vec<(char, Vec<f32>)>> {
@@ -1011,7 +1144,7 @@ fn path_steps(text: &str) -> Option<Vec<(char, Vec<f32>)>> {
 // ----- transforms -----
 
 /// The function that does nothing in the place of another.
-fn identity(like: &TransformOp) -> TransformOp {
+pub(crate) fn identity(like: &TransformOp) -> TransformOp {
     let zero = LengthPercentage::ZERO;
     match like {
         TransformOp::Matrix(_) => TransformOp::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
@@ -1023,7 +1156,7 @@ fn identity(like: &TransformOp) -> TransformOp {
 }
 
 /// Two functions of the same kind.
-fn step(by: Blend, a: &TransformOp, b: &TransformOp) -> Option<TransformOp> {
+pub(crate) fn step(by: Blend, a: &TransformOp, b: &TransformOp) -> Option<TransformOp> {
     use TransformOp::*;
     Some(match (a, b) {
         (Translate(x, y), Translate(u, v)) => Translate(by.length(x, u)?, by.length(y, v)?),
@@ -1089,16 +1222,16 @@ fn transforms(
 }
 
 /// What some functions do together: a matrix without a translation, and that.
-struct Whole {
-    matrix: [f32; 6],
-    x: LengthPercentage,
-    y: LengthPercentage,
+pub(crate) struct Whole {
+    pub matrix: [f32; 6],
+    pub x: LengthPercentage,
+    pub y: LengthPercentage,
 }
 
 impl Whole {
     /// `None` if a percentage of the width moves things up or down, or the
     /// other way round: there is no function for that.
-    fn of(list: &[TransformOp]) -> Option<Whole> {
+    pub fn of(list: &[TransformOp]) -> Option<Whole> {
         let mut m = [1.0f64, 0.0, 0.0, 1.0];
         let (mut px, mut py) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64));
         let mut turn = |n: [f64; 4]| {
@@ -1169,17 +1302,17 @@ impl Whole {
 }
 
 /// A matrix as a translation, a rotation, a skew along x and a scaling.
-struct Parts {
-    translate: (f64, f64),
+pub(crate) struct Parts {
+    pub translate: (f64, f64),
     /// In degrees.
-    rotate: f64,
-    skew: f64,
-    scale: (f64, f64),
+    pub rotate: f64,
+    pub skew: f64,
+    pub scale: (f64, f64),
 }
 
 impl Parts {
     /// `None` if it squeezes everything into a line.
-    fn of(m: &[f32; 6]) -> Option<Parts> {
+    pub fn of(m: &[f32; 6]) -> Option<Parts> {
         let [a, b, c, d, e, f] = m.map(f64::from);
         let det = a * d - b * c;
         if det.abs() < 1e-12 || !det.is_finite() {
@@ -1201,6 +1334,17 @@ impl Parts {
             own.skew = (a * c + b * d) / (own.scale.0 * own.scale.1);
         }
         Some(own)
+    }
+
+    /// Turns so that it is not the long way around to another one.
+    pub fn near(&mut self, to: &Parts) {
+        if (self.rotate - to.rotate).abs() > 180.0 {
+            self.rotate += if self.rotate < to.rotate {
+                360.0
+            } else {
+                -360.0
+            };
+        }
     }
 
     fn matrix(&self) -> [f32; 6] {
@@ -1226,10 +1370,7 @@ impl Parts {
         }
         let (num, one): (fn(f64, f64, f64) -> f64, f64) = match by.op {
             Op::Mix(t) => {
-                // Not the long way around.
-                if (a.rotate - b.rotate).abs() > 180.0 {
-                    a.rotate += if a.rotate < b.rotate { 360.0 } else { -360.0 };
-                }
+                a.near(&b);
                 (|a, b, t| a + (b - a) * t, t)
             }
             _ => (|a, b, _| a + b, 0.0),
