@@ -800,6 +800,9 @@ impl Engine<'_> {
 
     /// With `white-space: break-spaces` a line can end after every space.
     fn space_breaks(&self, text: &str, s: &mut Scratch) {
+        if !s.keeps {
+            return;
+        }
         let own = |k: &&Item| {
             k.is == Is::Text && self.st(k.id).text.white_space == WhiteSpace::BreakSpaces
         };
@@ -2426,18 +2429,18 @@ impl Engine<'_> {
 
     /// Adds the text `a..z` of an item, split at tabs.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn place_text(
         &self,
         s: &mut Scratch,
         base: u32,
         k: &Item,
         o: &Open,
-        a: u32,
+        mut a: u32,
         z: u32,
         pen: &mut f32,
     ) {
         let text = self.t.text.as_bytes();
-        let mut a = a;
         while a < z {
             let tab = |i: &u32| text.get((base + i) as usize) == Some(&b'\t');
             let stop = if s.tabs { (a..z).find(tab) } else { None };

@@ -677,6 +677,7 @@ pub fn compact(t: &mut Tree) {
     (t.lines, t.frags) = (lines, frags);
 }
 
+#[inline]
 fn own_reach(b: &BoxRec, st: &ComputedStyle, ink: bool) -> Reach {
     let mut r = Reach::NONE;
     if b.kind == Kind::Inline {

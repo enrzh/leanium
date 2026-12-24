@@ -8,7 +8,7 @@ use lean_style::{
     OpticalSizing, Overflow, TextStyle,
 };
 
-use crate::boxes::{BoxRec, Tree};
+use crate::boxes::{BoxRec, Tree, NONE};
 use crate::engine::finite;
 use crate::paint_box::color;
 
@@ -171,7 +171,15 @@ pub fn spread(st: &ComputedStyle) -> f32 {
 }
 
 /// The same for the text of a box, whose lines may be those of boxes around.
+#[inline]
 pub fn reach(t: &Tree, styles: &[Rc<ComputedStyle>], text: &BoxRec) -> f32 {
+    match text.deco() == NONE && styles[text.style as usize].text.fine.is_none() {
+        true => 0.0,
+        false => far_reach(t, styles, text),
+    }
+}
+
+fn far_reach(t: &Tree, styles: &[Rc<ComputedStyle>], text: &BoxRec) -> f32 {
     let mut far = spread(&styles[text.style as usize]);
     let mut next = text.deco();
     if next == crate::boxes::NONE {
