@@ -36,6 +36,7 @@ pub mod input;
 mod keep;
 mod lifecycle;
 pub mod offscreen;
+pub mod moving;
 pub mod page;
 pub mod pages;
 pub mod raster;

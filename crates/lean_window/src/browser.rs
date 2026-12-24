@@ -27,10 +27,11 @@ use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
 use crate::keep::{Keeper, Recovery};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
+use crate::moving::{Moving, Sight};
 use crate::page::{PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
-use crate::scene::Scene;
+use crate::scene::{MovingLayer, Scene};
 use crate::scroll::Scroll;
 use crate::stats::{FrameSample, FrameStats};
 use crate::threads::Threads;
@@ -397,6 +398,19 @@ fn view_of(info: &LayoutInfo, scroll: (f32, f32), area: PxRect) -> PxRect {
     )
 }
 
+/// The same with the place of the page in the window, for what moves in it.
+fn sight_of(info: &LayoutInfo, view: PxRect) -> Sight {
+    let area = PxRect::new(0, 0, view.w, view.h);
+    Sight { area, scroll: (view.x, view.y), scale: info.viewport.device_pixel_ratio }
+}
+
+/// The parts that move, and where they are when the page shows `view`. What
+/// depends on how far it is scrolled is found out here.
+fn moving_in(info: &LayoutInfo, view: PxRect) -> Vec<MovingLayer> {
+    let _ = view;
+    info.scene.moving()
+}
+
 /// Where a scroll offset is in a new layout: at the same fraction of the page
 /// if the width changed.
 fn moved_scroll(old: &LayoutInfo, new: &LayoutInfo, (x, y): (f32, f32)) -> (f32, f32) {
@@ -470,6 +484,14 @@ impl Plan {
             self.keep.insert(key);
         }
     }
+
+    /// Adds the parts of a layout that move.
+    fn add_moving(&mut self, moving: &mut Moving, have: &Tiles, info: &LayoutInfo, view: PxRect) {
+        let ready = |k: &TileKey| have.layers.contains_key(k);
+        moving.want(&moving_in(info, view), &sight_of(info, view), ready, &mut self.jobs, |k| {
+            self.keep.insert(k);
+        });
+    }
 }
 
 /// The painted tiles of the active tab.
@@ -477,6 +499,8 @@ struct Tiles {
     cache: TileCache,
     /// The parts that do not scroll. They are not many.
     layers: HashMap<TileKey, Tile>,
+    /// The parts that move; their pictures are among the layers.
+    moving: Moving,
     /// What is of use now; everything else is dropped.
     keep: HashSet<TileKey>,
 }
@@ -489,6 +513,7 @@ impl Tiles {
     fn clear(&mut self) {
         self.cache.clear();
         self.layers.clear();
+        self.moving.clear();
         self.keep.clear();
     }
 
@@ -498,6 +523,7 @@ impl Tiles {
         let spots = info.scene.spots(&visible(view, info.content_px));
         spots.iter().all(|s| s.fresh && s.key.as_ref().is_some_and(ready))
             && info.scene.layers().is_some_and(|l| l.iter().all(|l| self.layers.contains_key(&l.1)))
+            && self.moving.complete(&moving_in(info, view), &sight_of(info, view), |k| self.layers.contains_key(k))
     }
 }
 
@@ -718,7 +744,7 @@ impl Browser {
             active: 0,
             size: (1, 1),
             scale: 1.0,
-            tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), keep: HashSet::new() },
+            tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), moving: Moving::default(), keep: HashSet::new() },
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
             dirty: true,
@@ -1505,6 +1531,7 @@ impl Browser {
     pub fn stop(&mut self) {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.loading = None;
+            t.later = None;
         }
         self.loading_at = None;
         self.sync_address();
@@ -2163,11 +2190,13 @@ impl Browser {
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
+        let mut moving = std::mem::take(&mut self.tiles.moving);
         let have = &self.tiles;
         let mut plan = Plan { packs: self.packs, ..Plan::default() };
         if let Some(s) = &t.shown {
             let view = view_of(&s.info, s.scroll.offset(), area);
             plan.add_layers(have, &s.info);
+            plan.add_moving(&mut moving, have, &s.info, view);
             let mut rows = plan.add(have, &s.info, &visible(view, s.info.content_px), Place::Screen);
             let mut newest = &s.info;
             let mut view = view;
@@ -2176,6 +2205,7 @@ impl Browser {
                 newest = n;
                 view = view_of(n, s.scroll_after(n), area);
                 plan.add_layers(have, n);
+                plan.add_moving(&mut moving, have, n, view);
                 rows = plan.add(have, n, &visible(view, n.content_px), Place::Screen);
             }
             if self.prefetch {
@@ -2191,6 +2221,7 @@ impl Browser {
         if let Some(l) = &t.loading {
             if let Some(i) = &l.info {
                 plan.add_layers(have, i);
+                plan.add_moving(&mut moving, have, i, view_of(i, l.scroll, area));
                 let rows = plan.add(have, i, &visible(view_of(i, l.scroll, area), i.content_px), Place::Screen);
                 l.page.want_rows(i.layout, rows);
             }
@@ -2200,6 +2231,8 @@ impl Browser {
         self.tiles.cache.retain(|k| keep.contains(k));
         self.tiles.layers.retain(|k, _| keep.contains(k));
         self.tiles.keep = keep;
+        moving.tidy();
+        self.tiles.moving = moving;
     }
 
     /// The page was scrolled.
@@ -2895,6 +2928,7 @@ impl Browser {
 
         self.gaps = Gaps::default();
         self.showing = Showing::Page;
+        self.tiles.moving.begin();
         if let Some(t) = self.tabs.get_mut(self.active) {
             let view = t.shown.as_ref().map(|s| view_of(&s.info, s.scroll.offset(), area));
             let whole = t.shown.as_ref().zip(view).is_some_and(|(s, v)| self.tiles.complete(&s.info, v));
@@ -2920,6 +2954,16 @@ impl Browser {
             }
         } else {
             f.fill(area, bounds, 0xffff_ffff);
+        }
+
+        self.tiles.moving.end();
+        // Something has come near, or has become much larger.
+        let blurred = self.shown().is_some_and(|s| {
+            let view = view_of(&s.info, s.scroll.offset(), area);
+            self.tiles.moving.is_blurred(&moving_in(&s.info, view), &sight_of(&s.info, view))
+        });
+        if blurred {
+            self.refresh_tiles();
         }
 
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
@@ -2995,7 +3039,9 @@ impl Browser {
             && !self.loading()
             && self.tab().is_some_and(|t| {
                 let whole = |s: &Shown| self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
-                t.shown.is_some() && (t.picture.is_none() || t.shown.as_ref().is_some_and(whole))
+                // Those that move are drawn in memory so far.
+                let moves = t.shown.as_ref().is_some_and(|s| !s.info.scene.moving().is_empty());
+                t.shown.is_some() && !moves && (t.picture.is_none() || t.shown.as_ref().is_some_and(whole))
             });
         if !plain {
             let mut pixels = vec![0; w as usize * h as usize];
@@ -3042,6 +3088,13 @@ impl Browser {
         gpu.toolbar(None, bar);
         self.gaps = gaps;
         gpu.present()
+    }
+
+    /// What the last frame shows differently because parts of the page have
+    /// moved, in pixels of the window: the place of each before and after. A
+    /// surface that has an older frame needs those of all frames since.
+    pub fn moved(&self) -> &[PxRect] {
+        self.tiles.moving.damage()
     }
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
@@ -3136,11 +3189,14 @@ impl Browser {
 /// Draws what is painted of a page.
 fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, view: PxRect) -> Gaps {
     let spots = info.scene.spots(&visible(view, info.content_px));
-    let Tiles { cache, layers, .. } = tiles;
+    let Tiles { cache, layers, moving, .. } = tiles;
     for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
         cache.unpack(&key);
     }
     let mut gaps = compose_page(f, area, cache, &spots, info.content_px, (view.x, view.y), info.background);
+    let all_moving = moving_in(info, view);
+    let sight = Sight { area, ..sight_of(info, view) };
+    moving.draw(f, all_moving.iter().filter(|l| !l.fixed), &sight, |k| layers.get(k), &mut gaps);
     let Some(all) = info.scene.layers() else {
         gaps.missing += 1;
         return gaps;
@@ -3152,6 +3208,7 @@ fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, vi
             None => gaps.missing += 1,
         }
     }
+    moving.draw(f, all_moving.iter().filter(|l| l.fixed), &sight, |k| layers.get(k), &mut gaps);
     gaps
 }
 

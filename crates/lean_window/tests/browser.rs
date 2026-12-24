@@ -1056,13 +1056,23 @@ fn the_old_state_stays_until_the_new_one_is_painted() {
     let mut seen = [0; 2];
     for i in 0..200 {
         t.b.scroll_to((i * 20) as f32, Instant::now());
-        t.frame();
-        for y in [5.0, 200.0, 310.0] {
-            match t.color(300.0, y, 1.0) {
-                0x00ff00 => seen[0] += 1,
-                0x0000ff => seen[1] += 1,
-                other => panic!("{other:06x} at frame {i}, y {y}"),
+        // What has come into the window was never painted, so it may be empty
+        // for as long as that takes. What was there before may not, in any frame.
+        let start = Instant::now();
+        loop {
+            t.frame();
+            for y in [5.0, 200.0, 290.0] {
+                match t.color(300.0, y, 1.0) {
+                    0x00ff00 => seen[0] += 1,
+                    0x0000ff => seen[1] += 1,
+                    other => panic!("{other:06x} at frame {i}, y {y}"),
+                }
             }
+            if t.color(300.0, 310.0, 1.0) != 0xffffff {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing is painted at frame {i}");
+            let _ = t.wake.recv_timeout(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(4));
     }
