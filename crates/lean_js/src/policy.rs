@@ -148,24 +148,34 @@ pub(crate) fn meta_changed(scope: &mut v8::PinScope) {
     tell_types(scope);
 }
 
-/// Has the prelude check what becomes script, if the document asks for it.
+/// If the document asks for trusted types, has the prelude make `Function` take
+/// them. That is all it is told: it asks here what is required, so nothing is
+/// let through if script is stopped in the middle of it, or before.
 pub(crate) fn tell_types(scope: &mut v8::PinScope) {
-    let level = ffi::shared(scope).trusted.get();
-    let others = crate::frames::kin_with(scope, |s| level != TrustedTypes::Free || s.trusted.get() != TrustedTypes::Free);
-    if level != TrustedTypes::Free || !others.is_empty() {
-        tell_level(scope);
+    if ffi::shared(scope).trusted.get() == TrustedTypes::Free {
+        return;
     }
-    if level != TrustedTypes::Free {
-        // They can reach into this document, with functions of their own.
-        for other in others {
-            crate::frames::enter(scope, &other, |scope| tell_level(scope));
-        }
+    if !call_prelude(scope, Call::TrustedTypes, &[]).is_true() {
+        ffi::shared(scope).heap.unfinished.set(true);
     }
 }
 
-fn tell_level(scope: &mut v8::PinScope) {
-    let level = ffi::shared(scope).trusted.get();
-    call_prelude(scope, Call::TrustedTypes, &[Arg::Number(f64::from(level as u8))]);
+/// `typesLevel()`: 0 if this document does not ask for trusted types, 1 if it
+/// only wants to hear of text without, 2 if that is refused.
+pub(crate) fn types_level(scope: Scope, _args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    // Of a document that is gone, functions may be left, and what they make can
+    // get into one that is there.
+    let level = if shared.place.is_dead() {
+        crate::frames::strictest(scope)
+    } else {
+        shared.trusted.get()
+    };
+    rv.set_uint32(match level {
+        TrustedTypes::Free => 0,
+        TrustedTypes::Reported => 1,
+        TrustedTypes::Required => 2,
+    });
 }
 
 /// What the default policy makes of source text without a trusted type; `None`

@@ -747,7 +747,6 @@ pub(crate) enum Call {
     BodyHandler = 25,
     TrustedSink = 26,
     TrustedAttribute = 27,
-    Stopped = 28,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {

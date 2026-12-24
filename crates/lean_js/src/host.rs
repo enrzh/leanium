@@ -1430,6 +1430,15 @@ pub trait JsHost {
         self.push_history(url, replace, state);
     }
 
+    /// A new fragment came with something for the browser alone, after `:~:`,
+    /// such as `text=some%20words`. Called right before
+    /// [`push_fragment`](JsHost::push_fragment), whose URL is without it, and
+    /// not known to script. Whether to follow it is for the host to say. Script
+    /// may have asked for it, of this document or another.
+    fn fragment_directive(&mut self, directive: &str) {
+        let _ = directive;
+    }
+
     /// `history.length`. With `None`, the runtime counts for itself.
     fn history_length(&mut self) -> Option<u32> {
         None

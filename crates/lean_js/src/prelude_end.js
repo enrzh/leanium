@@ -252,17 +252,13 @@
         fullscreen();
         return internals.fullscreenChanged(name);
       }
-      if (call === 28) {
-        window.event = undefined;
-        for (const forget of whenStopped) forget();
-        return;
-      }
       if (call === 20) return internals.isValid(name);
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);
       if (call === 21) {
         the('trustedTypes');
-        return internals.requireTypes(name);
+        internals.guardFunctions();
+        return true;
       }
       if (call === 22) {
         // Source text that is about to be compiled; nothing if it may not.

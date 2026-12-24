@@ -848,7 +848,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource isHandler adoptSheets isOf nameIs registerProperty openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets isOf nameIs registerProperty openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -985,6 +985,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "hooks", set_hooks);
     add(s, natives, "provide", crate::html::provide);
     add(s, natives, "now", performance_now);
+    add(s, natives, "runs", crate::event_loop::runs);
     add(s, natives, "unixTime", unix_time);
     add(s, natives, "idleTime", idle_time);
     add(s, natives, "reportsPerformance", reports_performance);
@@ -995,6 +996,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "contentType", content_type);
     add(s, natives, "codeLike", policy::code_like);
     add(s, natives, "allowsTypes", policy::allows_types);
+    add(s, natives, "typesLevel", policy::types_level);
     add(s, natives, "typesViolated", policy::types_violated);
     add(s, natives, "setScriptText", set_script_text);
     add(s, natives, "isHandler", is_handler);

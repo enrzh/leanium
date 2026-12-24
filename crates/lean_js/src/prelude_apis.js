@@ -19,14 +19,16 @@
     const queues = levels.flatMap(() => [new Set(), new Set()]);
     const queueOf = (task) => queues[(task.level ?? priorities.get(task.signal) ?? 1) * 2 + (task.isNew ? 1 : 0)];
     let current = null;
-    whenStopped.push(() => { current = null; });
+    let since = 0;
+    const running = () => (since === run() ? current : null);
     const next = () => {
       for (const queue of queues) {
         for (const task of queue) {
           queue.delete(task);
           task.leave?.();
-          const before = current;
+          const before = running();
           current = task;
+          since = run();
           try {
             task.resolve(task.f?.());
           } catch (e) {
@@ -88,7 +90,7 @@
       dispatch(signal, new TaskPriorityChangeEvent('prioritychange', { previousPriority: levels[old] }), true);
     };
     class TaskController extends AbortController {
-      #changing = false;
+      #changing = 0;
       constructor(init) {
         super();
         const level = levelOf(init?.priority ?? 'user-visible');
@@ -96,12 +98,12 @@
       }
       setPriority(priority) {
         const level = levelOf(priority);
-        if (this.#changing) throw new DOMException('the priority is being changed', 'NotAllowedError');
-        this.#changing = true;
+        if (this.#changing === run()) throw new DOMException('the priority is being changed', 'NotAllowedError');
+        this.#changing = run();
         try {
           change(this.signal, level);
         } finally {
-          this.#changing = false;
+          this.#changing = 0;
         }
       }
     }
@@ -120,7 +122,7 @@
       }
       yield() {
         return new Promise((resolve, reject) => {
-          add({ resolve, reject, signal: current?.signal, level: current?.level, isNew: false }, 0);
+          add({ resolve, reject, signal: running()?.signal, level: running()?.level, isNew: false }, 0);
         });
       }
     }
@@ -497,9 +499,6 @@
 
     // ----- `require-trusted-types-for 'script'` -----
 
-    // 0 if the document does not have it, 1 if it is only reported, 2 if it is
-    // enforced.
-    let level = 0;
     const rules = { TrustedHTML: 'createHTML', TrustedScript: 'createScript', TrustedScriptURL: 'createScriptURL' };
     // The text of a value of this kind; of others, what the default policy
     // makes of it.
@@ -513,15 +512,14 @@
       if (known !== undefined) return known;
       value = `${value}`;
       const other = kinOf(it);
-      return other === undefined ? admitted(kind, value, sink) : other.admitted === undefined ? value : other.admitted(kind, value, sink);
+      return (other ?? internals).admitted(kind, value, sink);
     };
-    const admitted = internals.admitted = (kind, value, sink) => {
-      if (level === 0) return value;
+    internals.judged = (kind, value, sink) => {
       const rule = defaultPolicy === null ? undefined : ruleOf(defaultPolicy, rules[kind]);
       const text = rule === undefined ? null : apply(rule, undefined, [value, kind, sink]) ?? null;
       if (text !== null) return `${text}`;
       rare(8).typesViolated(sink, value);
-      if (level === 2) throw new TypeError(`this document requires ${kind} for '${sink}'`);
+      if (rare(8).typesLevel() !== 1) throw new TypeError(`this document requires ${kind} for '${sink}'`);
       return value;
     };
     const { construct } = Reflect;
@@ -568,19 +566,20 @@
       }
       return trusted ? text : compliant('TrustedHTML', text, sink, it);
     };
-    internals.requireTypes = (now) => {
-      const before = level;
-      level = now;
-      internals.typed = compliant;
-      if (before === 0 && now > 0) guardFunctions();
-    };
     // `Function` of nothing but trusted types makes trusted code, which V8 does
     // not tell: it only shows the whole text.
     const makers = [];
+    let guarded = false;
+    // It may have been stopped half-way, and goes on from there. Until it is
+    // through, code made of trusted types is refused like any other.
     const guardFunctions = () => {
-      if (makers.length > 0) return;
+      if (guarded) return;
       const kinds = [[Function, 'function'], [async function () {}, 'async function'], [function* () {}, 'function*'], [async function* () {}, 'async function*']];
       for (let k = 0; k < 4; k++) {
+        if (makers[k] !== undefined) {
+          defineProperty(makers[k].prototype, 'constructor', { value: makers[k] });
+          continue;
+        }
         const real = k === 0 ? Function : getPrototypeOf(kinds[k][0]).constructor;
         const word = kinds[k][1];
         const { name, prototype } = real;
@@ -601,10 +600,15 @@
         defineProperty(made, 'prototype', { value: prototype, writable: false });
         defineProperty(made, 'length', { value: 1, configurable: true });
         if (k > 0) setPrototypeOf(made, makers[0]);
-        defineProperty(prototype, 'constructor', { value: made });
         makers[k] = made;
+        defineProperty(prototype, 'constructor', { value: made });
       }
       expose('Function', makers[0]);
+      guarded = true;
+    };
+    internals.guardFunctions = () => {
+      // The page may have made one of these properties so that it stays.
+      try { guardFunctions(); } catch { guarded = true; }
     };
     return { ...kinds, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes: new TrustedTypePolicyFactory(only) };
   });

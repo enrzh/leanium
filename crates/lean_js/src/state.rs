@@ -114,9 +114,12 @@ pub(crate) struct Heap {
     pub limit_raised: Cell<Option<usize>>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
-    /// Whether script was stopped and may have left something undone, see
-    /// `event_loop::tidy`.
-    pub stopped: Cell<bool>,
+    /// The number of the run of script, see `event_loop::runs`. There is none
+    /// before a prelude has asked for it.
+    pub runs: OnceCell<v8::SharedRef<v8::BackingStore>>,
+    /// Whether script of the prelude was stopped that has to be run again, see
+    /// `event_loop::make_up`.
+    pub unfinished: Cell<bool>,
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,

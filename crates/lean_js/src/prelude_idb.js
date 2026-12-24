@@ -437,6 +437,9 @@
       #db; #mode; #names; #durability; #id; #error = null;
       // 'active', 'inactive', 'committing' or 'finished'.
       #state = 'active';
+      // The run in which a value for it is cloned: the getters of that must not
+      // make requests.
+      #cloning = 0;
       #started = false;
       // Whether a job is on its way that takes the next of the queue.
       #busy = false;
@@ -456,6 +459,7 @@
       get objectStoreNames() {
         return this.#mode === 'versionchange' && this.#state !== 'finished' ? this.#db.objectStoreNames : stringList([...this.#names]);
       }
+      #takes() { return this.#state === 'active' && this.#cloning !== run(); }
       get mode() { return this.#mode; }
       get durability() { return this.#durability; }
       get db() { return this.#db; }
@@ -477,7 +481,7 @@
         return store;
       }
       commit() {
-        if (this.#state !== 'active') fail('InvalidStateError', 'the transaction takes no more requests');
+        if (!this.#takes()) fail('InvalidStateError', 'the transaction takes no more requests');
         this.#state = 'committing';
         this.#next();
       }
@@ -578,16 +582,15 @@
             tx.#next();
           },
           check(tx, writes) {
-            if (tx.#state !== 'active') fail('TransactionInactiveError', 'the transaction takes no requests now');
+            if (!tx.#takes()) fail('TransactionInactiveError', 'the transaction takes no requests now');
             if (writes && tx.#mode === 'readonly') fail('ReadOnlyError', 'the transaction is only for reading');
           },
-          // While a value is cloned, its getters must not make requests.
           freeze(tx, value) {
-            tx.#state = 'inactive';
+            tx.#cloning = run();
             try {
               return freeze(value);
             } finally {
-              if (tx.#state === 'inactive') tx.#state = 'active';
+              tx.#cloning = 0;
             }
           },
           isOver: (tx) => tx.#state === 'finished',

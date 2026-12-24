@@ -153,6 +153,8 @@
     #target = null; #current = null; #phase = 0; #path = null;
     #prevented = false; #stop = false; #stopNow = false; #passive = false;
     #trusted = false; #time = native.now();
+    // The run in which it is dispatched, or 0.
+    #run = 0;
     constructor(type, init = undefined) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       this.#type = `${type}`;
@@ -164,8 +166,13 @@
     get type() { return this.#type; }
     get target() { return this.#target; }
     get srcElement() { return this.#target; }
-    get currentTarget() { return this.#current; }
-    get eventPhase() { return this.#phase; }
+    // Whether it is being dispatched.
+    #busy() {
+      if (this.#run !== 0 && this.#run !== run()) internals.end(this);
+      return this.#run !== 0;
+    }
+    get currentTarget() { return this.#busy() ? this.#current : null; }
+    get eventPhase() { return this.#busy() ? this.#phase : 0; }
     get bubbles() { return this.#bubbles; }
     get cancelable() { return this.#cancelable; }
     get composed() { return this.#composed; }
@@ -174,14 +181,17 @@
     get timeStamp() { return this.#time; }
     get returnValue() { return !this.#prevented; }
     set returnValue(v) { if (!v) this.preventDefault(); }
-    get cancelBubble() { return this.#stop; }
+    get cancelBubble() {
+      this.#busy();
+      return this.#stop;
+    }
     set cancelBubble(v) { if (v) this.#stop = true; }
     preventDefault() { if (this.#cancelable && !this.#passive) this.#prevented = true; }
     stopPropagation() { this.#stop = true; }
     stopImmediatePropagation() { this.#stop = this.#stopNow = true; }
     composedPath() {
       const path = this.#path;
-      if (path === null) return [];
+      if (!this.#busy()) return [];
       // Around shadow trees, more is known than the nodes with listeners.
       const plain = Array.isArray(path);
       const nodes = plain ? path : path.nodes;
@@ -193,7 +203,7 @@
     }
     initEvent(type, bubbles = false, cancelable = false) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-      if (this.#phase) return;
+      if (this.#busy()) return;
       if (blankEvents !== null) blankEvents.delete(this);
       this.#type = `${type}`;
       this.#bubbles = !!bubbles;
@@ -202,15 +212,23 @@
     }
     static {
       internals = {
+        // What this document makes of a text that has no trusted type.
+        admitted(kind, text, sink) {
+          if (!needsTypes()) return text;
+          the('trustedTypes');
+          return internals.judged(kind, text, sink);
+        },
         uninitialized(event, ask) {
           if (ask) return blankEvents !== null && blankEvents.has(event);
           (blankEvents ??= new WeakSet()).add(event);
         },
         is: (e) => typeof e === 'object' && e !== null && #type in e,
-        busy: (e) => e.#phase !== 0,
+        busy: (e) => e.#busy(),
         field: (e, name) => e.#init?.[name],
         setFields(e, fields) { e.#init = fields; },
         begin(e, target, path, trusted) {
+          e.#busy();
+          e.#run = run();
           e.#target = target;
           e.#path = path;
           e.#trusted = trusted;
@@ -228,7 +246,7 @@
         stoppedNow: (e) => e.#stopNow,
         end(e) {
           e.#current = e.#path = null;
-          e.#phase = 0;
+          e.#phase = e.#run = 0;
           e.#stop = e.#stopNow = false;
           return !e.#prevented;
         },
@@ -544,8 +562,44 @@
     else delete lists[type];
   };
 
-  // What to forget when script was stopped, as no `finally` runs then.
-  const whenStopped = [];
+  // An interrupt or a full heap ends all script at once, without any `finally`.
+  // So what says that something is at work says in which run: the marks of one
+  // are over with it. This is the number of the present one, never 0. The
+  // browser counts, as script that did so could be stopped once more.
+  let runs = null;
+  const run = () => (runs ??= native.runs())[0];
+  // A list or set of what is at work.
+  const atWork = (make) => {
+    let since = 0;
+    let held;
+    return () => {
+      if (since !== run()) {
+        held = make();
+        since = run();
+      }
+      return held;
+    };
+  };
+
+  // Whether this document wants trusted types where text becomes script. Only
+  // the browser knows. Here is no copy of it, as script can be stopped between
+  // any two steps, and what is out of date would let text through.
+  const needsTypes = () => rare(8).typesLevel() !== 0;
+  // The text to use of a value, or the value if nobody minds.
+  const typed = (kind, value, sink) => {
+    if (!needsTypes()) return value;
+    the('trustedTypes');
+    return internals.compliant(kind, value, sink);
+  };
+
+  // The event that is being dispatched, as `window.event` has it.
+  let present;
+  let presentSince = 0;
+  const presentEvent = () => (presentSince !== 0 && presentSince === run() ? present : undefined);
+  const setPresent = (event) => {
+    present = event;
+    presentSince = event === undefined ? 0 : run();
+  };
 
   // A function of the page that is called later, in the name of the document
   // that has asked for it if that is not evident: see `asker`. What is asked
@@ -590,8 +644,8 @@
       }
     }
     I.begin(event, target, path, trusted);
-    const outer = window.event;
-    window.event = event;
+    const outer = presentEvent();
+    setPresent(event);
     for (let i = path.length - 1; i > 0 && !I.stopped(event); i--) {
       I.at(event, path[i], 1);
       invoke(event, path[i], type, true, I, on);
@@ -605,7 +659,7 @@
       }
       invoke(event, path[i], type, false, I, on);
     }
-    window.event = outer;
+    setPresent(outer);
     return I.end(event);
   };
 
@@ -627,8 +681,8 @@
       last++;
     }
     I.begin(event, target, { nodes, origin: target, related }, trusted);
-    const outer = window.event;
-    window.event = event;
+    const outer = presentEvent();
+    setPresent(event);
     for (const capture of [true, false]) {
       for (let n = 0; n <= last && !I.stopped(event); n++) {
         const i = capture ? last - n : n;
@@ -638,7 +692,7 @@
         invoke(event, nodes[i], type, capture, I, null);
       }
     }
-    window.event = outer;
+    setPresent(outer);
     I.seen(event, clear ? null : targets[last], clear ? null : relateds[last]);
     return I.end(event);
   };
@@ -977,9 +1031,22 @@
     splitUrl();
     return true;
   };
+  // Where in a URL what is for the browser alone begins, or -1: after `:~:` in
+  // the fragment. Script does not get to see it, be it from the page or not.
+  const directiveAt = (url) => {
+    const at = apply(indexOf, url, ['#']);
+    return at < 0 ? -1 : apply(indexOf, url, [':~:', at]);
+  };
+  const withoutDirective = (url) => {
+    const at = directiveAt(url);
+    return at < 0 ? url : apply(cut, url, [0, at]);
+  };
   // Goes to another fragment of this document, for a script or the user.
   // Returns whether it did.
   const goToFragment = (url, replace, options = undefined) => {
+    const at = directiveAt(url);
+    const directive = at < 0 ? undefined : apply(cut, url, [at + 3]);
+    url = withoutDirective(url);
     replace = replace || url === href;
     const type = replace ? 'replace' : 'push';
     const asked = internals.navigation;
@@ -987,7 +1054,7 @@
     const old = href;
     const from = steps.list[steps.at];
     if (!moveTo(url)) return false;
-    enter(url, replace, null, asked?.state(), true);
+    enter(url, replace, null, asked?.state(), true, directive);
     asked?.entered(type, from);
     dispatch(window, new (the('PopStateEvent'))('popstate', { state: null }), true);
     if (old !== url) native.task(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true));
@@ -998,7 +1065,7 @@
   // which may belong to another document.
   const navigate = (to, kind = 0) => {
     const url = native.resolveFor(`${to}`);
-    const here = url !== null && url !== href && apply(includes, url, ['#']) && beforeHash(url) === beforeHash(href);
+    const here = url !== null && (url !== href || directiveAt(url) >= 0) && apply(includes, url, ['#']) && beforeHash(url) === beforeHash(href);
     const code = url !== null && begins(url, 'javascript:');
     if (here || code) rare(8).maySteer();
     if (code) return rare(5).runUrl(url);
@@ -1008,7 +1075,7 @@
     if (here) return void goToFragment(url, kind === 1);
     const asked = internals.navigation;
     if (asked !== undefined && url !== null
-      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: false, hash: false })) return;
+      && !asked.ask(kind === 1 ? 'replace' : 'push', withoutDirective(url), { same: false, hash: false })) return;
     if (url === null || !native.navigate(ownFrame, url, kind)) {
       native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
     }
@@ -1065,7 +1132,7 @@
   forgetSteps();
   // There is another entry with what `history.state` is now, or instead of this
   // one.
-  const enter = (url, replace, state, own, fragment = false) => {
+  const enter = (url, replace, state, own, fragment = false, directive = undefined) => {
     const { list } = steps;
     const entry = { n: ++steps.last, url, state: own };
     if (replace) {
@@ -1079,7 +1146,7 @@
     }
     list[steps.at] = entry;
     historyState = state;
-    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain, fragment);
+    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain, fragment, directive);
   };
   // The host went to another entry of this document.
   const restored = (packed, url) => {
@@ -1117,7 +1184,8 @@
       #change(state, url, replace) {
         const { clone } = work();
         const copy = clone(state, []).data;
-        const to = url === undefined || url === null ? href : native.resolve(`${url}`);
+        const given = url === undefined || url === null ? href : native.resolve(`${url}`);
+        const to = given === null ? null : withoutDirective(given);
         const type = replace ? 'replace' : 'push';
         const asked = internals.navigation;
         const old = href;

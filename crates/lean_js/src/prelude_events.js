@@ -144,8 +144,7 @@
       if (kind === MODAL || (open && element.localName === 'dialog' && element.open)) throw new DOMException('the element is an open dialog', 'InvalidStateError');
       return true;
     };
-    const hiding = new Set();
-    whenStopped.push(() => hiding.clear());
+    const hiding = atWork(() => new Set());
     const hidePopover = (element, focus, events = true) => {
       if (kindOf(element) <= MODAL) return;
       // Those that it has opened go first.
@@ -153,12 +152,12 @@
       const at = list.indexOf(element);
       if (at >= 0) hideAbove(at, focus, events);
       // Not again from its own event, or they would go on for ever.
-      if (events && !hiding.has(element)) {
-        hiding.add(element);
+      if (events && !hiding().has(element)) {
+        hiding().add(element);
         try {
           beforeToggle(element, false);
         } finally {
-          hiding.delete(element);
+          hiding().delete(element);
         }
         if (kindOf(element) <= MODAL) return;
       }

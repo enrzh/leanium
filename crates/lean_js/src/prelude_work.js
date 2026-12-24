@@ -360,7 +360,7 @@
         #id = 0; #pipe = null;
         constructor(url, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-          if (internals.typed) url = internals.typed('TrustedScriptURL', url, 'Worker constructor');
+          url = typed('TrustedScriptURL', url, 'Worker constructor');
           const to = native.resolve(`${url}`);
           if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           const type = `${options?.type ?? 'classic'}`;
@@ -417,7 +417,7 @@
         #port = new MessageChannel().port1;
         constructor(url) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-          if (internals.typed) url = internals.typed('TrustedScriptURL', url, 'SharedWorker constructor');
+          url = typed('TrustedScriptURL', url, 'SharedWorker constructor');
           if (native.resolve(`${url}`) === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           super();
           native.log(3, `SharedWorker is not supported yet: ${url}`);
@@ -546,7 +546,7 @@
         importScripts(...urls) {
           if (rare(6).isModule()) throw new TypeError('a module worker has no importScripts()');
           for (let i = 0; i < urls.length; i++) {
-            const url = internals.typed ? internals.typed('TrustedScriptURL', urls[i], 'WorkerGlobalScope importScripts') : `${urls[i]}`;
+            const url = `${typed('TrustedScriptURL', urls[i], 'WorkerGlobalScope importScripts')}`;
             urls[i] = native.resolve(url);
             if (urls[i] === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           }
@@ -823,25 +823,28 @@
         return new Observable((subscriber) => {
           const queue = [];
           let i = 0;
-          let busy = false;
+          // The run in which the next one is asked for, or -1 while it lasts.
+          let busy = 0;
           let done = false;
+          const isBusy = () => busy === -1 || busy === run();
           const work = (v) => {
-            busy = true;
+            busy = run();
             const inner = attempt(subscriber, () => Observable.from(mapper(v, i++)));
             inner?.[0].#run({
               ...pass(subscriber, (x) => subscriber.next(x)),
               complete() {
                 if (queue.length > 0) return work(queue.shift());
-                busy = false;
+                busy = 0;
                 if (done) subscriber.complete();
               },
             }, subscriber.signal);
+            if (busy !== 0) busy = -1;
           };
           this.#run({
-            ...pass(subscriber, (v) => { if (busy) queue.push(v); else work(v); }),
+            ...pass(subscriber, (v) => { if (isBusy()) queue.push(v); else work(v); }),
             complete() {
               done = true;
-              if (!busy) subscriber.complete();
+              if (!isBusy()) subscriber.complete();
             },
           }, subscriber.signal);
         });

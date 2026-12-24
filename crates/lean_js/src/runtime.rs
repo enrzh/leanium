@@ -364,7 +364,7 @@ impl JsRuntime {
             frames::forget_askers(scope);
             let before = frames::answer_for(scope, answers);
             crate::animations::begin_task(scope);
-            event_loop::tidy(scope);
+            event_loop::make_up(scope);
             let result = f(scope);
             frames::answer_for(scope, before);
             frames::each(scope, crate::canvas::finish);
@@ -1093,8 +1093,14 @@ impl JsRuntime {
     /// `push_history`). If `url` is that of the document, the entry is replaced.
     pub fn go_to_fragment(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
         if self.is_bare() {
+            let at = url.find('#').and_then(|at| Some(at + url[at..].find(":~:")?));
+            let (url, directive) = at.map_or((url, None), |at| (&url[..at], Some(&url[at + 3..])));
             self.restore_history(url, None);
-            self.shared.host.borrow_mut().push_fragment(url, replace, &[]);
+            let mut host = self.shared.host.borrow_mut();
+            if let Some(directive) = directive {
+                host.fragment_directive(directive);
+            }
+            host.push_fragment(url, replace, &[]);
             return true;
         }
         let args = [

@@ -1,7 +1,12 @@
 
   // ===== prelude_dom.js: elements, styles, observers, custom elements =====
 
-  expose('event', undefined);
+  defineProperty(window, 'event', {
+    get: presentEvent,
+    set(value) { defineProperty(window, 'event', { value, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
+  });
   const later = (f) => { setTimeout(f, 0); };
   const illegal = (name, parent) => {
     const cls = parent ? { [name]: class extends parent { constructor(key = undefined) { guard(key); super(); } } }[name]
@@ -2119,8 +2124,7 @@
     keyword(proto, 'writingSuggestions', 'true false =true', 'true', 'true');
   }
   // Elements whose `click` runs. A listener that calls it again has no effect.
-  const clicking = new Set();
-  whenStopped.push(() => { clicking.clear(); constructing.length = 0; });
+  const clicking = atWork(() => new Set());
   const clickOn = function () {
     const type = this.localName === 'input' ? this.type : '';
     const old = this.checked;
@@ -2161,7 +2165,7 @@
     },
     get innerText() { return this.textContent; },
     set innerText(text) {
-      if (internals.typed !== undefined && apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
+      if (apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
       this.textContent = '';
       `${text}`.split(/\r\n|\r|\n/).forEach((line, i) => {
         if (i) this.appendChild(document.createElement('br'));
@@ -2176,12 +2180,12 @@
     get offsetLeft() { return native.offset(this, false); },
     get offsetParent() { return native.offsetParent(this); },
     click() {
-      if (this.disabled || clicking.has(this)) return;
-      clicking.add(this);
+      if (this.disabled || clicking().has(this)) return;
+      clicking().add(this);
       try {
         apply(clickOn, this, []);
       } finally {
-        clicking.delete(this);
+        clicking().delete(this);
       }
     },
     attachInternals() {
@@ -2686,7 +2690,7 @@
   const definitions = new Map();
   const byConstructor = new Map();
   const upgraded = new WeakMap(); // element -> definition, or null if it failed
-  const constructing = []; // { definition, element } of elements being upgraded; no element once its class has it
+  const constructing = atWork(() => []); // { definition, element } of elements being upgraded; no element once its class has it
   const defined = new Map(); // whenDefined promises
   const nativeCreate = Document.prototype.createElement;
   // `on`: whether there are definitions that extend an element of HTML.
@@ -2719,14 +2723,14 @@
   const upgrade = (element, definition) => {
     upgraded.set(element, null);
     setPrototypeOf(element, definition.prototype);
-    constructing.push({ definition, element });
+    constructing().push({ definition, element });
     try {
       if (new definition.constructor() !== element) throw new TypeError('the constructor returned another element');
     } catch (e) {
       native.report(e);
       return;
     } finally {
-      constructing.pop();
+      constructing().pop();
     }
     upgraded.set(element, definition);
     for (const name of element.getAttributeNames()) {
@@ -2812,8 +2816,9 @@
     const extending = definition.localName !== definition.name;
     // Of elements without an interface of their own, it is HTMLElement.
     if ((definition.base ?? HTMLElement.prototype) !== (data ?? HTMLElement.prototype)) throw new TypeError('Illegal constructor');
-    for (let i = constructing.length - 1; i >= 0; i--) {
-      const waiting = constructing[i];
+    const all = constructing();
+    for (let i = all.length - 1; i >= 0; i--) {
+      const waiting = all[i];
       if (waiting.definition !== definition) continue;
       const { element } = waiting;
       if (element === null) throw new TypeError('the element is constructed already');
@@ -2990,14 +2995,14 @@
     const asker = (filter) => {
       if (filter == null) return undefined;
       if (typeof filter !== 'function' && typeof filter !== 'object') throw new TypeError('the filter is not an object');
-      let active = false;
+      let active = 0;
       return forLater((node) => {
-        if (active) throw new DOMException('the filter is running', 'InvalidStateError');
-        active = true;
+        if (active === run()) throw new DOMException('the filter is running', 'InvalidStateError');
+        active = run();
         try {
           return Number(typeof filter === 'function' ? filter(node) : filter.acceptNode(node)) & 65535;
         } finally {
-          active = false;
+          active = 0;
         }
       }, filter);
     };
@@ -3389,8 +3394,7 @@
     const implementation = new DOMImplementation(only, document);
     class DOMParser {
       parseFromString(text, type) {
-        if (internals.typed !== undefined) text = internals.typed('TrustedHTML', text, 'DOMParser parseFromString');
-        return inertDocument(text, `${type}`);
+        return inertDocument(typed('TrustedHTML', text, 'DOMParser parseFromString'), `${type}`);
       }
     }
     tag(DOMParser);
@@ -3511,7 +3515,7 @@
     const other = elsewhere(doc);
     if (other !== undefined) return other.writeParts(doc, parts, end);
     let text = '';
-    if (internals.typed !== undefined) text = internals.typedParts(parts, end === '' ? 'Document write' : 'Document writeln', doc);
+    if (needsTypes()) text = internals.typedParts(parts, end === '' ? 'Document write' : 'Document writeln', doc);
     else for (let i = 0; i < parts.length; i++) text += `${parts[i]}`;
     text += end;
     canWrite(doc);

@@ -84,6 +84,9 @@ impl JsHost for History {
         self.0.borrow_mut().places.push(format!("{} {replace}", &url[17..]));
         self.push_history(url, replace, state);
     }
+    fn fragment_directive(&mut self, directive: &str) {
+        self.0.borrow_mut().places.push(format!(":~:{directive}"));
+    }
     fn history_go(&mut self, delta: i32) -> bool {
         self.0.borrow_mut().delta = delta;
         true
@@ -170,6 +173,43 @@ fn places_in_a_document() {
     assert!(!js.go_to_fragment("https://a.example/x#t", false, None));
     check(&mut js, &[("out.join() + location.hash", "#v")]);
     assert_eq!(heard.borrow().places.len(), 4);
+}
+
+/// What a fragment tells the browser alone is not for script.
+#[test]
+fn directives_in_fragments() {
+    const PAGE: &str = "https://a.example/x?:~:q";
+    for bare in [false, true] {
+        let heard = Rc::new(RefCell::new(Heard::default()));
+        let host = Box::new(History(heard.clone()));
+        let mut js = JsRuntime::new(JsConfig::default(), host, lean_dom::parse_html(b"<p>", None), PAGE).unwrap();
+        if !bare {
+            js.eval("all = []; see = (u) => all.push(String(u).split('x?:~:q').pop()); navigation.onnavigate = (e) => see(e.destination.url); onhashchange = (e) => { see(e.oldURL); see(e.newURL) }; navigation.oncurrententrychange = () => see(navigation.currentEntry.url); onpopstate = () => { see(location); see(location.hash); see(document.URL); see(document.documentURI); see(document.baseURI) }; 0", "a").unwrap();
+            for (way, places) in [
+                ("location.hash = '#:~:text=se%20cret'", ":~:text=se%20cret; /x?:~:q# false"),
+                ("location.hash = '#:~:text=secret'", ":~:text=secret; /x?:~:q# true"),
+                ("location = '#a:~:text=secret'", ":~:text=secret; /x?:~:q#a false"),
+                ("location.replace('#b:~:')", ":~:; /x?:~:q#b true"),
+                ("location.hash = '#c'", "/x?:~:q#c false"),
+                ("history.pushState(null, '', '#d:~:secret')", ""),
+                ("navigation.navigate('#e:~:secret')", ":~:secret; /x?:~:q#e false"),
+            ] {
+                js.eval(way, "a").unwrap();
+                js.run_until_idle(Duration::from_secs(5));
+                assert_eq!(std::mem::take(&mut heard.borrow_mut().places).join("; "), places, "{way}");
+            }
+        }
+        assert!(js.go_to_fragment(&format!("{PAGE}#z:~:text=secret"), false, None));
+        assert_eq!(heard.borrow().places.join("; "), ":~:text=secret; /x?:~:q#z false");
+        assert!(heard.borrow().pushed.iter().all(|p| !p.0.contains('#') || !p.0.split_once('#').unwrap().1.contains(":~:")));
+        js.eval("location.href = '/other#:~:text=there'", "a").unwrap();
+        assert_eq!(heard.borrow().went, ["https://a.example/other#:~:text=there"]);
+        if !bare {
+            js.run_until_idle(Duration::from_secs(5));
+            let said = run(&mut js, "for (const e of navigation.entries()) see(e.url); all.join(' ')");
+            assert!(!said.contains(":~:") && !said.contains("secret") && !said.contains("there") && said.contains("#e"), "{said}");
+        }
+    }
 }
 
 #[test]
