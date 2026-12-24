@@ -771,6 +771,11 @@ impl<'a> Resolver<'a, '_, '_> {
             CustomValue::Initial => return initial(self),
             CustomValue::Text(t) | CustomValue::Own(t) => t,
         };
+        let replaces = has_substitution(text);
+        if !replaces && self.registry.typed(name).is_none() {
+            // Most are like this. It leads nowhere and is done at once.
+            return self.finish(name, Some(text.clone()));
+        }
         // Every member of a cycle is invalid, fallbacks or not. One reached
         // on a second way belongs to it as well.
         let back = match self.done.get(name) {
@@ -801,7 +806,7 @@ impl<'a> Resolver<'a, '_, '_> {
         });
         // Where a keyword is what is left after replacing, it counts.
         let mut wide = None;
-        let result: Option<Rc<str>> = match has_substitution(text) {
+        let result: Option<Rc<str>> = match replaces {
             true => {
                 let new = match value.1 {
                     CustomValue::Own(_) => self.replace_own(&value.0, text),
