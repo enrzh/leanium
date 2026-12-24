@@ -90,13 +90,22 @@ impl Static {
 /// Moves a box of the size `size` at `at`, which does not fit into the room
 /// `lo..hi` between its insets, as far into that and the containing block of
 /// the size `all` together as it gets. If it does not fit there either, it
-/// begins where that begins, `back` at the other end.
-fn keep_within(at: f32, size: f32, (lo, hi): (f32, f32), all: f32, back: bool) -> f32 {
+/// begins where that begins, `back` at the other end. That has no end if it
+/// `scrolls`.
+fn keep_within(
+    at: f32,
+    size: f32,
+    (lo, hi): (f32, f32),
+    (all, scrolls): (f32, bool),
+    back: bool,
+) -> f32 {
     if size <= hi - lo {
         return at;
     }
     let (lo, hi) = (lo.min(0.0), hi.max(all));
     match back {
+        false if scrolls => at.max(lo),
+        true if scrolls => at.min(hi - size),
         false => at.min(hi - size).max(lo),
         true => at.max(lo).min(hi - size),
     }
@@ -117,6 +126,8 @@ impl Engine<'_> {
             return None;
         }
         let a = match own {
+            // `justify-items` means nothing to an inline box.
+            Align::Auto if b.has(NO_START) => return None,
             Align::Auto => self.st(b.parent).rare.justify_items,
             a => a,
         };
@@ -463,6 +474,11 @@ impl Engine<'_> {
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
         let h = self.layout_root(id, w, fixed, cb, true).h;
         let g = st.margin();
+        let holder = match between_x.is_some() || between_y.is_some() {
+            true => self.holder(id),
+            false => NONE,
+        };
+        let scrolls = holder != NONE && crate::finish::scrolls(self.st(holder));
         let x = match (l, r) {
             (Some(l), Some(r)) => {
                 let size = w + m[1] + m[3];
@@ -477,7 +493,7 @@ impl Engine<'_> {
                 let at = match between_x {
                     Some(_) if !jself.is_unsafe() => {
                         let room = (l, area.w - r);
-                        keep_within(l + moved, size, room, area.w, area.rtl)
+                        keep_within(l + moved, size, room, (area.w, scrolls), area.rtl)
                     }
                     _ => l + moved,
                 };
@@ -501,7 +517,7 @@ impl Engine<'_> {
                 };
                 let at = match between_y {
                     Some(_) if !aself.is_unsafe() => {
-                        keep_within(t + moved, size, (t, area.h - q), area.h, false)
+                        keep_within(t + moved, size, (t, area.h - q), (area.h, scrolls), false)
                     }
                     _ => t + moved,
                 };

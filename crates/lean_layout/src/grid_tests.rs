@@ -123,6 +123,26 @@ fn safe_alignment_keeps_the_start_in_reach() {
     assert_eq!(at("", &format!("{between}end")).0, 0.0);
     assert_eq!(at("", &format!("{between}safe end")).0, 0.0);
     assert_eq!(at("", &format!("{between}safe end;width:60px")).0, 40.0);
+    // There is no end to run out of where it can be scrolled to.
+    let inside = "position:absolute;inset:0 0 0 20px;justify-self:";
+    assert_eq!(at("", &format!("{inside}start")).0, 0.0);
+    assert_eq!(at("overflow:auto", &format!("{inside}start")).0, 20.0);
+    assert_eq!(at("overflow:auto", &format!("{inside}end")).0, 0.0);
+}
+
+#[test]
+fn blocks_in_inline_boxes_ignore_justify_items() {
+    let at = |parent: &str, x: &str| {
+        let html = format!(
+            "<div style='width:200px;justify-items:right'><{parent} style='justify-items:center;width:200px'>\
+             <div id=x style='min-width:50px;height:20px;{x}'></div></{parent}></div>"
+        );
+        let [x, _, w, _] = page(&html, 0.0).at("x");
+        (x, w)
+    };
+    assert_eq!(at("span", ""), (0.0, 200.0));
+    assert_eq!(at("span", "justify-self:right"), (150.0, 50.0));
+    assert_eq!(at("div", ""), (75.0, 50.0));
 }
 
 #[test]

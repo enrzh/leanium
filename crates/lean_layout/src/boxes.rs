@@ -55,7 +55,8 @@ pub const PCT_H: u16 = 1 << 5;
 /// Painted by the stacking context instead of its parent.
 pub const LAYER: u16 = 1 << 6;
 /// Piece of a split inline box without its left edge. Any other box without a
-/// node is that of a `::before` then.
+/// node is that of a `::before` then, and a block with one stands between the
+/// pieces of an inline box, which is its parent for scripts.
 pub const NO_START: u16 = 1 << 7;
 /// Piece of a split inline box without its right edge, or an `::after`.
 pub const NO_END: u16 = 1 << 8;

@@ -2944,7 +2944,9 @@ impl<'a> Update<'a> {
         let marks = &self.r.tree.markers;
         let mark = marks.binary_search_by_key(&id, |m| m.id);
         let mark = mark.map_or(NONE, |i| marks[i].style);
-        b.has(NO_START | NO_END | COLLAPSED)
+        let piece = b.kind == Kind::Inline || b.node == 0;
+        b.has(COLLAPSED)
+            || piece && b.has(NO_START | NO_END)
             || build::decorates(st) != build::decorates(old)
             || matches!(b.kind, Kind::Text | Kind::Break)
             || item && (mark != NONE || self.map.marker(node).is_some())
