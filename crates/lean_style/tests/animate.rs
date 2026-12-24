@@ -1288,3 +1288,29 @@ fn what_is_not_displayed_asks_for_no_frames() {
         assert_eq!(p.next(), None);
     }
 }
+
+#[test]
+fn a_replaced_animation_comes_back_to_an_element_at_rest() {
+    let mut p = Page::new("<p id=a style='transition: opacity 1s'>x");
+    let part = AnimatedPart::Element;
+    let [first, second] =
+        [0; 2].map(|_| short(&mut p, "a", part, "opacity: .25", AnimationFill::Both));
+    p.tick(0.0);
+    p.tick(200.0);
+    p.map.cancel_animation(&p.cx, second).unwrap();
+    p.map.forget_animation(&p.cx, second);
+    p.tick(210.0);
+    p.tick(220.0);
+    let is = p.map.animation(&p.cx, first).unwrap().replace;
+    assert_eq!(is, ReplaceState::Removed);
+    p.map.persist_animation(&p.cx, first).unwrap();
+    // It sets the property again, so there is no transition.
+    p.set("a", "style", "transition: opacity 1s; opacity: .5");
+    let events = p.tick(230.0);
+    assert!(
+        events.iter().all(|e| !e.starts_with("transition")),
+        "{events:?}"
+    );
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    assert_eq!(p.next(), None);
+}
