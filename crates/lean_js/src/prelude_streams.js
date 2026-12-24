@@ -843,6 +843,10 @@
         try {
           end = endOf();
           if (end === undefined) return resolved(undefined);
+          if (sync) {
+            // Its answer is there at once, and what it holds is waited for.
+            return next(resolved(checkedResult(end(reason)).value), () => {});
+          }
           return next(resolved(end(reason)), (result) => { checkedResult(result); });
         } catch (e) {
           return rejected(e);

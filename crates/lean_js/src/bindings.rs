@@ -841,7 +841,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated trustScript adoptSheets openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated trustScript adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -955,6 +955,8 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "allowsTypes", policy::allows_types);
     add(s, natives, "typesViolated", policy::types_violated);
     add(s, natives, "trustScript", policy::trust_script);
+    add(s, natives, "isOf", is_of);
+    add(s, natives, "nameIs", name_is);
     add(s, natives, "setStyle", set_style);
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
@@ -2109,6 +2111,29 @@ fn get_attribute(scope: Scope, args: Args, mut rv: Ret) {
     match value {
         Some(value) => rv.set(value.into()),
         None => rv.set_null(),
+    }
+}
+
+/// `isOf(element)`: what the element was made with as `is`, or `null`.
+fn is_of(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let state = &*ffi::shared(scope).state.borrow();
+    let is = match state.made_as.get(&node) {
+        Some(is) => is.as_deref(),
+        None => state.doc.attr(node, atoms::IS),
+    };
+    match is {
+        Some(is) => rv.set(js_str(scope, is).into()),
+        None => rv.set_null(),
+    }
+}
+
+/// `nameIs(element, name)`: script made it with this `is`.
+fn name_is(scope: Scope, args: Args, _rv: Ret) {
+    let node = node_arg(scope, args.get(0));
+    if let (Some(node), Some(is)) = (node, to_text(scope, args.get(1))) {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        state.made_as.insert(node, Some(is.into()));
     }
 }
 

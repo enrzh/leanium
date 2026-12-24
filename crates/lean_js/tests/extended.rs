@@ -26,6 +26,23 @@ fn customized_built_in_elements() {
 }
 
 #[test]
+fn what_an_element_is_made_as_stays() {
+    let (mut js, _) = page("<p id=a></p><p id=b is=y-p></p><p id=c is=y-p></p><button id=d is=y-b></button>");
+    check(
+        &mut js,
+        &[
+            // An attribute that comes later makes nothing of an element, and one that goes takes nothing.
+            ("a.setAttribute('is', 'y-p'); b.removeAttribute('is'); const copies = [a, b, c].map((e) => e.cloneNode()); let reads = 0; class P extends HTMLParagraphElement {} customElements.define('y-p', P, { get extends() { return reads++ ? 'div' : 'p' } }); document.body.append(...copies); [reads, [a, b, c, ...copies].map((e) => +(e instanceof P)).join('')].join()", "1,011011"),
+            ("a.setAttribute('is', 'y-p'); document.body.append(a); a instanceof P", "false"),
+            ("reads = 0; const made = document.createElement('p', { get is() { return reads++ ? 'x' : 'y-p' } }); [reads, made instanceof P, made.hasAttribute('is'), made.cloneNode() instanceof P].join()", "1,true,false,true"),
+            // The class is for another element than the definition says.
+            ("let failed = ''; onerror = (m) => { failed = m; return true }; class B extends HTMLDivElement { constructor() { super(); this.made = 1 } } customElements.define('y-b', B, { extends: 'button' }); [failed.includes('Illegal constructor'), d.made].join()", "true,"),
+            ("['a-:', 'font-face', 'annotation-xml', 'a-b'].map((n) => document.createElement(n).constructor.name).join()", "HTMLElement,HTMLUnknownElement,HTMLUnknownElement,HTMLElement"),
+        ],
+    );
+}
+
+#[test]
 fn handlers_of_the_window_on_body() {
     let (mut js, _) = page("<body>");
     check(
