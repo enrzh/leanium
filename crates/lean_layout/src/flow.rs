@@ -388,7 +388,10 @@ impl Engine<'_> {
         if self.t.b(id).has(INLINE_KIDS) {
             return self.layout_inline(id, fl, px, cx, cw, ch, full);
         }
-        if !self.memory.all {
+        if !self.memory.all || self.clamp.is_some() {
+            if self.memory.all {
+                self.memory.forget_lines(id);
+            }
             return self.flow_blocks(id, fl, px, cx, cw, ch, full);
         }
         // Columns move the blocks afterwards, and in quirks mode more things
@@ -489,6 +492,12 @@ impl Engine<'_> {
         }
         while c != NONE {
             let b = *self.t.b(c);
+            if self.clamp.as_ref().is_some_and(|c| c.done) {
+                self.hide(c);
+                c = b.next;
+                continue;
+            }
+            self.show(c);
             let open = fl.tops.len();
             let before = match &mut self.pace {
                 Some(p) if fl.floats.bands.len() > MOST_BANDS => {
@@ -765,11 +774,13 @@ impl Engine<'_> {
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
         let (l, r) = (auto(&st.layout.margin_left), auto(&st.layout.margin_right));
         let rtl = around.direction == Direction::Rtl;
+        let side = self.block_side(id);
         let shift = match (l, r) {
-            _ if slack <= 0.0 && !rtl => 0.0,
+            _ if slack <= 0.0 && !rtl && side.is_none() => 0.0,
             (true, true) if slack > 0.0 => slack / 2.0,
             (true, false) if slack > 0.0 => slack,
             (false, true) if slack > 0.0 => 0.0,
+            _ if side.is_some() => side.map_or(0.0, |a| self.block_shift(id, a, slack, rtl)),
             _ => match around.text_align {
                 TextAlign::LegacyCenter if slack > 0.0 => slack / 2.0,
                 TextAlign::LegacyRight if slack > 0.0 => slack,

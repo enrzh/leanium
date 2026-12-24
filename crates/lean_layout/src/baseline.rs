@@ -153,20 +153,35 @@ impl Engine<'_> {
         if back != last {
             list.reverse();
         }
-        self.lead_of(&list, last, row)
+        let list: Vec<_> = list.into_iter().map(|c| (c, row)).collect();
+        self.lead_of(&list, last)
     }
 
     /// The box among those at one end that has the baseline there; the first
-    /// one is at the very end.
-    fn lead_of(&self, list: &[u32], last: bool, shared: bool) -> Option<(u32, bool)> {
-        let on = |last: bool| {
-            let mut found = list.iter().filter(|_| shared);
-            let c = found.find(|c| self.to_baseline(**c, 1) == Some(last));
-            c.map(|c| (*c, last))
+    /// one is at the very end. Only some share the other baseline there.
+    fn lead_of(&self, list: &[(u32, bool)], last: bool) -> Option<(u32, bool)> {
+        let on = |to: bool| {
+            let mut found = list.iter().filter(|c| c.1);
+            let c = found.find(|c| self.to_baseline(c.0, 1) == Some(to));
+            c.map(|c| (c.0, to))
         };
         on(last)
             .or_else(|| on(!last))
-            .or(list.first().map(|c| (*c, last)))
+            .or(list.first().map(|c| (c.0, last)))
+    }
+
+    /// The first baseline of lanes in which margins pull items over those in
+    /// front of them: the highest one.
+    pub fn first_in_lanes(&mut self, list: &[u32], basis: f32) -> Option<f32> {
+        if !list.iter().any(|c| self.margins(*c, basis)[0] < 0.0) {
+            return None;
+        }
+        let line = |c: &u32| {
+            let (v, start) = self.line_of(*c, 1, false)?;
+            let b = self.t.b(*c);
+            Some(b.y + if start { v } else { b.h - v })
+        };
+        list.iter().filter_map(line).reduce(f32::min)
     }
 
     fn holds_turned(&self, id: u32) -> bool {
@@ -272,18 +287,8 @@ impl Engine<'_> {
         }
         let list = self.flex_items(id);
         if is_lanes(self.st(id)) {
-            // Lanes end anywhere: the lowest line of the items at their ends,
-            // or else what stands for one.
-            let rows = lanes_are_rows(self.st(id));
-            let ends = |c: &u32| {
-                let b = self.t.b(*c);
-                let under = |o: &u32| {
-                    let o = self.t.b(*o);
-                    o.y >= b.y + b.h && o.x < b.x + b.w && b.x < o.x + o.w
-                };
-                rows || !list.iter().any(under)
-            };
-            let ends: Vec<u32> = list.iter().copied().filter(ends).collect();
+            // Lanes end anywhere: the lowest line, or else what stands for one.
+            let ends = list;
             let (mut low, mut edge) = (None::<f32>, None::<f32>);
             for c in ends {
                 let line = self.line_of(c, 1, true);
@@ -320,8 +325,14 @@ impl Engine<'_> {
             .iter()
             .zip(&found.slots)
             .filter(|(_, s)| s.rows.1 == end);
-        let row: Vec<u32> = row.rev().map(|(c, _)| *c).collect();
-        let (c, last) = self.lead_of(&row, true, true)?;
+        let row = row.rev().map(|(c, s)| {
+            (
+                *c,
+                s.rows.0 + 1 == end || self.to_baseline(*c, 1) == Some(true),
+            )
+        });
+        let row: Vec<_> = row.collect();
+        let (c, last) = self.lead_of(&row, true)?;
         let b = *self.t.b(c);
         let (v, start) = self.baseline_of(c, 1, last);
         Some(b.y + if start { v } else { b.h - v })
@@ -445,8 +456,12 @@ impl Engine<'_> {
         let list: Vec<u32> = items.iter().map(|i| i.0).collect();
         let row =
             (list.iter().zip(&found.slots)).filter(|(c, s)| s.rows.0 == first && **c < GHOSTS);
-        let row: Vec<u32> = row.map(|(c, _)| *c).collect();
-        let (c, last) = self.lead_of(&row, false, true)?;
+        let row = row.map(|(c, s)| {
+            let here = s.rows.1 == first + 1 || self.to_baseline(*c, 1) == Some(false);
+            (*c, here)
+        });
+        let row: Vec<_> = row.collect();
+        let (c, last) = self.lead_of(&row, false)?;
         let (v, start) = self.baseline_of(c, 1, last);
         Some((c, if start { v } else { self.t.b(c).h - v }))
     }

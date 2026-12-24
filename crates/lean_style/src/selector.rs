@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cssparser::{Parser, ToCss};
-use lean_dom::{atoms, Atom, Document, FlatChildren, Namespace, NodeId, QuirksMode};
+use lean_dom::{atoms, Atom, AttrRef, Document, FlatChildren, Namespace, NodeId, QuirksMode};
 use lean_sys::PageVec;
 use precomputed_hash::PrecomputedHash;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
@@ -262,7 +262,7 @@ impl SelectorImpl for Selectors {
 // ----- parsing -----
 
 /// The `@namespace` rules of a sheet.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Namespaces {
     pub default: Option<Name>,
     pub prefixes: Vec<(Name, Name)>,
@@ -274,6 +274,8 @@ struct SelectorParser<'a> {
     nested: bool,
     /// There is a `:host-context()`.
     host_context: Cell<bool>,
+    /// For `@supports`: nothing unknown is let pass.
+    strict: bool,
 }
 
 /// The pseudo-class or pseudo-element that is not known, if that is the
@@ -315,6 +317,9 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
     }
     fn parse_parent_selector(&self) -> bool {
         self.nested
+    }
+    fn allow_forgiving_selectors(&self) -> bool {
+        !self.strict
     }
     fn default_namespace(&self) -> Option<Name> {
         self.namespaces.default.clone()
@@ -459,9 +464,10 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("first-line") => PseudoElement::FirstLine,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
-            _ if name
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("-webkit-")) =>
+            _ if !self.strict
+                && name
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("-webkit-")) =>
             {
                 PseudoElement::Other
             }
@@ -516,8 +522,20 @@ pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>
         .map_err(|_| cssparser::ParseError::custom(()))
 }
 
-/// Whether a selector list can be used here, as `CSS.supports("selector(…)")`
-/// and `querySelector` ask. Pseudo-classes that never match are valid.
+/// Whether the rest of the input is a selector that is known in all of its
+/// parts, for `selector()` in `@supports`.
+pub(crate) fn supports_strictly(input: &mut Parser, namespaces: &Namespaces) -> bool {
+    let parser = SelectorParser {
+        namespaces,
+        nested: true,
+        host_context: Cell::new(false),
+        strict: true,
+    };
+    SelectorList::parse(&parser, input, ParseRelative::No)
+        .is_ok_and(|l| l.slice().len() == 1 && l.slice()[0].len() <= MAX_COMPONENTS)
+}
+
+/// Whether a selector list can be used here, as `querySelector` asks. Pseudo-classes that never match are valid.
 pub fn supports_selector(selectors: &str) -> bool {
     Parser::new(selectors)
         .parse_entirely(parse_selectors)
@@ -551,6 +569,7 @@ pub(crate) fn parse_rule_selectors(
         namespaces,
         nested: parent.is_some(),
         host_context: Cell::new(false),
+        strict: false,
     };
     let relative = match parent {
         Some(_) if scoped => ParseRelative::ForScope,
@@ -986,14 +1005,12 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
             .is_some_and(|t| name.is(self.tree, t))
     }
     fn has_namespace(&self, ns: &Name) -> bool {
-        self.tree
-            .doc
-            .namespace(self.id)
-            .is_some_and(|n| n.url() == ns.as_str())
+        self.tree.doc.namespace_uri(self.id).unwrap_or("") == ns.as_str()
     }
     fn is_same_type(&self, other: &Self) -> bool {
         let doc = self.tree.doc;
-        doc.tag(self.id) == doc.tag(other.id) && doc.namespace(self.id) == doc.namespace(other.id)
+        doc.tag(self.id) == doc.tag(other.id)
+            && doc.namespace_uri(self.id) == doc.namespace_uri(other.id)
     }
 
     fn attr_matches(
@@ -1004,16 +1021,36 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
     ) -> bool {
         let doc = self.tree.doc;
         let is_name = |a: Atom| local_name.is(self.tree, a);
-        match ns {
-            NamespaceConstraint::Any => doc
-                .attrs(self.id)
-                .any(|a| is_name(a.name) && operation.eval_str(a.value)),
-            NamespaceConstraint::Specific(url) => {
-                let here = |n| Namespace::from_url(url.as_str()) == Some(n);
-                doc.attrs(self.id)
-                    .any(|a| is_name(a.name) && here(a.namespace) && operation.eval_str(a.value))
-            }
-        }
+        // The URL of a namespace that [`Namespace`] does not have. The names
+        // of such attributes are kept with the prefix.
+        let rare = |a: &AttrRef| match a.namespace {
+            Namespace::None => doc.attr_namespace_uri(self.id, a.namespace, a.name),
+            _ => None,
+        };
+        let is_local = |a: Atom| {
+            let name = doc.atom_str(a);
+            name.split_once(':').map_or(name, |n| n.1) == local_name.as_str()
+        };
+        let known = match ns {
+            NamespaceConstraint::Any => None,
+            NamespaceConstraint::Specific(url) => match Namespace::from_url(url.as_str()) {
+                Some(n) => Some(n),
+                None => {
+                    return doc.attrs(self.id).any(|a| {
+                        rare(&a) == Some(url.as_str())
+                            && is_local(a.name)
+                            && operation.eval_str(a.value)
+                    });
+                }
+            },
+        };
+        doc.attrs(self.id).any(|a| {
+            let fits = match known {
+                Some(n) => is_name(a.name) && a.namespace == n && rare(&a).is_none(),
+                None => is_name(a.name) || rare(&a).is_some() && is_local(a.name),
+            };
+            fits && operation.eval_str(a.value)
+        })
     }
 
     fn match_non_ts_pseudo_class(

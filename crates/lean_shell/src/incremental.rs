@@ -187,6 +187,29 @@ pub(crate) struct Look {
     told: Option<Vec<StyleChange>>,
     /// What the layout does not know yet; `None` if it needs to be made anew.
     behind: Option<Vec<Change>>,
+    /// The nodes freed since the document was styled, also when it is not known
+    /// what else has happened: others may have their ids by now. `None` if that
+    /// is not known either.
+    freed: Option<Vec<NodeId>>,
+}
+
+/// Styles the whole document. The animations of the styles so far go on if it
+/// is known which nodes were `freed` since.
+pub(crate) fn style_anew(
+    styles: &mut Option<StyleMap>,
+    doc: &Document,
+    cx: &StyleContext,
+    sheets: &SheetSet,
+    freed: Option<Vec<NodeId>>,
+) {
+    match (styles, freed) {
+        // Where nothing moves, a new map is faster.
+        (Some(styles), Some(freed)) if cx.now.is_some() => {
+            styles.forget_freed(freed);
+            styles.restyle_all(doc, cx, sheets);
+        }
+        (styles, _) => *styles = Some(compute_styles_with(doc, cx, sheets)),
+    }
 }
 
 impl Look {
@@ -205,13 +228,21 @@ impl Look {
 
     fn gather_records(&mut self, view: &DomView) {
         let Some(at) = self.at.replace(view.version) else {
-            self.told = None;
+            (self.told, self.freed) = (None, None);
             return;
         };
         if at == view.version {
             return;
         }
-        let new = view.changes_since(at).and_then(|all| style_changes(view.document, all));
+        let all = view.changes_since(at).map(|all| all.collect::<Vec<_>>());
+        self.freed = self.freed.take().zip(all.as_ref()).map(|(mut freed, all)| {
+            freed.extend(all.iter().filter_map(|c| match c {
+                DomChange::Freed { node } => Some(*node),
+                _ => None,
+            }));
+            freed
+        });
+        let new = all.and_then(|all| style_changes(view.document, all.into_iter()));
         self.told = match (self.told.take(), new) {
             (Some(mut all), Some(new)) if all.len() + new.len() <= TOO_MANY => {
                 all.extend(new);
@@ -219,6 +250,12 @@ impl Look {
             }
             _ => None,
         };
+    }
+
+    /// Whether an element is the one whose style is there under its id, to be
+    /// asked after [`gather`](Self::gather).
+    pub fn knows(&self, node: NodeId) -> bool {
+        self.freed.as_ref().is_some_and(|freed| !freed.contains(&node))
     }
 
     /// Notes a change that script did not make. Before it, [`gather`](Self::gather) has to be called, and after it [`goes_to`](Self::goes_to).
@@ -250,27 +287,36 @@ impl Look {
         sheets: &SheetSet,
         also: Vec<StyleChange>,
     ) {
+        let freed = self.freed.replace(Vec::new());
         if let (Some(styles), Some(mut changes)) = (styles.as_mut(), self.told.replace(Vec::new())) {
             changes.extend(also);
             let result = styles.restyle(doc, cx, sheets, &changes);
             let new = for_layout(doc, styles, &changes, &result, &[]);
-            self.behind = match (self.behind.take(), new) {
-                (Some(mut all), Some(new)) => {
-                    // Those from before may be about nodes that are gone.
-                    all.retain(|c| match *c {
-                        Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => is_connected(doc, n),
-                        Change::Removed { parent, .. } => is_connected(doc, parent),
-                        _ => true,
-                    });
-                    all.extend(new);
-                    Some(all).filter(|a| a.len() <= TOO_MANY)
-                }
-                _ => None,
-            };
+            self.add(doc, new);
             return;
         }
-        *styles = Some(compute_styles_with(doc, cx, sheets));
+        style_anew(styles, doc, cx, sheets, freed);
         self.behind = None;
+    }
+
+    /// Notes what the layout does not know yet; `None` if it needs to be made
+    /// anew.
+    pub fn add(&mut self, doc: &Document, new: Option<Vec<Change>>) {
+        self.behind = match (self.behind.take(), new) {
+            (Some(mut all), Some(new)) => {
+                // Those from before may be about nodes that are gone.
+                all.retain(|c| match *c {
+                    Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => is_connected(doc, n),
+                    Change::Removed { parent, .. } => is_connected(doc, parent),
+                    _ => true,
+                });
+                all.extend(new);
+                let moves = |c: &&Change| !matches!(c, Change::Style(_, d) if *d < Damage::Relayout);
+                let many = all.len() > TOO_MANY && all.iter().filter(moves).count() > TOO_MANY;
+                Some(all).filter(|_| !many)
+            }
+            _ => None,
+        };
     }
 
     /// Whether the document is followed.
@@ -304,7 +350,12 @@ impl Look {
     /// Styles and layout were brought up to date with this version of the
     /// document by someone else.
     pub fn note(&mut self, version: u64) {
-        *self = Look { at: Some(version), told: Some(Vec::new()), behind: Some(Vec::new()) };
+        *self = Look { at: Some(version), told: Some(Vec::new()), behind: Some(Vec::new()), freed: Some(Vec::new()) };
+    }
+
+    /// It is not known what has happened besides what was freed.
+    pub fn lose(&mut self) {
+        self.told = None;
     }
 
     /// The styles were changed by someone else.
@@ -315,7 +366,8 @@ impl Look {
     /// Bytes held.
     pub fn memory_usage(&self) -> usize {
         let told = self.told.as_ref().map_or(0, |t| t.capacity() * size_of::<StyleChange>());
-        told + self.behind.as_ref().map_or(0, |b| b.capacity() * size_of::<Change>())
+        let freed = self.freed.as_ref().map_or(0, |f| f.capacity() * size_of::<NodeId>());
+        told + freed + self.behind.as_ref().map_or(0, |b| b.capacity() * size_of::<Change>())
     }
 }
 

@@ -69,7 +69,11 @@ priv fn log(text: str) needs { ltools.proc.Machine } { std.sys.Stdio.eprintln(te
 
 priv fn saved(dir: str) -> bool needs { ltools.proc.Machine } { std.sys.Fs.exists("$dir/manifest.json") ?? false }
 
+/// Whether pages may be loaded from the internet to save them. Measuring never does that by itself.
+priv fn may_fetch() -> bool needs { ltools.proc.Machine } { (std.sys.Env.var("LEANIUM_FETCH") ?? "") == "1" }
+
 /// The snapshot directory of `page`; makes it first when it is missing (the Python tool does that).
+/// Pages from the internet only if that was asked for.
 pub fn ensure_snapshot(page: Page, snapshots: str, leanium: str) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
     let dir = "$snapshots/${page.name}"
     if saved(dir) { return dir }
@@ -79,6 +83,9 @@ pub fn ensure_snapshot(page: Page, snapshots: str, leanium: str) -> str needs { 
         return dir
     }
     let base = if page.record.len() > 0 { "$snapshots/${page.record}" } else { dir.clone() }
+    if !may_fetch() {
+        fail ltools.Failure { why: "there is no saved ${page.name} in $snapshots: name the directory with --snapshots, or set LEANIUM_FETCH=1 to load ${page.url} from the internet once" }
+    }
     if !saved(base) {
         log("snapshotting ${page.url} (needs network once)")
         ltools.engine.python("bench/bench.py", ["snapshot", page.url.clone(), base.clone()], 1800.0)?

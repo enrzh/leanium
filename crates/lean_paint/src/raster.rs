@@ -34,6 +34,9 @@ use std::rc::Rc;
 use std::sync::Arc as Shared;
 use tiny_skia::{LineCap, Path, PathBuilder, Pixmap, PixmapRef, Stroke, StrokeDash};
 
+#[path = "lines.rs"]
+mod lines;
+
 /// Why nothing could be rendered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RenderError {
@@ -115,7 +118,7 @@ pub(crate) fn paint(
         b: region.y.saturating_add_unsigned(region.height),
     };
     let ts = Affine::scale(scale, scale);
-    let whole = with_backdrops(list, ts, rect);
+    let (whole, beyond) = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
@@ -133,7 +136,7 @@ pub(crate) fn paint(
         alpha: 1.0,
         scanner: scratch::scanner(),
         needs: image_needs(list, images, ts),
-        beyond: beyond(list, &ts),
+        beyond,
         blurred: None,
         depth: 0,
     };
@@ -232,7 +235,9 @@ struct Painter<'a> {
     /// Largest size each raster image is drawn at anywhere in the list, and
     /// what of it can be seen.
     needs: HashMap<ImageId, Need, QuickState>,
-    /// See [`beyond`].
+    /// How much more than its visible part a group is painted with. What can be
+    /// seen of a clip depends on the tile, and a backdrop in the group must
+    /// not: it repeats the edges of the surface.
     beyond: i32,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
@@ -240,39 +245,30 @@ struct Painter<'a> {
     depth: usize,
 }
 
-/// How much more than its visible part a group is painted with. What can be
-/// seen of a clip depends on the tile, and a backdrop in the group must not:
-/// it repeats the edges of the surface.
-fn beyond(list: &DisplayList, ts: &Affine) -> i32 {
-    match list.has_backdrops() && ts.is_finite() {
-        true => (list.filter_reach() * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32,
-        false => 0,
-    }
-}
-
 /// The region with what gets into it through blurred backdrops: boxes that
-/// go on outside of it need the pixels there.
-fn with_backdrops(list: &DisplayList, ts: Affine, region: IRect) -> IRect {
+/// go on outside of it need the pixels there. Also tells how far away from
+/// where they show these pixels are at most.
+fn with_backdrops(list: &DisplayList, ts: Affine, region: IRect) -> (IRect, i32) {
     if !list.has_backdrops() {
-        return region;
+        return (region, 0);
     }
     let mut boxes = Vec::new();
     backdrop_boxes(list, ts, 0, 0, &mut boxes);
     // From the last one, as each may take pixels from those before it. One
     // by one, or boxes that only are close to each other would add up.
-    let mut wanted = vec![region];
+    let mut wanted = vec![(region, 0i32)];
     for b in boxes.iter().rev() {
-        let parts = wanted.iter().map(|w| w.inflate(b.spread).intersect(&b.place));
-        let hit = parts.filter(|p| !p.is_empty()).fold(IRect::EMPTY, |a, p| if a.is_empty() { p } else { a.union(&p) });
-        if !hit.is_empty() {
-            let more = hit.inflate(b.reach).intersect(&b.place);
+        let parts = wanted.iter().map(|(w, far)| (w.inflate(b.spread).intersect(&b.place), *far));
+        let hit = parts.filter(|p| !p.0.is_empty()).reduce(|a, p| (a.0.union(&p.0), a.1.max(p.1)));
+        if let Some((hit, far)) = hit {
+            let more = (hit.inflate(b.reach).intersect(&b.place), far.saturating_add(b.spread).saturating_add(b.reach));
             match wanted.len() < 32 {
                 true => wanted.push(more),
-                false => wanted[31] = wanted[31].union(&more),
+                false => wanted[31] = (wanted[31].0.union(&more.0), wanted[31].1.max(more.1)),
             }
         }
     }
-    wanted.iter().fold(region, |all, w| all.union(w))
+    wanted.iter().fold((region, 0), |all, w| (all.0.union(&w.0), all.1.max(w.1)))
 }
 
 /// A box that blurs what is below it.
@@ -310,8 +306,7 @@ fn backdrop_boxes(list: &DisplayList, mut ts: Affine, mut spread: i32, depth: us
                 let Some(b) = list.backdrops().get(n as usize) else {
                     continue;
                 };
-                let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
-                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32;
+                let reach = filters_reach(list.filters(b.filters), &ts);
                 if reach > 0 && ts.is_finite() {
                     let place = ts.map_rect(&b.shape.rect).round_out();
                     out.push(BackdropBox { place, reach, spread });
@@ -319,8 +314,7 @@ fn backdrop_boxes(list: &DisplayList, mut ts: Affine, mut spread: i32, depth: us
             }
             Command::PushFilter(n) => {
                 groups.push(spread);
-                let steps = list.filters(n).iter();
-                spread += steps.map(|f| filter_reach(f, ts.max_scale())).sum::<i32>();
+                spread = spread.saturating_add(filters_reach(list.filters(n), &ts));
             }
             Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => groups.push(spread),
             Command::PopLayer => spread = groups.pop().unwrap_or(outer),
@@ -364,11 +358,13 @@ fn image_needs(
                     return;
                 };
                 let tile = d.tiling.tile;
-                let need = match d.sampling {
-                    Sampling::Smooth => Some(ts.stretch((tile.width, tile.height)).into()),
-                    Sampling::Pixelated => {
-                        images.natural(d.image).map(|(w, h)| (w as f32, h as f32).into())
-                    }
+                let natural = || images.natural(d.image).map(|(w, h)| (w as f32, h as f32));
+                let need = match (d.sampling, d.src) {
+                    (Sampling::Smooth, None) => Some(ts.stretch((tile.width, tile.height)).into()),
+                    (Sampling::Smooth, Some(s)) => natural().map(|(w, h)| {
+                        ts.stretch((tile.width / s.width * w, tile.height / s.height * h)).into()
+                    }),
+                    (Sampling::Pixelated, _) => natural().map(Need::from),
                 };
                 (d.image, need)
             }
@@ -432,6 +428,14 @@ struct Placement {
     src: Rect,
     /// Box units per image pixel.
     scale: (f32, f32),
+}
+
+/// A size at least as large that has the proportions of a drawing, which might
+/// not fill any other one. For parts of it that are stretched afterwards.
+fn in_proportion(need: (f32, f32), size: (u32, u32)) -> (f32, f32) {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let k = (need.0 / w).max(need.1 / h);
+    (w * k, h * k)
 }
 
 impl Placement {
@@ -532,8 +536,10 @@ impl<'a> Skipping<'a> {
 
 /// How many pixels a filter spreads its input at a scale. Offsets may be
 /// turned, so that they count in all directions.
-fn filter_reach(filter: &Filter, scale: f32) -> i32 {
-    (filter.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32
+fn filters_reach(filters: &[Filter], ts: &Affine) -> i32 {
+    let scale = ts.reach();
+    let one = |f: &Filter| (f.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32;
+    filters.iter().fold(0, |all, f| all.saturating_add(one(f)))
 }
 
 impl Painter<'_> {
@@ -710,7 +716,7 @@ impl Painter<'_> {
                     alpha: self.alpha,
                     scanner: std::mem::take(&mut self.scanner),
                     needs: image_needs(&n.list, images, ts),
-                    beyond: beyond(&n.list, &ts),
+                    beyond: if n.list.has_backdrops() { self.beyond } else { 0 },
                     blurred: self.blurred.take(),
                     depth: self.depth + 1,
                 };
@@ -837,19 +843,13 @@ impl Painter<'_> {
     fn push_filter(&mut self, start: u32, filters: u32) -> u32 {
         let steps = self.list.filters(filters);
         let (end, bounds, _) = self.measure_group(start);
-        let k = self.ts.max_scale();
         // The result, and what goes into the visible part of it.
-        let mut all = bounds;
-        let mut reach = 0;
-        for f in steps {
-            let r = filter_reach(f, k);
-            all = all.inflate(r);
-            reach += r;
-        }
+        let reach = filters_reach(steps, &self.ts);
+        let all = bounds.inflate(reach);
         if bounds.is_empty() || all.intersect(&self.clip.rect).is_empty() || !self.ts.is_finite() {
             return end;
         }
-        let area = all.intersect(&self.clip.rect.inflate(reach + self.beyond));
+        let area = all.intersect(&self.clip.rect.inflate(reach.saturating_add(self.beyond)));
         if self.layers.len() >= MAX_LAYERS
             || !self.begin_group(area, Effect::Filter(filters, self.ts))
         {
@@ -880,10 +880,8 @@ impl Painter<'_> {
     /// Filters what is below a box.
     fn backdrop(&mut self, b: &Backdrop) {
         let shape = &b.shape;
-        let k = self.ts.max_scale();
         let steps = self.list.filters(b.filters);
-        let reach: f32 = steps.iter().map(|f| f.reach() * k).sum();
-        let reach = reach.min(MAX_SIGMA * 3.0).ceil() as i32;
+        let reach = filters_reach(steps, &self.ts);
         let place = self.ts.map_rect(&shape.rect).snap();
         // Nothing from outside of the box gets in; its edges are repeated.
         let from = place
@@ -1009,8 +1007,7 @@ impl Painter<'_> {
                     groups.push((std::mem::replace(&mut area, IRect::EMPTY), 0));
                 }
                 Command::PushFilter(n) => {
-                    let steps = self.list.filters(n).iter();
-                    let reach = steps.map(|f| filter_reach(f, ts.max_scale())).sum();
+                    let reach = filters_reach(self.list.filters(n), &ts);
                     groups.push((std::mem::replace(&mut area, IRect::EMPTY), reach));
                 }
                 Command::PopLayer => match groups.pop() {
@@ -1187,10 +1184,15 @@ impl Painter<'_> {
         };
         let images = self.images;
         if images.is_vector(d.image) {
-            if place.ts == Affine::IDENTITY {
+            let part = d.src.is_some();
+            let even = !part || (place.scale.0 / place.scale.1 - 1.0).abs() < 1e-3;
+            if place.ts == Affine::IDENTITY && even {
                 return self.drawing(d.image, &place, size);
             }
-            let need = place.covers(size);
+            let mut need = place.covers(size);
+            if part {
+                need = in_proportion(need, size);
+            }
             let request = Self::bounded_drawing(images, need);
             if let Some(p) = images.drawing(d.image, request) {
                 self.placed(&p, &place, size, Sampling::Smooth);
@@ -1355,7 +1357,7 @@ impl Painter<'_> {
             self.image(&ImageDraw {
                 image: d.image,
                 dest: t.tile,
-                src: None,
+                src: d.src,
                 sampling: d.sampling,
             });
             return self.pop_clip();
@@ -1377,22 +1379,45 @@ impl Painter<'_> {
         };
         let (area, _, ts) = device_box(&self.ts, d.area, CornerRadii::ZERO);
         let smooth = d.sampling == Sampling::Smooth;
-        let need = (t.tile.width * sx, t.tile.height * sy);
+        let (width, height) = (size.0 as f32, size.1 as f32);
+        let whole = Rect::new(0.0, 0.0, width, height);
+        let src = match d.src {
+            None => whole,
+            Some(s) if !s.is_empty() && [s.x, s.y, s.width, s.height].iter().all(|v| v.is_finite()) => s,
+            Some(_) => return,
+        };
+        let tile = (t.tile.width * sx, t.tile.height * sy);
+        let need = match d.src {
+            None => tile,
+            Some(s) => (tile.0 / s.width * width, tile.1 / s.height * height),
+        };
         let images = self.images;
         let known = self.needs.get(&d.image).copied();
         let mut paint = |pixels: Option<Shared<Pixels>>| {
             let Some(pixels) = pixels.as_ref().and_then(|p| p.view()) else {
                 return;
             };
-            let axis = |period: Period, have: u32| Axis {
-                period,
-                start: 0.0,
-                scale: f64::from(have) / period.size,
-                low: 0,
-                high: have.max(1) - 1,
-                smooth,
+            let axis = |period: Period, have: u32, of: u32, (from, long): (f32, f32)| {
+                let last = have.max(1) - 1;
+                if d.src.is_none() {
+                    let scale = f64::from(have) / period.size;
+                    return Axis { period, start: 0.0, scale, low: 0, high: last, smooth };
+                }
+                let shrink = f64::from(have) / f64::from(of);
+                let (start, long) = (f64::from(from) * shrink, f64::from(long) * shrink);
+                let low = (start.floor().max(0.0) as u32).min(last);
+                Axis {
+                    period,
+                    start,
+                    scale: long / period.size,
+                    low,
+                    // Not the next pixel because of rounding.
+                    high: ((start + long - 1e-3).ceil().max(1.0) as u32 - 1).clamp(low, last),
+                    smooth,
+                }
             };
-            let (x, y) = (axis(px, pixels.width()), axis(py, pixels.height()));
+            let x = axis(px, pixels.width(), size.0, (src.x, src.width));
+            let y = axis(py, pixels.height(), size.1, (src.y, src.height));
             self.sampled(pixels, x, y, &area, &ts);
         };
         if images.is_vector(d.image) {
@@ -1404,7 +1429,11 @@ impl Painter<'_> {
                     v
                 }
             };
-            let request = Self::bounded_drawing(images, (near(need.0), near(need.1)));
+            let mut need = (near(need.0), near(need.1));
+            if d.src.is_some() {
+                need = in_proportion(need, size);
+            }
+            let request = Self::bounded_drawing(images, need);
             paint(images.drawing(d.image, request));
         } else {
             let need = known.unwrap_or(Need::from(match smooth {
@@ -1810,15 +1839,17 @@ impl Painter<'_> {
         let list = self.list;
         let decoration = list.decoration(run);
         if let Some(d) = decoration {
-            self.decorate(run, d, DecorationLines::UNDERLINE);
-            self.decorate(run, d, DecorationLines::OVERLINE);
+            self.decorate(run, d, DecorationLines::UNDERLINE, &glyphs);
+            self.decorate(run, d, DecorationLines::OVERLINE, &glyphs);
         }
         let color = run.color.fade(self.alpha);
-        if color.a > 0 {
+        if run.stroke > 0.0 {
+            self.outlines(run, &glyphs, color);
+        } else if color.a > 0 {
             let ts = self.ts;
             let upright = ts.is_scale_translate() && ts.a == ts.d;
             let ppem = run.size * ts.a;
-            for g in glyphs {
+            for g in glyphs.clone() {
                 let at = Point::new(run.origin.x + g.x, run.origin.y + g.y);
                 if !(at.x.is_finite() && at.y.is_finite()) {
                     continue;
@@ -1831,15 +1862,25 @@ impl Painter<'_> {
             }
         }
         if let Some(d) = decoration {
-            self.decorate(run, d, DecorationLines::LINE_THROUGH);
+            self.decorate(run, d, DecorationLines::LINE_THROUGH, &glyphs);
         }
     }
 
     fn cached_glyph(&mut self, run: &TextRun, glyph: u16, at: Point, ppem: f32, color: Color) {
-        let reach = ppem * 4.0;
+        if let Some((key, x, y)) = self.key(run, glyph, at, ppem, 0.0) {
+            let fonts = self.fonts;
+            fonts.glyph(key, &mut |image| self.blit_glyph(image, x, y, color));
+        }
+    }
+
+    /// The image of a glyph and the pixel that it belongs to, unless that is
+    /// too far from what can be seen, more than `room` out of reach.
+    #[inline]
+    fn key(&self, run: &TextRun, glyph: u16, at: Point, ppem: f32, room: f32) -> Option<(GlyphKey, i32, i32)> {
+        let reach = ppem * 4.0 + room;
         let c = self.clip.rect;
         if at.x + reach < c.l as f32 || at.x - reach > c.r as f32 {
-            return;
+            return None;
         }
         // Quarter-pixel steps across; the baseline sits on whole pixels.
         let steps = f32::from(SUBPIXELS);
@@ -1851,10 +1892,7 @@ impl Painter<'_> {
             subpixel: x.rem_euclid(i64::from(SUBPIXELS)) as u8,
         };
         let x = x.div_euclid(i64::from(SUBPIXELS)) as i32;
-        let fonts = self.fonts;
-        fonts.glyph(key, &mut |image| {
-            self.blit_glyph(image, x, at.y.round() as i32, color);
-        });
+        Some((key, x, at.y.round() as i32))
     }
 
     fn blit_glyph(&mut self, image: &GlyphImage, x: i32, y: i32, color: Color) {
@@ -1929,79 +1967,12 @@ impl Painter<'_> {
         self.sampled(pixels, axis(image.width), axis(image.height), &area, &map);
         self.alpha = alpha;
     }
-
-    fn decorate(&mut self, run: &TextRun, d: &Decoration, line: DecorationLines) {
-        if !d.lines.contains(line) || !(run.width > 0.0 && run.width.is_finite()) {
-            return;
-        }
-        let color = d.color.fade(self.alpha);
-        let m = self.fonts.font_metrics(run.font, run.size);
-        let pixel = 1.0 / self.ts.mean_scale().max(1e-3);
-        let (center, natural) = if line == DecorationLines::UNDERLINE {
-            (m.underline_offset, m.underline_thickness)
-        } else if line == DecorationLines::OVERLINE {
-            (-m.ascent, m.underline_thickness)
-        } else {
-            (m.strikeout_offset, m.strikeout_thickness)
-        };
-        let thickness = d
-            .thickness
-            .filter(|t| t.is_finite() && *t >= 0.0)
-            .unwrap_or(natural)
-            .max(pixel);
-        // Whole device pixels keep the line equally strong along the page.
-        let thickness = (thickness / pixel).round() * pixel;
-        let (x, w) = (run.origin.x, run.width);
-        let top = run.origin.y + center - thickness / 2.0;
-        match d.style {
-            LineStyle::Solid => {
-                self.fill_box(Rect::new(x, top, w, thickness), CornerRadii::ZERO, color);
-            }
-            LineStyle::Double => {
-                for y in [top, top + 2.0 * thickness] {
-                    self.fill_box(Rect::new(x, y, w, thickness), CornerRadii::ZERO, color);
-                }
-            }
-            LineStyle::Dashed | LineStyle::Dotted => {
-                let side = BorderSide::new(thickness, color, d.style);
-                let y = ((top / pixel).round() * pixel) + thickness / 2.0;
-                let ts = self.ts;
-                self.dashed_line((x, y), (x + w, y), &side, &ts);
-            }
-            LineStyle::Wavy => self.wave(x, top + thickness, w, thickness, color),
-        }
-    }
-
-    fn wave(&mut self, x: f32, y: f32, width: f32, thickness: f32, color: Color) {
-        let half = (thickness * 2.0).max(1.0);
-        // Bounds the work for absurdly long runs.
-        let steps = (width / half).ceil().min(20_000.0) as u32;
-        let mut path = PathBuilder::new();
-        path.move_to(x, y);
-        for i in 0..steps {
-            let from = x + i as f32 * half;
-            let bend = if i % 2 == 0 { -half } else { half };
-            path.quad_to(from + half / 2.0, y + bend, from + half, y);
-        }
-        let stroke = Stroke {
-            width: thickness,
-            ..Stroke::default()
-        };
-        if let Some(path) = path.finish() {
-            let ts = self.ts;
-            self.push_clip(
-                Rect::new(x, y - 2.0 * half, width, 4.0 * half),
-                CornerRadii::ZERO,
-            );
-            self.stroke(&path, &stroke, color, &ts);
-            self.pop_clip();
-        }
-    }
 }
 
 /// Runs `w` x `h` pixels through filters, whose lengths are mapped by `ts`.
 pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &[Filter], ts: &Affine) {
-    let k = ts.mean_scale();
+    let (across, down) = ts.spreads();
+    let soft = |sigma: f32| [across, down].map(|k| blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA)));
     for f in filters {
         if let Some(m) = f.matrix() {
             m.apply(pixels);
@@ -2009,8 +1980,7 @@ pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &
         }
         match *f {
             Filter::Blur(sigma) => {
-                let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
-                blur_pixels(pixels, w, h, &boxes);
+                blur_pixels(pixels, w, h, &soft(sigma));
             }
             Filter::DropShadow {
                 offset,
@@ -2019,8 +1989,7 @@ pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &
             } => {
                 let mut cover = scratch::zeros(pixels.len());
                 cover.iter_mut().zip(pixels.iter()).for_each(|(c, p)| *c = p[3]);
-                let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
-                blur(&mut cover, w, h, &boxes);
+                blur_unevenly(&mut cover, w, h, &soft(sigma));
                 let Some(color) = visible(color) else {
                     continue;
                 };
@@ -2358,13 +2327,13 @@ pub(crate) fn blur_boxes(sigma: f32) -> [(usize, usize); 3] {
 }
 
 /// Blurs the four channels of premultiplied pixels.
-fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usize); 3]) {
+fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[[(usize, usize); 3]; 2]) {
     let mut plane = scratch::zeros(pixels.len());
     for i in 0..4 {
         for (v, p) in plane.iter_mut().zip(pixels.iter()) {
             *v = p[i];
         }
-        blur(&mut plane, w, h, boxes);
+        blur_unevenly(&mut plane, w, h, boxes);
         for (v, p) in plane.iter().zip(pixels.iter_mut()) {
             p[i] = *v;
         }

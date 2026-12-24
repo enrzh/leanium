@@ -83,7 +83,7 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 200,
+        std::mem::size_of::<TextStyle>() <= 208,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
@@ -1520,7 +1520,7 @@ fn backgrounds() {
             y: pct(0.5)
         }
     );
-    assert_eq!(pos("center bottom 5px").y.resolve(100.0), 95.0);
+    assert_eq!(pos("left 0px bottom 5px").y.resolve(100.0), 95.0);
 }
 
 #[test]
@@ -1668,7 +1668,10 @@ fn effects_and_misc() {
         VerticalAlign::Length(LengthPercentage::Percent(0.25))
     );
     assert_eq!(s.text.white_space, WhiteSpace::PreWrap);
-    assert_eq!((r.object_fit, r.line_clamp), (ObjectFit::Cover, Some(3)));
+    assert_eq!(
+        (r.object_fit, s.extra().line_clamp),
+        (ObjectFit::Cover, Some(3))
+    );
     assert_eq!(r.clip.as_ref().unwrap().top, px(1.0));
 }
 
@@ -2695,7 +2698,7 @@ fn safe_alignment() {
     };
     assert_eq!(of("safe end"), Align::SafeEnd);
     assert_eq!(of("safe end").safety(), (Align::End, true));
-    assert_eq!(of("unsafe end"), Align::End);
+    assert_eq!(of("unsafe end"), Align::UnsafeEnd);
     assert_eq!(of("safe end").as_str(), "safe end");
     // Nonsense.
     assert_eq!(of("safe baseline"), Align::Center);
@@ -2729,4 +2732,639 @@ fn boxes_taken_out_of_lines() {
     assert!(of("position: absolute; display: inline"));
     assert!(!of("position: absolute; display: block"));
     assert!(!of("display: inline"));
+}
+
+// ----- properties that few pages set -----
+
+#[test]
+fn rare_properties_cost_nothing_until_used() {
+    let s = inline("color: red; display: flex");
+    assert!(s.text.fine.is_none() && s.rare.extra.is_none());
+    assert_eq!(*s.fine(), FineStyle::default());
+    assert_eq!(*s.extra(), ExtraStyle::default());
+    // The initial values do not count.
+    let s = inline("font: 12px serif; resize: none; caret-color: auto");
+    assert!(s.text.fine.is_none() && s.rare.extra.is_none());
+}
+
+#[test]
+fn values_as_scripts_see_them() {
+    for (property, value, want) in [
+        ("color-scheme", "only light", "light only"),
+        (
+            "font-feature-settings",
+            "\"tnum\", \"liga\" off, \"tnum\" 2",
+            "\"liga\" 0, \"tnum\" 2",
+        ),
+        (
+            "font-variation-settings",
+            "\"wght\" 450.5",
+            "\"wght\" 450.5",
+        ),
+        (
+            "font-variant-numeric",
+            "tabular-nums slashed-zero",
+            "tabular-nums slashed-zero",
+        ),
+        (
+            "font-variant",
+            "small-caps lining-nums",
+            "small-caps lining-nums",
+        ),
+        ("text-underline-offset", "0.25em", "4px"),
+        ("-webkit-text-stroke", "2px red", "2px rgb(255, 0, 0)"),
+        ("-webkit-text-fill-color", "currentcolor", "rgb(0, 0, 0)"),
+        ("touch-action", "pan-y pan-x", "pan-x pan-y"),
+        ("resize", "vertical", "vertical"),
+        ("perspective", "2em", "32px"),
+        (
+            "border-image",
+            "url(a.png) 30 fill / 2px 1 / 3px round",
+            "url(\"a.png\") 30 fill / 2px 1 / 3px round",
+        ),
+        ("text-box", "trim-both cap alphabetic", "cap alphabetic"),
+        (
+            "offset",
+            "path(\"m 1 2 h 3\") 50% auto 45deg",
+            "path(\"M 1 2 H 4\") 50% auto 45deg",
+        ),
+        (
+            "shape-outside",
+            "circle(50%) padding-box",
+            "circle(50% at 50% 50%) padding-box",
+        ),
+        ("zoom", "150%", "1.5"),
+        ("white-space", "wrap", "normal"),
+        ("white-space", "preserve nowrap", "pre"),
+        ("grid-template-areas", "\"a .b\" \".a.\"", ""),
+        (
+            "grid-template-areas",
+            "\"a.b\"\"a...b\"",
+            "\"a . b\" \"a . b\"",
+        ),
+        ("margin", "1px 2px 1px", "1px 2px"),
+        (
+            "font",
+            "italic 12px/2 \"A B\", serif",
+            "italic 12px / 2 \"A B\", serif",
+        ),
+        (
+            "transition",
+            "opacity 1s ease-in, left 0s 2s",
+            "opacity 1s ease-in, left 0s 2s",
+        ),
+        ("background", "red", "rgb(255, 0, 0)"),
+        ("opacity", "calc(25% + 25%)", "0.5"),
+        (
+            "text-shadow",
+            "1px 1px calc(1px - 3px)",
+            "rgb(0, 0, 0) 1px 1px 0px",
+        ),
+    ] {
+        let s = inline(&format!("{property}: {value}"));
+        let got = property_value(&s, property).unwrap_or_default();
+        let want = if want.is_empty() { "none" } else { want };
+        assert_eq!(got, want, "{property}: {value}");
+    }
+    // Every longhand has a text but one.
+    let s = ComputedStyle::default();
+    for name in [
+        "cursor", "contain", "quotes", "content", "clip", "mask", "columns", "border",
+    ] {
+        assert!(property_value(&s, name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn fine_properties_inherit_and_fonts_reset_them() {
+    let doc = parse_html(
+        b"<style>div { font-feature-settings: 'tnum'; caret-color: red; resize: both }
+          i { font: 20px serif }</style><div><b></b><i></i></div>",
+        None,
+    );
+    let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    let of = |tag: &str| {
+        let is = |n: &NodeId| {
+            doc.tag_name(*n)
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        };
+        map.get(doc.descendants(doc.root()).find(is).unwrap())
+            .unwrap()
+            .clone()
+    };
+    let (b, i) = (of("b"), of("i"));
+    assert_eq!(b.fine().font_feature_settings.len(), 1);
+    assert_eq!(b.fine().caret_color, Some(Color::Rgba(RED)));
+    assert_eq!(b.extra().resize, Resize::None);
+    assert!(i.fine().font_feature_settings.is_empty());
+    assert!(i.fine().caret_color.is_some());
+}
+
+#[test]
+fn colours_go_by_the_colour_scheme() {
+    let of = |css: &str, dark: bool| {
+        let doc = parse_html(
+            format!("<p style='{css}; color: light-dark(red, blue)'>").as_bytes(),
+            None,
+        );
+        let mut cx = StyleContext::new(800.0, 600.0);
+        cx.color_scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        let map = compute_styles(&doc, &cx);
+        let p = doc
+            .descendants(doc.root())
+            .find(|n| doc.tag(*n) == Some(lean_dom::atoms::P));
+        map.get(p.unwrap()).unwrap().text.color
+    };
+    assert_eq!(of("", true), RED);
+    assert_eq!(of("color-scheme: light dark", true), BLUE);
+    assert_eq!(of("color-scheme: light dark", false), RED);
+    assert_eq!(of("color-scheme: dark", false), BLUE);
+    assert_eq!(of("color-scheme: light", true), RED);
+}
+
+#[test]
+fn what_nobody_paints_is_not_supported() {
+    assert!(supports_property("text-box", "trim-both cap alphabetic"));
+    assert!(!supports_property("offset-path", "none"));
+    assert!(supports_property("touch-action", "none"));
+}
+
+// ----- transforms in space -----
+
+#[test]
+fn hints_for_layers_stay_flat() {
+    for (css, want) in [
+        (
+            "translate3d(0, 0, 0)",
+            TransformOp::Translate(lp(0.0), lp(0.0)),
+        ),
+        ("translateZ(0)", TransformOp::Translate(lp(0.0), lp(0.0))),
+        (
+            "translate3d(5px, 6px, 0)",
+            TransformOp::Translate(lp(5.0), lp(6.0)),
+        ),
+        ("scale3d(2, 3, 1)", TransformOp::Scale(2.0, 3.0)),
+        ("rotate3d(0, 0, -2, 30deg)", TransformOp::Rotate(-30.0)),
+        (
+            "matrix3d(1,2,0,0, 3,4,0,0, 0,0,1,0, 5,6,0,1)",
+            TransformOp::Matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ),
+    ] {
+        let s = inline(&format!("transform: {css}"));
+        assert_eq!(s.rare.transform[..], [want], "{css}");
+        assert!(!s.is_spatial() && s.holds_fixed(), "{css}");
+    }
+}
+
+fn lp(v: f32) -> LengthPercentage {
+    LengthPercentage::Px(v)
+}
+
+/// Where the flat steps of a style bring a point of a 200 x 100 box.
+fn seen(s: &ComputedStyle, (x, y): (f32, f32)) -> (f32, f32) {
+    let steps: Vec<_> = s.transforms().collect();
+    steps.into_iter().rev().fold((x, y), |(x, y), op| match op {
+        TransformOp::Matrix([a, b, c, d, e, f]) => (a * x + c * y + e, b * x + d * y + f),
+        TransformOp::Translate(u, v) => (x + u.resolve(200.0), y + v.resolve(100.0)),
+        TransformOp::Scale(u, v) => (x * u, y * v),
+        TransformOp::Rotate(a) => {
+            let (sin, cos) = a.to_radians().sin_cos();
+            (x * cos - y * sin, x * sin + y * cos)
+        }
+        TransformOp::Skew(..) => unreachable!(),
+    })
+}
+
+#[test]
+fn what_is_seen_of_space_without_perspective() {
+    for css in [
+        "transform: rotateY(180deg)",
+        "transform: rotateX(60deg) translate(10%, 20%)",
+        "transform: rotateY(90deg) translateZ(30px)",
+        "transform: translate(-50%, -50%) rotate3d(1, 2, 3, 40deg) scale3d(1, 2, 3) translate3d(50%, 25%, 9px)",
+        "transform: rotate(90deg) translate(50%, 10%) rotateX(20deg)",
+        "transform: matrix3d(1,0,3,0, 0,1,0,0, 0,2,1,0, 4,5,6,2)",
+        "rotate: y 45deg",
+        "translate: 1px 2px 3px; scale: 1 2 3",
+    ] {
+        let s = inline(css);
+        assert!(s.is_spatial(), "{css}");
+        let m = s.matrix(200.0, 100.0);
+        for (x, y) in [(0.0, 0.0), (200.0, 0.0), (30.0, 100.0)] {
+            let at = |i: usize| (m[i] * x + m[i + 4] * y + m[i + 12]) / m[15];
+            let (u, v) = seen(&s, (x, y));
+            assert!((u - at(0)).abs() < 1e-2 && (v - at(1)).abs() < 1e-2, "{css} {u} {v}");
+        }
+    }
+}
+
+#[test]
+fn transforms_in_space_as_scripts_see_them() {
+    let of = |css: &str| inline(&format!("transform: {css}")).transform_text(200.0, 100.0);
+    assert_eq!(of("none"), "none");
+    assert_eq!(of("translate3d(0, 0, 0)"), "matrix(1, 0, 0, 1, 0, 0)");
+    assert_eq!(of("translate(50%, 10px)"), "matrix(1, 0, 0, 1, 100, 10)");
+    assert_eq!(
+        of("translateZ(5px)"),
+        "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 5, 1)"
+    );
+    assert_eq!(
+        of("perspective(100px)"),
+        "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.01, 0, 0, 0, 1)"
+    );
+    for (css, name, want) in [
+        ("rotate: 0 1 0 45deg", "rotate", "y 45deg"),
+        ("rotate: 1 1 0 45deg", "rotate", "1 1 0 45deg"),
+        ("scale: 1 2 3", "scale", "1 2 3"),
+        ("translate: 1px 0 3px", "translate", "1px 0px 3px"),
+        (
+            "transform: rotateX(10deg) scale(2)",
+            "transform",
+            "rotate3d(1, 0, 0, 10deg) scale(2)",
+        ),
+    ] {
+        assert_eq!(
+            property_value(&inline(css), name).as_deref(),
+            Some(want),
+            "{css}"
+        );
+    }
+}
+
+#[test]
+fn odd_numbers_in_space() {
+    for css in [
+        "perspective(0) rotateY(1e38deg) translateZ(1e38px)",
+        "matrix3d(0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0)",
+        "rotate3d(0, 0, 0, 90deg) rotate3d(1e38, 1e38, 1e38, 1e38turn)",
+        "scale3d(1e38, 1e38, 1e38) scale3d(1e38, 1e38, 1e38) translateZ(1px)",
+        "translateX(50%) perspective(9px) rotateY(9deg) translateX(50%) rotateX(1deg) translate(50%, 50%)",
+    ] {
+        let s = inline(&format!("transform: {css}"));
+        assert!(!s.rare.transform.is_empty(), "{css}");
+        assert!(s.matrix(1e7, 1e7).iter().all(|v| v.is_finite()), "{css}");
+        assert!(s.transform_text(0.0, 0.0).starts_with("matrix"), "{css}");
+    }
+    assert!(inline("transform: rotate3d(1, 1, 45deg)")
+        .rare
+        .transform
+        .is_empty());
+    assert!(inline("transform: perspective(-1px)")
+        .rare
+        .transform
+        .is_empty());
+}
+
+#[test]
+fn perspective_and_preserved_space_hold_fixed_boxes() {
+    assert!(inline("perspective: 100px").holds_fixed());
+    assert!(inline("transform-style: preserve-3d").holds_fixed());
+    assert!(!inline("resize: both; transform-style: flat").holds_fixed());
+}
+
+#[test]
+fn font_resets_what_it_does_not_say() {
+    let kerning = |css: &str| {
+        let page = Page::new(&format!(
+            "<style>{css}</style><section style='font-kerning: none; font-optical-sizing: none'><div id=x class=a></div></section>"
+        ));
+        let s = page.style("x");
+        (
+            s.fine().font_kerning.as_str(),
+            s.fine().font_optical_sizing.as_str(),
+        )
+    };
+    for (css, want) in [
+        ("", ("none", "none")),
+        (".a { font: 12px serif }", ("auto", "auto")),
+        (".a { font: inherit }", ("none", "none")),
+        (".a { font: initial }", ("auto", "auto")),
+        (".a { font: var(--no, 12px serif) }", ("auto", "auto")),
+        (".a { font: var(--no) }", ("none", "none")),
+        (".a { font: 12px serif; font-kerning: normal }", ("normal", "auto")),
+        (".a { font-kerning: normal; font: 12px serif }", ("auto", "auto")),
+        (".a { font-kerning: normal; font: inherit }", ("none", "none")),
+        (".a { font-kerning: normal !important; font: 12px serif }", ("normal", "auto")),
+        ("@layer a { .a { font: 12px serif } } .a { font-kerning: revert-layer }", ("auto", "auto")),
+        ("@layer a { .a { font-kerning: normal } } .a { font: revert-layer }", ("normal", "none")),
+        ("@layer a { .a { font-kerning: normal } } .a { font: 1px a; font-kerning: revert-layer }", ("normal", "auto")),
+    ] {
+        assert_eq!(kerning(css), want, "{css}");
+    }
+}
+
+#[test]
+fn background_position_by_axis() {
+    let position = |css: &str| {
+        let page = Page::new(&format!(
+            "<style>{css}</style><div style='background-position: 7px 8px'><div id=x class=a></div></div>"
+        ));
+        let s = page.style("x");
+        let get = |p| lean_style::property_value(&s, p).unwrap();
+        let whole = get("background-position");
+        let (x, y) = (get("background-position-x"), get("background-position-y"));
+        if !whole.contains(',') {
+            assert_eq!(whole, format!("{x} {y}"));
+        }
+        whole
+    };
+    for (css, want) in [
+        ("", "0% 0%"),
+        (".a { background-position-x: 5px }", "5px 0%"),
+        (".a { background-position-y: bottom }", "0% 100%"),
+        (
+            ".a { background-position-x: right 10%; background-position-y: center }",
+            "90% 50%",
+        ),
+        // The later one counts.
+        (
+            ".a { background-position: 1px 2px; background-position-x: 5px }",
+            "5px 2px",
+        ),
+        (
+            ".a { background-position-x: 5px; background-position: 1px 2px }",
+            "1px 2px",
+        ),
+        (
+            ".a { background-position-x: 5px; background: red; background-position-y: 3px }",
+            "0% 3px",
+        ),
+        (
+            ".a { background-position-x: 5px !important; background-position: 1px 2px }",
+            "5px 2px",
+        ),
+        (".a { background-position-x: inherit }", "7px 0%"),
+        (
+            ".a { background-position: 1px 2px; background-position-x: initial }",
+            "0% 2px",
+        ),
+        (
+            ".a { --p: 4px; background: url(a) 1px 2px; background-position-x: var(--p) }",
+            "4px 2px",
+        ),
+        // From the shorthand of the layer below.
+        (
+            "@layer { .a { background-position: 1px 2px } } .a { background-position-x: revert-layer }",
+            "1px 2px",
+        ),
+        // Lists are repeated.
+        (
+            ".a { background-position: 1px 2px, 3px 4px; background-position-x: 5px }",
+            "5px 2px, 5px 4px",
+        ),
+        (
+            ".a { background-position-x: 1px, 2px; background-position-y: 9px }",
+            "1px 9px, 2px 9px",
+        ),
+        (".a { background-position-x: top }", "0% 0%"),
+        (".a { background-position-x: center 5px }", "0% 0%"),
+    ] {
+        assert_eq!(position(css), want, "{css}");
+    }
+}
+
+#[test]
+fn colours_of_wide_spaces() {
+    let color = |value: &str| {
+        let page = Page::new(&format!(
+            "<div id=x style='color: red; color: {value}'></div>"
+        ));
+        let c = page.style("x").text.color;
+        (c.r, c.g, c.b, c.a)
+    };
+    for (value, want) in [
+        ("color(srgb 0 0.5 1)", (0, 128, 255, 255)),
+        // White is white everywhere, and what sRGB lacks is cut off.
+        ("color(display-p3 1 1 1)", (255, 255, 255, 255)),
+        ("color(display-p3-linear 1 1 1)", (255, 255, 255, 255)),
+        ("color(a98-rgb 1 1 1)", (255, 255, 255, 255)),
+        ("color(prophoto-rgb 1 1 1)", (255, 255, 255, 255)),
+        ("color(rec2020 1 1 1)", (255, 255, 255, 255)),
+        ("color(display-p3 0 1 0 / 0.5)", (0, 255, 0, 128)),
+        ("color(display-p3 0.5 0.4 0.3)", (132, 101, 73, 255)),
+        // There and back.
+        (
+            "color(from rgb(10 100 200) display-p3 r g b)",
+            (10, 100, 200, 255),
+        ),
+        (
+            "color(from rgb(10 100 200) a98-rgb r g b)",
+            (10, 100, 200, 255),
+        ),
+        (
+            "color(from rgb(10 100 200) prophoto-rgb r g b)",
+            (10, 100, 200, 255),
+        ),
+        (
+            "color(from rgb(10 100 200) rec2020 r g b)",
+            (10, 100, 200, 255),
+        ),
+        ("color(display-p3 1e30 -1e30 none)", (255, 0, 255, 255)),
+        ("contrast-color(white)", (0, 0, 0, 255)),
+        ("contrast-color(navy)", (255, 255, 255, 255)),
+        ("alpha(from rgb(1 2 3) / 0.5)", (1, 2, 3, 128)),
+        ("rgb(10%, 20, 30%)", (255, 0, 0, 255)),
+    ] {
+        assert_eq!(color(value), want, "{value}");
+    }
+}
+
+#[test]
+fn conditions_as_text() {
+    let media = |t: &str| condition_text("media", t);
+    for (from, to) in [
+        ("", ""),
+        ("  all ", "all"),
+        ("all and (color)", "(color)"),
+        ("NOT all AND (Color)", "not all and (color)"),
+        ("only screen", "screen"),
+        (" ( color   ", "(color)"),
+        ("  color ), ( color", "not all, (color)"),
+        (" foo,", "foo, not all"),
+        ("screen,print", "screen, print"),
+        ("not and", "not all"),
+        ("(min-width:0px)", "(min-width: 0px)"),
+        ("(aspect-ratio:1/3)", "(aspect-ratio: 1 / 3)"),
+        ("(100px<=WIDTH<20em)", "(100px <= width < 20em)"),
+        ("(resolution: calc(6x / 2))", "(resolution: calc(3dppx))"),
+        ("(resolution: 2x)", "(resolution: 2x)"),
+        (
+            "(color)  and  ((hover)or (not (grid)))",
+            "(color) and ((hover) or (not (grid)))",
+        ),
+        (
+            "\\{screen and (--\\(FOO: bar)",
+            "\\{screen and (--\\(FOO: bar)",
+        ),
+        ("(orientation) and (color) or (grid)", "not all"),
+    ] {
+        assert_eq!(media(from), to, "{from}");
+    }
+    let container = |t: &str| condition_text("container", t);
+    for (from, to) in [
+        (
+            "\\!-name (inline-size > 200px    )",
+            "\\!-name (inline-size > 200px)",
+        ),
+        ("(calc(1em + 1px) >= width)", "(calc(1em + 1px) >= width)"),
+        ("(width),(height) ,--foo", "(width), (height), --foo"),
+        ("STyle(--foo:    )", "style(--foo: )"),
+        (
+            "style(((--FOO: BAR)) and (--bar: foo))",
+            "style(((--FOO: BAR)) and (--bar: foo))",
+        ),
+        (
+            "style(  ( --FOO: BAR) OR ( prop: val  ) )",
+            "style((--FOO: BAR) or ( prop: val  ))",
+        ),
+        (
+            "style(100px  > --\\{foo >10px)",
+            "style(100px > --\\{foo > 10px)",
+        ),
+    ] {
+        assert_eq!(container(from), to, "{from}");
+    }
+    assert_eq!(
+        condition_text("supports", " at-rule( @supports) and (color:red) "),
+        "at-rule(@supports) and (color:red)"
+    );
+    // Nothing to fall over.
+    media(&"(".repeat(5000));
+    container(&"style(".repeat(5000));
+}
+
+#[test]
+fn media_features_and_their_values() {
+    let mut cx = StyleContext::new(1000.0, 500.0);
+    cx.device_pixel_ratio = 2.0;
+    let is = |q: &str| MediaQueryList::parse(q).matches(&cx);
+    // A feature is known if it or its opposite is true.
+    let known = |f: &str| is(&format!("({f}), not all and ({f})"));
+    for f in [
+        "width >= -1px",
+        "min-width: -100px",
+        "0px < width <= 1000px",
+        "color",
+        "min-color: 8",
+        "color > 1",
+        "monochrome: 0",
+        "aspect-ratio: calc(-1)/2",
+        "resolution: calc(1x + 96dpi)",
+        "resolution < infinite",
+        "scripting: enabled",
+        "grid: 0",
+        "-webkit-transform-3d",
+    ] {
+        assert!(known(f), "{f}");
+    }
+    for f in [
+        "min-width",
+        "0px < width > 5px",
+        "width > = 0px",
+        "0px = width = 0px",
+        "dynamic-range: 0",
+        "color-gamut: dci-p3",
+        "prefers-contrast: high",
+        "min-grid: 0",
+        "min-orientation: portrait",
+        "resolution: 2",
+        "aspect-ratio: 1/-1",
+        "display-mode: random",
+        "color: 1.5",
+    ] {
+        assert!(!known(f), "{f}");
+    }
+    assert!(is(
+        "(resolution: calc(1x + 96dpi)) and (-webkit-min-device-pixel-ratio: 1.5)"
+    ));
+    assert!(is("screen and not (min-width: 2000px)"));
+    assert!(is("(max-aspect-ratio: 0/0)") && !is("(min-aspect-ratio: 0/0)"));
+    assert!(is("(resolution > calc(-1dppx * sign(17px - 1rem)))"));
+    assert!(!is("(scripting: none)"));
+}
+
+#[test]
+fn supports_what_is_known() {
+    for (text, want) in [
+        ("at-rule(@supports)", true),
+        ("at-rule(@support\\73)", true),
+        ("at-rule(@swash)", false),
+        ("at-rule(@media screen)", false),
+        ("font-format(TrueType)", true),
+        ("not font-format(\"woff\")", true),
+        ("not font-tech(features-opentype, variations)", true),
+        ("not (@page)", true),
+        ("not ({ something @with [ balanced ] parens })", true),
+        ("selector(&)", true),
+        ("selector(> a)", false),
+        ("selector(a, b)", false),
+        ("selector(:is(.a))", true),
+        ("selector(:is(:foo, .a))", false),
+        ("selector(::-webkit-unknown-pseudo)", false),
+        ("selector(x|a)", false),
+        ("color: red", true),
+    ] {
+        assert_eq!(supports_condition(text), want, "{text}");
+    }
+    let p = sheet(
+        "@namespace n 'http://a'; @supports selector(n|a) { #x { top: 1px } }\
+         @supports selector(m|a) { #x { left: 1px } }",
+    );
+    let l = &p.style("x").layout;
+    assert_eq!((&l.top, &l.left), (&px(1.0), &LengthOrAuto::Auto));
+}
+
+#[test]
+fn references_that_are_not_well_formed() {
+    for bad in [
+        "var(--b,!)",
+        "var(--b,;)",
+        "var(--b,!important)",
+        "var(b)",
+        "var()",
+        "var(--b x)",
+    ] {
+        let p = sheet(&format!(
+            "#x {{ color: red; color: {bad}; --a: 1px; --a: {bad}; top: var(--a) }}"
+        ));
+        let s = p.style("x");
+        assert_eq!((s.text.color, &s.layout.top), (RED, &px(1.0)), "{bad}");
+    }
+    let p = sheet("#x { color: red; color: var(--a, \"\n) }");
+    assert_eq!(p.style("x").text.color, RED);
+    let s = inline("--a: var(--b,); --c: {!;}; color: var(--b, red)");
+    assert_eq!(s.text.color, RED);
+}
+
+#[test]
+fn attributes_in_namespaces() {
+    let mut doc = parse_html(
+        b"<!doctype html><style>@namespace a url(http://a); @namespace b url(http://b);\
+          b|q { left: 1px } #x[a|t=v] { top: 1px } #x[|t] { right: 1px } #x[*|t] { bottom: 1px }\
+          </style><div id=x></div><div id=y></div>",
+        Some("utf-8"),
+    );
+    let find = |doc: &Document, id: &str| {
+        doc.descendants(doc.root())
+            .find(|&n| doc.attr_by_name(n, "id") == Some(id))
+            .unwrap()
+    };
+    let (x, y) = (find(&doc, "x"), find(&doc, "y"));
+    doc.set_attr_qualified(x, "http://a", "a:t", "v").unwrap();
+    let q = doc.create_element_qualified("http://b", "b:q");
+    let other = doc.create_element_qualified("http://a", "b:q");
+    doc.append_child(y, q).unwrap();
+    doc.append_child(y, other).unwrap();
+    let map = compute_styles(&doc, &StyleContext::new(1000.0, 500.0));
+    let l = &map.get(x).unwrap().layout;
+    assert_eq!(
+        (&l.top, &l.right, &l.bottom),
+        (&px(1.0), &LengthOrAuto::Auto, &px(1.0))
+    );
+    let left = |n| map.get(n).unwrap().layout.left.clone();
+    assert_eq!((left(q), left(other)), (px(1.0), LengthOrAuto::Auto));
 }

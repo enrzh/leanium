@@ -1,12 +1,15 @@
 //! Shorthand properties and the property name table.
 
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::sync::OnceLock;
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::more::{self as x, *};
 use crate::parse::{self as p, err, try_word, Cx, Res};
 use crate::properties::{parse_longhand, PropertyId, Value};
+use crate::rules::Keyed;
 use crate::values::*;
 use PropertyId as P;
 
@@ -26,7 +29,7 @@ macro_rules! shorthands {
             const NAMES: &'static [(&'static str, Shorthand)] =
                 &[("all", Shorthand::All), $(($name, Shorthand::$Id), $(($alias, Shorthand::$Id),)*)*];
 
-            fn longhands(self) -> &'static [PropertyId] {
+            pub(crate) fn longhands(self) -> &'static [PropertyId] {
                 match self {
                     Shorthand::All => PropertyId::ALL,
                     $(Shorthand::$Id => &[$(P::$long),*],)*
@@ -77,8 +80,25 @@ shorthands! {
         BackgroundColor, BackgroundImage, BackgroundRepeat, BackgroundPosition, BackgroundSize,
         BackgroundAttachment, BackgroundOrigin, BackgroundClip,
     ];
-    Font "font" => [FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily];
-    FontVariant "font-variant" => [FontVariantCaps];
+    Font "font" => [
+        FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily,
+        FontVariantLigatures, FontVariantNumeric, FontVariantEastAsian, FontVariantPosition, FontVariantEmoji,
+        FontKerning, FontFeatureSettings, FontVariationSettings, FontSizeAdjust, FontLanguageOverride,
+        FontOpticalSizing,
+    ];
+    FontVariant "font-variant" => [
+        FontVariantLigatures, FontVariantCaps, FontVariantNumeric, FontVariantEastAsian, FontVariantPosition,
+        FontVariantEmoji,
+    ];
+    TextEmphasis "text-emphasis" | "-webkit-text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
+    TextStroke "-webkit-text-stroke" => [TextStrokeWidth, TextStrokeColor];
+    BorderImage "border-image" | "-webkit-border-image" => [
+        BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat,
+    ];
+    MaskBorder "mask-border" => [
+        MaskBorderSource, MaskBorderSlice, MaskBorderWidth, MaskBorderOutset, MaskBorderRepeat, MaskBorderMode,
+    ];
+    Offset "offset" => [OffsetPosition, OffsetPath, OffsetDistance, OffsetRotate, OffsetAnchor];
     FontSynthesis "font-synthesis" => [FontSynthesisWeight, FontSynthesisStyle, FontSynthesisSmallCaps];
     ContainIntrinsicSize "contain-intrinsic-size" => [ContainIntrinsicWidth, ContainIntrinsicHeight];
     ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
@@ -99,6 +119,9 @@ shorthands! {
     ScrollPadding "scroll-padding" => [ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft];
     ScrollPaddingInline "scroll-padding-inline" => [ScrollPaddingLeft, ScrollPaddingRight];
     ScrollPaddingBlock "scroll-padding-block" => [ScrollPaddingTop, ScrollPaddingBottom];
+    ShortLineClamp "line-clamp" => [LineClamp, BlockEllipsis, Continue];
+    OldLineClamp "-webkit-line-clamp" => [LineClamp, BlockEllipsis, Continue];
+    TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
@@ -113,6 +136,13 @@ shorthands! {
     ];
     ColumnRule "column-rule" | "-webkit-column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
     Mask "mask" | "-webkit-mask" => [MaskImage, MaskRepeat, MaskPosition, MaskSize, MaskOrigin, MaskClip, MaskComposite];
+    Animation "animation" | "-webkit-animation" => [
+        AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount,
+        AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition,
+    ];
+    Transition "transition" | "-webkit-transition" => [
+        TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior,
+    ];
     Columns "columns" | "-webkit-columns" => [ColumnWidth, ColumnCount];
 }
 
@@ -126,7 +156,6 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("-webkit-column-break-before", P::BreakBefore),
     ("-webkit-column-break-after", P::BreakAfter),
     ("-webkit-column-break-inside", P::BreakInside),
-    ("line-clamp", P::LineClamp),
     ("-webkit-margin-start", P::MarginLeft),
     ("-webkit-margin-end", P::MarginRight),
     ("-webkit-padding-start", P::PaddingLeft),
@@ -181,6 +210,8 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("contain-intrinsic-block-size", P::ContainIntrinsicHeight),
     ("font-width", P::FontStretch),
     ("-moz-tab-size", P::TabSize),
+    ("-moz-text-size-adjust", P::TextSizeAdjust),
+    ("color-adjust", P::PrintColorAdjust),
     ("-moz-appearance", P::Appearance),
 ];
 
@@ -370,12 +401,36 @@ impl Value {
 
 /// Longhands that also exist with a `-webkit-` prefix.
 const PREFIXED: &[PropertyId] = &[
+    P::TextSizeAdjust,
+    P::TextDecorationLine,
+    P::TextDecorationStyle,
+    P::TextDecorationColor,
+    P::TextDecorationSkipInk,
+    P::TextEmphasisStyle,
+    P::TextEmphasisColor,
+    P::TextEmphasisPosition,
+    P::FontFeatureSettings,
+    P::FontKerning,
+    P::FontVariantLigatures,
+    P::LineBreak,
+    P::HyphenateCharacter,
+    P::PrintColorAdjust,
+    P::Perspective,
+    P::PerspectiveOrigin,
+    P::TransformStyle,
+    P::BackfaceVisibility,
+    P::BoxDecorationBreak,
+    P::ShapeOutside,
+    P::ShapeMargin,
+    P::ShapeImageThreshold,
     P::Transform,
     P::TransformOrigin,
     P::BoxSizing,
     P::BoxShadow,
     P::Appearance,
     P::Hyphens,
+    P::HyphenateCharacter,
+    P::LineBreak,
     P::FlexDirection,
     P::FlexWrap,
     P::FlexGrow,
@@ -414,7 +469,111 @@ const PREFIXED: &[PropertyId] = &[
     P::BackdropFilter,
     P::ClipPath,
     P::TextOrientation,
+    P::AnimationName,
+    P::AnimationDuration,
+    P::AnimationTimingFunction,
+    P::AnimationIterationCount,
+    P::AnimationDirection,
+    P::AnimationPlayState,
+    P::AnimationDelay,
+    P::AnimationFillMode,
+    P::TransitionProperty,
+    P::TransitionDuration,
+    P::TransitionTimingFunction,
+    P::TransitionDelay,
 ];
+
+impl Shorthand {
+    /// So many of the longhands of `font` have a value in it.
+    const FONT_SET: usize = 7;
+
+    /// The longhands that `font` only resets.
+    pub fn font_rest() -> &'static [PropertyId] {
+        &Shorthand::Font.longhands()[Self::FONT_SET..]
+    }
+}
+
+/// All names, in lower case.
+struct Table {
+    /// Positions in `entries` plus one, by hash; 0 is free.
+    slots: Box<[u16]>,
+    entries: Box<[Entry]>,
+}
+
+struct Entry {
+    name: &'static str,
+    property: Property,
+    /// See [`Flow`].
+    logical: bool,
+    /// There is also one with `-webkit-` before it.
+    prefixed: bool,
+}
+
+impl Table {
+    /// Twice as many as there are names, at least.
+    const SLOTS: usize = 1024;
+
+    fn new() -> Table {
+        // The value of the exception is only valid in the built-in sheet.
+        let long = P::ALL.iter().filter(|id| {
+            matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
+        });
+        let long = long.map(|&id| (id.name(), Property::Long(id)));
+        let aliases = ALIASES.iter().map(|&(n, id)| (n, Property::Long(id)));
+        let short = Shorthand::NAMES
+            .iter()
+            .map(|&(n, s)| (n, Property::Short(s)));
+        // The later ones win.
+        let all: HashMap<&'static str, Property> = long.chain(aliases).chain(short).collect();
+        let mut table = Table {
+            slots: vec![0; Self::SLOTS].into(),
+            entries: Box::default(),
+        };
+        assert!(all.len() < Self::SLOTS / 4 * 3);
+        let entry = |(name, property)| Entry {
+            name,
+            property,
+            logical: Property::is_logical(name),
+            prefixed: PREFIXED.iter().any(|id| id.name() == name),
+        };
+        table.entries = all.into_iter().map(entry).collect();
+        for (i, e) in table.entries.iter().enumerate() {
+            let mut at = Table::start(e.name);
+            while table.slots[at] != 0 {
+                at = (at + 1) % Self::SLOTS;
+            }
+            table.slots[at] = i as u16 + 1;
+        }
+        table
+    }
+
+    fn start(name: &str) -> usize {
+        let mut h = Keyed::default();
+        h.write(name.as_bytes());
+        h.finish() as usize % Self::SLOTS
+    }
+
+    fn entry(&self, name: &str) -> Option<&Entry> {
+        let mut at = Table::start(name);
+        loop {
+            // There are always free slots.
+            let i = usize::from(self.slots[at]).checked_sub(1)?;
+            let e = &self.entries[i];
+            if e.name == name {
+                return Some(e);
+            }
+            at = (at + 1) % Self::SLOTS;
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<(Property, bool)> {
+        let own = self.entry(name).or_else(|| {
+            let e = self.entry(name.strip_prefix("-webkit-")?)?;
+            e.prefixed.then_some(e)
+        })?;
+        Some((own.property, own.logical))
+    }
+}
 
 impl Property {
     /// Looks a name up, ASCII case-insensitively.
@@ -424,42 +583,13 @@ impl Property {
 
     /// Also tells whether it is a logical property, see [`Flow`].
     pub fn look_up(name: &str) -> Option<(Property, bool)> {
-        static TABLE: OnceLock<HashMap<String, (Property, bool)>> = OnceLock::new();
-        let table = TABLE.get_or_init(|| {
-            // The value of the exception is only valid in the built-in sheet.
-            let long = P::ALL.iter().filter(|id| {
-                matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
-            });
-            let mut t: HashMap<String, Property> = long
-                .map(|&id| (id.name().to_owned(), Property::Long(id)))
-                .collect();
-            t.extend(
-                ALIASES
-                    .iter()
-                    .map(|&(n, id)| (n.to_owned(), Property::Long(id))),
-            );
-            t.extend(
-                PREFIXED
-                    .iter()
-                    .map(|&id| (format!("-webkit-{}", id.name()), Property::Long(id))),
-            );
-            t.extend(
-                Shorthand::NAMES
-                    .iter()
-                    .map(|&(n, s)| (n.to_owned(), Property::Short(s))),
-            );
-            let logical = |n: String, p| {
-                let logical = Property::is_logical(&n);
-                (n, (p, logical))
-            };
-            t.into_iter().map(|(n, p)| logical(n, p)).collect()
-        });
+        static TABLE: OnceLock<Table> = OnceLock::new();
+        let table = TABLE.get_or_init(Table::new);
         match table.get(name) {
-            Some(p) => Some(*p),
             None if name.bytes().any(|b| b.is_ascii_uppercase()) => {
-                table.get(&name.to_ascii_lowercase()).copied()
+                table.get(&name.to_ascii_lowercase())
             }
-            None => None,
+            found => found,
         }
     }
 
@@ -480,9 +610,22 @@ impl Property {
             Property::Short(Shorthand::All) => P::ALL
                 .iter()
                 .copied()
-                .filter(|&id| id != P::Direction)
+                .filter(|&id| id != P::Direction && id.whole().is_none())
                 .for_each(f),
             Property::Short(s) => s.longhands().iter().copied().for_each(f),
+        }
+    }
+
+    /// The properties that a declaration of this one is kept as. They are the
+    /// longhands, but for what `font` only resets there is one for all.
+    pub fn for_each_declared(self, mut f: impl FnMut(PropertyId)) {
+        match self {
+            Property::Short(Shorthand::Font) => {
+                let (set, _) = Shorthand::Font.longhands().split_at(Shorthand::FONT_SET);
+                set.iter().copied().for_each(&mut f);
+                f(P::FontRest);
+            }
+            _ => self.for_each_longhand(f),
         }
     }
 
@@ -622,8 +765,17 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::PlaceItems
         | S::PlaceSelf => {
             let state = i.state();
-            out.push(parse_longhand(ids[0], i, cx)?);
+            let first = parse_longhand(ids[0], i, cx)?;
+            let baseline = matches!(
+                first,
+                Value::AlignContent(Align::Baseline | Align::LastBaseline)
+            );
+            out.push(first);
             if i.is_exhausted() {
+                if baseline {
+                    out.push(Value::JustifyContent(Align::Start));
+                    return Ok(());
+                }
                 i.reset(&state);
             }
             out.push(parse_longhand(ids[1], i, cx)?);
@@ -661,6 +813,33 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             out.push(Value::ContainerType(kind));
             Ok(())
         }
+        S::ShortLineClamp | S::OldLineClamp => {
+            let old = s == S::OldLineClamp;
+            let dots = || Some("\u{2026}".into());
+            let (mut lines, mut ellipsis, mut rest) = (None, None, Continue::Auto);
+            if !p::try_word(i, "none") {
+                while set(&mut lines, i, |i| match p::max_lines(i, cx)? {
+                    Some(n) => Ok(n),
+                    None => err(),
+                }) || !old && set(&mut ellipsis, i, |i| p::block_ellipsis(i, cx))
+                {}
+                if lines.is_none() && ellipsis.is_none() {
+                    return err();
+                }
+                let legacy = !old && p::try_word(i, "-webkit-legacy");
+                rest = match old || legacy {
+                    true => Continue::Legacy,
+                    false => Continue::Collapse,
+                };
+                ellipsis = ellipsis.or_else(|| Some(dots()));
+            }
+            out.extend([
+                Value::LineClamp(lines),
+                Value::BlockEllipsis(ellipsis.flatten()),
+                Value::Continue(rest),
+            ]);
+            Ok(())
+        }
         S::TextWrap => {
             let (mut mode, mut style) = (None, None);
             while set(&mut mode, i, |i| p::text_wrap_mode(i, cx))
@@ -676,12 +855,108 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             Ok(())
         }
         S::WhiteSpace => {
-            let v = p::white_space(i, cx)?;
-            let mode = match v {
+            let (mut kind, mut mode) = (None, None);
+            loop {
+                let known = [
+                    ("collapse", WhiteSpace::Normal),
+                    ("preserve", WhiteSpace::PreWrap),
+                    ("preserve-breaks", WhiteSpace::PreLine),
+                ];
+                if set(&mut mode, i, |i| p::text_wrap_mode(i, cx)) {
+                    continue;
+                }
+                let word = known.iter().find(|k| kind.is_none() && try_word(i, k.0));
+                match word {
+                    Some(k) => kind = Some(k.1),
+                    None => break,
+                }
+            }
+            if kind.is_none() && mode.is_none() {
+                kind = Some(p::white_space(i, cx)?);
+            }
+            // `nowrap` alone was taken as whether lines wrap, which is the same.
+            let kind = kind.unwrap_or(WhiteSpace::Normal);
+            let own = match kind {
                 WhiteSpace::Nowrap | WhiteSpace::Pre => TextWrapMode::Nowrap,
                 _ => TextWrapMode::Wrap,
             };
-            out.extend([Value::WhiteSpace(v), Value::TextWrapMode(mode)]);
+            let mode = mode.unwrap_or(own);
+            let kind = match (kind, mode) {
+                (WhiteSpace::Normal, TextWrapMode::Nowrap) => WhiteSpace::Nowrap,
+                (WhiteSpace::PreWrap, TextWrapMode::Nowrap) => WhiteSpace::Pre,
+                (kind, _) => kind,
+            };
+            out.extend([Value::WhiteSpace(kind), Value::TextWrapMode(mode)]);
+            Ok(())
+        }
+        S::TextEmphasis => {
+            let (mut style, mut color) = (None, None);
+            while set(&mut style, i, |i| x::emphasis_style(i, cx))
+                || set(&mut color, i, |i| p::color(i, cx))
+            {}
+            if style.is_none() && color.is_none() {
+                return err();
+            }
+            out.push(Value::TextEmphasisStyle(
+                style.unwrap_or(EmphasisStyle::None),
+            ));
+            out.push(Value::TextEmphasisColor(color.unwrap_or(Color::Current)));
+            Ok(())
+        }
+        S::TextStroke => {
+            let (mut width, mut color) = (None, None);
+            while set(&mut width, i, |i| p::line_width(i, cx))
+                || set(&mut color, i, |i| p::color(i, cx))
+            {}
+            if width.is_none() && color.is_none() {
+                return err();
+            }
+            out.push(Value::TextStrokeWidth(width.unwrap_or(0.0)));
+            out.push(Value::TextStrokeColor(color.unwrap_or(Color::Current)));
+            Ok(())
+        }
+        S::TextBox => {
+            let (mut trim, mut edge) = (None, None);
+            if !try_word(i, "normal") {
+                while set(&mut trim, i, |i| p::text_box_trim(i, cx))
+                    || set(&mut edge, i, |i| x::text_box_edge(i, cx))
+                {}
+                if trim.is_none() && edge.is_none() {
+                    return err();
+                }
+                trim = trim.or(Some(TextBoxTrim::TrimBoth));
+            }
+            out.push(Value::TextBoxTrim(trim.unwrap_or(TextBoxTrim::None)));
+            out.push(Value::TextBoxEdge(edge.unwrap_or_default()));
+            Ok(())
+        }
+        S::BorderImage | S::MaskBorder => image_border(s == S::MaskBorder, i, cx, out),
+        S::Offset => {
+            let position = i.try_parse(|i| x::offset_position(i, cx)).ok();
+            let path = i.try_parse(|i| x::offset_path(i, cx)).ok();
+            if position.is_none() && path.is_none() {
+                return err();
+            }
+            let (mut distance, mut turn, mut anchor) = (None, None, None);
+            if path.is_some() {
+                while set(&mut distance, i, |i| p::length_percentage(i, cx))
+                    || set(&mut turn, i, |i| x::offset_rotate(i, cx))
+                {}
+            }
+            if slash(i) {
+                anchor = x::auto_position(i, cx)?;
+            }
+            let turn = turn.unwrap_or(OffsetRotate {
+                auto: true,
+                angle: 0.0,
+            });
+            out.extend([
+                Value::OffsetPosition(position.unwrap_or(OffsetPosition::Normal)),
+                Value::OffsetPath(path.flatten()),
+                Value::OffsetDistance(distance.unwrap_or(LengthPercentage::ZERO)),
+                Value::OffsetRotate(turn),
+                Value::OffsetAnchor(anchor),
+            ]);
             Ok(())
         }
         S::Border
@@ -699,18 +974,55 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             }
             Ok(())
         }
+        S::Animation => crate::motion::animation(i, cx, out),
+        S::Transition => crate::motion::transition(i, cx, out),
         S::BorderRadius => border_radius(i, cx, out),
         S::Background => background(i, cx, out),
         S::Mask => mask(i, cx, out),
-        S::Font => font(i, cx, out),
+        S::Font => {
+            font(i, cx, out)?;
+            // What the shorthand cannot say goes back to the start.
+            out.push(Value::FontRest(false));
+            Ok(())
+        }
         S::FontVariant => {
-            let mut caps = FontVariantCaps::Normal;
-            while let Ok(word) = i.expect_ident_cloned() {
-                if let Some(c) = FontVariantCaps::from_keyword(&word) {
-                    caps = c;
+            let (mut ligatures, mut numeric) = (LigatureSet::NONE, NumericSet::NONE);
+            let (mut asian, mut caps) = (EastAsianSet::NONE, None);
+            let (mut position, mut emoji) = (None, None);
+            if !try_word(i, "normal") {
+                let mut any = false;
+                // `none` is about ligatures, and stands alone.
+                while ligatures.add(i)
+                    || numeric.add(i)
+                    || asian.add(i)
+                    || set(&mut caps, i, |i| p::font_variant_caps(i, cx))
+                    || set(&mut position, i, |i| p::font_variant_position(i, cx))
+                    || set(&mut emoji, i, |i| p::font_variant_emoji(i, cx))
+                {
+                    if ligatures.has("none") {
+                        if any {
+                            return err();
+                        }
+                        any = true;
+                        break;
+                    }
+                    any = true;
+                }
+                let normal = caps == Some(FontVariantCaps::Normal)
+                    || position == Some(FontVariantPosition::Normal)
+                    || emoji == Some(FontVariantEmoji::Normal);
+                if !any || normal {
+                    return err();
                 }
             }
-            out.push(Value::FontVariantCaps(caps));
+            out.extend([
+                Value::FontVariantLigatures(ligatures),
+                Value::FontVariantCaps(caps.unwrap_or(FontVariantCaps::Normal)),
+                Value::FontVariantNumeric(numeric),
+                Value::FontVariantEastAsian(asian),
+                Value::FontVariantPosition(position.unwrap_or(FontVariantPosition::Normal)),
+                Value::FontVariantEmoji(emoji.unwrap_or(FontVariantEmoji::Normal)),
+            ]);
             Ok(())
         }
         S::FontSynthesis => {
@@ -823,15 +1135,18 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         S::GridTemplate => grid_template(i, cx, out),
         S::Grid => grid(i, cx, out),
         S::Columns => {
-            let mut width = None;
-            let mut count = None;
+            let (mut width, mut count, mut autos) = (None, None, 0);
             while !i.is_exhausted() {
-                if try_word(i, "auto")
-                    || set(&mut count, i, |i| p::optional_count(i, cx))
-                    || set(&mut width, i, |i| p::column_width(i, cx))
+                if try_word(i, "auto") {
+                    autos += 1;
+                } else if !(set(&mut count, i, |i| p::column_count(i, cx))
+                    || set(&mut width, i, |i| p::column_width(i, cx)))
                 {
-                    continue;
+                    return err();
                 }
+            }
+            let given = usize::from(width.is_some()) + usize::from(count.is_some());
+            if !(1..=2).contains(&(autos + given)) {
                 return err();
             }
             out.push(Value::ColumnWidth(width.flatten()));
@@ -951,7 +1266,7 @@ fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         let (mut attachment, mut origin, mut clip) = (None, None, None);
         let mut any = false;
         while !i.is_exhausted() {
-            if set(&mut position, i, |i| p::position_2d(i, cx)) {
+            if set(&mut position, i, |i| p::layer_position(i, cx)) {
                 if slash(i) {
                     size = Some(p::background_size(i, cx)?);
                 }
@@ -1008,7 +1323,7 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     let (mut origins, mut clips, mut composites) = (vec![], vec![], vec![]);
     i.parse_comma_separated(|i| -> Res<()> {
         let (mut image, mut repeat, mut position, mut size) = (None, None, None, None);
-        let (mut origin, mut clip, mut composite) = (None, None, None);
+        let (mut origin, mut clip, mut composite, mut mode) = (None, None, None, None);
         let mut any = false;
         while !i.is_exhausted() {
             if set(&mut position, i, |i| p::position_2d(i, cx)) {
@@ -1020,7 +1335,12 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
                 || set(&mut origin, i, |i| p::mask_box(i, cx))
                 || set(&mut clip, i, |i| p::mask_box(i, cx))
                 || set(&mut composite, i, |i| p::mask_composite(i, cx))
-                || MODES.iter().any(|m| try_word(i, m)))
+                || set(&mut mode, i, |i| {
+                    match MODES.iter().any(|m| try_word(i, m)) {
+                        true => Ok(()),
+                        false => err(),
+                    }
+                }))
             {
                 return err();
             }
@@ -1056,6 +1376,61 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         Value::MaskClip(clips.into()),
         Value::MaskComposite(composites.into()),
     ]);
+    Ok(())
+}
+
+/// `border-image` and `mask-border`.
+fn image_border(mask: bool, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let (mut source, mut slice, mut repeat, mut mode) = (None, None, None, None);
+    let (mut width, mut outset) = (None, None);
+    let mut any = false;
+    loop {
+        if set(&mut slice, i, |i| x::image_slice(i, cx)) {
+            if slash(i) {
+                width = i.try_parse(|i| x::image_width(i, cx)).ok();
+                if slash(i) {
+                    outset = Some(x::image_outset(i, cx)?);
+                } else if width.is_none() {
+                    return err();
+                }
+            }
+        } else if !(set(&mut source, i, |i| x::image_source(i, cx))
+            || set(&mut repeat, i, |i| x::image_repeat(i, cx))
+            || mask && set(&mut mode, i, |i| p::mask_border_mode(i, cx)))
+        {
+            break;
+        }
+        any = true;
+    }
+    if !any {
+        return err();
+    }
+    let source = source.unwrap_or(BackgroundImage::None);
+    let repeat = repeat.unwrap_or(ImageRepeat {
+        x: BorderRepeat::Stretch,
+        y: BorderRepeat::Stretch,
+    });
+    let outset = outset.unwrap_or(ImageSides::All(ImageSide::Number(0.0)));
+    if mask {
+        out.extend([
+            Value::MaskBorderSource(source),
+            Value::MaskBorderSlice(slice.unwrap_or(ImageSlice::NOTHING)),
+            Value::MaskBorderWidth(width.unwrap_or(ImageSides::All(ImageSide::Auto))),
+            Value::MaskBorderOutset(outset),
+            Value::MaskBorderRepeat(repeat),
+            Value::MaskBorderMode(mode.unwrap_or(MaskBorderMode::Alpha)),
+        ]);
+    } else {
+        // `border` should reset these, too, but does not: every border on a
+        // page would have to pay for it.
+        out.extend([
+            Value::BorderImageSource(source),
+            Value::BorderImageSlice(slice.unwrap_or(ImageSlice::FULL)),
+            Value::BorderImageWidth(width.unwrap_or(ImageSides::All(ImageSide::Number(1.0)))),
+            Value::BorderImageOutset(outset),
+            Value::BorderImageRepeat(repeat),
+        ]);
+    }
     Ok(())
 }
 
@@ -1130,7 +1505,7 @@ fn list_style(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         if try_word(i, "none") {
             nones += 1;
         } else if !(set(&mut position, i, |i| p::list_style_position(i, cx))
-            || set(&mut image, i, |i| p::url_or_none(i, cx))
+            || set(&mut image, i, |i| p::list_image(i, cx))
             || set(&mut kind, i, |i| p::list_style_type(i, cx)))
         {
             return err();
@@ -1218,10 +1593,23 @@ fn grid_template(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     let mut rows = Vec::new();
     let mut strings = Vec::new();
     loop {
-        while let Ok(n) = i.try_parse(p::line_names) {
-            rows.push(GridTrack::LineNames(n));
-        }
+        // The ones after a row, and the ones before the next.
+        let names = i.try_parse(p::line_names).ok();
+        let more = match strings.is_empty() {
+            true => None,
+            false => i.try_parse(p::line_names).ok(),
+        };
+        let two = more.is_some();
+        rows.extend(
+            [names, more]
+                .into_iter()
+                .flatten()
+                .map(GridTrack::LineNames),
+        );
         let Ok(s) = i.try_parse(|i| i.expect_string_cloned()) else {
+            if two {
+                return err();
+            }
             break;
         };
         strings.push(s.to_string());
@@ -1235,7 +1623,11 @@ fn grid_template(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     }
     let areas = p::areas_from_rows(&strings)?;
     let columns = if slash(i) {
-        p::grid_template(i, cx)?
+        let columns = p::grid_template(i, cx)?;
+        if columns.is_empty() {
+            return err();
+        }
+        columns
     } else {
         List::EMPTY
     };

@@ -12,7 +12,7 @@ use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::rules::{FastMap, PageSet};
 use crate::shorthands::{parse_property, Property};
-use crate::vars::{has_substitution, CustomValue};
+use crate::vars::{has_substitution, is_well_formed, CustomValue};
 
 /// The CSS-wide keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +72,8 @@ pub(crate) struct Block {
     normal: usize,
     /// What the parent has to be like.
     pub query: Option<Rc<StyleQuery>>,
+    /// It is in `@starting-style`.
+    pub starting: bool,
 }
 
 impl Block {
@@ -107,6 +109,23 @@ impl Block {
     pub fn is_empty(&self) -> bool {
         self.decls.is_empty()
     }
+
+    /// A block of an animation.
+    pub fn of(decls: Vec<Decl>) -> Block {
+        Block {
+            normal: decls.len(),
+            decls: decls.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The custom properties among the normal declarations.
+    pub fn customs(&self) -> impl Iterator<Item = &Rc<str>> {
+        self.normal().iter().filter_map(|d| match d {
+            Decl::Custom(c) => Some(&c.0),
+            _ => None,
+        })
+    }
 }
 
 /// The texts and declarations of a sheet so far. Those with the same text are
@@ -127,6 +146,14 @@ impl Shared {
         let new: Rc<str> = text.into();
         self.texts.insert(new.clone());
         new
+    }
+
+    /// Whether the text can be the value of a custom property or have
+    /// references. One that is known was looked at before.
+    fn is_fine(&self, text: &str) -> bool {
+        // Without these there is nothing that could be wrong.
+        let suspicious = |b: u8| matches!(b, b'(' | b'"' | b'\'' | b'[' | b'{');
+        !text.bytes().any(suspicious) || self.texts.contains(text) || is_well_formed(text)
     }
 
     fn custom(&mut self, name: &str, value: Option<Wide>, text: &str) -> Rc<Custom> {
@@ -184,6 +211,11 @@ impl BlockBuilder {
         self.normal.is_empty() && self.important.is_empty()
     }
 
+    /// Whether something was added with `!important`.
+    pub fn is_important(&self) -> bool {
+        !self.important.is_empty()
+    }
+
     /// Takes the declarations collected so far; the builder can be reused.
     pub fn finish(&mut self) -> Block {
         let normal = self.normal.len();
@@ -192,7 +224,14 @@ impl BlockBuilder {
             decls: self.normal.drain(..).collect(),
             normal,
             query: None,
+            starting: false,
         }
+    }
+
+    /// The same without what is important, for keyframes.
+    pub fn finish_frame(&mut self) -> Block {
+        self.important.clear();
+        self.finish()
     }
 
     /// Adds `name: text`; `text` may end in `!important`. Returns false, and
@@ -229,7 +268,7 @@ impl BlockBuilder {
         };
         let wide = Wide::from_keyword(text);
         let Some(property) = property else {
-            if name.len() == 2 {
+            if name.len() == 2 || wide.is_none() && !self.shared.is_fine(text) {
                 return false;
             }
             out.push(Decl::Custom(self.shared.custom(name, wide, text)));
@@ -239,17 +278,20 @@ impl BlockBuilder {
             return false;
         }
         if let Some(w) = wide {
-            property.for_each_longhand(|id| out.push(Decl::Wide(id, w, logical)));
+            property.for_each_declared(|id| out.push(Decl::Wide(id, w, logical)));
             return true;
         }
         let has_var = has_substitution(text);
+        if has_var && !self.shared.is_fine(text) {
+            return false;
+        }
         if !has_var {
             let cx = Cx::probe(&self.env, &self.initial);
             self.values.clear();
             if parse_property(property, text, &cx, &mut self.values).is_err() {
                 return false;
             }
-            if !cx.dependent.get() {
+            if !cx.dependent.get() && !cx.modern.get() {
                 out.extend(self.values.drain(..).map(match logical {
                     true => Decl::Logical,
                     false => Decl::Value,
@@ -268,7 +310,7 @@ impl BlockBuilder {
                 env: self.env.clone(),
             })
         });
-        property.for_each_longhand(|id| out.push(Decl::Late(id, late.clone())));
+        property.for_each_declared(|id| out.push(Decl::Late(id, late.clone())));
         true
     }
 }
@@ -377,6 +419,35 @@ fn is_shape(text: &str) -> bool {
     shapes.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
+/// Properties that scripts can read and animate, but that nobody lays out or
+/// paints yet. A page that asks first gets to know, so that it can do without.
+const AWAITED: &[&str] = &[
+    "corner-shape",
+    "font-palette",
+    "font-size-adjust",
+    "hanging-punctuation",
+    "interpolate-size",
+    "mask-border",
+    "offset",
+    "shape-image-threshold",
+    "shape-margin",
+    "shape-outside",
+    "text-emphasis",
+    "view-transition-name",
+    "zoom",
+];
+
+/// Whether a property, or the shorthand that it belongs to, is one of these.
+fn is_awaited(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("-webkit-").unwrap_or(&name);
+    let part = |a: &&str| {
+        name.strip_prefix(*a)
+            .is_some_and(|r| r.is_empty() || r.starts_with('-'))
+    };
+    AWAITED.iter().any(|a| part(a))
+}
+
 /// Shapes and filters that are not painted; they only change the order of
 /// layers and where fixed boxes belong.
 fn only_stacks(name: &str, text: &str) -> bool {
@@ -446,6 +517,27 @@ impl RuleBodyItemParser<'_, (), ()> for BodyParser<'_> {
     }
 }
 
+/// Parses the inside of a keyframe.
+pub(crate) fn parse_frame(input: &mut Parser, builder: &mut BlockBuilder) -> Block {
+    for _ in RuleBodyParser::new(input, &mut BodyParser(builder)) {}
+    builder.finish_frame()
+}
+
+/// Parses the declarations of keyframes that a script made.
+pub(crate) fn parse_frames_text<'t>(
+    frames: impl Iterator<Item = &'t str>,
+    cx: &crate::StyleContext,
+) -> Vec<Block> {
+    let env = Rc::new(Env {
+        base: cx.base_url.as_ref().map(|u| Rc::new(u.clone())),
+        quirks: false,
+        ua: false,
+    });
+    let mut builder = BlockBuilder::new(env);
+    let mut one = |css| parse_frame(&mut Parser::new(css), &mut builder);
+    frames.map(&mut one).collect()
+}
+
 /// Parses the inside of a `{}` block.
 pub(crate) fn parse_body(input: &mut Parser, builder: &mut BlockBuilder) -> Block {
     for _ in RuleBodyParser::new(input, &mut BodyParser(builder)) {}
@@ -461,5 +553,7 @@ pub(crate) fn parse_style_attribute(text: &str, env: &Rc<Env>) -> Block {
 /// `CSS.supports(name, value)`.
 pub fn supports_property(name: &str, value: &str) -> bool {
     // Pages have to know that these are not painted.
-    !only_stacks(name, value) && BlockBuilder::new(Rc::default()).add(name, value)
+    !is_awaited(name)
+        && !only_stacks(name, value)
+        && BlockBuilder::new(Rc::default()).add(name, value)
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, Databases, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -178,6 +178,66 @@ impl JsHost for Relay {
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         self.0.borrow_mut().computed_style(view, node, property)
+    }
+
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        self.0.borrow_mut().user_state(node)
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.0.borrow_mut().allows_fullscreen()
+    }
+
+    fn request_fullscreen(&mut self, view: &DomView, element: Option<NodeId>) -> bool {
+        self.0.borrow_mut().request_fullscreen(view, element)
+    }
+
+    fn css_value(&mut self, property: &str, value: &str) -> CssValue {
+        self.0.borrow_mut().css_value(property, value)
+    }
+
+    fn animates(&mut self) -> bool {
+        self.0.borrow_mut().animates()
+    }
+
+    fn animate(&mut self, view: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
+        self.0.borrow_mut().animate(view, request)
+    }
+
+    fn set_animation_clock(&mut self, view: &DomView, id: AnimationNumber, clock: AnimationClock) {
+        self.0.borrow_mut().set_animation_clock(view, id, clock)
+    }
+
+    fn set_animation_timing(&mut self, view: &DomView, id: AnimationNumber, timing: AnimationTiming) {
+        self.0.borrow_mut().set_animation_timing(view, id, timing)
+    }
+
+    fn set_animation_keyframes(&mut self, view: &DomView, id: AnimationNumber, keyframes: Vec<AnimationKeyframe>, composite: AnimationComposite) {
+        self.0.borrow_mut().set_animation_keyframes(view, id, keyframes, composite)
+    }
+
+    fn animation_keyframes(&mut self, view: &DomView, id: AnimationNumber) -> Vec<AnimationKeyframe> {
+        self.0.borrow_mut().animation_keyframes(view, id)
+    }
+
+    fn animation(&mut self, view: &DomView, id: AnimationNumber) -> Option<AnimationInfo> {
+        self.0.borrow_mut().animation(view, id)
+    }
+
+    fn animations(&mut self, view: &DomView, node: Option<NodeId>, below: bool) -> Vec<AnimationNumber> {
+        self.0.borrow_mut().animations(view, node, below)
+    }
+
+    fn animation_styles(&mut self, view: &DomView, id: AnimationNumber) -> Option<Vec<(String, String)>> {
+        self.0.borrow_mut().animation_styles(view, id)
+    }
+
+    fn persist_animation(&mut self, view: &DomView, id: AnimationNumber) {
+        self.0.borrow_mut().persist_animation(view, id)
+    }
+
+    fn drop_animation(&mut self, id: AnimationNumber) {
+        self.0.borrow_mut().drop_animation(id)
     }
 
     fn document_write(&mut self, document: &mut Document, markup: &str) -> WriteOutcome {

@@ -7,9 +7,9 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, OverflowWrap,
-    Position, TextAlign, TextOverflow, TextWrapStyle, UnicodeBidi, VerticalAlign, WhiteSpace,
-    WordBreak,
+    BaselineSource, BorderStyle, BoxDecorationBreak, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto,
+    LineBreak, OverflowWrap, Position, TextAlign, TextAlignLast, TextBoxTrim, TextJustify,
+    TextOverflow, TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
@@ -145,6 +145,15 @@ struct Group {
     at_bottom: bool,
 }
 
+/// An end of a box whose edges are on all of its lines.
+struct Around {
+    off: u32,
+    close: bool,
+    /// The left and right edges of all that are open after it, or the other
+    /// way round from right to left.
+    edges: (f32, f32),
+}
+
 /// Reused buffers.
 #[derive(Default)]
 pub struct Scratch {
@@ -166,10 +175,17 @@ pub struct Scratch {
     rtl: bool,
     /// The text has soft hyphens.
     soft: bool,
+    /// Where boxes with `box-decoration-break: clone` start and end. Their
+    /// edges are on each of their lines.
+    clones: Vec<Around>,
     /// Next item to put on a line.
     next: usize,
     /// The text has the styles of the first line, see `leads.rs`.
     lead: bool,
+    /// What `text-box-trim` cuts off below the last line so far.
+    trimmed: f32,
+    /// How many of the spaces at the end of a line show depends on its room.
+    hung: bool,
 }
 
 impl Scratch {
@@ -177,6 +193,7 @@ impl Scratch {
         self.items.clear();
         self.atoms.clear();
         self.extras.clear();
+        self.clones.clear();
         self.breaks.clear();
         self.sums.clear();
         self.entries.clear();
@@ -194,6 +211,7 @@ impl Scratch {
         std::mem::swap(&mut self.items, &mut o.items);
         std::mem::swap(&mut self.atoms, &mut o.atoms);
         std::mem::swap(&mut self.extras, &mut o.extras);
+        std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
         self.lead = o.lead;
@@ -211,6 +229,40 @@ impl Scratch {
             }
         }
         false
+    }
+
+    /// Whether the text can be cut at `b` in an emergency; with `Some(true)`
+    /// only where that counts for the smallest width.
+    fn cuts(&self, b: u32, like: Option<bool>) -> bool {
+        let ok = |k: &Item| k.is == Is::Text && k.break_any.is_some() && k.break_any >= like;
+        let at = |b: u32| {
+            let i = self.items.partition_point(|k| k.off <= b);
+            let content = |k: &&Item| matches!(k.is, Is::Text | Is::Atom | Is::Break);
+            self.items[..i].iter().rev().find(content).is_some_and(ok)
+        };
+        b > 0 && at(b - 1) && at(b)
+    }
+
+    /// The edges that a line ending at `q` has at its end, and the next one at
+    /// its start, because of boxes that go on.
+    #[inline]
+    fn cloned(&self, q: u32) -> (f32, f32) {
+        if self.clones.is_empty() {
+            return (0.0, 0.0);
+        }
+        // Boxes that end here belong to the line before, others to the next.
+        let mut i = self.clones.partition_point(|c| c.off < q);
+        while self.clones.get(i).is_some_and(|c| c.off == q && c.close) {
+            i += 1;
+        }
+        let (start, end) = i.checked_sub(1).map_or((0.0, 0.0), |i| self.clones[i].edges);
+        (end, start)
+    }
+
+    fn clone_edge(&mut self, off: u32, close: bool, (start, end): (f32, f32)) {
+        let (a, b) = self.clones.last().map_or((0.0, 0.0), |c| c.edges);
+        let edges = (a + start, b + end);
+        self.clones.push(Around { off, close, edges });
     }
 
     fn width(&self, a: u32, b: u32) -> f32 {
@@ -236,7 +288,11 @@ struct Lines {
     top: f32,
     root: Open,
     align: TextAlign,
+    /// The same for lines at the end of a paragraph.
+    align_last: TextAlign,
     ellipsis: bool,
+    /// What stands for it.
+    dots: Option<ThinStr>,
     quirks: bool,
 }
 
@@ -363,7 +419,9 @@ impl Engine<'_> {
         }
         let style = self.style_on(id, s.lead);
         let info = self.texts.index(style, self.styles, self.fonts);
-        let runs = self.texts.shape(info, false, "-", self.fonts);
+        let hyphen = st.fine().hyphenate_character.clone();
+        let hyphen = hyphen.as_deref().unwrap_or("-");
+        let runs = self.texts.shape(info, false, hyphen, self.fonts);
         runs.iter().map(|r| r.advance).sum()
     }
 
@@ -419,7 +477,7 @@ impl Engine<'_> {
             cell.is_some_and(|s| self.styles[s as usize].layout.width == lean_style::Size::Auto)
         };
         // Where the current line of preformatted text starts, for tabs.
-        let mut line_at = 0.0;
+        let mut line_at = -f64::from(finite(self.st(id).text.text_indent.resolve(basis)));
         let lead = s.lead;
         loop {
             if at == NONE {
@@ -427,7 +485,7 @@ impl Engine<'_> {
                     break;
                 }
                 let p = *self.t.b(parent);
-                let w = if p.has(NO_END) {
+                let w = if p.has(NO_END) && !self.clones(parent) {
                     0.0
                 } else {
                     self.edge(parent, basis, self.is_rtl(parent))
@@ -451,6 +509,10 @@ impl Engine<'_> {
                         give: 0.0,
                         close: true,
                     });
+                }
+                if self.clones(parent) {
+                    let (start, end) = self.both_edges(parent, basis);
+                    s.clone_edge(off, true, (-start, -end));
                 }
                 at = p.next;
                 if around == parent {
@@ -482,7 +544,7 @@ impl Engine<'_> {
                 Kind::Inline => {
                     s.bidi |= self.is_rtl(at);
                     item.is = Is::Open;
-                    item.w = if k.has(NO_START) {
+                    item.w = if k.has(NO_START) && !self.clones(at) {
                         0.0
                     } else {
                         self.edge(at, basis, !self.is_rtl(at))
@@ -496,6 +558,10 @@ impl Engine<'_> {
                             close: false,
                         });
                     }
+                    if self.clones(at) {
+                        let edges = self.both_edges(at, basis);
+                        s.clone_edge(off, false, edges);
+                    }
                     parent = at;
                     at = k.first;
                     continue;
@@ -506,13 +572,14 @@ impl Engine<'_> {
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
-                        (WordBreak::BreakAll, _) => Some(true),
+                        _ if st.fine().line_break == LineBreak::Anywhere => Some(true),
                         (WordBreak::BreakWord, _)
                         | (_, OverflowWrap::BreakWord | OverflowWrap::Anywhere) => Some(false),
                         _ => None,
                     }
                     .filter(|_| !item.nowrap);
-                    any_break |= item.break_any == Some(true);
+                    any_break |= item.break_any == Some(true)
+                        || st.text.word_break == WordBreak::BreakAll && !item.nowrap;
                     item.len = 1;
                     if k.kind == Kind::Break {
                         item.is = Is::Break;
@@ -537,7 +604,15 @@ impl Engine<'_> {
                             item.level = l;
                             s.items.push(item);
                             item.nowrap_before = item.nowrap;
-                            self.measure_text(style, base, off, stop, l, &mut s.sums, &mut line_at);
+                            self.measure_text(
+                                (style, b.style),
+                                base,
+                                off,
+                                stop,
+                                l,
+                                &mut s.sums,
+                                &mut line_at,
+                            );
                             off = stop;
                         }
                     }
@@ -557,9 +632,11 @@ impl Engine<'_> {
                         let laid = self.layout_root(at, w, None, cb, full);
                         atom.w = w + m[1] + m[3];
                         atom.h = laid.h + m[0] + m[2];
-                        let base = match k.kind {
-                            Kind::Block if k.has(CLIP) => None,
-                            Kind::Block => laid.last,
+                        let base = match (self.st(at).extra().baseline_source, k.kind) {
+                            (BaselineSource::First, _) => laid.first,
+                            (BaselineSource::Last, _) => laid.last,
+                            (_, Kind::Block) if k.has(CLIP) => None,
+                            (_, Kind::Block) => laid.last,
                             _ => laid.first,
                         };
                         let outer = self.st(around);
@@ -635,17 +712,102 @@ impl Engine<'_> {
             }
         };
         crate::breaks::find(text, &mut add, &mut s.simple);
+        self.space_breaks(text, s);
+        if !text.is_ascii() {
+            let mut more = Vec::new();
+            for k in s.items.iter().filter(|k| k.is == Is::Text && !k.nowrap) {
+                let st = &self.st(k.id).text;
+                let lang = st.lang.as_ref().map_or("", |l| l);
+                let part = k.off as usize..(k.off + k.len) as usize;
+                let rule = (
+                    self.st(k.id).fine().line_break,
+                    st.word_break == WordBreak::BreakAll,
+                );
+                crate::breaks::soften(text, part, rule, lang, &mut |i| {
+                    more.push((i as u32, false))
+                });
+            }
+            let keeps = |k: &Item| {
+                k.is == Is::Text
+                    && matches!(
+                        self.st(k.id).text.word_break,
+                        WordBreak::KeepAll | WordBreak::KeepHangul
+                    )
+            };
+            if s.items.iter().any(keeps) {
+                let (mut at, items) = (0, &s.items);
+                let kept = |&(i, forced): &(u32, bool)| {
+                    while at + 1 < items.len() && (items[at + 1].off < i || !keeps(&items[at])) {
+                        at += 1;
+                    }
+                    let k = &items[at];
+                    let near = text.get(..i as usize).zip(text.get(i as usize..));
+                    let near = near.and_then(|(a, b)| a.chars().next_back().zip(b.chars().next()));
+                    let inside = keeps(k) && k.off < i && i <= k.off + k.len;
+                    let hangul = |c: char| matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x318E | 0xAC00..=0xD7A3);
+                    let all = self.st(k.id).text.word_break == WordBreak::KeepAll;
+                    forced
+                        || !inside
+                        || !near.is_some_and(|(a, b)| {
+                            crate::breaks::kept_together(a, b) && (all || hangul(a) && hangul(b))
+                        })
+                };
+                s.breaks.retain(kept);
+                more.clear();
+            }
+            if !more.is_empty() {
+                s.breaks.append(&mut more);
+                s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
+                s.breaks.dedup_by_key(|b| b.0);
+            }
+        }
         if any_break {
-            for k in s.items.iter().filter(|k| k.break_any == Some(true)) {
-                for i in k.off + 1..k.off + k.len {
-                    if text.is_char_boundary(i as usize)
-                        && s.sums[i as usize] > s.sums[i as usize - 1]
-                        && text.as_bytes()[i as usize] != b' '
-                    {
+            for k in s.items.iter().filter(|k| k.is == Is::Text && !k.nowrap) {
+                let all = k.break_any == Some(true);
+                if !all && self.st(k.id).text.word_break != WordBreak::BreakAll {
+                    continue;
+                }
+                let from = k.off + u32::from(k.off == 0 || all && k.nowrap_before);
+                for i in from..k.off + k.len {
+                    let ok = |i: usize| match all {
+                        true => text.is_char_boundary(i),
+                        false => text.get(..i).zip(text.get(i..)).is_some_and(|(a, b)| {
+                            let (a, b) = (a.chars().next_back(), b.chars().next());
+                            a.zip(b)
+                                .is_some_and(|(a, b)| crate::breaks::between_letters(a, b))
+                        }),
+                    };
+                    if s.sums[i as usize] > s.sums[i as usize - 1] && ok(i as usize) {
                         s.breaks.push((i, false));
                     }
                 }
             }
+            s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
+            s.breaks.dedup_by_key(|b| b.0);
+        }
+    }
+
+    /// With `white-space: break-spaces` a line can end after every space.
+    fn space_breaks(&self, text: &str, s: &mut Scratch) {
+        let own = |k: &&Item| {
+            k.is == Is::Text && self.st(k.id).text.white_space == WhiteSpace::BreakSpaces
+        };
+        let all = text.as_bytes();
+        let mut any = false;
+        for k in s.items.iter().filter(own) {
+            for i in k.off + 1..=k.off + k.len {
+                let i = i as usize;
+                let Some(part) = all.get(..i).filter(|_| i < all.len()) else {
+                    continue;
+                };
+                let space = part.last() == Some(&b' ') || crate::letters::trailing_space(part) > 0;
+                if space && all[i] != b'\n' {
+                    s.breaks.push((i as u32, false));
+                    any = true;
+                }
+            }
+        }
+        if any {
             s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
             s.breaks.dedup_by_key(|b| b.0);
         }
@@ -666,11 +828,43 @@ impl Engine<'_> {
         }
     }
 
+    /// Whether each line of an inline box has all of its edges. A part of it
+    /// between blocks that has nothing in it has none.
+    fn clones(&self, id: u32) -> bool {
+        let extra = self.st(id).rare.extra.as_deref();
+        extra.is_some_and(|x| x.box_decoration_break == BoxDecorationBreak::Clone)
+            && !(self.t.b(id).has(NO_START | NO_END) && self.is_bare(id))
+    }
+
+    /// Whether there are only empty inline boxes in one.
+    #[cold]
+    fn is_bare(&self, id: u32) -> bool {
+        let mut open = vec![id];
+        // Looking at more than a few is not worth it.
+        for _ in 0..32 {
+            let Some(at) = open.pop() else { return true };
+            for k in self.t.children(at) {
+                let has_edges = || self.edge(k, 0.0, true) != 0.0 || self.edge(k, 0.0, false) != 0.0;
+                if self.t.b(k).kind != Kind::Inline || has_edges() || open.len() > 32 {
+                    return false;
+                }
+                open.push(k);
+            }
+        }
+        false
+    }
+
+    /// The edges where an inline box starts and where it ends.
+    fn both_edges(&self, id: u32, basis: f32) -> (f32, f32) {
+        let rtl = self.is_rtl(id);
+        (self.edge(id, basis, !rtl), self.edge(id, basis, rtl))
+    }
+
     /// Shapes `off..end` of the context's text and appends its prefix sums.
     #[allow(clippy::too_many_arguments)]
     fn measure_text(
         &mut self,
-        style: u32,
+        (style, root): (u32, u32),
         base: usize,
         off: u32,
         end: u32,
@@ -683,7 +877,7 @@ impl Engine<'_> {
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if level.is_multiple_of(2) {
             if self.texts.widths(info, text, sums, self.fonts) {
-                self.widen_tabs(style, off, end, base, sums, line_at);
+                self.widen_tabs((style, root), off, end, base, sums, line_at);
             }
             return;
         }
@@ -733,13 +927,13 @@ impl Engine<'_> {
             }
             last = *v;
         }
-        self.widen_tabs(style, off, end, base, sums, line_at);
+        self.widen_tabs((style, root), off, end, base, sums, line_at);
     }
 
     /// Moves what follows a tab to the next tab stop.
     fn widen_tabs(
         &mut self,
-        style: u32,
+        (style, root): (u32, u32),
         off: usize,
         end: usize,
         base: usize,
@@ -748,17 +942,39 @@ impl Engine<'_> {
     ) {
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if text.bytes().any(|b| b == b'\t' || b == b'\n') {
-            let font = self.texts.info(style, self.styles, self.fonts);
-            let stop = f64::from(font.space * self.styles[style as usize].text.tab_size);
+            let font = self.texts.info(root, self.styles, self.fonts);
+            let stop = f64::from(match self.styles[style as usize].text.tab_size {
+                px if px < 0.0 => -px,
+                n => (font.space + font.letter_spacing) * n,
+            });
+            let info = self.texts.index(root, self.styles, self.fonts);
+            let zero = self.texts.shape(info, false, "0", self.fonts);
+            let least = f64::from(zero.iter().map(|r| r.advance).sum::<f32>()) / 2.0;
             let mut added = 0.0;
+            // The width of a tab itself does not matter.
+            let mut own = None;
             for (i, c) in text.bytes().enumerate() {
-                sums[off + i] += added;
-                let x = sums[off + i];
-                if c == b'\t' && stop > 0.0 {
-                    added += stop - (x - *line_at) % stop;
+                let before = sums[off + i];
+                if let Some(x) = own.take() {
+                    added -= before - x;
+                }
+                let x = before + added;
+                sums[off + i] = x;
+                if c == b'\t' {
+                    own = Some(before);
+                    if stop > 0.0 {
+                        let mut w = stop - (x - *line_at).rem_euclid(stop);
+                        if w < least {
+                            w += stop * ((least - w) / stop).ceil();
+                        }
+                        added += w;
+                    }
                 } else if c == b'\n' {
                     *line_at = x;
                 }
+            }
+            if let Some(x) = own {
+                added -= sums[end] - x;
             }
             sums[end] += added;
         }
@@ -826,18 +1042,30 @@ impl Engine<'_> {
             let trail = s.width(self.trimmed(base, p, q, &s), q);
             let word = if any && w - trail > min && s.breaks_anywhere(p, q) {
                 // One character at a time.
-                (p + 1..=q).map(|b| s.width(b - 1, b)).fold(0.0, f32::max)
+                let (mut from, mut widest) = (p, 0.0f32);
+                for b in p + 1..=q {
+                    if b == q || s.cuts(b, Some(true)) {
+                        widest = widest.max(s.width(from, b));
+                        from = b;
+                    }
+                }
+                widest
             } else {
                 w - give - trail
             };
             let hyphen = self.hyphen(&s, base, q);
+            let around = s.cloned(p).1 + s.cloned(q).0;
             if !lead || p == 0 {
-                min = min.max(word + hyphen + if p == 0 { indent } else { 0.0 });
+                min = min.max(word + hyphen + around + if p == 0 { indent } else { 0.0 });
             }
             line += w;
-            max = max.max(line - trail);
+            // Preserved spaces there only take no room if there is none.
+            let keeps = (forced || q == len) && trail > 0.0 && self.ends_wrapped(q, &s);
+            max = max.max(if keeps { line } else { line - trail });
             if forced {
-                line = 0.0;
+                let (end, start) = s.cloned(q);
+                max = max.max(line - trail + end);
+                line = start;
                 if lead {
                     break;
                 }
@@ -849,29 +1077,68 @@ impl Engine<'_> {
         (min, max + floats)
     }
 
-    /// `q` moved back over spaces that vanish at the end of a line.
+    /// `q` moved back over spaces that take no room at the end of a line.
     fn trimmed(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
         let text = self.t.text.as_bytes();
         let mut e = q;
-        while e > p && matches!(text.get((base + e - 1) as usize), Some(b' ' | b'\n')) {
-            e -= 1;
+        while e > p {
+            match text.get((base + e - 1) as usize) {
+                Some(b' ' | b'\n') => e -= 1,
+                Some(b'\t' | 0x80..=0x9F) => {
+                    let all = &text[..(base + e) as usize];
+                    match crate::letters::trailing_space(all) {
+                        0 => break,
+                        n => e -= n.min(e - p),
+                    }
+                }
+                _ => break,
+            }
         }
         if e == q {
             return q;
         }
-        // Items are sorted; the last one that starts before `q` has the space.
-        let i = s.items.partition_point(|k| k.off < q);
-        let ws = s.items[..i]
-            .iter()
-            .rev()
-            .find(|k| k.is == Is::Text)
-            .map(|k| self.st(k.id).text.white_space);
-        match ws {
+        match self.space_before(q, s) {
             Some(WhiteSpace::Pre | WhiteSpace::BreakSpaces) => {
                 let newline = text.get((base + q - 1) as usize) == Some(&b'\n');
                 q - u32::from(newline)
             }
             _ => e,
+        }
+    }
+
+    /// How the last text before `q` treats spaces.
+    fn space_before(&self, q: u32, s: &Scratch) -> Option<WhiteSpace> {
+        // Items are sorted; the last one that starts before `q` has the space.
+        let i = s.items.partition_point(|k| k.off < q);
+        let text = s.items[..i].iter().rev().find(|k| k.is == Is::Text);
+        text.map(|k| self.st(k.id).text.white_space)
+    }
+
+    fn ends_wrapped(&self, q: u32, s: &Scratch) -> bool {
+        self.space_before(q, s) == Some(WhiteSpace::PreWrap)
+    }
+
+    /// How far spaces in `e..q` show at the end of a line with some room
+    /// left, although they do not count.
+    #[cold]
+    fn hanging(&self, base: u32, e: u32, q: u32, room: f32, s: &Scratch) -> u32 {
+        let text = self.t.text.as_bytes();
+        let part = text.get((base + e) as usize..(base + q) as usize);
+        let part = part.unwrap_or_default();
+        // Ordinary ones are left out where there is no room.
+        let other = part.iter().rposition(|b| *b >= 0x80).map_or(0, |i| i + 1);
+        let len = match self.space_before(q, s) {
+            Some(WhiteSpace::PreWrap) => part.len(),
+            _ => other,
+        };
+        let least = e + other as u32;
+        let end = (least..=e + len as u32)
+            .rev()
+            .find(|&i| s.width(e, i) <= room + EPS);
+        let end = end.unwrap_or(least);
+        match end > e && text.get((base + end - 1) as usize) == Some(&b'\n') {
+            true => end - 1,
+            false => end,
         }
     }
 
@@ -889,7 +1156,7 @@ impl Engine<'_> {
         full: bool,
     ) {
         // Columns move the lines afterwards, and floats may be in their way.
-        let alone = self.memory.all && self.across.is_none();
+        let alone = self.memory.all && self.across.is_none() && self.clamp.is_none();
         if alone {
             let same = |l: &&Lined| {
                 l.fits(cw)
@@ -930,6 +1197,11 @@ impl Engine<'_> {
             self.scratch.push(s);
             return;
         }
+        if !self.t.hidden.is_empty() {
+            for k in &s.items {
+                self.show(k.id);
+            }
+        }
         let solid = s.items.iter().any(|k| match k.is {
             Is::Text | Is::Break | Is::Atom => true,
             Is::Open | Is::Close => k.w != 0.0,
@@ -942,7 +1214,9 @@ impl Engine<'_> {
             let around = (fl.first.take(), fl.last.take());
             fl.settle();
             let (y, count) = (fl.y, fl.floats.count());
+            (s.trimmed, s.hung) = (0.0, false);
             let range = self.fill_lines(id, &mut s, rest, fl, px, cx, cw, ch, full);
+            fl.y -= s.trimmed;
             if self.stopped {
                 self.scratch.push(s);
                 return;
@@ -957,7 +1231,7 @@ impl Engine<'_> {
                     floats,
                     first: fl.first.map(|v| v - y),
                     last: fl.last.map(|v| v - y),
-                    range: match floats == 0 && !lead && self.scales(id, &s) {
+                    range: match floats == 0 && !lead && !s.hung && self.scales(id, &s) {
                         true => range,
                         false => (f32::INFINITY, 0.0),
                     },
@@ -1016,10 +1290,13 @@ impl Engine<'_> {
     /// break: nothing on them is placed or sized by it.
     fn scales(&self, id: u32, s: &Scratch) -> bool {
         let st = self.st(id);
-        let left = matches!(
-            st.text.text_align,
-            TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft
-        );
+        let left = |a| {
+            matches!(
+                a,
+                TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft
+            )
+        };
+        let left = left(st.text.text_align) && left(align_last(st));
         let plain = |k: &Item| match k.is {
             Is::Text | Is::Break | Is::Close | Is::Abs => true,
             Is::Atom | Is::Float => false,
@@ -1070,11 +1347,8 @@ impl Engine<'_> {
         } else {
             id
         };
-        let clamp = self
-            .st(owner)
-            .rare
-            .line_clamp
-            .map_or(u32::MAX, |n| n.max(1));
+        // How many lines may come.
+        let clamp = self.clamp.as_ref().map_or(u32::MAX, |c| c.left.max(1));
         let mut cx_lines = Lines {
             id,
             px,
@@ -1093,8 +1367,13 @@ impl Engine<'_> {
                 filled: false,
             },
             align: st.text.text_align,
+            align_last: align_last(st),
             ellipsis: self.t.b(owner).has(CLIP)
-                && self.st(owner).rare.text_overflow == TextOverflow::Ellipsis,
+                && self.st(owner).rare.text_overflow != TextOverflow::Clip,
+            dots: match &self.st(owner).rare.text_overflow {
+                TextOverflow::String(s) => Some(s.clone()),
+                _ => None,
+            },
             // List items have full lines even then.
             quirks: self.quirks && self.st(id).layout.display != lean_style::Display::ListItem,
         };
@@ -1151,7 +1430,7 @@ impl Engine<'_> {
                 if start > 0 {
                     take_extras(&s.extras, &mut extra_at, start, false);
                 }
-                (p, used, trail) = (start, 0.0, 0.0);
+                (p, used, trail) = (start, s.cloned(start).1, 0.0);
             }
             let last = i == s.breaks.len();
             let (q, forced) = s.breaks.get(i).copied().unwrap_or((len, false));
@@ -1205,6 +1484,8 @@ impl Engine<'_> {
                     }
                 }
             }
+            // What boxes that go on need after this piece.
+            let close = s.cloned(q).0;
             // Without what comes next on the line.
             let mut before = (l, r);
             loop {
@@ -1215,7 +1496,7 @@ impl Engine<'_> {
                         (l, r) = space(fl, tall);
                     }
                 }
-                let room = (r - l).min(measure) - indent;
+                let room = (r - l).min(measure) - indent - close;
                 if used + w - tail <= room + EPS || (p == q && start == p) {
                     break;
                 }
@@ -1231,6 +1512,9 @@ impl Engine<'_> {
                         false => before,
                     };
                     let (a, z) = inside(l0, r0, indent);
+                    if end == End::Clamped {
+                        p = self.end_clamped(&mut cx_lines, s, base, (start, p), z - a);
+                    }
                     self.finish_line(&cx_lines, s, fl, start, p, end, a, z);
                     lines += 1;
                     if end == End::Clamped {
@@ -1240,7 +1524,7 @@ impl Engine<'_> {
                         self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
                     }
                     (l, r) = space(fl, strut);
-                    (start, used, indent) = (p, 0.0, 0.0);
+                    (start, used, indent) = (p, s.cloned(p).1, 0.0);
                     if early.is_some() {
                         measure = f32::INFINITY;
                     }
@@ -1257,12 +1541,12 @@ impl Engine<'_> {
                         continue;
                     }
                 }
-                let k = s.items.partition_point(|k| k.off <= p);
-                let any = s.items[..k]
+                let near = s.items.partition_point(|k| k.off < q);
+                let any = s.items[..near]
                     .iter()
                     .rev()
-                    .find(|k| matches!(k.is, Is::Text | Is::Atom))
-                    .is_some_and(|k| k.is == Is::Text && k.break_any.is_some());
+                    .take_while(|k| k.is != Is::Text || k.off + k.len > p)
+                    .any(|k| k.is == Is::Text && k.break_any.is_some());
                 if !any {
                     break;
                 }
@@ -1270,9 +1554,10 @@ impl Engine<'_> {
                 let mut cut = p;
                 for b in p + 1..q {
                     let ok = self.t.text.is_char_boundary((base + b) as usize)
-                        && s.sums[b as usize] > s.sums[b as usize - 1];
+                        && s.sums[b as usize] > s.sums[b as usize - 1]
+                        && s.cuts(b, None);
                     if ok {
-                        if cut > p && s.width(p, b) + extra > room + EPS {
+                        if cut > p && used + s.width(p, b) + extra > room + EPS {
                             break;
                         }
                         cut = b;
@@ -1295,7 +1580,12 @@ impl Engine<'_> {
             least = least.max(used - trail + indent);
             if forced {
                 let (a, z) = inside(l, r, indent);
-                self.finish_line(&cx_lines, s, fl, start, q, End::Forced, a, z);
+                let (mut to, mut end) = (q, End::Forced);
+                if lines + 1 == clamp && (q < len || self.goes_on(id)) {
+                    end = End::Clamped;
+                    to = self.end_clamped(&mut cx_lines, s, base, (start, q), z - a);
+                }
+                self.finish_line(&cx_lines, s, fl, start, to, end, a, z);
                 lines += 1;
                 self.clear_after_break(s, fl);
                 for f in late.drain(..) {
@@ -1305,33 +1595,27 @@ impl Engine<'_> {
                     break;
                 }
                 (l, r) = space(fl, strut);
-                (start, used, trail, indent) = (q, 0.0, 0.0, 0.0);
+                (start, used, trail, indent) = (q, s.cloned(q).1, 0.0, 0.0);
             }
         }
-        if clamp != u32::MAX || cx_lines.ellipsis && least > cw {
+        if clamp != u32::MAX || cx_lines.ellipsis && least > cw || !s.clones.is_empty() {
             least = f32::INFINITY;
         }
         if lines == clamp {
-            // What is cut off has no place, whatever it had before.
-            for (i, k) in s.items.iter().enumerate().skip(s.next) {
-                match k.is {
-                    Is::Float if i >= float_at => self.unplace(k.id),
-                    Is::Atom | Is::Abs => {
-                        let b = self.t.m(k.id);
-                        (b.x, b.y) = (0.0, 0.0);
-                    }
-                    Is::Open => {
-                        let b = self.t.m(k.id);
-                        (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
-                    }
-                    _ => {}
-                }
-            }
+            self.leave_out(s, float_at);
         }
         if s.next < s.items.len() && lines < clamp {
             let (a, z) = inside(l, r, indent);
-            self.finish_line(&cx_lines, s, fl, start, len, End::Last, a, z);
+            let (mut to, mut end) = (len, End::Last);
+            if lines + 1 == clamp && self.goes_on(id) {
+                end = End::Clamped;
+                to = self.end_clamped(&mut cx_lines, s, base, (start, len), z - a);
+            }
+            self.finish_line(&cx_lines, s, fl, start, to, end, a, z);
             self.clear_after_break(s, fl);
+            if end == End::Clamped {
+                self.leave_out(s, float_at);
+            }
         }
         for f in late {
             self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
@@ -1339,6 +1623,71 @@ impl Engine<'_> {
         self.scratch.extend(rest);
         // Not where rounding could matter.
         (least - EPS + 0.01, most - EPS - 0.01)
+    }
+
+    /// Where the last line that shows ends, so that there is room for what
+    /// comes after it: at a place where a line can end if possible.
+    fn end_clamped(
+        &mut self,
+        cx: &mut Lines,
+        s: &Scratch,
+        base: u32,
+        (start, end): (u32, u32),
+        room: f32,
+    ) -> u32 {
+        let Some(c) = &mut self.clamp else {
+            return end;
+        };
+        c.done = true;
+        let root = c.root;
+        cx.ellipsis = true;
+        cx.dots = Some(
+            self.st(root)
+                .extra()
+                .block_ellipsis
+                .clone()
+                .unwrap_or_else(|| "".into()),
+        );
+        cx.dots.take_if(|d| &**d == "\u{2026}");
+        let room = room - self.dots(cx);
+        let fits = |b: u32| {
+            let i = s.extras.partition_point(|x| x.off < start);
+            let extras = s.extras[i..].iter().take_while(|x| x.off < b);
+            let extra: f32 = extras.map(|x| x.w).sum();
+            s.width(start, self.trimmed(base, start, b, s)) + extra <= room + EPS
+        };
+        if fits(end) {
+            return end;
+        }
+        let i = s.breaks.partition_point(|b| b.0 < end);
+        let other = s.breaks[..i].iter().rev().map(|b| b.0);
+        other
+            .take_while(|b| *b > start)
+            .find(|b| fits(*b))
+            .unwrap_or(end)
+    }
+
+    /// The width of what stands for text that is cut off.
+    fn dots(&mut self, cx: &Lines) -> f32 {
+        let info = self.texts.index(cx.root.style, self.styles, self.fonts);
+        let dots = cx.dots.as_deref().unwrap_or("\u{2026}");
+        let runs = self.texts.shape(info, false, dots, self.fonts);
+        runs.iter().map(|r| r.advance).sum()
+    }
+
+    /// What is cut off has no place, whatever it had before.
+    fn leave_out(&mut self, s: &Scratch, float_at: usize) {
+        for (i, k) in s.items.iter().enumerate().skip(s.next) {
+            match k.is {
+                Is::Float if i >= float_at => self.hide(k.id),
+                Is::Abs | Is::Atom => self.hide(k.id),
+                Is::Open => {
+                    let b = self.t.m(k.id);
+                    (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The height of the highest box on a part of a line.
@@ -1390,7 +1739,7 @@ impl Engine<'_> {
     }
 
     /// A box and everything inside is nowhere, as if it was new.
-    fn unplace(&mut self, id: u32) {
+    pub fn unplace(&mut self, id: u32) {
         let b = *self.t.b(id);
         if (b.x, b.y, b.w, b.h) == (0.0, 0.0, 0.0, 0.0) {
             return;
@@ -1496,14 +1845,16 @@ impl Engine<'_> {
     }
 
     /// `<br clear>`.
-    fn clear_after_break(&mut self, s: &Scratch, fl: &mut Flow) {
+    fn clear_after_break(&mut self, s: &mut Scratch, fl: &mut Flow) {
         let Some(k) = s.items[..s.next].iter().rev().find(|k| k.is != Is::Close) else {
             return;
         };
         if k.is == Is::Break {
             let c = self.st(k.id).layout.clear;
             if c != Clear::None {
-                fl.y = fl.y.max(fl.floats.clear(c));
+                // Nothing is cut off above the floats.
+                let y = fl.y - std::mem::take(&mut s.trimmed);
+                fl.y = y.max(fl.floats.clear(c));
             }
         }
     }
@@ -1558,7 +1909,38 @@ impl Engine<'_> {
         r: f32,
     ) {
         let base = self.t.ifcs[self.t.b(cx.id).aux as usize].text;
-        let visible = self.trimmed(base, start, end, s).max(start);
+        let counted = self.trimmed(base, start, end, s).max(start);
+        let mut visible = counted;
+        // Spaces that are there but have no room of their own.
+        let mut hangs = 0.0;
+        let justify = {
+            let align = match how {
+                End::Soft => cx.align,
+                _ => cx.align_last,
+            };
+            matches!(align, TextAlign::Justify | TextAlign::JustifyAll)
+        };
+        if counted < end && !justify {
+            let ws = self.space_before(end, s);
+            let text = self.t.text.as_bytes();
+            let odd = |b: &u8| !matches!(b, b' ' | b'\n');
+            let part = text.get((base + counted) as usize..(base + end) as usize);
+            if ws == Some(WhiteSpace::PreWrap) || part.is_some_and(|p| p.iter().any(odd)) {
+                let i = s.extras.partition_point(|x| x.off < start);
+                let extra: f32 = s.extras[i..]
+                    .iter()
+                    .take_while(|x| x.off < end)
+                    .map(|x| x.w)
+                    .sum();
+                let room = r - l - s.width(start, counted) - extra;
+                s.hung = true;
+                visible = self.hanging(base, counted, end, room.max(0.0), s);
+                // At the end of a paragraph such spaces do count.
+                if how == End::Soft || ws != Some(WhiteSpace::PreWrap) {
+                    hangs = s.width(counted, visible);
+                }
+            }
+        }
         let cb = Cb { w: cx.cw, h: None };
         s.entries.clear();
         s.groups.clear();
@@ -1609,7 +1991,17 @@ impl Engine<'_> {
             let id = s.open[i].id;
             let mut o = self.open_inline(id, &parent, &mut s.groups, cb, s.lead);
             o.entry = s.entries.len() as u32;
-            s.entries.push(box_entry(&o, 0.0, false));
+            let mut e = box_entry(&o, pen, false);
+            self.trim_box(&mut e, &o, cx.id);
+            s.entries.push(e);
+            if !s.clones.is_empty() && self.clones(id) {
+                let w = self.both_edges(id, cx.cw).0;
+                let e = &mut s.entries[o.entry as usize];
+                e.b |= STARTS;
+                let level = e.level;
+                s.entries.push(edge_entry(level, pen, w));
+                pen += w;
+            }
             if !cx.quirks {
                 let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                 add(&mut s.groups, o.group, t, b, &mut empty);
@@ -1635,7 +2027,17 @@ impl Engine<'_> {
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                         add(&mut s.groups, o.group, t, b, &mut empty);
                     }
-                    self.place_text(s, base, &k, &o, a, z, &mut pen);
+                    if s.bidi && counted < z {
+                        // Spaces at the end follow the direction of the block.
+                        let last = Item {
+                            level: u8::from(s.rtl),
+                            ..k
+                        };
+                        self.place_text(s, base, &k, &o, a, counted, &mut pen);
+                        self.place_text(s, base, &last, &o, a.max(counted), z, &mut pen);
+                    } else {
+                        self.place_text(s, base, &k, &o, a, z, &mut pen);
+                    }
                     if k.off + k.len > end {
                         break;
                     }
@@ -1691,6 +2093,7 @@ impl Engine<'_> {
                         add(&mut s.groups, n.group, t, b, &mut empty);
                     }
                     let mut e = box_entry(&n, pen, true);
+                    self.trim_box(&mut e, &n, cx.id);
                     e.level = k.level;
                     s.entries.push(e);
                     s.open.push(n);
@@ -1735,11 +2138,21 @@ impl Engine<'_> {
                 pen += w;
             }
         }
-        let n = s.entries.len() as u32;
-        for o in &s.open {
+        // The innermost ends first.
+        for i in (0..s.open.len()).rev() {
+            let o = s.open[i];
+            let ends = !s.clones.is_empty() && self.clones(o.id);
+            if ends {
+                let level = s.entries.last().map_or(0, |e| e.level);
+                let w = self.both_edges(o.id, cx.cw).1;
+                s.entries.push(edge_entry(level, pen, w));
+                pen += w;
+            }
+            let n = s.entries.len() as u32;
             if let Some(e) = s.entries.get_mut(o.entry as usize) {
                 e.w = pen - e.x;
                 e.a = n;
+                e.b |= if ends { ENDS } else { 0 };
             }
         }
         if !solid && how == End::Last {
@@ -1774,6 +2187,22 @@ impl Engine<'_> {
             }
         }
         let height = (above + below).max(0.0);
+        s.trimmed = 0.0;
+        if !self.t.trims.is_empty() {
+            if let Some(trim) = self.t.trims.get(&cx.id).copied() {
+                let (over, under) = self.text_edges(root.style);
+                let mut cuts = [above - over, below - under];
+                if self.t.turns && Turn::inside(self.st(cx.id)) == Turn::LeftRight {
+                    cuts.reverse();
+                }
+                if trim.start && start == 0 {
+                    fl.y -= cuts[0];
+                }
+                if trim.end {
+                    s.trimmed = cuts[1];
+                }
+            }
+        }
         let baseline = fl.y + above;
         let group_y = |g: u16, groups: &[Group]| match groups.get(g as usize) {
             Some(g) if g.at_bottom => fl.y + height - g.bottom,
@@ -1783,16 +2212,29 @@ impl Engine<'_> {
 
         // Horizontal placement.
         let room = r - l;
+        let mut spread = justify && room - pen > 0.0;
+        if spread && self.st(cx.id).fine().text_justify == TextJustify::None {
+            spread = false;
+        }
         if s.bidi {
+            if spread && self.justify(s, base, room - pen) {
+                pen = room;
+            }
             let rtl = |id: u32| self.st(id).text.direction == Direction::Rtl;
             reorder(&mut s.entries, rtl);
         } else if (cx.ellipsis && pen > room + 0.5) || how == End::Clamped {
             self.cut(cx, s, base, room, &mut pen);
         }
-        let slack = (room - pen).max(0.0);
-        let mut x0 = l;
-        let align = match cx.align {
-            TextAlign::Start | TextAlign::Justify if s.rtl => TextAlign::Right,
+        let slack = (room - (pen - hangs)).max(0.0);
+        let mut x0 = if s.rtl { l - hangs } else { l };
+        let align = match how {
+            End::Soft => cx.align,
+            _ => cx.align_last,
+        };
+        let align = match align {
+            TextAlign::Start | TextAlign::Justify | TextAlign::JustifyAll if s.rtl => {
+                TextAlign::Right
+            }
             TextAlign::End => match s.rtl {
                 true => TextAlign::Left,
                 false => TextAlign::Right,
@@ -1801,13 +2243,13 @@ impl Engine<'_> {
         };
         match align {
             TextAlign::Right | TextAlign::LegacyRight => {
-                x0 += if s.rtl { room - pen } else { slack }
+                x0 += if s.rtl { room - (pen - hangs) } else { slack }
             }
             TextAlign::Center | TextAlign::LegacyCenter => x0 += slack / 2.0,
             _ => {}
         }
-        if cx.align == TextAlign::Justify && how == End::Soft && slack > 0.0 && !s.bidi {
-            self.justify(s, base, slack);
+        if spread && !s.bidi && self.justify(s, base, slack) {
+            move_apart(&mut s.entries);
         }
 
         // Lines that follow each other to the right still have the upper side of
@@ -1890,6 +2332,24 @@ impl Engine<'_> {
             false => baseline,
         });
         fl.y += height;
+        self.count_line(fl.y);
+    }
+
+    /// Applies `text-box-trim` to an inline box on a line of block `id`.
+    #[inline]
+    fn trim_box(&mut self, e: &mut Entry, o: &Open, id: u32) {
+        let trim = self.st(o.id).extra().text_box_trim;
+        if trim == TextBoxTrim::None {
+            return;
+        }
+        let (over, under) = self.text_edges(o.style);
+        let mut sides = [trim != TextBoxTrim::TrimEnd, trim != TextBoxTrim::TrimStart];
+        if self.t.turns && Turn::inside(self.st(id)) == Turn::LeftRight {
+            sides.reverse();
+        }
+        let over = if sides[0] { over } else { o.font.ascent };
+        let under = if sides[1] { under } else { o.font.descent };
+        (e.y, e.h) = (o.shift - over, (over + under).max(0.0));
     }
 
     /// Sets the area of an inline box and records its background and border.
@@ -1902,8 +2362,9 @@ impl Engine<'_> {
             false => (NO_START, NO_END),
             true => (NO_END, NO_START),
         };
-        let starts = e.b & STARTS != 0 && !b.has(no_left);
-        let ends = e.b & ENDS != 0 && !b.has(no_right);
+        let split = b.has(NO_START | NO_END) && !self.clones(e.id);
+        let starts = e.b & STARTS != 0 && !(split && b.has(no_left));
+        let ends = e.b & ENDS != 0 && !(split && b.has(no_right));
         let (mut x, mut w) = (x, e.w);
         if starts {
             x += m[3];
@@ -1987,9 +2448,7 @@ impl Engine<'_> {
 
     /// Cuts a line that is too wide and marks the text before the cut.
     fn cut(&mut self, cx: &Lines, s: &mut Scratch, base: u32, room: f32, pen: &mut f32) {
-        let info = self.texts.index(cx.root.style, self.styles, self.fonts);
-        let runs = self.texts.shape(info, false, "\u{2026}", self.fonts);
-        let dots: f32 = runs.iter().map(|r| r.advance).sum();
+        let dots = self.dots(cx);
         let limit = (room - dots).max(0.0);
         let mut last_text = None;
         for i in 0..s.entries.len() {
@@ -2023,6 +2482,11 @@ impl Engine<'_> {
         if let Some(i) = last_text {
             let e = &mut s.entries[i];
             e.ellipsis = true;
+            match &cx.dots {
+                Some(d) => drop(self.t.dots.insert(e.id, d.clone())),
+                None if self.t.dots.is_empty() => {}
+                None => drop(self.t.dots.remove(&e.id)),
+            }
             *pen = e.x + e.w + dots;
         }
         for e in &mut s.entries {
@@ -2046,44 +2510,51 @@ impl Engine<'_> {
         }
     }
 
-    /// Spreads `slack` over the spaces and wide characters of a line.
-    fn justify(&self, s: &mut Scratch, base: u32, slack: f32) {
+    /// Spreads `slack` over the spaces and wide characters of a line, if there
+    /// are any. Only the widths of the texts change.
+    fn justify(&self, s: &mut Scratch, base: u32, slack: f32) -> bool {
         let text = &self.t.text;
-        let spaces = |a: u32, b: u32| {
-            text.get((base + a) as usize..(base + b) as usize)
-                .map_or(0, |t| crate::words::gaps(t, 0, t.len()))
+        let spaces = |e: &Entry| {
+            let part = text.get((base + e.a) as usize..(base + e.b) as usize);
+            part.map_or(0, |t| match e.level % 2 {
+                0 => crate::words::gaps(t, 0, t.len()),
+                _ => t.bytes().filter(|b| *b == b' ').count(),
+            })
         };
-        let total: usize = s
-            .entries
-            .iter()
-            .filter(|e| e.part == Part::Text)
-            .map(|e| spaces(e.a, e.b))
-            .sum();
+        let texts = |e: &&Entry| e.part == Part::Text;
+        let total: usize = s.entries.iter().filter(texts).map(spaces).sum();
         if total == 0 {
-            return;
+            return false;
         }
         let each = slack / total as f32;
-        let mut moved = 0.0;
-        // Boxes end where the entry after their last one starts.
-        for i in 0..s.entries.len() {
-            let e = &mut s.entries[i];
-            e.x += moved;
-            if e.part == Part::Text {
-                let more = spaces(e.a, e.b) as f32 * each;
-                e.extra = each;
-                e.w += more;
-                moved += more;
-            }
+        for e in s.entries.iter_mut().filter(|e| e.part == Part::Text) {
+            // Texts have no use for a height.
+            e.h = spaces(e) as f32 * each;
+            e.w += e.h;
+            e.extra = each;
         }
-        for i in 0..s.entries.len() {
-            let e = s.entries[i];
-            if e.part == Part::Box {
-                let end = s.entries[i + 1..(e.a as usize).max(i + 1)]
-                    .iter()
-                    .map(|k| k.x + k.w)
-                    .fold(e.x, f32::max);
-                s.entries[i].w = end - e.x;
-            }
+        true
+    }
+}
+
+/// Places the content of a line again after its texts became wider.
+fn move_apart(entries: &mut [Entry]) {
+    let mut moved = 0.0;
+    // Boxes end where the entry after their last one starts.
+    for i in 0..entries.len() {
+        entries[i].x += moved;
+        if entries[i].part == Part::Text {
+            moved += entries[i].h;
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i];
+        if e.part == Part::Box {
+            let end = entries[i + 1..(e.a as usize).max(i + 1)]
+                .iter()
+                .map(|k| k.x + k.w)
+                .fold(e.x, f32::max);
+            entries[i].w = end - e.x;
         }
     }
 }
@@ -2109,10 +2580,25 @@ impl Entry {
     };
 }
 
+/// Alignment of lines at the end of a paragraph.
+fn align_last(st: &ComputedStyle) -> TextAlign {
+    match (st.fine().text_align_last, st.text.text_align) {
+        (TextAlignLast::Auto | TextAlignLast::MatchParent, TextAlign::Justify) => TextAlign::Start,
+        (TextAlignLast::Auto | TextAlignLast::MatchParent, a) => a,
+        (TextAlignLast::Start, _) => TextAlign::Start,
+        (TextAlignLast::End, _) => TextAlign::End,
+        (TextAlignLast::Left, _) => TextAlign::Left,
+        (TextAlignLast::Right, _) => TextAlign::Right,
+        (TextAlignLast::Center, _) => TextAlign::Center,
+        (TextAlignLast::Justify, _) => TextAlign::Justify,
+    }
+}
+
 /// Whether an inline box has nothing to paint itself.
 pub fn plain(st: &ComputedStyle) -> bool {
     let v = &st.visual;
-    v.background_color == Color::TRANSPARENT
+    !crate::border_image::has(st)
+        && v.background_color == Color::TRANSPARENT
         && v.background_image.is_empty()
         && v.border_top_width == 0.0
         && v.border_right_width == 0.0

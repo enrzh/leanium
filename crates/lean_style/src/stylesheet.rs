@@ -11,9 +11,11 @@ use selectors::SelectorList;
 use url::Url;
 
 use crate::counter_style::CounterStyle;
-use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
+use crate::declarations::{parse_declaration, parse_frame, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
+use crate::easing::Easing;
 use crate::media::{parse_list, supports_prelude, MediaQueryList, StyleQuery};
+use crate::motion::Composite;
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{
     clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors,
@@ -45,7 +47,7 @@ pub struct Stylesheet {
     pub(crate) font_faces: Vec<(u32, FontFace)>,
     /// `@counter-style` rules.
     pub(crate) counter_styles: Vec<(u32, CounterStyle)>,
-    pub(crate) keyframes: Vec<(u32, Keyframes)>,
+    pub(crate) keyframes: Vec<(u32, Rc<Keyframes>)>,
     /// `@property` rules.
     pub(crate) properties: Vec<(u32, Registered)>,
     pub(crate) dropped: Counter,
@@ -122,7 +124,7 @@ pub enum FontSource {
     Local(Rc<str>),
 }
 
-/// A `@keyframes` rule. Stored for later; animations do not run yet.
+/// A `@keyframes` rule.
 #[derive(Clone, Debug)]
 pub struct Keyframes {
     /// Animation name.
@@ -136,8 +138,11 @@ pub struct Keyframes {
 pub struct Keyframe {
     /// Offsets, 0.0 to 1.0.
     pub offsets: Vec<f32>,
-    #[allow(dead_code)] // for animations
+    /// With `animation-timing-function` and `animation-composition`.
     pub(crate) block: Rc<Block>,
+    /// What scripts give in place of these.
+    pub(crate) easing: Option<Easing>,
+    pub(crate) composite: Option<Composite>,
 }
 
 impl fmt::Debug for Stylesheet {
@@ -174,6 +179,7 @@ impl Stylesheet {
             builder: BlockBuilder::new(Rc::new(env)),
             condition: 0,
             query: None,
+            starting: false,
             layer: 0,
             scope: 0,
             nested: false,
@@ -210,7 +216,8 @@ impl Stylesheet {
             + self.imports.capacity() * size_of::<ImportRule>()
             + self.font_faces.capacity() * size_of::<(u32, FontFace)>()
             + self.counter_styles.capacity() * size_of::<(u32, CounterStyle)>()
-            + self.keyframes.capacity() * size_of::<(u32, Keyframes)>()
+            + self.keyframes.capacity()
+                * (size_of::<(u32, Rc<Keyframes>)>() + size_of::<Keyframes>())
             + self.properties.capacity() * size_of::<(u32, Registered)>()
     }
 
@@ -236,7 +243,7 @@ impl Stylesheet {
 
     /// The `@keyframes` rules.
     pub fn keyframes(&self) -> impl Iterator<Item = &Keyframes> {
-        self.keyframes.iter().map(|k| &k.1)
+        self.keyframes.iter().map(|k| &*k.1)
     }
 
     /// Whether there is an `@scope` whose root is where the sheet is.
@@ -261,6 +268,8 @@ struct SheetParser<'s> {
     builder: BlockBuilder,
     condition: u32,
     query: Option<Rc<StyleQuery>>,
+    /// Inside of `@starting-style`.
+    starting: bool,
     layer: u32,
     /// The `@scope` rule being parsed.
     scope: u16,
@@ -282,6 +291,7 @@ struct Open {
 enum AtRule {
     Scope(ScopeCondition),
     Media(MediaQueryList),
+    Starting,
     Supports(bool),
     Layers(Vec<LayerPath>),
     Import(ImportRule, bool),
@@ -330,6 +340,7 @@ impl SheetParser<'_> {
         if !self.builder.is_empty() {
             let mut block = self.builder.finish();
             block.query = self.query.clone();
+            block.starting = self.starting;
             self.sheet.rules.push(StyleRule {
                 selectors: selectors.clone(),
                 block: Rc::new(block),
@@ -504,6 +515,11 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 self.scope = outer_scope;
                 self.style = outer;
             }
+            AtRule::Starting => {
+                let outer = std::mem::replace(&mut self.starting, true);
+                self.rules(input, self.condition, self.layer);
+                self.starting = outer;
+            }
             AtRule::Supports(true) => self.rules(input, self.condition, self.layer),
             AtRule::Layers(names) => {
                 let path = match &names[..] {
@@ -546,9 +562,8 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 };
                 for _ in RuleBodyParser::new(input, &mut frames) {}
                 let frames = frames.frames;
-                self.sheet
-                    .keyframes
-                    .push((self.condition, Keyframes { name, frames }));
+                let rule = Rc::new(Keyframes { name, frames });
+                self.sheet.keyframes.push((self.condition, rule));
             }
             AtRule::Property(name) => {
                 let mut rule = PropertyParser::default();
@@ -563,6 +578,7 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                     self.condition,
                     Registered {
                         name,
+                        syntax,
                         inherits,
                         initial: rule.initial,
                     },
@@ -578,7 +594,14 @@ impl SheetParser<'_> {
     /// Parses what comes before the block of an at-rule.
     fn at_rule(&mut self, name: &str, input: &mut Parser) -> Res<AtRule> {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
-        let in_style = ["media", "supports", "layer", "container", "scope"];
+        let in_style = [
+            "media",
+            "supports",
+            "layer",
+            "container",
+            "scope",
+            "starting-style",
+        ];
         if self.depth > 0 && !in_style.iter().any(|s| is(s)) {
             return err();
         }
@@ -589,6 +612,10 @@ impl SheetParser<'_> {
             let query = StyleQuery::parse(input, self.query.as_ref());
             return Ok(AtRule::Container(query));
         }
+        if is("starting-style") {
+            input.expect_exhausted()?;
+            return Ok(AtRule::Starting);
+        }
         if is("media") {
             return Ok(AtRule::Media(parse_list(input)));
         }
@@ -596,7 +623,7 @@ impl SheetParser<'_> {
             return Ok(AtRule::Scope(self.scope_condition(input)?));
         }
         if is("supports") {
-            return Ok(AtRule::Supports(supports_prelude(input)?));
+            return Ok(AtRule::Supports(supports_prelude(input, &self.namespaces)?));
         }
         if is("layer") {
             if input.is_exhausted() {
@@ -667,7 +694,7 @@ impl SheetParser<'_> {
             };
             let supported = match input.try_parse(|i| i.expect_function_matching("supports")) {
                 Ok(()) => input.parse_nested_block(|i| -> Res<bool> {
-                    if let Ok(b) = i.try_parse(supports_prelude) {
+                    if let Ok(b) = i.try_parse(|i| supports_prelude(i, &self.namespaces)) {
                         return Ok(b);
                     }
                     let start = i.position();
@@ -963,8 +990,13 @@ impl<'i> QualifiedRuleParser<'i> for KeyframesParser<'_> {
         _: &ParserState,
         input: &mut Parser<'i>,
     ) -> Res<()> {
-        let block = Rc::new(parse_body(input, self.builder));
-        self.frames.push(Keyframe { offsets, block });
+        let block = Rc::new(parse_frame(input, self.builder));
+        self.frames.push(Keyframe {
+            offsets,
+            block,
+            easing: None,
+            composite: None,
+        });
         Ok(())
     }
 }

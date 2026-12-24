@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
+use lean_window::recover::Wake;
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options, TabState};
 
@@ -1055,13 +1056,23 @@ fn the_old_state_stays_until_the_new_one_is_painted() {
     let mut seen = [0; 2];
     for i in 0..200 {
         t.b.scroll_to((i * 20) as f32, Instant::now());
-        t.frame();
-        for y in [5.0, 200.0, 310.0] {
-            match t.color(300.0, y, 1.0) {
-                0x00ff00 => seen[0] += 1,
-                0x0000ff => seen[1] += 1,
-                other => panic!("{other:06x} at frame {i}, y {y}"),
+        // What has come into the window was never painted, so it may be empty
+        // for as long as that takes. What was there before may not, in any frame.
+        let start = Instant::now();
+        loop {
+            t.frame();
+            for y in [5.0, 200.0, 290.0] {
+                match t.color(300.0, y, 1.0) {
+                    0x00ff00 => seen[0] += 1,
+                    0x0000ff => seen[1] += 1,
+                    other => panic!("{other:06x} at frame {i}, y {y}"),
+                }
             }
+            if t.color(300.0, 310.0, 1.0) != 0xffffff {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing is painted at frame {i}");
+            let _ = t.wake.recv_timeout(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(4));
     }
@@ -1542,4 +1553,107 @@ fn a_page_does_not_stop_the_user_from_leaving() {
     // A page may change its own mind.
     t.b.navigate(&format!("{origin}/alone"), Instant::now());
     t.until("the other page", |b| b.title() == "/other");
+}
+
+/// What a page can do about the tabs that come back after a crash.
+#[test]
+fn saved_tabs_keep_their_limits() {
+    let origin = serve(&[
+        ("/confined", "<iframe src=link sandbox=allow-popups style='border:0;width:300px;height:200px'></iframe>"),
+        ("/free", "<iframe src=link sandbox='allow-popups allow-popups-to-escape-sandbox' style='border:0;width:300px;height:200px'></iframe>"),
+        ("/link", "<a href=two target=_blank style='display:block;height:100px'>open</a>"),
+        ("/two", LONG),
+    ]);
+    let mut t = Bench::new(1.0);
+    for (page, confined) in [("/confined", true), ("/free", false)] {
+        t.open(&format!("{origin}{page}"));
+        t.click(20.0, HEIGHT + 20.0);
+        t.until("a second tab", |b| b.tab_count().0 == 2);
+        t.b.select_tab(1, Instant::now());
+        t.until("its page", |b| b.title() == "/two");
+        t.settle();
+        t.b.scroll_to(700.0, Instant::now());
+        t.settle();
+        let saved = t.b.saved();
+        assert_eq!((saved.tabs.len(), saved.active, saved.tabs[0].led), (2, 1, None));
+        let two = &saved.tabs[1];
+        if confined {
+            // Without its sandbox the page must not come back, whoever clicks.
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.led, two.wake), ("", "/two", None, Wake::Asked));
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.frame();
+            assert_eq!(again.b.tabs_line(), format!("discarded {origin}/confined, *lost "));
+            let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+            assert!(dark > 1000, "there is a note: {dark}");
+            again.click(300.0, HEIGHT + 100.0);
+            again.b.reload(false, Instant::now());
+            again.b.traverse(-1, Instant::now());
+            assert!(!again.b.loading());
+            let two = again.b.saved().tabs.remove(1);
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.wake), ("", "/two", Wake::Asked), "it stays as it is");
+            // But the tab is as good as any other.
+            again.open(&format!("{origin}/two"));
+            assert_eq!(again.b.saved().tabs[1].url, format!("{origin}/two"));
+        } else {
+            assert!(two.led.is_some(), "a page has led to it");
+            assert_eq!((saved.active, two.scroll), (1, (0.0, 700.0)));
+
+            // The other window, where nothing is loaded that is not looked at.
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.settle();
+            assert_eq!((again.b.title().to_owned(), again.y()), ("/two".into(), 700.0));
+            assert_eq!(again.b.tab_memory()[0].state, TabState::Discarded);
+            assert_eq!(again.b.saved().tabs[1].led, two.led, "that is not forgotten");
+        }
+        t.b.close_tab(1, Instant::now());
+    }
+
+    // One that has to be asked for does not load by itself.
+    let mut saved = t.b.saved();
+    saved.tabs[0].wake = Wake::Guilty;
+    let mut again = Bench::with(Options { saved, ..Options::default() }, 1.0);
+    again.frame();
+    std::thread::sleep(Duration::from_millis(300));
+    again.frame();
+    assert!(!again.b.loading() && again.b.address().ends_with("/free"));
+    let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+    assert!(dark > 1000, "there is a note: {dark}");
+    assert_eq!(again.b.saved().tabs[0].wake, Wake::Guilty);
+    again.click(300.0, HEIGHT + 100.0);
+    assert!(again.b.loading());
+    again.settle();
+    assert_eq!(again.b.title(), "/free");
+    assert_eq!(again.b.saved().tabs[0].wake, Wake::Shown);
+}
+
+/// A page may give itself addresses of megabytes, one after another.
+#[test]
+fn long_addresses_do_not_hold_the_window() {
+    let origin = serve(&[("/", "<p>long</p><script>const text='x'.repeat(1900000),more='y'.repeat(20000000);let n=0;
+        const go=()=>{history.replaceState(0,'','?'+(++n)+text);if(n%10===5)try{history.replaceState(0,'','?'+more)}catch{}
+        if(n<40)setTimeout(go,1);else document.body.append('ready')};onclick=go</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.shows("long");
+    t.click_on("p");
+    let (start, mut longest) = (Instant::now(), Duration::ZERO);
+    while !t.b.url().contains("?40x") {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", &t.b.address()[..60]);
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        let now = Instant::now();
+        t.frame();
+        longest = longest.max(now.elapsed());
+    }
+    assert!(longest < Duration::from_millis(500), "{longest:?}");
+    assert_eq!((t.b.address().len(), t.b.url().len() > 1_900_000), (2000, true));
+
+    // What is not shown is not forgotten.
+    let long = format!("{origin}/echo?q={}end", "x".repeat(3000));
+    t.open(&long);
+    assert_eq!(t.b.address(), &long[..2000]);
+    let primary = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    t.b.key(&lean_window::input::Key::Text("l".into()), primary, Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert!(t.b.url() == long, "{} of {}", t.b.url().len(), long.len());
 }

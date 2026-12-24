@@ -22,12 +22,13 @@
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lean_mem::MemoryPressure;
 use lean_net::{CancelHandle, Client};
+use lean_sys::{current_job, Job};
 use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
@@ -87,6 +88,8 @@ pub struct Shared {
     pub raster: Raster,
     /// How pages behave; the viewport is that of the window at the time.
     pub session: SessionOptions,
+    /// The user wants less motion at the moment.
+    pub reduces_motion: AtomicBool,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
 }
@@ -159,6 +162,8 @@ enum Request {
     Freeze(bool),
     /// To give memory back.
     Relieve(MemoryPressure),
+    /// To end the process, for tests of what happens then.
+    Crash,
 }
 
 #[derive(Default)]
@@ -231,6 +236,8 @@ impl PageHandle {
         let (sh, mb, stop) = (shared.clone(), mailbox.clone(), cancel.clone());
         let failed = post.clone();
         let thread = shared.threads.run(move |fonts| {
+            // Names the page if this thread crashes, or one that it starts.
+            let _job = Job::begin(id);
             run(&sh, &to, storage, viewport, visible, forms, &mb, &stop, post, fonts);
             // The engine and the document are gone now.
             lean_sys::release_free_memory();
@@ -274,6 +281,11 @@ impl PageHandle {
     /// Asks where the first link is whose text or `href` contains `text`.
     pub fn find_link(&self, text: &str) {
         self.request(Request::FindLink(text.to_owned()));
+    }
+
+    /// Has the thread of the page end the process, for tests.
+    pub fn crash(&self) {
+        self.request(Request::Crash);
     }
 
     /// Asks what would be lost if the page were dropped.
@@ -365,6 +377,7 @@ impl Post {
 fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport, post: &Post) -> Option<(Arrived, bool)> {
     let mut options = shared.session.clone();
     options.load.viewport = viewport;
+    options.reduced_motion = shared.reduces_motion.load(Ordering::Acquire);
     options.load.tab = storage;
     let special = pages::builtin(&to.url).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
@@ -492,7 +505,7 @@ impl Same {
         }
         let spot = self.scene.spots(&[(0, row)]).pop().filter(|s| s.fresh)?;
         let band = self.scene.job(spot.key?, false)?.band;
-        Some(Band { list: band.list.clone(), assets: band.assets.clone(), scale: band.scale })
+        Some(Band { list: band.list.clone(), assets: band.assets.clone(), scale: band.scale, page: band.page })
     }
 }
 
@@ -730,6 +743,7 @@ impl Worker<'_, '_> {
                     }
                 }
             }
+            Request::Crash => std::process::abort(),
             Request::Freeze(force) => {
                 if force || self.session.can_freeze() {
                     self.session.command(Command::Freeze, now);
@@ -1030,7 +1044,7 @@ impl Worker<'_, '_> {
                     self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
                     let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
-                    Band { list: Arc::new(list), assets, scale: g.scale }
+                    Band { list: Arc::new(list), assets, scale: g.scale, page: current_job() }
                 })
             });
             if let Some(band) = band {
@@ -1048,7 +1062,7 @@ impl Worker<'_, '_> {
             let (parts, mut list) = fixed::record(result, fonts, &laid.boxes, laid.viewport)?;
             self.session.nest_frames(&mut list);
             let assets = RasterAssets::new(&list, fonts, images);
-            Some((parts, Band { list: Arc::new(list), assets, scale }))
+            Some((parts, Band { list: Arc::new(list), assets, scale, page: current_job() }))
         });
         match recorded.flatten() {
             Some((parts, band)) => laid.scene.put_layers(&parts, Some(band)),

@@ -110,7 +110,7 @@ pub(super) fn draw(jobs: &[Job], to: Raster, clip: &IRect, scanner: &mut Scanner
     };
     std::thread::scope(|s| {
         for _ in 1..threads {
-            s.spawn(|| work(&mut Scanner::default()));
+            s.spawn(lean_sys::same_job(|| work(&mut Scanner::default())));
         }
         work(scanner);
     });

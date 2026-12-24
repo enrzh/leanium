@@ -75,6 +75,7 @@ pub(crate) enum Order {
     /// The tab went to the back or came to the front.
     Visible(bool),
     Freeze,
+    ReduceMotion(bool),
     /// The keyboard comes with Tab, and whether backwards; or it leaves.
     Focus(bool),
     Blur,
@@ -195,6 +196,7 @@ impl Mailbox {
                 (old, &order),
                 (Order::Size(_), Order::Size(_))
                     | (Order::Shown(_), Order::Shown(_))
+                    | (Order::ReduceMotion(_), Order::ReduceMotion(_))
                     | (Order::Go(_), Order::Go(_))
             )
         };
@@ -213,7 +215,7 @@ impl Mailbox {
         }
         if s.orders.len() >= MAX_ORDERS {
             // Of the others, there are only a few.
-            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::Go(_));
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_));
             if let Some(i) = s.orders.iter().position(input) {
                 s.orders.remove(i);
             }

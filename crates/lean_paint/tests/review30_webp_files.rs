@@ -204,3 +204,27 @@ fn a_copy_that_moves_by_a_part_of_a_pixel_changes_no_other() {
         assert!(small(&old) == small(&new) || area.x < 16.0, "{width}: {area:?}");
     }
 }
+
+/// Only a file that ends early may lack chunks. One that is all there and wrong
+/// is refused, also if there is a picture in it.
+#[test]
+fn whole_files_that_are_wrong_are_refused() {
+    let (w, h) = (30, 12);
+    let good = extended(&lossy(w, h, 70), w, h);
+    let with = |more: &[u8], flags: u8, missing: usize| {
+        let mut f = good.clone();
+        f.extend(more);
+        f[20] = flags;
+        let len = (f.len() + missing - 8) as u32;
+        f[4..8].copy_from_slice(&len.to_le_bytes());
+        f
+    };
+    assert!(draw(&with(b"", 8, 0), (w, h)).is_some());
+    // XMP that is announced and not there: only if something is missing.
+    assert!(draw(&with(b"", 12, 0), (w, h)).is_none());
+    assert!(draw(&with(b"", 12, 10), (w, h)).is_some());
+    // Two pictures.
+    let two = b"VP8L\x06\0\0\0\x2f\0\0\0\0\0";
+    assert!(draw(&with(two, 8, 0), (w, h)).is_none());
+    assert!(draw(&with(two, 8, 10), (w, h)).is_none());
+}

@@ -441,7 +441,7 @@ const BOXED: &str = "sandbox='allow-scripts allow-same-origin'";
 #[test]
 fn history_is_moved_under_the_sandbox_of_the_caller() {
     let still = (false, "#here#two".to_owned());
-    for how in ["top.history.back()", "top.history.forward()", "top.history.go(-1)", "top.History.prototype.back.call(top.history)"] {
+    for how in ["top.history.back()", "top.history.forward()", "top.history.go(-1)", "top.History.prototype.back.call(top.history)", "top.navigation.back()"] {
         assert_eq!(moves(BOXED, how), still, "{how}");
         assert_eq!(moves("", how), (true, still.1.clone()), "{how}");
     }
@@ -455,7 +455,7 @@ fn history_is_moved_under_the_sandbox_of_the_caller() {
 #[test]
 fn fragments_are_under_the_sandbox_of_the_caller() {
     let still = (false, "#here#two".to_owned());
-    for set in ["location.hash = 'x'", "location = 'http://a.test/PATH#x'", "location.href = 'http://a.test/PATH#x'", "location.replace('http://a.test/PATH#x')"] {
+    for set in ["location.hash = 'x'", "location = 'http://a.test/PATH#x'", "location.href = 'http://a.test/PATH#x'", "location.replace('http://a.test/PATH#x')", "navigation.navigate('http://a.test/PATH#x')"] {
         let (top, beside) = (format!("top.{}", set.replace("PATH", "")), format!("beside.{}", set.replace("PATH", "beside")));
         assert_eq!(moves(BOXED, &top), still, "{top}");
         assert_eq!(moves(BOXED, &beside), still, "{beside}");

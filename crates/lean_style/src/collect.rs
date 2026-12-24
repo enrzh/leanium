@@ -483,7 +483,7 @@ impl SheetSet {
 
     /// `@keyframes` rules whose `@media` matches. Later ones with the same
     /// name override earlier ones.
-    pub fn keyframes(&self, cx: &StyleContext) -> Vec<Keyframes> {
+    pub fn keyframes(&self, cx: &StyleContext) -> Vec<Rc<Keyframes>> {
         self.active(cx, |s| &s.keyframes)
     }
 

@@ -12,6 +12,7 @@ use cssparser::{ParseError, Parser, Token};
 use url::Url;
 
 use crate::properties::TextStyle;
+use crate::space::{SpaceOp, Transforms};
 use crate::values::*;
 
 pub(crate) type Res<T> = Result<T, ParseError<()>>;
@@ -57,8 +58,13 @@ pub(crate) struct Cx<'a> {
     pub size_relative: Cell<bool>,
     /// What the names in a relative colour stand for.
     pub channels: Cell<Option<Channels>>,
+    /// A colour was written in another way than those of old, so that it
+    /// changes through Oklab.
+    pub modern: Cell<bool>,
     /// Quirk: unitless numbers are px for the property being parsed.
     pub unitless: Cell<bool>,
+    /// In calculations, dimensions are angles.
+    pub angles: Cell<bool>,
 }
 
 /// Lengths beyond this are clamped; keeps layout arithmetic finite.
@@ -112,7 +118,9 @@ impl<'a> Cx<'a> {
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
             channels: Cell::new(None),
+            modern: Cell::new(false),
             unitless: Cell::new(false),
+            angles: Cell::new(false),
         }
     }
 
@@ -259,11 +267,19 @@ macro_rules! keyword_parsers {
     )*};
 }
 keyword_parsers! {
+    skip_ink: SkipInk, text_align_last: TextAlignLast, text_justify: TextJustify, text_rendering: TextRendering,
+    line_break: LineBreak, font_kerning: FontKerning, optical_sizing: OpticalSizing,
+    font_variant_position: FontVariantPosition, font_variant_emoji: FontVariantEmoji, font_smoothing: FontSmoothing,
+    print_color_adjust: PrintColorAdjust, forced_color_adjust: ForcedColorAdjust, interpolate_size: InterpolateSize,
+    text_box_trim: TextBoxTrim, resize: Resize, overflow_anchor: OverflowAnchor, field_sizing: FieldSizing,
+    backface_visibility: BackfaceVisibility, transform_style: TransformStyle, transform_box: TransformBox,
+    box_decoration_break: BoxDecorationBreak, vector_effect: VectorEffect, mask_type: MaskType,
+    mask_border_mode: MaskBorderMode, baseline_source: BaselineSource,
     position: Position, float: Float, clear: Clear, box_sizing: BoxSizing, overflow: Overflow,
     scroll_behavior: ScrollBehavior, overscroll_behavior: OverscrollBehavior, snap_stop: SnapStop,
     snap_axis: SnapAxis, snap_edge: SnapEdge, scrollbar_width: ScrollbarWidth,
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
-    text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
+       white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
@@ -272,7 +288,7 @@ keyword_parsers! {
     content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
-    text_overflow: TextOverflow, flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
+    continue_: Continue, box_orient: BoxOrient,  flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
     object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
 }
@@ -292,33 +308,49 @@ pub(crate) fn display(input: &mut Parser, _: &Cx) -> Res<Display> {
             None => err(),
         };
     }
-    // Two-value syntax: `<outside> <inside>` in any order.
-    let second = input.expect_ident_cloned()?;
-    let has = |s: &str| first.eq_ignore_ascii_case(s) || second.eq_ignore_ascii_case(s);
-    let inline = has("inline");
-    if !inline && !has("block") && !has("list-item") {
-        return err();
+    // `<outside> || <inside> || list-item` in any order.
+    const INSIDE: [(&str, [Display; 2]); 6] = [
+        ("flow", [Display::Block, Display::Inline]),
+        ("flow-root", [Display::FlowRoot, Display::InlineBlock]),
+        ("flex", [Display::Flex, Display::InlineFlex]),
+        ("grid-lanes", [Display::GridLanes, Display::InlineGridLanes]),
+        ("grid", [Display::Grid, Display::InlineGrid]),
+        ("table", [Display::Table, Display::InlineTable]),
+    ];
+    let (mut inline, mut inside, mut item) = (None, None, false);
+    let mut word = Some(first);
+    while let Some(w) = word {
+        let is = |k: &str| w.eq_ignore_ascii_case(k);
+        let known = match () {
+            _ if is("block") || is("inline") => inline.replace(is("inline")).is_none(),
+            _ if is("list-item") => !std::mem::replace(&mut item, true),
+            _ => match INSIDE.iter().position(|k| is(k.0)) {
+                Some(n) => inside.replace(n).is_none(),
+                None => false,
+            },
+        };
+        if !known {
+            return err();
+        }
+        word = input.try_parse(|i| i.expect_ident_cloned()).ok();
     }
-    Ok(match () {
-        _ if has("list-item") => Display::ListItem,
-        _ if has("flow") => [Display::Block, Display::Inline][inline as usize],
-        _ if has("flow-root") => [Display::FlowRoot, Display::InlineBlock][inline as usize],
-        _ if has("flex") => [Display::Flex, Display::InlineFlex][inline as usize],
-        _ if has("grid-lanes") => [Display::GridLanes, Display::InlineGridLanes][inline as usize],
-        _ if has("grid") => [Display::Grid, Display::InlineGrid][inline as usize],
-        _ if has("table") => [Display::Table, Display::InlineTable][inline as usize],
-        _ => return err(),
-    })
+    match (item, inside, inline) {
+        (true, None | Some(0 | 1), _) => Ok(Display::ListItem),
+        (false, Some(n), Some(inline)) => Ok(INSIDE[n].1[usize::from(inline)]),
+        _ => err(),
+    }
 }
 
-pub(crate) fn cursor(input: &mut Parser, _: &Cx) -> Res<Cursor> {
+pub(crate) fn cursor(input: &mut Parser, cx: &Cx) -> Res<Cursor> {
     loop {
         if let Some(c) = try_ident(input, Cursor::from_keyword) {
             return Ok(c);
         }
         // An image with an optional hot spot, then the next choice.
         input.expect_url()?;
-        while input.try_parse(|i| i.expect_number()).is_ok() {}
+        if input.try_parse(|i| number(i, cx)).is_ok() {
+            number(input, cx)?;
+        }
         input.expect_comma()?;
     }
 }
@@ -334,7 +366,7 @@ fn linear(px: f32, percent: f32) -> CalcNode {
     CalcNode::Linear { px, percent }
 }
 
-fn scale(n: CalcNode, f: f32) -> CalcNode {
+pub(crate) fn scale(n: CalcNode, f: f32) -> CalcNode {
     match n {
         CalcNode::Linear { px, percent } => linear(finite(px * f), finite(percent * f)),
         CalcNode::Scale(g, inner) => CalcNode::Scale(finite(f * g), inner),
@@ -417,10 +449,16 @@ fn calc_value(input: &mut Parser, cx: &Cx) -> Res<Calc> {
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok(Calc::Num(finite(value))),
         Token::Percentage { unit_value, .. } => Ok(Calc::Len(linear(0.0, finite(unit_value)))),
-        Token::Dimension { value, unit, .. } => match cx.length(value, &unit) {
-            Some(px) => Ok(Calc::Len(linear(px, 0.0))),
-            None => err(),
-        },
+        Token::Dimension { value, unit, .. } => {
+            let own = match cx.angles.get() {
+                true => degrees(value, &unit),
+                false => cx.length(value, &unit),
+            };
+            match own {
+                Some(v) => Ok(Calc::Len(linear(v, 0.0))),
+                None => err(),
+            }
+        }
         Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, cx)),
         Token::Function(name) => calc_function(&name, input, cx),
         Token::Ident(name) => match () {
@@ -468,6 +506,42 @@ fn calc_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
 /// percentages, which are only known in layout, they are not supported.
 fn math_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
     let is = |s: &str| name.eq_ignore_ascii_case(s);
+    if is("sin") || is("cos") || is("tan") {
+        let radians = match with_angles(cx, true, || calc_sum(input, cx))? {
+            Calc::Num(n) => n,
+            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) => px.to_radians(),
+            _ => return err(),
+        };
+        return Ok(Calc::Num(finite(match () {
+            _ if is("sin") => radians.sin(),
+            _ if is("cos") => radians.cos(),
+            _ => radians.tan(),
+        })));
+    }
+    if is("sign") {
+        // Of a value of any type.
+        for angles in [cx.angles.get(), !cx.angles.get()] {
+            let one = |i: &mut Parser| match with_angles(cx, angles, || calc_sum(i, cx))? {
+                Calc::Num(n)
+                | Calc::Len(CalcNode::Linear {
+                    px: n,
+                    percent: 0.0,
+                }) => {
+                    i.expect_exhausted()?;
+                    Ok(if n == 0.0 { 0.0 } else { n.signum() })
+                }
+                _ => err(),
+            };
+            if let Ok(n) = input.try_parse(one) {
+                return Ok(Calc::Num(n));
+            }
+        }
+        return err();
+    }
+    let arc = is("asin") || is("acos") || is("atan");
+    if (arc || is("atan2")) && !cx.angles.get() {
+        return err();
+    }
     let mut strategy = "nearest";
     if is("round") {
         for s in ["nearest", "up", "down", "to-zero"] {
@@ -496,9 +570,13 @@ fn math_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
         true => err(),
         false => Ok(Calc::Num(finite(n))),
     };
+    let turned = |radians: f32| Ok(Calc::Len(linear(finite(radians.to_degrees()), 0.0)));
     match v[..] {
         [a] if is("abs") => Ok(same(a.abs())),
-        [a] if is("sign") => Ok(Calc::Num(if a == 0.0 { 0.0 } else { a.signum() })),
+        [a] if is("asin") && !lengths => turned(a.asin()),
+        [a] if is("acos") && !lengths => turned(a.acos()),
+        [a] if is("atan") && !lengths => turned(a.atan()),
+        [a, b] if is("atan2") => turned(a.atan2(b)),
         [a] if is("sqrt") => number(a.sqrt()),
         [a] if is("exp") => number(a.exp()),
         [a] if is("log") => number(a.ln()),
@@ -561,7 +639,7 @@ fn extreme(args: Vec<Calc>, min: bool) -> Res<Calc> {
     ))
 }
 
-fn to_lp(n: CalcNode) -> LengthPercentage {
+pub(crate) fn to_lp(n: CalcNode) -> LengthPercentage {
     match n {
         CalcNode::Linear { px, percent: 0.0 } => LengthPercentage::Px(px),
         CalcNode::Linear { px: 0.0, percent } => LengthPercentage::Percent(percent),
@@ -598,7 +676,7 @@ pub(crate) fn positive(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> {
     }
 }
 
-fn peek<'i>(input: &mut Parser<'i>) -> Option<Token<'i>> {
+pub(crate) fn peek<'i>(input: &mut Parser<'i>) -> Option<Token<'i>> {
     let state = input.state();
     let t = input.next().ok().cloned();
     input.reset(&state);
@@ -608,6 +686,14 @@ fn peek<'i>(input: &mut Parser<'i>) -> Option<Token<'i>> {
 /// A length without percentages.
 pub(crate) fn length(input: &mut Parser, cx: &Cx) -> Res<f32> {
     match length_percentage(input, cx)? {
+        LengthPercentage::Px(v) => Ok(v),
+        _ => err(),
+    }
+}
+
+/// A length that is not negative; calculations stop at 0.
+pub(crate) fn positive_length(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    match positive(input, cx)? {
         LengthPercentage::Px(v) => Ok(v),
         _ => err(),
     }
@@ -626,8 +712,10 @@ pub(crate) fn number(input: &mut Parser, cx: &Cx) -> Res<f32> {
 }
 
 pub(crate) fn positive_number(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    let calculated = matches!(peek(input), Some(Token::Function(_)));
     match number(input, cx)? {
         n if n >= 0.0 => Ok(n),
+        _ if calculated => Ok(0.0),
         _ => err(),
     }
 }
@@ -650,25 +738,53 @@ fn fraction(input: &mut Parser, cx: &Cx) -> Res<f32> {
     if let Ok(p) = input.try_parse(|i| i.expect_percentage()) {
         return Ok(finite(p));
     }
-    number(input, cx)
+    if !matches!(peek(input), Some(Token::Function(_))) {
+        return number(input, cx);
+    }
+    input
+        .try_parse(|i| number(i, cx))
+        .or_else(|_| match length_percentage(input, cx)? {
+            LengthPercentage::Percent(v) => Ok(v),
+            _ => err(),
+        })
 }
 
 pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
     Ok(fraction(input, cx)?.clamp(0.0, 1.0))
 }
 
-pub(crate) fn angle(input: &mut Parser) -> Res<f32> {
-    match input.next()? {
-        Token::Number { value, .. } if *value == 0.0 => Ok(0.0),
-        Token::Dimension { value, unit, .. } => match () {
-            _ if unit.eq_ignore_ascii_case("deg") => Ok(finite(*value)),
-            _ if unit.eq_ignore_ascii_case("grad") => Ok(finite(*value * 0.9)),
-            _ if unit.eq_ignore_ascii_case("rad") => Ok(finite(value.to_degrees())),
-            _ if unit.eq_ignore_ascii_case("turn") => Ok(finite(*value * 360.0)),
+/// An angle in degrees.
+pub(crate) fn angle(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    match input.next()?.clone() {
+        Token::Number { value, .. } if value == 0.0 => Ok(0.0),
+        Token::Dimension { value, unit, .. } => match degrees(value, &unit) {
+            Some(v) => Ok(v),
+            None => err(),
+        },
+        Token::Function(name) => match with_angles(cx, true, || calc_function(&name, input, cx))? {
+            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) => Ok(px),
             _ => err(),
         },
         _ => err(),
     }
+}
+
+fn degrees(value: f32, unit: &str) -> Option<f32> {
+    Some(finite(match () {
+        _ if unit.eq_ignore_ascii_case("deg") => value,
+        _ if unit.eq_ignore_ascii_case("grad") => value * 0.9,
+        _ if unit.eq_ignore_ascii_case("rad") => value.to_degrees(),
+        _ if unit.eq_ignore_ascii_case("turn") => value * 360.0,
+        _ => return None,
+    }))
+}
+
+/// Runs something with dimensions in calculations being angles or lengths.
+fn with_angles<T>(cx: &Cx, on: bool, run: impl FnOnce() -> T) -> T {
+    let before = cx.angles.replace(on);
+    let out = run();
+    cx.angles.set(before);
+    out
 }
 
 // ----- box values -----
@@ -681,13 +797,16 @@ pub(crate) fn length_or_auto(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
 }
 
 fn intrinsic(s: &str) -> Option<Size> {
-    let s = s.trim_start_matches("-webkit-").trim_start_matches("-moz-");
+    let s = match s.eq_ignore_ascii_case("-moz-available") {
+        true => "stretch",
+        false => s.trim_start_matches("-webkit-").trim_start_matches("-moz-"),
+    };
     let is = |k: &str| s.eq_ignore_ascii_case(k);
     Some(match () {
         _ if is("min-content") => Size::MinContent,
         _ if is("max-content") || is("intrinsic") => Size::MaxContent,
         _ if is("fit-content") => Size::FitContent,
-        _ if is("stretch") || is("fill-available") || is("available") => Size::Stretch,
+        _ if is("stretch") || is("fill-available") => Size::Stretch,
         _ => return None,
     })
 }
@@ -817,18 +936,25 @@ pub(crate) fn clip_rect(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipRect>>
     }
     input.expect_function_matching("rect")?;
     input.parse_nested_block(|i| {
-        let mut side = |last: bool| -> Res<LengthOrAuto> {
-            let v = length_or_auto(i, cx)?;
-            if !last {
-                let _ = i.try_parse(|i| i.expect_comma());
+        let mut commas = false;
+        let mut side = |n: usize| -> Res<LengthOrAuto> {
+            // Commas are between all of them or none.
+            let comma = n > 0 && i.try_parse(|i| i.expect_comma()).is_ok();
+            if n == 1 {
+                commas = comma;
+            } else if n > 1 && comma != commas {
+                return err();
             }
-            Ok(v)
+            match length_or_auto(i, cx)? {
+                LengthOrAuto::Length(l) if l.has_percent() => err(),
+                v => Ok(v),
+            }
         };
         Ok(Some(Rc::new(ClipRect {
-            top: side(false)?,
-            right: side(false)?,
-            bottom: side(false)?,
-            left: side(true)?,
+            top: side(0)?,
+            right: side(1)?,
+            bottom: side(2)?,
+            left: side(3)?,
         })))
     })
 }
@@ -889,6 +1015,9 @@ pub(crate) fn font_family(input: &mut Parser, _: &Cx) -> Res<List<FontFamily>> {
             single = false;
         }
         let is = |k: &str| single && name.eq_ignore_ascii_case(k);
+        if single && is_css_wide(&name) {
+            return err();
+        }
         Ok(match () {
             _ if is("serif") || is("ui-serif") => FontFamily::Serif,
             _ if is("sans-serif") => FontFamily::SansSerif,
@@ -1024,7 +1153,9 @@ pub(crate) fn font_weight(input: &mut Parser, cx: &Cx) -> Res<u16> {
     }) {
         return Ok(w);
     }
+    let calc = matches!(peek(input), Some(Token::Function(_)));
     let n = number(input, cx)?;
+    let n = if calc { n.clamp(1.0, 1000.0) } else { n };
     if (1.0..=1000.0).contains(&n) {
         Ok(n as u16)
     } else {
@@ -1032,10 +1163,10 @@ pub(crate) fn font_weight(input: &mut Parser, cx: &Cx) -> Res<u16> {
     }
 }
 
-pub(crate) fn font_style(input: &mut Parser, _: &Cx) -> Res<FontStyle> {
+pub(crate) fn font_style(input: &mut Parser, cx: &Cx) -> Res<FontStyle> {
     let s = ident(input, FontStyle::from_keyword)?;
     if s == FontStyle::Oblique {
-        let _ = input.try_parse(angle);
+        let _ = input.try_parse(|i| angle(i, cx));
     }
     Ok(s)
 }
@@ -1097,6 +1228,43 @@ pub(crate) fn spacing(input: &mut Parser, cx: &Cx) -> Res<f32> {
     })
 }
 
+pub(crate) fn text_overflow(input: &mut Parser, _: &Cx) -> Res<TextOverflow> {
+    let one = |i: &mut Parser| -> Res<TextOverflow> {
+        if try_word(i, "clip") {
+            Ok(TextOverflow::Clip)
+        } else if try_word(i, "ellipsis") {
+            Ok(TextOverflow::Ellipsis)
+        } else {
+            Ok(TextOverflow::String(i.expect_string()?.as_ref().into()))
+        }
+    };
+    // With two values the second one is for the end.
+    let first = one(input)?;
+    Ok(input.try_parse(one).unwrap_or(first))
+}
+
+/// The text of `auto` is an ellipsis; `None` is `no-ellipsis`.
+pub(crate) fn block_ellipsis(input: &mut Parser, _: &Cx) -> Res<Option<ThinStr>> {
+    if try_word(input, "no-ellipsis") {
+        return Ok(None);
+    }
+    if try_word(input, "auto") {
+        return Ok(Some("\u{2026}".into()));
+    }
+    Ok(Some(input.expect_string()?.as_ref().into()))
+}
+
+/// `max-lines`.
+pub(crate) fn max_lines(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
+    if try_word(input, "none") {
+        return Ok(None);
+    }
+    match integer(input, cx)? {
+        n if n > 0 => Ok(Some(n as u32)),
+        _ => err(),
+    }
+}
+
 pub(crate) fn text_align(input: &mut Parser, cx: &Cx) -> Res<TextAlign> {
     use TextAlign::*;
     if let Some(a) = try_ident(input, TextAlign::from_keyword) {
@@ -1136,8 +1304,42 @@ pub(crate) fn text_indent(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> 
     Ok(v)
 }
 
+/// A length is stored as a negative number.
 pub(crate) fn tab_size(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    positive_number(input, cx)
+    if let Ok(n) = input.try_parse(|i| positive_number(i, cx)) {
+        return Ok(n);
+    }
+    match positive(input, cx)? {
+        LengthPercentage::Px(v) => Ok(if v > 0.0 { -v } else { 0.0 }),
+        _ => err(),
+    }
+}
+
+pub(crate) fn text_transform(input: &mut Parser, _: &Cx) -> Res<TextTransform> {
+    let one = input.try_parse(|i| {
+        let t = ident(i, TextTransform::from_keyword)?;
+        i.expect_exhausted().map(|_| t).or_else(|_| err())
+    });
+    if one.is_ok() {
+        return one;
+    }
+    let (mut case, mut wide, mut kana) = (0, false, false);
+    while !input.is_exhausted() {
+        let word = input.expect_ident_cloned()?;
+        let is = |s: &str| word.eq_ignore_ascii_case(s);
+        match () {
+            _ if case == 0 && is("uppercase") => case = 1,
+            _ if case == 0 && is("lowercase") => case = 2,
+            _ if case == 0 && is("capitalize") => case = 3,
+            _ if !wide && is("full-width") => wide = true,
+            _ if !kana && is("full-size-kana") => kana = true,
+            _ => return err(),
+        }
+    }
+    match (case, wide, kana) {
+        (0, false, false) => err(),
+        _ => Ok(TextTransform::from_parts(case, wide, kana)),
+    }
 }
 
 pub(crate) fn border_spacing(input: &mut Parser, cx: &Cx) -> Res<BorderSpacing> {
@@ -1161,6 +1363,7 @@ pub(crate) fn is_css_wide(s: &str) -> bool {
         "unset",
         "revert",
         "revert-layer",
+        "revert-rule",
         "default",
     ]
     .iter()
@@ -1218,18 +1421,22 @@ pub(crate) fn url_or_none(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<str>>> {
     }
 }
 
+pub(crate) fn list_image(input: &mut Parser, cx: &Cx) -> Res<Option<ThinStr>> {
+    Ok(url_or_none(input, cx)?.map(|u| (&*u).into()))
+}
+
 pub(crate) fn text_decoration_line(input: &mut Parser, _: &Cx) -> Res<TextDecorationLine> {
     let mut line = TextDecorationLine::default();
     if try_word(input, "none") {
         return Ok(line);
     }
-    let mut any = false;
+    let (mut any, mut blink) = (false, false);
     while try_ident(input, |s| {
         let flag = match () {
             _ if s.eq_ignore_ascii_case("underline") => &mut line.underline,
             _ if s.eq_ignore_ascii_case("overline") => &mut line.overline,
             _ if s.eq_ignore_ascii_case("line-through") => &mut line.line_through,
-            _ if s.eq_ignore_ascii_case("blink") => return Some(()),
+            _ if s.eq_ignore_ascii_case("blink") => &mut blink,
             _ => return None,
         };
         (!std::mem::replace(flag, true)).then_some(())
@@ -1341,6 +1548,20 @@ fn unit_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// A colour to mix in Oklab.
+pub(crate) fn to_oklab(c: Rgba) -> [f32; 3] {
+    let unit = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
+    MixSpace::Oklab.components(unit).0
+}
+
+/// The colour for components in Oklab.
+pub(crate) fn from_oklab(c: [f32; 3], alpha: f32) -> Rgba {
+    match rgba(MixSpace::Oklab.to_rgb(c), alpha) {
+        Color::Rgba(c) => c,
+        Color::Current => Rgba::TRANSPARENT,
+    }
+}
+
 fn rgba(c: [f32; 3], alpha: f32) -> Color {
     Color::Rgba(Rgba {
         r: unit_to_u8(c[0]),
@@ -1366,7 +1587,7 @@ fn hue(input: &mut Parser, cx: &Cx) -> Res<f32> {
         return Ok(0.0);
     }
     input
-        .try_parse(angle)
+        .try_parse(|i| angle(i, cx))
         .or_else(|_: ParseError<()>| number(input, cx))
 }
 
@@ -1397,6 +1618,7 @@ fn channels(name: &str, c: Rgba, i: &mut Parser) -> Res<Channels> {
             let [h, w, b] = of(MixSpace::Hwb);
             (["h", "w", "b"], [h, w * 100.0, b * 100.0])
         }
+        _ if is("alpha") => ([""; 3], unit),
         _ if is("lab") => (["l", "a", "b"], of(MixSpace::Lab)),
         _ if is("oklab") => (["l", "a", "b"], of(MixSpace::Oklab)),
         _ if is("lch") => (["l", "c", "h"], of(MixSpace::Lch)),
@@ -1411,7 +1633,10 @@ fn channels(name: &str, c: Rgba, i: &mut Parser) -> Res<Channels> {
                 _ if is("srgb-linear") => (["r", "g", "b"], light),
                 _ if is("xyz") || is("xyz-d65") => (["x", "y", "z"], unmul(XYZ_D65_TO_RGB, light)),
                 _ if is("xyz-d50") => (["x", "y", "z"], unmul(XYZ_D50_TO_RGB, light)),
-                _ => (["r", "g", "b"], unit),
+                _ => match Wide::from_name(&space) {
+                    Some(w) => (["r", "g", "b"], w.from_rgb(light)),
+                    None => (["r", "g", "b"], unit),
+                },
             }
         }
         _ => return err(),
@@ -1440,9 +1665,31 @@ fn color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         }
     };
     let outer = cx.channels.replace(Some(channels(name, origin, i)?));
-    let c = plain_color_function(name, i, cx);
+    let c = if name.eq_ignore_ascii_case("alpha") {
+        cx.modern.set(true);
+        if i.is_exhausted() {
+            return err();
+        }
+        alpha(i, cx).map(|a| {
+            Color::Rgba(Rgba {
+                a: unit_to_u8(a),
+                ..origin
+            })
+        })
+    } else {
+        plain_color_function(name, i, cx)
+    };
     cx.channels.set(outer);
     c
+}
+
+/// Whether there is a comma after the first value.
+fn commas(i: &mut Parser) -> bool {
+    let state = i.state();
+    let _ = i.next();
+    let found = i.expect_comma().is_ok();
+    i.reset(&state);
+    found
 }
 
 fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
@@ -1451,6 +1698,25 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         let _ = i.try_parse(|i| i.expect_comma());
     };
     if is("rgb") || is("rgba") {
+        if commas(i) {
+            // All of them are numbers or all are percentages.
+            let state = i.state();
+            let first = i.next()?.clone();
+            i.reset(&state);
+            let one = |i: &mut Parser| -> Res<f32> {
+                match first {
+                    Token::Percentage { .. } => Ok(finite(i.expect_percentage()? * 255.0)),
+                    Token::Number { .. } => number(i, cx),
+                    _ => channel(i, cx, 255.0),
+                }
+            };
+            let r = one(i)?;
+            i.expect_comma()?;
+            let g = one(i)?;
+            i.expect_comma()?;
+            let b = one(i)?;
+            return Ok(rgba([r / 255.0, g / 255.0, b / 255.0], alpha(i, cx)?));
+        }
         let r = channel(i, cx, 255.0)?;
         comma(i);
         let g = channel(i, cx, 255.0)?;
@@ -1473,6 +1739,7 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(rgba(c, a));
     }
     if is("lab") || is("lch") || is("oklab") || is("oklch") {
+        cx.modern.set(true);
         let ok = is("oklab") || is("oklch");
         let l = channel(i, cx, if ok { 1.0 } else { 100.0 })?;
         let (a, b) = if is("lch") || is("oklch") {
@@ -1487,6 +1754,7 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(rgba(rgb, alpha(i, cx)?));
     }
     if is("color") {
+        cx.modern.set(true);
         let matrix = i.try_parse(|i| {
             ident(i, |s| match () {
                 _ if s.eq_ignore_ascii_case("xyz") || s.eq_ignore_ascii_case("xyz-d65") => {
@@ -1504,25 +1772,39 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
             ];
             return Ok(rgba(mul(m, c).map(gamma), alpha(i, cx)?));
         }
-        let linear = {
-            let space = i.expect_ident_cloned()?;
-            match () {
-                // Wide-gamut colours are shown as if they were sRGB.
-                _ if space.eq_ignore_ascii_case("srgb")
-                    || space.eq_ignore_ascii_case("display-p3") =>
-                {
-                    false
-                }
-                _ if space.eq_ignore_ascii_case("srgb-linear") => true,
-                _ => return err(),
-            }
-        };
+        let space = i.expect_ident_cloned()?;
         let c = [
             channel(i, cx, 1.0)?,
             channel(i, cx, 1.0)?,
             channel(i, cx, 1.0)?,
         ];
-        return Ok(rgba(if linear { c.map(gamma) } else { c }, alpha(i, cx)?));
+        let rgb = match () {
+            _ if space.eq_ignore_ascii_case("srgb") => c,
+            _ if space.eq_ignore_ascii_case("srgb-linear") => c.map(gamma),
+            _ => match Wide::from_name(&space) {
+                Some(w) => w.to_rgb(c).map(gamma),
+                None => return err(),
+            },
+        };
+        return Ok(rgba(rgb, alpha(i, cx)?));
+    }
+    if is("contrast-color") {
+        let c = match color(i, cx)? {
+            Color::Rgba(c) => c,
+            Color::Current => {
+                cx.dependent.set(true);
+                cx.parent.color
+            }
+        };
+        let [r, g, b] = [c.r, c.g, c.b].map(|v| ungamma(f32::from(v) / 255.0));
+        let light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // The one with the higher contrast, white if they are equal.
+        let white = 1.05 / (light + 0.05) >= (light + 0.05) / 0.05;
+        return Ok(Color::Rgba(if white {
+            Rgba::rgb(255, 255, 255)
+        } else {
+            Rgba::BLACK
+        }));
     }
     if is("light-dark") {
         let light = color(i, cx)?;
@@ -1532,9 +1814,99 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(if cx.dark { dark } else { light });
     }
     if is("color-mix") {
+        cx.modern.set(true);
         return color_mix(i, cx);
     }
     err()
+}
+
+/// A colour space with more colours than sRGB. What sRGB does not have is cut
+/// off channel by channel, as on other browsers with such a screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Wide {
+    P3,
+    LinearP3,
+    A98,
+    ProPhoto,
+    Rec2020,
+}
+
+impl Wide {
+    fn from_name(name: &str) -> Option<Wide> {
+        let is = |k: &str| name.eq_ignore_ascii_case(k);
+        Some(match () {
+            _ if is("display-p3") => Wide::P3,
+            _ if is("display-p3-linear") => Wide::LinearP3,
+            _ if is("a98-rgb") => Wide::A98,
+            _ if is("prophoto-rgb") => Wide::ProPhoto,
+            _ if is("rec2020") => Wide::Rec2020,
+            _ => return None,
+        })
+    }
+
+    /// From linear light to linear light of sRGB; for ProPhoto to XYZ.
+    fn matrix(self) -> Matrix {
+        match self {
+            Wide::P3 | Wide::LinearP3 => [
+                [1.224_940_2, -0.224_940_18, 0.0],
+                [-0.042_056_955, 1.042_056_9, 0.0],
+                [-0.019_637_555, -0.078_636_04, 1.098_273_6],
+            ],
+            Wide::A98 => [
+                [1.398_355_7, -0.398_355_7, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -0.042_928_986, 1.042_929],
+            ],
+            Wide::ProPhoto => [
+                [0.797_766_6, 0.135_181_3, 0.031_347_74],
+                [0.288_071_1, 0.711_843_2, 0.000_085_653_96],
+                [0.0, 0.0, 0.825_104_6],
+            ],
+            Wide::Rec2020 => [
+                [1.660_491, -0.587_641_1, -0.072_849_86],
+                [-0.124_550_47, 1.132_899_9, -0.008_349_422],
+                [-0.018_150_763, -0.100_578_9, 1.118_729_7],
+            ],
+        }
+    }
+
+    /// The exponent of the channels, where it is not the curve of sRGB.
+    fn exponent(self) -> Option<f32> {
+        match self {
+            Wide::P3 => None,
+            Wide::LinearP3 => Some(1.0),
+            Wide::A98 => Some(563.0 / 256.0),
+            Wide::ProPhoto => Some(1.8),
+            Wide::Rec2020 => Some(2.4),
+        }
+    }
+
+    /// To linear light of sRGB.
+    fn to_rgb(self, c: [f32; 3]) -> [f32; 3] {
+        let light = c.map(|v| match self.exponent() {
+            None => ungamma(v.abs()).copysign(v),
+            Some(_) if self == Wide::ProPhoto && v.abs() <= 0.031_25 => v / 16.0,
+            Some(e) => v.abs().powf(e).copysign(v),
+        });
+        let out = mul(self.matrix(), light);
+        match self {
+            Wide::ProPhoto => mul(XYZ_D50_TO_RGB, out),
+            _ => out,
+        }
+    }
+
+    /// From linear light of sRGB, which these spaces all contain.
+    fn from_rgb(self, light: [f32; 3]) -> [f32; 3] {
+        let from = match self {
+            Wide::ProPhoto => unmul(XYZ_D50_TO_RGB, light),
+            _ => light,
+        };
+        unmul(self.matrix(), from).map(|v| match self.exponent() {
+            None => gamma(v),
+            Some(_) if self == Wide::ProPhoto && v <= 0.001_953_125 => v * 16.0,
+            Some(e) => v.max(0.0).powf(1.0 / e),
+        })
+    }
 }
 
 /// `color-mix()`.
@@ -1892,7 +2264,7 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
 
 fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
     let direction = input.try_parse(|i| -> Res<GradientDirection> {
-        let d = if let Ok(a) = i.try_parse(angle) {
+        let d = if let Ok(a) = i.try_parse(|i| angle(i, cx)) {
             GradientDirection::Angle(a)
         } else {
             i.expect_ident_matching("to")?;
@@ -1916,10 +2288,7 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
                 (None, None) => return err(),
             }
         };
-        // `in <color space>` is accepted and ignored.
-        if try_word(i, "in") {
-            while try_ident(i, |_| Some(())).is_some() {}
-        }
+        color_space(i);
         i.expect_comma()?;
         Ok(d)
     });
@@ -1932,11 +2301,19 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
 
 /// `in <color space> [<hue method> hue]`: accepted and ignored.
 fn color_space(input: &mut Parser) -> bool {
-    let found = try_word(input, "in");
-    if found {
-        while try_ident(input, |s| (!s.eq_ignore_ascii_case("at")).then_some(())).is_some() {}
-    }
-    found
+    let whole = |i: &mut Parser| -> Res<()> {
+        i.expect_ident_matching("in")?;
+        let space = i.expect_ident_cloned()?;
+        let polar = ["hsl", "hwb", "lch", "oklch"];
+        if polar.iter().any(|p| space.eq_ignore_ascii_case(p)) {
+            let ways = ["shorter", "longer", "increasing", "decreasing"];
+            if ways.iter().any(|w| try_word(i, w)) {
+                i.expect_ident_matching("hue")?;
+            }
+        }
+        Ok(())
+    };
+    input.try_parse(whole).is_ok()
 }
 
 fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
@@ -2032,7 +2409,7 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
     let head = input.try_parse(|i| -> Res<()> {
         let mut any = color_space(i);
         if try_word(i, "from") {
-            from = angle(i)?;
+            from = angle(i, cx)?;
             any = true;
         }
         if try_word(i, "at") {
@@ -2048,7 +2425,7 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
         (from, position) = (0.0, None);
     }
     let turn = |i: &mut Parser, _: &Cx| -> Res<LengthPercentage> {
-        if let Ok(a) = i.try_parse(angle) {
+        if let Ok(a) = i.try_parse(|i| angle(i, cx)) {
             return Ok(LengthPercentage::Percent(a / 360.0));
         }
         Ok(LengthPercentage::Percent(finite(i.expect_percentage()?)))
@@ -2282,8 +2659,49 @@ fn from_far_edge(offset: LengthPercentage) -> LengthPercentage {
     to_lp(node)
 }
 
-/// `background-position`, `object-position` and `transform-origin`.
+/// `background-position-x`.
+pub(crate) fn position_x(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> {
+    position_axis(input, cx, "left", "right")
+}
+
+/// `background-position-y`.
+pub(crate) fn position_y(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> {
+    position_axis(input, cx, "top", "bottom")
+}
+
+fn position_axis(input: &mut Parser, cx: &Cx, near: &str, far: &str) -> Res<LengthPercentage> {
+    let side = try_ident(input, |s| match () {
+        _ if s.eq_ignore_ascii_case(near) => Some(0.0),
+        _ if s.eq_ignore_ascii_case("center") => Some(0.5),
+        _ if s.eq_ignore_ascii_case(far) => Some(1.0),
+        _ => None,
+    });
+    let Some(side) = side else {
+        return length_percentage(input, cx);
+    };
+    if side != 0.5 {
+        if let Ok(offset) = input.try_parse(|i| length_percentage(i, cx)) {
+            return Ok(if side == 1.0 {
+                from_far_edge(offset)
+            } else {
+                offset
+            });
+        }
+    }
+    Ok(LengthPercentage::Percent(side))
+}
+
+/// `<position>`, for all properties but the ones of backgrounds and masks.
 pub(crate) fn position_2d(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
+    any_position(input, cx, &[1, 2, 4])
+}
+
+/// `background-position`, where one of two sides may be without an offset.
+pub(crate) fn layer_position(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
+    any_position(input, cx, &[1, 2, 3, 4])
+}
+
+fn any_position(input: &mut Parser, cx: &Cx, counts: &[usize]) -> Res<Position2D> {
     enum Part {
         /// Keyword: axis (`None` = either) and fraction.
         Side(Option<bool>, f32),
@@ -2309,6 +2727,9 @@ pub(crate) fn position_2d(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
                 Err(_) => break,
             },
         }
+    }
+    if !counts.contains(&parts.len()) {
+        return err();
     }
     let center = LengthPercentage::Percent(0.5);
     let (mut x, mut y) = (None, None);
@@ -2367,30 +2788,36 @@ pub(crate) fn position_2d(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
 }
 
 pub(crate) fn transform_origin(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
-    // A third value (z) would be read as a third position part, so split it.
-    let state = input.state();
-    let p = position_2d(input, cx);
-    if p.is_ok() && input.is_exhausted() {
-        return p;
-    }
-    input.reset(&state);
-    let one = |i: &mut Parser| -> Res<LengthPercentage> {
-        if let Some(f) = try_ident(i, |s| match () {
-            _ if s.eq_ignore_ascii_case("left") || s.eq_ignore_ascii_case("top") => Some(0.0),
-            _ if s.eq_ignore_ascii_case("center") => Some(0.5),
-            _ if s.eq_ignore_ascii_case("right") || s.eq_ignore_ascii_case("bottom") => Some(1.0),
-            _ => None,
-        }) {
-            return Ok(LengthPercentage::Percent(f));
+    // A third value (z) would be read as a third position part, so look for
+    // that first.
+    let with_z = |input: &mut Parser| -> Res<Position2D> {
+        let one = |i: &mut Parser| -> Res<(Option<bool>, LengthPercentage)> {
+            let side = try_ident(i, |s| match () {
+                _ if s.eq_ignore_ascii_case("left") => Some((Some(true), 0.0)),
+                _ if s.eq_ignore_ascii_case("right") => Some((Some(true), 1.0)),
+                _ if s.eq_ignore_ascii_case("top") => Some((Some(false), 0.0)),
+                _ if s.eq_ignore_ascii_case("bottom") => Some((Some(false), 1.0)),
+                _ if s.eq_ignore_ascii_case("center") => Some((None, 0.5)),
+                _ => None,
+            });
+            match side {
+                Some((axis, f)) => Ok((axis, LengthPercentage::Percent(f))),
+                None => Ok((None, length_percentage(i, cx)?)),
+            }
+        };
+        let (a, b) = (one(input)?, one(input)?);
+        length(input, cx)?;
+        input.expect_exhausted()?;
+        match (a.0, b.0) {
+            (Some(false), Some(false)) | (Some(true), Some(true)) => err(),
+            (Some(false), _) | (_, Some(true)) => Ok(Position2D { x: b.1, y: a.1 }),
+            _ => Ok(Position2D { x: a.1, y: b.1 }),
         }
-        length_percentage(i, cx)
     };
-    let p = Position2D {
-        x: one(input)?,
-        y: one(input)?,
-    };
-    length(input, cx)?;
-    Ok(p)
+    if let Ok(p) = input.try_parse(with_z) {
+        return Ok(p);
+    }
+    any_position(input, cx, &[1, 2])
 }
 
 fn shadow(input: &mut Parser, cx: &Cx, is_box: bool) -> Res<Shadow> {
@@ -2408,14 +2835,11 @@ fn shadow(input: &mut Parser, cx: &Cx, is_box: bool) -> Res<Shadow> {
         {
             let l = lengths.get_or_insert([0.0; 4]);
             l[1] = length(input, cx)?;
-            for slot in l.iter_mut().skip(2).take(if is_box { 2 } else { 1 }) {
-                match input.try_parse(|i| length(i, cx)) {
-                    Ok(v) => *slot = v,
-                    Err(_) => break,
+            if let Ok(v) = input.try_parse(|i| positive_length(i, cx)) {
+                l[2] = v;
+                if is_box {
+                    l[3] = input.try_parse(|i| length(i, cx)).unwrap_or(0.0);
                 }
-            }
-            if l[2] < 0.0 {
-                return err();
             }
         } else if col.is_none() {
             col = Some(color(input, cx)?);
@@ -2450,21 +2874,19 @@ pub(crate) fn text_shadow(input: &mut Parser, cx: &Cx) -> Res<List<Shadow>> {
     layers(input, cx, |i, cx| shadow(i, cx, false))
 }
 
-pub(crate) fn transform(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn transform(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let mut ops = Vec::new();
     while !input.is_exhausted() {
         let name = input.expect_function()?.to_ascii_lowercase();
-        let op = input.parse_nested_block(|i| transform_function(&name, i, cx))?;
-        ops.extend(op);
+        ops.push(input.parse_nested_block(|i| transform_function(&name, i, cx))?);
     }
-    if ops.is_empty() && input.is_exhausted() {
-        // Only 3D parts that vanish in 2D: still a transform.
-        ops.push(TransformOp::Scale(1.0, 1.0));
+    match ops.is_empty() {
+        true => err(),
+        false => Ok(ops.into()),
     }
-    Ok(ops.into())
 }
 
 /// A number that only the built-in sheet can set.
@@ -2481,36 +2903,43 @@ pub(crate) fn ua_flag(input: &mut Parser, cx: &Cx) -> Res<bool> {
 }
 
 /// `translate`: like the function, with an optional third axis.
-pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let x = length_percentage(input, cx)?;
-    let y = input.try_parse(|i| length_percentage(i, cx));
-    if y.is_ok() {
-        let _ = input.try_parse(|i| length(i, cx));
-    }
-    let y = y.unwrap_or(LengthPercentage::ZERO);
-    Ok(vec![TransformOp::Translate(x, y)].into())
+    let mut z = 0.0;
+    let y = match input.try_parse(|i| length_percentage(i, cx)) {
+        Ok(y) => {
+            z = input.try_parse(|i| length(i, cx)).unwrap_or(0.0);
+            y
+        }
+        Err(_) => LengthPercentage::ZERO,
+    };
+    Ok(vec![SpaceOp::Translate(x, y, z)].into())
 }
 
 /// `scale`: one to three factors.
-pub(crate) fn scale_factors(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn scale_factors(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let x = fraction(input, cx)?;
-    let y = input.try_parse(|i| fraction(i, cx));
-    if y.is_ok() {
-        let _ = input.try_parse(|i| fraction(i, cx));
-    }
-    Ok(vec![TransformOp::Scale(x, y.unwrap_or(x))].into())
+    let mut z = 1.0;
+    let y = match input.try_parse(|i| fraction(i, cx)) {
+        Ok(y) => {
+            z = input.try_parse(|i| fraction(i, cx)).unwrap_or(1.0);
+            y
+        }
+        Err(_) => x,
+    };
+    Ok(vec![SpaceOp::Scale([x, y, z])].into())
 }
 
 /// `rotate`: an angle, with an axis before or after it.
-pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let axis = |i: &mut Parser| -> Res<[f32; 3]> {
         match () {
@@ -2521,16 +2950,10 @@ pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
         }
     };
     let before = input.try_parse(axis).ok();
-    let degrees = angle(input)?;
+    let degrees = angle(input, cx)?;
     let axis = before.or_else(|| input.try_parse(axis).ok());
-    let [x, y, z] = axis.unwrap_or([0.0, 0.0, 1.0]);
-    let degrees = match x == 0.0 && y == 0.0 {
-        true if z < 0.0 => -degrees,
-        true => degrees,
-        // Turned out of the plane, which is not shown.
-        false => 0.0,
-    };
-    Ok(vec![TransformOp::Rotate(degrees)].into())
+    let axis = axis.unwrap_or([0.0, 0.0, 1.0]);
+    Ok(vec![SpaceOp::Rotate(axis, degrees)].into())
 }
 
 pub(crate) fn isolation(input: &mut Parser, _: &Cx) -> Res<Effect> {
@@ -2539,27 +2962,6 @@ pub(crate) fn isolation(input: &mut Parser, _: &Cx) -> Res<Effect> {
         _ if s.eq_ignore_ascii_case("isolate") => Some(Effect::Stacks),
         _ => None,
     })
-}
-
-/// `none` or anything made of functions, images and words.
-fn effect(input: &mut Parser, words: bool, effect: Effect) -> Res<Effect> {
-    if try_word(input, "none") {
-        return Ok(Effect::None);
-    }
-    loop {
-        match input.next()?.clone() {
-            Token::Function(_) => input.parse_nested_block(|i| -> Res<()> {
-                while i.next().is_ok() {}
-                Ok(())
-            })?,
-            Token::UnquotedUrl(_) => {}
-            Token::Ident(_) if words => {}
-            _ => return err(),
-        }
-        if input.is_exhausted() {
-            return Ok(effect);
-        }
-    }
 }
 
 pub(crate) fn filter(input: &mut Parser, cx: &Cx) -> Res<List<FilterFunction>> {
@@ -2587,7 +2989,9 @@ fn filter_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<FilterFunction> {
         match i.is_exhausted() {
             true => Ok(1.0),
             false => {
+                let calc = matches!(peek(i), Some(Token::Function(_)));
                 let v = fraction(i, cx)?;
+                let v = if calc { v.max(0.0) } else { v };
                 (v >= 0.0)
                     .then_some(v.min(most))
                     .ok_or_else(|| ParseError::custom(()))
@@ -2608,7 +3012,7 @@ fn filter_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<FilterFunction> {
         "sepia" => Sepia(amount(1.0)?),
         "hue-rotate" => match i.is_exhausted() {
             true => HueRotate(0.0),
-            false => HueRotate(angle(i)?),
+            false => HueRotate(angle(i, cx)?),
         },
         "drop-shadow" => {
             let mut color = i.try_parse(|i| self::color(i, cx)).ok();
@@ -2664,7 +3068,7 @@ fn from_end(parts: &[&LengthPercentage]) -> LengthPercentage {
 }
 
 /// Whether the text follows the grammar of SVG path data. Empty data is none.
-fn is_path_data(text: &str) -> bool {
+pub(crate) fn is_path_data(text: &str) -> bool {
     let mut rest = text.trim_start();
     if !rest.starts_with(['M', 'm']) {
         return false;
@@ -2742,7 +3146,7 @@ fn is_path_data(text: &str) -> bool {
     true
 }
 
-fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
+pub(crate) fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
     let radius = |i: &mut Parser| -> Res<ShapeRadius> {
         if try_word(i, "closest-side") {
             return Ok(ShapeRadius::ClosestSide);
@@ -2750,13 +3154,7 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
         if try_word(i, "farthest-side") {
             return Ok(ShapeRadius::FarthestSide);
         }
-        let r = length_percentage(i, cx)?;
-        let negative = r.to_px().is_some_and(|r| r < 0.0);
-        if negative {
-            err()
-        } else {
-            Ok(ShapeRadius::Length(r))
-        }
+        positive(i, cx).map(ShapeRadius::Length)
     };
     let centre = |i: &mut Parser| -> Res<Position2D> {
         if try_word(i, "at") {
@@ -2775,6 +3173,13 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
             y: LengthPercentage::ZERO,
         })),
     };
+    // The corners of a polygon stay sharp.
+    let round_corners = |i: &mut Parser| -> Res<()> {
+        if positive(i, cx)?.has_percent() {
+            return err();
+        }
+        Ok(i.expect_comma()?)
+    };
     match name {
         "inset" => {
             let sides = four(i, |i| length_percentage(i, cx))?;
@@ -2785,7 +3190,10 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
             Ok(ClipPath::Circle(r, centre(i)?))
         }
         "ellipse" => {
-            let both = i.try_parse(|i| -> Res<_> { Ok([radius(i)?, radius(i)?]) });
+            let both = i.try_parse(|i| -> Res<_> {
+                let x = radius(i)?;
+                Ok([x.clone(), i.try_parse(radius).unwrap_or(x)])
+            });
             Ok(ClipPath::Ellipse(
                 both.unwrap_or([ShapeRadius::ClosestSide, ShapeRadius::ClosestSide]),
                 centre(i)?,
@@ -2794,7 +3202,13 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
         "polygon" => {
             let even_odd = try_word(i, "evenodd");
             if even_odd || try_word(i, "nonzero") {
-                i.expect_comma()?;
+                if !i.try_parse(|i| i.expect_ident_matching("round")).is_ok() {
+                    i.expect_comma()?;
+                } else {
+                    round_corners(i)?;
+                }
+            } else if try_word(i, "round") {
+                round_corners(i)?;
             }
             let point = |i: &mut Parser| Ok((length_percentage(i, cx)?, length_percentage(i, cx)?));
             Ok(ClipPath::Polygon(
@@ -2845,12 +3259,45 @@ pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>
     if let Ok(shape) = shape.map_err(|_: ParseError<()>| ()) {
         return Ok(Some(Rc::new(shape)));
     }
-    let other = effect(input, true, Effect::Stacks)?;
-    Ok((other != Effect::None).then(|| Rc::new(ClipPath::Other)))
+    if try_word(input, "none") {
+        return Ok(None);
+    }
+    // What is not done: other boxes, drawings and `shape()`.
+    if input.try_parse(|i| i.expect_url()).is_ok() {
+        return Ok(Some(Rc::new(ClipPath::Other)));
+    }
+    const BOXES: [&str; 7] = [
+        "border-box",
+        "padding-box",
+        "content-box",
+        "margin-box",
+        "fill-box",
+        "stroke-box",
+        "view-box",
+    ];
+    let word = |i: &mut Parser| BOXES.iter().any(|b| try_word(i, b));
+    let before = word(input);
+    let shape = input.try_parse(|i| -> Res<()> {
+        let name = i.expect_function()?.to_ascii_lowercase();
+        i.parse_nested_block(|i| match &*name {
+            "shape" => {
+                while i.next().is_ok() {}
+                Ok(())
+            }
+            _ => basic_shape(&name, i, cx).map(|_| ()),
+        })
+    });
+    if !before && (shape.is_err() || !input.is_exhausted() && !word(input)) {
+        return err();
+    }
+    Ok(Some(Rc::new(ClipPath::Other)))
 }
 
 /// One to four values for the sides or corners, clockwise.
-fn four<T: Clone>(input: &mut Parser, mut one: impl FnMut(&mut Parser) -> Res<T>) -> Res<[T; 4]> {
+pub(crate) fn four<T: Clone>(
+    input: &mut Parser,
+    mut one: impl FnMut(&mut Parser) -> Res<T>,
+) -> Res<[T; 4]> {
     let a = one(input)?;
     let mut or = |d: &T| input.try_parse(&mut one).unwrap_or_else(|_| d.clone());
     let b = or(&a);
@@ -2872,6 +3319,9 @@ pub(crate) fn corners(input: &mut Parser, cx: &Cx) -> Res<[CornerRadius; 4]> {
 }
 
 pub(crate) fn will_change(input: &mut Parser, _: &Cx) -> Res<Effect> {
+    if try_word(input, "auto") {
+        return Ok(Effect::None);
+    }
     const STACKS: [&str; 9] = [
         "opacity",
         "position",
@@ -2900,6 +3350,7 @@ pub(crate) fn will_change(input: &mut Parser, _: &Cx) -> Res<Effect> {
         Ok(match () {
             _ if is(&CONTAINS) => Effect::Contains,
             _ if is(&STACKS) => Effect::Stacks,
+            _ if is_css_wide(name) || is(&["will-change", "none", "all", "auto"]) => return err(),
             _ => Effect::None,
         })
     })?;
@@ -2974,27 +3425,31 @@ pub(crate) fn break_between(input: &mut Parser, _: &Cx) -> Res<BreakBetween> {
 pub(crate) fn outline_style(input: &mut Parser, cx: &Cx) -> Res<BorderStyle> {
     match try_word(input, "auto") {
         true => Ok(BorderStyle::Solid),
-        false => border_style(input, cx),
+        false => match border_style(input, cx)? {
+            BorderStyle::Hidden => err(),
+            style => Ok(style),
+        },
     }
 }
 
-fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Option<TransformOp>> {
+fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<SpaceOp> {
+    use TransformOp as T;
     let zero = LengthPercentage::ZERO;
     let second = |i: &mut Parser| i.try_parse(|i| i.expect_comma()).is_ok();
-    Ok(Some(match name {
+    Ok(SpaceOp::Flat(match name {
         "matrix" => {
             let v = i.parse_comma_separated(|i| number(i, cx))?;
             match v.try_into() {
-                Ok(m) => TransformOp::Matrix(m),
+                Ok(m) => T::Matrix(m),
                 Err(_) => return err(),
             }
         }
         "matrix3d" => {
             let v = i.parse_comma_separated(|i| number(i, cx))?;
-            if v.len() != 16 {
-                return err();
-            }
-            TransformOp::Matrix([v[0], v[1], v[4], v[5], v[12], v[13]])
+            return match <[f32; 16]>::try_from(v) {
+                Ok(m) => Ok(SpaceOp::Matrix(m.into())),
+                Err(_) => err(),
+            };
         }
         "translate" => {
             let x = length_percentage(i, cx)?;
@@ -3003,44 +3458,57 @@ fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Option<Transfo
             } else {
                 zero
             };
-            TransformOp::Translate(x, y)
+            T::Translate(x, y)
         }
         "translate3d" => {
             let x = length_percentage(i, cx)?;
             i.expect_comma()?;
             let y = length_percentage(i, cx)?;
             i.expect_comma()?;
-            length(i, cx)?;
-            TransformOp::Translate(x, y)
+            return Ok(SpaceOp::Translate(x, y, length(i, cx)?));
         }
-        "translatex" => TransformOp::Translate(length_percentage(i, cx)?, zero),
-        "translatey" => TransformOp::Translate(zero, length_percentage(i, cx)?),
+        "translatex" => T::Translate(length_percentage(i, cx)?, zero),
+        "translatey" => T::Translate(zero, length_percentage(i, cx)?),
+        "translatez" => return Ok(SpaceOp::Translate(zero.clone(), zero, length(i, cx)?)),
         "scale" => {
             let x = fraction(i, cx)?;
             let y = if second(i) { fraction(i, cx)? } else { x };
-            TransformOp::Scale(x, y)
+            T::Scale(x, y)
         }
         "scale3d" => {
             let v = i.parse_comma_separated(|i| fraction(i, cx))?;
-            match v[..] {
-                [x, y, _] => TransformOp::Scale(x, y),
-                _ => return err(),
+            return match v.try_into() {
+                Ok(v) => Ok(SpaceOp::Scale(v)),
+                Err(_) => err(),
+            };
+        }
+        "scalex" => T::Scale(fraction(i, cx)?, 1.0),
+        "scaley" => T::Scale(1.0, fraction(i, cx)?),
+        "scalez" => return Ok(SpaceOp::Scale([1.0, 1.0, fraction(i, cx)?])),
+        "rotate" | "rotatez" => T::Rotate(angle(i, cx)?),
+        "rotatex" => return Ok(SpaceOp::Rotate([1.0, 0.0, 0.0], angle(i, cx)?)),
+        "rotatey" => return Ok(SpaceOp::Rotate([0.0, 1.0, 0.0], angle(i, cx)?)),
+        "rotate3d" => {
+            let mut axis = [0.0; 3];
+            for v in &mut axis {
+                *v = number(i, cx)?;
+                i.expect_comma()?;
             }
+            return Ok(SpaceOp::Rotate(axis, angle(i, cx)?));
         }
-        "scalex" => TransformOp::Scale(fraction(i, cx)?, 1.0),
-        "scaley" => TransformOp::Scale(1.0, fraction(i, cx)?),
-        "rotate" | "rotatez" => TransformOp::Rotate(angle(i)?),
+        "perspective" => {
+            if try_word(i, "none") {
+                return Ok(SpaceOp::Perspective(None));
+            }
+            return Ok(SpaceOp::Perspective(Some(positive_length(i, cx)?)));
+        }
         "skew" => {
-            let x = angle(i)?;
-            let y = if second(i) { angle(i)? } else { 0.0 };
-            TransformOp::Skew(x, y)
+            let x = angle(i, cx)?;
+            let y = if second(i) { angle(i, cx)? } else { 0.0 };
+            T::Skew(x, y)
         }
-        "skewx" => TransformOp::Skew(angle(i)?, 0.0),
-        "skewy" => TransformOp::Skew(0.0, angle(i)?),
-        "translatez" | "scalez" | "rotatex" | "rotatey" | "rotate3d" | "perspective" => {
-            while i.next().is_ok() {}
-            return Ok(None);
-        }
+        "skewx" => T::Skew(angle(i, cx)?, 0.0),
+        "skewy" => T::Skew(0.0, angle(i, cx)?),
         _ => return err(),
     }))
 }
@@ -3076,6 +3544,9 @@ pub(crate) fn content(input: &mut Parser, cx: &Cx) -> Res<Content> {
                 let style = |i: &mut Parser| -> Res<ListStyleType> {
                     if i.try_parse(|i| i.expect_comma()).is_err() {
                         return Ok(ListStyleType::Decimal);
+                    }
+                    if try_word(i, "none") {
+                        return err();
                     }
                     list_style_type(i, cx)
                 };
@@ -3137,9 +3608,13 @@ pub(crate) fn counter_increment(input: &mut Parser, cx: &Cx) -> Res<List<Counter
     counters(input, cx, 1)
 }
 
-/// A positive integer or `none`/`auto`.
-pub(crate) fn optional_count(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
-    if try_word(input, "none") || try_word(input, "auto") {
+/// A positive integer or `auto`.
+pub(crate) fn column_count(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
+    count_or(input, cx, "auto")
+}
+
+fn count_or(input: &mut Parser, cx: &Cx, word: &str) -> Res<Option<u32>> {
+    if try_word(input, word) {
         return Ok(None);
     }
     match integer(input, cx)? {
@@ -3164,7 +3639,7 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
     let mut first = input.expect_ident_cloned()?;
     let safe = first.eq_ignore_ascii_case("safe");
     let guarded = safe || first.eq_ignore_ascii_case("unsafe");
-    if guarded || first.eq_ignore_ascii_case("legacy") {
+    if guarded {
         first = input.expect_ident_cloned()?;
     }
     let a = if first.eq_ignore_ascii_case("first") || first.eq_ignore_ascii_case("last") {
@@ -3180,10 +3655,14 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
             None => return err(),
         }
     };
-    if !allowed(a) || guarded && a.safe().is_none() {
-        return err();
+    // Of what is not aligned, only boxes can be guarded.
+    let is_box = !allowed(Align::SpaceBetween);
+    match a.guarded(safe) {
+        _ if !allowed(a) => err(),
+        Some(with) if guarded => Ok(with),
+        None if guarded && !(is_box && a == Align::Normal) => err(),
+        _ => Ok(a),
     }
-    Ok(a.safe().filter(|_| safe).unwrap_or(a))
 }
 
 fn is_space(a: Align) -> bool {
@@ -3195,16 +3674,68 @@ fn is_space(a: Align) -> bool {
 
 pub(crate) fn align_content(input: &mut Parser, _: &Cx) -> Res<Align> {
     align(input, |a| {
-        !matches!(a, Align::Auto | Align::SelfStart | Align::SelfEnd)
+        !matches!(
+            a,
+            Align::Auto | Align::SelfStart | Align::SelfEnd | Align::Left | Align::Right
+        )
     })
 }
 
-pub(crate) fn align_items(input: &mut Parser, _: &Cx) -> Res<Align> {
+pub(crate) fn justify_content(input: &mut Parser, _: &Cx) -> Res<Align> {
+    align(input, |a| {
+        !matches!(
+            a,
+            Align::Auto | Align::SelfStart | Align::SelfEnd | Align::Baseline | Align::LastBaseline
+        )
+    })
+}
+
+pub(crate) fn justify_items(input: &mut Parser, _: &Cx) -> Res<Align> {
+    let sides = |i: &mut Parser| {
+        try_ident(i, |s| {
+            let known = [Align::Left, Align::Right, Align::Center];
+            Align::from_keyword(s).filter(|a| known.contains(a))
+        })
+    };
+    if try_word(input, "legacy") {
+        return Ok(sides(input).unwrap_or(Align::Normal));
+    }
+    let legacy = |i: &mut Parser| -> Res<Align> {
+        let side = sides(i);
+        i.expect_ident_matching("legacy")?;
+        side.ok_or_else(|| ParseError::custom(()))
+    };
+    if let Ok(a) = input.try_parse(legacy) {
+        return Ok(a);
+    }
     align(input, |a| a != Align::Auto && !is_space(a))
 }
 
-pub(crate) fn align_self(input: &mut Parser, _: &Cx) -> Res<Align> {
+/// Without an anchor `anchor-center` is the same as `center`.
+fn anchor_center(input: &mut Parser) -> Option<Align> {
+    try_word(input, "anchor-center").then_some(Align::Center)
+}
+
+pub(crate) fn justify_self(input: &mut Parser, _: &Cx) -> Res<Align> {
+    if let Some(a) = anchor_center(input) {
+        return Ok(a);
+    }
     align(input, |a| !is_space(a))
+}
+
+fn is_side(a: Align) -> bool {
+    matches!(a, Align::Left | Align::Right)
+}
+
+pub(crate) fn align_items(input: &mut Parser, _: &Cx) -> Res<Align> {
+    align(input, |a| a != Align::Auto && !is_space(a) && !is_side(a))
+}
+
+pub(crate) fn align_self(input: &mut Parser, _: &Cx) -> Res<Align> {
+    if let Some(a) = anchor_center(input) {
+        return Ok(a);
+    }
+    align(input, |a| !is_space(a) && !is_side(a))
 }
 
 pub(crate) fn gap(input: &mut Parser, cx: &Cx) -> Res<LengthPercentage> {
@@ -3262,12 +3793,21 @@ pub(crate) fn track_size(input: &mut Parser, cx: &Cx) -> Res<TrackSize> {
     track_breadth(input, cx).map(TrackSize::Breadth)
 }
 
+/// A name for lines: not `span` or `auto`, which mean something else there.
+fn line_name(input: &mut Parser) -> Res<Rc<str>> {
+    let name = custom_ident(input)?;
+    match name.eq_ignore_ascii_case("span") || name.eq_ignore_ascii_case("auto") {
+        true => err(),
+        false => Ok(name),
+    }
+}
+
 pub(crate) fn line_names(input: &mut Parser) -> Res<Rc<[Rc<str>]>> {
     input.expect_square_bracket_block()?;
     input.parse_nested_block(|i| {
         let mut names: Vec<Rc<str>> = Vec::new();
         while !i.is_exhausted() {
-            names.push(custom_ident(i)?);
+            names.push(line_name(i)?);
         }
         Ok(names.into())
     })
@@ -3278,6 +3818,9 @@ fn track_items(input: &mut Parser, cx: &Cx, nested: bool) -> Res<List<GridTrack>
     let mut any = false;
     loop {
         if let Ok(names) = input.try_parse(line_names) {
+            if matches!(v.last(), Some(GridTrack::LineNames(_))) {
+                return err();
+            }
             v.push(GridTrack::LineNames(names));
         } else if !nested
             && input
@@ -3306,10 +3849,33 @@ fn track_items(input: &mut Parser, cx: &Cx, nested: bool) -> Res<List<GridTrack>
             break;
         }
     }
-    if any {
-        Ok(v.into())
-    } else {
-        err()
+    // Next to a repetition that fills the grid, all sizes are known without
+    // content.
+    let is_auto = |t: &&GridTrack| {
+        matches!(
+            t,
+            GridTrack::Repeat(GridRepeat::AutoFill | GridRepeat::AutoFit, _)
+        )
+    };
+    match v.iter().filter(is_auto).count() {
+        _ if !any => err(),
+        0 => Ok(v.into()),
+        1 if v.iter().all(|t| is_auto(&t) || is_known(t)) => Ok(v.into()),
+        _ => err(),
+    }
+}
+
+/// `<fixed-size>`, or a repetition of them.
+fn is_known(track: &GridTrack) -> bool {
+    use TrackBreadth::Length;
+    match track {
+        GridTrack::Size(TrackSize::Breadth(b)) => matches!(b, Length(_)),
+        GridTrack::Size(TrackSize::MinMax(a, b)) => {
+            matches!(a, Length(_)) || matches!(b, Length(_))
+        }
+        GridTrack::Size(TrackSize::FitContent(_)) => false,
+        GridTrack::Repeat(_, inner) => inner.iter().all(is_known),
+        _ => true,
     }
 }
 
@@ -3373,24 +3939,22 @@ pub(crate) fn grid_auto_tracks(input: &mut Parser, cx: &Cx) -> Res<List<TrackSiz
 }
 
 pub(crate) fn grid_auto_flow(input: &mut Parser, _: &Cx) -> Res<GridAutoFlow> {
-    let mut flow = GridAutoFlow::default();
-    let mut any = false;
-    while let Some(()) = try_ident(input, |s| {
+    let (mut column, mut dense) = (None, false);
+    loop {
         match () {
-            _ if s.eq_ignore_ascii_case("row") => {}
-            _ if s.eq_ignore_ascii_case("column") => flow.column = true,
-            _ if s.eq_ignore_ascii_case("dense") => flow.dense = true,
-            _ => return None,
+            _ if column.is_none() && try_word(input, "row") => column = Some(false),
+            _ if column.is_none() && try_word(input, "column") => column = Some(true),
+            _ if !dense && try_word(input, "dense") => dense = true,
+            _ => break,
         }
-        Some(())
-    }) {
-        any = true;
     }
-    if any {
-        Ok(flow)
-    } else {
-        err()
+    if column.is_none() && !dense {
+        return err();
     }
+    Ok(GridAutoFlow {
+        column: column.unwrap_or(false),
+        dense,
+    })
 }
 
 /// `nowrap | [ wrap | wrap-reverse ] || balance`.
@@ -3453,12 +4017,36 @@ pub(crate) fn fit_tolerance(input: &mut Parser, cx: &Cx) -> Res<FitTolerance> {
     positive(input, cx).map(FitTolerance::Length)
 }
 
+/// The names and the runs of dots, which need no space around them.
+fn area_cells(row: &str) -> Res<Vec<&str>> {
+    let mut out = Vec::new();
+    for word in row.split_ascii_whitespace() {
+        let mut rest = word;
+        while let Some(first) = rest.chars().next() {
+            let kind = |c: char| match c {
+                '.' => 0,
+                '-' | '_' | '0'..='9' | 'a'..='z' | 'A'..='Z' => 1,
+                c if !c.is_ascii() => 1,
+                _ => 2,
+            };
+            if kind(first) == 2 {
+                return err();
+            }
+            let end = rest.find(|c| kind(c) != kind(first));
+            let (cell, more) = rest.split_at(end.unwrap_or(rest.len()));
+            out.push(cell);
+            rest = more;
+        }
+    }
+    Ok(out)
+}
+
 /// Builds the areas from one string per row.
 pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
     let mut areas: Vec<GridArea> = Vec::new();
     let mut columns = 0;
     for (r, row) in rows.iter().enumerate() {
-        let cells: Vec<&str> = row.split_ascii_whitespace().collect();
+        let cells = area_cells(row)?;
         if cells.is_empty() || (r > 0 && cells.len() != columns) {
             return err();
         }
@@ -3486,7 +4074,7 @@ pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
     }
     // Every area must be a filled rectangle.
     let mut cells = vec![0u32; areas.len()];
-    for name in rows.iter().flat_map(|r| r.split_ascii_whitespace()) {
+    for name in rows.iter().flat_map(|r| area_cells(r).unwrap_or_default()) {
         if let Some(i) = areas.iter().position(|a| &*a.name == name) {
             cells[i] += 1;
         }
@@ -3527,10 +4115,15 @@ pub(crate) fn grid_line(input: &mut Parser, cx: &Cx) -> Res<GridLine> {
     let mut name = None;
     let mut n = None;
     loop {
+        // First or last.
+        let late = name.is_some() || n.is_some();
         if !span && try_word(input, "span") {
             span = true;
+            if late {
+                break;
+            }
         } else if name.is_none()
-            && input.try_parse(custom_ident).is_ok_and(|s| {
+            && input.try_parse(line_name).is_ok_and(|s| {
                 name = Some(s);
                 true
             })

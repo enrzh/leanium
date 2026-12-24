@@ -586,3 +586,36 @@ fn an_empty_frame_is_loaded_when_it_is_inserted() {
         assert_eq!(p.eval("heard.join()"), "now,then");
     });
 }
+
+/// Animations of script belong to one document: they move and end in a frame,
+/// also in one with an origin of its own, and nobody else sees them.
+#[test]
+fn frames_animate_only_themselves() {
+    let a = format!(
+        "{TELL}<body style='background:red'><script>
+         const x = document.body.animate({{backgroundColor:['rgb(255,0,0)','rgb(0,255,0)']}}, {{duration:200, fill:'forwards'}});
+         let out; try {{ out = parent.document.getAnimations().length }} catch (e) {{ out = e.name }}
+         x.onfinish = () => tell('end ' + document.getAnimations().length + ' ' + out);</script>"
+    );
+    for (sandbox, heard) in [("sandbox=allow-scripts", "end 1 SecurityError"), ("", "end 1 1")] {
+        let top = format!("<script>const own = document.documentElement.animate({{opacity:[1,1]}}, 100000)</script><iframe {sandbox} src=/a width=200 height=100></iframe>");
+        visit(&top, vec![("/a", a.clone())], |p, _| {
+            p.hears(heard);
+            p.turns(5, 5, LIME);
+            assert_eq!(p.eval("document.getAnimations().length + own.playState"), "1running");
+        });
+    }
+}
+
+/// `document.fonts` says when fonts are on their way, also those that are none.
+#[test]
+fn pages_know_that_fonts_load() {
+    let top = "<style>@font-face{font-family:x;src:url(/f)}p{font-family:x}</style><p>text</p><script>
+        for(const t of ['loading','loadingdone'])document.fonts.addEventListener(t,()=>heard.push(t));
+        document.fonts.ready.then(()=>heard.push('ready '+document.fonts.status))</script>";
+    visit(top, vec![("/f", "no font".into())], |p, hits| {
+        p.wait("loadingdone", |p| p.eval("heard.join('; ')").contains("loadingdone"));
+        assert_eq!(p.eval("heard.join()"), "loading,ready loaded,loadingdone");
+        assert_eq!(hits.lock().unwrap()["/f"], 1);
+    });
+}

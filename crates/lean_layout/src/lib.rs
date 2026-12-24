@@ -24,12 +24,17 @@
 #![warn(missing_docs)]
 
 mod abs;
+mod apart;
+#[cfg(test)]
+mod apart_tests;
 mod background;
+mod border_image;
 mod baseline;
 mod box_map;
 mod boxes;
 mod breaks;
 mod build;
+mod clamp;
 mod columns;
 mod counters;
 mod engine;
@@ -46,6 +51,10 @@ mod leads;
 mod letter;
 #[cfg(test)]
 mod letter_tests;
+mod letters;
+mod looks;
+#[cfg(test)]
+mod looks_tests;
 mod nodes;
 mod paint;
 mod paint_box;
@@ -64,6 +73,7 @@ mod tests;
 mod text;
 #[cfg(test)]
 mod top_tests;
+mod trims;
 mod turn;
 mod update;
 mod words;
@@ -74,8 +84,11 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
-use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap};
+use lean_style::{
+    AnimatedPart, ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap,
+};
 
+pub use apart::{Apart, Moving, Split, Stays};
 pub use hit::{HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
 pub use places::{BoxIndex, ElementBox};
@@ -161,6 +174,8 @@ pub struct View {
 /// A `position: sticky` box at some scroll position, in page coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StickyBox {
+    /// The element and what of it sticks; `None` for a part of a line.
+    pub part: Option<(NodeId, AnimatedPart)>,
     /// Its border box.
     pub rect: Rect,
     /// All that is painted with it lies between this and `bottom`; infinite if
@@ -168,6 +183,53 @@ pub struct StickyBox {
     pub top: f32,
     /// See `top`.
     pub bottom: f32,
+    /// How it moves, across and down, in page coordinates. `None` if the
+    /// scroll position alone does not say where it is: inside of another
+    /// sticky box, or with insets in percent of a viewport that has not the
+    /// size of the layout.
+    pub axes: Option<[StickAxis; 2]>,
+}
+
+/// How a `position: sticky` box moves along one axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickAxis {
+    /// Where its border box begins if it does not stick.
+    pub at: f32,
+    /// The size of its border box.
+    pub size: f32,
+    /// The distance it keeps from the start of the viewport; `None` is `auto`.
+    pub start: Option<f32>,
+    /// The same for the end.
+    pub end: Option<f32>,
+    /// Its containing block without borders, padding, scrollbars and the
+    /// margins of the box, which it does not leave.
+    pub hold: (f32, f32),
+}
+
+impl StickAxis {
+    /// How far the box is from `at` while the viewport goes from `port.0` to
+    /// `port.1`.
+    pub fn offset(&self, port: (f32, f32)) -> f32 {
+        let (at, size, hold) = (self.at, self.size, self.hold);
+        let mut to = at;
+        if let Some(v) = self.end {
+            to = to.min(port.1 - v - size);
+        }
+        if let Some(v) = self.start {
+            to = to.max(port.0 + v);
+        }
+        // The margins at both ends count only as far as there is room.
+        to.max(hold.0.min(at)).min((hold.1 - size).max(at)) - at
+    }
+
+    /// The smallest and the largest [`offset`](Self::offset) there can be.
+    pub fn range(&self) -> (f32, f32) {
+        let up = self.end.map_or(0.0, |_| self.hold.0 - self.at);
+        let down = self
+            .start
+            .map_or(0.0, |_| self.hold.1 - self.size - self.at);
+        (up.min(0.0), down.max(0.0))
+    }
 }
 
 impl View {
@@ -261,6 +323,8 @@ pub struct LayoutResult {
     pub(crate) rebuilt: Option<&'static str>,
     /// The boxes are those of the flat tree.
     pub(crate) flat: bool,
+    /// What is known about elements that move.
+    pub(crate) moves: apart::Moves,
     /// The next version of the page, if it is not finished.
     pub(crate) pending: Option<Box<slices::Pending>>,
 }
@@ -351,6 +415,7 @@ pub(crate) fn build_boxes(
         index: None,
         rebuilt: None,
         flat: styles.is_flat(),
+        moves: Default::default(),
         pending: None,
     }
 }
@@ -425,7 +490,8 @@ impl LayoutResult {
             clip: Rect::new(0.0, 0.0, 0.0, 0.0),
             fixed: false,
         };
-        paint::painter(self, fonts, &view, None).sticky_boxes()
+        let all = paint::painter(self, fonts, &view, None).sticky_boxes();
+        all.into_iter().map(|b| b.1).collect()
     }
 
     /// The colour behind the page: the root or body background over white.
@@ -474,6 +540,7 @@ impl LayoutResult {
         self.tree.memory()
             + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
             + self.shown.memory()
+            + self.moves.memory()
             + self.texts.borrow().memory()
             + self.index.as_ref().map_or(0, |i| i.memory())
             + self.pending.as_ref().map_or(0, |p| p.memory())

@@ -46,6 +46,32 @@ impl Field for Rc<str> {
     }
 }
 
+/// Text that few styles have: unlike `Rc<str>`, a pointer to it is one word.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThinStr(Rc<Box<str>>);
+
+impl std::ops::Deref for ThinStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for ThinStr {
+    fn from(text: &str) -> Self {
+        ThinStr(Rc::new(text.into()))
+    }
+}
+
+impl Field for ThinStr {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+    fn heap(&self) -> usize {
+        self.0.len() + 32
+    }
+}
+
 impl Field for Rc<Box<str>> {
     fn feed<H: Hasher>(&self, h: &mut H) {
         self.hash(h)
@@ -141,6 +167,91 @@ macro_rules! keywords {
 }
 
 keywords! {
+    /// `text-decoration-skip-ink`.
+    SkipInk { Auto = "auto", None = "none", All = "all", }
+    /// `text-emphasis-style`.
+    EmphasisMark { Dot = "dot", Circle = "circle", DoubleCircle = "double-circle", Triangle = "triangle", Sesame = "sesame", }
+    /// `text-align-last`.
+    TextAlignLast {
+        Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right",
+        Center = "center", Justify = "justify", MatchParent = "match-parent",
+    }
+    /// `text-justify`.
+    TextJustify { Auto = "auto", None = "none", InterWord = "inter-word", InterCharacter = "inter-character" | "distribute", }
+    /// `text-rendering`.
+    TextRendering {
+        Auto = "auto", OptimizeSpeed = "optimizespeed", OptimizeLegibility = "optimizelegibility",
+        GeometricPrecision = "geometricprecision",
+    }
+    /// `line-break`.
+    LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere", }
+    /// `font-kerning`.
+    FontKerning { Auto = "auto", Normal = "normal", None = "none", }
+    /// `font-optical-sizing`.
+    OpticalSizing { Auto = "auto", None = "none", }
+    /// `font-variant-position`.
+    FontVariantPosition { Normal = "normal", Sub = "sub", Super = "super", }
+    /// `font-variant-emoji`.
+    FontVariantEmoji { Normal = "normal", Text = "text", Emoji = "emoji", Unicode = "unicode", }
+    /// What `font-size-adjust` makes equal.
+    FontMetric {
+        ExHeight = "ex-height", CapHeight = "cap-height", ChWidth = "ch-width",
+        IcWidth = "ic-width", IcHeight = "ic-height",
+    }
+    /// `-webkit-font-smoothing`.
+    FontSmoothing { Auto = "auto", None = "none", Antialiased = "antialiased", SubpixelAntialiased = "subpixel-antialiased", }
+    /// `print-color-adjust`.
+    PrintColorAdjust { Economy = "economy", Exact = "exact", }
+    /// `forced-color-adjust`.
+    ForcedColorAdjust { Auto = "auto", None = "none", PreserveParentColor = "preserve-parent-color", }
+    /// `interpolate-size`.
+    InterpolateSize { NumericOnly = "numeric-only", AllowKeywords = "allow-keywords", }
+    /// An edge of `text-box-edge`.
+    TextEdge { Text = "text", Ideographic = "ideographic", IdeographicInk = "ideographic-ink", Cap = "cap", Ex = "ex", Alphabetic = "alphabetic", }
+    /// `text-box-trim`.
+    TextBoxTrim { None = "none", TrimStart = "trim-start", TrimEnd = "trim-end", TrimBoth = "trim-both", }
+    /// `resize`.
+    Resize { None = "none", Both = "both", Horizontal = "horizontal", Vertical = "vertical", Block = "block", Inline = "inline", }
+    /// `overflow-anchor`.
+    OverflowAnchor { Auto = "auto", None = "none", }
+    /// `field-sizing`.
+    FieldSizing { Fixed = "fixed", Content = "content", }
+    /// `backface-visibility`.
+    BackfaceVisibility { Visible = "visible", Hidden = "hidden", }
+    /// `transform-style`.
+    TransformStyle { Flat = "flat", Preserve3d = "preserve-3d", }
+    /// `transform-box`.
+    TransformBox {
+        ViewBox = "view-box", ContentBox = "content-box", BorderBox = "border-box",
+        FillBox = "fill-box", StrokeBox = "stroke-box",
+    }
+    /// `box-decoration-break`.
+    BoxDecorationBreak { Slice = "slice", Clone = "clone", }
+    /// `vector-effect`.
+    VectorEffect { None = "none", NonScalingStroke = "non-scaling-stroke", }
+    /// `mask-type`.
+    MaskType { Luminance = "luminance", Alpha = "alpha", }
+    /// `mask-border-mode`.
+    MaskBorderMode { Alpha = "alpha", Luminance = "luminance", }
+    /// A side of `border-image-repeat`.
+    BorderRepeat { Stretch = "stretch", Repeat = "repeat", Round = "round", Space = "space", }
+    /// `baseline-source`.
+    BaselineSource { Auto = "auto", First = "first", Last = "last", }
+    /// How long a `ray()` is.
+    RaySize {
+        ClosestSide = "closest-side", ClosestCorner = "closest-corner", FarthestSide = "farthest-side",
+        FarthestCorner = "farthest-corner", Sides = "sides",
+    }
+    /// The box that an `offset-path` is in.
+    CoordBox {
+        BorderBox = "border-box", PaddingBox = "padding-box", ContentBox = "content-box",
+        FillBox = "fill-box", StrokeBox = "stroke-box", ViewBox = "view-box",
+    }
+    /// The box that a `shape-outside` is in.
+    FloatBox {
+        MarginBox = "margin-box", BorderBox = "border-box", PaddingBox = "padding-box",
+        ContentBox = "content-box",
+    }
     /// `display`. Values are already blockified for the root, floats,
     /// absolutely positioned boxes and flex/grid items.
     Display {
@@ -188,7 +299,7 @@ keywords! {
     TableLayout { Auto = "auto", Fixed = "fixed", }
     /// `border-*-style` and `outline-style`.
     BorderStyle {
-        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid" | "auto",
+        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid",
         Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
     }
     /// One axis of `background-repeat`.
@@ -207,20 +318,30 @@ keywords! {
     /// containing block.
     TextAlign {
         Start = "start", End = "end", Left = "left", Right = "right", Center = "center",
-        Justify = "justify" | "justify-all",
+        Justify = "justify", JustifyAll = "justify-all",
         LegacyLeft = "-webkit-left" | "-moz-left",
         LegacyCenter = "-webkit-center" | "-moz-center",
         LegacyRight = "-webkit-right" | "-moz-right",
     }
-    /// `text-transform`.
-    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize", }
+    /// `text-transform`; see [`TextTransform::parts`].
+    TextTransform {
+        None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize",
+        FullWidth = "full-width", UppercaseFullWidth = "uppercase full-width",
+        LowercaseFullWidth = "lowercase full-width", CapitalizeFullWidth = "capitalize full-width",
+        FullSizeKana = "full-size-kana", UppercaseFullSizeKana = "uppercase full-size-kana",
+        LowercaseFullSizeKana = "lowercase full-size-kana", CapitalizeFullSizeKana = "capitalize full-size-kana",
+        FullBoth = "full-width full-size-kana", UppercaseFullBoth = "uppercase full-width full-size-kana",
+        LowercaseFullBoth = "lowercase full-width full-size-kana",
+        CapitalizeFullBoth = "capitalize full-width full-size-kana",
+        MathAuto = "math-auto",
+    }
     /// `white-space`.
     WhiteSpace {
         Normal = "normal", Nowrap = "nowrap", Pre = "pre",
         PreWrap = "pre-wrap" | "-moz-pre-wrap", PreLine = "pre-line", BreakSpaces = "break-spaces",
     }
     /// `word-break`.
-    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", }
+    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", KeepHangul = "keep-hangul", }
     /// `overflow-wrap`.
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere", }
     /// `hyphens`.
@@ -252,8 +373,14 @@ keywords! {
     }
     /// `text-decoration-style`.
     TextDecorationStyle { Solid = "solid", Double = "double", Dotted = "dotted", Dashed = "dashed", Wavy = "wavy", }
-    /// `text-overflow`.
-    TextOverflow { Clip = "clip", Ellipsis = "ellipsis", }
+    /// `continue`: what becomes of the content after the last line that shows.
+    /// `Legacy` is `-webkit-legacy`, which only does something in a box with
+    /// `-webkit-box-orient: vertical`.
+    Continue {
+        Auto = "auto", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
+    }
+    /// `-webkit-box-orient`.
+    BoxOrient { Horizontal = "horizontal" | "inline-axis", Vertical = "vertical" | "block-axis", }
     /// `flex-direction`.
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse", }
     /// `flex-wrap`.
@@ -265,12 +392,17 @@ keywords! {
     /// for `*-self`, the `Space*` values only for `*-content`.
     Align {
         Auto = "auto", Normal = "normal", Stretch = "stretch", Start = "start", End = "end",
-        FlexStart = "flex-start" | "flow-start", FlexEnd = "flex-end" | "flow-end", SelfStart = "self-start", SelfEnd = "self-end",
+        FlexStart = "flex-start", FlexEnd = "flex-end", FlowStart = "flow-start", FlowEnd = "flow-end", SelfStart = "self-start", SelfEnd = "self-end",
         Center = "center", Left = "left", Right = "right", Baseline = "baseline", LastBaseline = "last baseline",
         SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
         SafeStart = "safe start", SafeEnd = "safe end", SafeFlexStart = "safe flex-start",
         SafeFlexEnd = "safe flex-end", SafeSelfStart = "safe self-start", SafeSelfEnd = "safe self-end",
         SafeCenter = "safe center", SafeLeft = "safe left", SafeRight = "safe right",
+        SafeFlowStart = "safe flow-start", SafeFlowEnd = "safe flow-end",
+        UnsafeStart = "unsafe start", UnsafeEnd = "unsafe end", UnsafeFlexStart = "unsafe flex-start",
+        UnsafeFlexEnd = "unsafe flex-end", UnsafeSelfStart = "unsafe self-start", UnsafeSelfEnd = "unsafe self-end",
+        UnsafeCenter = "unsafe center", UnsafeLeft = "unsafe left", UnsafeRight = "unsafe right",
+        UnsafeFlowStart = "unsafe flow-start", UnsafeFlowEnd = "unsafe flow-end",
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
@@ -458,32 +590,106 @@ impl CalcNode {
     }
 }
 
-/// Positions, and what they are with `safe` in front.
-const SAFE: [(Align, Align); 9] = [
-    (Align::Start, Align::SafeStart),
-    (Align::End, Align::SafeEnd),
-    (Align::FlexStart, Align::SafeFlexStart),
-    (Align::FlexEnd, Align::SafeFlexEnd),
-    (Align::SelfStart, Align::SafeSelfStart),
-    (Align::SelfEnd, Align::SafeSelfEnd),
-    (Align::Center, Align::SafeCenter),
-    (Align::Left, Align::SafeLeft),
-    (Align::Right, Align::SafeRight),
+/// The values of `text-transform` by what they do to widths and kana, and to
+/// the case of letters.
+const TRANSFORMS: [[TextTransform; 4]; 4] = {
+    use TextTransform::*;
+    [
+        [None, Uppercase, Lowercase, Capitalize],
+        [
+            FullWidth,
+            UppercaseFullWidth,
+            LowercaseFullWidth,
+            CapitalizeFullWidth,
+        ],
+        [
+            FullSizeKana,
+            UppercaseFullSizeKana,
+            LowercaseFullSizeKana,
+            CapitalizeFullSizeKana,
+        ],
+        [
+            FullBoth,
+            UppercaseFullBoth,
+            LowercaseFullBoth,
+            CapitalizeFullBoth,
+        ],
+    ]
+};
+
+impl TextTransform {
+    /// What it does to the case of letters, whether they become as wide as
+    /// ideographs, and whether small kana become large.
+    pub fn parts(self) -> (TextTransform, bool, bool) {
+        for (i, row) in TRANSFORMS.iter().enumerate() {
+            if let Some(k) = row.iter().position(|t| *t == self) {
+                return (TRANSFORMS[0][k], i & 1 != 0, i & 2 != 0);
+            }
+        }
+        (self, false, false)
+    }
+
+    pub(crate) fn from_parts(case: usize, full_width: bool, full_size_kana: bool) -> Self {
+        TRANSFORMS[usize::from(full_width) + 2 * usize::from(full_size_kana)][case.min(3)]
+    }
+}
+
+/// Positions, and what they are with `safe` and with `unsafe` in front.
+const GUARDED: [[Align; 3]; 11] = [
+    [Align::Start, Align::SafeStart, Align::UnsafeStart],
+    [Align::End, Align::SafeEnd, Align::UnsafeEnd],
+    [
+        Align::FlexStart,
+        Align::SafeFlexStart,
+        Align::UnsafeFlexStart,
+    ],
+    [Align::FlexEnd, Align::SafeFlexEnd, Align::UnsafeFlexEnd],
+    [
+        Align::SelfStart,
+        Align::SafeSelfStart,
+        Align::UnsafeSelfStart,
+    ],
+    [Align::SelfEnd, Align::SafeSelfEnd, Align::UnsafeSelfEnd],
+    [Align::Center, Align::SafeCenter, Align::UnsafeCenter],
+    [Align::Left, Align::SafeLeft, Align::UnsafeLeft],
+    [Align::Right, Align::SafeRight, Align::UnsafeRight],
+    [
+        Align::FlowStart,
+        Align::SafeFlowStart,
+        Align::UnsafeFlowStart,
+    ],
+    [Align::FlowEnd, Align::SafeFlowEnd, Align::UnsafeFlowEnd],
 ];
 
 impl Align {
-    /// The value without `safe`, and whether that was there: then what is too
-    /// large is aligned to the start, so that nothing of it is out of reach.
+    /// The value without `safe` or `unsafe`, and whether the first was there:
+    /// then what is too large is aligned to the start, so that nothing of it is
+    /// out of reach. `flow-start` and `flow-end` are `flex-start` and
+    /// `flex-end`, as they do the same.
     pub fn safety(self) -> (Align, bool) {
-        match SAFE.iter().find(|s| s.1 == self) {
-            Some(s) => (s.0, true),
+        let (a, safe) = match GUARDED.iter().find(|g| g[1..].contains(&self)) {
+            Some(g) => (g[0], g[1] == self),
             None => (self, false),
-        }
+        };
+        let a = match a {
+            Align::FlowStart => Align::FlexStart,
+            Align::FlowEnd => Align::FlexEnd,
+            a => a,
+        };
+        (a, safe)
     }
 
-    /// The value with `safe` in front. `None` where that makes no sense.
-    pub(crate) fn safe(self) -> Option<Align> {
-        SAFE.iter().find(|s| s.0 == self).map(|s| s.1)
+    /// Whether `unsafe` is in front: it is aligned as asked for, even if parts
+    /// of it are out of reach then.
+    pub fn is_unsafe(self) -> bool {
+        GUARDED.iter().any(|g| g[2] == self)
+    }
+
+    /// The value with `safe` or `unsafe` in front. `None` where that makes no
+    /// sense.
+    pub(crate) fn guarded(self, safe: bool) -> Option<Align> {
+        let g = GUARDED.iter().find(|g| g[0] == self)?;
+        Some(if safe { g[1] } else { g[2] })
     }
 }
 
@@ -734,6 +940,16 @@ pub enum FontFamily {
     Math,
 }
 
+/// `text-overflow` at the end of a line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum TextOverflow {
+    Clip,
+    Ellipsis,
+    /// This instead of an ellipsis.
+    String(ThinStr),
+}
+
 /// `list-style-type`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -752,10 +968,10 @@ pub enum ListStyleType {
     DisclosureOpen,
     DisclosureClosed,
     /// A literal marker string.
-    String(Rc<str>),
+    String(ThinStr),
     /// Another counter style name. Layout knows the predefined ones and shows
     /// the others as decimal.
-    Named(Rc<str>),
+    Named(ThinStr),
 }
 
 /// `border-spacing`.
@@ -927,7 +1143,8 @@ pub struct TextDecorationLine {
     pub line_through: bool,
 }
 
-/// A 2D transform function; 3D functions are reduced to their 2D part.
+/// A transform function in the plane. For the others see
+/// [`SpaceOp`](crate::SpaceOp).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
     /// `matrix(a, b, c, d, e, f)`.
@@ -1307,6 +1524,7 @@ pub struct Sides<T> {
 }
 
 summary_fields!(
+    TextOverflow,
     FlexBasis,
     FitTolerance,
     VerticalAlign,

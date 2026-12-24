@@ -263,6 +263,7 @@ fn decorations_are_drawn_in_place() {
         color: red,
         style: LineStyle::Solid,
         thickness: Some(2.0),
+        ..Decoration::default()
     };
     l.shaped_run(&run, Point::new(10.0, 60.0), Color::BLACK, Some(decoration));
     let p = render(

@@ -240,7 +240,7 @@ impl BitOr for DecorationLines {
 }
 
 /// Text decoration for a run. Positions come from the font.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Decoration {
     /// The lines to draw.
     pub lines: DecorationLines,
@@ -250,6 +250,12 @@ pub struct Decoration {
     pub style: LineStyle,
     /// Thickness in CSS pixels, or `None` to use the font's.
     pub thickness: Option<f32>,
+    /// From the baseline down to the upper edge of the underline, or `None`
+    /// to put it where the font wants it.
+    pub offset: Option<f32>,
+    /// Under- and overlines leave out what the glyphs of the run would cross
+    /// (CSS `text-decoration-skip-ink`).
+    pub skip_ink: bool,
 }
 
 /// A run of glyphs in one font, size and colour.
@@ -273,6 +279,9 @@ pub struct TextRun {
     pub(crate) max: Point,
     /// Index into the text styles.
     pub(crate) decoration: u32,
+    /// If this is not zero, the outlines of the glyphs are drawn, this wide,
+    /// and not what is inside of them.
+    pub stroke: f32,
 }
 
 /// How image pixels are filtered when scaled.
@@ -410,8 +419,10 @@ pub struct Tiling {
 /// An image painted as background tiles.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct TiledImage {
-    /// The image; each tile shows all of it.
+    /// The image; each tile shows all of it, or a part.
     pub image: ImageId,
+    /// The part in image pixels.
+    pub src: Option<Rect>,
     /// The painted area; tiles are cut off at its edges.
     pub area: Rect,
     /// The tiles.
@@ -529,6 +540,8 @@ pub struct DisplayList {
     groups: bool,
     text_styles: PageVec<TextStyle>,
     known_styles: KnownStyles,
+    /// For the runs that are added next.
+    stroke: f32,
     border_styles: PageVec<BorderStyle>,
     radii: PageVec<CornerRadii>,
     images: PageVec<ImageDraw>,
@@ -563,6 +576,9 @@ struct Unpacked {
     texts: Vec<TextRun>,
     glyphs: Vec<PositionedGlyph>,
 }
+
+/// Outlines of letters are not wider, in CSS pixels.
+const MAX_STROKE: f32 = 10_000.0;
 
 /// Appends and returns the index.
 fn push<T: Copy>(vec: &mut PageVec<T>, item: T) -> u32 {
@@ -670,6 +686,7 @@ impl DisplayList {
             font,
             size,
             color,
+            stroke: self.stroke,
             decoration,
         };
         let run = NewRun {
@@ -677,7 +694,14 @@ impl DisplayList {
             origin,
             width,
         };
-        self.stream_mut().text(&run, size, glyphs);
+        self.stream_mut().text(&run, style.reach(), glyphs);
+    }
+
+    /// Lets the text that is added from now on consist of the outlines of its
+    /// glyphs, `width` CSS pixels wide with half of that inside. 0 is usual
+    /// text.
+    pub fn set_text_stroke(&mut self, width: f32) {
+        self.stroke = if width > 0.0 { width.min(MAX_STROKE) } else { 0.0 };
     }
 
     /// Draws an image, or the part `src` of it, scaled to `dest`.
@@ -776,10 +800,24 @@ impl DisplayList {
 
     /// Fills `area` with copies of an image.
     pub fn tiled_image(&mut self, image: ImageId, area: Rect, tiling: Tiling, sampling: Sampling) {
+        self.tiled_part(image, None, area, tiling, sampling);
+    }
+
+    /// The same with only a part of the image on each tile, given in image
+    /// pixels. None if the part is empty.
+    pub fn tiled_part(
+        &mut self,
+        image: ImageId,
+        src: Option<Rect>,
+        area: Rect,
+        tiling: Tiling,
+        sampling: Sampling,
+    ) {
         let i = push(
             &mut self.tiled_images,
             TiledImage {
                 image,
+                src,
                 area,
                 tiling,
                 sampling,
@@ -864,6 +902,7 @@ impl DisplayList {
                     &mut self.tiled_images,
                     TiledImage {
                         image,
+                        src: None,
                         area: l.area,
                         tiling: l.tiling,
                         sampling,
@@ -1202,7 +1241,7 @@ impl DisplayList {
             for command in self.packed() {
                 self.follow(&command, &mut ts, &mut stack);
                 if matches!(command, Command::PushFilter(_) | Command::Backdrop(_) | Command::List(_)) {
-                    scale = scale.max(ts.max_scale());
+                    scale = scale.max(ts.reach());
                 }
             }
         }
@@ -1340,8 +1379,18 @@ impl DisplayList {
                 }
                 Command::TiledImage(n) => {
                     let Some(d) = self.tiled_images.get(n as usize) else { return };
-                    let (w, h) = ts.stretch((d.tiling.tile.width, d.tiling.tile.height));
-                    (d.image, d.sampling, [w, h, 0.0, 0.0])
+                    let tile = d.tiling.tile;
+                    let need = match d.src {
+                        None => {
+                            let (w, h) = ts.stretch((tile.width, tile.height));
+                            [w, h, 0.0, 0.0]
+                        }
+                        Some(s) => {
+                            let (x, y) = ts.stretch((tile.width / s.width, tile.height / s.height));
+                            [0.0, 0.0, x, y]
+                        }
+                    };
+                    (d.image, d.sampling, need)
                 }
                 _ => return,
             };
@@ -1639,7 +1688,7 @@ impl DisplayList {
             Command::FillRoundedRect(at, _) | Command::Border(at) => self.stream.rect(at),
             Command::TextRun(at) => {
                 let (t, _) = self.stream.run(at);
-                t.reach(self.text_styles.get(t.style as usize)?.size)
+                t.reach(self.text_styles.get(t.style as usize)?.reach())
             }
             Command::Image(i) => self.images.get(i as usize)?.dest,
             Command::LinearGradient(i) => self.gradients.get(i as usize)?.rect,
@@ -1809,7 +1858,7 @@ mod tests {
             lines: DecorationLines::UNDERLINE,
             color: Color::BLACK,
             style: LineStyle::Solid,
-            thickness: None,
+            ..Decoration::default()
         };
         let glyph = |i: u16| PositionedGlyph {
             x: f32::from(i) * 7.3,

@@ -1,6 +1,7 @@
 //! `leanium-window`: opens the browser window, or runs a script in it.
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +12,8 @@ use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_window::input::{Key, Mods};
 use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
-use lean_window::{offscreen, Browser, Options};
+use lean_window::recover::{Saved, ARGUMENT};
+use lean_window::{offscreen, Browser, Options, Recovery};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
@@ -46,8 +48,14 @@ usage: leanium-window [OPTIONS] [URL]
   --script FILE       run a script (see lean_window::script), then quit
   --compositor NAME   who puts tiles together: cpu, or gpu if it was built in
   --offscreen         with --script: do not open a window
+  --recover PROGRAM   with --script: after a crash, PROGRAM is started with the
+                      tabs. Without --script the window itself is; private ones
+                      too, as the tabs are only kept in memory
 
 Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
+
+/// The program that starts the window again after a crash, next to this one.
+const WATCHER: &str = if cfg!(windows) { "leanium-watch.exe" } else { "leanium-watch" };
 
 struct Args {
     options: Options,
@@ -60,6 +68,10 @@ struct Args {
     incognito: bool,
     clear_data: bool,
     gpu: bool,
+    /// Started after a crash with the list of tabs on its standard input.
+    recovered: bool,
+    /// All arguments but the address, which is one of the tabs then.
+    again: Vec<OsString>,
 }
 
 fn seconds(text: &str) -> Result<Duration, String> {
@@ -79,9 +91,14 @@ fn parse_args() -> Result<Args, String> {
         incognito: false,
         clear_data: false,
         gpu: false,
+        recovered: false,
+        again: Vec::new(),
     };
-    let mut args = std::env::args().skip(1);
+    let mut recover = None;
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = all.iter().cloned();
     while let Some(arg) = args.next() {
+        let at = all.len() - args.len() - 1;
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--size" => {
@@ -153,10 +170,24 @@ fn parse_args() -> Result<Args, String> {
                 };
             }
             "--clear-data" => a.clear_data = true,
+            "--recover" => recover = Some(value()?.into()),
+            ARGUMENT => {
+                a.recovered = true;
+                continue;
+            }
             "--help" | "-h" => return Err(String::new()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
-            _ => a.url = Some(arg),
+            _ => {
+                a.url = Some(arg);
+                continue;
+            }
         }
+        a.again.extend(all[at..all.len() - args.len()].iter().map(OsString::from));
+    }
+    let own = std::env::current_exe().ok();
+    let window = recover.or_else(|| own.clone().filter(|_| a.script.is_none()));
+    if let (Some(window), Some(watcher)) = (window, own.map(|p| p.with_file_name(WATCHER))) {
+        a.options.recovery = Some(Recovery { watcher, window, args: a.again.clone() });
     }
     if a.options.downloads.is_none() && a.script.is_none() {
         a.options.downloads = lean_window::downloads::default_dir();
@@ -229,6 +260,9 @@ struct Wake;
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 
+/// The settings of the system are looked at this often at most.
+const ASKING: Duration = Duration::from_secs(1);
+
 struct Open {
     window: Arc<Window>,
     /// Without the GPU.
@@ -252,6 +286,8 @@ struct App {
     period: Duration,
     /// The next frame may be drawn from this time on.
     frame_due: Instant,
+    /// When the system was asked whether the user wants less motion.
+    asked: Option<Instant>,
     exit: u8,
 }
 
@@ -302,7 +338,12 @@ impl App {
             waker,
         );
         let now = Instant::now();
+        if !scripted {
+            browser.set_reduced_motion(lean_sys::reduces_motion());
+        }
         match &self.args.url {
+            // There are the tabs from before a crash.
+            _ if browser.tab_count().0 > 0 => {}
             Some(input) => {
                 let search = &self.args.options.search_url;
                 // A relative path is a file if there is one.
@@ -368,6 +409,12 @@ impl App {
             return Ok(());
         };
         let mut now = Instant::now();
+        // The window is awake already; nobody wakes it for this. Scripts say it
+        // themselves.
+        if self.runner.is_none() && self.asked.is_none_or(|t| now >= t + ASKING) {
+            self.asked = Some(now);
+            o.browser.set_reduced_motion(lean_sys::reduces_motion());
+        }
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= self.frame_due {
             o.browser.update(now);
@@ -525,6 +572,8 @@ impl ApplicationHandler<Wake> for App {
         let mut keep = true;
         match event {
             WindowEvent::CloseRequested => keep = false,
+            // The user may come from the settings of the system.
+            WindowEvent::Focused(true) => self.asked = None,
             WindowEvent::Resized(s) => b.resize((s.width, s.height), scale, now),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let s = o.window.inner_size();
@@ -632,6 +681,9 @@ fn main() -> ExitCode {
         }
     };
     let mut args = args;
+    if args.recovered {
+        args.options.saved = Saved::receive(std::io::stdin().lock());
+    }
     // It takes a moment, which nothing has to wait for this way.
     lean_paint::find_fonts();
     args.options.profile = match open_profile(&args) {
@@ -686,6 +738,7 @@ fn main() -> ExitCode {
         mods: Mods::default(),
         period: Duration::from_micros(16_667),
         frame_due: Instant::now(),
+        asked: None,
         exit: 0,
     };
     if let Err(e) = el.run_app(&mut app) {

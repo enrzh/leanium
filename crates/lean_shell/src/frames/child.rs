@@ -500,6 +500,7 @@ impl Page {
                 state.size = Some(size);
                 self.session.command(Command::Resize(size), now);
             }
+            Order::ReduceMotion(on) => self.session.command(Command::ReduceMotion(on), now),
             Order::Shown(on) => {
                 state.shown = on;
                 self.set_shown(on);
@@ -703,7 +704,11 @@ impl Page {
                     list.fill_rect(edge, blue);
                 }
             }
-            for r in overlay.caret.iter().chain(&overlay.composed) {
+            if let Some(r) = &overlay.caret {
+                let [red, green, blue, alpha] = overlay.caret_ink;
+                list.fill_rect(at(r), Color::rgba(red, green, blue, alpha));
+            }
+            for r in &overlay.composed {
                 let [red, green, blue] = overlay.ink;
                 list.fill_rect(at(r), Color::rgb(red, green, blue));
             }
