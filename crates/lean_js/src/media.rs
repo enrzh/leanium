@@ -549,6 +549,12 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     if blob.is_none() && url.starts_with("blob:") {
         return;
     }
+    // Nothing may be borrowed: it can be an object of the page.
+    let preload = match args.get(4).uint32_value(scope) {
+        Some(0) => MediaPreload::None,
+        Some(2) => MediaPreload::Auto,
+        _ => MediaPreload::Metadata,
+    };
     let Some(node) = node_arg(scope, args.get(1)) else {
         return;
     };
@@ -564,11 +570,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         blob,
         mime,
         cross_origin: cross_origin.map(str::to_owned),
-        preload: match args.get(4).uint32_value(scope) {
-            Some(0) => MediaPreload::None,
-            Some(2) => MediaPreload::Auto,
-            _ => MediaPreload::Metadata,
-        },
+        preload,
     };
     if shared.host.borrow_mut().media_open(&state.view(), request) {
         let element = v8::Weak::new(scope, element);
@@ -582,18 +584,19 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
 fn command(scope: Scope, args: Args, _rv: Ret) {
     let id = MediaId(args.get(1).uint32_value(scope).unwrap_or(0));
     let value = args.get(2).number_value(scope).unwrap_or(0.0);
+    let what = args.get(0).uint32_value(scope);
     let shared = ffi::shared(scope);
     {
         let players = &mut shared.players.borrow_mut().open;
         let Some(at) = players.iter().position(|(open, _)| *open == id) else {
             return;
         };
-        if args.get(0).uint32_value(scope) == Some(6) {
+        if what == Some(6) {
             players.remove(at);
         }
     }
     let mut host = shared.host.borrow_mut();
-    match args.get(0).uint32_value(scope) {
+    match what {
         Some(6) => host.media_close(id),
         Some(7) => host.media_play(id),
         Some(8) => host.media_pause(id),

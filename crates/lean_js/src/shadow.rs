@@ -5,7 +5,7 @@ use std::rc::Rc;
 use lean_dom::{HtmlOptions, NodeId, ShadowRootInit, ShadowRootMode, SlotAssignment};
 
 use crate::bindings::{
-    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
+    check, node_arg, return_node, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
@@ -375,15 +375,14 @@ fn adopt_sheets(scope: Scope, args: Args, _rv: Ret) {
             return;
         };
         let id = id.uint32_value(scope).unwrap_or(0);
+        let Some(text) = to_text(scope, text) else { return };
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let sheets = &mut state.sheets;
         // Most roots adopt what others have already.
         if !shared_by_root || !sheets.texts.contains_key(&id) {
-            if let Some(text) = to_text(scope, text) {
-                let news = sheets.set_text(id, &text, shared_by_root);
-                if news && !shared_by_root {
-                    state.record_shadow(ShadowChange::SheetText { sheet: id });
-                }
+            let news = sheets.set_text(id, &text, shared_by_root);
+            if news && !shared_by_root {
+                state.record_shadow(ShadowChange::SheetText { sheet: id });
             }
         }
         list.push(id);
@@ -458,7 +457,6 @@ impl AdoptedSheets {
 
 /// `getRootNode(options)`
 pub(crate) fn get_root_node(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(node) = this(&args) else { return };
     let composed = v8::Local::<v8::Object>::try_from(args.get(0))
         .ok()
         .and_then(|options| {
@@ -466,6 +464,7 @@ pub(crate) fn get_root_node(scope: Scope, args: Args, mut rv: Ret) {
             options.get(scope, key.into())
         })
         .is_some_and(|value| value.boolean_value(scope));
+    let Some(node) = crate::bindings::still(scope, args.this().into()) else { return };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let root = if composed {
         state.doc.composed_root_node(node)

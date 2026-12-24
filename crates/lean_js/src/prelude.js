@@ -401,7 +401,18 @@
   };
   // One without a namespace, whatever else has such a name.
   const getAttribute = Element.prototype['own attribute'];
+  const setOwn = Element.prototype['set own attribute'];
   delete Element.prototype['own attribute'];
+  delete Element.prototype['set own attribute'];
+  // What an element does goes by these, and not by what a page has put in the
+  // place of the methods.
+  const ownAttr = (element, name) => apply(getAttribute, element, [name]);
+  const putAttr = (element, name, value) => { apply(setOwn, element, [name, value]); };
+  const dropAttr = (element, name) => { if (ownAttr(element, name) !== null) native.attributeNS(element, null, name, 2); };
+  const flipAttr = (element, name, on) => {
+    if (!on) dropAttr(element, name);
+    else if (ownAttr(element, name) === null) putAttr(element, name, '');
+  };
   // Whether a handler for the window belongs to an element: 1 if the window has
   // it, 2 if nobody does, as the document has no window.
   onName.standsFor = (target, type) => {
@@ -857,8 +868,8 @@
     class DOMTokenList {
       #element;
       constructor(key = undefined, element = undefined) { guard(key); this.#element = element; }
-      get value() { return this.#element.getAttribute('class') ?? ''; }
-      set value(v) { this.#element.setAttribute('class', v); }
+      get value() { return ownAttr(this.#element, 'class') ?? ''; }
+      set value(v) { putAttr(this.#element, 'class', v); }
       supports(token) { need(arguments, 1); throw new TypeError('no tokens are known to be supported'); }
       #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
       get length() { return this.#tokens().length; }
@@ -915,7 +926,7 @@
       }
       return list;
     },
-    set classList(v) { this.setAttribute('class', v); },
+    set classList(v) { putAttr(this, 'class', v); },
     toggleAttribute(name, force) {
       const had = this.hasAttribute(name);
       const want = force === undefined ? !had : !!force;
@@ -1350,7 +1361,7 @@
   let stores = {};
   // Another document of this origin has changed an area.
   internals.stored = (name, key, oldValue, newValue, url) => {
-    if (!heard.storage && !document.body?.hasAttribute('onstorage')) return;
+    if (!heard.storage && !(document.body && ownAttr(document.body, 'onstorage') !== null)) return;
     native.task(() => dispatch(window, new (the('StorageEvent'))('storage',
       { key, oldValue, newValue, url, storageArea: the(name) }), true));
   };

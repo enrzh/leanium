@@ -44,7 +44,8 @@ pub(crate) struct TreeIndex {
 pub(crate) enum Reaction {
     Connected(NodeId),
     Disconnected(NodeId),
-    Attribute(NodeId, Atom, Option<String>),
+    /// Its local name, the old value and its namespace.
+    Attribute(NodeId, Atom, Option<String>, Option<Atom>),
     /// Made by `cloneNode`.
     Copied(NodeId),
     /// Moved by `moveBefore`.
@@ -914,14 +915,14 @@ impl State {
         if self.doc.attr(el, name) == Some(value) {
             // Nothing changes, but some want to hear of it all the same.
             if self.hears_of_attributes() {
-                self.before_attribute(el, name);
+                self.before_attribute(el, Namespace::None, name);
                 self.log.old = None;
             }
             return Ok(());
         }
         self.index.ensure(&self.doc, &mut self.wrappers);
         let old_id = self.doc.id(el);
-        self.before_attribute(el, name);
+        self.before_attribute(el, Namespace::None, name);
         let lists = self.lists_with(el, name);
         self.doc.set_attr_ns(el, Namespace::None, name, value)?;
         self.attribute_changed(el, name, old_id, lists);
@@ -934,7 +935,7 @@ impl State {
         if self.doc.attr(el, name).is_none() {
             return Ok(());
         }
-        self.before_attribute(el, name);
+        self.before_attribute(el, Namespace::None, name);
         let lists = self.lists_with(el, name);
         if self.doc.remove_attr_ns(el, Namespace::None, name)? {
             self.attribute_changed(el, name, old_id, lists);
@@ -960,14 +961,24 @@ impl State {
             Some(_) => local,
             None => name,
         });
-        if Namespace::from_url(uri).is_none() {
+        let Some(known) = Namespace::from_url(uri) else {
             // It is one of its own, whatever its name means elsewhere.
-            self.tell_of(el, Namespace::Other, atom);
+            let doc = &self.doc;
+            let there = doc.attrs(el).find(|a| {
+                let name = doc.atom_str(a.name);
+                a.namespace == Namespace::Other
+                    && name.split_once(':').map_or(name, |n| n.1) == local
+                    && doc.attr_namespace_uri(el, a.namespace, a.name) == Some(uri)
+            });
+            if let Some(there) = there.map(|a| a.name) {
+                return self.set_other_attribute(el, there, value);
+            }
+            self.tell_of(el, Namespace::Other, atom, uri);
             self.doc.set_attr_qualified(el, uri, name, value)?;
             self.record(MutationRecord::Attribute { element: el, name: atom });
             return Ok(());
-        }
-        self.before_attribute(el, atom);
+        };
+        self.before_attribute(el, known, atom);
         let lists = self.lists_with(el, atom);
         self.doc.set_attr_qualified(el, uri, name, value)?;
         self.attribute_changed(el, atom, self.doc.id(el), lists);
@@ -977,7 +988,8 @@ impl State {
     /// Changes an attribute in a namespace that `lean_dom` does not know.
     pub fn set_other_attribute(&mut self, el: NodeId, name: Atom, value: &str) -> Result<(), DomError> {
         self.index.ensure(&self.doc, &mut self.wrappers);
-        self.tell_of(el, Namespace::Other, name);
+        let uri = self.doc.attr_namespace_uri(el, Namespace::Other, name).unwrap_or("").to_owned();
+        self.tell_of(el, Namespace::Other, name, &uri);
         self.doc.set_attr_ns(el, Namespace::Other, name, value)?;
         self.record(MutationRecord::Attribute { element: el, name });
         Ok(())
@@ -996,13 +1008,14 @@ impl State {
         self.index.ensure(&self.doc, &mut self.wrappers);
         if ns == Namespace::Other {
             if self.doc.attr_ns(el, ns, name).is_some() {
-                self.tell_of(el, ns, name);
+                let uri = self.doc.attr_namespace_uri(el, ns, name).unwrap_or("").to_owned();
+                self.tell_of(el, ns, name, &uri);
                 self.doc.remove_attr_ns(el, ns, name)?;
                 self.record(MutationRecord::Attribute { element: el, name });
             }
             return Ok(());
         }
-        self.before_attribute(el, name);
+        self.before_attribute(el, ns, name);
         let lists = self.lists_with(el, name);
         if self.doc.remove_attr_ns(el, ns, name)? {
             self.attribute_changed(el, name, self.doc.id(el), lists);
@@ -1011,7 +1024,7 @@ impl State {
     }
 
     /// Tells observers and custom elements about a change to come.
-    fn before_attribute(&mut self, el: NodeId, name: Atom) {
+    fn before_attribute(&mut self, el: NodeId, ns: Namespace, name: Atom) {
         if name == atoms::IS && !self.made_as.contains_key(&el) {
             // Only what it was made with counts.
             let is = self.doc.attr(el, name).map(Into::into);
@@ -1028,13 +1041,13 @@ impl State {
             let old = self.doc.attr(el, name).map(str::to_owned);
             self.index
                 .reactions
-                .push_back(Reaction::Attribute(el, name, old));
+                .push_back(Reaction::Attribute(el, name, old, None));
         }
-        self.tell_of(el, Namespace::None, name);
+        self.tell_of(el, ns, name, ns.url());
     }
 
     /// The part for observers and custom elements, for any attribute.
-    fn tell_of(&mut self, el: NodeId, ns: Namespace, name: Atom) {
+    fn tell_of(&mut self, el: NodeId, ns: Namespace, name: Atom, uri: &str) {
         let custom = !self.index.custom.is_empty()
             && self
                 .doc
@@ -1044,12 +1057,20 @@ impl State {
             return;
         }
         let old = self.doc.attr_ns(el, ns, name).map(str::to_owned);
+        let space = (ns != Namespace::None).then(|| self.doc.intern(uri));
+        let name = match self.doc.atom_str(name).split_once(':') {
+            Some((_, local)) if ns == Namespace::Other => {
+                let local = local.to_owned();
+                self.doc.intern(&local)
+            }
+            _ => name,
+        };
         if custom {
             self.index
                 .reactions
-                .push_back(Reaction::Attribute(el, name, old.clone()));
+                .push_back(Reaction::Attribute(el, name, old.clone(), space));
         }
-        self.observers.attribute(&self.doc, el, name, old);
+        self.observers.attribute(&self.doc, el, name, space, old);
     }
 
     /// Which collections an element is in for its attribute, before that

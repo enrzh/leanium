@@ -15,7 +15,12 @@ use lean_js::{
 struct Host(Rc<RefCell<Vec<String>>>, TrustedTypes);
 
 impl JsHost for Host {
-    no_worker_types!();
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+        None
+    }
+    fn worker_types_violated(&mut self, _: u32, sink: &str, text: &str) {
+        self.trusted_types_violated(sink, text);
+    }
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn has_content_policy(&mut self) -> bool {
         true

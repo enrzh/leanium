@@ -59,11 +59,11 @@
       accessor(proto, name, function get() {
         const element = this;
         const length = {
-          get value() { return parseFloat(element.getAttribute(name)) || 0; },
-          set value(v) { element.setAttribute(name, v); },
+          get value() { return parseFloat(ownAttr(element, name)) || 0; },
+          set value(v) { putAttr(element, name, v); },
           get valueInSpecifiedUnits() { return length.value; },
-          get valueAsString() { return element.getAttribute(name) ?? '0'; },
-          set valueAsString(v) { element.setAttribute(name, v); },
+          get valueAsString() { return ownAttr(element, name) ?? '0'; },
+          set valueAsString(v) { putAttr(element, name, v); },
           unitType: 1,
         };
         return { baseVal: length, animVal: length };
@@ -72,7 +72,7 @@
   };
   // `transform` in the notation of the attribute, which has no units.
   const transformList = (element, attribute = 'transform') => {
-    const text = element.getAttribute(attribute) ?? '';
+    const text = ownAttr(element, attribute) ?? '';
     let list = [];
     try {
       list = [...text.matchAll(/\w+\s*\([^)]*\)/g)].map(([t]) => ({ matrix: new (the('DOMMatrix'))(t), type: 1 }));
@@ -110,7 +110,7 @@
       lengths(p, box);
       define(p, {
         get viewBox() {
-          const v = (this.getAttribute('viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
+          const v = (ownAttr(this, 'viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
           const rect = v.length === 4 && !v.some(Number.isNaN) ? newRect(...v) : newRect();
           return { baseVal: rect, animVal: rect };
         },
@@ -267,8 +267,8 @@
   });
   extend('HTMLButtonElement', (p) => {
     define(p, {
-      get popoverTargetElement() { return document.getElementById(this.getAttribute('popovertarget') ?? ''); },
-      get commandForElement() { return document.getElementById(this.getAttribute('commandfor') ?? ''); },
+      get popoverTargetElement() { return document.getElementById(ownAttr(this, 'popovertarget') ?? ''); },
+      get commandForElement() { return document.getElementById(ownAttr(this, 'commandfor') ?? ''); },
     });
   });
 

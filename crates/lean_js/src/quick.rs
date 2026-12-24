@@ -225,14 +225,33 @@ fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
     let node = q.node()?;
     let name = state.strings.known_atom(&q, q.arg(0)?)?;
     let value = state.doc.attr(node, name);
-    // Outside HTML it may be one with a prefix.
-    (value.is_some() || state.doc.is_html_element(node) && !state.doc.has_rare_names(node)).then_some(value)
+    // Another may have this name too, and outside HTML also one with a prefix.
+    let sure = !state.doc.has_rare_names(node) && (value.is_some() || state.doc.is_html_element(node));
+    sure.then_some(value)
+}
+
+/// The same for one without a namespace.
+#[inline(always)]
+fn own<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
+    let name = state.strings.known_atom(&q, q.arg(0)?)?;
+    Some(state.doc.attr(q.node()?, name))
 }
 
 #[inline(always)]
 pub(crate) fn get_attribute(q: Quick) -> Answer {
     let state = &*q.shared().state.try_borrow().ok()?;
-    match attribute(q, state)? {
+    nullable(q, state, attribute(q, state)?)
+}
+
+#[inline(always)]
+pub(crate) fn own_attribute(q: Quick) -> Answer {
+    let state = &*q.shared().state.try_borrow().ok()?;
+    nullable(q, state, own(q, state)?)
+}
+
+#[inline(always)]
+fn nullable(q: Quick, state: &State, value: Option<&str>) -> Answer {
+    match value {
         Some(value) => text_answer(q, state, value),
         None => {
             q.set_null();
@@ -245,12 +264,22 @@ pub(crate) fn get_attribute(q: Quick) -> Answer {
 #[inline(always)]
 pub(crate) fn set_attribute(q: Quick) -> Answer {
     let state = &*q.shared().state.try_borrow().ok()?;
+    set_same(q, state, attribute(q, state)??)
+}
+
+#[inline(always)]
+pub(crate) fn set_own_attribute(q: Quick) -> Answer {
+    let state = &*q.shared().state.try_borrow().ok()?;
+    set_same(q, state, own(q, state)??)
+}
+
+#[inline(always)]
+fn set_same(q: Quick, state: &State, old: &str) -> Answer {
     // Not worth a look if the last value was a new one. A policy may have to
     // refuse what is there.
     if !state.strings.same_attribute || state.policy.on || state.hears_of_attributes() {
         return None;
     }
-    let old = attribute(q, state)??;
     let same = state.strings.known_value(old)?;
     if same.word(&q) != q.arg(1)? {
         return None;

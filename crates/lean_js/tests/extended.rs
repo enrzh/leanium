@@ -206,3 +206,28 @@ fn ranges_records_and_filters_have_getters() {
         ],
     );
 }
+
+/// What an element does goes by its attributes without a namespace.
+#[test]
+fn attributes_in_other_namespaces() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("e = document.createElement('div'); e.setAttributeNS('urn:x', 'title', 'far'); e.title = 'own'; [e.title, e.getAttributeNS('urn:x', 'title'), e.getAttribute('title'), e.getAttributeNS(null, 'title')].join()", "own,far,far,own"),
+            ("e.setAttribute('title', 'new'); [e.title, e.getAttributeNS('urn:x', 'title')].join()", "own,new"),
+            ("e.removeAttribute('title'); [e.getAttributeNS('urn:x', 'title'), e.getAttribute('title')].join()", ",own"),
+            ("e = document.createElement('input'); e.setAttributeNS('urn:x', 'disabled', ''); was = e.disabled; e.disabled = true; [was, e.disabled, e.attributes.length].join()", "false,true,2"),
+            ("e.disabled = false; [e.disabled, e.hasAttribute('disabled'), e.attributes.length].join()", "false,true,1"),
+            ("e = document.createElement('div'); document.body.append(e); e.setAttributeNS('urn:x', 'popover', 'auto'); try { e.showPopover() } catch (x) { x.name }", "NotSupportedError"),
+            ("e.setAttributeNS('urn:x', 'class', 'ghost'); [e.classList.length, e.classList.contains('ghost'), e.className].join()", "0,false,"),
+            ("e.isContentEditable + '' + document.body.isContentEditable", "falsefalse"),
+            ("m = new MutationObserver(() => {}); m.observe(e, { attributes: true, attributeOldValue: true }); e.setAttributeNS('urn:x', 'p:test', '1'); e.setAttributeNS('urn:x', 'q:test', '2'); e.setAttribute('p:test', '3'); e.removeAttributeNS('urn:x', 'test'); e.id = 'i'; m.takeRecords().map((r) => [r.attributeName, r.attributeNamespace, r.oldValue].join('/')).join()", "test/urn:x/,test/urn:x/1,test/urn:x/2,test/urn:x/3,id//"),
+            ("m = new MutationObserver(() => {}); m.observe(e, { attributeFilter: ['test'] }); e.setAttributeNS('urn:x', 'test', '1'); e.setAttribute('b', '1'); m.takeRecords().length", "0"),
+            ("log = []; customElements.define('n-s', class extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback(...v) { log.push(v.join('/')) } }); f = document.createElement('n-s'); f.setAttributeNS('urn:x', 'p:a', '1'); f.setAttribute('a', '2'); f.setAttributeNS('urn:x', 'a', '3'); f.removeAttributeNS('urn:x', 'a'); log.join()", "a//1/urn:x,a//2/,a/1/3/urn:x,a/3//urn:x"),
+            ("log = []; i = document.createElement('div'); i.innerHTML = '<n-t></n-t>'; i.firstChild.setAttributeNS('urn:x', 'p:a', '1'); i.firstChild.setAttribute('a', '2'); customElements.define('n-t', class extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback(...v) { log.push(v.join('/')) } }); customElements.upgrade(i); log.join()", "a//1/urn:x,a//2/"),
+            // The methods of a page are not asked.
+            ("e = document.createElement('div'); e.getAttribute = () => 'x'; e.setAttribute = () => {}; e.title = 't'; e.title", "t"),
+        ],
+    );
+}

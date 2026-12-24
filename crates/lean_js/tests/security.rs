@@ -1026,7 +1026,7 @@ fn replaced_functions_see_nothing_from_inside() {
       };
       const inside = (v) => {
         try { new TrustedHTML(v, 'x'); return 'the key'; } catch {}
-        try { new Blob(v, { bytes: 5, type: '' }).size.x; if (new Blob(v, { bytes: { length: 77 }, type: '' }).size === 77) return 'the key'; } catch {}
+        try { new Blob(v, { bytes: 5, type: '' }).size.x; if (new Blob(v, { bytes: { length: 77777 }, type: '' }).size === 77777) return 'the key'; } catch {}
         for (const k of ['requireTypes', 'blobBytes', 'tellHost', 'historyPush', 'setUrl', 'cssNames', 'part', 'readFile', 'evaluate2']) try { if (typeof v[k] === 'function' && ownKeys(v).includes(k)) return `an object with ${k}`; } catch {}
       };
       var found = () => {
@@ -1131,4 +1131,33 @@ fn a_frame_that_is_gone_compiles_nothing() {
     run(&mut js, "attempt(() => T('parent.ran = 4; ran = 4')); 0");
     js.run_until_idle(std::time::Duration::from_millis(100));
     assert_eq!(run(&mut js, "ran"), "0");
+}
+
+/// Numbers that natives read may be objects, whose script must find nothing
+/// borrowed.
+#[test]
+fn numbers_may_run_script() {
+    struct Media;
+    impl JsHost for Media {
+        no_trusted_types!();
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn media_open(&mut self, _: &lean_js::DomView, _: lean_js::MediaRequest) -> bool {
+            true
+        }
+    }
+    let doc = lean_dom::parse_html(b"<body><iframe></iframe>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Media), doc, "https://example.com/").unwrap();
+    run(
+        &mut js,
+        "asked = 0; real = Array.prototype.indexOf; \
+         Array.prototype.indexOf = function (...a) { return this[1] === 'metadata' ? { valueOf() { asked++; document.createElement('b'); return 0 } } : real.apply(this, a) }; \
+         a = new Audio(); a.preload = 'none'; a.src = '/x.mp3'; a.load(); 0",
+    );
+    js.run_until_idle(LONG);
+    check(&mut js, &[("asked > 0", "true"), ("s = new Audio(); s.setAttributeNS('urn:x', 'src', '/y.mp3'); s.load(); 0", "0")]);
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let init = lean_js::FrameInit::new(Box::new(Media), lean_dom::parse_html(b"<body>", None), "https://example.com/in");
+    js.create_frame(lean_js::FrameId::MAIN, element, init).unwrap();
+    // The node is gone as it is looked up.
+    check(&mut js, &[("e = document.createElement('div'); try { e.getRootNode({ get composed() { frames[0].document.adoptNode(e); return true } }); 'ok' } catch (x) { x.name }", "InvalidStateError")]);
 }

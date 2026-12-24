@@ -513,11 +513,14 @@ impl Templates {
             .method(s, "getAttribute", 1, get_attribute);
         // For the prelude, which takes it away.
         element
-            .quick(quick::get_attribute)
+            .quick(quick::own_attribute)
             .method(s, "own attribute", 1, own_attribute);
         element
             .quick(quick::set_attribute)
             .method(s, "setAttribute", 2, set_attribute);
+        element
+            .quick(quick::set_own_attribute)
+            .method(s, "set own attribute", 2, set_own_attribute);
         element.method(s, "removeAttribute", 1, remove_attribute);
         element
             .quick(quick::has_attribute)
@@ -2163,15 +2166,15 @@ fn attribute_prefix(attr: &lean_dom::AttrRef) -> &'static str {
     }
 }
 
-/// One in a namespace that nobody knows, by its qualified name.
-#[inline]
-fn other_attribute(doc: &lean_dom::Document, node: NodeId, name: &str) -> Option<lean_dom::Atom> {
-    if !doc.has_rare_names(node) {
-        return None;
-    }
+/// The first attribute with a qualified name, of an element that may have more
+/// than one.
+#[cold]
+fn first_named(doc: &lean_dom::Document, node: NodeId, name: &str) -> Option<(Namespace, lean_dom::Atom)> {
     let lower = doc.is_html_element(node).then(|| name.to_ascii_lowercase());
-    let name = doc.atom(lower.as_deref().unwrap_or(name))?;
-    doc.attr_ns(node, Namespace::Other, name).map(|_| name)
+    let name = lower.as_deref().unwrap_or(name);
+    doc.attrs(node)
+        .find(|a| name.strip_prefix(attribute_prefix(a)) == Some(doc.atom_str(a.name)))
+        .map(|a| (a.namespace, a.name))
 }
 
 /// The value of such an attribute by its full name.
@@ -2180,9 +2183,6 @@ fn prefixed_attribute<'d>(
     node: NodeId,
     name: &str,
 ) -> Option<&'d str> {
-    if let Some(found) = other_attribute(doc, node, name) {
-        return doc.attr_ns(node, Namespace::Other, found);
-    }
     let declares = name == "xmlns";
     if !declares && (doc.is_html_element(node) || !name.contains(':')) {
         return None;
@@ -2196,32 +2196,37 @@ fn prefixed_attribute<'d>(
 }
 
 fn get_attribute(scope: Scope, args: Args, rv: Ret) {
-    attribute_of(scope, args, rv, prefixed_attribute);
+    attribute_of(scope, args, rv, false);
 }
 
 /// The same without the attributes that only have such a name in a namespace.
 /// What an element does goes by this.
 fn own_attribute(scope: Scope, args: Args, rv: Ret) {
-    attribute_of(scope, args, rv, |_, _, _| None);
+    attribute_of(scope, args, rv, true);
 }
 
-fn attribute_of(
-    scope: Scope,
-    args: Args,
-    mut rv: Ret,
-    other: impl for<'d> Fn(&'d lean_dom::Document, NodeId, &str) -> Option<&'d str>,
-) {
+fn attribute_of(scope: Scope, args: Args, mut rv: Ret, own: bool) {
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
     let Some(node) = receiver(scope, &args, &[0]) else { return };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    if !own && doc.has_rare_names(node) {
+        let first = with_str(scope, name, |name| first_named(doc, node, name));
+        return match first.and_then(|(ns, name)| doc.attr_ns(node, ns, name)) {
+            Some(value) => rv.set(js_str(scope, value).into()),
+            None => rv.set_null(),
+        };
+    }
     let lower = doc.is_html_element(node);
     let value = strings
         .atom(scope, doc, name, lower, false)
         .and_then(|name| strings.attr_value(scope, doc, node, name))
         .or_else(|| {
-            let value = with_str(scope, name, |name| other(doc, node, name))?;
+            if own {
+                return None;
+            }
+            let value = with_str(scope, name, |name| prefixed_attribute(doc, node, name))?;
             Some(js_str(scope, value))
         });
     match value {
@@ -2264,11 +2269,21 @@ fn has_attribute(scope: Scope, args: Args, mut rv: Ret) {
     let found = atom.is_some_and(|n| doc.attr(node, n).is_some())
         || with_str(scope, name, |name| {
             prefixed_attribute(doc, node, name).is_some()
+                || doc.has_rare_names(node) && first_named(doc, node, name).is_some()
         });
     rv.set_bool(found);
 }
 
 fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
+    set_attribute_of(scope, args, false);
+}
+
+/// The same, but never one that has the name in a namespace.
+fn set_own_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
+    set_attribute_of(scope, args, true);
+}
+
+fn set_attribute_of<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, own: bool) {
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
@@ -2301,10 +2316,12 @@ fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
             let shared = ffi::shared(scope);
             // Cannot fail: the receiver is a live element.
             let _ = with_str(scope, value, |value| {
-                let rare = state.doc.has_rare_names(node) && state.doc.attr(node, name).is_none();
-                if rare && state.doc.attr_ns(node, Namespace::Other, name).is_some() {
-                    // By this name, that is the one to change.
-                    return state.set_other_attribute(node, name, value);
+                if !own && state.doc.has_rare_names(node) {
+                    // The first with this name is the one to change.
+                    if let Some((Namespace::Other, name)) = first_named(&state.doc, node, state.doc.atom_str(name)) {
+                        state.strings.same_attribute = false;
+                        return state.set_other_attribute(node, name, value);
+                    }
                 }
                 // A lone surrogate reads as U+FFFD, but is not the same.
                 let same = state.doc.attr(node, name) == Some(value)
@@ -2394,8 +2411,15 @@ fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
         if let Some(name) = strings.atom(scope, doc, name, lower, false) {
             handler = doc.attr(node, name).and_then(|_| body_handler(doc, node, name));
             // Cannot fail: the receiver is a live element.
-            let _ = match doc.attr(node, name) {
-                None if doc.has_rare_names(node) => state.remove_attribute_ns(node, Namespace::Other, name),
+            let first = match doc.has_rare_names(node) {
+                true => first_named(doc, node, doc.atom_str(name)),
+                false => None,
+            };
+            let _ = match first {
+                Some((Namespace::Other, name)) => {
+                    handler = None;
+                    state.remove_attribute_ns(node, Namespace::Other, name)
+                }
                 _ => state.remove_attribute(node, name),
             };
         }

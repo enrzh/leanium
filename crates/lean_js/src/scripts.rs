@@ -476,11 +476,15 @@ fn react(scope: &mut v8::PinScope, reaction: Reaction) {
                     });
                 }
             }
-            Reaction::Attribute(_, name, old) => {
+            Reaction::Attribute(_, name, old, space) => {
                 args.push(kind(2));
                 args.push(js_str(scope, state.doc.atom_str(name)).into());
                 args.push(match old {
                     Some(old) => js_str(scope, &old).into(),
+                    None => v8::null(scope).into(),
+                });
+                args.push(match space {
+                    Some(space) => js_str(scope, state.doc.atom_str(space)).into(),
                     None => v8::null(scope).into(),
                 });
             }

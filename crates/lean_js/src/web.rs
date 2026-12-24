@@ -1129,7 +1129,8 @@ fn waiting(scope: Scope, _args: Args, mut rv: Ret) {
 }
 
 /// `records(id)`: takes the records of an observer as arrays
-/// `[kind, target, added, removed, previous, next, name, old]`.
+/// `[kind, target, added, removed, previous, next, name, old,
+/// namespace]`.
 fn records(scope: Scope, args: Args, mut rv: Ret) {
     let Some(id) = args.get(0).uint32_value(scope) else {
         return;
@@ -1146,7 +1147,7 @@ fn records(scope: Scope, args: Args, mut rv: Ret) {
             }
         };
         let target = node(Some(record.target));
-        let mut fields = [null; 8];
+        let mut fields = [null; 9];
         fields[1] = target;
         let kind = match &record.change {
             Change::Children {
@@ -1163,8 +1164,11 @@ fn records(scope: Scope, args: Args, mut rv: Ret) {
                 fields[3] = v8::Array::new_with_elements(scope, &removed).into();
                 0
             }
-            Change::Attribute(name) => {
+            Change::Attribute(name, space) => {
                 fields[6] = js_name(scope, state.doc.atom_str(*name)).into();
+                if let Some(space) = space {
+                    fields[8] = js_name(scope, state.doc.atom_str(*space)).into();
+                }
                 1
             }
             Change::Text => 2,

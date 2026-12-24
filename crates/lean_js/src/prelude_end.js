@@ -235,7 +235,7 @@
       if (call === 16) {
         const name = arguments[2];
         const found = [...document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object')].filter((e) => {
-          const own = e.getAttribute('name');
+          const own = ownAttr(e, 'name');
           return own === name || e.id === name && (e.localName === 'object' || e.localName === 'img' && own !== '');
         });
         if (found.length > 1) return asList('HTMLCollection', found);

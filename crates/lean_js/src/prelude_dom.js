@@ -210,7 +210,7 @@
     let style = styles.get(element);
     if (style === undefined) {
       style = new (styleClass())(only, {
-        read: () => element.getAttribute('style') ?? '',
+        read: () => ownAttr(element, 'style') ?? '',
         write: (text) => native.setStyle(element, text),
       });
       styles.set(element, style);
@@ -1143,23 +1143,23 @@
     const owner = DOMStringMap.owner;
     const datasetTraps = {
       get(t, k) {
-        return (typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null) ?? Reflect.get(t, k);
+        return (typeof k === 'string' ? ownAttr(owner(t), dataName(k)) : null) ?? Reflect.get(t, k);
       },
-      has: (t, k) => (typeof k === 'string' && owner(t).hasAttribute(dataName(k))) || Reflect.has(t, k),
+      has: (t, k) => (typeof k === 'string' && ownAttr(owner(t), dataName(k)) !== null) || Reflect.has(t, k),
       set(t, k, v) {
         if (/-[a-z]/.test(k)) throw new DOMException(`'${k}' is not a valid property name`, 'SyntaxError');
-        owner(t).setAttribute(dataName(k), v);
+        putAttr(owner(t), dataName(k), v);
         return true;
       },
       deleteProperty(t, k) {
-        if (typeof k === 'string') owner(t).removeAttribute(dataName(k));
+        if (typeof k === 'string') dropAttr(owner(t), dataName(k));
         return true;
       },
       ownKeys: (t) => owner(t).getAttributeNames()
         .filter((n) => n.startsWith('data-') && !/[A-Z]/.test(n))
         .map((n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
       getOwnPropertyDescriptor(t, k) {
-        const value = typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null;
+        const value = typeof k === 'string' ? ownAttr(owner(t), dataName(k)) : null;
         return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
       },
       defineProperty(t, k, d) { return datasetTraps.set(t, k, d.value); },
@@ -1212,11 +1212,10 @@
   // a page puts in their place.
   let reflect;
   {
-    const { setAttribute, removeAttribute, toggleAttribute } = Element.prototype;
     const { exec } = RegExp.prototype;
     const { toLowerCase } = String.prototype;
-    const read = (element, name) => apply(getAttribute, element, [name]);
-    const write = (element, name, value) => { apply(setAttribute, element, [name, value]); };
+    const read = ownAttr;
+    const write = putAttr;
     const pattern = /^[ \t\n\f\r]*([+-]?\d+)/;
     // The rules for parsing integers; NaN if there is none.
     const integerOf = (text) => {
@@ -1242,7 +1241,7 @@
         function set(v) { write(this, attribute, v === null ? '' : v); })),
       bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
         function get() { return read(this, attribute) !== null; },
-        function set(v) { apply(toggleAttribute, this, [attribute, !!v]); })),
+        function set(v) { flipAttr(this, attribute, !!v); })),
       signed: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
         function get() {
           const n = integerOf(read(this, attribute));
@@ -1293,7 +1292,7 @@
       nullable: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
         function get() { return read(this, attribute); },
         function set(v) {
-          if (v === null || v === undefined) apply(removeAttribute, this, [attribute]);
+          if (v === null || v === undefined) dropAttr(this, attribute);
           else write(this, attribute, v);
         })),
       // One of the keywords, `missing` without the attribute and `invalid` for
@@ -1315,7 +1314,7 @@
             return apply(indexOf, v, ['\u212a']) < 0 ? known[apply(toLowerCase, v, [])] ?? invalid : invalid;
           },
           function set(v) {
-            if (nulls && (v === null || v === undefined)) apply(removeAttribute, this, [attribute]);
+            if (nulls && (v === null || v === undefined)) dropAttr(this, attribute);
             else write(this, attribute, v);
           }));
       },
@@ -1328,12 +1327,12 @@
       let list = lists.get(this);
       if (list === undefined) {
         const element = this;
-        const tokens = () => (element.getAttribute(attribute) ?? '').split(/\s+/).filter(Boolean);
-        const store = (t) => element.setAttribute(attribute, [...new Set(t)].join(' '));
+        const tokens = () => (ownAttr(element, attribute) ?? '').split(/\s+/).filter(Boolean);
+        const store = (t) => putAttr(element, attribute, [...new Set(t)].join(' '));
         list = {
           get length() { return tokens().length; },
-          get value() { return element.getAttribute(attribute) ?? ''; },
-          set value(v) { element.setAttribute(attribute, v); },
+          get value() { return ownAttr(element, attribute) ?? ''; },
+          set value(v) { putAttr(element, attribute, v); },
           item: (i) => tokens()[i] ?? null,
           contains: (t) => tokens().includes(`${t}`),
           add: (...t) => store([...tokens(), ...t]),
@@ -1345,13 +1344,13 @@
           },
           supports: (t) => supported?.includes(`${t}`.toLowerCase()) ?? false,
           forEach: (f) => tokens().forEach(f),
-          toString: () => element.getAttribute(attribute) ?? '',
+          toString: () => ownAttr(element, attribute) ?? '',
           [Symbol.iterator]: () => tokens().values(),
         };
         lists.set(this, list);
       }
       return list;
-    }, function set(v) { this.setAttribute(attribute, v); });
+    }, function set(v) { putAttr(this, attribute, v); });
   };
 
   // ----- nodes -----
@@ -1685,7 +1684,7 @@
       return false;
     };
     const named = (e, attribute) => {
-      const value = e.getAttribute(attribute);
+      const value = ownAttr(e, attribute);
       if (value === null) return none(e, attribute), null;
       const set = referred?.get(e)?.[attribute];
       if (set !== undefined && value === '') return set.map((r) => r.deref()).filter((x) => x && around(e, x));
@@ -1696,7 +1695,7 @@
     };
     const refer = (e, attribute, list) => {
       for (const x of list) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
-      e.setAttribute(attribute, '');
+      putAttr(e, attribute, '');
       let of = (referred ??= new WeakMap()).get(e);
       if (of === undefined) referred.set(e, of = create(null));
       of[attribute] = list.map((x) => new WeakRef(x));
@@ -1706,7 +1705,7 @@
     accessor(proto, 'ariaActiveDescendantElement',
       function get() { return named(this, attribute)?.[0] ?? null; },
       function set(v) {
-        if (v === null || v === undefined) this.removeAttribute(attribute);
+        if (v === null || v === undefined) dropAttr(this, attribute);
         else refer(this, attribute, [v]);
       });
     words('ariaControlsElements=aria-controls ariaDescribedByElements=aria-describedby ariaDetailsElements=aria-details '
@@ -1724,7 +1723,7 @@
           return of[attribute] = Object.freeze(now);
         },
         function set(v) {
-          if (v === null || v === undefined) this.removeAttribute(attribute);
+          if (v === null || v === undefined) dropAttr(this, attribute);
           else refer(this, attribute, [...v]);
         });
     });
@@ -1784,9 +1783,9 @@
       dispatch(target, new (the('FocusEvent'))(name, { bubbles, composed: true, relatedTarget }), true);
     }
   };
-  const focusable = (e) => e.hasAttribute('tabindex') || e.isContentEditable
+  const focusable = (e) => ownAttr(e, 'tabindex') !== null || e.isContentEditable
     || (/^(input|button|select|textarea)$/.test(e.localName) && !e.disabled)
-    || (/^(a|area)$/.test(e.localName) && e.hasAttribute('href'))
+    || (/^(a|area)$/.test(e.localName) && ownAttr(e, 'href') !== null)
     || /^(iframe|summary)$/.test(e.localName);
   // The element with the focus is known to `events.rs`, as the browser wants to
   // know too. A listener may move it elsewhere in the middle.
@@ -1807,8 +1806,8 @@
     const top = native.topLayer(0);
     for (let i = top.length - 2; i >= 0 && modal === undefined; i -= 2) if (top[i + 1] === 1) modal = top[i];
     for (let x = e; x; x = x.assignedSlot ?? x.parentElement ?? x.getRootNode().host) {
-      if (x === modal) return x.hasAttribute('inert');
-      if (x.hasAttribute('inert') && x instanceof HTMLElement) return true;
+      if (x === modal) return ownAttr(x, 'inert') !== null;
+      if (ownAttr(x, 'inert') !== null && x instanceof HTMLElement) return true;
     }
     return modal !== undefined;
   };
@@ -1825,10 +1824,10 @@
     blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
     get tabIndex() {
-      const n = reflect.integerOf(this.getAttribute('tabindex'));
+      const n = reflect.integerOf(ownAttr(this, 'tabindex'));
       return n >= -0x80000000 && n <= 0x7fffffff ? n : focusable(this) ? 0 : -1;
     },
-    set tabIndex(v) { this.setAttribute('tabindex', v | 0); },
+    set tabIndex(v) { putAttr(this, 'tabindex', v | 0); },
     get nonce() { return native.nonce(this) ?? ''; },
     set nonce(v) { native.nonce(this, `${v}`); },
   };
@@ -1874,23 +1873,24 @@
   }
   define(HTMLElement.prototype, {
     get hidden() {
-      const v = this.getAttribute('hidden');
+      const v = ownAttr(this, 'hidden');
       return v !== null && (/^until-found$/i.test(v) ? 'until-found' : true);
     },
     set hidden(v) {
-      if (typeof v === 'string' && /^until-found$/i.test(v)) this.setAttribute('hidden', 'until-found');
-      else this.toggleAttribute('hidden', !!v);
+      if (typeof v === 'string' && /^until-found$/i.test(v)) putAttr(this, 'hidden', 'until-found');
+      else flipAttr(this, 'hidden', !!v);
     },
-    get draggable() { return this.getAttribute('draggable') === 'true'; },
-    set draggable(v) { this.setAttribute('draggable', !!v); },
-    get spellcheck() { return this.getAttribute('spellcheck') !== 'false'; },
-    set spellcheck(v) { this.setAttribute('spellcheck', !!v); },
-    get translate() { return this.getAttribute('translate') !== 'no'; },
-    set translate(v) { this.setAttribute('translate', v ? 'yes' : 'no'); },
-    get contentEditable() { return this.getAttribute('contenteditable') ?? 'inherit'; },
-    set contentEditable(v) { this.setAttribute('contenteditable', v); },
+    get draggable() { return ownAttr(this, 'draggable') === 'true'; },
+    set draggable(v) { putAttr(this, 'draggable', !!v); },
+    get spellcheck() { return ownAttr(this, 'spellcheck') !== 'false'; },
+    set spellcheck(v) { putAttr(this, 'spellcheck', !!v); },
+    get translate() { return ownAttr(this, 'translate') !== 'no'; },
+    set translate(v) { putAttr(this, 'translate', v ? 'yes' : 'no'); },
+    get contentEditable() { return ownAttr(this, 'contenteditable') ?? 'inherit'; },
+    set contentEditable(v) { putAttr(this, 'contenteditable', v); },
     get isContentEditable() {
-      const v = this.closest('[contenteditable]')?.getAttribute('contenteditable');
+      const holder = this.closest('[contenteditable]');
+      const v = holder ? ownAttr(holder, 'contenteditable') : undefined;
       return v !== undefined && v !== 'false';
     },
     get innerText() { return this.textContent; },
@@ -1939,7 +1939,7 @@
   // Names of the custom elements that take part in forms.
   const formNames = [];
   const formOwner = (element) => {
-    const id = element.getAttribute('form');
+    const id = ownAttr(element, 'form');
     return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
   };
   // `validity` of an element: `flags()` is what is wrong now.
@@ -1996,7 +1996,7 @@
         const around = this.#element.closest('label');
         return native.nodeList(this.#element, around && !byId.includes(around) ? [around, ...byId] : byId);
       }
-      get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
+      get willValidate() { return ownAttr(this.#inForm(), 'disabled') === null; }
       get validity() {
         this.#inForm();
         return validityOf(this.#element, () => this.#flags);
@@ -2089,12 +2089,12 @@
     for (const host of rare(5).shadowHosts()) {
       const visible = new Set();
       for (const slot of native.shadowRoot(host, true).querySelectorAll('slot')) {
-        if (!slot.closest('[hidden]')) visible.add(slot.getAttribute('name') ?? '');
+        if (!slot.closest('[hidden]')) visible.add(ownAttr(slot, 'name') ?? '');
       }
       for (const child of [...host.childNodes]) {
         if (child instanceof Element) {
-          if (visible.has(child.getAttribute('slot') ?? '')) continue;
-          native.setStyle(child, `${child.getAttribute('style') ?? ''};display:none !important`);
+          if (visible.has(ownAttr(child, 'slot') ?? '')) continue;
+          native.setStyle(child, `${ownAttr(child, 'style') ?? ''};display:none !important`);
         } else if (child instanceof Text && !visible.has('')) {
           child.data = '';
         }
@@ -2128,7 +2128,7 @@
       get previousSibling() { return this.#r[4]; }
       get nextSibling() { return this.#r[5]; }
       get attributeName() { return this.#r[6]; }
-      get attributeNamespace() { return this.#r, null; }
+      get attributeNamespace() { return this.#r[8]; }
       get oldValue() { return this.#r[7]; }
     }
     tag(MutationRecord);
@@ -2446,9 +2446,9 @@
     return definition?.localName === localName ? definition : undefined;
   };
 
-  const attributeChanged = (element, definition, name, old, value) => {
+  const attributeChanged = (element, definition, name, old, value, space) => {
     if (definition.observed.has(name) && definition.attributeChanged) {
-      apply(definition.attributeChanged, element, [name, old, value, null]);
+      apply(definition.attributeChanged, element, [name, old, value, space]);
     }
   };
   const guarded = (f) => {
@@ -2472,15 +2472,18 @@
     }
     upgraded.set(element, definition);
     for (const name of element.getAttributeNames()) {
-      guarded(() => attributeChanged(element, definition, name, null, element.getAttribute(name)));
+      const value = ownAttr(element, name);
+      const attr = value === null ? element.getAttributeNode(name) : null;
+      if (attr === null) guarded(() => attributeChanged(element, definition, name, null, value, null));
+      else guarded(() => attributeChanged(element, definition, attr.localName, null, attr.value, attr.namespaceURI));
     }
   };
   // Called by native code: 0 connected, 1 disconnected, 2 attribute, 3 made as
   // a copy, 4 moved by `moveBefore`, 5 came from another document.
-  const reactions = (element, kind, name, old) => {
+  const reactions = (element, kind, name, old, space) => {
     const definition = definitionOf(element);
     if (definition === undefined) {
-      if (kind === 2 && element.localName === 'canvas') canvasParts?.resized(element);
+      if (kind === 2 && space === null && element.localName === 'canvas') canvasParts?.resized(element);
       return;
     }
     let state = upgraded.get(element);
@@ -2497,8 +2500,8 @@
     }
     if (!state) return;
     if (kind === 2) {
-      attributeChanged(element, state, name, old, element.getAttribute(name));
-      if (name === 'disabled' && state.formAssociated && (old === null) === element.hasAttribute(name)) {
+      attributeChanged(element, state, name, old, native.attributeNS(element, space, name, 0), space);
+      if (space === null && name === 'disabled' && state.formAssociated && (old === null) === (ownAttr(element, name) !== null)) {
         apply(state.formDisabled ?? Object, element, [old === null]);
       }
       return;
@@ -3254,7 +3257,7 @@
     },
     get scrollingElement() { return this.documentElement; },
     get dir() { return this.documentElement?.dir ?? ''; },
-    set dir(v) { this.documentElement?.setAttribute('dir', v); },
+    set dir(v) { if (this.documentElement) putAttr(this.documentElement, 'dir', v); },
     get designMode() { return 'off'; },
     set designMode(v) {},
     get doctype() {
@@ -3401,8 +3404,8 @@
   for (const [name, attribute] of [['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'],
     ['alinkColor', 'alink'], ['bgColor', 'bgcolor']]) {
     accessor(Document.prototype, name,
-      function get() { return this.body?.getAttribute(attribute) ?? ''; },
-      function set(v) { this.body?.setAttribute(attribute, v === null ? '' : v); });
+      function get() { return (this.body && ownAttr(this.body, attribute)) ?? ''; },
+      function set(v) { if (this.body) putAttr(this.body, attribute, v === null ? '' : v); });
   }
   section('FontFace', () => {
     // Fonts of the page load with its style sheets, not from script.
