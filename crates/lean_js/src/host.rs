@@ -620,42 +620,32 @@ pub trait JsHost {
     /// Whether text has to be a trusted type to become script. Asked with
     /// [`has_content_policy`](JsHost::has_content_policy), if there is one, and
     /// after [`meta_changed`](JsHost::meta_changed).
-    fn trusted_types(&mut self) -> TrustedTypes {
-        TrustedTypes::Free
-    }
+    ///
+    /// This and the four below have no default: a host that wraps another and
+    /// forgets them would free the page.
+    fn trusted_types(&mut self) -> TrustedTypes;
 
     /// Whether the `trusted-types` directives allow a policy with this name;
     /// `again` if there is one with it. The host reports violations. Only
     /// asked with a content policy.
-    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
-        let _ = (name, again);
-        true
-    }
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool;
 
     /// Text that is not a trusted type was given to a `sink`, such as
     /// `Element innerHTML`, and no default policy has taken it. The host
     /// reports it for each policy with `require-trusted-types-for`; whether it
     /// is refused has been decided by [`trusted_types`](JsHost::trusted_types).
     /// A sample is the sink, `|`, and the first 40 characters of the text.
-    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
-        let _ = (sink, text);
-    }
+    fn trusted_types_violated(&mut self, sink: &str, text: &str);
 
     /// Like [`trusted_types`](JsHost::trusted_types), for the script a worker
     /// starts with; `url` is that after redirects. With `None`, one made from a
     /// blob or a `data:` URL goes by the page, and others are free. The answer
     /// may be `Reported` for what the policy of the page or the worker reports.
-    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
-        let _ = (worker, url);
-        None
-    }
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes>;
 
     /// Like [`trusted_types_violated`](JsHost::trusted_types_violated), in a
     /// worker, whose policy counts. `text` is the start of it.
-    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
-        let _ = worker;
-        self.trusted_types_violated(sink, text);
-    }
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str);
 
     /// Tells the nonce of an element that is about to be named in a
     /// [`ResourceRequest`](crate::ResourceRequest). With a content policy, the
@@ -1495,6 +1485,18 @@ pub enum HostArg {
 pub struct ConsoleHost;
 
 impl JsHost for ConsoleHost {
+    // No policy.
+    fn trusted_types(&mut self) -> TrustedTypes {
+        TrustedTypes::Free
+    }
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        true
+    }
+    fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+        None
+    }
+    fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
     fn log(&mut self, level: LogLevel, message: &str) {
         eprintln!("[{level:?}] {message}");
     }

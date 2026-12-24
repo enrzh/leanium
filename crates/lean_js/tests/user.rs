@@ -1,6 +1,7 @@
 //! What the user does and what only the user may ask for: states of elements,
 //! validity, the full screen, `inert`.
 
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,6 +22,7 @@ struct Seen {
 struct Host(Rc<RefCell<Seen>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn user_state(&mut self, node: NodeId) -> UserState {
         let seen = self.0.borrow();
         let state = seen.states.iter().find(|(n, _)| *n == node);

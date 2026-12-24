@@ -1,4 +1,5 @@
 //! Shadow trees, slots, retargeted events and custom elements.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -344,6 +345,7 @@ fn scripts_and_sheets_in_shadow_trees() {
 #[derive(Clone, Default)]
 struct Styler(Rc<RefCell<Vec<Vec<(u32, String)>>>>);
 impl JsHost for Styler {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         panic!("{message}");
     }

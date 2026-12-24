@@ -1,6 +1,7 @@
 //! Interfaces that pages have asked for since the first versions: tasks with
 //! priorities, navigation, trusted types, caches, view transitions, and what
 //! follows from what the user does.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -69,6 +70,7 @@ struct Heard {
 struct History(Rc<RefCell<Heard>>);
 
 impl JsHost for History {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         println!("{message}");
     }

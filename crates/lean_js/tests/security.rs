@@ -1,5 +1,6 @@
 //! What the runtime does for the security of a page: content security policy,
 //! request options, cookies, muted errors, navigation and the clock.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -40,6 +41,7 @@ struct World {
 struct Host(Rc<RefCell<World>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.0.borrow_mut().log.push(message.to_owned());
     }
@@ -961,6 +963,7 @@ fn replaced_methods_do_not_change_what_is_refused() {
 struct Painter;
 
 impl JsHost for Painter {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn uncaught(&mut self, _: &JsError) {}
     fn draws_canvas(&mut self) -> bool {
@@ -1105,6 +1108,7 @@ fn replaced_functions_see_nothing_from_inside() {
 fn a_frame_that_is_gone_compiles_nothing() {
     struct NoEval;
     impl JsHost for NoEval {
+        no_trusted_types!();
         fn log(&mut self, _: LogLevel, _: &str) {}
         fn has_content_policy(&mut self) -> bool { true }
         fn allows(&mut self, c: &ContentCheck) -> bool { !matches!(c.kind, ContentKind::Eval | ContentKind::Wasm) }

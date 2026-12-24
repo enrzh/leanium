@@ -598,6 +598,18 @@ pub(crate) fn set_waker(shared: &Shared) {
 struct Nobody;
 
 impl JsHost for Nobody {
+    // Nothing runs any more.
+    fn trusted_types(&mut self) -> crate::TrustedTypes {
+        crate::TrustedTypes::Required
+    }
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        false
+    }
+    fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<crate::TrustedTypes> {
+        Some(crate::TrustedTypes::Required)
+    }
+    fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
     fn log(&mut self, _: LogLevel, _: &str) {}
 }
 

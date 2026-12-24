@@ -1031,6 +1031,17 @@ impl JsHost for WorkerHost {
     fn trusted_types(&mut self) -> TrustedTypes {
         self.trusted
     }
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        // The page knows only `require-trusted-types-for` of its workers.
+        true
+    }
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+        // A worker has none of its own yet; they would be no freer.
+        Some(self.trusted)
+    }
+    fn worker_types_violated(&mut self, _: u32, sink: &str, text: &str) {
+        self.trusted_types_violated(sink, text);
+    }
     fn trusted_types_violated(&mut self, sink: &str, text: &str) {
         if self.inside.page.len() < 10_000 {
             let start = text.chars().take(100).collect();

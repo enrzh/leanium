@@ -1,5 +1,6 @@
 //! Web Animations with a host that keeps what it is told, moves animations by
 //! their clock, and has one of a style sheet; and values of `element.style`.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -41,6 +42,7 @@ impl Stage {
 }
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.0.borrow_mut().told.push(message.to_owned());
     }

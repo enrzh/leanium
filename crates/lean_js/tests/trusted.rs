@@ -1,6 +1,7 @@
 //! `require-trusted-types-for 'script'`: text becomes script only as a trusted
 //! type, or by the default policy of the page.
 
+#[macro_use]
 mod common;
 
 use std::cell::RefCell;
@@ -14,6 +15,7 @@ use lean_js::{
 struct Host(Rc<RefCell<Vec<String>>>, TrustedTypes);
 
 impl JsHost for Host {
+    no_worker_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn has_content_policy(&mut self) -> bool {
         true
@@ -322,6 +324,11 @@ fn replaced_functions_do_not_open_a_sink() {
 fn a_later_policy_finds_its_sinks() {
     struct Late(Rc<RefCell<bool>>);
     impl JsHost for Late {
+        no_worker_types!();
+        fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+            true
+        }
+        fn trusted_types_violated(&mut self, _: &str, _: &str) {}
         fn log(&mut self, _: LogLevel, _: &str) {}
         fn has_content_policy(&mut self) -> bool {
             *self.0.borrow()
@@ -603,6 +610,7 @@ mod ways {
 
     struct Host(Rc<RefCell<Vec<String>>>, TrustedTypes);
     impl JsHost for Host {
+        no_worker_types!();
         fn log(&mut self, _: LogLevel, _: &str) {}
         fn has_content_policy(&mut self) -> bool { true }
         fn allows(&mut self, _: &ContentCheck) -> bool { true }
@@ -760,6 +768,7 @@ mod ways {
     fn dead_realm_and_unsafe_eval() {
         struct NoEval;
         impl JsHost for NoEval {
+            no_trusted_types!();
             fn log(&mut self, _: LogLevel, _: &str) {}
             fn has_content_policy(&mut self) -> bool { true }
             fn allows(&mut self, c: &ContentCheck) -> bool { c.kind != lean_js::ContentKind::Eval }
