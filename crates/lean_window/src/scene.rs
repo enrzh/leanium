@@ -37,6 +37,8 @@ pub struct Band {
     pub assets: RasterAssets,
     /// Device pixels per CSS pixel.
     pub scale: f32,
+    /// The job of its page, for threads that paint it.
+    pub page: u64,
 }
 
 /// The size of everything in a scene. Tiles only carry over between scenes
@@ -236,7 +238,7 @@ impl Scene {
         };
         let fresh = |old: &Band| {
             let assets = RasterAssets::like(&old.assets, &old.list, fonts, images);
-            Arc::new(Band { list: old.list.clone(), assets, scale: old.scale })
+            Arc::new(Band { list: old.list.clone(), assets, scale: old.scale, page: old.page })
         };
         let mut any = false;
         let mut c = self.lock();
@@ -438,7 +440,7 @@ mod tests {
         for x in x {
             list.fill_rect(Rect::new(*x, 0.0, 10.0, 10.0), Color::BLACK);
         }
-        Band { list: Arc::new(list), assets: RasterAssets::default(), scale: 2.0 }
+        Band { list: Arc::new(list), assets: RasterAssets::default(), scale: 2.0, page: 0 }
     }
 
     fn stamps(s: &Scene, row: u32) -> Vec<Option<u64>> {

@@ -221,7 +221,7 @@ fn decode(pool: &Arc<Pool>) {
     let mut s = pool.lock();
     while !s.quit {
         let next = s.drafts.iter().find(|d| !d.0.pack).or(s.drafts.first());
-        let Some(image) = next.and_then(|d| d.1.first()).cloned() else {
+        let Some((page, image)) = next.and_then(|d| Some((d.0.band.page, d.1.first()?.clone()))) else {
             let (state, wait) = pool.decode.wait_timeout(s, PATIENCE).unwrap_or_else(|e| e.into_inner());
             s = state;
             if wait.timed_out() && s.drafts.is_empty() {
@@ -230,7 +230,9 @@ fn decode(pool: &Arc<Pool>) {
             continue;
         };
         drop(s);
+        let doing = lean_sys::Job::begin(page);
         pool.images.decode(&image);
+        drop(doing);
         s = pool.lock();
         s.drafts.iter_mut().for_each(|d| d.1.retain(|i| *i != image));
         let (done, waiting) = std::mem::take(&mut s.drafts).into_iter().partition(|d| d.1.is_empty());
@@ -266,6 +268,8 @@ fn work(pool: &Arc<Pool>) {
         s.busy.push(job.key);
         drop(s);
         let band = &job.band;
+        // Until the tile is delivered.
+        let _doing = lean_sys::Job::begin(band.page);
         let (list, assets, below) = (&band.list, &band.assets, job.background);
         let painted = if draft {
             rasterizer.render_draft(list, assets, band.scale, below, job.region)
@@ -316,5 +320,25 @@ fn work(pool: &Arc<Pool>) {
     if last {
         pool.images.trim(0);
         lean_sys::release_free_memory();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_paint::{DisplayList, RasterAssets};
+
+    /// A tile is painted in the name of its page, for the record of a crash.
+    #[test]
+    fn tiles_are_painted_for_their_page() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let raster = Raster::new(1, 0, Arc::new(move || drop(tell.send(lean_sys::current_job()))));
+        for page in [71, 72] {
+            let band = Arc::new(Band { list: Arc::new(DisplayList::new()), assets: RasterAssets::default(), scale: 1.0, page });
+            let region = DeviceRect { x: 0, y: 0, width: 8, height: 8 };
+            raster.want(vec![Job { key: TileKey::layer(page), band, region, background: Color::WHITE, pack: false }], &HashSet::new());
+            assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(page));
+            assert_eq!(raster.take().len(), 1);
+        }
     }
 }

@@ -415,10 +415,8 @@ fn no_page_makes_the_list_unreadable() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Threads of workers, frames and pictures have no job, so a crash there is
-/// told without a culprit. A signal from outside is just like that.
+/// A signal from outside is told without a culprit.
 #[test]
-#[ignore = "review39: threads of frames and workers have no `Job`, and `busy` stands in for the culprit"]
 fn without_a_culprit_no_page_at_work_is_blamed() {
     let dir = Dir::new("blame");
     dir.page("a", "a");
@@ -430,7 +428,34 @@ fn without_a_culprit_no_page_at_work_is_blamed() {
     );
     let out = dir.read("out");
     println!("{out}");
-    assert!(!out.contains("guilty b.html"), "nobody knows that: {out}");
+    assert!(!out.contains("guilty"), "nobody knows that: {out}");
+    assert_eq!(out.trim(), "*asks a.html, asks b.html", "nothing loads by itself");
+}
+
+/// Ends the process inside V8, which cannot make an array that long.
+const ABORT: &str = "let b = new Array(3e7).fill(1), a = b.concat(b, b); a.splice(1, 0, 1)";
+
+/// Script ends the process on a thread of the page, a frame or a worker, in a
+/// tab in the background: that tab is blamed, and the one in front goes on.
+#[test]
+fn every_thread_of_a_page_has_its_name() {
+    let later = format!("<script>setTimeout(() => {{ {ABORT} }}, 1000)</script>");
+    let origin = serve(vec![
+        ("/a", "a".into()),
+        ("/page", later.clone()),
+        ("/frame", format!("<iframe sandbox=allow-scripts srcdoc='{later}'></iframe>")),
+        ("/inner", format!("<iframe sandbox=allow-scripts srcdoc=\"<iframe sandbox=allow-scripts srcdoc='{later}'></iframe>\"></iframe>")),
+        ("/worker", format!("<script>const code = 'setTimeout(() => {{ {ABORT} }}, 1000)'; new Worker(URL.createObjectURL(new Blob([code])))</script>")),
+    ]);
+    for page in ["page", "frame", "inner", "worker"] {
+        let dir = Dir::new(page);
+        dir.twice(
+            &format!("open {origin}/a\nwait-loaded\nwait 700\nbackground-tab {origin}/{page}\nwait 20000"),
+            "wait 500\ntabs DIR/out",
+            false,
+        );
+        assert_eq!(dir.read("out").trim(), format!("*active {origin}/a, guilty {origin}/{page}"));
+    }
 }
 
 /// Not a test: two threads that crash at once. Standard error is the pipe.

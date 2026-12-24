@@ -26,7 +26,7 @@ mod frozen;
 mod pages;
 mod pressure;
 mod watch;
-pub use crash::{close_inherited, keep_crashes_quiet, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
+pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};

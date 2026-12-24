@@ -200,12 +200,12 @@ impl Streams {
         bytes.fetch_add(size, Ordering::Relaxed);
         number.fetch_add(1, Ordering::Relaxed);
         let (common, kept, left) = (self.common.clone(), self.kept.clone(), Left::new());
-        std::thread::spawn(move || {
+        std::thread::spawn(lean_sys::same_job(move || {
             let _left = left;
             common.fetch(order);
             kept.0.fetch_sub(size, Ordering::Relaxed);
             kept.1.fetch_sub(1, Ordering::Relaxed);
-        });
+        }));
         Ok(())
     }
 
@@ -230,7 +230,7 @@ impl Streams {
             queue.workers += 1;
             let (common, since, retired) = (self.common.clone(), Arc::default(), Arc::default());
             let theirs = (Arc::clone(&since), Arc::clone(&retired));
-            let thread = std::thread::spawn(move || common.work(&theirs.0, &theirs.1));
+            let thread = std::thread::spawn(lean_sys::same_job(move || common.work(&theirs.0, &theirs.1)));
             self.threads.push(Worker { thread, since, retired });
         }
     }

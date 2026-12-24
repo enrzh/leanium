@@ -479,7 +479,7 @@ impl Frames {
     fn spawn(&mut self, index: usize, live: impl FnOnce() + Send + 'static) {
         let f = &mut self.list[index];
         let thread = std::thread::Builder::new().name("frame".into()).stack_size(8 << 20);
-        match thread.spawn(live) {
+        match thread.spawn(lean_sys::same_job(live)) {
             Ok(thread) => {
                 // The one before has nothing to do any more.
                 let _ = f.thread.replace(thread).map(JoinHandle::join);

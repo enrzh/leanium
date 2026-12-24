@@ -74,7 +74,7 @@ const KEY: &str = "000102030405060708090a0b0c0d0e0f";
 /// The record of a crash of the page 5.
 fn record() -> Vec<u8> {
     let mut out: Vec<u8> = (0..16).collect();
-    for n in [6u64, 5, 5, 0, 0, 0, 0, 0, 0, 0] {
+    for n in [6u64, 5] {
         out.extend(n.to_le_bytes());
     }
     out
@@ -96,7 +96,7 @@ fn the_watcher_starts_the_window_after_a_crash_only() {
     let dir = Dir::new("watch");
     let window = dir.program("window", &format!("echo \"$@\" > {0}/args; cat > {0}/list; mv {0}/list {0}/whole", dir.0.display()));
     let list = saved().to_bytes();
-    for end in [vec![], b"rubbish".to_vec(), vec![255; 300], record()[..90].to_vec()] {
+    for end in [vec![], b"rubbish".to_vec(), vec![255; 300], record()[..30].to_vec()] {
         let mut w = watcher(&window);
         let mut pipe = w.stdin.take().unwrap();
         pipe.write_all(&[&list[..], &end].concat()).unwrap();
@@ -182,7 +182,7 @@ fn a_window_comes_back_twice() {
             "*active a.html, guilty b.html",
             "hidden a.html, *guilty b.html",
             "hidden a.html, *active b.html",
-            "discarded a.html, *guilty b.html",
+            "asks a.html, *guilty b.html",
         ]
     );
 }
@@ -191,7 +191,7 @@ fn a_window_comes_back_twice() {
 fn nothing_is_left_of_a_window_that_ends() {
     let dir = Dir::new("end");
     let script = dir.at("script");
-    for (text, kill) in [("wait 400", false), ("wait 30000", true)] {
+    for (text, kill) in [("wait 1500", false), ("wait 30000", true)] {
         std::fs::write(&script, format!("open data:text/html,x\nwait-loaded\n{text}")).unwrap();
         let mut w = Command::new(WINDOW)
             .args(["--offscreen", "--recover", dir.at("never").to_str().unwrap(), "--script", script.to_str().unwrap()])

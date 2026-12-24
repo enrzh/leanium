@@ -145,30 +145,23 @@ impl Saved {
         whole.then(|| Saved::parse(&bytes[4..])).flatten().unwrap_or_default()
     }
 
-    /// What is left after a crash at `now`. The second time within a
-    /// minute even the tab in front stays asleep, and after the third there is
-    /// nothing any more.
+    /// What is left after a crash at `now`. The second time within a minute, or
+    /// if no page is known to have done it, no tab loads before the user asks
+    /// for it, and after the third there is nothing any more.
     fn after(mut self, crash: &Crash, now: u64) -> Option<Saved> {
         self.crashes.retain(|&c| c <= now && now - c < MINUTE);
         self.crashes.push(now);
         if self.crashes.len() >= ENOUGH {
             return None;
         }
-        let has = |t: &SavedTab, name: u64| name != 0 && t.pages.contains(&name);
-        let guilty = |t: &SavedTab| match crash.culprit {
-            Some(c) => has(t, c),
-            None => crash.busy.iter().any(|&b| has(t, b)),
-        };
-        let found = self.tabs.iter().any(guilty);
-        let active = self.active;
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            // If nobody is known, it was probably what the user looked at.
-            if guilty(t) || !found && i == active {
+        let guilty = |t: &SavedTab| crash.culprit.is_some_and(|c| t.pages.contains(&c));
+        // If nobody is known, it may be any of them: nobody is blamed, and
+        // nobody gets to do it again by itself.
+        let all = !self.tabs.iter().any(guilty) || self.crashes.len() + 1 >= ENOUGH;
+        for t in &mut self.tabs {
+            if guilty(t) {
                 t.wake = Wake::Guilty;
-            }
-        }
-        if self.crashes.len() + 1 >= ENOUGH {
-            if let Some(t) = self.tabs.get_mut(active) {
+            } else if all {
                 t.wake = t.wake.max(Wake::Asked);
             }
         }
@@ -323,10 +316,8 @@ mod tests {
         Saved { tabs: vec![tab("http://a.test/", 5), tab("http://b.test/", 6), tab("about:newtab", 7)], active: 1, crashes: vec![100] }
     }
 
-    fn crash(culprit: Option<u64>, busy: &[u64]) -> Crash {
-        let mut all = [0; 8];
-        all[..busy.len()].copy_from_slice(busy);
-        Crash { signal: 6, culprit, busy: all }
+    fn crash(culprit: Option<u64>) -> Crash {
+        Crash { signal: 6, culprit }
     }
 
     #[test]
@@ -369,17 +360,21 @@ mod tests {
         let wake = |s: Option<Saved>| s.unwrap().tabs.iter().map(|t| t.wake).collect::<Vec<_>>();
         let first = Saved { crashes: vec![], ..saved() };
         use Wake::*;
-        assert_eq!(wake(first.clone().after(&crash(Some(5), &[5, 6]), 130)), [Guilty, Shown, Shown]);
-        assert_eq!(wake(first.clone().after(&crash(None, &[5, 7]), 130)), [Guilty, Shown, Guilty]);
-        assert_eq!(wake(first.clone().after(&crash(None, &[]), 130)), [Shown, Guilty, Shown]);
-        assert_eq!(wake(first.after(&crash(Some(99), &[5]), 130)), [Shown, Guilty, Shown]);
+        assert_eq!(wake(first.clone().after(&crash(Some(5)), 130)), [Guilty, Shown, Shown]);
+        // Nobody is known: a thread without a page, or a page that is gone.
+        assert_eq!(wake(first.clone().after(&crash(None), 130)), [Asked, Asked, Asked]);
+        assert_eq!(wake(first.clone().after(&crash(Some(99)), 130)), [Asked, Asked, Asked]);
+        // One that was guilty before stays so.
+        let mut again = first;
+        again.tabs[2].wake = Guilty;
+        assert_eq!(wake(again.after(&crash(None), 130)), [Asked, Asked, Guilty]);
         // The second within a minute, and the third.
-        let second = saved().after(&crash(Some(5), &[]), 130).unwrap();
-        assert_eq!(wake(Some(second.clone())), [Guilty, Asked, Shown]);
-        assert_eq!(second.clone().after(&crash(None, &[]), 140), None);
-        let later = second.after(&crash(None, &[]), 189).unwrap();
+        let second = saved().after(&crash(Some(5)), 130).unwrap();
+        assert_eq!(wake(Some(second.clone())), [Guilty, Asked, Asked]);
+        assert_eq!(second.clone().after(&crash(None), 140), None);
+        let later = second.after(&crash(None), 189).unwrap();
         assert_eq!(later.crashes, [130, 189]);
-        assert_eq!(wake(saved().after(&crash(Some(5), &[]), 500)), [Guilty, Shown, Shown]);
+        assert_eq!(wake(saved().after(&crash(Some(5)), 500)), [Guilty, Shown, Shown]);
     }
 
     #[test]
