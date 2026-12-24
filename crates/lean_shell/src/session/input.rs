@@ -73,7 +73,9 @@ pub struct Overlay {
     pub fixed: bool,
     /// The caret in the focused text field.
     pub caret: Option<Rect>,
-    /// Its colour as red, green, blue: that of the text.
+    /// Its colour as red, green, blue, alpha.
+    pub caret_ink: [u8; 4],
+    /// The colour of the text there.
     pub ink: [u8; 3],
     /// Selected text.
     pub selection: Vec<Rect>,
@@ -1526,6 +1528,8 @@ impl PageSession<'_> {
             let v = self.view.borrow();
             let style = v.styles.as_ref().and_then(|s| s.get(focus));
             out.ink = style.map_or([0; 3], |s| [s.text.color.r, s.text.color.g, s.text.color.b]);
+            let own = style.and_then(|s| Some(s.text.fine.as_deref()?.caret_color?.resolve(s.text.color)));
+            out.caret_ink = own.map_or([out.ink[0], out.ink[1], out.ink[2], 255], |c| [c.r, c.g, c.b, c.a]);
             style.is_some_and(|s| s.rare.appearance != Appearance::None)
         };
         if self.input.ring || (self.input.edit.is_some() && native) {
@@ -1582,9 +1586,10 @@ impl PageSession<'_> {
         // The lines as painted: baseline, and the left end of every glyph.
         let list = v.layout.as_ref()?.display_list(v.fonts.as_ref()?, rect);
         let mut rows: Vec<(f32, Vec<f32>, f32)> = Vec::new();
-        // The list may have more than the area it was made for.
+        // The list may have more than the area it was made for, and outlines of
+        // letters as well as the letters.
         let within = |r: &&lean_paint::TextRun| {
-            r.origin.x >= 0.0 && r.origin.x < rect.width && r.origin.y >= 0.0 && r.origin.y < rect.height + size
+            r.stroke == 0.0 && r.origin.x >= 0.0 && r.origin.x < rect.width && r.origin.y >= 0.0 && r.origin.y < rect.height + size
         };
         for run in list.text_runs().iter().filter(within) {
             let (x, y) = (rect.x + run.origin.x, rect.y + run.origin.y);

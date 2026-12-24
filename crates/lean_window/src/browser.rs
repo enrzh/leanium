@@ -3049,8 +3049,9 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut 
     if let Some(c) = &o.caret {
         let mut r = px(c);
         r.w = (scale.round() as i32).max(1);
-        let [red, green, blue] = o.ink;
-        rect(r, u32::from_be_bytes([255, red, green, blue]));
+        let [red, green, blue, alpha] = o.caret_ink;
+        let mul = |v: u8| ((u16::from(v) * u16::from(alpha) + 127) / 255) as u8;
+        rect(r, u32::from_be_bytes([alpha, mul(red), mul(green), mul(blue)]));
     }
     let [red, green, blue] = o.ink;
     for r in &o.composed {
