@@ -1616,6 +1616,19 @@ fn updates_tell_generated_content_of_children_apart() {
     assert_eq!(l.difference(), None);
 }
 
+/// What is only measured and then left out has no place, first or later.
+#[test]
+fn updates_leave_out_the_same() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><style>div{writing-mode:vertical-rl;display:inline-block}</style>\
+         <ul style='position:absolute;line-clamp:2'>super\u{ad}cali\u{ad}fragi\u{ad}listic words\
+         <div>some <div>text",
+    );
+    l.size = Size::new(203.0, 600.0);
+    l.change(|_| Vec::new());
+    assert_eq!(l.difference(), None);
+}
+
 /// Text in the middle of a legend changes its width.
 #[test]
 fn updates_make_legends_wider() {

@@ -7,8 +7,8 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BaselineSource, BorderStyle, BoxDecorationBreak, Clear, Color, ComputedStyle, Direction,
-    Hyphens, LengthOrAuto, LineBreak, OverflowWrap, Position, TextAlign, TextAlignLast,
+    BaselineSource, BorderStyle, BoxDecorationBreak, Clear, Color, ComputedStyle, Continue,
+    Direction, Hyphens, LengthOrAuto, LineBreak, OverflowWrap, Position, TextAlign, TextAlignLast,
     TextBoxTrim, TextJustify, TextOverflow, TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign,
     WhiteSpace, WordBreak,
 };
@@ -119,7 +119,7 @@ const ENDS: u32 = 1;
 struct Entry {
     part: Part,
     level: u8,
-    ellipsis: bool,
+    ellipsis: Dots,
     hyphen: bool,
     /// Box: first line of the box.
     fresh: bool,
@@ -1654,6 +1654,10 @@ impl Engine<'_> {
                 .unwrap_or_else(|| "".into()),
         );
         cx.dots.take_if(|d| &**d == "\u{2026}");
+        if self.st(root).extra().continue_ == Continue::Legacy {
+            // As in other browsers, `-webkit-line-clamp` cuts between letters.
+            return end;
+        }
         let room = room - self.dots(cx);
         let fits = |b: u32| {
             let i = s.extras.partition_point(|x| x.off < start);
@@ -1738,30 +1742,29 @@ impl Engine<'_> {
             h: font.ascent + font.descent,
             kind: FragKind::Box,
             rtl: false,
-            ellipsis: false,
+            ellipsis: Dots::No,
             hyphen: false,
         });
     }
 
     /// A box and everything inside is nowhere, as if it was new.
     pub fn unplace(&mut self, id: u32) {
-        let b = *self.t.b(id);
-        if (b.x, b.y, b.w, b.h) == (0.0, 0.0, 0.0, 0.0) {
-            return;
-        }
+        // What is inside may have been measured without having a place.
         let mut stack = vec![id];
         while let Some(at) = stack.pop() {
-            self.memory.forget(at);
-            if self.t.b(at).kind != Kind::Text {
+            let b = *self.t.b(at);
+            if b.kind != Kind::Text {
                 stack.extend(self.t.children(at));
             }
-            let b = self.t.m(at);
-            (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
             if b.has(INLINE_KIDS) {
-                let aux = b.aux as usize;
-                if let Some(i) = self.t.ifcs.get_mut(aux) {
+                if let Some(i) = self.t.ifcs.get_mut(b.aux as usize) {
                     (i.line_start, i.line_end) = (0, 0);
                 }
+            }
+            if (b.x, b.y, b.w, b.h) != (0.0, 0.0, 0.0, 0.0) {
+                self.memory.forget(at);
+                let b = self.t.m(at);
+                (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
             }
         }
     }
@@ -2227,7 +2230,8 @@ impl Engine<'_> {
             }
             let rtl = |id: u32| self.st(id).text.direction == Direction::Rtl;
             reorder(&mut s.entries, rtl);
-        } else if (cx.ellipsis && pen > room + 0.5) || matches!(how, End::Clamped(_)) {
+        }
+        if (cx.ellipsis && pen > room + 0.5) || matches!(how, End::Clamped(_)) {
             self.cut(cx, s, base, room, &mut pen);
         }
         let slack = (room - (pen - hangs)).max(0.0);
@@ -2304,7 +2308,7 @@ impl Engine<'_> {
                         h: e.h,
                         kind: FragKind::Atom,
                         rtl: false,
-                        ellipsis: false,
+                        ellipsis: Dots::No,
                         hyphen: false,
                     });
                 }
@@ -2401,7 +2405,7 @@ impl Engine<'_> {
                 h,
                 kind: FragKind::Box,
                 rtl: false,
-                ellipsis: false,
+                ellipsis: Dots::No,
                 hyphen: false,
             });
         }
@@ -2451,52 +2455,114 @@ impl Engine<'_> {
         }
     }
 
-    /// Cuts a line that is too wide and marks the text before the cut.
+    /// Cuts a line where what stands for the rest needs room, and marks the text
+    /// before it. The entries are where they are seen; from right to left the
+    /// left end is cut.
     fn cut(&mut self, cx: &Lines, s: &mut Scratch, base: u32, room: f32, pen: &mut f32) {
+        if cx.dots.as_deref() == Some("") {
+            return;
+        }
         let dots = self.dots(cx);
         let limit = (room - dots).max(0.0);
-        let mut last_text = None;
-        for i in 0..s.entries.len() {
+        let (all, left) = (*pen, s.rtl);
+        // Where an entry begins and ends, from the start of the line.
+        let span = |e: &Entry| match left {
+            true => (all - e.x - e.w, all - e.x),
+            false => (e.x, e.x + e.w),
+        };
+        let shows = |e: &Entry| matches!(e.part, Part::Text | Part::Atom);
+        let mut order: Vec<usize> = (0..s.entries.len())
+            .filter(|i| shows(&s.entries[*i]))
+            .collect();
+        if s.bidi {
+            order.sort_by(|a, b| {
+                let [a, b] = [a, b].map(|i| span(&s.entries[*i]).0);
+                a.total_cmp(&b)
+            });
+        }
+        let mut last = None;
+        let mut end = 0.0;
+        let mut rest = order.len();
+        for (at, &i) in order.iter().enumerate() {
             let e = s.entries[i];
-            if !matches!(e.part, Part::Text | Part::Atom) {
+            let (from, to) = span(&e);
+            if to <= limit + 0.05 {
+                (last, end) = (Some(i), to);
                 continue;
             }
-            if e.x + e.w <= limit + 0.05 {
-                if e.part == Part::Text {
-                    last_text = Some(i);
-                }
-                continue;
-            }
-            if e.part == Part::Text && e.x < limit {
+            rest = at;
+            if e.part == Part::Text && from < limit {
+                // The part that is read first is not always the one that stays.
+                let first = (e.level % 2 == 1) == left;
                 let fits = |b: &u32| {
-                    self.t.text.is_char_boundary((base + b) as usize)
-                        && s.width(e.a, *b) <= limit - e.x
+                    let w = if first {
+                        s.width(e.a, *b)
+                    } else {
+                        s.width(*b, e.b)
+                    };
+                    self.t.text.is_char_boundary((base + b) as usize) && w <= limit - from
                 };
-                let b = (e.a + 1..=e.b).rev().find(fits);
-                if let Some(b) = b {
-                    s.entries[i].b = b;
-                    s.entries[i].w = s.width(e.a, b);
-                    last_text = Some(i);
-                    self.skip(&mut s.entries[i + 1..]);
-                    break;
+                let part = match first {
+                    true => (e.a + 1..=e.b).rev().find(fits).map(|b| (e.a, b)),
+                    false => (e.a..e.b).find(fits).map(|a| (a, e.b)),
+                };
+                if let Some((a, b)) = part {
+                    let w = s.width(a, b);
+                    let e = &mut s.entries[i];
+                    (e.a, e.b, e.w) = (a, b, w);
+                    if left {
+                        e.x = all - from - w;
+                    }
+                    (last, end) = (Some(i), from + w);
+                    rest += 1;
                 }
             }
-            self.skip(&mut s.entries[i..]);
             break;
         }
-        if let Some(i) = last_text {
-            let e = &mut s.entries[i];
-            e.ellipsis = true;
-            match &cx.dots {
-                Some(d) => drop(self.t.dots.insert(e.id, d.clone())),
-                None if self.t.dots.is_empty() => {}
-                None => drop(self.t.dots.remove(&e.id)),
-            }
-            *pen = e.x + e.w + dots;
+        for i in &order[rest..] {
+            self.skip(&mut s.entries[*i..*i + 1]);
         }
+        let mark = if left { Dots::Left } else { Dots::Right };
+        let id = match last.filter(|i| s.entries[*i].part == Part::Text) {
+            Some(i) => {
+                s.entries[i].ellipsis = mark;
+                Some(s.entries[i].id)
+            }
+            None => {
+                // After a box, or alone: with the looks of the nearest text.
+                let texts = |i: &&usize| s.entries[**i].part == Part::Text;
+                let near = order[..rest].iter().rev().find(texts);
+                let any = s.items.iter().find(|k| k.is == Is::Text).map(|k| k.id);
+                let id = near.map(|i| s.entries[*i].id).or(any);
+                if let Some(id) = id {
+                    s.entries.push(Entry {
+                        part: Part::Text,
+                        ellipsis: mark,
+                        id,
+                        x: if left { all - end } else { end },
+                        ..Entry::NEW
+                    });
+                }
+                id
+            }
+        };
+        let Some(id) = id else {
+            return;
+        };
+        match &cx.dots {
+            Some(d) => drop(self.t.dots.insert(id, d.clone())),
+            None if self.t.dots.is_empty() => {}
+            None => drop(self.t.dots.remove(&id)),
+        }
+        *pen = end + dots;
         for e in &mut s.entries {
+            if left {
+                e.x -= all - *pen;
+            }
             if e.part == Part::Box {
-                e.w = e.w.min((*pen - e.x).max(0.0));
+                let to = (e.x + e.w).min(*pen);
+                e.x = if left { e.x.max(0.0) } else { e.x };
+                e.w = (to - e.x).max(0.0);
             }
         }
     }
@@ -2568,7 +2634,7 @@ impl Entry {
     const NEW: Entry = Entry {
         part: Part::Space,
         level: 0,
-        ellipsis: false,
+        ellipsis: Dots::No,
         hyphen: false,
         fresh: false,
         group: 0,

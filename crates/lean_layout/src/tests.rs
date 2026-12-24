@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use lean_dom::{Document, NodeId};
 use lean_paint::{Command, FontContext};
 
-use crate::boxes::FragKind;
+use crate::boxes::{Dots, FragKind};
 use crate::*;
 
 thread_local! {
@@ -574,14 +574,105 @@ fn bidi_order() {
 fn ellipsis_and_clamp() {
     // A line that would have gone on is as wide as the others.
     let p = page("<div style='width:100px;line-clamp:1;text-align:justify'>a b cccccccccccccccccccccccccc</div>");
-    let f = p.out.tree.frags.iter().rev().find(|f| f.ellipsis).unwrap();
+    let f = p
+        .out
+        .tree
+        .frags
+        .iter()
+        .rev()
+        .find(|f| f.ellipsis != Dots::No)
+        .unwrap();
     assert!(f.x + f.w > 60.0, "{f:?}");
     let p = page("<div style='width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>a long line of text</div>");
     let f = p.out.tree.frags[0];
-    assert!(f.ellipsis && f.w < 60.0);
+    assert!(f.ellipsis == Dots::Right && f.w < 60.0);
     let p = page("<div id=a style='width:60px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>one two three four five six seven</div>");
     p.at("a", [0.0, 0.0, 60.0, 40.0]);
     assert_eq!(p.lines().len(), 2);
+}
+
+/// Where the text of the last line ends for each kind of line limit: the old
+/// one cuts between letters as other browsers do, the new one at the last
+/// opportunity (CSS Overflow 4 section 5.2 and its tests).
+#[test]
+fn the_last_line_makes_room() {
+    let old =
+        "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden";
+    // The last line, the side of the ellipsis, and whether it is inside.
+    let last = |style: &str, inside: &str| {
+        let p = page(&format!(
+            "<div id=a style='width:300px;font:16px Helvetica;{style}'>{inside}</div>"
+        ));
+        let f = *p
+            .out
+            .tree
+            .frags
+            .iter()
+            .rev()
+            .find(|f| f.kind == FragKind::Text)
+            .unwrap();
+        assert!(f.x >= 0.0 && f.x + f.w <= 300.5, "{style}: {f:?}");
+        (p.lines().last().unwrap().trim_end().to_owned(), f)
+    };
+    let words = "The quick brown fox jumps over the lazy dog and the five wizards box and packed all my jugs with liquor";
+    let part = |line: &str| {
+        let after = words.split(line).nth(1).unwrap();
+        after.starts_with(|c: char| c.is_alphabetic())
+    };
+    for more in [
+        "",
+        ";text-overflow:clip",
+        ";text-align:center",
+        ";text-align:justify",
+    ] {
+        let (line, f) = last(&format!("{old}{more}"), words);
+        assert!(part(&line) && f.ellipsis == Dots::Right, "{more}: {line}");
+    }
+    let (line, f) = last("line-clamp:2", words);
+    assert!(!part(&line) && f.ellipsis == Dots::Right, "{line}");
+    // Without anything in its place all of the line stays.
+    let (line, _) = last(&format!("{old};block-ellipsis:no-ellipsis"), words);
+    assert!(line.ends_with("packed"), "{line}");
+    // A text of its own takes more room.
+    let (short, _) = last(
+        &format!("{old};block-ellipsis:&quot; and more&quot;"),
+        words,
+    );
+    assert!(
+        line.starts_with(&short) && short.len() + 3 < line.len(),
+        "{short}"
+    );
+    // One long word, on the only line.
+    let word = "Donaudampfschifffahrtsgesellschaftskapit\u{e4}n ist da";
+    let (line, f) = last(&format!("{old};-webkit-line-clamp:1"), word);
+    assert!(
+        word.starts_with(&line) && line.len() < 40 && f.ellipsis == Dots::Right,
+        "{line}"
+    );
+    // From right to left the ellipsis is on the left, whatever the letters.
+    let hebrew = "\u{5d4}\u{5e9}\u{5d5}\u{5e2}\u{5dc} ".repeat(30);
+    for text in [words, &hebrew] {
+        for style in [old, "line-clamp:2"] {
+            let (_, f) = last(&format!("{style};direction:rtl"), text);
+            assert!(
+                f.ellipsis == Dots::Left && f.x > 5.0 && f.x + f.w > 299.0,
+                "{f:?}"
+            );
+        }
+    }
+    let one = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl";
+    let (_, f) = last(one, &hebrew);
+    assert!(
+        f.ellipsis == Dots::Left && f.x > 5.0 && f.x + f.w > 299.0,
+        "{f:?}"
+    );
+    // After a box, not under it.
+    let boxes = "x <i style='display:inline-block;width:200px;height:9px'></i> <i style='display:inline-block;width:90px;height:9px'></i>";
+    let (_, f) = last("line-clamp:1", boxes);
+    assert!(
+        f.ellipsis == Dots::Right && f.b == 0 && f.x > 200.0,
+        "{f:?}"
+    );
 }
 
 /// `line-clamp` counts lines in all blocks of a flow, and what comes later is
@@ -596,12 +687,20 @@ fn blocks_with_some_of_their_lines() {
     let p = clamp("line-clamp:3", some);
     p.at("a", [0.0, 0.0, 800.0, 80.0]);
     assert_eq!(p.lines(), ["one", "two", "three"]);
-    assert!(p.out.tree.frags.iter().filter(|f| f.ellipsis).count() == 1);
+    assert!(
+        p.out
+            .tree
+            .frags
+            .iter()
+            .filter(|f| f.ellipsis != Dots::No)
+            .count()
+            == 1
+    );
     assert_eq!(p.rect("r").height, 0.0);
     // Enough for all.
     let p = clamp("line-clamp:5", some);
     assert_eq!(p.lines().len(), 5);
-    assert!(!p.out.tree.frags.iter().any(|f| f.ellipsis));
+    assert!(!p.out.tree.frags.iter().any(|f| f.ellipsis != Dots::No));
     // As many as fit, with the edges below.
     let p = clamp("max-height:75px;padding-bottom:5px;line-clamp:auto", some);
     assert_eq!(p.lines(), ["one", "two"]);

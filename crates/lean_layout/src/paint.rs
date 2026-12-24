@@ -1550,7 +1550,7 @@ impl<'a> Painter<'a> {
             for d in more.iter().rev().chain(&first) {
                 self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, right);
             }
-            self.after(info, f, end, y, ink);
+            self.after(info, f, (x, end), y, ink);
             if flips {
                 self.list.pop_transform();
             }
@@ -1594,7 +1594,7 @@ impl<'a> Painter<'a> {
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
         let end = self.inked(info, text, f, (x, y), ink, stroke, first);
-        self.after(info, f, end, y, ink);
+        self.after(info, f, (x, end), y, ink);
         if flips {
             self.list.pop_transform();
         }
@@ -1634,7 +1634,7 @@ impl<'a> Painter<'a> {
         self.runs(info, text, f, x, y, ink, only(false));
         self.list.set_text_stroke(width);
         let end = self.runs(info, text, f, x, y, color, only(true));
-        self.after(info, f, end, y, color);
+        self.after(info, f, (x, end), y, color);
         self.list.set_text_stroke(0.0);
         end
     }
@@ -1693,16 +1693,19 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws what stands after some text at the end of its line.
-    fn after(&mut self, info: u32, f: &Frag, end: f32, y: f32, ink: Color) {
+    fn after(&mut self, info: u32, f: &Frag, (start, end): (f32, f32), y: f32, ink: Color) {
         if f.hyphen {
             let text = self.st(f.id).fine().hyphenate_character.clone();
             self.runs(info, text.as_deref().unwrap_or("-"), f, end, y, ink, None);
         }
-        if f.ellipsis {
+        if f.ellipsis != Dots::No {
             let own = self.t.dots.get(&f.id).cloned();
             let dots = own.as_deref().unwrap_or("\u{2026}");
             let dots = self.texts.shape(info, false, dots, self.fonts);
-            let mut x = end;
+            let mut x = match f.ellipsis {
+                Dots::Left => start - dots.iter().map(|r| r.advance).sum::<f32>(),
+                _ => end,
+            };
             for r in dots.iter() {
                 self.list.shaped_run(r, Point::new(x, y), ink, None);
                 x += r.advance;
