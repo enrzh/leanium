@@ -1526,3 +1526,21 @@ fn many_controls_are_judged_in_time() {
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     });
 }
+
+/// Script finds what the user would click on.
+#[test]
+fn elements_from_a_point_are_those_on_top() {
+    let html = "<style>body{margin:0}.b{position:absolute;left:0;top:0;width:100px;height:100px}</style>
+        <div id=a class=b style='z-index:3'></div><div id=b class=b style='z-index:1'></div>
+        <div id=c class=b style='z-index:9;pointer-events:none'></div><div id=d class=b style='z-index:9;visibility:hidden'></div>
+        <div id=e style='position:absolute;left:200px;top:0;width:50px;height:50px;overflow:hidden'><p id=f style='margin:0;height:500px'></p></div><script>
+        const all=(x,y)=>document.elementsFromPoint(x,y).map(e=>e.id||e.tagName).join()</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("document.elementFromPoint(50,50).id"), "a");
+        assert_eq!(p.eval("all(50,50)"), "a,b,HTML");
+        assert_eq!(p.eval("document.elementFromPoint(210,20).id"), "f");
+        // Cut off, so nobody can click there.
+        assert_eq!(p.eval("document.elementFromPoint(210,120).tagName"), "HTML");
+        assert_eq!(p.eval("b.style.zIndex=4;document.elementFromPoint(50,50).id"), "b");
+    });
+}

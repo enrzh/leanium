@@ -9,7 +9,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ClipArea, ElementLayout, ScrollAlign, ScrollBox, ScrollIntoView};
 use lean_layout::{BoxIndex, LayoutResult};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{ComputedStyle, Contain, Display, Overflow, Position, StyleMap};
+use lean_style::{ComputedStyle, Contain, Display, Overflow, PointerEvents, Position, StyleMap, Visibility};
 
 use crate::shadow::around;
 
@@ -149,6 +149,25 @@ impl Places<'_> {
         let (r, border) = (self.rect(node)?, self.border(node));
         let area = [r.x + border[3], r.y + border[0], r.width - border[1] - border[3], r.height - border[0] - border[2]];
         Some(ClipArea { area: area.map(f64::from), scrolls: self.scroller(node).is_some() })
+    }
+
+    /// See [`JsHost::elements_at`](lean_js::JsHost::elements_at): the one on
+    /// top as for the pointer of the user, and what else is there in the order
+    /// of the document, the last one first.
+    pub fn elements_at(&self, x: f64, y: f64) -> Vec<NodeId> {
+        let size = self.layout.viewport();
+        let visible = Rect::new(self.scroll.0, self.scroll.1, size.width, size.height);
+        let (px, py) = (x as f32, y as f32);
+        let Some(top) = self.layout.hit_test(self.doc, self.fonts, visible, Point::new(px, py)).map(|h| h.node) else { return Vec::new() };
+        let root = self.doc.document_element();
+        let is_there = |n: &NodeId| {
+            let shown = self.styles.get(*n).is_some_and(|s| s.text.visibility == Visibility::Visible && s.text.pointer_events != PointerEvents::None);
+            shown && (Some(*n) == root || self.rect(*n).is_some_and(|r| px >= r.x && py >= r.y && px < r.right() && py < r.bottom()))
+        };
+        let mut rest: Vec<NodeId> = self.doc.descendants(self.doc.root()).filter(|n| *n != top && self.doc.is_element(*n)).filter(is_there).collect();
+        rest.push(top);
+        rest.reverse();
+        rest
     }
 
     fn border(&self, node: NodeId) -> [f32; 4] {

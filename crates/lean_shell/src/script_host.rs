@@ -1359,6 +1359,10 @@ impl JsHost for ShellHost {
         self.ask(view, |p| p.clipping_ancestor(node))
     }
 
+    fn elements_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(view, |p| Some(p.elements_at(x, y)))
+    }
+
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         self.ask(view, |p| p.clip_area(node))
     }
