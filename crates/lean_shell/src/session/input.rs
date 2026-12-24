@@ -1645,7 +1645,7 @@ impl PageSession<'_> {
     /// SEAM: `lean_layout` knows this better.
     fn stops(&self) -> Option<(Vec<Stop>, Rect)> {
         let e = self.input.edit.as_ref()?;
-        let (rect, _) = self.rect_of(e.node)?;
+        let (rect, fixed) = self.rect_of(e.node)?;
         let v = self.view.borrow();
         let st = v.styles.as_ref()?.get(e.node)?.clone();
         let content = content_box(rect, &st);
@@ -1664,7 +1664,10 @@ impl PageSession<'_> {
             return Some((vec![line(start, middle)], content));
         }
         // The lines as painted: baseline, and the left end of every glyph.
-        let list = v.layout.as_ref()?.display_list(v.fonts.as_ref()?, rect);
+        let (at, size_now) = (if fixed { (0.0, 0.0) } else { v.scroll }, v.viewport());
+        // As the window shows it: what is around it may stick.
+        let view = lean_layout::View { viewport: Rect::new(at.0, at.1, size_now.width, size_now.height), clip: rect, fixed };
+        let list = v.layout.as_ref()?.display_view(v.fonts.as_ref()?, &view);
         let mut rows: Vec<(f32, Vec<f32>, f32)> = Vec::new();
         // The list may have more than the area it was made for, and outlines of
         // letters as well as the letters.

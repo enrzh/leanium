@@ -49,7 +49,8 @@ impl PageSession<'_> {
         let styles = v.styles.as_ref()?;
         self.engine.doc(|doc| {
             let ((dx, dy), fixed) = shift(doc, styles, &v.scrolls, node);
-            Some((Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed))
+            let (sx, sy) = v.stuck(node);
+            Some((Rect::new(rect.x - dx + sx, rect.y - dy + sy, rect.width, rect.height), fixed))
         })
     }
 
@@ -169,11 +170,12 @@ impl PageSession<'_> {
         let b = layout.scroll_boxes().into_iter().find(|b| b.node == node)?;
         let ((dx, dy), fixed) = self.engine.doc(|d| connected(d, node).then(|| shift(d, styles, &v.scrolls, node)))?;
         let (sx, sy) = if fixed { (0.0, 0.0) } else { v.scroll };
+        let (tx, ty) = v.stuck(node);
         // From right to left, offsets go from 0 to negative values.
         let back = styles.get(node)?.text.direction == Direction::Rtl;
         let x = if back { b.offset.x + b.content.width - b.rect.width } else { b.offset.x };
         Some(Scrolled {
-            area: Rect::new(b.rect.x - dx - sx, b.rect.y - dy - sy, b.rect.width, b.rect.height),
+            area: Rect::new(b.rect.x - dx - sx + tx, b.rect.y - dy - sy + ty, b.rect.width, b.rect.height),
             content: (b.content.width, b.content.height),
             offset: (x, b.offset.y),
             ways: (b.scroll_x, b.scroll_y),

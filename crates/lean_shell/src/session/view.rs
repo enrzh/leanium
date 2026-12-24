@@ -29,7 +29,7 @@ use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
 use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
-use crate::places::{shift, Places, Scrolls};
+use crate::places::{shift, stuck, Places, Scrolls};
 use crate::render::resolved;
 use crate::script_host::{raised, too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
@@ -562,6 +562,14 @@ pub(super) fn bring_up(services: &mut Services, v: &mut View, dom: &DomView, lay
     services.layout_time += t.elapsed();
 }
 
+impl View {
+    /// See [`stuck`].
+    pub fn stuck(&self, node: NodeId) -> (f32, f32) {
+        let (Some(layout), Some(fonts)) = (&self.layout, &self.fonts) else { return (0.0, 0.0) };
+        stuck(layout, fonts, &mut self.index.borrow_mut(), self.scroll, node)
+    }
+}
+
 impl Scrolls for View {
     fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R> {
         Some(f(&Places {
@@ -863,6 +871,10 @@ impl JsHost for LiveHost {
 
     fn clipping_ancestor(&mut self, dom: &DomView, node: NodeId) -> Option<NodeId> {
         self.ask(dom, |p| p.clipping_ancestor(node))
+    }
+
+    fn elements_at(&mut self, dom: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(dom, |p| Some(p.elements_at(x, y)))
     }
 
     fn clip_area(&mut self, dom: &DomView, node: NodeId) -> Option<ClipArea> {
