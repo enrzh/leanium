@@ -7,7 +7,7 @@
 //! The page learns nothing of what is typed: neither events nor scrolling nor
 //! any change of the document. Only when the user goes to a match, what it is in
 //! is opened, with a `beforematch`, and the page scrolls there, as after a click
-//! on a link to that place.
+//! on a link to that place. The same holds for the passages of `#:~:text=`.
 
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,88 @@ pub(super) fn folded(text: &str) -> String {
     let mut out = String::from("x");
     text.chars().for_each(|c| fold(&mut out, c));
     out.split_off(1)
+}
+
+/// A passage that a link leads to: `#:~:text=[prefix-,]start[,end][,-suffix]`.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Passage {
+    prefix: String,
+    start: String,
+    end: String,
+    suffix: String,
+}
+
+/// More passages in one link are not looked for.
+const PASSAGES: usize = 8;
+
+/// Splits a fragment into what script may see, and what is for the browser.
+pub(super) fn split_directive(fragment: &str) -> (&str, Option<&str>) {
+    fragment.split_once(":~:").map_or((fragment, None), |(f, d)| (f, Some(d)))
+}
+
+pub(super) fn passages(directive: &str) -> Vec<Passage> {
+    let texts = directive.split('&').filter_map(|d| d.strip_prefix("text="));
+    texts.take(PASSAGES).filter_map(Passage::parse).collect()
+}
+
+impl Passage {
+    fn parse(text: &str) -> Option<Passage> {
+        let mut parts: Vec<&str> = text.split(',').collect();
+        let read = |t: &str| folded(&super::decode(t, false)).trim().to_owned();
+        let mut new = Passage::default();
+        if let Some(p) = parts.first().and_then(|p| p.strip_suffix('-')) {
+            new.prefix = read(p);
+            parts.remove(0);
+        }
+        if let Some(p) = parts.last().and_then(|p| p.strip_prefix('-')) {
+            new.suffix = read(p);
+            parts.pop();
+        }
+        let (start, end) = match parts[..] {
+            [start] => (start, ""),
+            [start, end] => (start, end),
+            _ => return None,
+        };
+        (new.start, new.end) = (read(start), read(end));
+        (!new.start.is_empty()).then_some(new)
+    }
+
+    /// Where it is in the text, if whole words match.
+    fn find(&self, text: &str) -> Option<(usize, usize)> {
+        let whole = |from: usize, to: usize| ends_word(text, from) && ends_word(text, to);
+        let all = |what: &str| -> Vec<(usize, usize)> {
+            text.match_indices(what).map(|(i, t)| (i, i + t.len())).filter(|m| whole(m.0, m.1)).collect()
+        };
+        // Both in order, so that a long page with many of them is no trouble.
+        let ends = if self.end.is_empty() { Vec::new() } else { all(&self.end) };
+        for (from, to) in all(&self.start) {
+            let before = text[..from].trim_end();
+            if !self.prefix.is_empty() && !(before.ends_with(&self.prefix) && ends_word(text, before.len() - self.prefix.len())) {
+                continue;
+            }
+            let follows = |to: usize| {
+                let after = text[to..].trim_start();
+                self.suffix.is_empty() || after.starts_with(&self.suffix) && ends_word(after, self.suffix.len())
+            };
+            if self.end.is_empty() {
+                if follows(to) {
+                    return Some((from, to));
+                }
+                continue;
+            }
+            let next = ends.get(ends.partition_point(|e| e.0 < to))?;
+            if follows(next.1) {
+                return Some((from, next.1));
+            }
+        }
+        None
+    }
+}
+
+/// Whether no word goes on at a place. In writing without spaces nobody can tell.
+fn ends_word(text: &str, at: usize) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c < '\u{2e80}');
+    !(part(text[..at].chars().next_back()) && part(text[at..].chars().next()))
 }
 
 /// Whether an element without styles is a part of a line.
@@ -317,6 +399,37 @@ impl PageSession<'_> {
         self.tell_found();
     }
 
+    /// Goes to the first passage that the link to this page is about, once the
+    /// page is there. The page hears of nothing but of that. If the user has
+    /// scrolled meanwhile, he stays there.
+    pub(super) fn meet_passage(&mut self) {
+        if self.passages.is_empty() || !self.is_loaded() || self.frozen || self.frost.bare || self.frost.packed.is_some() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.passages);
+        if self.scroll().1 > 0.0 && self.url.fragment().is_none_or(str::is_empty) {
+            return;
+        }
+        self.go_to_passage(&wanted);
+    }
+
+    pub(super) fn go_to_passage(&mut self, wanted: &[Passage]) {
+        self.refresh_now();
+        let found = {
+            let v = self.view.borrow();
+            let Some(styles) = &v.styles else { return };
+            self.engine.doc(|doc| {
+                let page = fold_document(doc, styles);
+                let (from, to) = wanted.iter().find_map(|p| p.find(&page.text))?;
+                page.part(doc, from, to)
+            })
+        };
+        self.passage = found;
+        if let Some(found) = found {
+            self.show_match(found);
+        }
+    }
+
     /// Opens what a match is in, and scrolls there.
     pub(super) fn show_match(&mut self, goal: Match) {
         for node in [goal.from.node, goal.to.node] {
@@ -375,7 +488,9 @@ impl PageSession<'_> {
     /// user has gone to, in page coordinates.
     pub(super) fn found_marks(&mut self) -> (Vec<Rect>, Vec<Rect>) {
         let (at, height) = (self.scroll(), self.height());
-        let Some(s) = &self.search else { return Default::default() };
+        let Some(s) = &self.search else {
+            return (Vec::new(), self.passage.map(|m| self.rects_of(&m)).unwrap_or_default());
+        };
         // Those that come into sight are there before.
         let near = |old: (f32, f32)| (old.1 - at.1).abs() < height / 2.0 && old.0 == at.0;
         let generation = self.generation();
@@ -437,4 +552,54 @@ fn is_whole(doc: &Document, m: &Match) -> bool {
     [m.from, m.to].iter().all(|p| {
         doc.is_alive(p.node) && doc.is_connected(p.node) && doc.text(p.node).is_some_and(|t| t.is_char_boundary(p.offset))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{folded, passages, split_directive};
+
+    #[test]
+    fn passages_of_links() {
+        let page = format!("{}\n{}", folded("The quick brown fox. A quick red fox jumps"), folded("over the lazy dog, the end. \u{6771}\u{4eac}\u{90fd}"));
+        for (link, want) in [
+            ("text=quick", Some("quick")),
+            ("text=QUICK%20brown", Some("quick brown")),
+            // Whole words only.
+            ("text=quic", None),
+            ("text=uick", None),
+            ("text=A-,quick", Some("quick")),
+            ("text=a-,quick,-red", Some("quick")),
+            ("text=quick,-red", Some("quick")),
+            ("text=quick,-blue", None),
+            ("text=red-,quick", None),
+            ("text=red,dog", Some("red fox jumps\nover the lazy dog")),
+            ("text=quick,fox,-jumps", Some("quick red fox")),
+            ("text=jumps,-over", Some("jumps")),
+            ("text=\u{4eac}", Some("\u{4eac}")),
+            ("text=no&text=lazy", Some("lazy")),
+            ("x=1&text=lazy", Some("lazy")),
+            ("text=", None),
+            ("text=a-,-b", None),
+            ("text=a,b,c", None),
+            ("text=%2C", Some(",")),
+            ("quick", None),
+        ] {
+            let found = passages(link).iter().find_map(|p| p.find(&page));
+            assert_eq!(found.map(|(from, to)| &page[from..to]), want, "{link}");
+        }
+        assert_eq!(passages("text=a-,quick")[0].find(&page).unwrap().0, page.find("quick red").unwrap());
+        assert_eq!(split_directive("top:~:text=x"), ("top", Some("text=x")));
+        assert_eq!(split_directive("top"), ("top", None));
+    }
+
+    /// A link cannot keep the browser busy.
+    #[test]
+    fn many_beginnings_and_no_end() {
+        let page = "a b ".repeat(100_000);
+        let start = std::time::Instant::now();
+        for link in ["text=a,b,-c", "text=a,zzz", "text=c-,a,b", "text=a,-c"] {
+            assert_eq!(passages(link)[0].find(&page), None);
+        }
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
 }

@@ -486,6 +486,13 @@ pub struct Arrived {
     seat: Seat,
     /// Who has led here, as far as he may be known.
     referrer: String,
+    /// It is in a frame.
+    framed: bool,
+    /// The fragment may lead to a passage of the text: where that is says
+    /// something about the text.
+    may_seek: bool,
+    /// Those that the URL was about; it does not show them any more.
+    passages: Vec<find::Passage>,
 }
 
 impl std::fmt::Debug for Arrived {
@@ -555,7 +562,8 @@ impl Arrived {
             return Ok(Reply::Nothing);
         }
         incoming.check(response.charset.as_deref()).map_err(failed)?;
-        let url = Url::parse(&response.final_url).unwrap_or(url);
+        let mut url = Url::parse(&response.final_url).unwrap_or(url);
+        let passages = cut_directive(&mut url);
         let security = match frame {
             Some(frame) => frame.document(&url, &response.headers, space),
             None => {
@@ -570,6 +578,11 @@ impl Arrived {
         security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
+        // The user wants to go there, or it is a page of the same origin. Never in
+        // a frame, where the page around it could watch.
+        let clicked = to.touched.is_some_and(|at| began.saturating_duration_since(at) < crate::frames::ACTIVATION);
+        let own = |by: &Initiator| by.origin == *security.origin();
+        let may_seek = frame.is_none() && (clicked || load.initiator.as_ref().is_none_or(own));
         Ok(Reply::Page(Box::new(Arrived {
             security,
             url,
@@ -580,6 +593,9 @@ impl Arrived {
             errors: Vec::new(),
             seat: Seat::default(),
             referrer,
+            framed: frame.is_some(),
+            may_seek,
+            passages,
         })))
     }
 
@@ -612,6 +628,9 @@ impl Arrived {
             errors: Vec::new(),
             seat: Seat::default(),
             referrer: frame.referrer(),
+            framed: true,
+            may_seek: false,
+            passages: Vec::new(),
         }
     }
 
@@ -868,6 +887,15 @@ pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'st
     }
 }
 
+/// Takes what is for the browser alone out of a fragment, so that script does not
+/// see it.
+fn cut_directive(url: &mut Url) -> Vec<find::Passage> {
+    let Some((rest, Some(directive))) = url.fragment().map(find::split_directive) else { return Vec::new() };
+    let (rest, passages) = (rest.to_owned(), find::passages(directive));
+    url.set_fragment(Some(&rest));
+    passages
+}
+
 /// Decodes `%XX`, and `+` in form data. Broken sequences stay as they are.
 pub(crate) fn decode(text: &str, plus: bool) -> String {
     let bytes = text.as_bytes();
@@ -1003,6 +1031,11 @@ pub struct PageSession<'a> {
     met: bool,
     /// The user looks for text.
     search: Option<find::Search>,
+    framed: bool,
+    /// What the link to this page is about, until the page is there, and where
+    /// that is until the user does something.
+    passages: Vec<find::Passage>,
+    passage: Option<find::Match>,
     /// What script has written into the entries, by their number.
     states: States,
     title: String,
@@ -1070,7 +1103,7 @@ impl<'a> PageSession<'a> {
         drawn: Option<SharedCanvases>,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
-        let Arrived { url, body, security, options, client, errors, seat, referrer, .. } = arrived;
+        let Arrived { url, body, security, options, client, errors, seat, referrer, framed, may_seek, passages, .. } = arrived;
         let (page_url, options) = (Rc::new(url.clone()), Rc::new(options.clone()));
         let opts = &options.load;
         let (incoming, charset) = body.take()?;
@@ -1163,6 +1196,11 @@ impl<'a> PageSession<'a> {
         if let Some(f) = fragment {
             current.set_fragment(Some(f));
         }
+        let mut passages = std::mem::take(passages);
+        passages.extend(cut_directive(&mut current));
+        if !*may_seek {
+            passages.clear();
+        }
         let now = Instant::now();
         Some(PageSession {
             engine: Engine::Still(Box::new(document)),
@@ -1189,6 +1227,9 @@ impl<'a> PageSession<'a> {
             last_entry: 0,
             met: false,
             search: None,
+            framed: *framed,
+            passages,
+            passage: None,
             states: States::default(),
             title: String::new(),
             bridge: None,
@@ -1305,13 +1346,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, search, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, search, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
         }
@@ -2021,6 +2062,7 @@ impl<'a> PageSession<'a> {
             self.thaw();
         }
         if command.is_activation() {
+            self.passage = None;
             self.touch(now);
         }
         match command {
@@ -2536,6 +2578,7 @@ impl<'a> PageSession<'a> {
     /// layout to paint. Does nothing if nothing changed.
     pub fn refresh(&mut self) -> bool {
         self.meet_fragment();
+        self.meet_passage();
         let new = !self.is_held(Instant::now()) && self.refresh_now();
         self.view.borrow_mut().end_frame();
         new
@@ -3387,7 +3430,15 @@ impl<'a> PageSession<'a> {
 
     /// The user goes to a place of this page, by a link if there is one. Script
     /// may have something else in mind.
-    fn go_to_fragment(&mut self, to: Url, link: Option<NodeId>) {
+    fn go_to_fragment(&mut self, mut to: Url, link: Option<NodeId>) {
+        let passages = cut_directive(&mut to);
+        self.go_to_place(to, link);
+        if !passages.is_empty() && !self.framed {
+            self.go_to_passage(&passages);
+        }
+    }
+
+    fn go_to_place(&mut self, to: Url, link: Option<NodeId>) {
         if to == self.url {
             return self.follow_fragment();
         }

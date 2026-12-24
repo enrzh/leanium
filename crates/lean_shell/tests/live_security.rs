@@ -2384,3 +2384,62 @@ fn many_violations_come_a_few_at_a_time() {
         }
     });
 }
+
+/// Where a passage is found says something about the text, so only the user, a click
+/// and the page's own origin lead to one, and never in a frame. Script does not see
+/// what was looked for.
+#[test]
+fn who_leads_to_a_passage() {
+    let text = "<style>p { margin: 0 0 2000px }</style><p>first</p><p>a secret</p><p id=t>word</p><details><summary>s</summary><p>closed</p></details>";
+    let seen = "[location.hash, location.href, document.URL, document.baseURI, performance.getEntriesByType('navigation')[0]?.name].join()";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/around" => html("", "<body><iframe id=f src='http://a.test/#:~:text=secret'></iframe><iframe id=g sandbox=allow-scripts src='http://a.test/#:~:text=secret'></iframe><iframe id=h src='http://b.test/#:~:text=secret'></iframe><script>const got = []; onmessage = (e) => got.push(e.data)</script>"),
+        "http://a.test/other" | "http://b.test/other" => html("", "<script>1</script>"),
+        _ => html("", &format!("{text}<script>if (parent !== self) setTimeout(() => parent.postMessage(scrollY + location.hash, '*'), 300)</script>")),
+    });
+    let goes = |p: &mut Page| p.updates.iter().rev().find_map(|u| if let Update::ScrollTo(_, y) = u { Some(*y) } else { None });
+    let initiator = |url: &str| visit(&w.client, &Navigation::to(url), |p| {
+        p.updates.clear();
+        p.eval("location = 'http://a.test/x'; 1");
+        p.updates.iter().find_map(|u| if let Update::Navigate { to, .. } = u { to.initiator.clone() } else { None })
+    });
+    let (own, foreign) = (initiator("http://a.test/other"), initiator("http://b.test/other"));
+    assert!(own.is_some() && foreign.is_some());
+    let now = Some(Instant::now());
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+    for (initiator, touched, may) in [(None, None, true), (own, None, true), (foreign.clone(), None, false), (foreign.clone(), long_ago, false), (foreign, now, true)] {
+        let to = Navigation { initiator, touched, ..Navigation::to("http://a.test/#:~:text=secret") };
+        visit(&w.client, &to, |p| {
+            assert_eq!(goes(p).is_some_and(|y| y > 1000.0), may, "{to:?}");
+            assert_eq!(!p.s.overlay().found_now.is_empty(), may);
+            let got = p.eval(seen);
+            assert!(!got.contains("text=") && !got.contains(":~:"), "{got}");
+        });
+    }
+    // As the window does it after a redirect without one.
+    let mut arrived = Arrived::fetch(&w.client, &Navigation::to("http://a.test/"), SessionOptions::default()).unwrap();
+    let s = PageSession::open(&mut arrived, Some("x:~:text=secret"), None, true, &Cancel::default()).unwrap();
+    let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+    p.settle();
+    assert!(goes(&mut p).is_some_and(|y| y > 1000.0));
+    let got = p.eval(seen);
+    assert!(!got.contains(":~:"), "{got}");
+    p.s.close();
+    // With an ordinary fragment, for what is closed, and without a match.
+    visit(&w.client, &Navigation::to("http://a.test/#t:~:text=nothing"), |p| {
+        assert!(p.eval("location.hash") == "#t" && p.s.anchor().is_some_and(|y| y > 3000.0));
+        assert!(p.s.overlay().found_now.is_empty());
+        p.updates.clear();
+        p.s.command(Command::Fragment("t:~:text=closed".into()), Instant::now());
+        p.settle();
+        assert_eq!(p.eval("document.querySelector('details').open + location.hash"), "true#t");
+        assert!(goes(p).is_some_and(|y| y > 5000.0));
+    });
+    visit(&w.client, &Navigation::to("http://a.test/around"), |p| {
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("got.join()"), "0,0,0");
+    });
+}
