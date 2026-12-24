@@ -7,17 +7,19 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    WorkerRequest, WorkerScriptKind,
+    BlobData, TrustedTypes, WorkerRequest, WorkerScriptKind,
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest, ResponseInfo, ResponseKind,
 };
 use lean_net::{CookieContext, MemoryCookieJar};
 use lean_style::Url;
 
-use super::csp::{CspSubject, CspUse};
-use super::fetch::{Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
+use super::csp::{CspSubject, CspUse, Policy};
+use super::integrity::{integrity_matches, parse_integrity};
+use super::fetch::{is_javascript, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use super::origin::ReferrerPolicy;
 use super::origin::Origin;
 use super::page::{request_nonce, PageSecurity};
+use super::violation;
 
 /// Carries the number of a request of script to where it is sent. Not a name
 /// script could use, and never sent.
@@ -128,6 +130,42 @@ impl PageSecurity {
         !self.policies.is_empty()
     }
 
+    /// What text must be to become script.
+    pub(crate) fn trusted_types(&self) -> TrustedTypes {
+        let need = |report_only| self.policies().iter().any(|p| p.report_only == report_only && p.needs_trusted_types());
+        match () {
+            () if !super::has_trusted_types() => TrustedTypes::Free,
+            () if need(false) => TrustedTypes::Required,
+            () if need(true) => TrustedTypes::Reported,
+            () => TrustedTypes::Free,
+        }
+    }
+
+    /// Whether script may make a policy for trusted types; `again` if it has one
+    /// with this name.
+    pub(crate) fn allows_trusted_policy(&self, name: &str, again: bool) -> bool {
+        let mut allowed = true;
+        for policy in self.policies().iter().filter(|_| super::has_trusted_types()) {
+            if !policy.allows_trusted_policy(name, again) {
+                self.violated_by_type(policy, "trusted-types", "trusted-types-policy", violation::sample(name));
+                let verb = if policy.report_only { "would be" } else { "was" };
+                self.warn(format!("the policy '{}' {verb} refused by the content security policy (trusted-types)", super::page::short(name)));
+                allowed &= policy.report_only;
+            }
+        }
+        allowed
+    }
+
+    /// Notes that a text was no trusted type, once for each policy that asks for them.
+    pub(crate) fn trusted_types_violated(&self, sink: &str, text: &str) {
+        let sample = format!("{sink}|{}", violation::sample(text));
+        for policy in self.policies().iter().filter(|p| p.needs_trusted_types()) {
+            let verb = if policy.report_only { "would be" } else { "was" };
+            self.violated_by_type(policy, "require-trusted-types-for", "trusted-types-sink", sample.clone());
+            self.warn(format!("{sample}: {verb} refused by the content security policy (require-trusted-types-for)"));
+        }
+    }
+
     /// Answers the engine. Refusals are noted for the developer, except those
     /// of `eval`, which script sees itself and often only tries out.
     pub(crate) fn allows_content(&self, check: &ContentCheck) -> bool {
@@ -138,7 +176,7 @@ impl PageSecurity {
                 nonce: check.nonce,
                 integrity: check.integrity,
                 parser_inserted: check.parser_inserted,
-                redirected: false,
+                redirected_from: None,
             };
             let result = self.check_url(CspUse::Script, &url, subject);
             if let Err(why) = &result {
@@ -146,9 +184,17 @@ impl PageSecurity {
             }
             result.is_ok()
         };
+        let compiles = |blocked: &str, allows: fn(&Policy) -> bool| {
+            let mut allowed = true;
+            for policy in self.policies().iter().filter(|p| !allows(p)) {
+                self.violated_by_code(policy, blocked, check.text);
+                allowed &= policy.report_only;
+            }
+            allowed
+        };
         match check.kind {
-            ContentKind::Eval => self.allows_eval(),
-            ContentKind::Wasm => self.allows_wasm(),
+            ContentKind::Eval => compiles("eval", Policy::allows_eval),
+            ContentKind::Wasm => compiles("wasm-eval", Policy::allows_wasm),
             ContentKind::Script => inline(CspUse::Script, "an inline script"),
             ContentKind::InlineModule => {
                 let allowed = inline(CspUse::Script, "an inline module");
@@ -227,6 +273,29 @@ impl PageSecurity {
         tables.infos.remove(&id)
     }
 
+    /// The source of a module that a `blob:` URL of the document stands for, if
+    /// `script-src` allows the URL or the nonce of the script that wants it.
+    pub(crate) fn module_of_blob(&self, url: Url, blob: impl FnOnce() -> Option<BlobData>) -> Result<String, String> {
+        let mut request = SubresourceRequest::new(url, Destination::Module);
+        self.complete_request(&mut request);
+        let subject = CspSubject {
+            nonce: &request.nonce,
+            integrity: "",
+            parser_inserted: request.parser_inserted,
+            redirected_from: None,
+        };
+        self.check_url(CspUse::Script, &request.url, subject)?;
+        let blob = blob().ok_or("there is no such blob")?;
+        if !request.integrity.iter().all(|i| parse_integrity(i).is_empty() || integrity_matches(i, &blob.bytes)) {
+            return Err("the content does not match the integrity attribute".into());
+        }
+        let kind = blob.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if !is_javascript(&kind) {
+            return Err(format!("the type is {:?}, which is no script", super::page::short(&blob.mime)));
+        }
+        Ok(encoding_rs::UTF_8.decode(&blob.bytes).0.into_owned())
+    }
+
     /// Completes a request with what script said about it. Returns its number
     /// and options if it was made with `fetch` or `XMLHttpRequest`.
     pub(super) fn complete_request(&self, request: &mut SubresourceRequest) -> Option<(u32, FetchOptions)> {
@@ -288,5 +357,18 @@ impl PageSecurity {
                 tables.opaque_scripts.insert(url.to_owned());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Until the engine has passed its second review.
+    #[test]
+    fn trusted_types_are_off() {
+        let headers = [("content-security-policy".to_owned(), "require-trusted-types-for 'script'; trusted-types 'none'".to_owned())];
+        let page = PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &headers, None);
+        assert_eq!((page.trusted_types(), page.allows_trusted_policy("a", false)), (TrustedTypes::Free, true));
     }
 }

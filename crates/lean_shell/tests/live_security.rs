@@ -2111,3 +2111,205 @@ fn hosts_of_pictures_behind_a_script() {
         assert_eq!((*reached.lock().unwrap() > 0, *private.lock().unwrap()), (own, 0), "{policy}");
     }
 }
+
+/// No server has sent a `data:` document, so it has the policies of the document
+/// around it. A frame cannot lead itself there.
+#[test]
+fn data_frames_have_the_policies_of_the_page() {
+    let probe = |name: &str| format!("data:text/html,<body onload=\"parent.postMessage('{name} ran', '*')\"><script>parent.postMessage('{name} ran', '*')</script><img src=http://c.test/{name}.png>");
+    let strict = "content-security-policy: script-src 'nonce-n'; img-src 'none'; frame-src data: b.test";
+    let page = format!("<script nonce=n>const heard = []; onmessage = (e) => heard.push(e.data);</script><iframe id=f src=\"{}\"></iframe>", probe("own").replace('"', "&quot;"));
+    let plain = format!("<script>const heard = []; onmessage = (e) => heard.push(e.data);</script><iframe id=f src=\"{}\"></iframe>", probe("free").replace('"', "&quot;"));
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("strict") => html(strict, &page),
+        Some("plain") => html("", &plain),
+        _ => (200, "content-type: image/png".into(), String::new()),
+    });
+    for (at, name, runs) in [("strict", "own", false), ("plain", "free", true)] {
+        visit(&w.client, &Navigation::to(format!("http://a.test/{at}")), |p| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(20));
+                p.settle();
+            }
+            let want = if runs { format!("{name} ran,{name} ran") } else { String::new() };
+            assert_eq!(p.eval("heard.join()"), want, "{at}");
+            let png = w.outside.urls().iter().any(|u| u.contains(&format!("{name}.png")));
+            assert_eq!(png, runs, "{at}");
+        });
+    }
+}
+
+/// Writes down `securitypolicyviolation`.
+const VIOLATIONS: &str = "<script nonce=n>const heard = []; document.addEventListener('securitypolicyviolation', (e) =>
+    heard.push([e.effectiveDirective, e.blockedURI, e.disposition, e.sample].join(' ').trim()));
+    const add = (tag, attrs, text = '') => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(text); document.body.append(e); return e };</script>";
+
+#[test]
+fn pages_hear_of_violations() {
+    let policy = "content-security-policy: script-src 'nonce-n' 'report-sample'; style-src 'none'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; font-src 'none'";
+    let body = format!("{VIOLATIONS}<body><p id=p onclick=\"early()\">p</p><style>p {{ color: red }}</style><form id=f action=http://me:pw@b.test/pay#x><button id=b>b</button></form>");
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("") => html(policy, &body),
+        Some("go") => (302, "location: http://c.test/secret?token=1".into(), String::new()),
+        _ => open_to_all("text/plain", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let heard = |p: &mut Page, js: &str| {
+            p.eval(&format!("{js}; 0"));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            p.eval("heard.splice(0).sort().join('; ')")
+        };
+        assert_eq!(heard(p, "0"), "script-src-attr inline enforce early(); style-src-elem inline enforce");
+        assert_eq!(heard(p, "add('script', {}, 'x'.repeat(50))"), format!("script-src-elem inline enforce {}", "x".repeat(40)));
+        assert_eq!(heard(p, "add('script', { src: 'http://b.test/s.js#frag' })"), "script-src-elem http://b.test/s.js enforce");
+        assert_eq!(heard(p, "p.setAttribute('style', 'color: red')"), "style-src-attr inline enforce");
+        assert_eq!(heard(p, "add('img', { src: 'data:image/png,secret' })"), "img-src data enforce");
+        assert_eq!(heard(p, "add('iframe', { src: 'http://b.test/f' })"), "frame-src http://b.test/f enforce");
+        assert_eq!(heard(p, "try { new Worker('/w.js').onerror = () => 0 } catch {}"), "worker-src http://a.test/w.js enforce");
+        assert_eq!(heard(p, "fetch('http://b.test/x').catch(() => 0)"), "connect-src http://b.test/x enforce");
+        // The address that it was led to is not told, and neither that there is one.
+        assert_eq!(heard(p, "fetch('/go').catch(() => 0)"), "connect-src http://a.test/go enforce");
+        assert_eq!(heard(p, "add('img', { src: '/go' })"), "img-src http://a.test/go enforce");
+        assert_eq!(heard(p, "try { (0, window.eval)('1 + 1') } catch {}"), "script-src eval enforce 1 + 1");
+        assert_eq!(heard(p, "document.head.append(Object.assign(document.createElement('base'), { href: 'http://b.test/' }))"), "base-uri inline enforce");
+        p.click("b");
+        assert_eq!(heard(p, "0"), "form-action http://b.test/pay? enforce");
+        assert_eq!(p.eval("new Promise((r) => { document.onsecuritypolicyviolation = 0; document.addEventListener('securitypolicyviolation', (e) => window.last = [e.documentURI, e.statusCode, e.bubbles, e.target === document, e.originalPolicy.startsWith('script-src'), e.sourceFile, e.lineNumber].join()); r() }); 0"), "0");
+        heard(p, "add('img', { src: 'http://b.test/last' })");
+        assert_eq!(p.eval("last"), "http://a.test/,200,true,true,true,,0");
+    });
+}
+
+/// Each policy is told on its own, and a page that causes more of them while it
+/// hears of one does not stop the browser.
+#[test]
+fn violations_of_several_policies() {
+    let policies = "content-security-policy: img-src 'none', img-src b.test\ncontent-security-policy-report-only: img-src 'none'; connect-src 'none'";
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("") => html(policies, &format!("{VIOLATIONS}<body>")),
+        _ => open_to_all("text/plain", "ok"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.eval("add('img', { src: '/i' }); fetch('/x').then(() => heard.push('fetched')); 0");
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(
+            p.eval("heard.sort().join('; ')"),
+            "connect-src http://a.test/x report; fetched; img-src http://a.test/i enforce; img-src http://a.test/i enforce; img-src http://a.test/i report"
+        );
+        p.eval("let n = 0; document.addEventListener('securitypolicyviolation', () => add('img', { src: '/i' + n++ })); add('img', { src: '/first' }); 0");
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            p.s.run(Instant::now());
+        }
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+}
+
+/// The policies of a frame are its own business.
+#[test]
+fn violations_stay_in_their_document() {
+    let inner = "<img src=http://c.test/i.png>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", &format!("{VIOLATIONS}<body><iframe id=f src=http://b.test/></iframe>")),
+        "http://b.test/" => html("content-security-policy: img-src 'none'", inner),
+        _ => open_to_all("text/plain", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("heard.length"), "0");
+    });
+}
+
+/// `import()` of what the page has itself needs the permission of `script-src`,
+/// by the URL or by the nonce of the script that imports.
+#[test]
+fn imports_of_data_and_blobs() {
+    let all = "const got = [];
+        const all = () => {
+          const code = 'export default 1; globalThis.ran = (globalThis.ran ?? 0) + 1';
+          import('data:text/javascript,' + encodeURIComponent(code)).then(() => got.push('data ran'), () => got.push('data refused'));
+          import(URL.createObjectURL(new Blob([code + ' '], { type: 'text/javascript' }))).then(() => got.push('blob ran'), () => got.push('blob refused'));
+        }; setTimeout(all)";
+    for (policy, nonce, want) in [
+        ("content-security-policy: script-src 'self'", "", "blob refused,data refused undefined"),
+        ("content-security-policy: script-src 'self' data:", "", "blob refused,data ran 1"),
+        ("content-security-policy: script-src 'self' blob:", "", "blob ran,data refused 1"),
+        ("content-security-policy: script-src 'nonce-n'", "nonce=n", "blob ran,data ran 2"),
+        // Without one, it does not get that of another script.
+        ("content-security-policy: script-src 'nonce-n' 'self'", "", "blob refused,data refused undefined"),
+        ("", "", "blob ran,data ran 2"),
+    ] {
+        let w = world(move |r| match r.url.rsplit('/').next() {
+            Some("all.js") => open_to_all("text/javascript", all),
+            _ => html(policy, &format!("<body><script nonce=n>1</script><script {nonce} src=/all.js></script>")),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            assert_eq!(p.eval("got.sort().join() + ' ' + globalThis.ran"), want, "{policy} {nonce}");
+        });
+    }
+}
+
+/// A `blob:` URL is only a module if its type says so, and never one of another
+/// document.
+#[test]
+fn blobs_that_are_no_modules() {
+    let w = world(move |r| match r.url.as_str() {
+        "http://b.test/" => html("", "<script>parent.postMessage(URL.createObjectURL(new Blob(['parent.got'], { type: 'text/javascript' })), '*')</script>"),
+        _ => html("", "<body><script>const got = [];
+            const test = (name, url) => import(url).then(() => got.push(name + ' ran'), () => got.push(name + ' refused'));
+            const make = (type) => URL.createObjectURL(new Blob(['1'], { type }));
+            test('plain', make('text/plain')); test('none', make('')); test('good', make('Text/JavaScript; charset=utf-8'));
+            const gone = make('text/javascript'); URL.revokeObjectURL(gone); test('gone', gone);
+            onmessage = (e) => test('foreign', e.data);</script><iframe src=http://b.test/></iframe><iframe sandbox=allow-scripts srcdoc=\"<script>parent.postMessage(URL.createObjectURL(new Blob(['1'], { type: 'text/javascript' })), '*')</script>\"></iframe>"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("got.sort().join()"), "foreign refused,foreign refused,gone refused,good ran,none refused,plain refused");
+    });
+}
+
+/// The page around a frame hears of what its own policies refuse, but not where
+/// a frame of others wanted to go.
+#[test]
+fn where_others_lead_a_frame_is_not_told() {
+    let around = |sandbox: &str| format!("{VIOLATIONS}<body><iframe id=f {sandbox} src=http://b.test/f></iframe>");
+    let itself = around("");
+    let boxed = around("sandbox=allow-scripts").replace("http://b.test/f", "/leads");
+    let own = around("").replace("http://b.test/f", "/leads");
+    let w = world(move |r| {
+        let policy = "content-security-policy: script-src 'nonce-n' 'unsafe-inline'; frame-src 'self' http://b.test/f";
+        let leads = "<script>location = 'http://c.test/secret?token'</script>";
+        match r.url.as_str() {
+            "http://a.test/foreign" => html(policy, &itself),
+            "http://a.test/boxed" => html(policy, &boxed),
+            "http://a.test/own" => html(policy, &own),
+            "http://b.test/f" | "http://a.test/leads" => html("", leads),
+            _ => html("", "secret"),
+        }
+    });
+    for (page, want) in [("foreign", ""), ("boxed", ""), ("own", "frame-src http://c.test/secret?token enforce")] {
+        visit(&w.client, &Navigation::to(&format!("http://a.test/{page}")), |p| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            assert_eq!(p.eval("heard.join()"), want, "{page}");
+        });
+    }
+}

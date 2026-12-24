@@ -521,7 +521,7 @@ impl Loading {
                 Stop::Script(node) => {
                     self.look(doc);
                     let security = self.security();
-                    match role(doc, node, &self.base, &security) {
+                    match role(doc, node, &self.base, &security, false) {
                         Role::None => {}
                         Role::ImportMap(map) => self.import_maps.push(map),
                         Role::Run(script, nonce) => {
@@ -726,7 +726,7 @@ impl Loading {
                     }
                 }
                 Some(a::SCRIPT) if doc.attr(n, a::SRC).is_some() => {
-                    if let Role::Run(script, _) = role(&doc, n, &base, &page) {
+                    if let Role::Run(script, _) = role(&doc, n, &base, &page, false) {
                         if let Some(request) = script.request {
                             orders.guess(script.module, request, &self.opts, &page);
                         }
@@ -851,7 +851,9 @@ fn script_url(base: &Url, href: &str) -> Option<Url> {
 }
 
 /// Finds out what to do with a `<script>` of the document, and its nonce.
-fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity) -> Role {
+/// `touched` says that script has given it text that was no trusted type; what
+/// that means for other scripts than import maps is up to the engine.
+fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity, touched: bool) -> Role {
     if !doc.is_html_element(node) || doc.tag(node) != Some(a::SCRIPT) {
         return Role::None;
     }
@@ -861,6 +863,12 @@ fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity) -> Ro
         ScriptKind::Data => return Role::None,
         ScriptKind::ImportMap => {
             let text = doc.text_content(node);
+            if touched && security.trusted_types() != TrustedTypes::Free {
+                security.trusted_types_violated("HTMLScriptElement text", &text);
+                if security.trusted_types() == TrustedTypes::Required {
+                    return Role::None;
+                }
+            }
             let allowed = security.allows_inline(CspUse::Script, &nonce, &text, "an import map");
             return if allowed { Role::ImportMap(text) } else { Role::None };
         }
@@ -958,7 +966,8 @@ impl Driver {
     /// Deals with a `<script>` that the parser has completed.
     fn found(&mut self, course: &mut Course, loading: &mut Loading, node: NodeId) {
         let page = self.services.borrow().page.security.clone();
-        match self.js.with_document(|doc| role(doc, node, &loading.base, &page)) {
+        let touched = self.js.is_script_touched(node);
+        match self.js.with_document(|doc| role(doc, node, &loading.base, &page, touched)) {
             Role::None => {}
             Role::ImportMap(map) => self.enter(|js| js.set_import_map(&map)),
             Role::Run(script, nonce) => {

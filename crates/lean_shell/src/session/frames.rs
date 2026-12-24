@@ -183,6 +183,8 @@ impl PageSession<'_> {
                 self.input.files_frame = Some((ask, node));
                 self.updates.push(Update::Files { ask, multiple });
             }
+            News::Fullscreen(document, ask) => self.frame_screen(node, document, ask),
+            News::FullscreenName(name) => self.frame_screen_name(node, name),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
             News::Out(back) => {
@@ -259,9 +261,9 @@ impl PageSession<'_> {
     }
 
     /// The same for text that is being composed.
-    pub(super) fn compose_in_frame(&mut self, text: &str, caret: Option<usize>, done: bool) -> bool {
+    pub(super) fn compose_in_frame(&mut self, text: &str, caret: Option<usize>, done: bool, acts: bool) -> bool {
         let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
-        self.order(node, Order::Command(Command::Compose { text: text.to_owned(), caret, done }));
+        self.order(node, Order::Command(Command::Compose { text: text.to_owned(), caret, done, acts }));
         true
     }
 

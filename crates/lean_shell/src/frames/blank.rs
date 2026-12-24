@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lean_dom::{Document, NodeId};
 use lean_js::{
     CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
-    NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
+    NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView, TrustedTypes,
 };
 use lean_style::StyleContext;
 
@@ -159,6 +159,34 @@ impl JsHost for Blank {
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
         self.shell().is_some_and(|s| s.allows(check))
+    }
+
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.shell().map_or(TrustedTypes::Required, |s| s.trusted_types())
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.shell().is_some_and(|s| s.allows_trusted_policy(name, again))
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        if let Some(shell) = self.shell() {
+            shell.trusted_types_violated(sink, text);
+        }
+    }
+
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        Some(self.shell().and_then(|s| s.worker_trusted_types(worker, url)).unwrap_or(TrustedTypes::Required))
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        if let Some(shell) = self.shell() {
+            shell.worker_types_violated(worker, sink, text);
+        }
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.shell().is_some_and(|s| s.allows_fullscreen())
     }
 
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {

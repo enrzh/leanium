@@ -348,7 +348,12 @@ impl Frames {
     }
 
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
-        Embedding::new(page, doc.attr_by_name(node, "sandbox"))
+        let attr = |name| doc.attr_by_name(node, name);
+        let src = || {
+            let src = attr("src").filter(|_| attr("srcdoc").is_none())?;
+            page.base(doc).join(src.trim()).ok()
+        };
+        Embedding::new(page, attr("sandbox")).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
     }
 
     fn set_at(&self, node: NodeId) -> Option<u64> {
@@ -740,6 +745,12 @@ impl Frames {
     /// How the frame of an element is, if it has a document.
     pub fn status(&self, node: NodeId) -> Option<Status> {
         self.list.iter().find(|f| f.node == node && f.mail.is_some()).map(|f| f.status)
+    }
+
+    /// The number of the document in a frame, if there is one.
+    pub fn document(&self, node: NodeId) -> Option<u64> {
+        let mail = self.list.iter().find(|f| f.node == node)?.mail.as_ref()?;
+        Some(mail.document()).filter(|d| *d != 0)
     }
 
     /// The scrollbars seen in frames.

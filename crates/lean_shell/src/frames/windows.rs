@@ -28,7 +28,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
 use lean_js::{
     DomView, FrameId, FrameInit, FrameOrigin, HostArg, JsError, JsHost, JsRuntime, JsValue, LogLevel, NavigationKind,
-    NavigationRequest, Waker,
+    NavigationRequest, TrustedTypes, Waker,
 };
 
 use super::blank::{self, blank};
@@ -196,6 +196,23 @@ struct StandIn {
 }
 
 impl JsHost for StandIn {
+    // No script runs in it.
+    fn trusted_types(&mut self) -> TrustedTypes {
+        TrustedTypes::Required
+    }
+
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        false
+    }
+
+    fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+        Some(TrustedTypes::Required)
+    }
+
+    fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+
     /// `frames.js` has a letter for the document that this stands for.
     fn told(&mut self, _: &DomView, name: &str, values: &[HostArg]) -> JsValue {
         let texts = values.iter().filter_map(|v| match v {

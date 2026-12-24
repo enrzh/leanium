@@ -39,6 +39,7 @@ mod layers;
 mod moves;
 mod order;
 mod play;
+mod screen;
 mod sheets;
 mod states;
 pub(crate) mod view;
@@ -67,6 +68,7 @@ pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
+pub use screen::{FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
@@ -175,7 +177,7 @@ impl Command {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
-            Command::Compose { .. } => true,
+            Command::Compose { acts, .. } => *acts,
             _ => false,
         }
     }
@@ -286,6 +288,9 @@ pub enum Command {
         caret: Option<usize>,
         /// That was all.
         done: bool,
+        /// The user has just put in text, as with a key: it is not the end of a
+        /// composition, or its text once more.
+        acts: bool,
     },
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
@@ -297,6 +302,8 @@ pub enum Command {
         /// Where they are.
         paths: Vec<PathBuf>,
     },
+    /// The answer to [`Update::Fullscreen`], or the end of it.
+    Fullscreen(FullscreenAnswer),
     /// The page was scrolled to this offset.
     Scroll(f32, f32),
     /// The window has another size.
@@ -367,6 +374,14 @@ pub enum Update {
         /// Whether it may be more than one.
         multiple: bool,
     },
+    /// A document wants to fill the screen. Each question gets an answer with
+    /// [`Command::Fullscreen`]; it is up to the browser to look whether the user
+    /// has just done something in the page. `None`: nothing in the page fills it
+    /// any more, or wants to.
+    Fullscreen(Option<FullscreenAsk>),
+    /// Another document of the page than before fills the screen, after the one
+    /// on top of it has left: the name to show.
+    FullscreenName(FullscreenName),
     /// The clipboard gets this text.
     Clipboard(String),
     /// The page did nothing with a key, so the browser may scroll.
@@ -1098,6 +1113,7 @@ impl<'a> PageSession<'a> {
             states_told: Vec::new(),
             shows_focus: true,
             moves: moves::Moves::new(options.animations),
+            screen: screen::Screen::default(),
             plays: Default::default(),
             arrived: Vec::new(),
             fonts,
@@ -1994,11 +2010,12 @@ impl<'a> PageSession<'a> {
             Command::Key { key, mods, down, paste } => {
                 self.key(key, mods, down, paste);
             }
-            Command::Compose { text, caret, done } => {
-                self.compose(text, caret, done);
+            Command::Compose { text, caret, done, acts } => {
+                self.compose(text, caret, done, acts);
             }
             Command::Choose(option) => self.choose(option),
             Command::Files { ask, paths } => self.take_files(ask, paths),
+            Command::Fullscreen(answer) => self.answer_screen(answer),
             Command::Scroll(x, y) => self.scrolled(x, y),
             Command::Resize(v) => self.resize(v),
             Command::Visible(on) => self.set_visible(on, now),
@@ -2130,6 +2147,7 @@ impl<'a> PageSession<'a> {
             self.follow_security();
             self.follow_opening();
             self.absorb(mutations);
+            self.follow_screen();
             self.pending.changes.append(&mut self.view.borrow_mut().states_told);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
@@ -3351,11 +3369,8 @@ impl<'a> PageSession<'a> {
             return self.follow_fragment();
         }
         if matches!(&self.engine, Engine::Live(l) if self.bridge.is_some() && l.is_primed()) {
-            if let Some(link) = link {
-                self.point_at(link);
-            }
             // The rest comes back as messages.
-            self.call(&format!("fragment({})", js_string(to.as_str())));
+            self.stir(|js| js.go_to_fragment(to.as_str(), false, link));
             return;
         }
         if let Engine::Live(l) = &mut self.engine {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lean_net::Client;
 use lean_paint::{encode_png, render, Color, Rect};
 
-use super::{Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+use super::{Arrived, Cancel, Command, FullscreenAnswer, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
 use crate::options::Until;
 
 /// A page at rest for this long is finished.
@@ -153,6 +153,7 @@ impl Around {
                     s.command(Command::Travel { url, state }, now);
                 }
             }
+            Update::Fullscreen(Some(ask)) => s.command(Command::Fullscreen(FullscreenAnswer::Granted(ask.number)), now),
             Update::Files { ask, .. } => s.command(Command::Files { ask, paths: Vec::new() }, now),
             Update::Navigate { to, .. } => eprintln!("leanium: note: not followed: {}", to.url),
             Update::Reload(_) => eprintln!("leanium: note: the page is not loaded again"),

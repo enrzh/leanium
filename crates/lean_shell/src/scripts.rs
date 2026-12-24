@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{
+use lean_js::{TrustedTypes,
     EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
@@ -452,6 +452,8 @@ enum Answer {
     Stored(News),
     /// What brings a message from another frame to its listeners.
     Letter(Letter),
+    /// A policy of the document has refused something, or would have.
+    Violation(Box<lean_js::PolicyViolation>),
 }
 
 /// What the driver waits for, for the report.
@@ -932,7 +934,12 @@ impl Driver {
                     self.wanted.push(url);
                 }
                 None => {
-                    match Url::parse(&url).ok().filter(|u| allowed(&self.page_url, u)) {
+                    match Url::parse(&url).ok().filter(|u| u.scheme() == "blob" || allowed(&self.page_url, u)) {
+                        Some(target) if target.scheme() == "blob" => {
+                            let source = self.security.module_of_blob(target, || self.js.blob(&url));
+                            self.note_failure(Some(url.clone()), &source);
+                            self.answers.push_back(Answer::Module(url.clone(), source.map(|text| (url, text))));
+                        }
                         Some(target) => {
                             let request = self.module_requests.remove(&url).unwrap_or_else(|| SubresourceRequest {
                                 nonce: self.nonce.clone(),
@@ -953,6 +960,8 @@ impl Driver {
         self.send_requests();
         self.obey_sockets();
         self.send_for_drawn();
+        let violations = self.security.take_violations(self.services.borrow().referrer.as_deref());
+        self.answers.extend(violations.into_iter().map(|v| Answer::Violation(Box::new(v))));
         self.drain_mutations();
     }
 
@@ -997,6 +1006,7 @@ impl Driver {
                         args.extend(news.change.map(JsValue::String));
                         js.bootstrap("web_storage", &args)?;
                     }
+                    Answer::Violation(what) => js.policy_violated(None, &what),
                     Answer::Letter(_) => {}
                 }
                 Ok(())

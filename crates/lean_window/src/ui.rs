@@ -8,6 +8,7 @@ use lean_paint::{
     render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
     ImageStore, Point, Rect,
 };
+use lean_shell::session::FullscreenName;
 
 use crate::downloads::{Act, Row};
 use crate::tiles::to_argb;
@@ -37,6 +38,8 @@ const INK: Color = Color::rgb(32, 33, 36);
 const FAINT: Color = Color::rgb(150, 153, 158);
 const ACCENT: Color = Color::rgb(26, 115, 232);
 const HOVER: Color = Color::rgba(0, 0, 0, 20);
+
+const ESCAPE: &str = "fills the screen. Press Esc to leave.";
 
 /// Something that can be clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,9 @@ pub struct State<'a> {
     pub hover: Option<Zone>,
     /// There are downloads to list.
     pub downloads: bool,
+    /// The host of the document that fills the screen. That is all there is
+    /// to see then, and the way out.
+    pub full: Option<&'a FullscreenName>,
 }
 
 fn tab_width(width: f32, count: usize) -> f32 {
@@ -238,10 +244,33 @@ impl Toolbar {
         );
     }
 
+    /// Who fills the screen: always the page, which may cover its frames, and
+    /// the frame that has asked. Both keep their ends if there is little room.
+    fn who(&self, name: &FullscreenName, room: f32) -> String {
+        let Some(frame) = &name.frame else { return self.end_of(&name.page, room) };
+        let of = |page: &str, frame: &str| format!("{page}, with a frame of {frame}");
+        let all = of(&name.page, frame);
+        if self.width_of(&all) <= room {
+            return all;
+        }
+        let half = (room - self.width_of(&of("", ""))) / 2.0;
+        // What one does not need is for the other.
+        let (a, b) = (self.width_of(&name.page), self.width_of(frame));
+        let page = self.end_of(&name.page, half.max(2.0 * half - b));
+        of(&page, &self.end_of(frame, half.max(2.0 * half - a)))
+    }
+
     /// Draws everything for a window `width` device pixels wide.
     pub fn draw(&mut self, s: &State, width: u32, scale: f32) {
         let w = width as f32 / scale;
         let mut l = DisplayList::new();
+        if let Some(name) = s.full {
+            l.fill_rect(Rect::new(0.0, 0.0, w, HEIGHT), INK);
+            let name = self.who(name, w - 32.0);
+            self.centered(&mut l, &name, TEXT, Rect::new(0.0, 12.0, w, 22.0), SURFACE);
+            self.centered(&mut l, ESCAPE, TEXT, Rect::new(0.0, 38.0, w, 22.0), SURFACE);
+            return self.keep(&l, width, scale);
+        }
         l.fill_rect(Rect::new(0.0, 0.0, w, TABS), STRIP);
         l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), SURFACE);
 
@@ -351,9 +380,22 @@ impl Toolbar {
         }
         l.pop_clip();
         l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
+        self.keep(&l, width, scale);
+    }
 
+    /// The end of a host, as much as there is room for: that is what says who
+    /// it belongs to.
+    fn end_of(&self, host: &str, room: f32) -> String {
+        if self.width_of(host) <= room {
+            return host.to_owned();
+        }
+        let mut starts = host.char_indices().map(|(i, _)| format!("…{}", &host[i..])).skip(1);
+        starts.find(|t| self.width_of(t) <= room).unwrap_or_default()
+    }
+
+    fn keep(&mut self, l: &DisplayList, width: u32, scale: f32) {
         let height = (HEIGHT * scale).round() as u32;
-        if let Ok(p) = render(&l, &self.images, &self.fonts, width, height, scale, SURFACE) {
+        if let Ok(p) = render(l, &self.images, &self.fonts, width, height, scale, SURFACE) {
             self.pixels = to_argb(p.data());
             self.size = (width, height);
         }
@@ -496,6 +538,35 @@ mod tests {
     }
 
     #[test]
+    fn a_long_host_shows_its_end() {
+        let t = Toolbar::new();
+        assert_eq!(t.end_of("a.test", 300.0), "a.test");
+        let long = format!("www.bank.test.{}.evil.example:8443", "x".repeat(200));
+        let shown = t.end_of(&long, 300.0);
+        assert!(shown.starts_with('…') && shown.ends_with(".evil.example:8443"), "{shown}");
+        assert!(!shown.contains("bank") && t.width_of(&shown) <= 300.0);
+        assert_eq!(t.end_of(&long, 0.0), "");
+    }
+
+    #[test]
+    fn the_page_is_named_before_its_frame() {
+        let t = Toolbar::new();
+        let of = |page: &str, frame: &str| FullscreenName { page: page.into(), frame: Some(frame.into()) };
+        assert_eq!(t.who(&FullscreenName { page: "a.test".into(), frame: None }, 400.0), "a.test");
+        assert_eq!(t.who(&of("a.test", "b.test"), 400.0), "a.test, with a frame of b.test");
+        let long = |end: &str| format!("bank.test.{}.{end}", "x".repeat(200));
+        for (name, page, frame) in [
+            (of(&long("evil.example"), "bank.test"), ".evil.example", "bank.test"),
+            (of("evil.example", &long("b.test")), "evil.example", ".b.test"),
+            (of(&long("evil.example"), &long("b.test")), ".evil.example", ".b.test"),
+        ] {
+            let shown = t.who(&name, 500.0);
+            let (a, b) = shown.split_once(", with a frame of ").unwrap();
+            assert!(a.ends_with(page) && b.ends_with(frame) && t.width_of(&shown) <= 501.0, "{shown}");
+        }
+    }
+
+    #[test]
     fn drawing_and_caret_positions() {
         let mut t = Toolbar::new();
         let mut edit = LineEdit::default();
@@ -510,6 +581,7 @@ mod tests {
             focused: true,
             hover: None,
             downloads: true,
+            full: None,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = t.pixels();

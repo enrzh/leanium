@@ -410,6 +410,7 @@ fn run(
     // Whether every answer so far lets the page see its times.
     let timed = Cell::new(true);
 
+    let asked = url.clone();
     let mut unfollowed = false;
     let (response, exposed) = loop {
         upgrade(page, &mut url, request.destination)?;
@@ -417,7 +418,7 @@ fn run(
             nonce: &request.nonce,
             integrity: request.integrity.first().map_or("", String::as_str),
             parser_inserted: request.parser_inserted,
-            redirected: redirects > 0,
+            redirected_from: (redirects > 0).then_some(&asked),
         };
         page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
 
@@ -759,7 +760,7 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
     Err(format!("not a {what} ({kind}{})", if nosniff { ", nosniff" } else { "" }))
 }
 
-fn is_javascript(mime: &str) -> bool {
+pub(super) fn is_javascript(mime: &str) -> bool {
     matches!(
         mime,
         "text/javascript"

@@ -76,6 +76,14 @@ impl JsHost for Relay {
         self.0.borrow_mut().trusted_types_violated(sink, text)
     }
 
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        self.0.borrow_mut().worker_trusted_types(worker, url)
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        self.0.borrow_mut().worker_types_violated(worker, sink, text)
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.0.borrow_mut().element_nonce(node, nonce)
     }
@@ -414,6 +422,10 @@ impl JsHost for Relay {
 
     fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
         self.0.borrow_mut().push_history(url, replace, state)
+    }
+
+    fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.0.borrow_mut().push_fragment(url, replace, state)
     }
 
     fn history_length(&mut self) -> Option<u32> {
