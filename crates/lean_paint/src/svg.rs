@@ -11,9 +11,9 @@ use crate::svg_depth::is_shallow;
 use crate::svg_text::SvgFonts;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{Pixmap, Rect, Transform};
 use usvg::roxmltree::{Document, Node, ParsingOptions};
-use usvg::{FontResolver, ImageHrefResolver, Options, Resolvers, Tree};
+use usvg::{FontResolver, Group, ImageHrefResolver, ImageKind, Options, Paint, Resolvers, Tree};
 
 /// Large images are drawn in square pieces of this size, as needed.
 pub(crate) const PIECE: u32 = 1024;
@@ -22,6 +22,14 @@ const MAX_DEPTH: u32 = 128;
 const MAX_NODES: u32 = 500_000;
 /// Nesting of drawings embedded in drawings.
 const MAX_EMBEDDED: u32 = 2;
+/// Pieces that the line of a path may be cut into, and how many if they are
+/// wider than long, so that they overlap.
+const MAX_DASHES: (f32, f32) = (1e5, 1e4);
+/// Pixels of one tile of a pattern; `resvg` always draws all of them.
+const MAX_PATTERN: f32 = (32 << 20) as f32;
+/// Pixels from the first one to the end of a path. From 2e6 on, `tiny-skia`
+/// panics at some paths.
+const MAX_REACH: f32 = 5e5;
 /// Pixels of an embedded photo; `resvg` always decodes all of them.
 const MAX_EMBEDDED_PIXELS: u64 = 64 << 20;
 
@@ -281,6 +289,74 @@ pub(crate) fn tree(doc: &Document, font: &dyn FontResolver) -> Option<Tree> {
     Tree::from_xmltree(doc, &options, &resolvers).ok()
 }
 
+/// Whether `resvg` gets through a drawing: no path reaches so far from the
+/// pixmap that `tiny-skia` loses its place and panics, and no pattern or line
+/// takes all the memory or time there is.
+fn is_modest(group: &Group, ts: Transform) -> bool {
+    group.children().iter().all(|node| {
+        let own = ts.pre_concat(node.abs_transform());
+        if let usvg::Node::Path(path) = node {
+            let far = |r: Rect| {
+                let most = r.left().abs().max(r.right().abs());
+                most.max(r.top().abs()).max(r.bottom().abs()) > MAX_REACH
+            };
+            // As far as the corners of its line may go.
+            let line = path
+                .stroke()
+                .map_or(0.0, |s| s.width().get() * s.miterlimit().get());
+            let area = path
+                .data()
+                .bounds()
+                .outset(line, line)
+                .and_then(|r| r.transform(own));
+            let paints = [
+                path.fill().map(|f| f.paint()),
+                path.stroke().map(|s| s.paint()),
+            ];
+            return !area.is_none_or(far)
+                && path.stroke().is_none_or(|s| has_few_dashes(path.data(), s))
+                && paints.into_iter().flatten().all(|p| match p {
+                    Paint::Pattern(p) => {
+                        // It is drawn on a pixmap of its own.
+                        let (x, y) = own.pre_concat(p.transform()).get_scale();
+                        let pixels = p.rect().width() * x * p.rect().height() * y;
+                        pixels <= MAX_PATTERN && is_modest(p.root(), Transform::from_scale(x, y))
+                    }
+                    _ => true,
+                });
+        }
+        match node {
+            usvg::Node::Group(group) => {
+                let mut clips = std::iter::successors(group.clip_path(), |c| c.clip_path());
+                let mut masks = std::iter::successors(group.mask(), |m| m.mask());
+                is_modest(group, ts)
+                    && clips.all(|c| is_modest(c.root(), own.pre_concat(c.transform())))
+                    && masks.all(|m| is_modest(m.root(), own))
+            }
+            usvg::Node::Text(text) => is_modest(text.flattened(), ts),
+            usvg::Node::Image(image) => match image.kind() {
+                ImageKind::SVG(tree) => is_modest(tree.root(), own),
+                _ => true,
+            },
+            usvg::Node::Path(_) => true,
+        }
+    })
+}
+
+/// Whether the line of a path has not too many dashes. The time that `tiny-skia`
+/// needs grows with their square if they overlap.
+fn has_few_dashes(path: &tiny_skia::Path, stroke: &usvg::Stroke) -> bool {
+    let Some(dashes) = stroke.dasharray() else {
+        return true;
+    };
+    // The way through all points is as long as the line or longer.
+    let way: f32 = path.points().windows(2).map(|p| p[0].distance(p[1])).sum();
+    let round: f32 = dashes.iter().sum();
+    let wide = stroke.width().get() > round;
+    let most = if wide { MAX_DASHES.1 } else { MAX_DASHES.0 };
+    way / round * dashes.len() as f32 <= most
+}
+
 /// Draws one piece of an image that passed [`intrinsic_size`].
 pub(crate) fn rasterize(
     data: &[u8],
@@ -312,6 +388,9 @@ pub(crate) fn rasterize(
     }
     let mut pixmap = Pixmap::new(width, height)?;
     let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, dx - x as f32, dy - y as f32);
+    if !is_modest(tree.root(), ts) {
+        return None;
+    }
     resvg::render(&tree, ts, &mut pixmap.as_mut());
     Some(Pixels {
         cut: None,
@@ -376,6 +455,35 @@ fn with_attributes(text: &str, root: &Node, set: &[(&str, String)]) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each of these ended the process or took many seconds in `resvg`.
+    #[test]
+    fn immodest_drawings_are_left_out() {
+        let draw = |content: &str| {
+            let head = "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'";
+            let text = format!("{head}{content}</svg>");
+            assert!(intrinsic_size(text.as_bytes()).is_some(), "{text}");
+            rasterize(text.as_bytes(), &Request::whole(33, 21), None)
+        };
+        for bad in [
+            " viewBox='0 0 4 1e-30' preserveAspectRatio='xMidYMid slice'><circle r='23' cx='16'/>",
+            "><circle r='99999999999999999999' cx='1e9'/>",
+            "><clipPath id='c' transform='scale(1e9)'><circle r='7'/></clipPath><rect width='9' height='9' clip-path='url(#c)'/>",
+            "><mask id='m'><circle r='1e9' fill='red'/></mask><rect width='9' height='9' mask='url(#m)'/>",
+            "><pattern id='p' width='3e4' height='1e9' patternUnits='userSpaceOnUse'><circle r='2'/></pattern><rect width='9' height='9' fill='url(#p)'/>",
+            "><path d='M0 9h1e5' stroke='red' stroke-width='1e4' stroke-dasharray='1'/>",
+        ] {
+            assert!(draw(bad).is_none(), "{bad}");
+        }
+        for good in [
+            "><circle r='5e4' cx='9'/>",
+            "><path d='M0 9h1e4' stroke='red' stroke-width='1' stroke-dasharray='2 1'/>",
+            "><clipPath id='c' transform='scale(9)'><circle r='7'/></clipPath><rect width='9' height='9' clip-path='url(#c)'/>",
+            "><pattern id='p' width='30' height='10' patternUnits='userSpaceOnUse'><circle r='2'/></pattern><rect width='9' height='9' fill='url(#p)'/>",
+        ] {
+            assert!(draw(good).is_some(), "{good}");
+        }
+    }
 
     #[test]
     fn sizes_are_read() {
