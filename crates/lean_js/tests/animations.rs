@@ -16,6 +16,8 @@ use lean_js::{
 #[derive(Default)]
 struct Stage {
     now: f64,
+    /// How long it takes to make styles.
+    slow: f64,
     all: BTreeMap<AnimationNumber, (AnimationRequest, AnimationSource)>,
     last: AnimationNumber,
     dropped: Vec<AnimationNumber>,
@@ -122,7 +124,10 @@ impl JsHost for Host {
         s.all.remove(&id);
         s.dropped.push(id);
     }
-    fn computed_style(&mut self, _: &DomView, _: NodeId, _: &str) -> Option<String> {
+    fn computed_style(&mut self, view: &DomView, _: NodeId, _: &str) -> Option<String> {
+        let mut s = self.0.borrow_mut();
+        s.times.push(view.timeline());
+        s.now += s.slow;
         Some("block".to_owned())
     }
 }
@@ -317,4 +322,37 @@ fn styles_take_what_the_host_knows() {
     host.0.borrow_mut().checks = 0;
     run(&mut js, "for (let i = 0; i < 1000; i++) { s.top = i + 'px'; s.display = i % 2 ? 'none' : 'block'; } 0");
     assert!(host.0.borrow().checks < 10, "{}", host.0.borrow().checks);
+}
+
+#[test]
+fn a_task_and_a_frame_have_one_time() {
+    let (mut js, host) = stage();
+    host.0.borrow_mut().slow = 7.0;
+    run(&mut js, "getComputedStyle(p).display");
+    assert_eq!(host.0.borrow().times.last(), Some(&None), "nobody has asked for animations");
+    run(&mut js, "a = p.animate({ left: ['0px', '9px'] }, 100); 0");
+    frame(&mut js, &host, 20.0);
+    host.0.borrow_mut().now = 50.0;
+    check(&mut js, &[("getComputedStyle(p).display; [a.currentTime, document.timeline.currentTime].join()", "30,50")]);
+    assert_eq!(host.0.borrow().times.last(), Some(&Some(50.0)));
+    // The frame has the time the host has moved to, however late it is.
+    run(&mut js, "requestAnimationFrame((t) => { getComputedStyle(p).display; at = [t, document.timeline.currentTime].join() })");
+    js.deliver_animations(60.0, &[]);
+    host.0.borrow_mut().now = 64.0;
+    js.run_animation_frame();
+    check(&mut js, &[("at", "60,60")]);
+    assert_eq!(host.0.borrow().times.last(), Some(&Some(60.0)));
+}
+
+#[test]
+fn an_animation_without_speed_stands_where_it_is() {
+    let (mut js, host) = stage();
+    run(&mut js, "a = p.animate({ left: ['0px', '9px'] }, 100); 0");
+    frame(&mut js, &host, 10.0);
+    frame(&mut js, &host, 40.0);
+    run(&mut js, "a.playbackRate = 0; 0");
+    frame(&mut js, &host, 60.0);
+    check(&mut js, &[("a.currentTime", "30")]);
+    let clock = host.0.borrow().all[&1].0.clock;
+    assert_eq!((clock.hold, clock.rate), (Some(30.0), 0.0));
 }

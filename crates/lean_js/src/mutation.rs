@@ -1,5 +1,6 @@
 //! The record of DOM changes made by script.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use lean_dom::{Atom, Document, NodeId};
@@ -173,6 +174,63 @@ const MAX_LOGGED: usize = 1 << 14;
 /// Bytes of old attribute values kept in the log.
 const MAX_LOGGED_BYTES: usize = 1 << 20;
 
+/// Ids of freed nodes kept for the host, and four for each view between them.
+const MAX_FREED: usize = 100_000;
+
+/// The nodes that were freed since the host last asked: more of them, and in
+/// less room, than the log of all changes has. Off until it asks.
+#[derive(Default)]
+struct FreedNodes {
+    on: Cell<bool>,
+    ids: Vec<NodeId>,
+    /// Where in `ids` those begin that were freed after a view, with its
+    /// version. Hosts know no other versions.
+    views: Vec<(u64, u32)>,
+    /// All that were freed after this version are in `ids`.
+    base: Cell<u64>,
+    /// The latest version the host has asked with: it knows what was before.
+    read: Cell<u64>,
+}
+
+impl FreedNodes {
+    /// `seen` is the version of the last view, `version` that of this change.
+    fn push(&mut self, seen: u64, version: u64, node: NodeId) {
+        if self.views.last().is_none_or(|v| v.0 != seen) {
+            let old = self.views.partition_point(|v| v.0 < self.read.get());
+            let start = self.views.get(old).map_or(self.ids.len(), |v| v.1 as usize);
+            if start > 0 {
+                self.base.set(self.base.get().max(self.read.get()));
+                self.ids.drain(..start);
+                self.views.drain(..old);
+                for view in &mut self.views {
+                    view.1 -= start as u32;
+                }
+                if self.ids.is_empty() {
+                    (self.ids, self.views) = Default::default();
+                }
+            }
+            self.views.push((seen, self.ids.len() as u32));
+        }
+        self.ids.push(node);
+        if self.ids.len() + 4 * self.views.len() > MAX_FREED {
+            (self.ids, self.views) = Default::default();
+            self.base.set(version);
+        }
+    }
+
+    fn since(&self, now: u64, version: u64) -> Option<&[NodeId]> {
+        if !self.on.replace(true) {
+            self.base.set(now);
+        }
+        self.read.set(self.read.get().max(version));
+        if version < self.base.get() {
+            return None;
+        }
+        let at = self.views.partition_point(|v| v.0 < version);
+        Some(self.views.get(at).map_or(&[], |v| &self.ids[v.1 as usize..]))
+    }
+}
+
 /// The latest changes, for hosts that keep style or layout up to date while a
 /// script runs. It is off, and costs a branch per change, until a host is
 /// asked about layout or style for the first time, and it goes off again when
@@ -190,6 +248,7 @@ pub(crate) struct ChangeLog {
     seen: u64,
     /// Bytes of old values in `entries`.
     bytes: usize,
+    freed: FreedNodes,
     /// What the next record needs to know from before the change.
     pub old: Option<Box<str>>,
     pub next: Option<NodeId>,
@@ -212,6 +271,27 @@ impl ChangeLog {
     /// Forgets everything: the next answer is "all of it changed".
     pub fn reset(&mut self) {
         *self = ChangeLog::default();
+    }
+
+    /// There were too many changes. What was freed is known nevertheless.
+    fn lose(&mut self) {
+        *self = ChangeLog {
+            freed: std::mem::take(&mut self.freed),
+            seen: self.seen,
+            ..ChangeLog::default()
+        };
+    }
+
+    /// Notes a freed node, also while the log is off.
+    #[inline]
+    pub fn note_freed(&mut self, version: u64, node: NodeId) {
+        if self.freed.on.get() {
+            self.freed.push(self.seen, version, node);
+        }
+    }
+
+    pub fn freed_since(&self, version: u64) -> Option<&[NodeId]> {
+        self.freed.since(self.seen, version)
     }
 
     fn weight(change: &DomChange) -> usize {
@@ -268,7 +348,7 @@ impl ChangeLog {
                 break;
             };
             if at > self.seen {
-                self.reset();
+                self.lose();
                 return;
             }
             self.bytes -= Self::weight(&dropped);
@@ -288,7 +368,7 @@ impl ChangeLog {
             self.shadow.drain(..old);
             self.base = self.base.max(self.seen);
             if old == 0 {
-                self.reset();
+                self.lose();
             }
         }
     }
@@ -314,5 +394,7 @@ impl ChangeLog {
         self.entries.capacity() * std::mem::size_of::<(u64, DomChange)>()
             + self.shadow.capacity() * std::mem::size_of::<(u64, ShadowChange)>()
             + self.bytes
+            + self.freed.ids.capacity() * std::mem::size_of::<NodeId>()
+            + self.freed.views.capacity() * std::mem::size_of::<(u64, u32)>()
     }
 }

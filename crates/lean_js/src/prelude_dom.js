@@ -4,7 +4,8 @@
   expose('event', undefined);
   const later = (f) => { setTimeout(f, 0); };
   const illegal = (name, parent) => {
-    const cls = { [name]: class extends (parent ?? Object) { constructor(key) { guard(key); super(); } } }[name];
+    const cls = parent ? { [name]: class extends parent { constructor(...[key]) { guard(key); super(); } } }[name]
+      : { [name]: class { constructor(...[key]) { guard(key); } } }[name];
     tag(cls, name);
     return cls;
   };
@@ -117,7 +118,7 @@
     if (CSSStyleDeclaration) return CSSStyleDeclaration;
     CSSStyleDeclaration = class CSSStyleDeclaration {
       #source; #text = null; #map; #computed;
-      constructor(key, source, computed = false) {
+      constructor(...[key, source, computed = false]) {
         guard(key);
         this.#source = source;
         this.#computed = computed;
@@ -216,7 +217,7 @@
     }
     return style;
   };
-  const getComputedStyle = (element, pseudo) => {
+  const getComputedStyle = (element, pseudo = undefined) => {
     if (!isElement(element)) throw new TypeError("parameter 1 is not of type 'Element'");
     const read = pseudo ? () => '' : (name) => native.computed(element, name) ?? '';
     return new (styleClass())(only, { value: read }, true);
@@ -362,7 +363,7 @@
     const plainBlock = (header, style) => `${header} { ${style && `${style} `}}`;
     class CSSRule {
       #s;
-      constructor(key, s, parent, sheet) {
+      constructor(...[key, s, parent, sheet]) {
         guard(key);
         this.#s = s;
         s.rule = this;
@@ -449,6 +450,7 @@
     const holdsRules = (cls) => define(cls.prototype, {
       get cssRules() { return rulesOf(of(this)); },
       insertRule(text, index = 0) {
+        need(arguments, 1);
         const s = of(this);
         const [at] = insert(rulesOf(s), text, index, this, s.sheet, s.nests);
         changed(s);
@@ -484,11 +486,11 @@
       s.prelude = selector;
       changed(s);
     };
-    cls('CSSStyleRule', CSSRule, {
+    const grouping = cls('CSSGroupingRule', CSSRule);
+    cls('CSSStyleRule', grouping, {
       get selectorText() { return of(this).prelude; },
       set selectorText(v) { setSelector(this, v); },
     });
-    const grouping = cls('CSSGroupingRule', CSSRule);
     const condition = cls('CSSConditionRule', grouping, {
       get conditionText() { return of(this).media?.mediaText ?? of(this).prelude; },
     });
@@ -553,7 +555,7 @@
       get prefix() { return of(this).prefix; },
     });
     cls('CSSNestedDeclarations', CSSRule);
-    [classes.CSSStyleRule, grouping].forEach(holdsRules);
+    holdsRules(grouping);
     for (const name of ['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations']) hasStyle(classes[name]);
 
     const keyframe = (text) => {
@@ -684,7 +686,7 @@
     class CSSStyleSheet extends the('StyleSheet') {
       #owner; #text = ''; #rules = null; #seen = null; #media;
       disabled = false;
-      constructor(key, owner) {
+      constructor(key = undefined, ...[owner]) {
         super(only);
         this.#owner = key === only ? owner : null;
         if (key !== only && key !== undefined) {
@@ -712,7 +714,8 @@
         const text = this.#source();
         if (text !== this.#seen) {
           this.#seen = text;
-          const rules = splitRules(stripComments(text)).map((t) => parse(t, null, this, false)).filter(Boolean);
+          const rules = splitRules(stripComments(text)).map((t) => parse(t, null, this, false))
+            .filter((rule) => rule !== null && (this.#owner !== null || of(rule).kind !== 'import'));
           this.#rules = asList('CSSRuleList', rules);
         }
         return this.#rules;
@@ -731,6 +734,11 @@
         this.#seen = this.#source();
       }
       insertRule(text, index = 0) {
+        need(arguments, 1);
+        // The host could not load it.
+        if (this.#owner === null && /^\s*@import\b/i.test(stripComments(text = `${text}`))) {
+          throw new DOMException('a sheet made by script cannot import others', 'SyntaxError');
+        }
         const rules = this.cssRules;
         const [at, clean] = insert(rules, text, index, null, this, false);
         if (at === rules.length - 1 && this.#owner?.localName === 'style') {
@@ -742,6 +750,7 @@
         return at;
       }
       deleteRule(index) {
+        need(arguments, 1);
         remove(this.cssRules, index);
         this.#rewrite();
       }
@@ -1035,7 +1044,7 @@
   const putAttribute = (element, attr) => {
     const uri = attr.namespaceURI;
     if (uri === null) element.setAttribute(attr.name, attributeText(attr));
-    else rare(5).setAttributeNS(element, uri, attr.name, attributeText(attr));
+    else element.setAttributeNS(uri, attr.name, attributeText(attr));
   };
   section('Attr NamedNodeMap', () => {
     class Attr {
@@ -1914,6 +1923,7 @@
           dispatch(this, new Event('change', { bubbles: true }), true);
         }
       }
+      if (kept && /^(?:color|date|datetime-local|file|month|time|week)$/.test(type)) rare(8).activation(2, this);
     },
     attachInternals() {
       const definition = definitions.get(this.localName);
@@ -1954,6 +1964,10 @@
     return ValidityState;
   });
   section('ElementInternals', () => {
+    const internalsHere = (it) => {
+      internals.formValue(it);
+      return it;
+    };
     class ElementInternals {
       #element; #value = null; #flags = {}; #message = '';
       constructor(key, element) {
@@ -2005,6 +2019,18 @@
       }
       reportValidity() { return this.checkValidity(); }
     }
+    const said = new WeakMap();
+    for (const name of ownKeys(Element.prototype)) {
+      if (typeof name !== 'string' || name !== 'role' && !/^aria[A-Z]/.test(name)) continue;
+      const list = name.endsWith('Elements');
+      accessor(ElementInternals.prototype, name, function get() {
+        return said.get(internalsHere(this))?.[name] ?? null;
+      }, function set(v) {
+        let all = said.get(internalsHere(this));
+        if (all === undefined) said.set(this, all = create(null));
+        all[name] = v === null || v === undefined ? null : list ? Object.freeze([...v]) : name.endsWith('Element') ? v : `${v}`;
+      });
+    }
     tag(ElementInternals);
     return { ElementInternals };
   });
@@ -2044,7 +2070,7 @@
   const attachShadow = (host, init) => {
     const mode = `${init?.mode}`;
     if (mode !== 'open' && mode !== 'closed') throw new TypeError(`'${mode}' is not a mode of a shadow root`);
-    if (definitions.get(host.localName)?.disabled.has('shadow')) {
+    if (definitionOf(host)?.disabled.has('shadow')) {
       throw new DOMException('the element does without a shadow root', 'NotSupportedError');
     }
     const root = rare(5).attachShadow(host, mode === 'closed', !!init.delegatesFocus,
@@ -2401,6 +2427,22 @@
   const constructing = []; // elements being upgraded
   const defined = new Map(); // whenDefined promises
   const nativeCreate = Document.prototype.createElement;
+  // What `createElement` was given as `is`: element -> name. In markup it is
+  // the attribute.
+  // `on`: whether there are definitions that extend an element of HTML.
+  const extended = { names: new WeakMap(), on: false, createNS: Document.prototype.createElementNS };
+  // The definition for an element, or undefined.
+  const definitionOf = (element) => {
+    const { localName } = element;
+    const own = definitions.get(localName);
+    if (own !== undefined && own.localName === localName) return own;
+    if (!extended.on) return undefined;
+    const now = upgraded.get(element);
+    if (now) return now;
+    const name = extended.names.get(element) ?? apply(getAttribute, element, ['is']);
+    const definition = name === null ? undefined : definitions.get(name);
+    return definition?.localName === localName ? definition : undefined;
+  };
 
   const attributeChanged = (element, definition, name, old, value) => {
     if (definition.observed.has(name) && definition.attributeChanged) {
@@ -2434,7 +2476,7 @@
   // Called by native code: 0 connected, 1 disconnected, 2 attribute, 3 made as
   // a copy, 4 moved by `moveBefore`.
   const reactions = (element, kind, name, old) => {
-    const definition = definitions.get(element.localName);
+    const definition = definitionOf(element);
     if (definition === undefined) {
       if (kind === 2 && element.localName === 'canvas') canvasParts?.resized(element);
       return;
@@ -2478,7 +2520,8 @@
   // `new.target` of an HTMLElement constructor call -> the element.
   const { createTextNode, createComment, createDocumentFragment } = Document.prototype;
   // `kind`: 1 for a text, 2 a comment, 3 a fragment, 4 a document, 0 an
-  // element, for which `newTarget` has to be known.
+  // element, for which `newTarget` has to be known and `data` is the prototype
+  // of the interface that was called, if it is not HTMLElement.
   const construct = (newTarget, kind = 0, data = undefined) => {
     if (kind > 0) {
       const node = kind === 1 ? apply(createTextNode, document, [data === undefined ? '' : `${data}`])
@@ -2492,13 +2535,18 @@
     }
     const definition = byConstructor.get(newTarget);
     if (definition === undefined) throw new TypeError('Illegal constructor');
+    const extending = definition.localName !== definition.name;
+    if (extending === (data === undefined)) throw new TypeError('Illegal constructor');
     const waiting = constructing[constructing.length - 1];
-    if (waiting !== undefined && definitions.get(waiting.localName) === definition) {
+    if (waiting !== undefined && definitionOf(waiting) === definition) {
       constructing[constructing.length - 1] = undefined;
       return waiting;
     }
-    const element = apply(nativeCreate, document, [definition.name]);
-    setPrototypeOf(element, newTarget.prototype);
+    const element = apply(nativeCreate, document, [definition.localName]);
+    if (extending && getPrototypeOf(element) !== data) throw new TypeError('Illegal constructor');
+    const { prototype } = newTarget;
+    if (typeof prototype === 'object' && prototype !== null) setPrototypeOf(element, prototype);
+    if (extending) extended.names.set(element, definition.name);
     upgraded.set(element, definition);
     return element;
   };
@@ -2506,7 +2554,7 @@
   const upgradeTree = (root, name) => {
     if (definitions.size === 0) return;
     for (const element of native.customElements(root, name)) {
-      const definition = definitions.get(element.localName);
+      const definition = definitionOf(element);
       if (definition && !upgraded.has(element)) {
         upgrade(element, definition);
         if (element.isConnected && upgraded.get(element)) guarded(() => reactions(element, 0));
@@ -2526,9 +2574,12 @@
         if (definitions.has(name) || byConstructor.has(constructor)) {
           throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
         }
-        if (options?.extends) {
-          native.log(3, `customized built-in elements are not supported: ${name}`);
-          return;
+        let localName = name;
+        if (options !== undefined && options !== null && options.extends !== undefined) {
+          localName = `${options.extends}`;
+          if (validName.test(localName) || getPrototypeOf(apply(nativeCreate, document, [localName])) === window.HTMLUnknownElement.prototype) {
+            throw new DOMException(`"${localName}" is not an element that can be extended`, 'NotSupportedError');
+          }
         }
         const { prototype } = constructor;
         if (typeof prototype !== 'object' || prototype === null) throw new TypeError('the constructor has no prototype');
@@ -2538,7 +2589,7 @@
           return f && forLater(f);
         };
         const definition = {
-          name, constructor, prototype,
+          name, localName, constructor, prototype,
           connected: callback('connected'),
           disconnected: callback('disconnected'),
           connectedMove: callback('connectedMove'),
@@ -2546,7 +2597,7 @@
           attributeChanged: callback('attributeChanged'),
           observed: new Set(),
           disabled: new Set([...constructor.disabledFeatures ?? []].map(String)),
-          formAssociated: constructor.formAssociated ? Object : undefined,
+          formAssociated: localName === name && constructor.formAssociated ? Object : undefined,
         };
         if (definition.attributeChanged) {
           definition.observed = new Set([...constructor.observedAttributes ?? []].map(String));
@@ -2559,10 +2610,26 @@
         }
         if (definitions.has(name)) throw new DOMException(`"${name}" was defined meanwhile`, 'NotSupportedError');
         if (definitions.size === 0) {
+          // An element that is there already, with what its class says.
+          const made = (element, definition) => {
+            if (definition !== undefined) upgrade(element, definition);
+            return element;
+          };
+          const isOf = (options) => (typeof options === 'object' && options !== null && options.is !== undefined ? `${options.is}` : null);
+          const named = (element, is) => {
+            if (is === null) return element;
+            extended.names.set(element, is);
+            return made(element, definitionOf(element));
+          };
           define(Document.prototype, {
-            createElement(tagName, options) {
-              const definition = definitions.get(tagName) ?? definitions.get(`${tagName}`.toLowerCase());
-              if (definition === undefined) return apply(nativeCreate, this, [tagName, options]);
+            createElement(tagName, options = undefined) {
+              if (arguments.length === 0) need(arguments, 1);
+              tagName = `${tagName}`;
+              const is = isOf(options);
+              const definition = definitions.get(tagName) ?? definitions.get(tagName.toLowerCase());
+              if (definition === undefined || definition.localName !== definition.name || is !== null) {
+                return named(apply(nativeCreate, this, [tagName]), is);
+              }
               try {
                 return new definition.constructor();
               } catch (e) {
@@ -2572,12 +2639,23 @@
                 return element;
               }
             },
+            createElementNS(ns, name, options = undefined) {
+              if (arguments.length < 2) need(arguments, 2);
+              const element = apply(extended.createNS, this, [ns, name]);
+              if (element.namespaceURI !== XHTML) return element;
+              const is = isOf(options);
+              return is === null ? made(element, definitionOf(element)) : named(element, is);
+            },
           });
         }
         definitions.set(name, definition);
         byConstructor.set(constructor, definition);
         native.defineElement(name);
-        upgradeTree(document, name);
+        if (localName !== name) {
+          extended.on = true;
+          native.defineElement(localName);
+        }
+        upgradeTree(document, localName);
         defined.get(name)?.resolve(constructor);
       }
       get(name) { return definitions.get(name)?.constructor; }
@@ -2598,6 +2676,11 @@
     return { CustomElementRegistry };
   });
   lazy('customElements', () => new (the('CustomElementRegistry'))(only), true);
+  // There is one for a window. Documents without a window have none.
+  define(Document.prototype, { get customElementRegistry() { return this === document ? the('customElements') : null; } });
+  for (const { prototype } of [Element, ShadowRoot]) {
+    define(prototype, { get customElementRegistry() { return this.ownerDocument === document ? the('customElements') : null; } });
+  }
 
   // ----- walking the tree -----
 
@@ -2933,7 +3016,7 @@
       return [...root.children].find((c) => names.includes(c.localName) && c.namespaceURI === XHTML) ?? null;
     };
     const make = (name) => native.madeBy(doc, isHtml ? apply(nativeCreate, document, [name])
-      : document.createElementNS(type === 'application/xhtml+xml' ? XHTML : null, name));
+      : apply(extended.createNS, document, [type === 'application/xhtml+xml' ? XHTML : null, name]));
     let implementation;
     defineProperties(doc, {
       nodeType: { value: 9 },
@@ -3107,6 +3190,7 @@
     return null;
   };
   const CSS = {
+    [Symbol.toStringTag]: 'CSS',
     escape: (value) => `${value}`.replace(/[^]/gu, (c, i, all) => {
       const code = c.codePointAt(0);
       if (code === 0) return '\uFFFD';
