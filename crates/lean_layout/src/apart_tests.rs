@@ -6,7 +6,7 @@ use lean_paint::{
 };
 use lean_style::{AnimatedPart, StyleChange};
 
-use crate::apart::{Apart, Moving};
+use crate::apart::{Apart, Moving, Stays};
 use crate::random::{random_html, smallest, Live, Random, EFFECTS, PROPS};
 use crate::tests::fonts;
 use crate::{LayoutResult, View};
@@ -50,11 +50,12 @@ fn draw_moving(out: &mut DisplayList, moving: Vec<Moving>, view: &View) {
     let images = ImageStore::new(1024);
     let by = Point::new(view.clip.x, view.clip.y);
     for m in moving {
+        let to = m.offset(view.viewport);
         if let Some(c) = m.clip {
             out.push_clip_rect(Rect::new(c.x - by.x, c.y - by.y, c.width, c.height));
         }
         out.push_opacity(m.opacity);
-        out.push_transform(Affine::translate(-by.x, -by.y).concat(&m.matrix));
+        out.push_transform(Affine::translate(to.x - by.x, to.y - by.y).concat(&m.matrix));
         out.nested_list(NestedList {
             assets: RasterAssets::new(&m.list, &fonts(), &images),
             list: m.list.into(),
@@ -109,6 +110,7 @@ fn element(live: &Live, id: &str) -> Apart {
     Apart {
         node: node(live, id),
         part: AnimatedPart::Element,
+        sticky: false,
         reach: Rect::new(0.0, 0.0, 0.0, 0.0),
     }
 }
@@ -288,6 +290,7 @@ fn part_some(html: &str, seed: u64) -> Result<(usize, usize), String> {
         .map(|(node, part)| Apart {
             node,
             part,
+            sticky: false,
             reach: Rect::new(
                 at(500.0, 500),
                 v.clip.y + at(400.0, 400),
@@ -384,6 +387,7 @@ fn move_some(html: &str, seed: u64) -> Result<usize, String> {
             let a = Apart {
                 node: n,
                 part: AnimatedPart::Element,
+                sticky: false,
                 reach: Rect::new(0.0, 0.0, 400.0, 300.0),
             };
             let _ = live.page.display_apart(&fonts(), &view(0.0, 0.0), &[a]);
@@ -478,4 +482,152 @@ fn styles_are_exchanged() {
         .page
         .move_layer(n, AnimatedPart::Element, &st)
         .is_none());
+}
+
+/// Records the sticky boxes of a page apart in a window at one place, and
+/// compares the picture with the page at others.
+fn stick_some(html: &str, seed: u64) -> Result<(usize, usize), String> {
+    let mut rng = Random(seed.wrapping_mul(0x1234_5679) | 1);
+    let sizes = "<style>*{line-height:20px!important;font-size:16px!important}</style>";
+    let live = Live::new(&format!("<!DOCTYPE html>{SHEET}{sizes}{html}"));
+    let height = live.page.content_size().height;
+    let mut at = |max: f32| rng.below(max.clamp(1.0, 2000.0) as usize) as f32;
+    let clip = Rect::new(0.0, at(height - 300.0), 400.0, 300.0);
+    let mut look = || View {
+        viewport: Rect::new(
+            at(60.0),
+            (clip.y + at(900.0) - 450.0).max(0.0),
+            800.0,
+            600.0,
+        ),
+        clip,
+        fixed: false,
+    };
+    let v = look();
+    let boxes = live.page.sticky_boxes(&fonts(), v.viewport);
+    let all: Vec<Apart> = boxes.iter().filter_map(Apart::sticky).collect();
+    let split = live.page.split(&fonts(), &v, &all);
+    let n = split.moving.len();
+    if n + split.stay.len() != all.len() || split.moving.iter().any(|m| m.stick.is_none()) {
+        return Err(format!("{n} and {:?} of {}", split.stay, all.len()));
+    }
+    let settled = |s: &Stays| matches!(s, Stays::Still | Stays::Inside | Stays::Away);
+    let same = all.len() == boxes.len() && split.stay.iter().all(|s| settled(&s.2));
+    if n == 0 {
+        return Ok((all.len(), 0));
+    }
+    let mut compared = 0;
+    for (i, w) in [v, look(), look()].iter().enumerate() {
+        // Letters are put on whole pixels where they are recorded.
+        let whole_pixels = split.moving.iter().all(|m| {
+            let to = m.offset(w.viewport);
+            to.x.fract() == 0.0 && to.y.fract() == 0.0
+        });
+        if i > 0 && !same || !whole_pixels {
+            continue;
+        }
+        // Where it was recorded, that says less.
+        compared += if i > 0 { n } else { 0 };
+        let page = live.page.display_view(&fonts(), w);
+        let wanted = pixels(&whole(page, Point::new(0.0, 0.0)));
+        let got = pixels(&together(split.page.clone(), split.moving.clone(), w));
+        let n = differ(&wanted, &got);
+        if n > 0 {
+            return Err(format!(
+                "{n} pixels at {w:?}, {i}, from {v:?}, {:?}",
+                split.stay
+            ));
+        }
+    }
+    Ok((all.len(), compared))
+}
+
+#[test]
+fn sticky_boxes_move_without_painting() {
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let (rounds, first) = (number("ROUNDS").unwrap_or(300), number("SEED").unwrap_or(1));
+    let mut props = PROPS.to_vec();
+    for _ in 0..4 {
+        props.extend([
+            "position:sticky;top:0",
+            "position:sticky;top:20px;height:40px",
+        ]);
+        props.extend(["position:sticky;bottom:10px", "height:300px"]);
+    }
+    let (mut asked, mut apart) = (0, 0);
+    for seed in first..first + rounds {
+        let mut rng = Random(seed.wrapping_mul(0x9E37_79B9) | 1);
+        let size = 10 + rng.below(40);
+        let html = random_html(&mut rng, &props, size);
+        match stick_some(&html, seed) {
+            Ok((n, m)) => (asked, apart) = (asked + n, apart + m),
+            Err(_) => {
+                let parts = html.split_inclusive('>').map(str::to_owned).collect();
+                let html = smallest(parts, |h| stick_some(h, seed).is_err());
+                panic!("seed {seed}: {:?} in {html}", stick_some(&html, seed));
+            }
+        }
+    }
+    println!("{apart} pictures of {asked} that stick");
+    assert!(rounds < 50 || apart * 6 > asked, "{apart} of {asked}");
+}
+
+#[test]
+fn why_sticky_boxes_stay() {
+    let of = |html: &str| {
+        let live = Live::new(&format!(
+            "<!DOCTYPE html><style>body{{margin:0;height:3000px}} .s{{position:sticky;top:0;\
+             height:50px;background:red}} .g{{height:900px}}</style>{html}"
+        ));
+        let v = View::of(Rect::new(0.0, 0.0, 800.0, 600.0));
+        let boxes = live.page.sticky_boxes(&fonts(), v.viewport);
+        let all: Vec<Apart> = boxes.iter().filter_map(Apart::sticky).collect();
+        let split = live.page.split(&fonts(), &v, &all);
+        assert_eq!(split.moving.len() + split.stay.len(), all.len());
+        split.stay.iter().map(|s| s.2).collect::<Vec<_>>()
+    };
+    let bar = "<div class=s>x</div>";
+    assert_eq!(of(bar), []);
+    assert_eq!(
+        of(&format!("{bar}<p style='position:relative'>x</p>")),
+        [Stays::Covered]
+    );
+    assert_eq!(of(&format!("<p style='position:relative'>x</p>{bar}")), []);
+    // Further down than it gets.
+    let far = "<div class=g></div><p style='position:relative'>x</p>";
+    assert_eq!(
+        of(&format!("<div style='height:300px'>{bar}</div>{far}")),
+        []
+    );
+    for (style, why) in [
+        ("opacity:.5", Stays::Effect),
+        ("filter:blur(2px)", Stays::Effect),
+        ("overflow:clip;border-radius:9px", Stays::Clip),
+    ] {
+        assert_eq!(
+            of(&format!("<div class=g style='{style}'>{bar}</div>")),
+            [why],
+            "{style}"
+        );
+    }
+    assert_eq!(
+        of(&format!("<div class=g style='overflow:clip'>{bar}</div>")),
+        []
+    );
+    assert_eq!(
+        of("<div class=s style='backdrop-filter:blur(2px)'></div>"),
+        [Stays::Backdrop]
+    );
+    assert_eq!(
+        of("<div class=s style='mix-blend-mode:multiply'></div>"),
+        [Stays::Blend]
+    );
+    assert_eq!(of(&format!("<div>{bar}</div>")), [Stays::Still]);
+    // One inside of another that has room to move, or none.
+    let inner = format!("<div class=s style='height:200px'>{bar}</div>");
+    assert_eq!(of(&inner), [Stays::MovesInside, Stays::NoAxes]);
+    let inner = "<div class=s><div class=s></div></div>";
+    assert_eq!(of(inner), [Stays::NoAxes]);
+    let fixed = "<div class=s><i style='position:fixed;top:0'>x</i></div>";
+    assert_eq!(of(fixed), [Stays::MovesInside]);
 }

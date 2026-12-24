@@ -80,9 +80,11 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
-use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap};
+use lean_style::{
+    AnimatedPart, ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap,
+};
 
-pub use apart::{Apart, Moving};
+pub use apart::{Apart, Moving, Split, Stays};
 pub use hit::{HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
 pub use places::{BoxIndex, ElementBox};
@@ -168,6 +170,8 @@ pub struct View {
 /// A `position: sticky` box at some scroll position, in page coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StickyBox {
+    /// The element and what of it sticks; `None` for a part of a line.
+    pub part: Option<(NodeId, AnimatedPart)>,
     /// Its border box.
     pub rect: Rect,
     /// All that is painted with it lies between this and `bottom`; infinite if
@@ -482,7 +486,8 @@ impl LayoutResult {
             clip: Rect::new(0.0, 0.0, 0.0, 0.0),
             fixed: false,
         };
-        paint::painter(self, fonts, &view, None).sticky_boxes()
+        let all = paint::painter(self, fonts, &view, None).sticky_boxes();
+        all.into_iter().map(|b| b.1).collect()
     }
 
     /// The colour behind the page: the root or body background over white.

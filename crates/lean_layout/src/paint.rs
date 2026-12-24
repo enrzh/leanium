@@ -12,7 +12,7 @@ use lean_style::{
     Position, ShapeRadius, TextDecorationStyle, Visibility,
 };
 
-use crate::apart::{Around, Parting};
+use crate::apart::{Around, Parting, Stays};
 use crate::background::average;
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
@@ -74,6 +74,8 @@ pub struct Painter<'a> {
     pub turned: u32,
     /// What to record in lists of their own, if anything.
     pub apart: Option<Box<Parting>>,
+    /// While a sticky box is recorded apart: why that is no use, if it is not.
+    pub ride: Option<Option<Stays>>,
     /// Instead of recording, look for what is at a point.
     pub probe: Option<Probe>,
     /// This is a first line with styles of its own.
@@ -154,6 +156,7 @@ pub fn painter<'a>(
         fixed: view.fixed,
         turned: 0,
         apart: None,
+        ride: None,
         probe: point.map(Probe::new),
         lead: false,
         fonts,
@@ -527,6 +530,9 @@ impl<'a> Painter<'a> {
             if let Some(a) = &mut self.apart {
                 a.fix();
             }
+            if let Some(ride) = &mut self.ride {
+                *ride = Some(Stays::MovesInside);
+            }
             self.pinned_at(id, l.owner, x, y)
         } else {
             let (dx, dy) = self.t.offset_to(id, l.owner);
@@ -534,7 +540,14 @@ impl<'a> Painter<'a> {
         };
         let fixed = (x, y);
         let (x, y) = if sticky {
-            let d = self.stuck(id, x, y);
+            let d = self.stick(id, x, y).map_or(Point::new(0.0, 0.0), |s| {
+                if let (Some(ride), true) = (&mut self.ride, s.to_viewport) {
+                    if s.axes.iter().any(|a| a.range() != (0.0, 0.0)) {
+                        *ride = Some(Stays::MovesInside);
+                    }
+                }
+                s.offset()
+            });
             let (_, up) = self.t.offset_to(id, l.owner);
             if !held && !seen(self, y + d.y - up) {
                 self.back_to(around);
@@ -587,8 +600,8 @@ impl<'a> Painter<'a> {
         let opacity = st.rare.opacity;
         if self.probe.is_some() {
             self.look_into(id, x, y, r);
-        } else if held && !cut && self.parts(id) {
-            self.record_apart(id, x, y);
+        } else if held && self.parts(id, cut) {
+            self.record_apart(id, (x, y), fixed);
         } else if opacity > 0.0 {
             let turn = st.is_transformed().then(|| transform(st, r));
             if !st.rare.backdrop_filter.is_empty() {
@@ -620,7 +633,7 @@ impl<'a> Painter<'a> {
             }
             if mode != BlendMode::Normal || opacity < 1.0 || turn.is_some() {
                 if let Some(a) = &mut self.apart {
-                    a.block();
+                    a.block(Stays::Effect);
                 }
             }
             self.effects(id, x, y, r);
@@ -663,7 +676,7 @@ impl<'a> Painter<'a> {
         let b = *self.t.b(id);
         if let Some(a) = &mut self.apart {
             if !(st.rare.filter.is_empty() && st.rare.mask_image.is_empty()) {
-                a.block();
+                a.block(Stays::Effect);
             }
         }
         // The transform goes around the mask, and that around the filter.
@@ -769,12 +782,6 @@ impl<'a> Painter<'a> {
         NONE
     }
 
-    /// How far a sticky box at (`x`, `y`) moves to stay in view.
-    fn stuck(&self, id: u32, x: f32, y: f32) -> Point {
-        self.stick(id, x, y)
-            .map_or(Point::new(0.0, 0.0), |s| s.offset())
-    }
-
     /// What moves a sticky box at (`x`, `y`); `None` if nothing does.
     fn stick(&self, id: u32, x: f32, y: f32) -> Option<Stick> {
         let t = self.t;
@@ -855,8 +862,8 @@ impl<'a> Painter<'a> {
     }
 
     /// Where the boxes that stick to the viewport are, with what they reach
-    /// up and down.
-    pub fn sticky_boxes(&self) -> Vec<StickyBox> {
+    /// up and down, and the box.
+    pub fn sticky_boxes(&self) -> Vec<(u32, StickyBox)> {
         // Outer ones come first.
         let sticky = |l: &&Layer| self.st(l.id).layout.position == Position::Sticky;
         let mut all: Vec<&Layer> = self.t.layers.iter().filter(sticky).collect();
@@ -908,12 +915,14 @@ impl<'a> Painter<'a> {
             let b = self.t.b(id);
             let (top, bottom) = self.reach_of(l, 0);
             let (x, y) = (x + d.x, y + d.y);
-            out.push(StickyBox {
+            let sticky = StickyBox {
+                part: crate::apart::part_of(self.t, id),
                 rect: Rect::new(x, y, b.w, b.h),
                 top: y + top,
                 bottom: y + bottom,
                 axes,
-            });
+            };
+            out.push((id, sticky));
         }
         out
     }

@@ -17,7 +17,7 @@ use crate::boxes::*;
 use crate::finish::{is_item, stacks, transform};
 use crate::paint::Painter;
 use crate::paint_box::intersect;
-use crate::{build, paint, LayoutResult, View};
+use crate::{build, paint, LayoutResult, StickAxis, StickyBox, View};
 
 /// An element that moves, or a part of one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,8 +26,69 @@ pub struct Apart {
     pub node: NodeId,
     /// What of it: the element itself, `::before`, `::after` or `::backdrop`.
     pub part: AnimatedPart,
-    /// All that it may touch while it moves, in page coordinates.
+    /// It is a `position: sticky` box that is to be recorded where it is
+    /// without sticking, for a window that moves it when it scrolls. See
+    /// [`Moving::stick`].
+    pub sticky: bool,
+    /// All that it may touch while it is animated, in page coordinates, for a
+    /// sticky one without sticking. How far that moves it is known here: if
+    /// nothing else does, this is an empty rectangle.
     pub reach: Rect,
+}
+
+impl Apart {
+    /// For a box that only sticks; `None` for a part of a line.
+    pub fn sticky(b: &StickyBox) -> Option<Apart> {
+        b.part.map(|(node, part)| Apart {
+            node,
+            part,
+            sticky: true,
+            reach: NOWHERE,
+        })
+    }
+}
+
+/// Why an element stays on the page; see [`LayoutResult::split`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stays {
+    /// Something that is painted later touches what it can reach.
+    Covered,
+    /// Something around it has a transform, an opacity below 1, a filter, a
+    /// mask or a blend mode.
+    Effect,
+    /// It is cut off by something that is no rectangle, or has a `clip`.
+    Clip,
+    /// It has a blend mode.
+    Blend,
+    /// It or something inside of it has a `backdrop-filter`.
+    Backdrop,
+    /// It is inside of another one that is apart, and so moves with it.
+    Inside,
+    /// A sticky box with another one inside that sticks by itself, or with
+    /// something fixed to the viewport.
+    MovesInside,
+    /// It does not stick to the viewport, or its place does not follow from
+    /// the scroll position alone; see [`StickyBox::axes`].
+    NoAxes,
+    /// A sticky box without room to move.
+    Still,
+    /// It has no box, or one that is no stacking context or a part of a line.
+    NoBox,
+    /// It cannot be seen in this part of the page, wherever it is.
+    Away,
+    /// There were too many.
+    TooMany,
+}
+
+/// A page and what moves on it; see [`LayoutResult::split`].
+#[derive(Clone, Debug, Default)]
+pub struct Split {
+    /// The page without them.
+    pub page: DisplayList,
+    /// What was recorded apart, in paint order.
+    pub moving: Vec<Moving>,
+    /// Those that are on the page, in the order of the request.
+    pub stay: Vec<(NodeId, AnimatedPart, Stays)>,
 }
 
 /// The picture of an element that moves; see
@@ -52,6 +113,21 @@ pub struct Moving {
     /// It is fixed to the viewport, itself or with something around it. Its
     /// coordinates are those for the scroll position of the view.
     pub fixed: bool,
+    /// For a sticky box that was asked for: how it moves, across and down.
+    /// `list`, `area` and `matrix` are for where it is without sticking; it
+    /// is drawn moved by the [`offset`](StickAxis::offset) of each, after the
+    /// matrix. `clip` does not move.
+    pub stick: Option<[StickAxis; 2]>,
+}
+
+impl Moving {
+    /// How far sticking moves it in a window that shows `viewport`.
+    pub fn offset(&self, viewport: Rect) -> Point {
+        let v = &viewport;
+        self.stick.map_or(Point::new(0.0, 0.0), |[x, y]| {
+            Point::new(x.offset((v.x, v.right())), y.offset((v.y, v.bottom())))
+        })
+    }
 }
 
 /// More than these are not recorded apart at a time.
@@ -65,6 +141,7 @@ const MARK: f32 = -8_388_608.0;
 const FAR: f32 = 1e7;
 
 const EVERYWHERE: Rect = Rect::new(-1e9, -1e9, 2e9, 2e9);
+const NOWHERE: Rect = Rect::new(0.0, 0.0, 0.0, 0.0);
 
 /// Where the box of a part is, if it is a layer.
 #[derive(Clone, Copy)]
@@ -108,23 +185,34 @@ impl Moves {
 pub struct Around {
     /// What the clips leave, in the coordinates of the list.
     room: Option<Rect>,
-    /// There is an effect or a clip that is no rectangle.
-    blocked: bool,
+    /// What keeps everything in here on the page.
+    blocked: Option<Stays>,
     fixed: bool,
+}
+
+/// A box to record apart.
+#[derive(Clone, Copy)]
+struct Wanted {
+    node: NodeId,
+    part: AnimatedPart,
+    /// Where an animation takes it; empty if there is none.
+    reach: Rect,
+    stick: Option<[StickAxis; 2]>,
 }
 
 /// What a painter needs to record elements apart.
 #[derive(Default)]
 pub struct Parting {
-    /// Boxes to record apart, with their position in the request.
-    wanted: HashMap<u32, (usize, NodeId, AnimatedPart)>,
+    wanted: HashMap<u32, Wanted>,
+    /// Those that were found on the way but cannot be apart.
+    stay: HashMap<u32, Stays>,
     /// These layers and those around them.
     held: HashSet<u32>,
     pub around: Around,
     /// The same outside of every clip that is open.
     outside: Vec<Around>,
     /// What was recorded, in paint order.
-    out: Vec<(usize, Moving)>,
+    out: Vec<(u32, Moving)>,
     /// The corners of those boxes on the page.
     corners: HashMap<u32, Point>,
 }
@@ -134,7 +222,9 @@ impl Parting {
     pub fn enter(&mut self, area: Rect, straight: bool) {
         self.outside.push(self.around);
         let a = &mut self.around;
-        a.blocked |= !straight;
+        if !straight {
+            a.blocked = a.blocked.or(Some(Stays::Clip));
+        }
         a.room = Some(match a.room {
             None => area,
             Some(r) => intersect(r, area).unwrap_or(Rect::new(area.x, area.y, 0.0, 0.0)),
@@ -147,8 +237,8 @@ impl Parting {
     }
 
     /// All that follows is inside of an effect.
-    pub fn block(&mut self) {
-        self.around.blocked = true;
+    pub fn block(&mut self, why: Stays) {
+        self.around.blocked = self.around.blocked.or(Some(why));
     }
 
     /// All that follows is fixed to the viewport.
@@ -321,26 +411,40 @@ impl Painter<'_> {
         self.apart.as_ref().is_some_and(|a| a.held.contains(&id))
     }
 
-    /// Whether a layer is to be recorded apart, and can be.
+    /// Whether a layer is to be recorded apart, and can be. `cut`: it has a
+    /// `clip` of its own.
     #[inline]
-    pub fn parts(&self, id: u32) -> bool {
+    pub fn parts(&mut self, id: u32, cut: bool) -> bool {
         let Some(a) = &self.apart else {
             return false;
         };
+        if !a.wanted.contains_key(&id) {
+            return false;
+        }
         let st = self.st(id);
-        a.wanted.contains_key(&id)
-            && !a.around.blocked
-            && st.rare.backdrop_filter.is_empty()
-            && st.rare.mix_blend_mode == lean_style::BlendMode::Normal
-            && stacks(st, is_item(self.t, id))
+        let why = match a.around.blocked {
+            Some(why) => Some(why),
+            _ if cut => Some(Stays::Clip),
+            _ if !st.rare.backdrop_filter.is_empty() => Some(Stays::Backdrop),
+            _ if st.rare.mix_blend_mode != lean_style::BlendMode::Normal => Some(Stays::Blend),
+            _ if !stacks(st, is_item(self.t, id)) => Some(Stays::NoBox),
+            _ => None,
+        };
+        if let (Some(a), Some(why)) = (&mut self.apart, why) {
+            a.stay.insert(id, why);
+        }
+        why.is_none()
     }
 
-    /// Records a layer at (`x`, `y`) in a list of its own.
-    pub fn record_apart(&mut self, id: u32, x: f32, y: f32) {
+    /// Records a layer in a list of its own. It is at `now`, and without
+    /// sticking `free`.
+    pub fn record_apart(&mut self, id: u32, now: (f32, f32), free: (f32, f32)) {
         // Nothing inside of it is recorded apart from it.
         let Some(mut a) = self.apart.take() else {
             return;
         };
+        let wanted = a.wanted[&id];
+        let (x, y) = if wanted.stick.is_some() { free } else { now };
         let st = self.st(id);
         let by = self.origin;
         let page = |r: Rect| Rect::new(r.x + by.x, r.y + by.y, r.width, r.height);
@@ -358,7 +462,9 @@ impl Painter<'_> {
         if blends {
             self.list.push_blend(lean_paint::BlendMode::Normal);
         }
+        self.ride = wanted.stick.map(|_| None);
         self.effects(id, x, y, r);
+        let off = self.ride.take().flatten();
         if blends {
             self.list.pop_layer();
         }
@@ -370,12 +476,14 @@ impl Painter<'_> {
         self.list.push_clip_rect(mark);
         self.list.pop_clip();
         a.corners.insert(id, Point::new(x, y));
-        let (i, node, part) = a.wanted[&id];
+        if let Some(why) = off {
+            a.stay.insert(id, why);
+        }
         a.out.push((
-            i,
+            id,
             Moving {
-                node,
-                part,
+                node: wanted.node,
+                part: wanted.part,
                 list,
                 area: Rect::new(x, y, 0.0, 0.0),
                 matrix: match turned {
@@ -385,6 +493,7 @@ impl Painter<'_> {
                 opacity: st.rare.opacity,
                 clip: a.around.room.map(page),
                 fixed: a.around.fixed,
+                stick: wanted.stick,
             },
         ));
         self.apart = Some(a);
@@ -412,23 +521,24 @@ impl LayoutResult {
     /// - it is not visible in `view.clip` wherever it is in its `reach`, or
     ///   fixed to the viewport while `view.fixed` is not set,
     /// - it is no stacking context, or a part of a line.
+    ///
+    /// [`split`](Self::split) also says why.
     pub fn display_apart(
         &self,
         fonts: &FontContext,
         view: &View,
         apart: &[Apart],
     ) -> (DisplayList, Vec<Moving>) {
-        let mut wanted = HashMap::new();
-        for (i, a) in apart.iter().enumerate() {
-            if wanted.len() == MOST {
-                break;
-            }
-            if overlap(&reach_of(a), &view.clip.inflate(1.0)) {
-                if let Some(p) = self.place(a.node, a.part) {
-                    wanted.entry(p.id).or_insert((i, a.node, a.part));
-                }
-            }
-        }
+        let split = self.split(fonts, view, apart);
+        (split.page, split.moving)
+    }
+
+    /// [`display_apart`](Self::display_apart) with the reasons why some of the
+    /// elements stay on the page. The answer holds for `view.clip`: a part of
+    /// the page that is larger may have more that covers them.
+    pub fn split(&self, fonts: &FontContext, view: &View, apart: &[Apart]) -> Split {
+        let mut stay = HashMap::new();
+        let mut wanted = self.wanted(fonts, view, apart, &mut stay);
         for _ in 0..TRIES {
             if wanted.is_empty() {
                 break;
@@ -448,39 +558,147 @@ impl LayoutResult {
             }));
             p.draw();
             let (origin, visible) = (p.origin, p.visible);
-            let Some(done) = p.apart.take() else {
+            let Some(mut done) = p.apart.take() else {
                 break;
             };
-            let list = std::mem::take(&mut p.list);
+            let page = std::mem::take(&mut p.list);
             drop(p);
-            wanted = done.wanted;
-            let mut out = done.out;
-            for (_, m) in &mut out {
+            for (_, m) in &mut done.out {
                 let mut area: Option<Rect> = None;
                 each_drawn(&m.list, |_, r| {
                     area = Some(area.map_or(r, |a| join(a, r)));
                 });
                 m.area = area.unwrap_or(m.area);
             }
-            let off = off_the_page(&list, apart, &out, origin, visible);
-            if off.contains(&true) {
-                let gone: Vec<usize> = (0..out.len())
-                    .filter(|i| off[*i])
-                    .map(|i| out[i].0)
-                    .collect();
-                wanted.retain(|_, w| !gone.contains(&w.0));
+            let off = off_the_page(&page, &done, origin, visible);
+            if off.iter().any(|o| o.is_some()) {
+                wanted = done.wanted;
+                for ((id, _), why) in done.out.iter().zip(off) {
+                    if let Some(why) = why {
+                        wanted.remove(id);
+                        stay.insert(*id, why);
+                    }
+                }
                 continue;
             }
-            let mut places = self.moves.places.borrow_mut();
+            stay.extend(done.stay);
+            let out: HashSet<u32> = done.out.iter().map(|o| o.0).collect();
+            for id in done.wanted.keys().filter(|id| !out.contains(id)) {
+                let mut up = self.tree.b(*id).parent;
+                while up != NONE && !out.contains(&up) {
+                    up = self.tree.b(up).parent;
+                }
+                let why = if up == NONE {
+                    Stays::Away
+                } else {
+                    Stays::Inside
+                };
+                stay.entry(*id).or_insert(why);
+            }
             // The matrices of the next frames are about the same corners.
-            for a in apart {
-                if let Some(Some(p)) = places.get_mut(&(a.node, a.part)) {
-                    p.corner = done.corners.get(&p.id).copied();
+            if let Ok(mut places) = self.moves.places.try_borrow_mut() {
+                for a in apart {
+                    if let Some(Some(p)) = places.get_mut(&(a.node, a.part)) {
+                        p.corner = done.corners.get(&p.id).copied();
+                    }
                 }
             }
-            return (list, out.into_iter().map(|(_, m)| m).collect());
+            return Split {
+                page,
+                stay: self.staying(apart, |id| match out.contains(&id) {
+                    true => None,
+                    false => Some(stay.get(&id).copied().unwrap_or(Stays::TooMany)),
+                }),
+                moving: done.out.into_iter().map(|o| o.1).collect(),
+            };
         }
-        (self.display_view(fonts, view), Vec::new())
+        Split {
+            page: self.display_view(fonts, view),
+            moving: Vec::new(),
+            stay: self.staying(apart, |id| {
+                Some(stay.get(&id).copied().unwrap_or(Stays::TooMany))
+            }),
+        }
+    }
+
+    /// The boxes to record apart, and why some are not even tried.
+    fn wanted(
+        &self,
+        fonts: &FontContext,
+        view: &View,
+        apart: &[Apart],
+        stay: &mut HashMap<u32, Stays>,
+    ) -> HashMap<u32, Wanted> {
+        let sticky: HashMap<u32, StickyBox> = match apart.iter().any(|a| a.sticky) {
+            true => {
+                let p = paint::painter(self, fonts, view, None);
+                p.sticky_boxes().into_iter().collect()
+            }
+            false => HashMap::new(),
+        };
+        let mut wanted: HashMap<u32, Wanted> = HashMap::new();
+        for a in apart {
+            let Some(Place { id, .. }) = self.place(a.node, a.part) else {
+                continue;
+            };
+            let mut new = Wanted {
+                node: a.node,
+                part: a.part,
+                reach: NOWHERE,
+                stick: None,
+            };
+            let mut near = false;
+            let animated = !a.sticky || a.reach.width > 0.0 && a.reach.height > 0.0;
+            if a.sticky {
+                let found = sticky.get(&id).and_then(|b| Some((b, b.axes?)));
+                let Some((b, axes)) = found else {
+                    stay.insert(id, Stays::NoAxes);
+                    continue;
+                };
+                let y = axes[1];
+                let (up, down) = y.range();
+                let (top, bottom) = (b.top - b.rect.y, b.bottom - b.rect.y);
+                near = y.at + top + up <= view.clip.bottom() && y.at + bottom + down >= view.clip.y;
+                if axes.iter().all(|a| a.range() == (0.0, 0.0)) && !animated {
+                    stay.insert(id, Stays::Still);
+                    continue;
+                }
+                new.stick = Some(axes);
+            }
+            if animated {
+                new.reach = match is_finite(&a.reach) {
+                    true => a.reach.inflate(1.0),
+                    false => EVERYWHERE,
+                };
+                let reach = swept(new.reach, &new.stick);
+                near |= overlap(&reach, &view.clip.inflate(1.0));
+            }
+            if let Some(old) = wanted.get_mut(&id) {
+                old.stick = old.stick.or(new.stick);
+                old.reach = join_or(old.reach, new.reach);
+            } else if !near {
+                stay.insert(id, Stays::Away);
+            } else if wanted.len() < MOST {
+                wanted.insert(id, new);
+            }
+        }
+        wanted
+    }
+
+    /// Why the elements stay, as far as `why` has something to say.
+    fn staying(
+        &self,
+        apart: &[Apart],
+        why: impl Fn(u32) -> Option<Stays>,
+    ) -> Vec<(NodeId, AnimatedPart, Stays)> {
+        let one = |a: &Apart| {
+            let why = match self.place(a.node, a.part) {
+                Some(p) => why(p.id)?,
+                None => Stays::NoBox,
+            };
+            Some((a.node, a.part, why))
+        };
+        apart.iter().filter_map(one).collect()
     }
 
     /// Takes over the style of the next frame of an animation, which differs
@@ -596,31 +814,7 @@ impl LayoutResult {
         let t = &self.tree;
         let mut places = self.moves.places.borrow_mut();
         for (i, l) in t.layers.iter().enumerate() {
-            let b = t.b(l.id);
-            if b.kind == Kind::Inline || b.extra & DEAD != 0 {
-                continue;
-            }
-            let top = t.tops.iter().find(|top| top.behind == l.id);
-            let key = match top {
-                Some(top) => Some((top.node, AnimatedPart::Backdrop)),
-                None if b.node != 0 => {
-                    NodeId::from_index(b.node as usize).map(|n| (n, AnimatedPart::Element))
-                }
-                None => {
-                    let part = match b.flags & (NO_START | NO_END) {
-                        NO_START => AnimatedPart::Before,
-                        NO_END => AnimatedPart::After,
-                        _ => continue,
-                    };
-                    let mut up = b.parent;
-                    while up != NONE && t.b(up).node == 0 {
-                        up = t.b(up).parent;
-                    }
-                    let node = (up != NONE).then(|| t.b(up).node as usize);
-                    node.and_then(NodeId::from_index).map(|n| (n, part))
-                }
-            };
-            let Some(key) = key else {
+            let Some(key) = part_of(t, l.id) else {
                 continue;
             };
             let place = Place {
@@ -641,10 +835,41 @@ impl LayoutResult {
     }
 }
 
-/// The `reach` of an element, unless it means nothing.
-fn reach_of(a: &Apart) -> Rect {
-    match is_finite(&a.reach) {
-        true => a.reach.inflate(1.0),
+/// The element that a layer belongs to, and which part of it it is. `None` for
+/// a part of a line, and if it does not say.
+pub fn part_of(t: &Tree, id: u32) -> Option<(NodeId, AnimatedPart)> {
+    let b = t.b(id);
+    if b.kind == Kind::Inline || b.extra & DEAD != 0 {
+        return None;
+    }
+    if let Some(top) = t.tops.iter().find(|top| top.behind == id) {
+        return Some((top.node, AnimatedPart::Backdrop));
+    }
+    if b.node != 0 {
+        return NodeId::from_index(b.node as usize).map(|n| (n, AnimatedPart::Element));
+    }
+    let part = match b.flags & (NO_START | NO_END) {
+        NO_START => AnimatedPart::Before,
+        NO_END => AnimatedPart::After,
+        _ => return None,
+    };
+    let mut up = b.parent;
+    while up != NONE && t.b(up).node == 0 {
+        up = t.b(up).parent;
+    }
+    let node = (up != NONE).then(|| t.b(up).node as usize);
+    node.and_then(NodeId::from_index).map(|n| (n, part))
+}
+
+/// All that something touches while it sticks here and there.
+fn swept(r: Rect, stick: &Option<[StickAxis; 2]>) -> Rect {
+    let (Some([x, y]), true) = (stick, r.width > 0.0 && r.height > 0.0) else {
+        return r;
+    };
+    let ((left, right), (up, down)) = (x.range(), y.range());
+    let r = between(r.x + left, r.y + up, r.right() + right, r.bottom() + down);
+    match is_finite(&r) {
+        true => r,
         false => EVERYWHERE,
     }
 }
@@ -652,29 +877,29 @@ fn reach_of(a: &Apart) -> Rect {
 /// Which of the elements that were recorded apart have to stay on the page.
 fn off_the_page(
     page: &DisplayList,
-    apart: &[Apart],
-    out: &[(usize, Moving)],
+    done: &Parting,
     origin: Point,
     visible: Rect,
-) -> Vec<bool> {
+) -> Vec<Option<Stays>> {
+    let out = &done.out;
     let shown = Rect::new(
         visible.x + origin.x,
         visible.y + origin.y,
         visible.width,
         visible.height,
     );
-    // What each may touch, and what it touches now.
-    let none = Rect::new(0.0, 0.0, 0.0, 0.0);
+    // What each may touch, and what it would touch on the page: where a sticky
+    // one is there changes with every scroll position.
     let areas: Vec<(Rect, Rect)> = out
         .iter()
-        .map(|(i, m)| {
+        .map(|(id, m)| {
             let cut = |r: Rect| {
                 let r = intersect(r, shown);
                 let r = match m.clip {
                     Some(c) => r.and_then(|r| intersect(r, c.inflate(1.0))),
                     None => r,
                 };
-                r.unwrap_or(none)
+                r.unwrap_or(NOWHERE)
             };
             let now = m.matrix.map_rect(&m.area);
             let now = match is_finite(&now) {
@@ -682,19 +907,23 @@ fn off_the_page(
                 false => EVERYWHERE,
             };
             let now = match m.area.width > 0.0 && m.area.height > 0.0 {
-                true => now,
-                false => none,
+                true => cut(swept(now, &m.stick)),
+                false => NOWHERE,
             };
-            (join_or(cut(reach_of(&apart[*i])), cut(now)), cut(now))
+            let reach = done.wanted.get(id).map_or(NOWHERE, |w| w.reach);
+            (join_or(cut(swept(reach, &m.stick)), now), now)
         })
         .collect();
-    let mut off: Vec<bool> = out
+    let mut off: Vec<Option<Stays>> = out
         .iter()
-        .map(|(_, m)| !m.list.backdrops().is_empty())
+        .map(|(id, m)| match m.list.backdrops().is_empty() {
+            true => done.stay.get(id).copied(),
+            false => Some(Stays::Backdrop),
+        })
         .collect();
     // What the first ones reach together.
     let mut together = Vec::with_capacity(areas.len());
-    let mut all = none;
+    let mut all = NOWHERE;
     for (reach, _) in &areas {
         all = join_or(all, *reach);
         together.push(all);
@@ -705,12 +934,18 @@ fn off_the_page(
             return;
         }
         for i in 0..before {
-            off[i] = off[i] || overlap(&areas[i].0, &r);
+            if off[i].is_none() && overlap(&areas[i].0, &r) {
+                off[i] = Some(Stays::Covered);
+            }
         }
     });
     // Those that stay are painted over the earlier ones.
     for i in (0..out.len()).rev() {
-        off[i] = off[i] || (i + 1..out.len()).any(|k| off[k] && overlap(&areas[i].0, &areas[k].1));
+        let mut later = i + 1..out.len();
+        if off[i].is_none() && later.any(|k| off[k].is_some() && overlap(&areas[i].0, &areas[k].1))
+        {
+            off[i] = Some(Stays::Covered);
+        }
     }
     off
 }
