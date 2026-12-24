@@ -4563,3 +4563,21 @@ fn sizes_made_of_others_are_known_all_or_nothing() {
     let check = check_declaration("interpolate-size", "allow-keywords");
     assert_eq!(matches!(check, DeclarationCheck::Valid(_)), CALC_SIZE);
 }
+
+#[test]
+fn what_is_hidden_until_it_is_found_has_a_box_without_content() {
+    use lean_style::ContentVisibility::{Hidden, Visible};
+    let page = Page::new(
+        "<div id=a hidden></div><div id=b hidden=hidden></div><div id=c hidden=Until-Found></div>
+         <embed id=d hidden><embed id=e hidden=until-found>",
+    );
+    let of = |id: &str| {
+        let s = page.style(id);
+        (s.layout.display, s.rare.content_visibility)
+    };
+    assert_eq!(of("a"), (Display::None, Visible));
+    assert_eq!(of("b"), (Display::None, Visible));
+    assert_eq!(of("c"), (Display::Block, Hidden));
+    assert_eq!(of("d"), (Display::Inline, Visible));
+    assert_eq!(of("e"), (Display::Inline, Hidden));
+}

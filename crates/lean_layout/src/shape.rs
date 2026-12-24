@@ -130,6 +130,10 @@ impl Engine<'_> {
     ) -> Option<Vec<Slice>> {
         let st = self.st(id);
         let shape = st.extra().shape_outside.as_deref()?;
+        // Margins that are negative can take all of its place away, and more.
+        if !(area.width > 0.0 && area.height > 0.0) {
+            return None;
+        }
         let border = Rect::new(
             area.x + margin[3],
             area.y + margin[0],
