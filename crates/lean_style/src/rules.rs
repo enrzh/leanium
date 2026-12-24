@@ -15,6 +15,7 @@ use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 use crate::selector::{
     hash_str, never_matches, uses, uses_has, PseudoClass, PseudoElement, Selectors, Tree,
 };
+use crate::state::ElementState;
 
 /// Where a declaration comes from, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,6 +196,9 @@ pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
                 } if local_name == local_name_lower => local_name.as_str(),
                 Component::AttributeInNoNamespace { local_name, .. } => local_name.as_str(),
                 Component::NonTSPseudoClass(PseudoClass::Link) => "href",
+                Component::NonTSPseudoClass(PseudoClass::Is(ElementState::FULLSCREEN)) => {
+                    FULLSCREEN
+                }
                 _ => continue,
             };
             all |= attr_bit(hash_str(name) & BLOOM_HASH_MASK);
@@ -204,6 +208,19 @@ pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
             Some(Combinator::PseudoElement) => {}
             _ => return all,
         }
+    }
+}
+
+/// Stands for `:fullscreen` among the attributes, as every page has a rule for
+/// it and next to no element is in that state. Written so that no attribute
+/// that is common has the same bit.
+const FULLSCREEN: &str = ":full-screen";
+
+/// The bits of the states of an element in [`needs`].
+pub(crate) fn state_bits(states: ElementState) -> u32 {
+    match states.contains(ElementState::FULLSCREEN) {
+        true => attr_bit(hash_str(FULLSCREEN) & BLOOM_HASH_MASK),
+        false => 0,
     }
 }
 
