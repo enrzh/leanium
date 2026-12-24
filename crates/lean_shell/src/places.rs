@@ -9,8 +9,9 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ClipArea, ElementLayout, ScrollAlign, ScrollBox, ScrollIntoView};
 use lean_layout::{BoxIndex, LayoutResult};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{ComputedStyle, Contain, Display, Overflow, Position, StyleMap};
+use lean_style::{ComputedStyle, Contain, Display, Overflow, PointerEvents, Position, StyleMap, Visibility};
 
+use crate::computed::Used;
 use crate::shadow::around;
 
 /// A page with its layout at some scroll position.
@@ -68,6 +69,14 @@ pub(crate) fn shift(doc: &Document, styles: &StyleMap, scrolls: &HashMap<NodeId,
     (by, fixed)
 }
 
+/// How far `position: sticky` moves a node in a window that is scrolled to
+/// `scroll`: itself, and everything around it.
+pub(crate) fn stuck(layout: &LayoutResult, fonts: &FontContext, index: &mut BoxIndex, scroll: (f32, f32), node: NodeId) -> (f32, f32) {
+    let size = layout.viewport();
+    let by = layout.stuck(fonts, node, Rect::new(scroll.0, scroll.1, size.width, size.height), index);
+    (by.x, by.y)
+}
+
 /// The offset that brings `from..to` into a window of `size` at `offset`.
 fn into_view(how: ScrollAlign, (from, to): (f32, f32), size: f32, offset: f32) -> f32 {
     match how {
@@ -87,8 +96,9 @@ impl Places<'_> {
         let r = self.layout.element_rect(self.doc, self.styles, self.fonts, node, index)?;
         let r = self.layout.transformed(node, r, index);
         let ((dx, dy), fixed) = shift(self.doc, self.styles, self.scrolls, node);
+        let (sx, sy) = stuck(self.layout, self.fonts, index, self.scroll, node);
         let (x, y) = if fixed { (0.0, 0.0) } else { self.scroll };
-        Some(Rect::new(r.x - x - dx, r.y - y - dy, r.width, r.height))
+        Some(Rect::new(r.x - x - dx + sx, r.y - y - dy + sy, r.width, r.height))
     }
 
     /// See [`JsHost::layout_rect`](lean_js::JsHost::layout_rect).
@@ -101,6 +111,46 @@ impl Places<'_> {
     pub fn size(&self, node: NodeId) -> Option<(f32, f32)> {
         let index = &mut *self.index.borrow_mut();
         self.layout.element_rect(self.doc, self.styles, self.fonts, node, index).map(|r| (r.width, r.height))
+    }
+
+    /// What layout has made of an element, for `getComputedStyle`.
+    pub fn used(&self, node: NodeId) -> Used {
+        let size = self.size(node);
+        let own = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut());
+        Used { size, padding: own.map(|b| b.padding), around: size.and_then(|_| self.around(node)) }
+    }
+
+    /// The size of what the percentages of a box refer to: the content of the
+    /// box that it is in, or for one that is taken out of the flow, all but
+    /// the borders of the one that it is positioned in. `None` in a grid, where
+    /// it is an area that only layout knows, and in a table.
+    fn around(&self, node: NodeId) -> Option<(f32, f32)> {
+        let view = self.layout.viewport();
+        let position = self.styles.get(node)?.layout.position;
+        let (fixed, out) = (position == Position::Fixed, matches!(position, Position::Absolute | Position::Fixed));
+        let mut next = self.doc.flat_parent_element(node);
+        while let Some(n) = next {
+            next = self.doc.flat_parent_element(n);
+            let s = self.styles.get(n)?;
+            let holds = s.is_transformed() || !fixed && s.layout.position != Position::Static;
+            if matches!(s.layout.display, Display::Inline | Display::Contents) {
+                // Of those that are positioned in a line, layout knows more.
+                if out && holds && s.layout.display == Display::Inline {
+                    return None;
+                }
+                continue;
+            }
+            if out && !holds {
+                continue;
+            }
+            if !matches!(s.layout.display, Display::Block | Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::FlowRoot | Display::ListItem | Display::TableCell) {
+                return None;
+            }
+            let b = self.layout.element_box(self.fonts, n, &mut self.index.borrow_mut())?;
+            let edge = |i: usize| b.border[i] + if out { 0.0 } else { b.padding[i] };
+            return Some(((b.size.width - edge(1) - edge(3)).max(0.0), (b.size.height - edge(0) - edge(2)).max(0.0)));
+        }
+        Some((view.width, view.height))
     }
 
     /// See [`JsHost::element_layout`](lean_js::JsHost::element_layout).
@@ -149,6 +199,29 @@ impl Places<'_> {
         let (r, border) = (self.rect(node)?, self.border(node));
         let area = [r.x + border[3], r.y + border[0], r.width - border[1] - border[3], r.height - border[0] - border[2]];
         Some(ClipArea { area: area.map(f64::from), scrolls: self.scroller(node).is_some() })
+    }
+
+    /// See [`JsHost::elements_at`](lean_js::JsHost::elements_at): the one on
+    /// top as for the pointer of the user, and what else is there in the order
+    /// of the document, the last one first.
+    pub fn elements_at(&self, x: f64, y: f64) -> Vec<NodeId> {
+        let size = self.layout.viewport();
+        let visible = Rect::new(self.scroll.0, self.scroll.1, size.width, size.height);
+        let (px, py) = (x as f32, y as f32);
+        let Some(top) = self.layout.hit_test(self.doc, self.fonts, visible, Point::new(px, py)).map(|h| h.node) else { return Vec::new() };
+        let root = self.doc.document_element();
+        // Nothing is on the page there: what has a place is cut off.
+        if Some(top) == root {
+            return vec![top];
+        }
+        let is_there = |n: &NodeId| {
+            let shown = self.styles.get(*n).is_some_and(|s| s.text.visibility == Visibility::Visible && s.text.pointer_events != PointerEvents::None);
+            shown && (Some(*n) == root || self.rect(*n).is_some_and(|r| px >= r.x && py >= r.y && px < r.right() && py < r.bottom()))
+        };
+        let mut rest: Vec<NodeId> = self.doc.descendants(self.doc.root()).filter(|n| *n != top && self.doc.is_element(*n)).filter(is_there).collect();
+        rest.push(top);
+        rest.reverse();
+        rest
     }
 
     fn border(&self, node: NodeId) -> [f32; 4] {
@@ -274,7 +347,14 @@ pub(crate) trait Scrolls {
             }
             let view = p.layout.viewport();
             let size = (view.width, view.height);
-            Some(p.limit(place(p.target(node, None, size)?, p.scroll, size)))
+            let now = p.target(node, None, size)?;
+            // To go to what sticks is to go where it belongs: it is in view
+            // anyway. Only who wants no more than that can stay.
+            let (dx, dy) = stuck(p.layout, p.fonts, &mut p.index.borrow_mut(), p.scroll, node);
+            let stays = |how| matches!(how, ScrollAlign::Nearest);
+            let x = if stays(how.inline) { now.x } else { now.x - dx };
+            let y = if stays(how.block) { now.y } else { now.y - dy };
+            Some(p.limit(place(Rect::new(x, y, now.width, now.height), p.scroll, size)))
         });
         if let Some(to) = to.flatten() {
             self.scroll_page(to);

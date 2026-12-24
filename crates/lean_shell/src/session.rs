@@ -2952,14 +2952,20 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let height = v.viewport().height;
             let bottom = v.scroll.1 + height * (1.0 + opts.lazy_margin);
-            let (Some(layout), images) = (&v.layout, &mut v.images) else { return };
+            let (scroll, index, images) = (v.scroll, v.index.get_mut(), &mut v.images);
+            let (Some(layout), Some(fonts)) = (&v.layout, &v.fonts) else { return };
             let assets = &mut self.assets;
             self.engine.doc(|doc| {
                 assets.lazy.retain(|(node, request)| {
                     if !connected(doc, *node) {
                         return false;
                     }
-                    if !is_above(doc, layout, *node, bottom) {
+                    let is_near = is_above(doc, layout, *node, bottom) || {
+                        // It may stick to the lower edge.
+                        let by = crate::places::stuck(layout, fonts, index, scroll, *node).1;
+                        by < 0.0 && is_above(doc, layout, *node, bottom - by)
+                    };
+                    if !is_near {
                         return true;
                     }
                     if !images.by_url.contains_key(request.url.as_str()) {
