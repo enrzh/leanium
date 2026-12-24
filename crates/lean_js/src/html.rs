@@ -204,6 +204,25 @@ struct Made {
     decorated: bool,
 }
 
+/// Whether an element can be defined under a name.
+fn may_be_custom(name: &str) -> bool {
+    const TAKEN: [&str; 9] = [
+        "annotation-xml",
+        "color-profile",
+        "font-face",
+        "font-face-src",
+        "font-face-uri",
+        "font-face-format",
+        "font-face-name",
+        "missing-glyph",
+        "",
+    ];
+    name.contains('-')
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.contains(|c: char| c.is_ascii_uppercase())
+        && !TAKEN.contains(&name)
+}
+
 #[derive(Default)]
 pub(crate) struct Interfaces {
     made: Vec<Option<Made>>,
@@ -252,7 +271,7 @@ impl Interfaces {
         }
         match self.by_tag.get(tag.index() as usize) {
             Some(&PLAIN_ROW) => None,
-            None | Some(0) if name.contains('-') => None,
+            None | Some(0) if may_be_custom(name) => None,
             None | Some(0) => row_named("HTMLUnknownElement"),
             Some(&row) => Some(usize::from(row) - 1),
         }

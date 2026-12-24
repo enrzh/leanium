@@ -1006,3 +1006,76 @@ fn many_animated_elements_come_one_by_one() {
     // The last ones take as long as the first.
     assert!(took[4] < 4 * took[0] + 100, "{took:?}");
 }
+
+#[test]
+fn no_transition_of_what_a_script_animates() {
+    let mut p = Page::new("<p id=a style='left: 0; top: 0; transition: all 1s linear'>x");
+    let node = p.id("a");
+    let half = |p: &mut Page, delay: f64| {
+        let frame = AnimationFrame {
+            css: "left: 100px".into(),
+            ..Default::default()
+        };
+        let timing = EffectTiming {
+            delay,
+            duration: 10_000.0,
+            ..Default::default()
+        };
+        let part = AnimatedPart::Element;
+        let frames = [frame.clone(), frame];
+        p.map
+            .animate(&p.cx, node, part, &frames, timing, Composite::Replace)
+            .unwrap()
+    };
+    // New at the same moment as the change.
+    let id = half(&mut p, 0.0);
+    p.set(
+        "a",
+        "style",
+        "left: 50px; top: 50px; transition: all 1s linear",
+    );
+    let runs = p.tick(0.0);
+    assert_eq!(runs, ["transitionrun a top 0", "transitionstart a top 0"]);
+    p.tick(500.0);
+    assert_eq!(p.get("a", "left"), "100px");
+    assert_eq!(p.get("a", "top"), "25px");
+    // And later.
+    p.set(
+        "a",
+        "style",
+        "left: 80px; top: 50px; transition: all 1s linear",
+    );
+    assert!(p.tick(500.0).is_empty());
+    // One that does nothing yet leaves the property alone.
+    p.map.cancel_animation(&p.cx, id).unwrap();
+    half(&mut p, 5000.0);
+    p.set(
+        "a",
+        "style",
+        "left: 0; top: 50px; transition: all 1s linear",
+    );
+    p.tick(1000.0);
+    // It starts where the first one had it.
+    assert_eq!(p.get("a", "left"), "50px");
+}
+
+#[test]
+fn rotations_have_an_axis_of_length_one_on_their_way() {
+    let at = |from: &str, to: &str, delay: f64| {
+        let p = Page::new(&format!(
+            "<style>@keyframes k {{ from {{ rotate: {from} }} to {{ rotate: {to} }} }}
+             #a {{ animation: k 1s linear {delay}s paused both }}</style><p id=a>x"
+        ));
+        p.get("a", "rotate")
+    };
+    assert_eq!(at("none", "2 0 2 90deg", 0.0), "0.7071 0 0.7071 0deg");
+    assert_eq!(at("none", "2 0 2 90deg", -0.5), "0.7071 0 0.7071 45deg");
+    assert_eq!(at("none", "2 0 2 90deg", -1.0), "0.7071 0 0.7071 90deg");
+    let same = at("0 3 4 100deg", "0 3 4 -100deg", -0.25);
+    assert_eq!(same, "0 0.6 0.8 50deg");
+    // Whole turns stay.
+    assert_eq!(at("0 1 0 0deg", "2 0 0 450deg", -0.5), "x 225deg");
+    // Without movement it is as written.
+    let p = Page::new("<p id=a style='rotate: 2 0 2 90deg'>x");
+    assert_eq!(p.get("a", "rotate"), "2 0 2 90deg");
+}

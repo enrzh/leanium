@@ -2427,10 +2427,8 @@
   const constructing = []; // elements being upgraded
   const defined = new Map(); // whenDefined promises
   const nativeCreate = Document.prototype.createElement;
-  // What `createElement` was given as `is`: element -> name. In markup it is
-  // the attribute.
   // `on`: whether there are definitions that extend an element of HTML.
-  const extended = { names: new WeakMap(), on: false, createNS: Document.prototype.createElementNS };
+  const extended = { on: false, createNS: Document.prototype.createElementNS };
   // The definition for an element, or undefined.
   const definitionOf = (element) => {
     const { localName } = element;
@@ -2439,7 +2437,7 @@
     if (!extended.on) return undefined;
     const now = upgraded.get(element);
     if (now) return now;
-    const name = extended.names.get(element) ?? apply(getAttribute, element, ['is']);
+    const name = rare(8).isOf(element);
     const definition = name === null ? undefined : definitions.get(name);
     return definition?.localName === localName ? definition : undefined;
   };
@@ -2536,17 +2534,16 @@
     const definition = byConstructor.get(newTarget);
     if (definition === undefined) throw new TypeError('Illegal constructor');
     const extending = definition.localName !== definition.name;
-    if (extending === (data === undefined)) throw new TypeError('Illegal constructor');
+    if (extending === (data === undefined) || extending && definition.base !== data) throw new TypeError('Illegal constructor');
     const waiting = constructing[constructing.length - 1];
     if (waiting !== undefined && definitionOf(waiting) === definition) {
       constructing[constructing.length - 1] = undefined;
       return waiting;
     }
     const element = apply(nativeCreate, document, [definition.localName]);
-    if (extending && getPrototypeOf(element) !== data) throw new TypeError('Illegal constructor');
     const { prototype } = newTarget;
     if (typeof prototype === 'object' && prototype !== null) setPrototypeOf(element, prototype);
-    if (extending) extended.names.set(element, definition.name);
+    if (extending) rare(8).nameIs(element, definition.name);
     upgraded.set(element, definition);
     return element;
   };
@@ -2575,9 +2572,12 @@
           throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
         }
         let localName = name;
-        if (options !== undefined && options !== null && options.extends !== undefined) {
-          localName = `${options.extends}`;
-          if (validName.test(localName) || getPrototypeOf(apply(nativeCreate, document, [localName])) === window.HTMLUnknownElement.prototype) {
+        // The prototype of the elements it extends.
+        let base = null;
+        const extending = options?.extends;
+        if (extending !== undefined) {
+          localName = `${extending}`;
+          if (validName.test(localName) || (base = getPrototypeOf(apply(nativeCreate, document, [localName]))) === window.HTMLUnknownElement.prototype) {
             throw new DOMException(`"${localName}" is not an element that can be extended`, 'NotSupportedError');
           }
         }
@@ -2589,7 +2589,7 @@
           return f && forLater(f);
         };
         const definition = {
-          name, localName, constructor, prototype,
+          name, localName, base, constructor, prototype,
           connected: callback('connected'),
           disconnected: callback('disconnected'),
           connectedMove: callback('connectedMove'),
@@ -2615,10 +2615,13 @@
             if (definition !== undefined) upgrade(element, definition);
             return element;
           };
-          const isOf = (options) => (typeof options === 'object' && options !== null && options.is !== undefined ? `${options.is}` : null);
+          const isOf = (options) => {
+            const is = typeof options === 'object' && options !== null ? options.is : undefined;
+            return is === undefined ? null : `${is}`;
+          };
           const named = (element, is) => {
             if (is === null) return element;
-            extended.names.set(element, is);
+            rare(8).nameIs(element, is);
             return made(element, definitionOf(element));
           };
           define(Document.prototype, {

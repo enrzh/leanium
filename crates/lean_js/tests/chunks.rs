@@ -77,5 +77,7 @@ fn blobs_and_readers() {
          r.readAsText(new Blob(['a'])); r.abort(); log.push(r.error.name);",
         "InvalidStateError,loadstart1true,progress1true,load2false,loadend2false,data:x/y;base64\u{2c}YWI=,abort2true,loadend2true,AbortError",
     );
+    logs(&mut js, "const r = new FileReader(); try { r.readAsText(new Blob(['a']), Symbol()); } catch (e) { log.push(e.name, r.readyState); } r.readAsArrayBuffer(new Blob(['a']), Symbol()); log.push(r.readyState);", "TypeError,0,1");
+    logs(&mut js, "const s = (value) => ReadableStream.from({ [Symbol.iterator]: () => ({ next: () => ({ value: 1 }), return: () => value }) }); for (const v of [{ done: true, value: Promise.reject(new RangeError()) }, { done: true, value: Promise.resolve(1) }, 1]) await s(v).cancel().then(() => log.push('ok'), (e) => log.push(e.name));", "RangeError,ok,TypeError");
     logs(&mut js, "const read = (b, l) => new Promise((d) => { const r = new FileReader(); r.onload = () => d(r.result); r.readAsText(b, l); }); log.push(await read(new Blob([new Uint8Array([0x82, 0xa0])]), 'sjis'), await read(new Blob([new Uint8Array([0xfe, 0xff, 0, 0x41])]), 'sjis'), await read(new Blob([new Uint8Array([0xe4])], { type: 'text/plain;charset=latin1' })));", "\u{3042},A,\u{e4}");
 }

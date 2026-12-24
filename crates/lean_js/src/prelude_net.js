@@ -470,12 +470,12 @@
       #fire(type, loaded = 0, total = 0) {
         dispatch(this, new (the('ProgressEvent'))(type, { lengthComputable: total > 0, loaded, total }), true);
       }
-      #read(args, convert) {
+      #read(args, convert, label = undefined) {
         const blob = blobOf(args);
+        if (label !== undefined) label = `${label}`;
         if (this.#state === 1) throw new DOMException('the reader is busy', 'InvalidStateError');
         this.#state = 1;
         this.#result = this.#error = null;
-        const label = args[1];
         const turn = ++this.#turn;
         const { size } = blob;
         native.task(() => {
@@ -500,7 +500,7 @@
       }
       readAsArrayBuffer(blob) { this.#read(arguments, asBuffer); }
       readAsBinaryString(blob) { this.#read(arguments, binary); }
-      readAsText(blob, encoding = undefined) { this.#read(arguments, asDecoded); }
+      readAsText(blob, encoding = undefined) { this.#read(arguments, asDecoded, encoding); }
       readAsDataURL(blob) { this.#read(arguments, asDataUrl); }
       abort() {
         this.#result = null;

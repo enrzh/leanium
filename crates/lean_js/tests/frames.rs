@@ -120,6 +120,8 @@ fn nodes_move_between_documents() {
             ("c.outerHTML", "<p id=\"p\">outside</p>"),
             ("document.adoptNode(inner.document.body.firstChild).ownerDocument === document", "true"),
             ("inner.document.body.childNodes.length", "0"),
+            // A script that ran does not run again elsewhere.
+            ("window.ran = 0; var s = document.createElement('script'); s.textContent = 'top.ran = (top.ran | 0) + 1'; document.body.append(s); inner.document.body.append(s); s.remove(); document.body.append(s); s.remove(); ran", "1"),
             // It must not go into itself through the other document.
             ("try { inner.document.body.appendChild(inner.document.documentElement) } catch (e) { e.name }", "HierarchyRequestError"),
         ],
