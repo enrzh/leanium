@@ -3865,3 +3865,61 @@ fn scripts_register_properties() {
     assert_eq!(get(&map, "p").as_deref(), Some("32px"));
     assert_eq!(get(&map, "b").as_deref(), Some("96px"));
 }
+
+#[test]
+fn positions_as_scripts_see_them() {
+    for (property, value, said, computed) in [
+        ("align-self", "flex-start", "flex-start", "flow-start"),
+        (
+            "justify-content",
+            "unsafe flex-end",
+            "unsafe flex-end",
+            "unsafe flow-end",
+        ),
+        (
+            "place-self",
+            "normal flex-start",
+            "normal flex-start",
+            "normal flow-start",
+        ),
+        (
+            "place-items",
+            "safe flex-end safe flex-end",
+            "safe flex-end",
+            "safe flow-end",
+        ),
+        (
+            "place-items",
+            "safe center unsafe center",
+            "safe center unsafe center",
+            "safe center unsafe center",
+        ),
+        (
+            "place-self",
+            "last baseline last baseline",
+            "last baseline",
+            "last baseline",
+        ),
+        ("order", "999999999", "999999999", "999999999"),
+        ("order", "-2147483647", "-2147483647", "-2147483647"),
+    ] {
+        let DeclarationCheck::Valid(text) = check_declaration(property, value) else {
+            panic!("{property}: {value}");
+        };
+        assert_eq!(text, said, "{property}: {value}");
+        let s = inline(&format!("{property}: {value}"));
+        assert_eq!(
+            property_value(&s, property).as_deref(),
+            Some(computed),
+            "{value}"
+        );
+    }
+    // What boxes do that nobody aligns can be guarded, for what it is worth.
+    for value in ["safe normal unsafe normal", "normal safe normal"] {
+        let check = check_declaration("place-items", value);
+        assert!(
+            matches!(check, DeclarationCheck::Valid(t) if t == value),
+            "{value}"
+        );
+    }
+}
