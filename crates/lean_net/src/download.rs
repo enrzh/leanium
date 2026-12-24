@@ -145,7 +145,7 @@ fn validator(r: &Response) -> Option<String> {
 }
 
 /// `bytes 5-9/10` as (first, last, total).
-fn content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(crate) fn content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     let (range, total) = v.trim().strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = range.trim().split_once('-')?;
     let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
@@ -153,7 +153,8 @@ fn content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
         "*" => None,
         t => Some(t.parse().ok()?),
     };
-    (first <= last && total.is_none_or(|t| last < t)).then_some((first, last, total))
+    // One more than the last must be a number too.
+    (first <= last && last < u64::MAX && total.is_none_or(|t| last < t)).then_some((first, last, total))
 }
 
 enum Verdict {
@@ -319,7 +320,7 @@ mod tests {
     fn ranges_and_validators() {
         assert_eq!(content_range("bytes 5-9/10"), Some((5, 9, Some(10))));
         assert_eq!(content_range("bytes 5-9/*"), Some((5, 9, None)));
-        for bad in ["bytes 9-5/10", "bytes 5-10/10", "bytes */10", "items 1-2/3", "", "bytes 1-/3"] {
+        for bad in ["bytes 0-18446744073709551615/*", "bytes 9-5/10", "bytes 5-10/10", "bytes */10", "items 1-2/3", "", "bytes 1-/3"] {
             assert_eq!(content_range(bad), None, "{bad}");
         }
         let r = |h: &[(&str, &str)]| Response {
