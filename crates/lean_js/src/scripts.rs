@@ -97,7 +97,7 @@ pub(crate) fn settle(scope: &mut v8::PinScope) {
         index.arrived.is_empty() && index.reactions.is_empty()
     };
     if !idle {
-        settle_now(scope);
+        ffi::shared(scope).working(|| settle_now(scope));
     }
 }
 

@@ -178,14 +178,21 @@ fn parse_document(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let url = args.get(2).is_string().then(|| args.get(2).to_rust_string_lossy(scope));
+    let title = args.get(3).is_string().then(|| args.get(3).to_rust_string_lossy(scope));
     let shared = ffi::shared(scope);
     {
         let state = &mut *shared.state.borrow_mut();
         if let Some(counted) = state.may_parse(&text) {
             let limits = xml_limits(state);
-            let Some(parsed) = lean_dom::parse_document_limited(&text, &mime, &limits) else {
+            let Some(mut parsed) = lean_dom::parse_document_limited(&text, &mime, &limits) else {
                 return;
             };
+            if let Some(title) = title {
+                // As text: markup made of it could be anything.
+                let of = parsed.descendants(parsed.root()).find(|&n| parsed.tag(n) == Some(lean_dom::atoms::TITLE));
+                let text = parsed.create_text(&title);
+                let _ = of.map(|of| parsed.append_child(of, text));
+            }
             let made = parsed.node_count();
             state.created = state.created.saturating_add(made.saturating_sub(counted));
             let fragment = state.doc.import_node(&parsed, parsed.root(), true);
@@ -264,10 +271,10 @@ fn create_doctype(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `doctypePart(node, which)`: 0 `publicId`, 1 `systemId`.
 fn doctype_part(scope: Scope, args: Args, mut rv: Ret) {
+    let system = args.get(1).uint32_value(scope) == Some(1);
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let system = args.get(1).uint32_value(scope) == Some(1);
     let state = ffi::shared(scope).state.borrow();
     if let Some(d) = state.doc.doctype(node) {
         let part = if system { &d.system_id } else { &d.public_id };
@@ -309,10 +316,10 @@ fn admitted_markup<'s>(
 
 /// The `innerHTML` setter.
 pub(crate) fn set_inner_html<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
-    let Some(node) = this(&args) else { return };
     let Some(html) = admitted_markup(scope, "Element innerHTML", Some(args.this().into()), args.get(0)) else {
         return;
     };
+    let Some(node) = crate::bindings::still(scope, args.this().into()) else { return };
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
@@ -326,14 +333,12 @@ pub(crate) fn set_inner_html<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: 
 /// `setMarkup(node, html, shadows, sink)`: `innerHTML` for fragments and shadow
 /// roots, and `setHTMLUnsafe`.
 fn set_markup<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else {
-        return;
-    };
     let sink = to_text(scope, args.get(3)).unwrap_or_default();
     let Some(html) = admitted_markup(scope, &sink, Some(args.get(0)), args.get(1)) else {
         return;
     };
     let shadows = args.get(2).boolean_value(scope);
+    let Some(node) = crate::bindings::still(scope, args.get(0)) else { return };
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
@@ -346,10 +351,10 @@ fn set_markup<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
 
 /// The `outerHTML` setter.
 pub(crate) fn set_outer_html<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
-    let Some(node) = this(&args) else { return };
     let Some(html) = admitted_markup(scope, "Element outerHTML", Some(args.this().into()), args.get(0)) else {
         return;
     };
+    let Some(node) = crate::bindings::still(scope, args.this().into()) else { return };
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
@@ -374,14 +379,12 @@ pub(crate) fn set_outer_html<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: 
 /// `insertMarkup(element, where, html)` for `insertAdjacentHTML`; `where` is
 /// 0 `beforebegin`, 1 `afterbegin`, 2 `beforeend`, 3 `afterend`.
 fn insert_markup<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else {
-        return;
-    };
     let place = args.get(1).uint32_value(scope).unwrap_or(2);
     let html = policy::admit(scope, policy::Trusted::Html, "Element insertAdjacentHTML", Some(args.get(0)), args.get(2));
     let Some(html) = html.and_then(|html| to_js_string(scope, html)) else {
         return;
     };
+    let Some(node) = crate::bindings::still(scope, args.get(0)) else { return };
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
@@ -974,10 +977,10 @@ fn layout_rect(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `computed(element, property)`: a resolved value, or `undefined`.
 fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else {
+    let Some(property) = to_text(scope, args.get(1)) else {
         return;
     };
-    let Some(property) = to_text(scope, args.get(1)) else {
+    let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
     let shared = ffi::shared(scope);
@@ -1088,9 +1091,6 @@ fn image_size(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `observe(id, node, options, names)`
 fn observe(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(1)) else {
-        return;
-    };
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let options = args.get(2).uint32_value(scope).unwrap_or(0);
     let names: Option<Vec<String>> = v8::Local::<v8::Array>::try_from(args.get(3)).ok().map(|a| {
@@ -1099,6 +1099,9 @@ fn observe(scope: Scope, args: Args, mut rv: Ret) {
             .map(|v| v.to_rust_string_lossy(scope))
             .collect()
     });
+    let Some(node) = node_arg(scope, args.get(1)) else {
+        return;
+    };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let filter: Option<Vec<Atom>> =
         names.map(|names| names.iter().map(|n| state.doc.intern(n)).collect());

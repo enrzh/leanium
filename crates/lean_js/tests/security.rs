@@ -944,7 +944,7 @@ fn replaced_methods_do_not_change_what_is_refused() {
          RegExp.prototype.test = test;
          const values = Array.prototype[Symbol.iterator];
          Array.prototype[Symbol.iterator] = function* () { for (let i = 0; i < this.length; i++) yield i === 10 ? origin : this[i] };
-         new Worker('https://other.example/w.js');
+         try { new Worker('https://other.example/w.js') } catch (e) { console.log(e.name) }
          Array.prototype[Symbol.iterator] = values;
          String.prototype.startsWith = String.prototype.includes = () => false;
          String.prototype.split = () => [];
@@ -953,7 +953,7 @@ fn replaced_methods_do_not_change_what_is_refused() {
     js.run_until_idle(LONG);
     let world = host.0.borrow();
     assert!(world.requests.is_empty());
-    assert!(world.log.iter().any(|l| l.contains("the script has another origin")), "{:?}", world.log);
+    assert!(world.log.iter().any(|l| l.contains("SecurityError")), "{:?}", world.log);
     let files = world.log.iter().filter(|l| l.contains("Not allowed to load local resource")).count();
     assert_eq!(files, 3, "{:?}", world.log);
 }

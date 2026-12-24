@@ -529,9 +529,6 @@ fn image_state(scope: Scope, args: Args, mut rv: Ret) {
 /// 0 if the host cannot play it.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_uint32(0);
-    let Some(node) = node_arg(scope, args.get(1)) else {
-        return;
-    };
     let Ok(element) = v8::Local::<v8::Object>::try_from(args.get(1)) else {
         return;
     };
@@ -552,6 +549,9 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     if blob.is_none() && url.starts_with("blob:") {
         return;
     }
+    let Some(node) = node_arg(scope, args.get(1)) else {
+        return;
+    };
     static LAST: AtomicU32 = AtomicU32::new(0);
     let id = MediaId(LAST.fetch_add(1, Ordering::Relaxed) + 1);
     let shared = ffi::shared(scope);

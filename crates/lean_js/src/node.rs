@@ -545,9 +545,7 @@ impl State {
                 self.react_in(child, Reaction::Connected);
             }
         }
-        if self.policy.on {
-            policy::text_changed(self, parent);
-        }
+        policy::text_changed(self, parent);
     }
 
     /// Which documents a node goes from and to, and whether it was and is in
@@ -677,6 +675,7 @@ impl State {
             self.ranges.before_removal(&self.doc, parent, child);
         }
         let document = self.inert_document(child);
+        let inside = document.is_some() && self.inert.contains_key(&self.doc.composed_root_node(child));
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
         if let Some((document, _)) = document {
@@ -687,10 +686,11 @@ impl State {
         if self.index.bit(child) {
             self.index
                 .disconnect(&self.doc, &mut self.wrappers, child, parent);
+        } else if inside && !self.index.custom.is_empty() {
+            // Of a tree that the index does not know.
+            self.react_in(child, Reaction::Disconnected);
         }
-        if self.policy.on {
-            policy::text_changed(self, parent);
-        }
+        policy::text_changed(self, parent);
         if self.has_live() {
             self.sweep_live();
         }
@@ -897,10 +897,8 @@ impl State {
             self.ranges.text_replaced(node, 0, usize::MAX, 0);
         }
         self.record(MutationRecord::Text { node });
-        if self.policy.on {
-            if let Some(parent) = self.doc.parent(node) {
-                policy::text_changed(self, parent);
-            }
+        if let Some(parent) = self.doc.parent(node) {
+            policy::text_changed(self, parent);
         }
         Ok(())
     }
@@ -962,10 +960,26 @@ impl State {
             Some(_) => local,
             None => name,
         });
+        if Namespace::from_url(uri).is_none() {
+            // It is one of its own, whatever its name means elsewhere.
+            self.tell_of(el, Namespace::Other, atom);
+            self.doc.set_attr_qualified(el, uri, name, value)?;
+            self.record(MutationRecord::Attribute { element: el, name: atom });
+            return Ok(());
+        }
         self.before_attribute(el, atom);
         let lists = self.lists_with(el, atom);
         self.doc.set_attr_qualified(el, uri, name, value)?;
         self.attribute_changed(el, atom, self.doc.id(el), lists);
+        Ok(())
+    }
+
+    /// Changes an attribute in a namespace that `lean_dom` does not know.
+    pub fn set_other_attribute(&mut self, el: NodeId, name: Atom, value: &str) -> Result<(), DomError> {
+        self.index.ensure(&self.doc, &mut self.wrappers);
+        self.tell_of(el, Namespace::Other, name);
+        self.doc.set_attr_ns(el, Namespace::Other, name, value)?;
+        self.record(MutationRecord::Attribute { element: el, name });
         Ok(())
     }
 
@@ -980,6 +994,14 @@ impl State {
             return self.remove_attribute(el, name);
         }
         self.index.ensure(&self.doc, &mut self.wrappers);
+        if ns == Namespace::Other {
+            if self.doc.attr_ns(el, ns, name).is_some() {
+                self.tell_of(el, ns, name);
+                self.doc.remove_attr_ns(el, ns, name)?;
+                self.record(MutationRecord::Attribute { element: el, name });
+            }
+            return Ok(());
+        }
         self.before_attribute(el, name);
         let lists = self.lists_with(el, name);
         if self.doc.remove_attr_ns(el, ns, name)? {
@@ -995,11 +1017,6 @@ impl State {
             let is = self.doc.attr(el, name).map(Into::into);
             self.made_as.insert(el, is);
         }
-        let custom = !self.index.custom.is_empty()
-            && self
-                .doc
-                .tag(el)
-                .is_some_and(|t| self.index.custom.contains(&t));
         if self.log.is_on() {
             self.log.old = self.doc.attr(el, name).map(Into::into);
         }
@@ -1013,10 +1030,20 @@ impl State {
                 .reactions
                 .push_back(Reaction::Attribute(el, name, old));
         }
+        self.tell_of(el, Namespace::None, name);
+    }
+
+    /// The part for observers and custom elements, for any attribute.
+    fn tell_of(&mut self, el: NodeId, ns: Namespace, name: Atom) {
+        let custom = !self.index.custom.is_empty()
+            && self
+                .doc
+                .tag(el)
+                .is_some_and(|t| self.index.custom.contains(&t));
         if !custom && !self.observers.active() {
             return;
         }
-        let old = self.doc.attr(el, name).map(str::to_owned);
+        let old = self.doc.attr_ns(el, ns, name).map(str::to_owned);
         if custom {
             self.index
                 .reactions
@@ -1365,11 +1392,11 @@ impl State {
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
                     .collect();
                 for (ns, name, mut value) in attrs {
-                    if let (atoms::NONCE, Some(nonce)) = (name, &hidden) {
+                    if let (Namespace::None, atoms::NONCE, Some(nonce)) = (ns, name, &hidden) {
                         value.clone_from(nonce);
                     }
                     let uri = match ns {
-                        Namespace::None => doc.attr_namespace_uri(node, ns, name),
+                        Namespace::Other => doc.attr_namespace_uri(node, ns, name),
                         _ => None,
                     };
                     // Cannot fail: `copy` is a live element.
@@ -1381,6 +1408,7 @@ impl State {
                         None => doc.set_attr_ns(copy, ns, name, &value),
                     };
                 }
+                self.policy.copy_touched(node, copy);
                 copy
             }
         })

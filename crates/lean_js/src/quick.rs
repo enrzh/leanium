@@ -226,7 +226,7 @@ fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
     let name = state.strings.known_atom(&q, q.arg(0)?)?;
     let value = state.doc.attr(node, name);
     // Outside HTML it may be one with a prefix.
-    (value.is_some() || state.doc.is_html_element(node)).then_some(value)
+    (value.is_some() || state.doc.is_html_element(node) && !state.doc.has_rare_names(node)).then_some(value)
 }
 
 #[inline(always)]

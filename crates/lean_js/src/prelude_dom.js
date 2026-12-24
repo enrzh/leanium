@@ -1212,7 +1212,7 @@
   // a page puts in their place.
   let reflect;
   {
-    const { getAttribute, setAttribute, removeAttribute, toggleAttribute, hasAttribute } = Element.prototype;
+    const { setAttribute, removeAttribute, toggleAttribute } = Element.prototype;
     const { exec } = RegExp.prototype;
     const { toLowerCase } = String.prototype;
     const read = (element, name) => apply(getAttribute, element, [name]);
@@ -1241,7 +1241,7 @@
         function get() { return read(this, attribute) ?? ''; },
         function set(v) { write(this, attribute, v === null ? '' : v); })),
       bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-        function get() { return apply(hasAttribute, this, [attribute]); },
+        function get() { return read(this, attribute) !== null; },
         function set(v) { apply(toggleAttribute, this, [attribute, !!v]); })),
       signed: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
         function get() {
@@ -3022,8 +3022,8 @@
   // here: `implementation` and `sheets`.
   const inert = new WeakMap();
   const XHTML = 'http://www.w3.org/1999/xhtml';
-  const inertDocument = (markup, type = 'text/html', url = undefined) => {
-    const doc = rare(5).parseDocument(markup, type, url);
+  const inertDocument = (markup, type = 'text/html', url = undefined, title = undefined) => {
+    const doc = rare(5).parseDocument(markup, type, url, title);
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);
     return dressInert(doc, the(type === 'text/html' ? 'HTMLDocument' : 'XMLDocument').prototype);
   };
@@ -3085,8 +3085,8 @@
       constructor(key, doc) { guard(key); this.#document = doc; }
       hasFeature() { return true; }
       createHTMLDocument(title) {
-        return inertDocument(title === undefined ? '<!DOCTYPE html>'
-          : `<!DOCTYPE html><title>${`${title}`.replace(/[<&]/g, (c) => `&#${c.charCodeAt()};`)}</title>`, undefined, 'about:blank');
+        return title === undefined ? inertDocument('<!DOCTYPE html>', undefined, 'about:blank')
+          : inertDocument('<!DOCTYPE html><title></title>', undefined, 'about:blank', `${title}`);
       }
       createDocument(ns, name, doctype = null) {
         need(arguments, 2);

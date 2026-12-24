@@ -399,7 +399,9 @@
     }
     return name;
   };
-  const { getAttribute } = Element.prototype;
+  // One without a namespace, whatever else has such a name.
+  const getAttribute = Element.prototype['own attribute'];
+  delete Element.prototype['own attribute'];
   // Whether a handler for the window belongs to an element: 1 if the window has
   // it, 2 if nobody does, as the document has no window.
   onName.standsFor = (target, type) => {
@@ -431,17 +433,16 @@
     }
   };
   // The attribute behind a handler, or null.
-  const attributeOf = Element.prototype.getAttribute;
   const handlerSource = (target, type) => {
     if (target === window) {
       if (!windowEvents.has(type)) return null;
       const told = onName.told[type];
       if (told !== undefined) return told;
       const { body } = document;
-      return body ? apply(attributeOf, body, [onName(type)]) : null;
+      return body ? apply(getAttribute, body, [onName(type)]) : null;
     }
     if (!(target instanceof Element)) return null;
-    const source = apply(attributeOf, target, [onName(type)]);
+    const source = apply(getAttribute, target, [onName(type)]);
     return source !== null && onName.standsFor(target, type) > 0 ? null : source;
   };
   // The last that script has set such an attribute of a `<body>` to, be it in
@@ -449,7 +450,7 @@
   onName.told = create(null);
   onName.tell = (element, type) => {
     if (onName.standsFor(element, type) !== 1) return;
-    const source = onName.told[type] = apply(attributeOf, element, [onName(type)]);
+    const source = onName.told[type] = apply(getAttribute, element, [onName(type)]);
     const h = handlerOf(window, type);
     if (h === undefined) return;
     if (source === null) setHandler(window, type, null, null);

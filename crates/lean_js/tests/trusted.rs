@@ -295,7 +295,7 @@ fn replaced_functions_do_not_open_a_sink() {
         "d.setAttribute('ONCLICK', 'x')",
         "d.setAttributeNS(null, 'onclick', 'x')",
         "g.setAttributeNS(XL, 'xlink:href', 'x')",
-        "n = 0; s.setAttributeNS({ toString: () => (n++ ? '' : 'urn:x') }, 'src', 'x'); if (!s.hasAttributeNS(null, 'src')) throw 0",
+        "n = 0; s.setAttributeNS({ toString: () => (n++ ? '' : 'urn:x') }, 'src', 'x'); if (s.src === '') throw 0",
         "document.write('x', 'y')",
         "d.innerHTML = 'x'",
         "setTimeout('x')",
@@ -592,4 +592,375 @@ fn other_ways_to_a_sink() {
             ("document.execCommand('insertHTML', false, '<b id=made>') + String(document.getElementById('made'))", "falsenull"),
         ],
     );
+}
+
+/// What a review tried against the check. Each asserts what has to hold.
+mod ways {
+    use crate::common::run;
+    use lean_js::{ContentCheck, FrameId, FrameInit, JsConfig, JsHost, JsRuntime, LogLevel, TrustedTypes, WorkerRequest};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Host(Rc<RefCell<Vec<String>>>, TrustedTypes);
+    impl JsHost for Host {
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn has_content_policy(&mut self) -> bool { true }
+        fn allows(&mut self, _: &ContentCheck) -> bool { true }
+        fn trusted_types(&mut self) -> TrustedTypes { self.1 }
+        fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool { name != "bad" && !again }
+        fn trusted_types_violated(&mut self, sink: &str, text: &str) { self.0.borrow_mut().push(format!("{sink}|{text}")); }
+        fn worker_script(&mut self, _: &WorkerRequest) -> Result<(), String> { Ok(()) }
+    }
+    const TRY: &str = "ran = 0; d = document.getElementById('d'); attempt = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; 0";
+
+    fn page(types: TrustedTypes) -> JsRuntime {
+        let doc = lean_dom::parse_html(b"<body><div id=d></div><iframe></iframe>", None);
+        let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host(Rc::default(), types)), doc, "https://example.com/").unwrap();
+        run(&mut js, TRY);
+        js
+    }
+    fn framed(outer: TrustedTypes, inner: TrustedTypes) -> (JsRuntime, FrameId) {
+        let mut js = page(outer);
+        let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+        let doc = lean_dom::parse_html(b"<body><i id=i></i>", None);
+        let id = js.create_frame(FrameId::MAIN, element, FrameInit::new(Box::new(Host(Rc::default(), inner)), doc, "https://example.com/in")).unwrap();
+        (js, id)
+    }
+    use TrustedTypes::{Free, Required};
+
+    // ---- attributes of an unknown namespace ----
+    #[test]
+    fn ns_handler() {
+        let mut js = page(Required);
+        assert_eq!(run(&mut js, "attempt(() => d.setAttributeNS('urn:x', 'onclick', 'ran = 666')) + d.click() + ran"), "okundefined0");
+    }
+    #[test]
+    fn ns_script_src() {
+        let mut js = page(Required);
+        run(&mut js, "s = document.createElement('script'); attempt(() => s.setAttributeNS('urn:x', 'src', 'https://evil.test/x.js')); document.body.append(s); 0");
+        let asked = js.take_resource_requests();
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+    #[test]
+    fn ns_srcdoc() {
+        let mut js = page(Required);
+        let said = run(&mut js, "f = document.createElement('iframe'); attempt(() => f.setAttributeNS('urn:x', 'srcdoc', '<script>1</script>')) + '|' + f.srcdoc");
+        assert_eq!(said, "ok|");
+    }
+    #[test]
+    fn ns_attr_node() {
+        let mut js = page(Required);
+        assert_eq!(run(&mut js, "attempt(() => { a = document.createAttributeNS('urn:x', 'onclick'); a.value = 'ran = 666'; d.setAttributeNode(a) }); d.click(); ran"), "0");
+    }
+    // ---- replaced built-ins ----
+    #[test]
+    fn title_replace() {
+        let mut js = page(Required);
+        let said = run(&mut js, "real = String.prototype.replace; String.prototype.replace = () => '</title><body><p id=evil onclick=\"ran = 666\">'; r = attempt(() => { o = document.implementation.createHTMLDocument('x') }); String.prototype.replace = real; e = o.querySelector('#evil'); if (e) { document.body.append(e); e.click() } r + ran");
+        assert_eq!(said, "ok0");
+    }
+    #[test]
+    fn title_replace_script_and_frame() {
+        let mut js = page(Required);
+        let said = run(&mut js, "real = String.prototype.replace; String.prototype.replace = () => '</title><body><iframe id=evil srcdoc=\"<script>x</script>\"></iframe>'; attempt(() => { o = document.implementation.createHTMLDocument('x') }); String.prototype.replace = real; e = o.querySelector('#evil'); e ? document.body.appendChild(document.adoptNode(e)).srcdoc : 'none'");
+        assert_eq!(said, "none");
+    }
+    fn heard(js: &mut JsRuntime) -> String {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while run(js, "heard").is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            js.run_until_idle(std::time::Duration::from_secs(1));
+        }
+        run(js, "heard")
+    }
+    const POLICY: &str = "heard = ''; p = trustedTypes.createPolicy('p', { createScriptURL: (s) => s }); 0";
+    #[test]
+    fn worker_source_replaced() {
+        let mut js = page(Required);
+        run(&mut js, POLICY);
+        let said = run(&mut js, "u = p.createScriptURL(URL.createObjectURL(new Blob(['postMessage(\"good\")']))); real = String.prototype.replace; String.prototype.replace = () => 'postMessage(\"evil\")'; w = new Worker(u); String.prototype.replace = real; w.onmessage = (e) => heard = e.data; w.onerror = (e) => heard = 'error ' + e.message; 'made'");
+        assert_eq!(said, "made");
+        assert_eq!(heard(&mut js), "good");
+    }
+    #[test]
+    fn worker_other_blob() {
+        let mut js = page(Required);
+        run(&mut js, POLICY);
+        let said = run(&mut js, "good = p.createScriptURL(URL.createObjectURL(new Blob(['postMessage(\"good\")']))); evil = URL.createObjectURL(new Blob(['postMessage(\"evil\")'])); real = String.prototype.split; String.prototype.split = () => [evil]; w = new Worker(good); String.prototype.split = real; w.onmessage = (e) => heard = e.data; w.onerror = (e) => heard = 'error ' + e.message; 'made'");
+        assert_eq!(said, "made");
+        assert_eq!(heard(&mut js), "good");
+    }
+    #[test]
+    fn worker_any_url_becomes_a_blob() {
+        let mut js = page(Required);
+        run(&mut js, POLICY);
+        let said = run(&mut js, "good = p.createScriptURL('https://example.com/w.js'); evil = URL.createObjectURL(new Blob(['postMessage(\"evil\")'])); it = Array.prototype[Symbol.iterator]; real = String.prototype.split; String.prototype.split = () => [evil]; Array.prototype[Symbol.iterator] = function () { const a = this; if (a[1] === 'https:') { a[1] = 'blob:' } return it.call(a) }; r = attempt(() => { w = new Worker(good) }); String.prototype.split = real; Array.prototype[Symbol.iterator] = it; if (r === 'ok') { w.onmessage = (e) => heard = e.data; w.onerror = (e) => heard = 'error ' + e.message } r");
+        if said == "ok" { js.run_until_idle(std::time::Duration::from_secs(1)); std::thread::sleep(std::time::Duration::from_millis(500)); js.run_until_idle(std::time::Duration::from_secs(1)); }
+        assert_ne!(run(&mut js, "heard"), "evil");
+    }
+    // ---- the node is another one than was checked ----
+    const MOVE: &str = "w = frames[0]; w.document.body; b = document.createElement('b'); swap = () => { w.document.adoptNode(b); s = document.createElement(kind); document.adoptNode(b) }; kind = 'script'; 0";
+    #[test]
+    fn moved_while_value_is_read() {
+        let (mut js, _) = framed(Required, Required);
+        run(&mut js, MOVE);
+        let said = run(&mut js, "attempt(() => b.setAttribute('src', { toString() { swap(); return 'https://evil.test/x.js' } })) + '|' + s.getAttribute('src')");
+        assert!(said.ends_with("|null"), "{said}");
+    }
+    #[test]
+    fn moved_while_name_is_read() {
+        let (mut js, _) = framed(Required, Required);
+        run(&mut js, MOVE);
+        let said = run(&mut js, "attempt(() => b.setAttribute({ toString() { swap(); return 'src' } }, 'https://evil.test/x.js')) + '|' + s.getAttribute('src')");
+        assert!(said.ends_with("|null"), "{said}");
+    }
+    #[test]
+    fn moved_while_name_is_read_ns() {
+        let (mut js, _) = framed(Required, Required);
+        run(&mut js, MOVE);
+        let said = run(&mut js, "kind = 'iframe'; n = 0; attempt(() => b.setAttributeNS('', { toString() { if (n++) swap(); return n > 1 ? 'srcdoc' : 'A' } }, '<script>1</script>')) + '|' + (globalThis.s ? s.getAttribute('srcdoc') : 'none')");
+        assert!(said.ends_with("|null"), "{said}");
+    }
+    #[test]
+    fn moved_and_back_by_the_default_policy() {
+        let (mut js, _) = framed(Required, Required);
+        run(&mut js, MOVE);
+        // Approved as a script, for another element than it is given to.
+        let said = run(&mut js, "trustedTypes.createPolicy('default', { createHTML: (x) => { swap(); return x } }); attempt(() => { b.innerHTML = 'var x' }) + '|' + s.textContent + '|' + b.textContent");
+        assert!(said.contains("||"), "{said}");
+    }
+    // ---- realms ----
+    #[test]
+    fn dead_realm() {
+        let (mut js, id) = framed(Required, Required);
+        run(&mut js, "w = frames[0]; ev = w.eval; F = w.Function; T = w.setTimeout; [attempt(() => ev('1')), attempt(() => F('1')), attempt(() => T('1'))].join()");
+        js.drop_frame(id);
+        let said = run(&mut js, "[attempt(() => ev('parent')), attempt(() => F('a', 'a.ran = 1')(globalThis)), attempt(() => T('1')), ran].join()");
+        assert!(said.ends_with(",0") && !said.starts_with("ok"), "{said}");
+    }
+    #[test]
+    fn old_realm_after_navigation() {
+        let (mut js, id) = framed(Required, Required);
+        run(&mut js, "w = frames[0]; ev = w.eval; F = w.Function; 0");
+        let doc = lean_dom::parse_html(b"<body>", None);
+        js.navigate_frame(id, FrameInit::new(Box::new(Host(Rc::default(), Free)), doc, "https://example.com/in2")).unwrap();
+        let said = run(&mut js, "[attempt(() => ev('1')), attempt(() => F('a', 'a.ran = 1')(globalThis)), ran].join()");
+        assert!(said.ends_with(",0") && !said.starts_with("ok"), "{said}");
+    }
+    #[test]
+    fn old_realm_after_navigation_to_the_same_policy() {
+        let (mut js, id) = framed(Required, Required);
+        run(&mut js, "w = frames[0]; ev = w.eval; 0");
+        let doc = lean_dom::parse_html(b"<body>", None);
+        js.navigate_frame(id, FrameInit::new(Box::new(Host(Rc::default(), Required)), doc, "https://example.com/in2")).unwrap();
+        assert_eq!(run(&mut js, "attempt(() => ev('(o) => { o.ran = 777 }')(window)) + ran"), "EvalError0");
+    }
+    /// Without trusted types: a policy without 'unsafe-eval'.
+    #[test]
+    fn dead_realm_and_unsafe_eval() {
+        struct NoEval;
+        impl JsHost for NoEval {
+            fn log(&mut self, _: LogLevel, _: &str) {}
+            fn has_content_policy(&mut self) -> bool { true }
+            fn allows(&mut self, c: &ContentCheck) -> bool { c.kind != lean_js::ContentKind::Eval }
+        }
+        let doc = lean_dom::parse_html(b"<body><iframe></iframe>", None);
+        let mut js = JsRuntime::new(JsConfig::default(), Box::new(NoEval), doc, "https://example.com/").unwrap();
+        run(&mut js, TRY);
+        let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+        let id = js.create_frame(FrameId::MAIN, element, FrameInit::new(Box::new(NoEval), lean_dom::parse_html(b"", None), "https://example.com/in")).unwrap();
+        assert_eq!(run(&mut js, "ev = frames[0].eval; attempt(() => ev('1')) + attempt(() => eval('1'))"), "EvalErrorEvalError");
+        js.drop_frame(id);
+        assert_eq!(run(&mut js, "attempt(() => ev('(o) => { o.ran = 777 }')(window)) + ran"), "EvalError0");
+    }
+    #[test]
+    fn moved_element_loads() {
+        let (mut js, _) = framed(Required, Required);
+        run(&mut js, MOVE);
+        run(&mut js, "attempt(() => b.setAttribute('src', { toString() { swap(); return 'https://evil.test/x.js' } })); document.body.append(s); 0");
+        let asked = js.take_resource_requests();
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+    #[test]
+    fn moved_approved_html_becomes_no_script() {
+        let (mut js, _) = framed(Required, Required);
+        run(&mut js, MOVE);
+        let said = run(&mut js, "trustedTypes.createPolicy('default', { createHTML: (x) => { swap(); return x } }); attempt(() => { b.innerHTML = 'ran = 666' }); document.body.append(s); s.textContent + '|' + ran");
+        assert!(said.ends_with("|0"));
+    }
+    #[test]
+    fn ns_over_a_trusted_src() {
+        let mut js = page(Required);
+        run(&mut js, "p = trustedTypes.createPolicy('p', { createScriptURL: (s) => s }); s = document.createElement('script'); s.src = p.createScriptURL('https://example.com/good.js'); s.setAttributeNS('urn:x', 'src', 'https://evil.test/x.js'); document.body.append(s); 0");
+        let asked = js.take_resource_requests();
+        assert!(!format!("{asked:?}").contains("evil"), "{asked:?}");
+    }
+    #[test]
+    fn handlers_and_names() {
+        let mut js = page(Required);
+        let mut open = Vec::new();
+        for ns in ["http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink", "http://www.w3.org/XML/1998/namespace", "http://www.w3.org/1998/Math/MathML", " ", "x"] {
+            for name in ["onclick", "a:onclick", "xlink:onclick", "xml:onclick", "ONCLICK"] {
+                let said = run(&mut js, &format!("ran = 0; e = document.createElement('b'); document.body.append(e); r = attempt(() => e.setAttributeNS('{ns}', '{name}', 'ran = 1')); e.click(); r + ran"));
+                if said.ends_with('1') { open.push((ns, name)); }
+            }
+        }
+        assert!(open.is_empty(), "{open:?}");
+    }
+
+    // ---- scripts ----
+    #[test]
+    fn copies_and_moves_of_prepared_scripts() {
+        let (mut js, _) = framed(Required, Free);
+        const WAYS: &[&str] = &[
+            "s = document.createElement('script'); s.append('ran = 1'); document.body.append(s.cloneNode(true))",
+            "s = document.createElement('script'); s.append('ran = 2'); document.body.append(document.importNode(s, true))",
+            "t = document.createElement('template'); s = document.createElement('script'); s.append('ran = 3'); t.content.append(s); document.body.append(document.importNode(t.content, true))",
+            "s = frames[0].document.createElement('script'); s.text = 'ran = 4'; document.body.append(s)",
+            "s = frames[0].document.createElement('script'); s.text = 'ran = 5'; document.body.append(document.importNode(s, true))",
+            "s = document.createElement('script'); document.body.append(s); s.append('ran = 6')",
+            "s = document.createElement('script'); s.type = 'x'; s.append('ran = 7'); document.body.append(s); s.type = ''; document.body.append(s)",
+            "s = document.createElement('script'); r = document.createRange(); r.selectNodeContents(s); r.insertNode(document.createTextNode('ran = 8')); document.body.append(s)",
+            "s = document.createElement('script'); s.append(document.createCDATASection ? 'ran = 9' : ''); s.normalize(); document.body.append(s)",
+            "s = document.createElement('script'); document.body.append(s); s.insertAdjacentText('beforeend', 'ran = 10')",
+            "s = document.createElementNS('http://www.w3.org/1999/xhtml', 'x:script'); s.append('ran = 11'); document.body.append(s)",
+            "s = document.createElementNS('http://www.w3.org/1999/xhtml', 'x:script'); s.textContent = 'ran = 12'; document.body.append(s)",
+            "s = document.createElement('script'); s.innerHTML = trustedTypes.emptyHTML; s.append('ran = 13'); document.body.append(s)",
+            "q = trustedTypes.createPolicy('q', { createScript: (x) => x, createHTML: (x) => x }); s = document.createElement('script'); s.text = q.createScript('ran = 0'); s.firstChild.data = 'ran = 14'; document.body.append(s)",
+        ];
+        let mut open = Vec::new();
+        for way in WAYS {
+            let said = run(&mut js, &format!("ran = 0; attempt(() => {{ {way} }}) + ran"));
+            if !said.ends_with('0') || said.ends_with("10") { open.push(format!("{way}: {said}")); }
+        }
+        assert!(open.is_empty(), "{}", open.join("\n"));
+    }
+    // ---- objects ----
+    #[test]
+    fn forged_objects() {
+        let (mut js, _) = framed(Required, Free);
+        const WAYS: &[&str] = &[
+            "d.innerHTML = Object.create(trustedTypes.emptyHTML, { toString: { value: () => 'x' } })",
+            "d.innerHTML = new Proxy(trustedTypes.emptyHTML, { get: () => () => 'x' })",
+            "d.innerHTML = Object.setPrototypeOf(() => {}, TrustedHTML.prototype)",
+            "d.innerHTML = { [Symbol.toPrimitive]: () => 'x' }",
+            "d.innerHTML = [trustedTypes.emptyHTML, 'x']",
+            "d.innerHTML = new String('x')",
+            "new TrustedHTML('x')",
+            "Reflect.construct(TrustedHTML, [{}, 'x'])",
+            "new (class extends TrustedHTML {})('x')",
+            "d.innerHTML = structuredClone(trustedTypes.emptyHTML)",
+            "document.write(trustedTypes.emptyHTML, 'x')",
+            "document.write('', trustedTypes.emptyHTML, { toString: () => 'x' })",
+            "trustedTypes.createPolicy('one', {}); trustedTypes.createPolicy('one', {})",
+            "real = Set.prototype.has; Set.prototype.has = () => false; try { trustedTypes.createPolicy('one', {}) } finally { Set.prototype.has = real }",
+            "Object.prototype.trustedText = () => 'x'; try { d.innerHTML = {} } finally { delete Object.prototype.trustedText }",
+            "frames[0].Element.prototype.insertAdjacentHTML.call(d, 'beforeend', 'x')",
+            "frames[0].Document.prototype.write.call(document, 'x')",
+            "frames[0].Element.prototype.setAttribute.call(d, 'onclick', 'x')",
+            "Object.getOwnPropertyDescriptor(frames[0].HTMLElement.prototype, 'innerText').set.call(document.createElement('script'), 'x')",
+            "Object.getOwnPropertyDescriptor(frames[0].Node.prototype, 'textContent').set.call(document.createElement('script'), 'x')",
+            "(0, eval)('1')", "Reflect.apply(eval, null, ['1'])", "setTimeout({ toString: () => '1' })", 
+            "setTimeout.call(window, '1')", "Reflect.construct(Function, ['1'], class {})", "Function.prototype.constructor('1')", "Function.call(null, '1')", "Function.bind(null, '1')()",
+        ];
+        let mut open = Vec::new();
+        for way in WAYS {
+            let said = run(&mut js, &format!("attempt(() => {{ {way} }})"));
+            if said == "ok" { open.push((*way).to_owned()); }
+        }
+        assert!(open.is_empty(), "{}", open.join("\n"));
+    }
+    #[test]
+    fn fails_closed() {
+        let mut js = page(Required);
+        let said = run(&mut js, "trustedTypes.createPolicy('default', { createHTML() { throw new RangeError }, createScript() { throw new RangeError } }); s = document.createElement('script'); s.append('ran = 1'); document.body.append(s); [attempt(() => d.innerHTML = 'x'), attempt(() => eval('1')), attempt(() => setTimeout('1')), d.innerHTML, ran].join()");
+        assert_eq!(said, "RangeError,EvalError,RangeError,,0");
+        // Almost no stack is left.
+        let mut js = page(Required);
+        let said = run(&mut js, "bad = 0; (function f() { try { f() } catch {} try { d.innerHTML = '<p>x</p>'; bad++ } catch {} try { eval('bad++') } catch {} })(); bad + d.innerHTML");
+        assert_eq!(said, "0");
+    }
+    #[test]
+    fn urls_and_requests() {
+        let mut js = page(Required);
+        let mut out = Vec::new();
+        for way in ["location.href = 'javascript:ran=1'", "location.assign('javascript:ran=2')", "a = document.createElement('a'); a.href = 'javascript:ran=3'; document.body.append(a); a.click()",
+            "open('javascript:ran=4', '_self')", "navigation.navigate('javascript:ran=5')", "f = document.createElement('form'); f.action = 'javascript:ran=6'; document.body.append(f); f.submit()",
+            "document.querySelector('iframe').src = 'javascript:parent.ran=7'"] {
+            run(&mut js, &format!("ran = 0; attempt(() => {{ {way} }})"));
+            js.run_until_idle(std::time::Duration::from_millis(200));
+            let ran = run(&mut js, "ran");
+            if ran != "0" { out.push((way, ran)); }
+        }
+        assert!(out.is_empty(), "{out:?}");
+    }
+    #[test]
+    fn dead_setters_have_no_effect() {
+        let (mut js, id) = framed(Required, Required);
+        run(&mut js, "w = frames[0]; w.document; set = Object.getOwnPropertyDescriptor(w.Element.prototype, 'innerHTML').set; sa = w.Element.prototype.setAttribute; sn = w.Element.prototype.setAttributeNS; tc = Object.getOwnPropertyDescriptor(w.Node.prototype, 'textContent').set; T = w.setTimeout; 0");
+        js.drop_frame(id);
+        let said = run(&mut js, "s = document.createElement('script'); attempt(() => set.call(d, '<u>x</u>')); attempt(() => sa.call(d, 'onclick', 'ran = 1')); attempt(() => sn.call(d, null, 'onclick', 'ran = 1')); attempt(() => tc.call(s, 'ran = 2')); attempt(() => T('parent.ran = 3; ran = 3')); document.body.append(s); d.click(); d.outerHTML + s.textContent + ran");
+        js.run_until_idle(std::time::Duration::from_millis(200));
+        assert_eq!(said + &run(&mut js, "ran"), "<div id=\"d\"></div>00");
+    }
+
+    /// Other functions that read an argument while the node goes away.
+    #[test]
+    fn moved_while_an_argument_is_read() {
+        const WAYS: &[(&str, &str)] = &[
+            ("script", "b.textContent = evil('x')"),
+            ("script", "b.setAttributeNS(null, 'src', evil('x'))"),
+            ("script", "b.setAttributeNS(evil(null), 'src', 'x')"),
+            ("div", "b.className = evil('x')"),
+            ("div", "b.id = evil('x')"),
+            ("div", "b.removeAttribute(evil('title'))"),
+            ("div", "b.innerHTML = evil('x')"),
+            ("div", "b.insertAdjacentHTML('beforeend', evil('x'))"),
+            ("div", "b.insertAdjacentText('beforeend', evil('x'))"),
+            ("div", "b.classList.add(evil('x'))"),
+            ("div", "b.toggleAttribute(evil('x'))"),
+            ("div", "b.append(evil('x'))"),
+            ("div", "b.style.color = evil('red')"),
+        ];
+        let mut open = Vec::new();
+        for (kind, way) in WAYS {
+            let (mut js, _) = framed(Free, Free);
+            run(&mut js, MOVE);
+            run(&mut js, &format!("kind = '{kind}'; swap = () => {{ w.document.adoptNode(b); s = document.createElement(kind); if (kind === 'div') s.title = 't'; was = s.outerHTML; document.adoptNode(b) }}; evil = (v) => ({{ toString() {{ swap(); return v }} }}); 0"));
+            let said = run(&mut js, &format!("attempt(() => {{ {way} }}) + '|' + (s.outerHTML === was)"));
+            if !said.ends_with("|true") {
+                open.push(format!("{way}: {said}"));
+            }
+        }
+        assert!(open.is_empty(), "{}", open.join("\n"));
+    }
+
+    /// The URL of a blob is not one a page can choose.
+    #[test]
+    fn blobs_have_urls_of_their_own() {
+        let mut js = page(Required);
+        let said = run(&mut js, "Crypto.prototype.randomUUID = () => 'x'; join = Array.prototype.join; Array.prototype.join = () => 'x'; a = URL.createObjectURL(new Blob(['a'])); b = URL.createObjectURL(new Blob(['b'])); Array.prototype.join = join; [a !== b, /^blob:https:\\/\\/example.com\\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(a)].join()");
+        assert_eq!(said, "true,true");
+    }
+
+    /// The embedder asks this about import maps, also when there was no policy
+    /// yet as script changed them.
+    #[test]
+    fn changed_scripts_are_known() {
+        let doc = lean_dom::parse_html(b"<body><script type=importmap id=a>{}</script><script type=importmap id=b>{}</script>", None);
+        let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host(Rc::default(), Free)), doc, "https://example.com/").unwrap();
+        run(&mut js, "a.firstChild.data = '{ }'; c = a.cloneNode(true); c.id = 'c'; e = b.cloneNode(true); e.id = 'e'; document.body.append(c, e); 0");
+        let touched = |js: &JsRuntime, id: &str| {
+            let node = js.with_document(|d| d.descendants(d.root()).find(|&n| d.attr(n, lean_dom::atoms::ID) == Some(id))).unwrap();
+            js.is_script_touched(node)
+        };
+        assert_eq!(["a", "b", "c", "e"].map(|id| touched(&js, id)), [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_title_is_text() {
+        let mut js = page(Free);
+        let said = run(&mut js, "f = document.implementation; o = f.createHTMLDocument('</title><b>&amp;'); [o.title, o.head.childNodes.length, o.body.childNodes.length, f.createHTMLDocument('').head.firstChild.childNodes.length, f.createHTMLDocument().head.childNodes.length].join()");
+        assert_eq!(said, "</title><b>&amp;,1,0,1,0");
+    }
 }

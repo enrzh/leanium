@@ -67,6 +67,10 @@ pub(crate) struct Shared {
     pub context: RefCell<Option<v8::Global<v8::Context>>>,
     /// Whether the page has frames with script, see `frames.rs`.
     pub multi: Cell<bool>,
+    /// How many native functions are at work on this document, see
+    /// [`Shared::working`], and whether its ids stay unused meanwhile.
+    pub working: Cell<u32>,
+    pub fresh_ids: Cell<bool>,
     /// What the document is in the tree of frames.
     pub place: Place,
     /// `now()` when the document was loaded.
@@ -116,6 +120,32 @@ pub(crate) struct Heap {
 }
 
 impl Shared {
+    /// Runs a native function on this document. It may hold the ids of nodes
+    /// while it calls script, as to read an argument, and script may have
+    /// another frame take these nodes. So what is called meanwhile makes nodes
+    /// with new ids only: an old one names its node or none.
+    #[inline(always)]
+    pub fn working<R>(&self, f: impl FnOnce() -> R) -> R {
+        let depth = self.working.get();
+        self.working.set(depth + 1);
+        // Without other documents, nodes do not go away.
+        if depth > 0 && self.multi.get() && !self.fresh_ids.get() {
+            self.use_fresh_ids(true);
+        }
+        let result = f();
+        self.working.set(depth);
+        if depth == 0 && self.fresh_ids.get() {
+            self.use_fresh_ids(false);
+        }
+        result
+    }
+
+    #[cold]
+    fn use_fresh_ids(&self, fresh: bool) {
+        self.state.borrow_mut().doc.set_fresh_ids(fresh);
+        self.fresh_ids.set(fresh);
+    }
+
     /// Milliseconds on the clock that all of the page's times come from.
     pub fn now(&self) -> f64 {
         let now = match self.place.main() {

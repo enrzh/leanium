@@ -798,6 +798,14 @@ impl JsRuntime {
 
     // ----- scripts and resources -----
 
+    /// Whether script has changed the text of a `<script>` that the parser
+    /// made, or has made it, and no trusted type gave it the text it has. With
+    /// [`TrustedTypes::Required`](crate::TrustedTypes) the embedder refuses an
+    /// import map of which this is true; other scripts are checked here.
+    pub fn is_script_touched(&self, node: NodeId) -> bool {
+        policy::is_touched(&self.shared.state.borrow(), node)
+    }
+
     /// Marks a script element as started, so that moving it does not run it
     /// again. Call it for every script the embedder took from the parsed
     /// document.
@@ -1878,6 +1886,8 @@ pub(crate) fn shared_parts(
         heap,
         context: RefCell::default(),
         multi: Cell::new(false),
+        working: Cell::new(0),
+        fresh_ids: Cell::new(false),
         place: Place::default(),
         time_origin: Cell::new(0.0),
         skipped: Rc::default(),

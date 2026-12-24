@@ -365,13 +365,18 @@
           if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           const type = `${options?.type ?? 'classic'}`;
           if (type !== 'classic' && type !== 'module') throw new TypeError(`'${type}' is not a type of worker`);
-          const [, protocol, , , , , , , , , origin] = native.url(to);
+          // From here on nothing that a page can replace: another script than
+          // the one that was admitted could run.
+          const parts = native.url(to);
+          const protocol = parts[1];
+          const origin = parts[10];
           if (protocol !== 'data:' && (origin === 'null' || origin !== ownOrigin)) {
             throw new DOMException(`the script at '${to}' has another origin`, 'SecurityError');
           }
           super();
-          const blob = protocol === 'blob:' ? objectUrls.get(withoutFragment(to)) : null;
-          const source = blob ? native.decode(internals.blobBytes(blob), 0, false).replace(/^\ufeff/, '') : undefined;
+          const blob = protocol === 'blob:' ? objectUrls.get(beforeHash(to)) : null;
+          let source = blob ? native.decode(internals.blobBytes(blob), 0, false) : undefined;
+          if (blob && begins(source, '\ufeff')) source = apply(cut, source, [1]);
           const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, type === 'module',
             `${options?.name ?? ''}`, ['same-origin', 'omit', 'include'].indexOf(`${options?.credentials}`), source);
           if (typeof made === 'string') {
@@ -547,7 +552,7 @@
           }
           for (let i = 0; i < urls.length; i++) {
             const url = urls[i];
-            const blob = objectUrls.get(withoutFragment(url));
+            const blob = objectUrls.get(beforeHash(url));
             rare(6).import(url, blob && native.decode(internals.blobBytes(blob), 0, false));
           }
         },

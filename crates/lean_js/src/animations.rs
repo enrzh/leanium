@@ -512,17 +512,15 @@ fn read_clock(scope: &mut v8::PinScope, args: &Args, at: i32) -> AnimationClock 
 /// the number of the new animation, or `undefined`. The first argument of all
 /// these functions is the element, as it knows its document.
 fn start(scope: Scope, args: Args, mut rv: Ret) {
+    let pseudo = to_text(scope, args.get(1)).unwrap_or_default();
+    let keyframes = read_keyframes(scope, args.get(2));
+    let timing = read_timing(scope, args.get(3));
+    let composite = choice(scope, args.get(4), &COMPOSITES).unwrap_or_default();
+    let clock = read_clock(scope, &args, 5);
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let request = AnimationRequest {
-        node,
-        pseudo: to_text(scope, args.get(1)).unwrap_or_default(),
-        keyframes: read_keyframes(scope, args.get(2)),
-        timing: read_timing(scope, args.get(3)),
-        composite: choice(scope, args.get(4), &COMPOSITES).unwrap_or_default(),
-        clock: read_clock(scope, &args, 5),
-    };
+    let request = AnimationRequest { node, pseudo, keyframes, timing, composite, clock };
     now(scope);
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();

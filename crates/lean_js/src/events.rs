@@ -1475,11 +1475,11 @@ fn listened(scope: Scope, args: Args, _rv: Ret) {
 /// `pointer(element, id, what)`: whether the element has captured the pointer
 /// (0), or lets it do so (1) or stop (2).
 fn pointer(scope: Scope, args: Args, mut rv: Ret) {
+    let id = args.get(1).int32_value(scope).unwrap_or(0);
+    let what = args.get(2).uint32_value(scope).unwrap_or(0);
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let id = args.get(1).int32_value(scope).unwrap_or(0);
-    let what = args.get(2).uint32_value(scope).unwrap_or(0);
     let shared = ffi::shared(scope);
     let all = &mut *shared.pointers.borrow_mut();
     let unused = all.0.is_empty();
@@ -1522,14 +1522,14 @@ fn top_layer(scope: Scope, _args: Args, mut rv: Ret) {
 
 /// `setTop(element, kind)`: puts it at the top, or with 0 takes it out.
 fn set_top(scope: Scope, args: Args, _rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else {
-        return;
-    };
     let kind = match args.get(1).uint32_value(scope) {
         Some(1) => Some(TopLayerKind::Modal),
         Some(2) => Some(TopLayerKind::AutoPopover),
         Some(3) => Some(TopLayerKind::ManualPopover),
         _ => None,
+    };
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
     };
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();

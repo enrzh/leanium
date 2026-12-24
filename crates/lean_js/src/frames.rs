@@ -1056,7 +1056,7 @@ pub(crate) fn routed<'s>(
             .unwrap_or(true)
     };
     if is_home(scope) && own(scope) {
-        callback(scope, args, rv);
+        ffi::shared(scope).working(|| callback(scope, args, rv));
         return crate::html::complete(scope);
     }
     let Some((frames, home)) = here(scope) else {
@@ -1067,7 +1067,7 @@ pub(crate) fn routed<'s>(
         .unwrap_or_else(|| home.clone());
     if may_touch(scope, &home, &target) {
         enter(scope, &target, |scope| {
-            callback(scope, args, rv);
+            target.working(|| callback(scope, args, rv));
             crate::html::complete(scope);
         });
     }
@@ -1129,7 +1129,7 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
     }
     let object = v8::Local::<v8::Object>::try_from(value).ok()?;
     let node = ffi::wrapper_node(object)?;
-    let nodes = {
+    {
         let state = &mut *from.state.borrow_mut();
         if node == state.doc.root() || state.doc.is_shadow_root(node) {
             return None;
@@ -1137,17 +1137,15 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
         if state.doc.parent(node).is_some() {
             state.detach(node);
         }
-        // What the embedder or a running script still refers to stays.
-        let mut nodes = Vec::new();
-        crate::node::subtree(&state.doc, node, &mut nodes);
-        nodes
-    };
+    }
     enter(scope, &from, crate::scripts::settle);
     let (source, target) = (&mut *from.state.borrow_mut(), &mut *to.state.borrow_mut());
     // Reactions may have changed anything.
     if !source.doc.is_alive(node) || source.doc.parent(node).is_some() {
         return None;
     }
+    let mut nodes = Vec::new();
+    crate::node::subtree(&source.doc, node, &mut nodes);
     if !target.may_create(nodes.len()) {
         return None;
     }
@@ -1189,6 +1187,10 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
             ffi::set_field(scope, wrapper.local(scope), 0, new.index() as u32);
             target.wrappers.insert(new, wrapper);
             target.wrappers.detached += 1;
+        }
+        if target.doc.tag(new) == Some(lean_dom::atoms::SCRIPT) {
+            // Nothing is known of its text here.
+            crate::policy::text_changed(target, new);
         }
         if started.contains(&old) {
             target.started_scripts.insert(new);

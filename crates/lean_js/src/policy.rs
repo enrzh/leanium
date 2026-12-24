@@ -33,7 +33,7 @@ pub(crate) struct Policy {
     /// `require-trusted-types-for`.
     texts: FastMap<NodeId, Box<str>>,
     /// Scripts whose text script has changed: what the parser put there is no
-    /// longer all there is.
+    /// longer all there is. Also without a policy, which may come later.
     touched: FastSet<NodeId>,
     /// Those of the embedder's document that were like this when it took them.
     doubtful: FastSet<NodeId>,
@@ -42,16 +42,26 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    /// The text of a copy is as good as that of the original.
+    #[inline]
+    pub fn copy_touched(&mut self, node: NodeId, copy: NodeId) {
+        if self.touched.contains(&node) {
+            self.touched.insert(copy);
+        }
+    }
+
     /// Drops what is known about a freed node: its id may be used again.
     #[inline]
     pub fn forget(&mut self, node: NodeId) {
+        if !self.touched.is_empty() {
+            self.touched.remove(&node);
+        }
         if self.on {
             self.nonces.remove(&node);
             self.written.remove(&node);
             self.scripted.remove(&node);
             self.trusted.remove(&node);
             self.texts.remove(&node);
-            self.touched.remove(&node);
             self.doubtful.remove(&node);
         }
     }
@@ -310,14 +320,16 @@ fn ask_prelude<'s>(
     args: &[v8::Local<'s, v8::Value>],
 ) -> Option<v8::Local<'s, v8::Value>> {
     let hook = ffi::shared(scope).state.borrow().hooks.host.clone()?;
+    let node = about.and_then(|node| crate::bindings::node_arg(scope, node));
     let mut list = vec![v8::Integer::new(scope, call as i32).into()];
     list.extend(args);
     crate::html::complete(scope);
     let hook = v8::Local::new(scope, &hook);
     let this = v8::undefined(scope).into();
     let found = hook.call(scope, this, &list)?;
-    if about.is_some_and(|node| crate::bindings::node_arg(scope, node).is_none()) {
-        // The default policy has taken it to another document.
+    if about.and_then(|node| crate::bindings::node_arg(scope, node)) != node {
+        // Script has taken it to another document. It may be back, and yet
+        // what was asked about is gone.
         crate::bindings::throw_dom(scope, "InvalidStateError", "the node is in another document now");
         return None;
     }
@@ -689,9 +701,26 @@ pub(crate) fn trusted_style(state: &mut State, node: NodeId, change: impl FnOnce
     }
 }
 
-/// The children or the text of `parent` changed. Called with a policy on.
+/// Whether the text of a script is not what the parser put there, nor what a
+/// trusted type has given it since.
+pub(crate) fn is_touched(state: &State, node: NodeId) -> bool {
+    state.policy.touched.contains(&node)
+        && state.policy.texts.get(&node).is_none_or(|t| **t != *crate::scripts::script_text(&state.doc, node))
+}
+
+/// The children or the text of `parent` changed.
+#[inline]
 pub(crate) fn text_changed(state: &mut State, parent: NodeId) {
+    if matches!(state.doc.tag(parent), Some(atoms::STYLE | atoms::SCRIPT)) {
+        note_text(state, parent);
+    }
+}
+
+fn note_text(state: &mut State, parent: NodeId) {
     if state.doc.tag(parent) == Some(atoms::STYLE) {
+        if !state.policy.on {
+            return;
+        }
         state.policy.trusted.remove(&parent);
         if state.is_connected(parent) {
             state.index.arrived.push(parent);

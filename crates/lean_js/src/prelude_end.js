@@ -200,7 +200,7 @@
     function () { return apply(work().receive, undefined, arguments); },
     (url, worker, type, bytes) => {
       if (worker === undefined) {
-        const blob = objectUrls.get(withoutFragment(url));
+        const blob = objectUrls.get(beforeHash(url));
         return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
       }
       if (bytes !== undefined) {

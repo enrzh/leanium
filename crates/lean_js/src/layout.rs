@@ -584,10 +584,10 @@ fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<f64> {
 }
 
 fn watch(scope: Scope, args: &Args, rv: &mut Ret, what: impl FnOnce() -> What, last: Last) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let Some(node) = node_arg(scope, args.get(1)) else {
         return;
     };
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let shared = ffi::shared(scope);
     if !shared.host.borrow_mut().observes_layout() {
         rv.set_bool(false);
