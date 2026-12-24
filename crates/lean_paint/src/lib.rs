@@ -78,6 +78,7 @@ mod fonts;
 mod geometry;
 mod glyphs;
 mod images;
+mod ink;
 mod installed;
 mod jpeg;
 mod nested;
@@ -122,6 +123,7 @@ pub use anim::PixelRect;
 pub use images::{
     AnimationInfo, AnimationStep, DecodedImages, ImageError, ImageId, ImageMemory, ImageStore, LoopCount, Undecoded,
 };
+pub use ink::Ink;
 pub use nested::NestedList;
 pub use opened::find_fonts;
 pub use raster::{encode_png, render, render_region, RenderError};
