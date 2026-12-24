@@ -641,7 +641,7 @@ impl Client {
     }
 
     fn ws_plan(&self, req: &WsRequest) -> Result<Plan, NetError> {
-        let mut url = Url::parse(req.url.trim()).map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
+        let mut url = Url::parse(&req.url).map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let scheme = match url.scheme() {
             "ws" | "http" => "ws",
             "wss" | "https" => "wss",

@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::Compression;
-use lean_net::{Client, ClientConfig, NetError, Request};
+use lean_net::{AddressPolicy, Client, ClientConfig, NetError, Request};
 use std::io::Write;
 use std::time::Duration;
 
@@ -124,6 +124,51 @@ fn redirect_bad_targets() {
     assert!(matches!(c.fetch(&Request::get(srv.url("/ftp"))), Err(NetError::UnsupportedScheme(_))));
     assert!(matches!(c.fetch(&Request::get(srv.url("/file"))), Err(NetError::UnsupportedScheme(_))));
     assert!(matches!(c.fetch(&Request::get(srv.url("/bad"))), Err(NetError::InvalidUrl(_))));
+}
+
+/// The URL standard strips C0 controls and the ASCII space around an address, and no other
+/// white space.
+#[test]
+fn only_controls_and_spaces_around_an_address_are_dropped() {
+    let srv = serve(|r| match r.path.strip_prefix("/to?") {
+        Some(n) => {
+            let (before, scheme) = AROUND[n.parse::<usize>().unwrap()];
+            redirect(302, &format!("{before}{scheme}{before}"))
+        }
+        None => http(200, &[], r.path.as_bytes()),
+    });
+    const AROUND: [(&str, &str); 8] = [
+        ("\u{a0}", "javascript:1"),
+        ("\u{2003}", "javascript:1"),
+        ("\u{feff}", "javascript:1"),
+        ("\u{85}", "javascript:1"),
+        ("\u{a0}", "/x"),
+        ("\u{2003}", "/x"),
+        (" \t ", "/x"),
+        (" \t ", "javascript:1"),
+    ];
+    let c = client();
+    let get = |url: String| c.fetch(&Request::get(url)).map(|r| String::from_utf8(r.body).unwrap());
+    let to = |n: usize| get(srv.url(&format!("/to?{n}")));
+    assert_eq!(to(0).unwrap(), "/%C2%A0javascript:1%C2%A0");
+    assert_eq!(to(1).unwrap(), "/%E2%80%83javascript:1%E2%80%83");
+    assert_eq!(to(2).unwrap(), "/%EF%BB%BFjavascript:1%EF%BB%BF");
+    assert_eq!(to(3).unwrap(), "/%C2%85javascript:1%C2%85");
+    assert_eq!(to(4).unwrap(), "/%C2%A0/x%C2%A0");
+    assert_eq!(to(5).unwrap(), "/%E2%80%83/x%E2%80%83");
+    assert_eq!(to(6).unwrap(), "/x");
+    assert!(matches!(to(7), Err(NetError::UnsupportedScheme(_))));
+    let x = srv.url("/x");
+    for ok in ["\0", "\x01", "\x1f \t\r\n", "\x0c\x0b"] {
+        assert_eq!(get(format!("{ok}{x}{ok}")).unwrap(), "/x", "{ok:?}");
+        assert!(c.preconnect_for(&format!("{ok}{x}{ok}"), None, AddressPolicy::default()), "{ok:?}");
+    }
+    for bad in ["\u{a0}", "\u{2003}", "\u{feff}", "\u{85}", "\u{2028}"] {
+        assert!(matches!(get(format!("{bad}{x}")), Err(NetError::InvalidUrl(_))), "{bad:?}");
+        assert!(!c.preconnect_for(&format!("{bad}{x}"), None, AddressPolicy::default()), "{bad:?}");
+        let ws = lean_net::WsRequest::new(format!("{bad}ws://127.0.0.1:1/"));
+        assert!(matches!(c.websocket(ws, None), Err(NetError::InvalidUrl(_))), "{bad:?}");
+    }
 }
 
 #[test]
