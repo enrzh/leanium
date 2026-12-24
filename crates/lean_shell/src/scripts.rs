@@ -83,7 +83,8 @@ const QUIET: Duration = Duration::from_millis(300);
 const PICTURE_PATIENCE: Duration = Duration::from_millis(4);
 /// Timers further away than this are not waited for.
 const TIMER_CAP_MS: f64 = 500.0;
-/// Animation frames run after `load`. Endless animations end here.
+/// Animation frames run after `load`. Endless animations end here, unless
+/// somebody waits for what the console will show.
 const MAX_FRAMES: u32 = 10;
 const FRAME: Duration = Duration::from_millis(16);
 /// One round of the event loop ends after the task that reaches this.
@@ -600,6 +601,7 @@ impl Driver {
     fn start(input: DriverInput) -> Result<Driver, Box<Failed>> {
         let DriverInput { document, mut loading, page_url, opts, services, clock, host, around, adopts, mut hooks } = input;
         let security = services.borrow().page.security.clone();
+        services.borrow_mut().moves.is_on = clock.skips() && matches!(opts.scripts.until, Until::Console(_));
         let vp = opts.viewport;
         let config = JsConfig {
             mode: if opts.scripts.jitless { JsMode::Jitless } else { JsMode::Jit },
@@ -1467,15 +1469,49 @@ impl Driver {
     }
 
     fn wants_frame(&mut self) -> bool {
-        self.report.frames < MAX_FRAMES
+        // Who waits for words waits as long as there is time.
+        (self.report.frames < MAX_FRAMES || self.services.borrow().last_words.is_some())
             && (self.js.wants_animation_frame()
                 || !self.services.borrow().scrolled.is_empty()
                 || self.js.wants_layout_delivery()
+                || self.moves_on()
                 || self.js.observes_layout() && self.js.with_view(|v| v.version).is_some_and(|v| v != self.observed))
+    }
+
+    /// Whether something will move, or has something to tell.
+    fn moves_on(&self) -> bool {
+        let services = self.services.borrow();
+        services.moves.goes_on(services.boxes.styles.as_ref(), &self.cx)
+    }
+
+    /// Animations of a captured page move to the time of this frame.
+    fn move_on(&mut self) {
+        let time = self.js.now();
+        let events = {
+            let services = &mut *self.services.borrow_mut();
+            if !services.moves.is_on {
+                return;
+            }
+            services.moves.now = time;
+            let cx = &self.cx;
+            self.js.with_view(|view| {
+                if services.moves.is_behind(services.boxes.styles.as_ref()) && !too_deep(view.document) {
+                    services.bring_up(view, cx, Need::Styles);
+                }
+            });
+            services.moves.take_events(services.boxes.styles.as_ref(), cx)
+        };
+        if let Some(events) = events {
+            self.enter(|js| {
+                js.deliver_animations(time, &events);
+                Ok(())
+            });
+        }
     }
 
     fn frame(&mut self) {
         self.report.frames += 1;
+        self.move_on();
         if !self.services.borrow().scrolls.is_empty() {
             // What is scrolled may reach less far by now, which is to be told.
             let (services, cx) = (&self.services, &self.cx);
@@ -1542,6 +1578,7 @@ impl Driver {
             if self.clock.skips() {
                 self.report.skipped += time;
                 let at = self.js.now() + time.as_secs_f64() * 1000.0;
+                self.services.borrow_mut().moves.now = at;
                 self.enter_page(|js| {
                     js.run_timers_at(at, SLICE);
                     Ok(())
@@ -1564,6 +1601,7 @@ impl Driver {
     /// first: a timer, the network, or the animation frame at `frame`. Returns
     /// whether nothing is left to do that is worth waiting for.
     fn turn(&mut self, frame: Option<Duration>) -> bool {
+        self.services.borrow_mut().moves.now = self.js.now();
         self.mind_frames();
         crate::frames::step_guests(&self.services, &self.js, Instant::now());
         if self.is_behind() {

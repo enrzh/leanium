@@ -9,17 +9,21 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{DomView, EventData, EventTarget, TrustedEvent};
+use lean_js::DomView;
 use lean_layout::Change;
 use lean_paint::Rect;
-use lean_style::{AnimationEvent, AnimationEventKind, ComputedStyle, Damage, RestyleResult, StyleMap, Tick, TransformOp};
+use lean_style::{AnimatedPart, AnimationEvent, Damage, RestyleResult, StyleContext, StyleMap, Tick};
 
+use super::layers::Layers;
+use super::play::room_around;
 use super::view::{bring_up, View};
 use super::{Engine, PageSession, Probe};
+use crate::clock::Clock;
 use crate::incremental::for_layout;
 use crate::places::shift;
 use crate::script_host::too_deep;
 use crate::shadow::{around, Sheets};
+use crate::web_moves::Scripted;
 
 /// Between two frames, the time stands still for scripts. If no frame has come
 /// for this long, none is on its way.
@@ -31,13 +35,13 @@ const MAX_EVENTS: usize = 10_000;
 
 /// Where an element was laid out, transforms aside.
 #[derive(Clone, Copy)]
-struct Spot {
+pub(super) struct Spot {
     /// The node whose box it is: the element, or what is around it.
-    node: NodeId,
-    rect: Rect,
+    pub node: NodeId,
+    pub rect: Rect,
     fixed: bool,
-    /// Something around it is transformed, which may move as well.
-    carried: bool,
+    /// The next one around it that is transformed.
+    carrier: Option<NodeId>,
 }
 
 pub(super) struct Moves {
@@ -65,6 +69,9 @@ pub(super) struct Moves {
     spots: RefCell<(u64, HashMap<NodeId, Option<Spot>>)>,
     /// `animationiteration` is listened to.
     iterates: bool,
+    /// What scripts have to do with it.
+    web: Scripted,
+    pub layers: Layers,
 }
 
 type Place = (u64, (f32, f32));
@@ -85,7 +92,20 @@ impl Moves {
             whole: None,
             spots: RefCell::default(),
             iterates: false,
+            web: Scripted::default(),
+            layers: Layers::default(),
         }
+    }
+
+    /// The clock of the scripts of the page.
+    pub fn follow_clock(&mut self, clock: Clock) {
+        self.web = Scripted::new(self.time(clock.started()));
+    }
+
+    /// Script asks for animations. Returns whether they do anything here.
+    pub fn is_asked(&mut self) -> bool {
+        self.web.is_on = self.is_on;
+        self.is_on
     }
 
     /// The styles are others now.
@@ -102,15 +122,6 @@ impl Moves {
         let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(Duration::from_secs(1 << 32));
         self.began + after + Duration::from_nanos(1000)
     }
-}
-
-/// Whether the transforms of an element may bring it anywhere. Turning it and
-/// making it larger does not.
-fn travels(s: &ComputedStyle) -> bool {
-    let r = &*s.rare;
-    let ops = || [&r.translate, &r.rotate, &r.scale, &r.transform].into_iter().flat_map(|l| l.iter());
-    // Without any, it is not known what is to come.
-    ops().next().is_none() || ops().any(|o| matches!(o, TransformOp::Translate(..) | TransformOp::Matrix(_)))
 }
 
 impl View {
@@ -144,11 +155,48 @@ impl View {
         m.is_told = true;
     }
 
+    /// Goes to the time that scripts have now, if they have asked for one.
+    pub(super) fn go_to(&mut self, dom: &DomView) -> bool {
+        let m = &mut self.moves;
+        let Some(time) = dom.timeline().filter(|_| m.web.is_on) else { return false };
+        let time = time + m.web.zero;
+        m.is_told = true;
+        if self.cx.now != Some(time) {
+            (m.at, self.cx.now) = (m.moment(time), Some(time));
+            m.changed();
+        }
+        true
+    }
+
+    /// Script does something to animations.
+    pub(super) fn with_web<R>(&mut self, dom: Option<&DomView>, f: impl FnOnce(&mut Scripted, &mut StyleMap, &StyleContext) -> R) -> Option<R> {
+        if let Some(dom) = dom {
+            self.go_to(dom);
+        }
+        let m = &mut self.moves;
+        m.whole = None;
+        m.changed();
+        Some(f(&mut m.web, self.styles.as_mut()?, &self.cx))
+    }
+
+    /// The same if it only looks.
+    pub(super) fn ask_web<R>(&mut self, dom: &DomView, f: impl FnOnce(&mut Scripted, &mut StyleMap, &StyleContext) -> R) -> Option<R> {
+        self.go_to(dom);
+        Some(f(&mut self.moves.web, self.styles.as_mut()?, &self.cx))
+    }
+
+    /// Whether there is anything that moves, or script has just taken the last
+    /// of it away.
+    fn has_moves(&self) -> bool {
+        let m = &self.moves;
+        self.styles.as_ref().is_some_and(|s| s.has_animations() || m.web.is_on && m.whole.is_none())
+    }
+
     /// When something moves next, where somebody sees it, or an animation has
     /// something to tell.
     fn moves_at(&self, doc: &Document) -> Option<Instant> {
         let m = &self.moves;
-        let styles = self.styles.as_ref().filter(|s| m.is_on && s.has_animations())?;
+        let styles = self.styles.as_ref().filter(|_| m.is_on && self.has_moves())?;
         let place = (self.geometry, self.scroll);
         if let Some((_, next)) = m.next.get().filter(|n| n.0 == place) {
             return next;
@@ -170,32 +218,48 @@ impl View {
     /// Whether an element that moves may be in the window. When in doubt, it is.
     fn sees(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
         let Some(layout) = &self.layout else { return true };
-        let spot = {
-            let spots = &mut *self.moves.spots.borrow_mut();
-            if spots.0 != self.geometry {
-                *spots = (self.geometry, HashMap::new());
-            }
-            *spots.1.entry(node).or_insert_with(|| self.spot(doc, styles, node))
-        };
-        let Some(spot) = spot else { return false };
+        let Some(spot) = self.spot_of(doc, styles, node) else { return false };
+        // Those of what is around it have it inside.
+        let own = std::iter::once(node).chain(around(doc, node)).filter_map(|n| styles.get(n));
+        let filtered: f32 = own.map(|s| room_around(s)).sum();
         let mut r = spot.rect;
-        if spot.carried {
-            r = layout.transformed(spot.node, r, &mut self.index.borrow_mut());
+        let size = self.viewport();
+        // Those inside, and those that style sheets put there, may stick out.
+        let mut room = EDGE + filtered;
+        if doc.children(node).any(|c| doc.is_element(c)) || styles.before(node).is_some() || styles.after(node).is_some() {
+            room += size.width.max(size.height);
+        }
+        if spot.node == node {
+            let own = (r.width, r.height);
+            // Wherever its transforms bring it.
+            let Some(reach) = styles.reach(node, AnimatedPart::Element, own) else { return true };
+            r = Rect::new(r.x + reach.left, r.y + reach.top, reach.right - reach.left, reach.bottom - reach.top);
+            for (part, has) in [(AnimatedPart::Before, styles.before(node)), (AnimatedPart::After, styles.after(node))] {
+                if has.is_some() {
+                    let Some(reach) = styles.reach(node, part, own) else { return true };
+                    let far = [-reach.left, -reach.top, reach.right - own.0, reach.bottom - own.1];
+                    room = far.into_iter().fold(room, f32::max);
+                }
+            }
+        } else {
+            // A part of a drawing: anywhere within or near it.
+            room = room.max(size.width.max(size.height));
+        }
+        if let Some(outer) = spot.carrier {
+            r = layout.transformed(outer, r, &mut self.index.borrow_mut());
         }
         if !spot.fixed {
             (r.x, r.y) = (r.x - self.scroll.0, r.y - self.scroll.1);
         }
-        let size = self.viewport();
-        // Turned about any point of it, it stays within its diagonal.
-        let mut room = EDGE + r.width.hypot(r.height);
-        if doc.children(node).any(|c| doc.is_element(c)) {
-            // Those inside may stick out.
-            room = room.max(size.width.max(size.height));
-        }
-        if styles.get(node).is_none_or(|s| travels(s)) {
-            room = room.max(2.0 * size.width.max(size.height));
-        }
         r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
+    }
+
+    pub(super) fn spot_of(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> Option<Spot> {
+        let spots = &mut *self.moves.spots.borrow_mut();
+        if spots.0 != self.geometry {
+            *spots = (self.geometry, HashMap::new());
+        }
+        *spots.1.entry(node).or_insert_with(|| self.spot(doc, styles, node))
     }
 
     fn spot(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> Option<Spot> {
@@ -215,8 +279,8 @@ impl View {
             }
         })??;
         let ((dx, dy), fixed) = shift(doc, styles, &self.scrolls, node);
-        let carried = around(doc, node).any(|n| styles.get(n).is_some_and(|s| s.is_transformed()));
-        Some(Spot { node, rect: Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed, carried })
+        let carrier = around(doc, node).find(|n| styles.get(*n).is_some_and(|s| s.is_transformed()));
+        Some(Spot { node, rect: Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed, carrier })
     }
 
     /// Moves everything on that is seen, or `all`. Returns what that means for
@@ -237,8 +301,17 @@ impl View {
         m.events.truncate(MAX_EVENTS);
         let result = RestyleResult { changed: std::mem::take(&mut m.tick.changed), full: m.tick.full, ..Default::default() };
         let changes = for_layout(doc, styles, &[], &result, &[]);
-        // Until layers can move by themselves, what is painted changes.
-        let moved = m.tick.composited.drain(..).map(|c| (c.node, Damage::Repaint)).collect();
+        let layers = &mut m.layers;
+        result.changed.iter().for_each(|c| layers.leave(c.0));
+        // What the window has no picture of is painted again.
+        let mut layout = self.layout.as_mut();
+        let mut moved = Vec::new();
+        for c in m.tick.composited.drain(..) {
+            if !layers.follow(&c, layout.as_deref_mut(), styles) {
+                moved.push((c.node, Damage::Repaint));
+            }
+        }
+        self.index.get_mut().clear();
         let result = RestyleResult { changed: moved, ..Default::default() };
         let moved = for_layout(doc, styles, &[], &result, &[]);
         changes.zip(moved)
@@ -274,10 +347,14 @@ impl View {
     }
 
     /// Whether [`show_moves`](Self::show_moves) has something to do: once for
-    /// each script that looks.
-    pub(super) fn hides_moves(&mut self) -> bool {
-        let hides = self.is_paused() || !self.moves.unseen.borrow().is_empty();
-        if !hides || self.styles.as_ref().is_none_or(|s| !s.has_animations()) {
+    /// each script that looks, or whenever it has moved something itself.
+    pub(super) fn hides_moves(&mut self, dom: &DomView) -> bool {
+        if self.go_to(dom) {
+            return self.moves.whole != self.cx.now && self.has_moves();
+        }
+        let m = &self.moves;
+        let hides = self.is_paused() || !m.unseen.borrow().is_empty() || m.web.is_on && m.whole.is_none();
+        if !hides || !self.has_moves() {
             return false;
         }
         self.keep_time();
@@ -292,7 +369,7 @@ impl PageSession<'_> {
             return None;
         }
         let v = self.view.borrow();
-        if v.is_paused() || v.styles.as_ref().is_none_or(|s| !s.has_animations()) {
+        if v.is_paused() || !v.has_moves() {
             return None;
         }
         self.engine.doc(|doc| v.moves_at(doc))
@@ -302,8 +379,7 @@ impl PageSession<'_> {
         self.view.borrow_mut().begin_frame(now);
     }
 
-    /// Moves what is animated to the time of this frame, and tells scripts what
-    /// has begun and ended.
+    /// Moves what is animated to the time of this frame.
     pub(super) fn move_on(&mut self, now: Instant) {
         if self.moves_at().is_none_or(|t| t > now) || self.engine.doc(too_deep) {
             return;
@@ -348,30 +424,24 @@ impl PageSession<'_> {
                 }
             });
         }
-        self.tell_moves();
     }
 
-    /// Dispatches the events of animations.
-    fn tell_moves(&mut self) {
-        let events = std::mem::take(&mut self.view.borrow_mut().moves.events);
-        for e in events {
-            use AnimationEventKind::{Cancel, Finish, Remove};
-            // Those are for objects that only script makes.
-            if matches!(e.kind, Finish | Cancel | Remove) {
-                continue;
+    /// Tells scripts what has happened to animations, and those that have some
+    /// of their own that there is a new frame.
+    pub(super) fn tell_moves(&mut self) {
+        let (time, events) = {
+            let v = &mut *self.view.borrow_mut();
+            let m = &mut v.moves;
+            if m.events.is_empty() && !m.web.is_on {
+                return;
             }
-            let name = e.kind.as_str();
-            if !self.heard(&[name]) || !self.engine.doc(|d| d.is_alive(e.node)) {
-                continue;
+            let events = m.web.events(v.styles.as_ref(), &v.cx, std::mem::take(&mut m.events));
+            if events.is_empty() && !m.web.is_on {
+                return;
             }
-            let event = TrustedEvent {
-                bubbles: true,
-                cancelable: e.kind == AnimationEventKind::TransitionEnd,
-                composed: false,
-                ..TrustedEvent::new(name, EventData::Plain)
-            };
-            self.stir(|js| js.dispatch(EventTarget::Node(e.node), &event));
-        }
+            (v.cx.now.unwrap_or(0.0) - m.web.zero, events)
+        };
+        self.stir(|js| js.deliver_animations(time, &events));
     }
 
     /// Scripts have run and may listen to something else.

@@ -3,7 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use lean_paint::{Affine, Command, DeviceRect, DisplayList, FontContext, ImageId, Rect};
+use lean_paint::{Affine, Command, DeviceRect, DisplayList, Filter, FontContext, ImageId, Rect};
+use lean_style::{ComputedStyle, FilterFunction};
 
 use super::view::View;
 use super::PageSession;
@@ -59,9 +60,34 @@ fn growth(t: &Affine) -> f32 {
 /// `shown`.
 fn cost((w, h): (u32, u32), shown: (f32, f32)) -> u64 {
     let part = (shown.0 / w.max(1) as f32).max(shown.1 / h.max(1) as f32);
-    // At the next larger one of 1, 1/2, 1/3, ...
-    let part = 1.0 / (1.0 / part.clamp(1e-3, 1.0)).floor();
-    (f64::from(w) * f64::from(h) * 4.0 * f64::from(part * part)) as u64
+    // At the next larger one of 1, 1/2, 1/3, ..., or a smaller one that fits.
+    let mut part = (1.0 / part.clamp(1e-3, 1.0)).floor() as u32;
+    loop {
+        let bytes = u64::from(w.div_ceil(part)) * u64::from(h.div_ceil(part)) * 4;
+        if bytes <= MOST {
+            return bytes;
+        }
+        part += part / 4 + 1;
+    }
+}
+
+/// How far a blur of this standard deviation, moved by this much, is seen
+/// outside of what it is made from.
+fn beyond(x: f32, y: f32, sigma: f32) -> f32 {
+    let far = x.abs().max(y.abs()) + 3.0 * sigma;
+    if far.is_finite() { far.max(0.0) } else { 0.0 }
+}
+
+/// How far shadows and filters are seen outside of the box of an element.
+pub(super) fn room_around(s: &ComputedStyle) -> f32 {
+    let filters = s.rare.filter.iter().map(|f| match *f {
+        FilterFunction::Blur(sigma) => beyond(0.0, 0.0, sigma),
+        FilterFunction::DropShadow { x, y, blur, .. } => beyond(x, y, blur),
+        _ => 0.0,
+    });
+    let v = &*s.rare;
+    let shadows = v.box_shadow.iter().map(|b| beyond(b.x, b.y, b.blur / 2.0) + b.spread.max(0.0)).fold(0.0, f32::max);
+    filters.sum::<f32>() + shadows.max((v.outline_width + v.outline_offset).max(0.0))
 }
 
 fn overlap(a: &Rect, b: &Rect) -> Rect {
@@ -76,6 +102,8 @@ fn in_sight(list: &DisplayList, window: Rect, mut found: impl FnMut(ImageId, (f3
     let mut clips = vec![window];
     // How many groups are open since one that lets nothing through.
     let mut unseen = 0;
+    // Whether a group is a filter: what is outside of the clip can come in.
+    let mut filters = Vec::new();
     for c in list.commands() {
         let (at, clip) = (around[around.len() - 1], clips[clips.len() - 1]);
         let mut see = |id, area: &Rect, tile: &Rect| {
@@ -104,6 +132,18 @@ fn in_sight(list: &DisplayList, window: Rect, mut found: impl FnMut(ImageId, (f3
             Command::PushOpacity(o) if unseen > 0 || o <= 0.0 => unseen += 1,
             Command::PushOpacity(_) | Command::PushMask(_) | Command::PushFilter(_) | Command::PushBlend(_) if unseen > 0 => unseen += 1,
             Command::PopLayer if unseen > 0 => unseen -= 1,
+            Command::PushFilter(i) => {
+                let room = list.filters(i).iter().map(|f| match *f {
+                    Filter::Blur(sigma) => beyond(0.0, 0.0, sigma),
+                    Filter::DropShadow { offset, sigma, .. } => beyond(offset.x, offset.y, sigma),
+                    _ => 0.0,
+                });
+                let room = room.sum::<f32>() * growth(&at);
+                clips.push(Rect::new(clip.x - room, clip.y - room, clip.width + 2.0 * room, clip.height + 2.0 * room));
+                filters.push(true);
+            }
+            Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => filters.push(false),
+            Command::PopLayer if filters.pop() == Some(true) && clips.len() > 1 => drop(clips.pop()),
             _ => {}
         }
     }

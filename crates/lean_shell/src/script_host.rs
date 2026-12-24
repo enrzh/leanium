@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
+use lean_js::{
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
+};
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
 use lean_js::{
@@ -28,6 +31,7 @@ use crate::codestore::SiteCode;
 use crate::computed::{computed_value, is_sized, tracks};
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
+use crate::web_moves::{css_value, Captured, Scripted};
 use crate::web_storage::{WebStorage, Whose};
 use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
 use crate::session::files::Chosen;
@@ -258,6 +262,8 @@ pub(crate) struct Services {
     pub states: ElementStates,
     states_changed: Vec<StyleChange>,
     focused: Option<NodeId>,
+    /// Animations of a page that is only captured.
+    pub moves: Captured,
 }
 
 /// Whose storage a document sees. Those with an origin of their own have none.
@@ -400,6 +406,7 @@ impl Services {
             states: ElementStates::new(),
             states_changed: Vec::new(),
             focused: None,
+            moves: Captured::default(),
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -607,8 +614,15 @@ impl Services {
     /// It must not be too deep.
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
         let (t, doc) = (Instant::now(), view.document);
-        let (is_styled, is_laid) = self.boxes.are_of(view.version);
-        if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare {
+        let (is_styled, mut is_laid) = self.boxes.are_of(view.version);
+        let now;
+        let cx = if self.moves.is_on {
+            now = self.moves.at(cx);
+            &now
+        } else {
+            cx
+        };
+        if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare && !self.moves.is_on {
             // Nobody asks what is different, and this is faster then.
             self.boxes = Boxes::default();
         }
@@ -633,6 +647,15 @@ impl Services {
             let states = std::mem::take(&mut self.states_changed);
             boxes.look.restyle(&mut boxes.styles, doc, &sheets.dress(cx, Some(&self.states)), &self.sheets, states);
             boxes.style_version = view.version;
+        }
+        if self.moves.is_behind(boxes.styles.as_ref()) {
+            if let Some(styles) = &mut boxes.styles {
+                let changes = self.moves.tick(styles, doc, &sheets.dress(cx, Some(&self.states)), &self.sheets);
+                if changes.as_ref().is_none_or(|c| !c.is_empty()) {
+                    boxes.look.add(doc, changes);
+                    (is_laid, boxes.layout_version) = (false, u64::MAX);
+                }
+            }
         }
         let styled = Instant::now();
         self.cost.restyle += styled - t;
@@ -853,7 +876,9 @@ impl ShellHost {
     /// document, if there is time.
     fn update(&mut self, view: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
+        services.moves.go_to(view);
         let (styled, laid) = services.boxes.are_of(view.version);
+        let styled = styled && !services.moves.is_behind(services.boxes.styles.as_ref());
         let waits = layout && services.waits_for_shown() && services.looked_through != Some(view.version);
         if styled && (laid && !waits || !layout) {
             return;
@@ -878,6 +903,17 @@ impl ShellHost {
         if waits && !services.without.borrow().is_empty() && services.fetch_shown(view.document, &self.cx) {
             bring_up(services, Need::Layout);
         }
+    }
+
+    /// Script asks something about animations, or does something to them.
+    fn with_web<R>(&mut self, view: Option<&DomView>, f: impl FnOnce(&mut Scripted, &mut StyleMap, &StyleContext) -> R) -> Option<R> {
+        let services = &mut *self.services.borrow_mut();
+        if let Some(view) = view {
+            services.moves.go_to(view);
+        }
+        let cx = services.moves.at(&self.cx);
+        services.moves.stir();
+        Some(f(&mut services.moves.web, services.boxes.styles.as_mut()?, &cx))
     }
 
     /// Asks the layout of the document as it is now.
@@ -1303,6 +1339,68 @@ impl JsHost for ShellHost {
         self.services.borrow_mut().show(view.document, node, how);
     }
 
+    fn css_value(&mut self, property: &str, value: &str) -> CssValue {
+        css_value(property, value)
+    }
+
+    fn animates(&mut self) -> bool {
+        let moves = &mut self.services.borrow_mut().moves;
+        moves.web.is_on = moves.is_on;
+        moves.is_on
+    }
+
+    fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
+        {
+            // Whoever had this id before is forgotten then.
+            let services = &mut *self.services.borrow_mut();
+            services.moves.go_to(dom);
+            if !services.boxes.are_of(dom.version).0 && !too_deep(dom.document) {
+                services.bring_up(dom, &self.cx, Need::Styles);
+            }
+        }
+        self.with_web(Some(dom), |web, styles, cx| web.animate(styles, cx, request)).flatten()
+    }
+
+    fn set_animation_clock(&mut self, dom: &DomView, id: AnimationNumber, clock: AnimationClock) {
+        self.with_web(Some(dom), |web, styles, cx| web.set_clock(styles, cx, id, clock));
+    }
+
+    fn set_animation_timing(&mut self, dom: &DomView, id: AnimationNumber, timing: AnimationTiming) {
+        self.with_web(Some(dom), |web, styles, cx| web.set_timing(styles, cx, id, &timing));
+    }
+
+    fn set_animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber, keyframes: Vec<AnimationKeyframe>, composite: AnimationComposite) {
+        self.with_web(Some(dom), |web, styles, cx| web.set_keyframes(styles, cx, id, keyframes, composite));
+    }
+
+    fn animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber) -> Vec<AnimationKeyframe> {
+        self.update(dom, false);
+        self.with_web(Some(dom), |web, styles, _| web.keyframes(styles, id)).unwrap_or_default()
+    }
+
+    fn animation(&mut self, dom: &DomView, id: AnimationNumber) -> Option<AnimationInfo> {
+        self.with_web(Some(dom), |web, styles, cx| web.info(styles, cx, id)).flatten()
+    }
+
+    fn animations(&mut self, dom: &DomView, node: Option<NodeId>, below: bool) -> Vec<AnimationNumber> {
+        self.update(dom, false);
+        let list = self.with_web(Some(dom), |web, styles, cx| web.list(styles, dom.document, cx, node, below));
+        list.unwrap_or_default()
+    }
+
+    fn animation_styles(&mut self, dom: &DomView, id: AnimationNumber) -> Option<Vec<(String, String)>> {
+        self.update(dom, false);
+        self.with_web(Some(dom), |web, styles, _| web.commit(styles, id)).flatten()
+    }
+
+    fn persist_animation(&mut self, dom: &DomView, id: AnimationNumber) {
+        self.with_web(Some(dom), |web, styles, cx| web.persist(styles, cx, id));
+    }
+
+    fn drop_animation(&mut self, id: AnimationNumber) {
+        self.with_web(None, |web, styles, cx| web.drop(styles, cx, id));
+    }
+
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let tracks = tracks(property);
         self.update(view, tracks.is_some());
@@ -1315,8 +1413,8 @@ impl JsHost for ShellHost {
         }
         let style = self.services.borrow().boxes.styles.as_ref()?.get(node)?.clone();
         let border_box = is_sized(&style, property).then(|| self.ask(view, |p| p.size(node))).flatten();
-        // Animations are for windows.
-        computed_value(&style, property, border_box, false)
+        let moves = self.services.borrow().moves.is_on;
+        computed_value(&style, property, border_box, moves)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

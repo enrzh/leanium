@@ -7,6 +7,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
+use lean_js::{
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
+};
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
@@ -15,7 +18,7 @@ use lean_js::{
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
-    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
+    ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
 use super::forms::takes_text;
 use super::glide::Glides;
@@ -24,13 +27,14 @@ use super::play::Plays;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
-use crate::incremental::Look;
+use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
 use crate::script_host::{raised, too_deep, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
+use crate::web_moves::css_value;
 
 /// Scripts can have style and layout computed for this long per task. After
 /// that they get the last answers, however old.
@@ -188,12 +192,13 @@ impl View {
         Size::new(self.cx.viewport.0, self.cx.viewport.1)
     }
 
-    /// Styles the whole document.
-    pub fn style_all(&mut self, doc: &Document, sheets: Sheets) {
+    /// Styles the whole document. `freed` are the nodes freed since it was styled
+    /// last, if that is known: then what moves goes on.
+    pub fn style_all(&mut self, doc: &Document, sheets: Sheets, freed: Option<Vec<NodeId>>) {
         self.keep_time();
         let cx = self.cx.clone();
         let cx = sheets.dress(&cx, Some(&self.states));
-        self.styles = Some(compute_styles_with(doc, &cx, sheets.document));
+        style_anew(&mut self.styles, doc, &cx, sheets.document, freed);
         self.look.forget();
         self.states_changed.clear();
     }
@@ -500,7 +505,7 @@ impl LiveHost {
     fn update(&mut self, dom: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
-        if v.hides_moves() && !too_deep(dom.document) {
+        if v.hides_moves(dom) && !too_deep(dom.document) {
             bring_up(services, v, dom, false);
             let defined = |n: NodeId| dom.is_defined(n);
             v.show_moves(dom.document, services.sheets(&defined));
@@ -759,6 +764,62 @@ impl JsHost for LiveHost {
             }
         }
         self.shell.uncaught(error);
+    }
+
+    fn css_value(&mut self, property: &str, value: &str) -> CssValue {
+        css_value(property, value)
+    }
+
+    fn animates(&mut self) -> bool {
+        self.view.borrow_mut().moves.is_asked()
+    }
+
+    fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
+        // Whoever had this id before is forgotten then. Nothing has to move for
+        // it, which would take long for many.
+        self.view.borrow_mut().go_to(dom);
+        bring_up(&mut self.services.borrow_mut(), &mut self.view.borrow_mut(), dom, false);
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.animate(styles, cx, request)).flatten()
+    }
+
+    fn set_animation_clock(&mut self, dom: &DomView, id: AnimationNumber, clock: AnimationClock) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.set_clock(styles, cx, id, clock));
+    }
+
+    fn set_animation_timing(&mut self, dom: &DomView, id: AnimationNumber, timing: AnimationTiming) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.set_timing(styles, cx, id, &timing));
+    }
+
+    fn set_animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber, keyframes: Vec<AnimationKeyframe>, composite: AnimationComposite) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.set_keyframes(styles, cx, id, keyframes, composite));
+    }
+
+    fn animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber) -> Vec<AnimationKeyframe> {
+        self.update(dom, false);
+        self.view.borrow_mut().ask_web(dom, |web, styles, _| web.keyframes(styles, id)).unwrap_or_default()
+    }
+
+    fn animation(&mut self, dom: &DomView, id: AnimationNumber) -> Option<AnimationInfo> {
+        self.view.borrow_mut().ask_web(dom, |web, styles, cx| web.info(styles, cx, id)).flatten()
+    }
+
+    fn animations(&mut self, dom: &DomView, node: Option<NodeId>, below: bool) -> Vec<AnimationNumber> {
+        self.update(dom, false);
+        let list = self.view.borrow_mut().ask_web(dom, |web, styles, cx| web.list(styles, dom.document, cx, node, below));
+        list.unwrap_or_default()
+    }
+
+    fn animation_styles(&mut self, dom: &DomView, id: AnimationNumber) -> Option<Vec<(String, String)>> {
+        self.update(dom, false);
+        self.view.borrow_mut().ask_web(dom, |web, styles, _| web.commit(styles, id)).flatten()
+    }
+
+    fn persist_animation(&mut self, dom: &DomView, id: AnimationNumber) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.persist(styles, cx, id));
+    }
+
+    fn drop_animation(&mut self, id: AnimationNumber) {
+        self.view.borrow_mut().with_web(None, |web, styles, cx| web.drop(styles, cx, id));
     }
 
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {

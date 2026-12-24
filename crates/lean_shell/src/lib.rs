@@ -61,6 +61,7 @@ mod svg;
 pub mod sys;
 mod urls;
 mod warm;
+mod web_moves;
 mod web_storage;
 
 pub use lean_js::use_lean_malloc;

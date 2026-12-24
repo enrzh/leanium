@@ -35,6 +35,7 @@ mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod layers;
 mod moves;
 mod order;
 mod play;
@@ -64,6 +65,7 @@ pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
+pub use layers::{Moved, Piece};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
@@ -744,6 +746,10 @@ struct Pending {
     changes: Vec<StyleChange>,
     /// The changes are not known; style everything.
     all: bool,
+    /// Nodes that are gone, and whether there were more of them: others may have
+    /// their ids by now.
+    freed: Vec<NodeId>,
+    more_freed: bool,
     /// The window has another size.
     size: bool,
     /// The page has to be laid out from scratch.
@@ -1380,6 +1386,7 @@ impl<'a> PageSession<'a> {
         let (services, view) = (&self.services, &self.view);
         let opts = Rc::new(self.options.load.clone());
         let clock = Clock::real();
+        view.borrow_mut().moves.follow_clock(clock);
         let cx = view.borrow().cx.clone();
         let shell = ShellHost::new(services.clone(), clock, cx, opts.scripts.console, opts.scripts.budget);
         let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
@@ -1526,7 +1533,7 @@ impl<'a> PageSession<'a> {
                     if followed {
                         v.follow(doc, sheets);
                     } else {
-                        v.style_all(doc, sheets);
+                        v.style_all(doc, sheets, None);
                     }
                 }
             });
@@ -1539,6 +1546,8 @@ impl<'a> PageSession<'a> {
         }
         // The styles are up to date from here on.
         self.pending.all = false;
+        self.pending.more_freed = false;
+        self.pending.freed.clear();
         self.pending.changes.clear();
         self.pending.layout = true;
         let root = self.engine.doc(|d| d.root());
@@ -2076,6 +2085,7 @@ impl<'a> PageSession<'a> {
         self.page_moved();
         self.tell_scrolled(Instant::now());
         self.move_on(now);
+        self.tell_moves();
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
@@ -2289,7 +2299,7 @@ impl<'a> PageSession<'a> {
                 let look = &mut view.borrow_mut().look;
                 match &news {
                     Some(news) => news.iter().for_each(|n| look.tell(n.clone())),
-                    None => look.forget(),
+                    None => look.lose(),
                 }
                 (dom.adopted_version(), news)
             });
@@ -2305,6 +2315,7 @@ impl<'a> PageSession<'a> {
         if m.overflowed {
             self.look_again(&m);
             self.pending.all = true;
+            self.pending.more_freed = true;
             self.pending.layout = true;
             self.pending.images = true;
             self.pending.title = true;
@@ -2382,6 +2393,7 @@ impl<'a> PageSession<'a> {
                         p.changes.push(StyleChange::Text { node });
                     }
                     MutationRecord::Freed { node } => {
+                        p.freed.push(node);
                         v.states.remove(node);
                         v.images.by_node.remove(&node);
                         v.scrolls.remove(&node);
@@ -2705,13 +2717,16 @@ impl<'a> PageSession<'a> {
             let cx = v.cx.clone();
             let cx = sheets.dress(&cx, Some(&v.states));
             let Some(styles) = v.styles.as_mut().filter(|_| !pending.all) else {
-                v.style_all(doc, sheets);
+                v.style_all(doc, sheets, Some(pending.freed.clone()).filter(|_| !pending.more_freed));
                 return None;
             };
             v.states_changed.clear();
             v.touched = Some(Vec::new());
             if changes.is_empty() && !sheets_changed && !pending.size && !pending.sheets {
                 return Some(v.arrived.iter().map(|n| Change::Content(*n)).collect());
+            }
+            if styles.has_animations() {
+                styles.forget_freed(pending.freed.iter().copied());
             }
             let result = styles.restyle(doc, &cx, sheets.document, changes);
             for_layout(doc, styles, changes, &result, &v.arrived)

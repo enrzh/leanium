@@ -380,3 +380,218 @@ fn frames_move_and_hear_of_less_motion() {
         assert_eq!(p.eval("frames.length"), "1");
     });
 }
+
+/// Styling everything again is no new start, and a node with the id of one
+/// that is gone does not take over what moved there.
+#[test]
+fn much_at_once_leaves_what_moves_alone() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:1000px}}}} .go{{height:9px;animation:go 10s linear}}
+        #t{{height:10px;transition:height 5s linear}} #t.tall{{height:1000px}}</style><div id=a class=go></div><div id=t></div><div id=n></div>"
+    );
+    with(&html, |p| {
+        let mut last = p.number("parseFloat(getComputedStyle(a).width)");
+        // By a script that looks at once, and by one that does not.
+        for look in ["a.offsetWidth", "0"] {
+            for count in [3000, 5000] {
+                p.eval(&format!("n.replaceChildren(...Array.from({{length:{count}}},()=>document.createElement('p'))); {look}"));
+                p.run(60);
+                p.eval(&format!("n.textContent=''; {look}"));
+                p.run(60);
+                let now = p.number("parseFloat(getComputedStyle(a).width)");
+                assert!(now > last && now < 990.0, "{look} {count}: {last} {now}");
+                last = now;
+            }
+        }
+        // What is different by then has its transition.
+        p.eval("t.className='tall'; n.replaceChildren(...Array.from({length:5000},()=>document.createElement('p'))); 0");
+        p.run(100);
+        let height = p.number("t.offsetHeight");
+        assert!((10.0..990.0).contains(&height), "{height}");
+    });
+}
+
+#[test]
+fn a_reused_id_starts_anew() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:1000px}}}} .go{{height:9px;animation:go 10s linear}}
+        .slow{{width:0;transition:width 10s linear}}</style><section id=n></section>"
+    );
+    for (count, look) in [(1, "0"), (1, "n.offsetWidth"), (5000, "0"), (5000, "n.offsetWidth")] {
+        with(&html, |p| {
+            let make = |class: &str, n: usize| format!("n.replaceChildren(...Array.from({{length:{n}}},()=>{{const e=document.createElement('div');e.className='{class}';return e}})); {look}; 0");
+            p.eval(&make("go", count));
+            p.run(400);
+            let first = p.number("parseFloat(getComputedStyle(n.firstChild).width)");
+            assert!(first > 20.0, "{first}");
+            // They are gone, and others of the same kind come in their place.
+            p.eval("n.textContent=''; 0");
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.eval(&make("go", count));
+            p.run(1);
+            let most = p.number("Math.max(...Array.from(n.children,e=>parseFloat(getComputedStyle(e).width)))");
+            assert!(most < first, "{count} {look}: {first} {most}");
+            p.eval("n.textContent=''; 0");
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.eval(&make("slow", count));
+            p.run(30);
+            assert_eq!(p.number("Math.max(...Array.from(n.children,e=>e.offsetWidth))"), 0.0, "{count} {look}");
+        });
+    }
+}
+
+/// What only a shadow or a blur brings into the window moves, too.
+#[test]
+fn a_shadow_that_is_seen_moves() {
+    for (style, seen) in [("filter:drop-shadow(900px 0 0 red)", true), ("", false)] {
+        let html = format!("{LOG}<style>{SPIN} #o{{position:absolute;left:-700px;width:20px;{style}}}</style><div id=o><div class=spin></div></div>");
+        with(&html, |p| {
+            p.frames = 0;
+            p.run(200);
+            assert_eq!(p.frames > 3, seen, "{style}: {}", p.frames);
+        });
+    }
+}
+
+/// `element.animate()`: what scripts see, what is painted, and that it ends.
+#[test]
+fn scripts_animate() {
+    let html = format!("{LOG}<div id=a style='width:50px;height:50px;background:red'></div><div id=b></div>");
+    with(&html, |p| {
+        p.rests();
+        p.eval(
+            "x = a.animate({marginLeft:['0px','200px']}, {duration:300, fill:'forwards'});
+             x.onfinish = () => note('finish', getComputedStyle(a).marginLeft); x.finished.then(() => note('finished')); x.ready.then(() => note('ready')); 0",
+        );
+        assert_eq!(p.eval("getComputedStyle(a).marginLeft"), "0px");
+        p.until("the way", |p| p.number("parseFloat(getComputedStyle(a).marginLeft)") > 40.0);
+        // Both clocks are the same.
+        let off = p.number("const at = x.currentTime; Math.abs(parseFloat(getComputedStyle(a).marginLeft) - at / 300 * 200)");
+        assert!(off < 0.01, "{off}");
+        p.until("the end", |p| p.eval("log.length") == "3");
+        assert_eq!(p.eval("log.join(' ')"), "ready finished finish:200px");
+        assert_eq!(p.pixel(220, 20), [255, 0, 0]);
+        p.rests();
+        // Standing still at a time of its own, and gone.
+        assert_eq!(p.eval("x.pause(); x.currentTime = 150; getComputedStyle(a).marginLeft"), "100px");
+        assert_eq!(p.eval("x.effect.setKeyframes({marginLeft:['0px','40px']}); getComputedStyle(a).marginLeft"), "20px");
+        assert_eq!(p.eval("x.effect.updateTiming({duration:600}); getComputedStyle(a).marginLeft"), "10px");
+        assert_eq!(p.eval("x.cancel(); getComputedStyle(a).marginLeft + a.getAnimations().length"), "0px0");
+        p.until("the picture", |p| p.pixel(220, 20) == [255, 255, 255]);
+        p.rests();
+        // It stays without the animation.
+        assert_eq!(p.eval("y = a.animate({width:'80px'}, {duration:100, fill:'both'}); y.finish(); y.commitStyles(); y.cancel(); a.style.width"), "80px");
+        assert_eq!(p.eval("a.animate({width:'bogus'}, 100).effect.getKeyframes().map(k => k.width).join()"), "");
+    });
+}
+
+/// Those of style sheets are objects for scripts, too.
+#[test]
+fn scripts_find_those_of_style_sheets() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:100px}}}} #a{{height:9px;animation:go 10s linear}} #b{{opacity:1;transition:opacity 10s linear}}</style><div id=a></div><div id=b></div>"
+    );
+    with(&html, |p| {
+        assert_eq!(p.eval("x = a.getAnimations()[0]; x.animationName + x.playState + x.effect.getTiming().duration"), "gorunning10000");
+        assert_eq!(p.eval("x.pause(); x.currentTime = 5000; getComputedStyle(a).width"), "50px");
+        assert_eq!(p.eval("x.effect.getKeyframes().map(k => k.offset + k.width).join()"), "00px,1100px");
+        assert_eq!(p.eval("getComputedStyle(b).opacity; b.style.opacity = 0; y = document.getAnimations(); y.length + y[0].transitionProperty"), "2opacity");
+        p.eval("a.onanimationend = e => note(e.type, e.animationName, e.elapsedTime); x.onfinish = () => note('finish'); x.finish(); 0");
+        p.until("the end", |p| p.eval("log.length") == "2");
+        assert_eq!(p.eval("log.sort().join(' ')"), "animationend:go:10 finish");
+        p.eval("log.length = 0; b.ontransitioncancel = e => note(e.type, e.propertyName); y[0].oncancel = () => note('cancel'); y[0].cancel(); 0");
+        p.until("the cancel", |p| p.eval("log.length") == "2");
+        assert_eq!(p.eval("getComputedStyle(b).opacity + log.sort().join(' ')"), "0cancel transitioncancel:opacity");
+        p.rests();
+    });
+}
+
+/// New elements that move at once, each of them, do not make a page slow.
+#[test]
+fn many_elements_animated_by_script() {
+    let html = format!("{LOG}<style>i{{display:block;height:1px}}</style><section id=n></section>");
+    with(&html, |p| {
+        let t = Instant::now();
+        let some = "for (let k = 0; k < 1000; k++) { const e = document.createElement('i'); n.append(e); e.animate({opacity:[0,1]}, 50) } 0";
+        for _ in 0..3 {
+            let t = Instant::now();
+            p.eval(some);
+            println!("1,000 more in {:?}", t.elapsed());
+        }
+        p.eval("for (let k = 0; k < 2000; k++) { const e = document.createElement('i'); n.append(e); e.animate({opacity:[0,1]}, {duration:200, fill:'forwards'}) } 0");
+        let made = t.elapsed();
+        p.until("the end", |p| p.eval("document.getAnimations().filter(a => a.playState === 'running').length") == "0");
+        p.until("rest", |p| {
+            p.frames = 0;
+            p.run(100);
+            p.frames == 0
+        });
+        p.rests();
+        println!("made in {made:?}, all in {:?}", t.elapsed());
+        assert!(made < Duration::from_secs(5), "{made:?}");
+    });
+}
+
+/// What the window has a picture of is moved without a layout and without
+/// painting the page, and comes back to it in the end.
+#[test]
+fn a_window_moves_its_pictures_itself() {
+    let html = format!(
+        "{LOG}<style>{SPIN} #a{{position:absolute;left:100px;top:100px}} #b{{position:absolute;left:200px;top:100px;width:20px;height:20px;background:blue}}</style>
+        <div id=a class=spin></div><div id=b></div>"
+    );
+    with(&html, |p| {
+        let offered = |p: &Page| p.s.may_be_apart();
+        p.until("the offer", |p| offered(p).len() == 1);
+        let own = offered(p)[0];
+        // A square of 20 turns within 29.
+        assert!(own.reach.x > 75.0 && own.reach.x < 96.0 && own.reach.right() > 124.0 && own.reach.right() < 145.0, "{:?}", own.reach);
+        let split = |p: &Page| {
+            let apart = p.s.may_be_apart();
+            let view = lean_layout::View { viewport: Rect::new(0.0, 0.0, 400.0, 300.0), clip: Rect::new(0.0, 0.0, 400.0, 300.0), fixed: true };
+            p.s.paint(|layout, fonts, _| layout.split(fonts, &view, &apart)).unwrap()
+        };
+        let first = split(p);
+        assert_eq!((first.moving.len(), first.stay.len()), (1, 0), "{:?}", first.stay);
+        let piece = (first.moving[0].node, first.moving[0].part);
+        p.s.set_apart([piece]);
+        let (generation, mut places) = (p.s.generation(), Vec::new());
+        for _ in 0..10 {
+            p.run(20);
+            places.extend(p.s.take_moved());
+        }
+        assert!(places.len() > 5 && places.iter().all(|m| m.piece == piece && m.opacity == 1.0), "{places:?}");
+        assert!(places.windows(2).any(|w| w[0].matrix != w[1].matrix));
+        assert_eq!(p.s.generation(), generation, "nothing else has changed");
+        // Scripts see the same.
+        let seen = p.eval("getComputedStyle(a).transform !== 'none' && a.getBoundingClientRect().width > 20");
+        assert_eq!(seen, "true");
+        // Another colour is another picture.
+        p.eval("a.style.background = 'lime'; 0");
+        p.until("the change", |p| p.s.generation() != generation);
+        // It ends, and is a part of the page again.
+        p.eval("a.className = ''; a.style.cssText = 'width:20px;height:20px;background:lime'; 0");
+        p.until("the end", |p| offered(p).is_empty());
+        p.until("the page", |p| p.pixel(110, 110) == [0, 255, 0]);
+        p.s.set_apart([]);
+        p.rests();
+    });
+}
+
+/// What a frame shows, what is inside of something transformed and what is not
+/// only moved stays on the page.
+#[test]
+fn some_that_move_stay_on_the_page() {
+    for (body, count) in [
+        ("<div class=spin></div>", 1),
+        ("<div class=spin><iframe srcdoc=x></iframe></div>", 0),
+        ("<div style='transform:scale(2)'><div class=spin></div></div>", 0),
+        ("<style>@keyframes wide{to{width:90px}}</style><div style='height:9px;animation:wide 1s infinite'></div>", 0),
+        ("<style>@keyframes fade{to{opacity:0}}</style><p style='animation:fade 1s infinite'>text</p>", 1),
+    ] {
+        with(&format!("{LOG}<style>{SPIN}</style>{body}"), |p| {
+            p.run(100);
+            assert_eq!(p.s.may_be_apart().len(), count, "{body}");
+        });
+    }
+}
