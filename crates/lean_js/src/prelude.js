@@ -435,11 +435,25 @@
   // The attribute behind a handler, or null.
   const handlerSource = (target, type) => {
     if (target === window) {
-      return windowEvents.has(type) ? document.body?.getAttribute(onName(type)) ?? null : null;
+      if (!windowEvents.has(type)) return null;
+      const told = onName.told[type];
+      return told === undefined ? document.body?.getAttribute(onName(type)) ?? null : told;
     }
     if (!(target instanceof Element)) return null;
     const source = target.getAttribute(onName(type));
     return source !== null && onName.standsFor(target, type) > 0 ? null : source;
+  };
+  // The last that script has set such an attribute of a `<body>` to, be it in
+  // the document or not, by type; null if it was taken away.
+  onName.told = create(null);
+  onName.tell = (element, type) => {
+    if (onName.standsFor(element, type) !== 1) return;
+    const source = onName.told[type] = apply(getAttribute, element, [onName(type)]);
+    const h = handlerOf(window, type);
+    if (h === undefined) return;
+    if (source === null) setHandler(window, type, null, null);
+    // To be compiled again, also if it is the same.
+    else h.source = null;
   };
   // Compiles an `onclick="..."` attribute that is new or has changed.
   const syncHandler = (target, type) => {
