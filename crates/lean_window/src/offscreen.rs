@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use crate::browser::{Browser, Options};
 use crate::script::{Command, Runner, Step};
 
+/// So long before a frame the loop stays awake.
+const AWAKE: Duration = Duration::from_micros(1500);
+
 /// Runs a script in a browser with an imaginary window of `size` CSS px.
 pub fn run(
     options: Options,
@@ -59,9 +62,17 @@ pub fn run(
             if left.is_zero() {
                 break;
             }
+            // The system wakes a thread late, which a frame would be late by.
+            let nap = if until == frame_due { left.saturating_sub(AWAKE) } else { left };
+            if nap.is_zero() {
+                drop(woken);
+                std::thread::yield_now();
+                woken = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             woken = signal
                 .1
-                .wait_timeout(woken, left)
+                .wait_timeout(woken, nap)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
