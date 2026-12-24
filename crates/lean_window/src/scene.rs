@@ -15,7 +15,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lean_dom::NodeId;
+use lean_layout::StickAxis;
 use lean_paint::{Affine, Color, DeviceRect, DisplayList, FontContext, ImageId, ImageStore, RasterAssets, Rect};
+use lean_style::AnimatedPart;
 
 use crate::raster::Job;
 use crate::tiles::{tile_size, PxRect, TileKey, TILE};
@@ -81,11 +84,14 @@ pub struct MovingLayer {
     pub id: u64,
     /// What it looks like.
     pub band: Arc<Band>,
-    /// The place of the band before `matrix`, in CSS px of the page, or of the
-    /// window if it is `fixed`.
+    /// All that the band shows, in its own coordinates: before `matrix`, in CSS
+    /// px of the page, or of the window if it is `fixed`.
     pub area: Rect,
     /// Where it is now.
     pub matrix: Affine,
+    /// It sticks to the window, which moves it by this, across and down, after
+    /// `matrix`.
+    pub stick: Option<[StickAxis; 2]>,
     /// How much of it is seen, up to 1.
     pub opacity: f32,
     /// What is seen of it at most. The matrix does not move this.
@@ -132,6 +138,22 @@ pub struct Scene {
 fn css(r: PxRect, scale: f32) -> Rect {
     let px = |v: i32| (f64::from(v) / f64::from(scale)) as f32;
     Rect::new(px(r.x - 1), px(r.y - 1), px(r.w + 2), px(r.h + 2))
+}
+
+impl MovingLayer {
+    /// Its name for a part of an element.
+    pub fn id_of(node: NodeId, part: AnimatedPart) -> u64 {
+        (node.index() as u64) << 3 | part as u64
+    }
+
+    /// The same where it is in a window that shows this part of the page.
+    pub fn seen_from(mut self, window: Rect) -> MovingLayer {
+        if let Some([x, y]) = self.stick {
+            let by = (x.offset((window.x, window.right())), y.offset((window.y, window.bottom())));
+            self.matrix = Affine::translate(by.0, by.1).concat(&self.matrix);
+        }
+        self
+    }
 }
 
 impl Scene {
@@ -345,7 +367,7 @@ impl Scene {
             *row
         });
         let rows = rows.collect();
-        let layers = c.layers.iter().flatten().next().is_some_and(|l| has(&l.band.list));
+        let layers = c.layers.iter().flatten().next().is_some_and(|l| has(&l.band.list)) || c.moving.iter().any(|l| has(&l.band.list));
         (rows, layers)
     }
 
@@ -550,6 +572,7 @@ mod tests {
             band: Arc::new(band(&[0.0])),
             area: Rect::new(0.0, 0.0, 10.0, 10.0),
             matrix: Affine::IDENTITY,
+            stick: None,
             opacity: 1.0,
             clip: None,
             fixed: false,
@@ -584,5 +607,24 @@ mod tests {
         assert_eq!(s.layer_jobs(|_| true).len(), 2);
         s.put_layers(&[], None);
         assert!(s.layers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_part_sticks_to_the_window() {
+        let axis = |start| StickAxis { at: 300.0, size: 50.0, start, end: None, hold: (300.0, 1000.0) };
+        let layer = MovingLayer {
+            id: 1,
+            band: Arc::new(band(&[0.0])),
+            area: Rect::new(300.0, 300.0, 50.0, 50.0),
+            matrix: Affine::scale(2.0, 2.0),
+            stick: Some([axis(None), axis(Some(10.0))]),
+            opacity: 1.0,
+            clip: None,
+            fixed: false,
+        };
+        let at = |y: f32| layer.clone().seen_from(Rect::new(0.0, y, 800.0, 600.0)).matrix;
+        for (y, by) in [(0.0, 0.0), (290.0, 0.0), (400.0, 110.0), (5000.0, 650.0)] {
+            assert_eq!(at(y), Affine::translate(0.0, by).concat(&Affine::scale(2.0, 2.0)), "at {y}");
+        }
     }
 }
