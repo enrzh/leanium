@@ -112,6 +112,8 @@ pub struct ElementStates {
     entries: Vec<(NodeId, ElementState)>,
     /// The top layer, the topmost element last.
     top: Vec<NodeId>,
+    /// The same elements in another order, to find one.
+    in_top: Vec<NodeId>,
 }
 
 impl ElementStates {
@@ -149,7 +151,10 @@ impl ElementStates {
         if let Ok(i) = self.find(node) {
             self.entries.remove(i);
         }
-        self.top.retain(|n| *n != node);
+        if self.is_on_top(node) {
+            self.top.retain(|n| *n != node);
+            self.in_top.retain(|n| *n != node);
+        }
     }
 
     /// Gives `state` to exactly the nodes in `now`.
@@ -227,12 +232,8 @@ impl ElementStates {
             return Vec::new();
         }
         let old = std::mem::take(&mut self.top);
-        for (n, _) in top {
-            // Each element is in it once.
-            if !self.top.contains(n) {
-                self.top.push(*n);
-            }
-        }
+        // Each element is in it once.
+        (self.top, self.in_top) = once(top.iter().map(|t| t.0));
         let with = |state: ElementState| -> Vec<NodeId> {
             let all = top.iter().filter(|t| t.1.contains(state));
             all.map(|t| t.0).collect()
@@ -251,6 +252,11 @@ impl ElementStates {
     /// The elements of the top layer, the topmost last.
     pub fn top_layer(&self) -> &[NodeId] {
         &self.top
+    }
+
+    /// Whether an element is in the top layer.
+    pub(crate) fn is_on_top(&self, node: NodeId) -> bool {
+        self.in_top.binary_search(&node).is_ok()
     }
 
     /// Overrides whether an element is checked; `None` goes back to the
@@ -277,7 +283,7 @@ impl ElementStates {
     /// Bytes held.
     pub fn memory_usage(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<(NodeId, ElementState)>()
-            + self.top.capacity() * std::mem::size_of::<NodeId>()
+            + (self.top.capacity() + self.in_top.capacity()) * std::mem::size_of::<NodeId>()
     }
 
     pub(crate) fn is_checked(&self, doc: &Document, node: NodeId) -> bool {
@@ -298,11 +304,41 @@ impl ElementStates {
     }
 }
 
+fn sorted<T: Copy + Ord>(list: &[T]) -> Vec<T> {
+    let mut list = list.to_vec();
+    list.sort_unstable();
+    list
+}
+
+/// The elements in their order without those that were there before, and
+/// sorted.
+fn once<T: Copy + Ord>(all: impl Iterator<Item = T>) -> (Vec<T>, Vec<T>) {
+    let mut list: Vec<T> = all.collect();
+    let mut own = sorted(&list);
+    let before = own.len();
+    own.dedup();
+    if own.len() < before {
+        let mut seen = vec![false; own.len()];
+        list.retain(|n| match own.binary_search(n) {
+            Ok(i) => !std::mem::replace(&mut seen[i], true),
+            Err(_) => false,
+        });
+    }
+    (list, own)
+}
+
 /// The elements in both lists that lie above another number of the others that
 /// are in both.
-pub(crate) fn moved(old: &[NodeId], new: &[NodeId]) -> Vec<NodeId> {
-    let before = old.iter().filter(|n| new.contains(n));
-    let after = new.iter().filter(|n| old.contains(n));
+pub(crate) fn moved<T: Copy + Ord>(old: &[T], new: &[T]) -> Vec<T> {
+    // Most often one more lies on top, or one less.
+    let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[same..], &new[same..]);
+    if old.is_empty() || new.is_empty() {
+        return Vec::new();
+    }
+    let (in_old, in_new) = (sorted(old), sorted(new));
+    let before = old.iter().filter(|n| in_new.binary_search(n).is_ok());
+    let after = new.iter().filter(|n| in_old.binary_search(n).is_ok());
     let both = before.zip(after);
     both.filter(|(a, b)| a != b).map(|(_, b)| *b).collect()
 }
@@ -353,5 +389,105 @@ pub(crate) fn is_disabled(doc: &Document, node: NodeId) -> Option<bool> {
             Some(false)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+
+    use super::*;
+
+    thread_local!(static STEPS: Cell<usize> = const { Cell::new(0) });
+
+    /// Counts how often it is compared.
+    #[derive(Clone, Copy, Debug, Eq)]
+    struct Counted(usize);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other).is_eq()
+        }
+    }
+
+    impl PartialOrd for Counted {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Counted {
+        fn cmp(&self, other: &Self) -> Ordering {
+            STEPS.set(STEPS.get() + 1);
+            self.0.cmp(&other.0)
+        }
+    }
+
+    fn steps(f: impl FnOnce()) -> usize {
+        STEPS.set(0);
+        f();
+        STEPS.get()
+    }
+
+    #[test]
+    fn a_top_layer_takes_steps_by_its_length() {
+        const N: usize = 1000;
+        // In an order that sorting does not like.
+        let all: Vec<_> = (0..N).map(|i| Counted(i * 387 % N)).collect();
+        let opened = steps(|| {
+            for n in 1..=N {
+                assert_eq!(once(all[..n].iter().copied()).0.len(), n);
+                assert!(moved(&all[..n - 1], &all[..n]).is_empty());
+            }
+        });
+        // Half a million elements in all of the lists, about 20 for each.
+        // Looking through the lists would take hundreds of millions.
+        assert!(opened < 15_000_000, "{opened}");
+        // The first goes to the top: all are in another place.
+        let mut turned = all.clone();
+        turned.rotate_left(1);
+        let turn = steps(|| assert_eq!(moved(&all, &turned).len(), N));
+        assert!(turn < 100_000, "{turn}");
+        let twice = steps(|| {
+            let (list, _) = once(all.iter().chain(&turned).copied());
+            assert_eq!(list, all);
+        });
+        assert!(twice < 100_000, "{twice}");
+    }
+
+    #[test]
+    fn what_moved_is_what_looking_through_the_lists_finds() {
+        let mut seed = 7_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for _ in 0..3000 {
+            let mut list = || -> Vec<u32> {
+                let n = next(9);
+                (0..n).map(|_| next(8)).collect()
+            };
+            let slow = |all: &[u32]| {
+                let mut out = Vec::new();
+                for n in all {
+                    if !out.contains(n) {
+                        out.push(*n);
+                    }
+                }
+                out
+            };
+            let (a, b) = (list(), list());
+            let (old, new) = (slow(&a), slow(&b));
+            assert_eq!(once(a.iter().copied()).0, old);
+            let before = old.iter().filter(|n| new.contains(n));
+            let after = new.iter().filter(|n| old.contains(n));
+            let want: Vec<u32> = before
+                .zip(after)
+                .filter(|(a, b)| a != b)
+                .map(|(_, b)| *b)
+                .collect();
+            assert_eq!(moved(&old, &new), want, "{old:?} {new:?}");
+        }
     }
 }

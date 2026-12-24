@@ -834,7 +834,7 @@ impl<'a> Tree<'a> {
     /// Whether an element is in the top layer.
     #[inline]
     pub fn is_on_top(&self, id: NodeId) -> bool {
-        self.states.is_some_and(|s| s.top_layer().contains(&id))
+        self.states.is_some_and(|s| s.is_on_top(id))
     }
 
     /// `FLAT` can only be false if [`Tree::flat`] is.
