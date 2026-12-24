@@ -64,8 +64,8 @@ impl Questions {
                 query.ask(None, 0.0, &mut self.none);
             }
         }
-        if let Some(outer) = &query.outer {
-            self.add(outer);
+        for other in query.next.iter().chain(&query.outer) {
+            self.add(other);
         }
     }
 
@@ -73,8 +73,8 @@ impl Questions {
     pub fn list(&self, query: &StyleQuery, out: &mut Vec<Question>) {
         let key = std::ptr::from_ref(query) as usize;
         out.extend(self.numbers.get(&key));
-        if let Some(outer) = &query.outer {
-            self.list(outer, out);
+        for other in query.next.iter().chain(&query.outer) {
+            self.list(other, out);
         }
     }
 

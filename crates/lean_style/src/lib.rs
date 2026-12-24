@@ -26,6 +26,7 @@
 mod values;
 
 mod animate;
+mod calc;
 mod cascade;
 mod collect;
 mod containers;
