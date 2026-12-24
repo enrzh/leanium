@@ -1,7 +1,7 @@
 //! Where the boxes of elements are, for scripts that ask for many of them.
 
 use lean_dom::{Document, NodeId};
-use lean_paint::{Affine, FontContext, Rect};
+use lean_paint::{Affine, FontContext, Point, Rect};
 use lean_style::{Display, Float, Position, StyleMap};
 
 use crate::boxes::Tracks;
@@ -220,6 +220,33 @@ impl LayoutResult {
             padding: e.padding,
             is_inline: b.kind == Kind::Inline,
         })
+    }
+
+    /// How far `position: sticky` moves an element in a window that shows
+    /// `viewport` of the page: its own, and that of everything around it, in
+    /// boxes that scroll as well. Add it to what
+    /// [`transformed`](Self::transformed) gives; no other place here has it.
+    /// Costs next to nothing if nothing on the page is sticky.
+    pub fn stuck(
+        &self,
+        fonts: &FontContext,
+        node: NodeId,
+        viewport: Rect,
+        index: &mut BoxIndex,
+    ) -> Point {
+        let zero = Point::new(0.0, 0.0);
+        if !self.tree.sticky {
+            return zero;
+        }
+        let Some(id) = self.boxes_of(node, index).first().copied() else {
+            return zero;
+        };
+        let view = View {
+            viewport,
+            clip: Rect::new(0.0, 0.0, 0.0, 0.0),
+            fixed: true,
+        };
+        paint::painter(self, fonts, &view, None).stuck(id)
     }
 
     /// Where `rect`, which belongs to `node` and is in page coordinates, is seen

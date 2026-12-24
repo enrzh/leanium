@@ -15,6 +15,7 @@ use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 use crate::selector::{
     hash_str, never_matches, uses, uses_has, PseudoClass, PseudoElement, Selectors, Tree,
 };
+use crate::state::ElementState;
 
 /// Where a declaration comes from, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,6 +196,10 @@ pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
                 } if local_name == local_name_lower => local_name.as_str(),
                 Component::AttributeInNoNamespace { local_name, .. } => local_name.as_str(),
                 Component::NonTSPseudoClass(PseudoClass::Link) => "href",
+                Component::NonTSPseudoClass(PseudoClass::Is(ElementState::FULLSCREEN)) => {
+                    all |= FULLSCREEN;
+                    continue;
+                }
                 _ => continue,
             };
             all |= attr_bit(hash_str(name) & BLOOM_HASH_MASK);
@@ -207,10 +212,22 @@ pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
     }
 }
 
+/// Stands for `:fullscreen` among the attributes, as every page has a rule for
+/// it and next to no element is in that state. No attribute has this bit.
+const FULLSCREEN: u32 = 1 << 31;
+
+/// The bits of the states of an element in [`needs`].
+pub(crate) fn state_bits(states: ElementState) -> u32 {
+    match states.contains(ElementState::FULLSCREEN) {
+        true => FULLSCREEN,
+        false => 0,
+    }
+}
+
 /// The bit of an attribute in [`needs`].
 #[inline]
 pub(crate) fn attr_bit(hash: u32) -> u32 {
-    1 << ((hash ^ hash >> 11) & 31)
+    1 << ((hash ^ hash >> 11) % 31)
 }
 
 /// Improves the keys of a compound with one more of its parts.

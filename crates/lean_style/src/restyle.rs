@@ -624,6 +624,7 @@ impl StyleMap {
         tree.undefined = undefined.as_deref();
         engine.styler.trim_caches(IDLE_BUDGET);
         engine.styler.clock = cx.now.filter(|t| t.is_finite());
+        engine.styler.between_frames = cx.between_frames;
         let has_rules = !news.is_empty() || !moved.is_empty();
         if has_rules {
             engine.styler.find_keyframes(&tree, cx, sheets);
@@ -979,7 +980,7 @@ impl StyleMap {
                 }
             }
             if visit || why == Children::Shift || old == NONE {
-                let (body, rem) = (styler.body_color, styler.root_font_size);
+                let (body, rem) = (styler.body_color, (styler.root_font_size, styler.root_line));
                 let now = now.unwrap_or_else(|| {
                     let found = matcher.find(cur);
                     result.restyled += 1;
@@ -1004,7 +1005,7 @@ impl StyleMap {
                         Some(_) => styler.element::<true>(doc, cur, parent, &found, lists, &was),
                     }
                 });
-                if body != styler.body_color || rem != styler.root_font_size {
+                if body != styler.body_color || rem != (styler.root_font_size, styler.root_line) {
                     complete = false;
                     break;
                 }

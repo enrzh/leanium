@@ -341,7 +341,10 @@
       CloseEvent: ['Event', { wasClean: false, code: 0, reason: '' }],
       MediaQueryListEvent: ['Event', { media: '', matches: false }],
       BeforeUnloadEvent: ['Event', {}],
-      SecurityPolicyViolationEvent: ['Event', { blockedURI: '', violatedDirective: '' }],
+      SecurityPolicyViolationEvent: ['Event', {
+        documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '',
+        sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0,
+      }],
     };
   };
   values.Event = Event;
@@ -370,7 +373,7 @@
   // Events that `<body onload=...>` hears on behalf of the window.
   const windowEvents = new Set(('load error blur focus resize scroll afterprint beforeprint '
     + 'beforeunload hashchange languagechange message messageerror offline online pagehide '
-    + 'pageshow popstate rejectionhandled storage unhandledrejection unload').split(' '));
+    + 'pagereveal pageswap pageshow popstate rejectionhandled storage unhandledrejection unload').split(' '));
 
   // The types that someone listens to, for the browser: 1 if none of them can
   // prevent anything, else 2.
@@ -399,6 +402,14 @@
     return name;
   };
   const { getAttribute } = Element.prototype;
+  // Whether a handler for the window belongs to an element: 1 if the window has
+  // it, 2 if nobody does, as the document has no window.
+  onName.standsFor = (target, type) => {
+    if (!windowEvents.has(type) || target === window || !(target instanceof HTMLElement)) return 0;
+    const { localName } = target;
+    if (localName !== 'body' && localName !== 'frameset') return 0;
+    return target.ownerDocument === document ? 1 : 2;
+  };
 
   const handlerOf = (target, type) => handlers.get(target)?.[type];
   const setHandler = (target, type, value, source) => {
@@ -424,11 +435,25 @@
   // The attribute behind a handler, or null.
   const handlerSource = (target, type) => {
     if (target === window) {
-      return windowEvents.has(type) ? document.body?.getAttribute(onName(type)) ?? null : null;
+      if (!windowEvents.has(type)) return null;
+      const told = onName.told[type];
+      return told === undefined ? document.body?.getAttribute(onName(type)) ?? null : told;
     }
     if (!(target instanceof Element)) return null;
     const source = target.getAttribute(onName(type));
-    return source !== null && windowEvents.has(type) && target === document.body ? null : source;
+    return source !== null && onName.standsFor(target, type) > 0 ? null : source;
+  };
+  // The last that script has set such an attribute of a `<body>` to, be it in
+  // the document or not, by type; null if it was taken away.
+  onName.told = create(null);
+  onName.tell = (element, type) => {
+    if (onName.standsFor(element, type) !== 1) return;
+    const source = onName.told[type] = apply(getAttribute, element, [onName(type)]);
+    const h = handlerOf(window, type);
+    if (h === undefined) return;
+    if (source === null) setHandler(window, type, null, null);
+    // To be compiled again, also if it is the same.
+    else h.source = null;
   };
   // Compiles an `onclick="..."` attribute that is new or has changed.
   const syncHandler = (target, type) => {
@@ -650,14 +675,16 @@
   const handlerAccessor = (type) => ({
     get() {
       const target = this ?? window;
-      if (target === document.body && windowEvents.has(type)) return window['on' + type];
+      const place = onName.standsFor(target, type);
+      if (place > 0) return place === 1 ? window['on' + type] : null;
       syncHandler(target, type);
       return handlerOf(target, type)?.value ?? null;
     },
     set(value) {
       const target = this ?? window;
-      if (target === document.body && windowEvents.has(type)) window['on' + type] = value;
-      else setHandler(target, type, value, handlerSource(target, type));
+      const place = onName.standsFor(target, type);
+      if (place === 1) window['on' + type] = value;
+      else if (place === 0) setHandler(target, type, value, handlerSource(target, type));
     },
     enumerable: true,
     configurable: true,
@@ -672,8 +699,8 @@
   {
     // In a block of its own, so that the list goes.
     const handlerNames = ('webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend abort animationcancel animationend animationiteration animationstart '
-      + 'auxclick command beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
-      + 'contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
+      + 'auxclick command beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close '
+      + 'contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
       + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
       + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '
       + 'mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing '
@@ -829,17 +856,17 @@
     };
     class DOMTokenList {
       #element;
-      constructor(key, element) { guard(key); this.#element = element; }
+      constructor(...[key, element]) { guard(key); this.#element = element; }
       get value() { return this.#element.getAttribute('class') ?? ''; }
       set value(v) { this.#element.setAttribute('class', v); }
-      supports() { throw new TypeError('no tokens are known to be supported'); }
+      supports(token) { need(arguments, 1); throw new TypeError('no tokens are known to be supported'); }
       #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
       get length() { return this.#tokens().length; }
       item(i) { need(arguments, 1); return this.#tokens()[i >>> 0] ?? null; }
       contains(t) { need(arguments, 1); return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
       add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
       remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
-      toggle(t, force) {
+      toggle(t, force = undefined) {
         need(arguments, 1);
         t = token(t);
         // 3 flips the token and tells which way it went.
@@ -859,8 +886,11 @@
         this.value = [...new Set(tokens)].join(' ');
         return true;
       }
-      toString() { return this.value; }
-      forEach(f, self) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
+      toString() { return this.#element && this.value; }
+      forEach(f, self = undefined) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
+      keys() { return this.#tokens().keys(); }
+      entries() { return this.#tokens().entries(); }
+      values() { return this.#tokens().values(); }
       [Symbol.iterator]() { return this.#tokens().values(); }
       static {
         // `classList[0]`: asked for what the list and its prototype lack.
@@ -1164,11 +1194,11 @@
     let navigated = null;
     const timing = {};
     for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
-      'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
+      'connectStart', 'connectEnd', 'secureConnectionStart', 'redirectStart', 'redirectEnd', 'unloadEventStart', 'unloadEventEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
       'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
       'loadEventStart', 'loadEventEnd']) timing[name] = 0;
     const startTiming = () => {
-      for (const name in timing) timing[name] = /^(dom[CI]|load)/.test(name) ? 0 : timeOrigin;
+      for (const name in timing) timing[name] = /^(dom[CI]|load|unload|redirect|secure)/.test(name) ? 0 : timeOrigin;
     };
     startTiming();
     internals.record = (now, kind, held, name, initiatorType, nextHopProtocol, ...n) => {
@@ -1228,6 +1258,15 @@
       as(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
         name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
       });
+    const isTiming = (name) => Object.hasOwn(timing, name);
+    const marked = internals.marked = (name, options) => {
+      name = `${name}`;
+      if (!inWorker && isTiming(name)) throw new DOMException(`'${name}' is a name of the browser`, 'SyntaxError');
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('the options are not an object');
+      const start = options?.startTime === undefined ? native.now() : +options.startTime;
+      if (!(start >= 0)) throw new TypeError('a time cannot be negative');
+      return entry(name, 'mark', start, 0, options?.detail);
+    };
     let performance;
     let addEntry;
     class Performance extends EventTarget {
@@ -1247,14 +1286,29 @@
       get timeOrigin() { return timeOrigin; }
       get timing() { return timing; }
       get navigation() { return { type: 0, redirectCount: 0 }; }
-      mark(name, options) {
-        const e = entry(name, 'mark', options?.startTime ?? native.now(), 0, options?.detail);
+      mark(name, options = undefined) {
+        need(arguments, 1);
+        const e = marked(name, options);
         if (this.#marks.size < 10_000) this.#marks.set(e.name, e);
         internals.measured?.(e);
         return e;
       }
       measure(name, from, to) {
-        const time = (x) => (typeof x === 'number' ? x : this.#marks.get(x)?.startTime);
+        need(arguments, 1);
+        const time = (x) => {
+          if (x === undefined) return undefined;
+          if (typeof x === 'number') {
+            if (x < 0) throw new TypeError('a time cannot be negative');
+            return x;
+          }
+          x = `${x}`;
+          const mark = this.#marks.get(x);
+          if (mark !== undefined) return mark.startTime;
+          if (!isTiming(x)) throw new DOMException(`there is no mark '${x}'`, 'SyntaxError');
+          if (inWorker) throw new TypeError(`a worker has no '${x}'`);
+          if (x !== 'navigationStart' && timing[x] === 0) throw new DOMException(`'${x}' is still to come`, 'InvalidAccessError');
+          return x === 'navigationStart' ? 0 : timing[x] - timeOrigin;
+        };
         const options = typeof from === 'object' && from !== null;
         const start = time(options ? from.start : from) ?? 0;
         const end = time(options ? from.end : to) ?? native.now();

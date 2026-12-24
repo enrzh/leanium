@@ -704,7 +704,17 @@ impl Blend {
                     Some(Some(v as u32))
                 }
                 _ => None,
-            } => ColumnCount | LineClamp;
+            } => ColumnCount;
+            |a: &MaxLines, b: &MaxLines| {
+                let one = |a: u32, b: u32| self.whole(i64::from(a), i64::from(b)).max(1) as u32;
+                match (*a, *b) {
+                    (MaxLines::Count(a), MaxLines::Count(b)) => Some(MaxLines::Count(one(a, b))),
+                    (MaxLines::CountOrAuto(a), MaxLines::CountOrAuto(b)) => {
+                        Some(MaxLines::CountOrAuto(one(a, b)))
+                    }
+                    _ => None,
+                }
+            } => LineClamp;
             |a: &u16, b: &u16| {
                 Some(self.whole(i64::from(*a), i64::from(*b)).clamp(1, 1000) as u16)
             } => FontWeight;
@@ -1035,6 +1045,7 @@ fn terms(l: &LengthPercentage) -> usize {
             }
             CalcNode::Scale(_, n) => 1 + count(n),
             CalcNode::Within(_, l) => 1 + terms(l),
+            CalcNode::Math(m) => 1 + m.parts().into_iter().map(count).sum::<usize>(),
         }
     }
     match l {

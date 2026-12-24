@@ -493,15 +493,17 @@
       return progress !== null || (playing !== 'finished' && (phase === 'before' ? effective(a) > 0 || playing === 'paused'
         : phase === 'active' || (phase === 'after' && effective(a) < 0)));
     };
+    // Where it stands, for the host: also with a start, if it does not move.
+    const heldAt = (a) => (a.start === null ? a.hold : a.rate === 0 ? currentOf(a) : null);
     // Has the host show what is here.
     const push = (a) => {
       clearTimeout(a.timer);
       const { effect } = a;
       if (a.css !== null && a.id !== 0) {
         if (stateOf(a) === 'idle') return leaveHost(a);
-        return host.clock(effect.target, a.id, hostStart(a), a.start === null ? a.hold : null, a.rate);
+        return host.clock(effect.target, a.id, hostStart(a), heldAt(a), a.rate);
       }
-      const hold = a.start === null ? a.hold : null;
+      const hold = heldAt(a);
       if (effect === null || effect.target === null || (a.replaced === 'removed' && !moves) || stateOf(a) === 'idle' || a.timeline === null
         || (stateOf(a) === 'finished' && !isRelevant(a))) leaveHost(a);
       else if (a.id === 0) {

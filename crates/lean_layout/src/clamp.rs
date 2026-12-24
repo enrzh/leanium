@@ -6,7 +6,7 @@
 //! had never been laid out. If the number of lines depends on the height, the
 //! content is measured first.
 
-use lean_style::{BoxOrient, ComputedStyle, Continue};
+use lean_style::{BoxOrient, ComputedStyle, Continue, MaxLines};
 
 use crate::boxes::*;
 use crate::engine::Engine;
@@ -25,13 +25,19 @@ pub struct Clamp {
 }
 
 /// Whether a block with this style leaves out what comes after some lines.
+#[inline]
 pub fn clamps(st: &ComputedStyle) -> bool {
+    st.rare.extra.is_some() && has_clamp(st)
+}
+
+#[inline(never)]
+fn has_clamp(st: &ComputedStyle) -> bool {
     let r = &st.rare;
     let x = st.extra();
     match x.continue_ {
-        Continue::Auto => false,
+        Continue::Normal => false,
         Continue::Legacy => {
-            x.line_clamp.is_some()
+            x.line_clamp.count().is_some()
                 && x.box_orient == BoxOrient::Vertical
                 && r.column_count.is_none()
                 && r.column_width.is_none()
@@ -40,6 +46,12 @@ pub fn clamps(st: &ComputedStyle) -> bool {
             r.column_count.is_none() && r.column_width.is_none()
         }
     }
+}
+
+/// Whether floats inside of a block with this style end with its lines and do
+/// not make it higher.
+pub fn holds_floats(st: &ComputedStyle) -> bool {
+    st.extra().continue_ != Continue::Legacy && clamps(st)
 }
 
 /// Lower than this is rounding.
@@ -59,8 +71,11 @@ impl Engine<'_> {
         flow: &mut dyn FnMut(&mut Self, &mut Flow, bool),
     ) {
         let st = self.st(id);
-        let limit = limit.filter(|_| st.extra().continue_ != Continue::Legacy);
-        let mut left = st.extra().line_clamp.unwrap_or(u32::MAX).max(1);
+        let lines = st.extra().line_clamp;
+        let by_height =
+            st.extra().continue_ != Continue::Legacy && !matches!(lines, MaxLines::Count(_));
+        let limit = limit.filter(|_| by_height);
+        let mut left = lines.count().unwrap_or(u32::MAX).max(1);
         // Layout could not go on in the middle of this.
         if let Some(p) = &mut self.pace {
             p.hold += 1;
@@ -83,7 +98,7 @@ impl Engine<'_> {
         if let Some(limit) = limit {
             self.probing += 1;
             let (whole, bottoms) = run(self, u32::MAX, true, false);
-            if whole.y.max(whole.floats.bottom()) > limit + EPS {
+            if whole.y > limit + EPS {
                 let fit = bottoms.iter().filter(|b| **b <= limit + EPS).count() as u32;
                 left = left.min(fit.max(1));
                 for _ in 0..ROUNDS {
@@ -96,6 +111,7 @@ impl Engine<'_> {
             self.probing -= 1;
         }
         *fl = run(self, left, false, full).0;
+        self.t.clamps_floats |= !fl.floats.is_empty() && holds_floats(st);
         if let Some(p) = &mut self.pace {
             p.hold -= 1;
         }
@@ -181,9 +197,13 @@ impl Engine<'_> {
         }
     }
 
-    /// Whether something around a box is [hidden](Self::hide).
+    /// Whether what holds an absolutely positioned box is [hidden](Self::hide).
+    /// It does not matter where the box itself would be.
     pub fn is_hidden(&self, id: u32) -> bool {
-        let mut at = id;
+        if self.t.hidden.is_empty() {
+            return false;
+        }
+        let mut at = self.holder(id);
         while !self.t.hidden.is_empty() && at != NONE {
             if self.t.hidden.contains(&at) {
                 return true;

@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use lean_dom::{Document, NodeId};
 use lean_paint::{Command, FontContext};
 
-use crate::boxes::FragKind;
+use crate::boxes::{Dots, FragKind};
 use crate::*;
 
 thread_local! {
@@ -429,6 +429,20 @@ fn lines_that_end_at_their_letters() {
     ));
     let r = p.rect("a");
     assert!(r.y > plain.y && r.height < h * 0.6 && r.bottom() < plain.bottom());
+    // Not through borders and padding.
+    for inside in [
+        "<div style='padding:1px'><span id=a>x</span></div>",
+        "<div style='border:1px solid'><span id=a>x</span></div>",
+    ] {
+        let p = page(&format!(
+            "{sheet}<div id=o style='text-box:text'>{inside}</div>"
+        ));
+        assert!(
+            p.rect("o").height >= 60.0,
+            "{inside}: {}",
+            p.rect("o").height
+        );
+    }
 }
 
 #[test]
@@ -508,7 +522,8 @@ fn underlines_below() {
         let all = all.filter_map(|r| Some((r.origin.y, list.decoration(r)?)));
         let all = all.filter(|(_, d)| d.lines != lean_paint::DecorationLines::NONE);
         // Without an offset the font says where the line is: close to 2 px.
-        all.map(|(y, d)| y + d.offset.unwrap_or(2.0)).collect::<Vec<_>>()
+        all.map(|(y, d)| y + d.offset.unwrap_or(2.0))
+            .collect::<Vec<_>>()
     };
     let (usual, under) = (lines(""), lines("text-underline-position:under"));
     assert_eq!((usual.len(), under.len()), (1, 1));
@@ -571,12 +586,136 @@ fn bidi_order() {
 
 #[test]
 fn ellipsis_and_clamp() {
+    // A line that would have gone on is as wide as the others.
+    let p = page("<div style='width:100px;line-clamp:1;text-align:justify'>a b cccccccccccccccccccccccccc</div>");
+    let f = p
+        .out
+        .tree
+        .frags
+        .iter()
+        .rev()
+        .find(|f| f.ellipsis != Dots::No)
+        .unwrap();
+    assert!(f.x + f.w > 60.0, "{f:?}");
     let p = page("<div style='width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>a long line of text</div>");
     let f = p.out.tree.frags[0];
-    assert!(f.ellipsis && f.w < 60.0);
+    assert!(f.ellipsis == Dots::Right && f.w < 60.0);
     let p = page("<div id=a style='width:60px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>one two three four five six seven</div>");
     p.at("a", [0.0, 0.0, 60.0, 40.0]);
     assert_eq!(p.lines().len(), 2);
+}
+
+#[test]
+fn an_ellipsis_leaves_what_is_first_in_a_line() {
+    let first = |style: &str, inside: &str| {
+        let p = page(&format!(
+            "<div style='font:100px serif;width:30px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;{style}'>{inside}</div>"
+        ));
+        let tree = &p.out.tree;
+        let shown = tree
+            .frags
+            .iter()
+            .filter(|f| f.kind == FragKind::Text && f.w > 0.0);
+        let shown: Vec<_> = shown.map(|f| (f.x, f.w)).collect();
+        let dots = tree
+            .frags
+            .iter()
+            .find(|f| f.ellipsis != Dots::No)
+            .map(|f| f.x + f.w);
+        (shown, dots.unwrap())
+    };
+    let (one, dots) = first("", "<b>Wab</b>");
+    assert!(one.len() == 1 && one[0].0 == 0.0 && (60.0..130.0).contains(&one[0].1));
+    assert_eq!(dots, one[0].1);
+    let (one, _) = first("direction:rtl", "<b>\u{5E9}\u{5DC}\u{5D5}\u{5DD}</b>");
+    assert!(one.len() == 1 && one[0].1 > 30.0, "{one:?}");
+    assert!((one[0].0 + one[0].1 - 30.0).abs() < 0.1, "{one:?}");
+    let (none, dots) = first("", "<i style='display:inline-block;width:50px'></i>text");
+    assert_eq!((none.len(), dots), (0, 50.0));
+}
+
+/// Where the text of the last line ends for each kind of line limit: the old
+/// one cuts between letters as other browsers do, the new one at the last
+/// opportunity (CSS Overflow 4 section 5.2 and its tests).
+#[test]
+fn the_last_line_makes_room() {
+    let old =
+        "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden";
+    // The last line, the side of the ellipsis, and whether it is inside.
+    let last = |style: &str, inside: &str| {
+        let p = page(&format!(
+            "<div id=a style='width:300px;font:16px Helvetica;{style}'>{inside}</div>"
+        ));
+        let f = *p
+            .out
+            .tree
+            .frags
+            .iter()
+            .rev()
+            .find(|f| f.kind == FragKind::Text)
+            .unwrap();
+        assert!(f.x >= 0.0 && f.x + f.w <= 300.5, "{style}: {f:?}");
+        (p.lines().last().unwrap().trim_end().to_owned(), f)
+    };
+    let words = "The quick brown fox jumps over the lazy dog and the five wizards box and packed all my jugs with liquor";
+    let part = |line: &str| {
+        let after = words.split(line).nth(1).unwrap();
+        after.starts_with(|c: char| c.is_alphabetic())
+    };
+    for more in [
+        "",
+        ";text-overflow:clip",
+        ";text-align:center",
+        ";text-align:justify",
+    ] {
+        let (line, f) = last(&format!("{old}{more}"), words);
+        assert!(part(&line) && f.ellipsis == Dots::Right, "{more}: {line}");
+    }
+    let (line, f) = last("line-clamp:2", words);
+    assert!(!part(&line) && f.ellipsis == Dots::Right, "{line}");
+    // Without anything in its place all of the line stays.
+    let (line, _) = last(&format!("{old};block-ellipsis:no-ellipsis"), words);
+    assert!(line.ends_with("packed"), "{line}");
+    // A text of its own takes more room.
+    let (short, _) = last(
+        &format!("{old};block-ellipsis:&quot; and more&quot;"),
+        words,
+    );
+    assert!(
+        line.starts_with(&short) && short.len() + 3 < line.len(),
+        "{short}"
+    );
+    // One long word, on the only line.
+    let word = "Donaudampfschifffahrtsgesellschaftskapit\u{e4}n ist da";
+    let (line, f) = last(&format!("{old};-webkit-line-clamp:1"), word);
+    assert!(
+        word.starts_with(&line) && line.len() < 40 && f.ellipsis == Dots::Right,
+        "{line}"
+    );
+    // From right to left the ellipsis is on the left, whatever the letters.
+    let hebrew = "\u{5d4}\u{5e9}\u{5d5}\u{5e2}\u{5dc} ".repeat(30);
+    for text in [words, &hebrew] {
+        for style in [old, "line-clamp:2"] {
+            let (_, f) = last(&format!("{style};direction:rtl"), text);
+            assert!(
+                f.ellipsis == Dots::Left && f.x > 5.0 && f.x + f.w > 299.0,
+                "{f:?}"
+            );
+        }
+    }
+    let one = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl";
+    let (_, f) = last(one, &hebrew);
+    assert!(
+        f.ellipsis == Dots::Left && f.x > 5.0 && f.x + f.w > 299.0,
+        "{f:?}"
+    );
+    // After a box, not under it.
+    let boxes = "x <i style='display:inline-block;width:200px;height:9px'></i> <i style='display:inline-block;width:90px;height:9px'></i>";
+    let (_, f) = last("line-clamp:1", boxes);
+    assert!(
+        f.ellipsis == Dots::Right && f.b == 0 && f.x > 200.0,
+        "{f:?}"
+    );
 }
 
 /// `line-clamp` counts lines in all blocks of a flow, and what comes later is
@@ -591,14 +730,27 @@ fn blocks_with_some_of_their_lines() {
     let p = clamp("line-clamp:3", some);
     p.at("a", [0.0, 0.0, 800.0, 80.0]);
     assert_eq!(p.lines(), ["one", "two", "three"]);
-    assert!(p.out.tree.frags.iter().filter(|f| f.ellipsis).count() == 1);
+    assert!(
+        p.out
+            .tree
+            .frags
+            .iter()
+            .filter(|f| f.ellipsis != Dots::No)
+            .count()
+            == 1
+    );
     assert_eq!(p.rect("r").height, 0.0);
     // Enough for all.
     let p = clamp("line-clamp:5", some);
     assert_eq!(p.lines().len(), 5);
-    assert!(!p.out.tree.frags.iter().any(|f| f.ellipsis));
+    assert!(!p.out.tree.frags.iter().any(|f| f.ellipsis != Dots::No));
     // As many as fit, with the edges below.
     let p = clamp("max-height:75px;padding-bottom:5px;line-clamp:auto", some);
+    assert_eq!(p.lines(), ["one", "two"]);
+    // A number alone does not look at the height.
+    let p = clamp("max-height:70px;line-clamp:3", some);
+    assert_eq!(p.lines(), ["one", "two", "three"]);
+    let p = clamp("max-height:70px;line-clamp:auto 3", some);
     assert_eq!(p.lines(), ["one", "two"]);
     // Not in blocks that keep their content together.
     let inner = "<section style='overflow:hidden'>x<br>y</section>one<br>two<br>three";
@@ -613,12 +765,29 @@ fn blocks_with_some_of_their_lines() {
         "aaa bbb ccc",
     );
     assert!(p.lines()[0].starts_with("aaa") && !p.lines()[0].contains("bbb"));
-    // Positioned boxes after it do not show.
-    let p = clamp(
-        "line-clamp:1",
-        "one<br><i id=i style='position:absolute;width:9px;height:9px'></i>two",
+    // Positioned boxes after it show if what holds them does.
+    let i = "<i id=i style='position:absolute;width:9px;height:9px'></i>";
+    let after = |rest: &str| {
+        clamp("line-clamp:1", &format!("one<br>{rest}"))
+            .rect("i")
+            .width
+    };
+    assert_eq!(after(&format!("{i}two")), 9.0);
+    assert_eq!(after(&format!("<p>two{i}</p>")), 9.0);
+    assert_eq!(
+        after(&format!("<p style='position:relative'>two{i}</p>")),
+        0.0
     );
-    assert_eq!(p.rect("i").width, 0.0);
+    // Floats before it do not make it higher, and end with it.
+    let float = "<i id=f style='float:left;width:9px;height:200px;background:red'></i>";
+    let p = clamp("line-clamp:2", &format!("{float}one<br>two<br>three"));
+    let (box_, f) = (p.rect("a"), p.rect("f"));
+    assert!(box_.height < 100.0 && f.height == 200.0);
+    let ends = |c: &Command| match c {
+        Command::PushClipRect(r) => (r.bottom() - box_.bottom()).abs() < 0.1,
+        _ => false,
+    };
+    assert_eq!(p.paint().commands().iter().filter(|c| ends(c)).count(), 1);
 }
 
 #[test]
@@ -1005,6 +1174,33 @@ fn stacking_contexts_contain_their_layers() {
          <div style='position:relative'><div style='position:relative;z-index:3;{BOX}lime'></div></div>"
     ));
     assert_eq!(p.fills(), [RED, BLUE, LIME]);
+}
+
+#[test]
+fn boxes_that_are_not_positioned_have_no_z_index() {
+    let of = |style: &str| {
+        let p = page(&format!(
+            "<div style='height:0'><div style='z-index:10;will-change:z-index;{style};{BOX}red'></div></div>
+             <div style='position:relative;{BOX}blue'></div>"
+        ));
+        p.fills()
+    };
+    assert_eq!(of(""), [RED, BLUE]);
+    assert_eq!(of("position:relative"), [BLUE, RED]);
+}
+
+#[test]
+fn paddings_in_percent_go_by_the_content_around() {
+    let p = page(
+        "<div style='width:200px'><div style='padding:0 10%'>
+         <div style='padding-left:10%;height:10px;background:red content-box'></div></div></div>",
+    );
+    let list = p.paint();
+    let commands = list.commands();
+    let Command::FillRect(r, _) = commands[0] else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(r, Rect::new(36.0, 0.0, 144.0, 10.0));
 }
 
 #[test]
@@ -1652,6 +1848,119 @@ fn lines_that_stay_together_in_columns() {
     assert_eq!(of(""), (1.0, 20.0));
     assert_eq!(of("orphans:5"), (5.0, 20.0));
     assert_eq!(of("orphans:1;widows:5"), (4.0, 20.0));
+}
+
+#[test]
+fn everything_in_an_element_is_larger() {
+    let html = |z: &str| {
+        format!(
+            "<style>body{{margin:0;font:10px/20px sans-serif}} #a{{{z};width:100px;padding:5px}}
+             #b{{width:50%;height:10px;zoom:2}}</style>
+             <div id=a><div id=b></div><i id=i style='display:inline-block;width:1em;height:3px'></i>
+             <canvas id=c width=20 height=10></canvas></div><p id=n style='margin:0'>x"
+        )
+    };
+    let p = page(&html("zoom:1.5"));
+    p.at("a", [0.0, 0.0, 165.0, 75.0]);
+    // Percentages are those of a room that is larger already.
+    p.at("b", [7.5, 7.5, 75.0, 30.0]);
+    let i = p.rect("i");
+    assert_eq!((i.width, i.height), (15.0, 4.5));
+    let c = p.rect("c");
+    assert_eq!((c.width, c.height), (30.0, 15.0));
+    assert_eq!(p.rect("n").height, 20.0);
+    // Updates see it come, change and go.
+    let doc = |z| lean_dom::parse_html(html(z).as_bytes(), None);
+    let cx = lean_style::StyleContext::new(800.0, 600.0);
+    let first = doc("zoom:1");
+    let styles = lean_style::compute_styles(&first, &cx);
+    let mut live = layout_document(
+        &first,
+        &styles,
+        &fonts(),
+        &NoImages,
+        Size::new(800.0, 600.0),
+    );
+    for (z, w) in [
+        ("zoom:1", 110.0),
+        ("zoom:2", 220.0),
+        ("zoom:.5", 55.0),
+        ("zoom:1", 110.0),
+    ] {
+        let doc = doc(z);
+        let styles = lean_style::compute_styles(&doc, &cx);
+        let n = doc
+            .descendants(doc.root())
+            .find(|n| doc.attr(*n, lean_dom::atoms::ID) == Some("a"));
+        let n = n.unwrap();
+        live.update(&doc, &styles, &fonts(), &NoImages, &[Change::Inserted(n)]);
+        assert_eq!(live.node_rect(n).unwrap().width, w, "{z}");
+    }
+}
+
+/// More margin that is negative than there is float, or none of it at all.
+#[test]
+fn a_float_without_a_place_has_no_shape() {
+    for side in ["left", "right"] {
+        for shape in ["circle()", "polygon(0 0,100% 0,0 100%)", "border-box", "margin-box"] {
+            for more in ["margin:0 -100px 0 0", "margin:0 0 0 -100px", "margin:-100px 0", "margin:-100px", "width:0;height:0"] {
+                let p = page(&format!(
+                    "<body style='margin:0;width:300px'>
+                     <div style='float:{side};width:50px;height:50px;shape-outside:{shape};{more}'></div>
+                     <b id=l style='display:inline-block;width:5px;height:5px'></b>"
+                ));
+                assert_eq!(p.rect("l").x, 0.0, "{side} {shape} {more}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_follow_the_shape_of_a_float() {
+    let html = |style: &str| {
+        let lines: String = (0..6)
+            .map(|i| {
+                format!("<b id=l{i} style='display:inline-block;vertical-align:top;width:5px;height:20px'></b><br>")
+            })
+            .collect();
+        format!(
+            "<body style='margin:0;width:300px;font-size:0;line-height:20px'>
+             <div style='float:left;width:100px;height:100px;{style}'></div>{lines}"
+        )
+    };
+    let xs = |style: &str| -> Vec<f32> {
+        let p = page(&html(style));
+        (0..6).map(|i| p.rect(&format!("l{i}")).x.round()).collect()
+    };
+    assert_eq!(xs(""), [100.0, 100.0, 100.0, 100.0, 100.0, 0.0]);
+    // The widest place in each line: 50 + sqrt(50² - 30²) is at 20 from the top.
+    assert_eq!(
+        xs("shape-outside:circle(50%)"),
+        [90.0, 99.0, 100.0, 99.0, 90.0, 0.0]
+    );
+    assert_eq!(
+        xs("border-radius:50%;shape-outside:border-box"),
+        [90.0, 99.0, 100.0, 99.0, 90.0, 0.0]
+    );
+    // Half a circle has nothing in the last lines.
+    assert_eq!(
+        xs("shape-outside:inset(0 40% 60% 0)"),
+        [60.0, 60.0, 0.0, 0.0, 0.0, 0.0]
+    );
+    let slope = "shape-outside:polygon(0 0,100px 0,0 100px)";
+    assert_eq!(xs(slope), [100.0, 80.0, 60.0, 40.0, 20.0, 0.0]);
+    // A margin goes around the shape, but not out of the float.
+    let more = xs("shape-outside:inset(20px 50px 40px 0);shape-margin:10px");
+    assert_eq!(more, [60.0, 60.0, 60.0, 60.0, 0.0, 0.0]);
+    assert_eq!(xs("shape-outside:inset(0);shape-margin:10px")[0], 100.0);
+    // Boxes with their own floats stay away from all of it, and floats, too.
+    for own in ["overflow:hidden", "float:left"] {
+        let p = page(&format!(
+            "<body style='margin:0;width:300px'><div style='float:left;width:100px;height:100px;{slope}'></div>
+             <div id=o style='{own};width:50px;height:50px;margin:0'></div>"
+        ));
+        assert_eq!(p.rect("o").x, 100.0, "{own}");
+    }
 }
 
 #[test]

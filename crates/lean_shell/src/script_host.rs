@@ -17,7 +17,7 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, TopLayerKind, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
@@ -1057,7 +1057,24 @@ fn is_prefetch(request: &FetchRequest) -> bool {
     })
 }
 
+/// What script may know of the state of an element.
+pub(crate) fn user_state(s: ElementState) -> UserState {
+    UserState {
+        hover: s.contains(ElementState::HOVER),
+        active: s.contains(ElementState::ACTIVE),
+        focus_visible: s.contains(ElementState::FOCUS_VISIBLE),
+        user_valid: s.contains(ElementState::USER_VALID),
+        user_invalid: s.contains(ElementState::USER_INVALID),
+        target: s.contains(ElementState::TARGET),
+        fullscreen: false,
+    }
+}
+
 impl JsHost for ShellHost {
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        self.services.try_borrow().map(|s| user_state(s.states.get(node))).unwrap_or_default()
+    }
+
     fn history_go(&mut self, delta: i32) -> bool {
         self.services.borrow_mut().past.go(delta);
         true
@@ -1342,6 +1359,10 @@ impl JsHost for ShellHost {
         self.ask(view, |p| p.clipping_ancestor(node))
     }
 
+    fn elements_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(view, |p| Some(p.elements_at(x, y)))
+    }
+
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         self.ask(view, |p| p.clip_area(node))
     }
@@ -1437,9 +1458,9 @@ impl JsHost for ShellHost {
             }
         }
         let style = self.services.borrow().boxes.styles.as_ref()?.get(node)?.clone();
-        let border_box = is_sized(&style, property).then(|| self.ask(view, |p| p.size(node))).flatten();
+        let used = is_sized(&style, property).then(|| self.ask(view, |p| Some(p.used(node)))).flatten().unwrap_or_default();
         let moves = self.services.borrow().moves.is_on;
-        computed_value(&style, property, border_box, moves)
+        computed_value(&style, property, used, moves)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

@@ -86,8 +86,14 @@ impl KnownStyles {
         if table.get(*slot as usize).is_some_and(|s| s.same(style)) {
             return *slot;
         }
-        *slot = table.len() as u32;
-        table.push(*style);
+        // Styles that take turns can share a slot, and must not be added each
+        // time.
+        let from = table.len().saturating_sub(RECENT);
+        let known = table[from..].iter().rposition(|s| s.same(style));
+        *slot = known.map_or(table.len(), |i| from + i) as u32;
+        if known.is_none() {
+            table.push(*style);
+        }
         *slot
     }
 }

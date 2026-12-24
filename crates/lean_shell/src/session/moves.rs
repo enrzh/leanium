@@ -119,7 +119,9 @@ impl Moves {
 
     fn moment(&self, time: f64) -> Instant {
         // Rounded up, so that the time has come by then.
-        let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(Duration::from_secs(1 << 32));
+        // What is further away than a clock can tell comes in a hundred years.
+        const NEVER: Duration = Duration::from_secs(1 << 32);
+        let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(NEVER).min(NEVER);
         self.began + after + Duration::from_nanos(1000)
     }
 }
@@ -130,12 +132,19 @@ impl View {
         let m = &mut self.moves;
         m.in_frame = true;
         if m.is_on {
-            (m.at, self.cx.now) = (now, Some(m.time(now)));
+            let time = m.time(now);
+            (m.at, self.cx.now) = (now, Some(time));
+            self.cx.between_frames = false;
+            // What has begun since the last one starts now, all at once.
+            if let Some(styles) = &mut self.styles {
+                styles.begin_frame(time);
+            }
         }
     }
 
     pub(super) fn end_frame(&mut self) {
         self.moves.in_frame = false;
+        self.cx.between_frames = self.moves.is_on;
         self.moves.is_told = false;
     }
 
@@ -249,7 +258,8 @@ impl View {
             r = layout.transformed(outer, r, &mut self.index.borrow_mut());
         }
         if !spot.fixed {
-            (r.x, r.y) = (r.x - self.scroll.0, r.y - self.scroll.1);
+            let (dx, dy) = self.stuck(node);
+            (r.x, r.y) = (r.x + dx - self.scroll.0, r.y + dy - self.scroll.1);
         }
         r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
     }
@@ -369,7 +379,14 @@ impl PageSession<'_> {
             return None;
         }
         let v = self.view.borrow();
-        if v.is_paused() || !v.has_moves() {
+        if v.is_paused() {
+            return None;
+        }
+        if !v.moves.events.is_empty() {
+            // Script has looked just when something ended, and has to hear of it.
+            return Some(v.moves.at);
+        }
+        if !v.has_moves() {
             return None;
         }
         self.engine.doc(|doc| v.moves_at(doc))

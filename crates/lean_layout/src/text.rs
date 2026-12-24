@@ -5,8 +5,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use lean_paint::{
-    BaseDirection, FontContext, FontFamily, FontFeature, FontRequest, GenericFamily, Orientation, ShapeOptions,
-    ShapedRun,
+    BaseDirection, FontContext, FontFamily, FontFeature, FontRequest, GenericFamily, Orientation,
+    ShapeOptions, ShapedRun,
 };
 use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineHeight, TextStyle};
 use lean_sys::PageVec;
@@ -434,7 +434,8 @@ impl TextCache {
     }
 
     /// Text that was shaped not long ago.
-    #[inline]
+    // The loop over the words of a line must not call it.
+    #[inline(always)]
     pub fn known(&self, info: u32, rtl: bool, text: &str) -> Option<&[ShapedRun]> {
         let e = self.young.get(&hash(info, rtl, text))?;
         (e.info == info && e.rtl == rtl && *e.text == *text).then_some(&*e.runs)

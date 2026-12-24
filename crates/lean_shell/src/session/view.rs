@@ -13,7 +13,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -29,9 +29,9 @@ use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
 use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
-use crate::places::{shift, Places, Scrolls};
+use crate::places::{shift, stuck, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{raised, too_deep, Services, ShellHost};
+use crate::script_host::{raised, too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
 use crate::web_moves::css_value;
@@ -562,6 +562,14 @@ pub(super) fn bring_up(services: &mut Services, v: &mut View, dom: &DomView, lay
     services.layout_time += t.elapsed();
 }
 
+impl View {
+    /// See [`stuck`].
+    pub fn stuck(&self, node: NodeId) -> (f32, f32) {
+        let (Some(layout), Some(fonts)) = (&self.layout, &self.fonts) else { return (0.0, 0.0) };
+        stuck(layout, fonts, &mut self.index.borrow_mut(), self.scroll, node)
+    }
+}
+
 impl Scrolls for View {
     fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R> {
         Some(f(&Places {
@@ -645,6 +653,11 @@ impl JsHost for LiveHost {
 
     fn waker(&mut self) -> Option<Waker> {
         self.shell.waker()
+    }
+
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        // While the page is brought up to date, nobody needs to know.
+        self.view.try_borrow().map(|v| user_state(v.states.get(node))).unwrap_or_default()
     }
 
     fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
@@ -860,6 +873,10 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.clipping_ancestor(node))
     }
 
+    fn elements_at(&mut self, dom: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(dom, |p| Some(p.elements_at(x, y)))
+    }
+
     fn clip_area(&mut self, dom: &DomView, node: NodeId) -> Option<ClipArea> {
         self.ask(dom, |p| p.clip_area(node))
     }
@@ -897,11 +914,11 @@ impl JsHost for LiveHost {
             }
         }
         let style = self.view.borrow().styles.as_ref()?.get(node)?.clone();
-        let border_box = is_sized(&style, property).then(|| self.ask(dom, |p| p.size(node))).flatten();
+        let used = is_sized(&style, property).then(|| self.ask(dom, |p| Some(p.used(node)))).flatten().unwrap_or_default();
         let v = self.view.borrow();
         // Sizes of containers may have changed it.
         let style = v.styles.as_ref()?.get(node)?;
-        computed_value(style, property, border_box, v.cx.now.is_some())
+        computed_value(style, property, used, v.cx.now.is_some())
     }
 
     fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {

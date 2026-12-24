@@ -816,15 +816,35 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         S::ShortLineClamp | S::OldLineClamp => {
             let old = s == S::OldLineClamp;
             let dots = || Some("\u{2026}".into());
-            let (mut lines, mut ellipsis, mut rest) = (None, None, Continue::Auto);
+            let (mut lines, mut ellipsis, mut rest) = (None, None, Continue::Normal);
             if !p::try_word(i, "none") {
-                while set(&mut lines, i, |i| match p::max_lines(i, cx)? {
-                    Some(n) => Ok(n),
-                    None => err(),
-                }) || !old && set(&mut ellipsis, i, |i| p::block_ellipsis(i, cx))
-                {}
-                if lines.is_none() && ellipsis.is_none() {
-                    return err();
+                if old {
+                    lines = Some(match p::max_lines(i, cx)? {
+                        MaxLines::Count(n) => MaxLines::Count(n),
+                        _ => return err(),
+                    });
+                } else {
+                    // `auto` and a number may have the ellipsis between them.
+                    let (mut n, mut auto) = (None, false);
+                    loop {
+                        if !auto && p::try_word(i, "auto") {
+                            auto = true;
+                        } else if !set(&mut n, i, |i| match p::integer(i, cx)? {
+                            n if n > 0 => Ok(n as u32),
+                            _ => err(),
+                        }) && !set(&mut ellipsis, i, |i| p::block_ellipsis(i, cx))
+                        {
+                            break;
+                        }
+                    }
+                    if !auto && n.is_none() && ellipsis.is_none() {
+                        return err();
+                    }
+                    lines = Some(match n {
+                        None => MaxLines::Auto,
+                        Some(n) if auto => MaxLines::CountOrAuto(n),
+                        Some(n) => MaxLines::Count(n),
+                    });
                 }
                 let legacy = !old && p::try_word(i, "-webkit-legacy");
                 rest = match old || legacy {
@@ -833,6 +853,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 };
                 ellipsis = ellipsis.or_else(|| Some(dots()));
             }
+            let lines = lines.unwrap_or_default();
             out.extend([
                 Value::LineClamp(lines),
                 Value::BlockEllipsis(ellipsis.flatten()),
@@ -968,7 +989,11 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::BorderLeft
         | S::ColumnRule
         | S::Outline => {
-            let (width, style, color) = line(i, cx)?;
+            let read = match s {
+                S::Outline => p::outline_style,
+                _ => p::border_style,
+            };
+            let (width, style, color) = line(i, cx, read)?;
             for id in ids {
                 out.push(line_value(*id, width, style, color));
             }
@@ -1177,13 +1202,18 @@ fn implied_line(start: &GridLine) -> GridLine {
     }
 }
 
-/// `<width> || <style> || <color>`, for borders and outlines.
-fn line(i: &mut Parser, cx: &Cx) -> Res<(f32, BorderStyle, Color)> {
+/// `<width> || <style> || <color>`, for borders and outlines, which have
+/// different styles.
+fn line(
+    i: &mut Parser,
+    cx: &Cx,
+    read: fn(&mut Parser, &Cx) -> Res<BorderStyle>,
+) -> Res<(f32, BorderStyle, Color)> {
     let (mut width, mut style, mut color) = (None, None, None);
     let mut any = false;
     while !i.is_exhausted() {
         if set(&mut width, i, |i| p::line_width(i, cx))
-            || set(&mut style, i, |i| p::outline_style(i, cx))
+            || set(&mut style, i, |i| read(i, cx))
             || set(&mut color, i, |i| p::color(i, cx))
         {
             any = true;

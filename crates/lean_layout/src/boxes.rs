@@ -55,7 +55,8 @@ pub const PCT_H: u16 = 1 << 5;
 /// Painted by the stacking context instead of its parent.
 pub const LAYER: u16 = 1 << 6;
 /// Piece of a split inline box without its left edge. Any other box without a
-/// node is that of a `::before` then.
+/// node is that of a `::before` then, and a block with one stands between the
+/// pieces of an inline box, which is its parent for scripts.
 pub const NO_START: u16 = 1 << 7;
 /// Piece of a split inline box without its right edge, or an `::after`.
 pub const NO_END: u16 = 1 << 8;
@@ -184,6 +185,15 @@ pub enum FragKind {
     Atom,
 }
 
+/// On which side of a text something stands for what is cut off, like an
+/// ellipsis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dots {
+    No,
+    Right,
+    Left,
+}
+
 /// A piece of a line.
 #[derive(Clone, Copy, Debug)]
 pub struct Frag {
@@ -197,8 +207,8 @@ pub struct Frag {
     pub h: f32,
     pub kind: FragKind,
     pub rtl: bool,
-    /// The text continues with an ellipsis.
-    pub ellipsis: bool,
+    /// The text is cut off.
+    pub ellipsis: Dots,
     /// A word is cut here; a hyphen follows.
     pub hyphen: bool,
 }
@@ -403,6 +413,8 @@ pub struct Tree {
     pub blends: bool,
     /// There is a box with `position: sticky`.
     pub sticky: bool,
+    /// There are floats in a block with `line-clamp`, which end with it.
+    pub clamps_floats: bool,
     /// Some lines are not horizontal; see `turn.rs`.
     pub turns: bool,
     /// Elements without a box of their own whose `::before` or `::after` has

@@ -62,6 +62,7 @@ pub const PROPS: &[&str] = &[
     "position:relative",
     "position:fixed",
     "overflow:hidden",
+    "overflow:visible clip",
     "width:50%",
     "width:120px",
     "width:min-content",
@@ -101,6 +102,9 @@ pub const PROPS: &[&str] = &[
     "position:sticky",
     "field-sizing:content",
     "orphans:3;widows:4",
+    "zoom:1.5",
+    "float:left;width:60px;height:50px;shape-outside:circle();shape-margin:5px",
+    "float:right;width:60px;height:50px;shape-outside:polygon(0 50%,100% 0,100% 100%)",
     "baseline-source:first",
     "baseline-source:last",
     "text-indent:40px",
@@ -1613,6 +1617,19 @@ fn updates_tell_generated_content_of_children_apart() {
     assert_eq!(l.difference(), None);
 }
 
+/// What is only measured and then left out has no place, first or later.
+#[test]
+fn updates_leave_out_the_same() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><style>div{writing-mode:vertical-rl;display:inline-block}</style>\
+         <ul style='position:absolute;line-clamp:2'>super\u{ad}cali\u{ad}fragi\u{ad}listic words\
+         <div>some <div>text",
+    );
+    l.size = Size::new(203.0, 600.0);
+    l.change(|_| Vec::new());
+    assert_eq!(l.difference(), None);
+}
+
 /// Text in the middle of a legend changes its width.
 #[test]
 fn updates_make_legends_wider() {
@@ -1713,6 +1730,17 @@ fn updates_of_tables() {
     stays_local("<table><tr><td>a<td id=x>b b<td>c<tr><td colspan=3>d</table><p>e");
     stays_local("<table><tr><td>a<tr id=x><td>b b<tr><td>d</table><p>e");
     stays_local("<table><tr><td><p>a<p id=x>b b<p>c<td style='vertical-align:middle'>d</table>e");
+    // Borders that meet are those of the table and of both neighbours.
+    let style = "<style>table{border-collapse:collapse;border:3px solid} td{border:1px solid} \
+        tr+tr{border-top:4px dotted}</style>";
+    for table in [
+        "<table><tr><td>a<td id=x>b b<td>c<tr><td colspan=3>d</table><p>e",
+        "<table><tr><td>a<tr id=x><td>b b<tr><td>d</table><p>e",
+        "<table><tbody><tr id=x><td>b b<tbody><tr><td>d</table><p>e",
+        "<table><tr><td><p>a<p id=x>b b<p>c<td style='vertical-align:middle'>d</table>e",
+    ] {
+        stays_local(&format!("{style}{table}"));
+    }
 }
 
 #[test]

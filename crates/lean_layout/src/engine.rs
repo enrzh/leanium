@@ -1448,9 +1448,17 @@ impl<'a> Engine<'a> {
                 if self.pause() {
                     return Laid::default();
                 }
-                let outer = (self.across.take(), self.clamp.take());
+                let outer = self.across.take();
+                // Rare, and large to move.
+                let clamp = match self.clamp.is_some() {
+                    true => self.clamp.take(),
+                    false => None,
+                };
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
-                (self.across, self.clamp) = outer;
+                self.across = outer;
+                if clamp.is_some() || self.clamp.is_some() {
+                    self.clamp = clamp;
+                }
                 if self.stopped {
                     // Some of what is inside has moved.
                     let partial = std::mem::take(&mut self.memory.partial);
@@ -1633,7 +1641,10 @@ impl<'a> Engine<'a> {
             fl.strut.end_of_cell();
         }
         fl.settle();
-        let mut h = fl.y.max(fl.floats.bottom());
+        let mut h = fl.y;
+        if b.kind != Kind::Block || !crate::clamp::holds_floats(self.st(id)) {
+            h = h.max(fl.floats.bottom());
+        }
         let extra = &mut self.t.m(id).extra;
         *extra &= !FLOATED;
         if !fl.floats.is_empty() {

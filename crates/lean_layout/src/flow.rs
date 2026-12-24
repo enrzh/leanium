@@ -10,6 +10,8 @@ use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, Size as Dim, T
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Flowed, Laid};
+use crate::shape::Slice;
+use lean_paint::Rect;
 
 /// From `y` down to the next band, the space between floats is `l..r`.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +30,8 @@ pub struct Floats {
     right: Option<f32>,
     last_top: f32,
     count: u32,
+    /// What lines see, if a float has a shape: the same with that.
+    shaped: Option<Box<Floats>>,
 }
 
 impl Floats {
@@ -60,6 +64,27 @@ impl Floats {
             add(b.r - x);
         }
         (hash as u32).max(1)
+    }
+
+    /// The free space for lines.
+    pub fn for_lines(&self) -> &Floats {
+        self.shaped.as_deref().unwrap_or(self)
+    }
+
+    /// [`insert`](Self::insert) for a float that has a shape.
+    fn insert_shape(&mut self, y: f32, h: f32, edge: Option<f32>, left: bool, shape: &[Slice]) {
+        let mut lines = match self.shaped.take() {
+            Some(l) => l,
+            None => Box::new(self.clone()),
+        };
+        self.insert(y, h, edge, left);
+        lines.insert(y, h, None, left);
+        let count = lines.count;
+        for (from, to, edge) in shape {
+            lines.insert(*from, to - from, Some(*edge), left);
+        }
+        (lines.count, lines.last_top) = (count, self.last_top);
+        self.shaped = Some(lines);
     }
 
     pub fn count(&self) -> u32 {
@@ -111,6 +136,9 @@ impl Floats {
     /// is nothing to keep clear of.
     fn insert(&mut self, y: f32, h: f32, edge: Option<f32>, left: bool) {
         self.count += 1;
+        if let Some(l) = &mut self.shaped {
+            l.insert(y, h, edge, left);
+        }
         self.last_top = if self.is_empty() {
             y
         } else {
@@ -492,7 +520,7 @@ impl Engine<'_> {
         }
         while c != NONE {
             let b = *self.t.b(c);
-            if self.clamp.as_ref().is_some_and(|c| c.done) {
+            if !b.has(ABS) && self.clamp.as_ref().is_some_and(|c| c.done) {
                 self.hide(c);
                 c = b.next;
                 continue;
@@ -500,7 +528,7 @@ impl Engine<'_> {
             self.show(c);
             let open = fl.tops.len();
             let before = match &mut self.pace {
-                Some(p) if fl.floats.bands.len() > MOST_BANDS => {
+                Some(p) if fl.floats.for_lines().bands.len() > MOST_BANDS => {
                     p.hold += 1;
                     None
                 }
@@ -883,7 +911,12 @@ impl Engine<'_> {
         let left = st.layout.float != Float::Right;
         let x = if left { l } else { r - mw };
         let edge = if left { x + mw } else { x };
-        fl.floats.insert(y, mh, (mw > 0.0).then_some(edge), left);
+        let edge = (mw > 0.0).then_some(edge);
+        let area = Rect::new(x, y, mw, mh);
+        match self.float_shape(id, area, m, &e, left) {
+            Some(s) => fl.floats.insert_shape(y, mh, edge, left, &s),
+            None => fl.floats.insert(y, mh, edge, left),
+        }
         let top = if fl.top().is_nan() { start } else { fl.top() };
         let b = self.t.m(id);
         (b.x, b.y) = (x + m[3] - px, y + m[0] - top);

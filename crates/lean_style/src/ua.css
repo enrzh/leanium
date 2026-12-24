@@ -2,7 +2,8 @@
 
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
 template, title { display: none }
-[hidden] { display: none }
+[hidden]:not([hidden=until-found i], embed) { display: none }
+[hidden=until-found i] { content-visibility: hidden }
 embed[hidden] { display: inline; height: 0; width: 0 }
 input[type=hidden i] { display: none !important }
 dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }
@@ -92,6 +93,8 @@ input, textarea, select { background-color: Field }
 /* Layout rounds the corners of controls that keep these borders and colours,
    and draws the wide ones as thin lines. */
 input { padding: 1px 2px; border: 2px solid #8c9097; white-space: pre; overflow: clip }
+/* All of the text can be seen while it is edited. */
+input:focus, textarea:focus { text-overflow: clip !important }
 textarea { vertical-align: text-bottom; padding: 2px; border: 1px solid #8c9097; font-family: monospace; white-space: pre-wrap; overflow: auto; overflow-wrap: break-word }
 select { padding: 0; border: 1px solid #8c9097; box-sizing: border-box; white-space: pre; cursor: default }
 option { display: block; white-space: nowrap }
@@ -124,6 +127,14 @@ dialog:modal, [popover]:popover-open { -lean-overlay: 1 !important }
 ::backdrop { display: block; position: fixed; inset: 0; -lean-overlay: 1 !important }
 dialog::backdrop { background: rgba(0, 0, 0, .1) }
 [popover]:popover-open::backdrop { pointer-events: none !important; background: transparent }
+:fullscreen:not(:root) {
+  -lean-overlay: 1 !important; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important;
+  min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
+  width: 100% !important; height: 100% !important; transform: none !important; object-fit: contain
+}
+iframe:fullscreen { border: none !important; padding: 0 !important }
+:fullscreen:not(:root)::backdrop { background: black }
+:root:fullscreen::backdrop { display: none !important }
 marquee { display: inline-block; text-align: start }
 
 [dir=ltr i] { direction: ltr }

@@ -1076,7 +1076,8 @@ impl<'a> PageSession<'a> {
         let start = Start { client, budget: &live_budget, opts: Rc::new(opts.clone()), page_url: page_url.clone(), cx: &cx, services: &services };
         let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
-            cx,
+            // There has been no frame.
+            cx: StyleContext { between_frames: options.animations, ..cx },
             url: None,
             states: ElementStates::new(),
             styles: None,
@@ -2331,6 +2332,7 @@ impl<'a> PageSession<'a> {
         }
         if m.overflowed {
             self.look_again(&m);
+            self.acquit_all();
             self.pending.all = true;
             self.pending.more_freed = true;
             self.pending.layout = true;
@@ -2955,14 +2957,20 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let height = v.viewport().height;
             let bottom = v.scroll.1 + height * (1.0 + opts.lazy_margin);
-            let (Some(layout), images) = (&v.layout, &mut v.images) else { return };
+            let (scroll, index, images) = (v.scroll, v.index.get_mut(), &mut v.images);
+            let (Some(layout), Some(fonts)) = (&v.layout, &v.fonts) else { return };
             let assets = &mut self.assets;
             self.engine.doc(|doc| {
                 assets.lazy.retain(|(node, request)| {
                     if !connected(doc, *node) {
                         return false;
                     }
-                    if !is_above(doc, layout, *node, bottom) {
+                    let is_near = is_above(doc, layout, *node, bottom) || {
+                        // It may stick to the lower edge.
+                        let by = crate::places::stuck(layout, fonts, index, scroll, *node).1;
+                        by < 0.0 && is_above(doc, layout, *node, bottom - by)
+                    };
+                    if !is_near {
                         return true;
                     }
                     if !images.by_url.contains_key(request.url.as_str()) {

@@ -41,7 +41,10 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         "atob": atob,
         "btoa": btoa,
         "encode": encode_utf8,
+        "encodingOf": encoding_of,
         "decode": decode_text,
+        "decoder": new_decoder,
+        "decodePart": decode_part,
         "random": random_bytes,
         "rect": layout_rect,
         "computed": computed_style,
@@ -829,24 +832,106 @@ fn encode_utf8(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `decode(bytes, encoding, fatal)`; encoding 0 is UTF-8, 1 UTF-16LE, 2
-/// windows-1252. `null` if the input is malformed and `fatal` is set.
-fn decode_text(scope: Scope, args: Args, mut rv: Ret) {
-    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
+/// `encodingOf(label)`: the name of an encoding by one of its labels, or `null`.
+fn encoding_of(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(label) = to_text(scope, args.get(0)) else {
         return;
     };
+    match encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
+        Some(found) => rv.set(js_str(scope, &found.name().to_ascii_lowercase()).into()),
+        None => rv.set_null(),
+    }
+}
+
+/// The encoding of a `label` argument: 0 is UTF-8, others have their names.
+fn encoding_arg(scope: Scope, label: v8::Local<v8::Value>) -> &'static encoding_rs::Encoding {
+    if !label.is_string() {
+        return encoding_rs::UTF_8;
+    }
+    let label = to_text(scope, label).unwrap_or_default();
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+}
+
+fn bytes_of(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
     let mut bytes = vec![0; view.byte_length()];
     view.copy_contents(&mut bytes);
-    let encoding = match args.get(1).uint32_value(scope) {
-        Some(1) => encoding_rs::UTF_16LE,
-        Some(2) => encoding_rs::WINDOWS_1252,
-        _ => encoding_rs::UTF_8,
-    };
+    Some(bytes)
+}
+
+/// `decode(bytes, encoding, fatal)`: `null` if the input is malformed and
+/// `fatal` is set.
+fn decode_text(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(bytes) = bytes_of(args.get(0)) else { return };
+    let encoding = encoding_arg(scope, args.get(1));
     let (text, malformed) = encoding.decode_without_bom_handling(&bytes);
     if malformed && args.get(2).is_true() {
-        rv.set_null();
-    } else {
-        rv.set(js_str(scope, &text).into());
+        return rv.set_null();
+    }
+    rv.set(js_str(scope, &text).into());
+}
+
+/// Decoders that have seen the start of a text, by the numbers that script has
+/// for them.
+#[derive(Default)]
+pub(crate) struct Decoders {
+    list: Vec<(u32, v8::Weak<v8::Object>, encoding_rs::Decoder)>,
+    last: u32,
+    /// With this many, those that script has lost are looked for.
+    full: usize,
+}
+
+impl Decoders {
+    /// Takes out those that script has lost.
+    pub fn sweep(&mut self) {
+        self.list.retain(|d| !d.1.is_empty());
+        self.full = (self.list.len() * 2).max(256);
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+}
+
+/// `decoder(owner, encoding)`: the number of a new decoder for a text in parts.
+/// It is there until its last part, a mistake or the end of `owner`.
+fn new_decoder(scope: Scope, args: Args, mut rv: Ret) {
+    let Ok(owner) = v8::Local::<v8::Object>::try_from(args.get(0)) else { return };
+    let decoder = encoding_arg(scope, args.get(1)).new_decoder_without_bom_handling();
+    let owner = v8::Weak::new(scope, owner);
+    let all = &mut ffi::shared(scope).state.borrow_mut().decoders;
+    if all.list.len() >= all.full {
+        all.sweep();
+    }
+    all.last += 1;
+    all.list.push((all.last, owner, decoder));
+    rv.set_uint32(all.last);
+}
+
+/// `decodePart(number, bytes, fatal, last)`: like `decode`. What is not whole at
+/// the end waits for the next part.
+fn decode_part(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(bytes) = bytes_of(args.get(1)) else { return };
+    let number = args.get(0).uint32_value(scope).unwrap_or(0);
+    let (fatal, last) = (args.get(2).is_true(), args.get(3).is_true());
+    let text = {
+        let all = &mut ffi::shared(scope).state.borrow_mut().decoders;
+        // Numbers ascend.
+        let Ok(at) = all.list.binary_search_by_key(&number, |d| d.0) else {
+            return rv.set_null();
+        };
+        let decoder = &mut all.list[at].2;
+        let mut text = String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(0));
+        let (_, _, malformed) = decoder.decode_to_string(&bytes, &mut text, last);
+        let refused = malformed && fatal;
+        if refused || last {
+            all.list.remove(at);
+        }
+        (!refused).then_some(text)
+    };
+    match text {
+        Some(text) => rv.set(js_str(scope, &text).into()),
+        None => rv.set_null(),
     }
 }
 

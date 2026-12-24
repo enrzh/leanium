@@ -270,6 +270,11 @@ pub(crate) struct Posted {
 }
 
 impl Place {
+    /// Whether the document is gone, and this only stands for it.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     pub fn is_main(&self) -> bool {
         self.id == 0 && !self.dead
     }
@@ -665,6 +670,7 @@ pub(crate) fn realise(scope: &mut v8::PinScope<'_, '_, ()>, shared: &Shared) {
     let context = crate::runtime::make_context(scope).unwrap_or_else(|_| {
         // Out of memory, or the like. In an empty context, nothing works.
         let context = v8::Context::new(scope, v8::ContextOptions::default());
+        context.set_allow_generation_from_strings(false);
         set_number(scope, context, DEAD);
         v8::Global::new(scope, context)
     });
@@ -1151,6 +1157,9 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
     if !target.may_create(nodes.len()) {
         return None;
     }
+    // Before the source forgets the nodes.
+    let started: std::collections::HashSet<NodeId> = nodes.iter().copied().filter(|n| source.started_scripts.contains(n)).collect();
+    let mut made_as: std::collections::HashMap<_, _> = nodes.iter().filter_map(|n| Some((*n, source.made_as.get(n)?.clone()))).collect();
     let held = |n: &NodeId| {
         source.pinned.contains(n)
             || source.running.contains(n)
@@ -1187,8 +1196,11 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
             target.wrappers.insert(new, wrapper);
             target.wrappers.detached += 1;
         }
-        if source.started_scripts.contains(&old) {
+        if started.contains(&old) {
             target.started_scripts.insert(new);
+        }
+        if let Some(is) = made_as.remove(&old) {
+            target.made_as.insert(new, is);
         }
     }
     source.index.invalidate();

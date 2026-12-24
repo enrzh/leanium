@@ -1468,3 +1468,196 @@ fn documents_know_their_encoding() {
         assert_eq!(p.eval("frames[0].document.characterSet"), "UTF-8");
     }
 }
+
+/// What the user has filled in or tried to send shows whether it is valid, for
+/// style sheets and for script, and nothing before that.
+#[test]
+fn controls_say_whether_they_are_valid() {
+    let html = "<style>:user-invalid{color:rgb(255,0,0)}:user-valid{color:rgb(0,0,255)}</style>
+        <form action='data:text/html,sent'><input id=a required><input id=b type=email value=x><input id=c disabled required>
+        <button id=s>send</button><button id=r type=reset>reset</button></form><p id=o>
+        <script>let heard='';document.addEventListener('invalid',e=>heard+=e.target.id,true);
+        const state=()=>[...document.querySelectorAll('input')].map(e=>(e.matches(':user-invalid')?'-':'')+(e.matches(':user-valid')?'+':'')+
+            {'rgb(255, 0, 0)':'r','rgb(0, 0, 255)':'b'}[getComputedStyle(e).color]).join()</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        p.click_on("#a");
+        assert_eq!(p.eval("a.matches(':focus-visible')+' '+s.matches(':focus-visible')"), "true false");
+        p.type_text("hey");
+        assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        p.click_on("#b");
+        assert_eq!(p.eval("state()"), "+b,undefined,undefined");
+        // While it is changed again, it follows.
+        p.click_on("#a");
+        for _ in 0..3 {
+            p.key(Key::Backspace);
+        }
+        assert_eq!(p.eval("state()"), "-r,undefined,undefined");
+        p.type_text("x");
+        assert_eq!(p.eval("state()"), "+b,undefined,undefined");
+        p.click_on("#s");
+        assert_eq!(p.eval("heard+' '+state()"), "b +b,-r,undefined");
+        assert!(p.navigations().is_empty());
+        p.click_on("#r");
+        assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        // Whoever gets the id of one that is gone is not judged.
+        p.click_on("#s");
+        assert_eq!(p.eval("state()"), "-r,-r,undefined");
+        for _ in 0..3 {
+            p.eval("for (const e of document.querySelectorAll('input')) e.remove()");
+            p.settle();
+            p.eval("for (let i=0;i<3;i++) document.forms[0].prepend(Object.assign(document.createElement('input'),{required:true}))");
+            assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        }
+    });
+}
+
+#[test]
+fn many_controls_are_judged_in_time() {
+    let html = "<form action='data:text/html,sent'><button id=s>send</button><input id=a required><div id=all></div></form>
+        <script>all.innerHTML='<input required>'.repeat(5000)</script>";
+    with(html, |p| {
+        let start = Instant::now();
+        p.click_on("#s");
+        assert_eq!(p.eval("document.querySelectorAll(':user-invalid').length"), "5001");
+        p.click_on("#a");
+        p.type_text("hello");
+        assert_eq!(p.eval("document.querySelectorAll(':user-invalid').length"), "5000");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    });
+}
+
+/// Script finds what the user would click on.
+#[test]
+fn elements_from_a_point_are_those_on_top() {
+    let html = "<style>body{margin:0}.b{position:absolute;left:0;top:0;width:100px;height:100px}</style>
+        <div id=a class=b style='z-index:3'></div><div id=b class=b style='z-index:1'></div>
+        <div id=c class=b style='z-index:9;pointer-events:none'></div><div id=d class=b style='z-index:9;visibility:hidden'></div>
+        <div id=e style='position:absolute;left:200px;top:0;width:50px;height:50px;overflow:hidden'><p id=f style='margin:0;height:500px'></p></div><script>
+        const all=(x,y)=>document.elementsFromPoint(x,y).map(e=>e.id||e.tagName).join()</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("document.elementFromPoint(50,50).id"), "a");
+        assert_eq!(p.eval("all(50,50)"), "a,b,HTML");
+        assert_eq!(p.eval("document.elementFromPoint(210,20).id"), "f");
+        // Cut off, so nobody can click there.
+        assert_eq!(p.eval("document.elementFromPoint(210,120).tagName"), "HTML");
+        assert_eq!(p.eval("all(210,120)"), "HTML");
+        assert_eq!(p.eval("b.style.zIndex=4;document.elementFromPoint(50,50).id"), "b");
+        // The place is one in the window.
+        assert_eq!(p.eval("e.style.top='1000px';document.body.style.height='3000px';scrollTo(0,990);all(210,20)"), "f,e,BODY,HTML");
+        assert_eq!(p.eval("scrollTo(0,0);all(210,20)"), "BODY,HTML");
+    });
+}
+
+#[test]
+fn many_elements_at_a_point_are_found_in_time() {
+    let html = "<div id=o></div><script>o.innerHTML='<p>a<b>b</b></p>'.repeat(5000)</script>";
+    with(html, |p| {
+        p.eval("document.elementFromPoint(20,20).tagName");
+        let start = Instant::now();
+        assert_eq!(p.eval("let n=0;for(let i=0;i<20;i++)n+=document.elementsFromPoint(20,20).length>0;n"), "20");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    });
+}
+
+/// Script and the user find a box where it sticks.
+#[test]
+fn script_finds_boxes_where_they_stick() {
+    let html = "<style>body{margin:0}section{height:1000px}</style><div style='height:100px'></div>
+        <section><div id=a style='position:sticky;top:20px;height:30px'><b id=b>x</b>
+        <div style='height:200px'><p id=n style='position:sticky;top:40px;height:10px;margin:0'></p></div></div></section>
+        <section id=z>end</section><div style='height:3000px'></div><script>
+        const at=()=>[a,b,n,z].map(e=>Math.round(e.getBoundingClientRect().top-(e===b?a.getBoundingClientRect().top:0))).join();
+        a.onclick=e=>document.title=e.offsetY</script>";
+    with(html, |p| {
+        let start = p.eval("at()");
+        let first: Vec<i32> = start.split(',').map(|v| v.parse().unwrap()).collect();
+        assert_eq!(first[0], 100, "{start}");
+        assert_eq!(p.eval("scrollTo(0,500);at()"), format!("20,{},40,{}", first[1], first[3] - 500));
+        assert_eq!(p.eval("document.elementFromPoint(400,25)===a||document.elementFromPoint(400,25).parentNode===a"), "true");
+        // Its section takes it along at the end.
+        assert_eq!(p.eval("scrollTo(0,1090);at().split(',')[0]"), "-20");
+        assert_eq!(p.eval("scrollTo(0,0);at()"), start);
+        p.eval("scrollTo(0,500)");
+        p.settle();
+        p.click(400.0, 25.0);
+        assert_eq!(p.eval("document.title"), "5");
+    });
+}
+
+/// Focus into a stuck box leaves the page where it is, and a link to one goes
+/// where the box belongs. Observers hear of what is stuck in view.
+#[test]
+fn what_sticks_is_in_view() {
+    let html = "<style>body{margin:0}</style><div style='height:300px'></div><div id=s style='position:sticky;top:0;height:40px'><input id=i></div>
+        <div style='height:4000px'></div><script>let seen='';
+        new IntersectionObserver(l=>{for(const e of l)seen+=e.isIntersecting?'+':'-'}).observe(i)</script>";
+    with(html, |p| {
+        p.eval("scrollTo(0,2000)");
+        p.settle();
+        assert_eq!(p.eval("scrollY+' '+Math.round(s.getBoundingClientRect().top)"), "2000 0");
+        assert_eq!(p.eval("i.focus();i.scrollIntoView({block:'nearest'});scrollY"), "2000");
+        assert!(!p.eval("seen").contains('-'), "{}", p.eval("seen"));
+        assert_eq!(p.eval("s.scrollIntoView();scrollY"), "300");
+    });
+}
+
+#[test]
+fn many_in_a_stuck_box_are_found_in_time() {
+    let html = "<style>body{margin:0}</style><div id=s style='position:sticky;top:0'></div><div style='height:9000px'></div><div id=o></div>
+        <script>s.innerHTML='<b>x</b> '.repeat(5000);o.innerHTML='<p style=\"position:sticky;top:0;margin:0\">y</p>'.repeat(1000)</script>";
+    with(html, |p| {
+        let start = Instant::now();
+        assert_eq!(p.eval("scrollTo(0,3000);[...document.querySelectorAll('b')].filter(e=>e.getBoundingClientRect().top>=0).length"), "5000");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    });
+}
+
+/// The same in a box that scrolls itself.
+#[test]
+fn script_finds_boxes_that_stick_in_a_scroller() {
+    let html = "<style>body{margin:0}</style><div style='height:50px'></div><div id=o style='height:200px;overflow:auto'><div style='height:100px'></div>
+        <div id=a style='position:sticky;top:10px;height:30px'><b id=b>x</b></div><div style='height:2000px'></div></div><script>let live</script>";
+    with(html, |p| {
+        let tops = "[a,b].map(e=>Math.round(e.getBoundingClientRect().top)).join()";
+        let first = p.eval(tops);
+        assert!(first.starts_with("150,"), "{first}");
+        let inner: i32 = first[4..].parse().unwrap();
+        assert_eq!(p.eval(&format!("o.scrollTop=700;{tops}")), format!("60,{}", inner - 90));
+        assert_eq!(p.eval("const h=document.elementFromPoint(300,65);h===a||h===b"), "true");
+        assert_eq!(p.eval("a.scrollIntoView({block:'nearest'});o.scrollTop"), "700");
+    });
+}
+
+/// `getComputedStyle` says in px what layout has made of percentages.
+#[test]
+fn script_sees_the_sizes_that_are_used() {
+    let html = "<style>body{margin:0;width:400px}#a{margin:10% 5% auto hypot(0% + 3px,0% + 4px);padding:calc(1% + 2px) 0 0 5%;width:50%}
+        #b{position:relative;height:200px;width:300px;border:5px solid;padding:10px}#c{position:absolute;left:10%;top:25%;margin-left:1px}
+        #g{display:grid;grid-template-columns:100px 100px}</style>
+        <div id=a></div><div id=b><b id=i style='padding-left:10%'>x</b><p id=c>x</p><p id=d style='left:10%;top:10%;position:relative'>y</p></div>
+        <div id=g><p id=e style='margin-left:10%'>z</p></div><p id=h style='display:none;margin-left:calc(10% + 1px);justify-content:flex-start;align-items:flex-end'></p>
+        <script>const of=(e,...n)=>n.map(p=>getComputedStyle(e)[p]).join('|')</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("of(a,'marginLeft','marginTop','marginRight','marginBottom')"), "5px|40px|20px|auto");
+        assert_eq!(p.eval("of(a,'margin','padding','width')"), "40px 20px auto 5px|6px 0px 0px 20px|200px");
+        assert_eq!(p.eval("of(i,'paddingLeft')"), "30px");
+        // Of the box that it is positioned in, with its padding.
+        assert_eq!(p.eval("of(c,'left','top','marginLeft')"), "32px|55px|1px");
+        assert_eq!(p.eval("of(d,'left','top')"), "30px|10%");
+        // Without a box it is what the page says; in a grid only layout knows.
+        assert_eq!(p.eval("of(h,'marginLeft')"), "calc(10% + 1px)");
+        assert_eq!(p.eval("of(e,'marginLeft')"), "10%");
+        assert_eq!(p.eval("of(h,'justifyContent','alignItems')"), "flow-start|flow-end");
+    });
+}
+
+#[test]
+fn many_margins_are_told_in_time() {
+    let html = "<div id=o></div><script>o.innerHTML='<p style=\"margin-left:10%\">a</p>'.repeat(5000)</script>";
+    with(html, |p| {
+        let start = Instant::now();
+        assert_eq!(p.eval("[...document.querySelectorAll('p')].filter(e=>getComputedStyle(e).marginLeft.endsWith('px')).length"), "5000");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    });
+}

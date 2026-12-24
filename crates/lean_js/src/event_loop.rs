@@ -345,6 +345,7 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
         state.new_task();
         state.memo.rest();
     }
+    crate::animations::begin_task(scope);
     if shared.modules.borrow().dynamic_ready {
         crate::modules::settle_dynamic(scope);
         checkpoint(scope);

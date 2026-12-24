@@ -323,6 +323,35 @@ pub struct Update<'a> {
     counts: Option<Counts>,
     /// The last node that was inserted, its container and its box.
     last: Option<(NodeId, u32, u32)>,
+    /// Tables whose collapsed borders must be resolved again.
+    lines: Vec<u32>,
+}
+
+/// Whether a part of a table has the same say in collapsed borders with both
+/// styles. Colours are looked up later.
+fn same_lines(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    if b.text.border_collapse != BorderCollapse::Collapse {
+        return true;
+    }
+    let of = |s: &ComputedStyle| {
+        let v = &s.visual;
+        (
+            [
+                v.border_top_width,
+                v.border_right_width,
+                v.border_bottom_width,
+                v.border_left_width,
+            ],
+            [
+                v.border_top_style,
+                v.border_right_style,
+                v.border_bottom_style,
+                v.border_left_style,
+            ],
+            s.text.direction,
+        )
+    };
+    of(a) == of(b)
 }
 
 /// See [`Part`].
@@ -465,6 +494,7 @@ impl<'a> Update<'a> {
             again: resized,
             counts: None,
             last: None,
+            lines: Vec::new(),
         }
     }
 
@@ -671,6 +701,15 @@ impl<'a> Update<'a> {
             }
         }
         self.settle_tops(moved.is_some())?;
+        for id in std::mem::take(&mut self.lines) {
+            if self.b(id).extra & DEAD != 0 {
+                continue;
+            }
+            let changed = self.with_engine(|en| en.collapse_again(id));
+            for k in changed.ok_or("a large table")? {
+                self.forget(k);
+            }
+        }
         if self.out == Updated::Nothing {
             return Ok(());
         }
@@ -1240,7 +1279,8 @@ impl<'a> Update<'a> {
             return Ok(());
         }
         let around = self.box_of(parent);
-        if id == NONE && (self.holds_blocks(around) || self.holds_items(around)) {
+        let holds = self.holds_blocks(around) || self.holds_items(around);
+        if id == NONE && (holds || self.holds_rows(around)) {
             // White space between blocks, or something hidden.
             return Ok(());
         }
@@ -1255,6 +1295,7 @@ impl<'a> Update<'a> {
             self.b(p).kind,
             Kind::Block | Kind::Cell | Kind::Flex | Kind::Grid
         );
+        let plain = plain || b.kind == Kind::Row && self.holds_rows(p);
         let direct = around == p && plain && !b.has(ATOMIC);
         if direct && self.exchangeable(id) && !self.is_fieldset(p) {
             let prev = self.prev(p, id, None);
@@ -1266,7 +1307,9 @@ impl<'a> Update<'a> {
                 true => loose(prev) || loose(next),
                 false => loose(prev) || loose(next) || self.leads(p, id),
             };
-            if on_line || !merge {
+            // A group without any row has no place.
+            let empty = b.kind == Kind::Row && prev == NONE && next == NONE;
+            if on_line || !merge && !empty {
                 match self.splice(p, prev, id, None) {
                     Ok(()) => return Ok(()),
                     Err(Stop::Page(why)) => return Err(why),
@@ -1326,10 +1369,11 @@ impl<'a> Update<'a> {
             return Ok(());
         }
         let class = st.map(|s| build::class_of(s));
+        let row = class == Some(Class::Part(Kind::Row));
         let boxed = !matches!(
             class,
             None | Some(Class::Inline | Class::Part(_) | Class::Caption)
-        );
+        ) || row && self.holds_rows(self.box_of(parent));
         let contents = st.is_some_and(|s| s.layout.display == Display::Contents);
         if !lone && boxed && !contents && !hidden {
             if let Some((p, prev)) = self.gap(node) {
@@ -1485,12 +1529,11 @@ impl<'a> Update<'a> {
             return self.node_of(id).is_some_and(|n| self.tops.contains(&n));
         }
         let p = self.b(b.parent);
-        let collapse = || self.st(id).text.border_collapse == BorderCollapse::Collapse;
         match b.kind {
             Kind::Inline | Kind::Text | Kind::Break | Kind::Column | Kind::ColumnGroup => false,
-            Kind::Cell => p.kind == Kind::Row && !collapse(),
-            Kind::Row => matches!(p.kind, Kind::RowGroup | Kind::Table) && !collapse(),
-            Kind::RowGroup => p.kind == Kind::Table && !collapse(),
+            Kind::Cell => p.kind == Kind::Row,
+            Kind::Row => matches!(p.kind, Kind::RowGroup | Kind::Table),
+            Kind::RowGroup => p.kind == Kind::Table,
             _ => match p.kind {
                 Kind::Flex | Kind::Grid => true,
                 Kind::Block | Kind::Cell | Kind::Inline => true,
@@ -1548,6 +1591,11 @@ impl<'a> Update<'a> {
         tag == Some(lean_dom::atoms::FIELDSET)
     }
 
+    /// Whether it is the box of an element for rows.
+    fn holds_rows(&self, p: u32) -> bool {
+        p != NONE && self.b(p).kind == Kind::RowGroup && self.b(p).node != 0
+    }
+
     fn holds_blocks(&self, p: u32) -> bool {
         p != NONE && p != 0 && {
             let b = self.b(p);
@@ -1584,8 +1632,15 @@ impl<'a> Update<'a> {
         let parent = self.parent(node)?;
         let p = self.box_of(parent);
         let items = self.holds_items(p);
-        if !self.holds_blocks(p) && !items || self.is_fieldset(p) {
+        let rows = self.holds_rows(p);
+        if !self.holds_blocks(p) && !items && !rows || self.is_fieldset(p) {
             return None;
+        }
+        if rows && self.doc.is_element(node) {
+            let class = self.map.get(node).map(|s| build::class_of(s));
+            if class != Some(Class::Part(Kind::Row)) {
+                return None;
+            }
         }
         if crate::build::turned_content(self.b(p), &self.r.styles) {
             return None;
@@ -1624,6 +1679,7 @@ impl<'a> Update<'a> {
                 }
                 let b = self.b(id);
                 let block = b.parent == p && b.kind != Kind::Inline;
+                let block = block && (!rows || b.kind == Kind::Row);
                 return (block && !b.has(ATOMIC)).then_some(id);
             }
             Some(NONE)
@@ -1768,9 +1824,24 @@ impl<'a> Update<'a> {
         self.kill(&gone, mark.abs);
         self.register(mark.boxes);
         self.forget(p);
+        self.note_lines(p);
         self.again = true;
         self.out = self.out.max(Updated::Relaid);
         Ok(())
+    }
+
+    /// Has the borders of the table resolved again if `p` is a part of one.
+    fn note_lines(&mut self, p: u32) {
+        let mut at = p;
+        while at != NONE && matches!(self.b(at).kind, Kind::Row | Kind::RowGroup) {
+            at = self.b(at).parent;
+        }
+        if at == NONE || self.b(at).kind != Kind::Table || self.lines.contains(&at) {
+            return;
+        }
+        if self.st(at).text.border_collapse == BorderCollapse::Collapse {
+            self.lines.push(at);
+        }
     }
 
     /// Builds the box of `node` as the only one in `p`. `None` if that did not
@@ -2860,7 +2931,7 @@ impl<'a> Update<'a> {
         );
         build::same_boxes(old, st)
             && (!sized || auto(old) == auto(st))
-            && !(part && st.text.border_collapse == BorderCollapse::Collapse)
+            && !(part && !same_lines(old, st))
             && !self.differs(node, id, old, st)
     }
 
@@ -2873,7 +2944,9 @@ impl<'a> Update<'a> {
         let marks = &self.r.tree.markers;
         let mark = marks.binary_search_by_key(&id, |m| m.id);
         let mark = mark.map_or(NONE, |i| marks[i].style);
-        b.has(NO_START | NO_END | COLLAPSED)
+        let piece = b.kind == Kind::Inline || b.node == 0;
+        b.has(COLLAPSED)
+            || piece && b.has(NO_START | NO_END)
             || build::decorates(st) != build::decorates(old)
             || matches!(b.kind, Kind::Text | Kind::Break)
             || item && (mark != NONE || self.map.marker(node).is_some())
@@ -3002,6 +3075,7 @@ impl<'a> Update<'a> {
         self.finish |= (flags ^ b.flags) & LAYER != 0
             || stacks(&old) != stacks(&st)
             || old.layout.z_index != st.layout.z_index
+            || old.layout.position != st.layout.position
             || x.mix_blend_mode != y.mix_blend_mode
             || x.filter != y.filter
             || x.backdrop_filter != y.backdrop_filter
@@ -3014,7 +3088,7 @@ impl<'a> Update<'a> {
             || x.outline_width != y.outline_width
             || x.outline_offset != y.outline_offset
             || crate::looks::spread(&old) != crate::looks::spread(&st)
-            || crate::looks::clip_margin(&old) != crate::looks::clip_margin(&st)
+            || crate::looks::shown(&old) != crate::looks::shown(&st)
             || crate::border_image::outset(&old) != crate::border_image::outset(&st);
         if damage > Damage::Invisible {
             self.out = self.out.max(Updated::Repainted);

@@ -9,7 +9,7 @@ use lean_paint::{
 };
 use lean_style::{
     BackgroundBox, ClipPath, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage,
-    Position, ShapeRadius, SkipInk, TextDecorationStyle, Visibility,
+    Position, SkipInk, TextDecorationStyle, Visibility,
 };
 
 use crate::apart::{Around, Parting, Stays};
@@ -19,7 +19,7 @@ use crate::engine::{deep, finite, Edges};
 use crate::finish::{is_item, page_transform, stacks, transform};
 use crate::hit::Probe;
 use crate::looks;
-use crate::paint_box::{clip_area, color, inner_radii, intersect, radii, Ends, WHOLE};
+use crate::paint_box::{clip_area, color, inner_radii, intersect, radii, rounded, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
 use crate::words::{gaps, is_wide, until_gap};
@@ -296,17 +296,27 @@ impl<'a> Painter<'a> {
     }
 
     fn containing_width(&self, id: u32) -> f32 {
-        let f = self.t.frame_of(id);
-        if f == NONE {
-            return self.r.viewport.width;
+        // Paddings in percent there go by the next box around, and so on.
+        let mut around = Vec::new();
+        let mut at = self.t.frame_of(id);
+        while at != NONE && around.len() < 32 {
+            around.push(at);
+            let p = self.st(at).padding();
+            if !(p.left.has_percent() || p.right.has_percent()) {
+                break;
+            }
+            at = self.t.frame_of(at);
         }
-        let b = self.t.b(f);
-        let v = &self.st(f).visual;
-        let p = self.st(f).padding();
-        let px = |l: &LengthPercentage| l.to_px().unwrap_or(0.0);
-        let bars = crate::finish::gutter(self.t, f, self.st(f));
-        let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
-        (b.w - edges - px(p.left) - px(p.right)).max(0.0)
+        let mut width = self.r.viewport.width;
+        for f in around.into_iter().rev() {
+            let st = self.st(f);
+            let (v, p) = (&st.visual, st.padding());
+            let px = |l: &LengthPercentage| finite(l.resolve(width)).max(0.0);
+            let bars = crate::finish::gutter(self.t, f, st);
+            let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
+            width = (self.t.b(f).w - edges - px(p.left) - px(p.right)).max(0.0);
+        }
+        width
     }
 
     fn rect(&self, id: u32, x: f32, y: f32) -> Rect {
@@ -343,36 +353,44 @@ impl<'a> Painter<'a> {
             (r.width - by[1] - by[3]).max(0.0),
             (r.height - by[0] - by[2]).max(0.0),
         );
-        let mut shape = (area, by);
-        if let Some(m) = looks::clip_margin(st) {
+        let (mut shape, mut corners) = ((area, by), radii(st, r));
+        if let Some(m) = looks::shown(st) {
             shape = self.wider_clip(id, r, m);
+            if m.is_open() {
+                corners = CornerRadii::ZERO;
+            }
         }
         let (area, by) = shape;
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
-        let round = inner_radii(radii(st, r), by);
+        let round = inner_radii(corners, by);
         if let Some(a) = &mut self.apart {
             a.enter(area, round.is_zero());
         }
         self.list.push_clip_rounded_rect(area, round);
     }
 
-    /// The area that a box with an `overflow-clip-margin` shows, and how far
-    /// that is inside of its border box `r` on each side.
+    /// The area that such a box shows, and how far that is inside of its
+    /// border box `r` on each side.
     #[cold]
-    fn wider_clip(&self, id: u32, r: Rect, m: lean_style::ClipMargin) -> (Rect, [f32; 4]) {
+    fn wider_clip(&self, id: u32, r: Rect, m: looks::Shown) -> (Rect, [f32; 4]) {
         let (area, _) = clip_area(r, CornerRadii::ZERO, &self.edges(id), m.from);
-        let area = area.inflate(m.margin);
-        let by = [area.y - r.y, r.right() - area.right(), r.bottom() - area.bottom(), area.x - r.x];
+        let area = wider(area, m.more);
+        let by = [
+            area.y - r.y,
+            r.right() - area.right(),
+            r.bottom() - area.bottom(),
+            area.x - r.x,
+        ];
         (area, by)
     }
 
     /// Whether what a clipping box with border box `r` shows of its content
     /// may be in view.
     fn shows_inside(&self, id: u32, r: Rect) -> bool {
-        let more = looks::clip_margin(self.st(id)).map_or(0.0, |m| m.margin);
-        intersect(r.inflate(more), self.visible).is_some()
+        let more = looks::shown(self.st(id)).map_or([0.0; 2], |m| m.more);
+        intersect(wider(r, more), self.visible).is_some()
     }
 
     /// Clips to the `clip-path`, if there is one.
@@ -418,49 +436,6 @@ impl<'a> Painter<'a> {
 
     fn enter_shape(&mut self, shape: &ClipPath, r: Rect) -> bool {
         let (area, round) = match shape {
-            ClipPath::Inset(by, corners) => {
-                let across = |i: usize| finite(by[i].resolve(r.width));
-                let down = |i: usize| finite(by[i].resolve(r.height));
-                let area = Rect::new(
-                    r.x + across(3),
-                    r.y + down(0),
-                    (r.width - across(1) - across(3)).max(0.0),
-                    (r.height - down(0) - down(2)).max(0.0),
-                );
-                (area, crate::paint_box::fitting(corners.each_ref(), r, area))
-            }
-            ClipPath::Circle(radius, at) => {
-                let (x, y) = (
-                    finite(at.x.resolve(r.width)),
-                    finite(at.y.resolve(r.height)),
-                );
-                let sides = [x.abs(), (r.width - x).abs(), y.abs(), (r.height - y).abs()];
-                let radius = match radius {
-                    ShapeRadius::ClosestSide => sides.into_iter().fold(f32::INFINITY, f32::min),
-                    ShapeRadius::FarthestSide => sides.into_iter().fold(0.0, f32::max),
-                    ShapeRadius::Length(l) => l.resolve(r.width.hypot(r.height) / 2f32.sqrt()),
-                };
-                oval(r, (x, y), (radius, radius))
-            }
-            ClipPath::Ellipse(radii, at) => {
-                let radius = |radius: &ShapeRadius, at: f32, size: f32| match radius {
-                    ShapeRadius::ClosestSide => at.abs().min((size - at).abs()),
-                    ShapeRadius::FarthestSide => at.abs().max((size - at).abs()),
-                    ShapeRadius::Length(l) => l.resolve(size),
-                };
-                let (x, y) = (
-                    finite(at.x.resolve(r.width)),
-                    finite(at.y.resolve(r.height)),
-                );
-                oval(
-                    r,
-                    (x, y),
-                    (
-                        radius(&radii[0], x, r.width),
-                        radius(&radii[1], y, r.height),
-                    ),
-                )
-            }
             ClipPath::Polygon(points, even_odd) => {
                 let place = |(x, y): &(LengthPercentage, LengthPercentage)| {
                     Point::new(
@@ -476,7 +451,10 @@ impl<'a> Painter<'a> {
                 let path = lean_paint::ClipPath::svg_path(data, origin, *even_odd);
                 return path.is_some_and(|p| self.enter_path(p));
             }
-            ClipPath::Other => return false,
+            _ => match rounded(shape, r) {
+                Some(v) => v,
+                None => return false,
+            },
         };
         match &mut self.probe {
             Some(p) => p.enter(area),
@@ -493,6 +471,41 @@ impl<'a> Painter<'a> {
             None => self.list.push_clip_path(path),
         }
         true
+    }
+
+    /// Clips to a plain area.
+    fn enter_area(&mut self, area: Rect) {
+        match &mut self.probe {
+            Some(p) => p.enter(area),
+            None => self.list.push_clip_rect(area),
+        }
+        if let Some(a) = &mut self.apart {
+            a.enter(area, true);
+        }
+    }
+
+    /// Where a float at a place shows if the content of the `line-clamp` around
+    /// it ends before it: above that, however far to the sides.
+    fn clamp_area(&self, id: u32, x: f32, y: f32) -> Option<Rect> {
+        if !self.t.clamps_floats || !self.t.b(id).has(FLOAT) {
+            return None;
+        }
+        let mut at = self.t.b(id).parent;
+        while at != NONE && !crate::clamp::holds_floats(self.st(at)) {
+            if self.t.b(at).has(FLOAT | ABS | CLIP | ATOMIC) {
+                return None;
+            }
+            at = self.t.b(at).parent;
+        }
+        if at == NONE {
+            return None;
+        }
+        const FAR: f32 = 65536.0;
+        let e = self.edges(at);
+        let top = y - self.t.offset_to(id, at).1;
+        let end = top + self.t.b(at).h - e.bottom();
+        (y + self.t.b(id).h > end || self.t.b(id).has(OVERFLOWS))
+            .then(|| Rect::new(x - FAR / 2.0, end - FAR, FAR, FAR))
     }
 
     fn unclip(&mut self) {
@@ -592,7 +605,10 @@ impl<'a> Painter<'a> {
         if !held
             && self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
-            && (b.first == NONE || b.has(CLIP) || !context || self.layers(id).is_empty())
+            && (b.first == NONE
+                || b.has(CLIP) && looks::shown(st).is_none()
+                || !context
+                || self.layers(id).is_empty())
         {
             self.back_to(around);
             return;
@@ -614,13 +630,10 @@ impl<'a> Painter<'a> {
                 Turn::None => area,
                 _ => turn.back_about(r).map_rect(&area),
             };
-            match &mut self.probe {
-                Some(p) => p.enter(area),
-                None => self.list.push_clip_rect(area),
-            }
-            if let Some(a) = &mut self.apart {
-                a.enter(area, true);
-            }
+            self.enter_area(area);
+            cut = true;
+        } else if let Some(area) = self.clamp_area(id, fixed.0, fixed.1) {
+            self.enter_area(area);
             cut = true;
         }
         let opacity = st.rare.opacity;
@@ -810,12 +823,112 @@ impl<'a> Painter<'a> {
 
     /// What moves a sticky box at (`x`, `y`); `None` if nothing does.
     fn stick(&self, id: u32, x: f32, y: f32) -> Option<Stick> {
+        let by = self.carried(id);
+        self.stick_in(id, x, y, by)
+    }
+
+    /// How far a sticky box is moved with others around it, inside of the box
+    /// that scrolls both.
+    fn carried(&self, id: u32) -> Point {
+        /// More of them inside of each other do not count.
+        const MOST: usize = 32;
+        let t = self.t;
+        let mut by = Point::new(0.0, 0.0);
+        let mut around = Vec::new();
+        let mut p = t.b(id).parent;
+        while p != NONE && !self.is_port(p) {
+            if self.st(p).layout.position == Position::Sticky && around.len() < MOST {
+                around.push(p);
+            }
+            p = t.b(p).parent;
+        }
+        if p == NONE {
+            return by;
+        }
+        for k in around.into_iter().rev() {
+            let (x, y) = t.offset_to(k, p);
+            let stick = self.stick_in(k, x + by.x, y + by.y, by);
+            let d = stick.map_or(Point::new(0.0, 0.0), |s| s.offset());
+            by = Point::new(by.x + d.x, by.y + d.y);
+        }
+        by
+    }
+
+    /// Whether boxes stick to the edges of this one.
+    fn is_port(&self, id: u32) -> bool {
+        self.t.b(id).has(CLIP) && crate::finish::scrolls(self.st(id))
+    }
+
+    /// How far sticking moves a box: its own, and that of everything around
+    /// it, on the screen.
+    pub fn stuck(&mut self, id: u32) -> Point {
+        let t = self.t;
+        let mut turns = Vec::new();
+        let (mut sticky, mut at, mut pinned) = (Vec::new(), id, NONE);
+        while at != NONE {
+            let st = self.st(at);
+            if t.b(at).kind != Kind::Inline && st.is_transformed() {
+                turns.push(at);
+            }
+            if st.layout.position == Position::Sticky {
+                sticky.push((at, turns.len()));
+            }
+            if self.pinned(at) {
+                pinned = at;
+                break;
+            }
+            at = t.b(at).parent;
+        }
+        // Outer ones first, as they carry the others.
+        let zero = Point::new(0.0, 0.0);
+        let mut moves: Vec<(u32, Point)> = Vec::new();
+        let mut carried = zero;
+        for (id, inside) in sticky.into_iter().rev() {
+            self.turned = u32::from(turns.len() > inside);
+            let (mut x, mut y) = t.offset_to(id, NONE);
+            if pinned != NONE {
+                (x, y) = (x + self.port.x, y + self.port.y);
+            }
+            let stick = self.stick(id, x + carried.x, y + carried.y);
+            let d = stick.map_or(zero, |s| s.offset());
+            carried = Point::new(carried.x + d.x, carried.y + d.y);
+            moves.push((id, d));
+        }
+        self.turned = 0;
+        // Transforms turn what happens inside of them.
+        let mut out = zero;
+        let mut at = id;
+        let none = moves.iter().all(|m| m.1 == zero);
+        turns.reverse();
+        while at != NONE && !none {
+            if turns.pop_if(|t| *t == at).is_some() {
+                let b = t.b(at);
+                let m = transform(self.st(at), Rect::new(0.0, 0.0, b.w, b.h));
+                out = Affine::new(m.a, m.b, m.c, m.d, 0.0, 0.0).apply(out);
+            }
+            if let Some((_, d)) = moves.pop_if(|m| m.0 == at) {
+                out = Point::new(out.x + d.x, out.y + d.y);
+            }
+            // Those further out turn it, too.
+            at = match moves.is_empty() && turns.is_empty() {
+                true => NONE,
+                false => t.b(at).parent,
+            };
+        }
+        match out.x.is_finite() && out.y.is_finite() {
+            true => out,
+            false => zero,
+        }
+    }
+
+    /// See [`stick`](Self::stick); `by` is part of the position already.
+    fn stick_in(&self, id: u32, x: f32, y: f32, by: Point) -> Option<Stick> {
         let t = self.t;
         let b = *t.b(id);
         // The nearest box that scrolls.
         let mut port = self.port;
         let mut p = t.frame_of(id);
-        while p != NONE && !(t.b(p).has(CLIP) && crate::finish::scrolls(self.st(p))) {
+        while p != NONE && !self.is_port(p) {
             if is_inner(self.st(p)) {
                 return None;
             }
@@ -824,13 +937,14 @@ impl<'a> Painter<'a> {
         if p != NONE {
             let (dx, dy) = t.offset_to(id, p);
             let s = self.scrolled(p);
-            let k = t.b(p);
-            let by = self.edges(p).border;
+            // Its padding stays free, as in other browsers.
+            let r = self.r.port(p);
+            let edge = self.edges(p).padding;
             port = Rect::new(
-                x - dx + s.x + by[3],
-                y - dy + s.y + by[0],
-                k.w - by[1] - by[3],
-                k.h - by[0] - by[2],
+                x - by.x - dx + s.x + r.x + edge[3],
+                y - by.y - dy + s.y + r.y + edge[0],
+                (r.width - edge[1] - edge[3]).max(0.0),
+                (r.height - edge[0] - edge[2]).max(0.0),
             );
         } else if self.turned > 0 {
             return None;
@@ -859,26 +973,31 @@ impl<'a> Painter<'a> {
             hold,
         };
         let (cx, cy) = (x - dx, y - dy);
+        let (mut w, mut h) = (k.w - all(1), k.h - all(2));
+        let (mut left, mut up) = (all(3), all(0));
+        if c == p {
+            // Of the box that scrolls it, all there is to scroll to counts.
+            if let Some(s) = self.r.scroller(p) {
+                let r = self.r.port(p);
+                w = w.max(r.x + s.w - e.padding[1]);
+                h = h.max(r.y + s.h - e.padding[2]);
+                (left, up) = (left + s.x, up + s.y);
+            }
+        }
         Some(Stick {
             axes: [
                 axis(
                     x,
                     b.w,
                     port.right() - port.x,
-                    (
-                        cx + all(3) + m(margin.left),
-                        cx + k.w - all(1) - m(margin.right),
-                    ),
+                    (cx + left + m(margin.left), cx + w - m(margin.right)),
                     [inset.left, inset.right],
                 ),
                 axis(
                     y,
                     b.h,
                     port.bottom() - port.y,
-                    (
-                        cy + all(0) + m(margin.top),
-                        cy + k.h - all(2) - m(margin.bottom),
-                    ),
+                    (cy + up + m(margin.top), cy + h - m(margin.bottom)),
                     [inset.top, inset.bottom],
                 ),
             ],
@@ -1212,8 +1331,16 @@ impl<'a> Painter<'a> {
                 _ => (x + k.x, y + k.y),
             };
             if k.has(FLOAT) {
-                if !self.hidden(at, self.rect(at, kx, ky)) {
-                    self.atomic(at, kx, ky);
+                if self.hidden(at, self.rect(at, kx, ky)) {
+                    continue;
+                }
+                let area = self.clamp_area(at, kx, ky);
+                if let Some(area) = area {
+                    self.enter_area(area);
+                }
+                self.atomic(at, kx, ky);
+                if area.is_some() {
+                    self.unclip();
                 }
             } else if k.has(FLOATS_IN) && !k.has(CLIP | ATOMIC) {
                 deep(|| self.floats(at, kx, ky));
@@ -1479,7 +1606,7 @@ impl<'a> Painter<'a> {
             for d in more.iter().rev().chain(&first) {
                 self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, right);
             }
-            self.after(info, f, end, y, ink);
+            self.after(info, f, (x, end), y, ink);
             if flips {
                 self.list.pop_transform();
             }
@@ -1491,7 +1618,9 @@ impl<'a> Painter<'a> {
             Under::Under | Under::UnderLeft | Under::UnderRight => Some(font.descent),
             // The font says where the upper edge is, however thick the line.
             Under::FromFont | Under::FromFontLeft | Under::FromFontRight if first.is_some() => {
-                let id = self.fonts.primary_font(self.texts.request(&font), font.size);
+                let id = self
+                    .fonts
+                    .primary_font(self.texts.request(&font), font.size);
                 id.map(|id| self.fonts.metrics(id, font.size).underline_offset)
             }
             _ => None,
@@ -1521,7 +1650,7 @@ impl<'a> Painter<'a> {
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
         let end = self.inked(info, text, f, (x, y), ink, stroke, first);
-        self.after(info, f, end, y, ink);
+        self.after(info, f, (x, end), y, ink);
         if flips {
             self.list.pop_transform();
         }
@@ -1529,6 +1658,7 @@ impl<'a> Painter<'a> {
 
     /// Draws text, and then its outline if it has one. Returns where it ends.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn inked(
         &mut self,
         info: u32,
@@ -1539,9 +1669,24 @@ impl<'a> Painter<'a> {
         stroke: Option<(f32, Color)>,
         d: Option<Decoration>,
     ) -> f32 {
-        let Some((width, color)) = stroke else {
-            return self.runs(info, text, f, x, y, ink, d);
-        };
+        match stroke {
+            None => self.runs(info, text, f, x, y, ink, d),
+            Some(stroke) => self.outlined(info, text, f, (x, y), ink, stroke, d),
+        }
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn outlined(
+        &mut self,
+        info: u32,
+        text: &str,
+        f: &Frag,
+        (x, y): (f32, f32),
+        ink: Color,
+        (width, color): (f32, Color),
+        d: Option<Decoration>,
+    ) -> f32 {
         // The line through the text is above both.
         let only = |through: bool| {
             let d = d?;
@@ -1561,7 +1706,7 @@ impl<'a> Painter<'a> {
         self.runs(info, text, f, x, y, ink, only(false));
         self.list.set_text_stroke(width);
         let end = self.runs(info, text, f, x, y, color, only(true));
-        self.after(info, f, end, y, color);
+        self.after(info, f, (x, end), y, color);
         self.list.set_text_stroke(0.0);
         end
     }
@@ -1620,16 +1765,19 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws what stands after some text at the end of its line.
-    fn after(&mut self, info: u32, f: &Frag, end: f32, y: f32, ink: Color) {
+    fn after(&mut self, info: u32, f: &Frag, (start, end): (f32, f32), y: f32, ink: Color) {
         if f.hyphen {
             let text = self.st(f.id).fine().hyphenate_character.clone();
             self.runs(info, text.as_deref().unwrap_or("-"), f, end, y, ink, None);
         }
-        if f.ellipsis {
+        if f.ellipsis != Dots::No {
             let own = self.t.dots.get(&f.id).cloned();
             let dots = own.as_deref().unwrap_or("\u{2026}");
             let dots = self.texts.shape(info, false, dots, self.fonts);
-            let mut x = end;
+            let mut x = match f.ellipsis {
+                Dots::Left => start - dots.iter().map(|r| r.advance).sum::<f32>(),
+                _ => end,
+            };
             for r in dots.iter() {
                 self.list.shaped_run(r, Point::new(x, y), ink, None);
                 x += r.advance;
@@ -1671,7 +1819,12 @@ impl<'a> Painter<'a> {
             return self.standing(info, text, f, Point::new(x, y), c, d);
         }
         if !f.rtl {
-            return self.line_of_words(info, text, f.h, Point::new(x, y), c, d);
+            let at = Point::new(x, y);
+            // Lines go through Chinese and such, whose letters reach far down.
+            return match d.is_some_and(|d| d.skip_ink) && !text.is_ascii() {
+                false => self.line_of_words::<false>(info, text, f.h, at, c, d),
+                true => self.line_of_words::<true>(info, text, f.h, at, c, d),
+            };
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = x;
@@ -1795,7 +1948,7 @@ impl<'a> Painter<'a> {
 
     /// Draws left-to-right text from the same pieces it was measured in (see
     /// `words.rs`), with `extra` room at every one of its [`gaps`].
-    fn line_of_words(
+    fn line_of_words<const SKIPS: bool>(
         &mut self,
         info: u32,
         text: &str,
@@ -1809,14 +1962,14 @@ impl<'a> Painter<'a> {
         // Start of the run that is being collected, and the end of the text.
         let (mut from, mut pen) = (0.0f32, 0.0f32);
         let mut font: Option<(lean_paint::FontId, f32)> = None;
-        // Lines go through Chinese and such, whose letters reach far down.
-        let skips = d.is_some_and(|d| d.skip_ink) && !text.is_ascii();
+        // Whether the line goes through what is collected.
         let mut solid = false;
-        let line = |solid: bool| {
-            d.map(|d| Decoration {
+        let line = |solid: bool| match SKIPS {
+            false => d,
+            true => d.map(|d| Decoration {
                 skip_ink: d.skip_ink && !solid,
                 ..d
-            })
+            }),
         };
         let bytes = text.as_bytes();
         let mut i = 0;
@@ -1859,33 +2012,53 @@ impl<'a> Painter<'a> {
                 }
             };
             for r in runs {
-                let part = || word.get(r.text_range.clone()).unwrap_or("");
-                let ends = skips && part().chars().any(is_wide) != solid;
+                let mut ends = false;
+                if SKIPS {
+                    let part = word.get(r.text_range.clone()).unwrap_or("");
+                    ends = part.chars().any(is_wide) != solid;
+                }
                 let new = (r.font_id, r.size_px);
                 if let Some((id, size)) = font.filter(|f| *f != new || ends) {
                     let origin = Point::new(at.x + from, at.y);
-                    self.list
-                        .text_run(id, size, c, origin, pen - from, glyphs.drain(..), line(solid));
+                    self.list.text_run(
+                        id,
+                        size,
+                        c,
+                        origin,
+                        pen - from,
+                        glyphs.drain(..),
+                        line(solid),
+                    );
                     from = pen;
                 }
                 solid ^= ends;
                 font = Some(new);
+                // Its own variables, which can stay in registers.
+                let (start, mut x) = (from, pen);
                 glyphs.extend(r.glyphs.iter().map(|g| {
-                    let x = pen - from + g.x_offset;
-                    pen += g.x_advance;
+                    let at = x - start + g.x_offset;
+                    x += g.x_advance;
                     PositionedGlyph {
-                        x,
+                        x: at,
                         y: g.y_offset,
                         id: g.id,
                     }
                 }));
+                pen = x;
             }
             pen += more;
         }
         if let Some((id, size)) = font {
             let origin = Point::new(at.x + from, at.y);
-            self.list
-                .text_run(id, size, c, origin, pen - from, glyphs.drain(..), line(solid));
+            self.list.text_run(
+                id,
+                size,
+                c,
+                origin,
+                pen - from,
+                glyphs.drain(..),
+                line(solid),
+            );
         }
         self.glyphs = glyphs;
         at.x + pen
@@ -2053,20 +2226,7 @@ fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
     (before, after)
 }
 
-/// A box around an ellipse in `r`, and the corners that make it one.
-fn oval(r: Rect, at: (f32, f32), radii: (f32, f32)) -> (Rect, CornerRadii) {
-    let radii = (finite(radii.0).max(0.0), finite(radii.1).max(0.0));
-    let area = Rect::new(
-        r.x + at.0 - radii.0,
-        r.y + at.1 - radii.1,
-        2.0 * radii.0,
-        2.0 * radii.1,
-    );
-    let round = CornerRadii {
-        top_left: radii,
-        top_right: radii,
-        bottom_right: radii,
-        bottom_left: radii,
-    };
-    (area, round)
+/// Moves the sides of a rectangle out.
+fn wider(r: Rect, [x, y]: [f32; 2]) -> Rect {
+    Rect::new(r.x - x, r.y - y, r.width + 2.0 * x, r.height + 2.0 * y)
 }

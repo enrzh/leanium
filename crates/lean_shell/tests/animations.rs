@@ -506,6 +506,19 @@ fn scripts_find_those_of_style_sheets() {
     });
 }
 
+/// An end that no clock can tell, of something that nobody sees.
+#[test]
+fn an_end_beyond_all_time() {
+    with(&format!("{LOG}<div style='height:9000px'></div><p id=a>a</p>"), |p| {
+        for times in ["{duration:1e13,iterations:1.2e9}", "{duration:1e15,iterations:1e6}", "{duration:1,delay:1e22}", "1e300"] {
+            p.eval(&format!("a.animate({{opacity:[0,1]}}, {times}); 0"));
+            p.run(40);
+        }
+        assert_eq!(p.eval("a.getAnimations().length"), "4");
+        p.rests();
+    });
+}
+
 /// New elements that move at once, each of them, do not make a page slow.
 #[test]
 fn many_elements_animated_by_script() {
@@ -529,6 +542,61 @@ fn many_elements_animated_by_script() {
         p.rests();
         println!("made in {made:?}, all in {:?}", t.elapsed());
         assert!(made < Duration::from_secs(5), "{made:?}");
+    });
+}
+
+/// What ends while a script looks at it is told with the next frame, and not
+/// when something else moves some day.
+#[test]
+fn an_end_that_script_has_seen_is_told() {
+    let html = format!(
+        "{LOG}<style>i{{display:block;height:20px;transition:opacity 60ms linear}} .on{{opacity:0}}</style><i id=a></i><script>
+        a.addEventListener('transitionend', () => note('end'));getComputedStyle(a).opacity;a.className='on'</script>"
+    );
+    with(&html, |p| {
+        // Without a frame between the look and the end of the test's own wait.
+        let seen = p.eval("(()=>{{const t=performance.now();while(performance.now()<t+120);}})();document.getAnimations().length+getComputedStyle(a).opacity");
+        assert_eq!(seen, "00");
+        p.run(80);
+        assert_eq!(p.eval("log.join()"), "end");
+        p.rests();
+    });
+}
+
+/// What begins between two frames begins with the next one, all of it at the
+/// same time, also where nobody sees it. Then the page rests again; hidden, it
+/// is not woken for what waits.
+#[test]
+fn what_waits_for_a_frame_starts_together() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{to{{opacity:0}}}} i{{display:block;width:20px;height:20px;background:red}} .on{{animation:go .15s linear}}
+        #b{{transition:opacity .15s linear}} #b.on{{animation:none;opacity:0}} #c{{margin-top:3000px}}</style><i id=a></i><i id=b></i><i id=c></i><script>
+        for (const t of ['animationend','transitionend']) document.addEventListener(t, e => note(e.target.id));
+        const wait=ms=>{{const t=performance.now();while(performance.now()<t+ms);}};
+        const go=()=>{{for(const e of [a,b,c]){{getComputedStyle(e).opacity;e.className='on';getComputedStyle(e).opacity;wait(8)}}}};
+        const all=()=>document.getAnimations();
+        const starts=()=>new Set(all().map(e=>Math.round(e.startTime*100))).size+' of '+all().length</script>"
+    );
+    with(&html, |p| {
+        for round in 0..2 {
+            assert_eq!(p.eval("go();all().map(e=>e.playState+Math.round(e.currentTime)).join()"), "running0,running0,running0");
+            p.run(30);
+            assert_eq!(p.eval("starts()"), "1 of 3", "{round}");
+            p.until("the end", |p| p.eval("log.length") == "3");
+            assert_eq!(p.eval("log.sort().join()"), "a,b,c");
+            p.rests();
+            p.eval("for(const e of [a,b,c])e.className='';log.length=0");
+            p.until("rest", |p| p.eval("all().length") == "0");
+            p.rests();
+            p.eval("log.length=0");
+        }
+        p.send(Command::Visible(false));
+        p.eval("go()");
+        p.rests();
+        assert_eq!(p.eval("log.length"), "0");
+        p.send(Command::Visible(true));
+        p.until("the end", |p| p.eval("log.length") == "3");
+        p.rests();
     });
 }
 

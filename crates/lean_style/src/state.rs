@@ -43,7 +43,12 @@ impl ElementState {
     /// `:user-invalid`: the same for one that is not valid.
     pub const USER_INVALID: Self = Self(1 << 11);
 
-    pub(crate) const COUNT: usize = 12;
+    /// `:fullscreen`: the element fills the screen, or is a shadow host with
+    /// such an element inside. Set by [`ElementStates::set_top_layer`], or by
+    /// [`ElementStates::set`] for a host and for elements below the topmost.
+    pub const FULLSCREEN: Self = Self(1 << 12);
+
+    pub(crate) const COUNT: usize = 13;
 
     /// Whether all states in `other` are set.
     pub fn contains(self, other: Self) -> bool {
@@ -198,17 +203,25 @@ impl ElementStates {
     }
 
     /// Sets the top layer: its elements in the order in which they lie on top
-    /// of each other, the topmost last, each with [`ElementState::MODAL`] or
-    /// [`ElementState::POPOVER_OPEN`]. The other elements lose these states.
+    /// of each other, the topmost last, each with [`ElementState::MODAL`],
+    /// [`ElementState::POPOVER_OPEN`] or [`ElementState::FULLSCREEN`], or
+    /// several of them. The other elements lose these states. The root element
+    /// can be in it to be `:fullscreen`; it stays where it is and has no
+    /// backdrop.
     ///
     /// Elements that only changed places are reported as well, so whenever
     /// the result is not empty, styles and layout have to be brought up to
     /// date; [`StyleMap::top_layer`](crate::StyleMap::top_layer) hands the
     /// order on to layout. Setting what is set already costs next to nothing.
     pub fn set_top_layer(&mut self, top: &[(NodeId, ElementState)]) -> Vec<StyleChange> {
-        let both = ElementState::MODAL | ElementState::POPOVER_OPEN;
+        let kinds = [
+            ElementState::MODAL,
+            ElementState::POPOVER_OPEN,
+            ElementState::FULLSCREEN,
+        ];
+        let any = kinds.into_iter().fold(ElementState::NONE, BitOr::bitor);
         let same = |(old, (new, state)): (&NodeId, &(NodeId, ElementState))| {
-            old == new && !self.get(*new).difference(*state).meets(both)
+            old == new && !self.get(*new).difference(*state).meets(any)
         };
         if self.top.len() == top.len() && self.top.iter().zip(top).all(same) {
             return Vec::new();
@@ -224,11 +237,10 @@ impl ElementStates {
             let all = top.iter().filter(|t| t.1.contains(state));
             all.map(|t| t.0).collect()
         };
-        let mut changes = self.assign(ElementState::MODAL, &with(ElementState::MODAL));
-        changes.extend(self.assign(
-            ElementState::POPOVER_OPEN,
-            &with(ElementState::POPOVER_OPEN),
-        ));
+        let mut changes = Vec::new();
+        for kind in kinds {
+            changes.extend(self.assign(kind, &with(kind)));
+        }
         for node in moved(&old, &self.top) {
             let changed = ElementState::NONE;
             changes.push(StyleChange::State { node, changed });

@@ -293,7 +293,9 @@ impl Scripted {
                 PlayState::Paused => js::AnimationPlayState::Paused,
                 PlayState::Finished => js::AnimationPlayState::Finished,
             },
-            start: a.start_time.map(|t| t - self.zero),
+            // One that waits for its first frame says that it starts now, as
+            // script has no word yet for those that are pending.
+            start: if a.pending { cx.now } else { a.start_time }.map(|t| t - self.zero),
             current: a.current_time,
             rate: a.rate,
             timing: timing(&a.timing),

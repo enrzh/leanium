@@ -11,7 +11,7 @@ use lean_js::{
 };
 use lean_layout::HitResult;
 use lean_paint::Rect;
-use lean_style::{Appearance, ComputedStyle, Cursor, Display, LengthPercentage, StyleMap, TextAlign, Url};
+use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, Url};
 
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
@@ -23,6 +23,7 @@ use crate::bars::{Bar, Bars};
 use crate::frames::{Goal, Order};
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,6 +34,10 @@ static ASKS: AtomicU64 = AtomicU64::new(1);
 /// Two clicks within this time and distance are a double click.
 const DOUBLE: Duration = Duration::from_millis(500);
 const NEAR: f32 = 5.0;
+
+/// With more of them, controls only show again whether they are valid when they
+/// are changed themselves.
+const MOST_JUDGED: usize = 500;
 
 /// The events that a movement of the pointer brings.
 const MOVES: [&str; 10] = [
@@ -156,6 +161,9 @@ pub(super) struct Input {
     pub(super) over_scroller: bool,
     /// Bytes of the edited text that an input method is still working on.
     pub(super) composing: Option<std::ops::Range<usize>>,
+    /// Controls that match `:user-valid` or `:user-invalid`, and maybe some
+    /// that are gone.
+    judged: HashSet<NodeId>,
     /// Scrollbars of elements, and in a frame that of the document.
     pub(super) bars: Bars<Option<NodeId>>,
     /// The button went down on one of them, so script hears nothing of it.
@@ -647,6 +655,7 @@ impl PageSession<'_> {
                 if is_on != was_on {
                     self.fire_plain(n, "input", true);
                     self.fire_plain(n, "change", true);
+                    self.judge(&[n]);
                 }
             }
             action if self.engine.doc(|d| connected(d, target)) => self.follow_click(action, target, mods, false, detail),
@@ -807,9 +816,62 @@ impl PageSession<'_> {
             }
             // Comes back as a message unless the page prevents it.
             self.call("submit()");
+            // Valid or not: the user has seen to them.
+            let all = self.engine.doc(|d| if d.is_element(form) { forms::controls(d, form) } else { Vec::new() });
+            self.judge(&all);
         } else {
             self.submit(form, by);
         }
+    }
+
+    /// The user has changed these controls or tried to submit them: from now
+    /// on they show whether they are valid.
+    fn judge(&mut self, controls: &[NodeId]) {
+        let mut changes = Vec::new();
+        for &n in controls.iter().filter(|_| self.bridge.is_some()) {
+            // Asks the page's engine, which can ask for states in turn.
+            let valid = match &self.engine {
+                Engine::Live(l) => l.js().is_valid(n),
+                _ => None,
+            };
+            if valid.is_some() {
+                self.input.judged.insert(n);
+            }
+            changes.extend(self.view.borrow_mut().states.set_user_validity(n, valid));
+        }
+        self.restated(changes);
+    }
+
+    /// The user is changing a control. The page can have told others of its form
+    /// what they have to be now.
+    fn judge_again(&mut self, control: NodeId) {
+        let shows = |s: &Self, n: NodeId| {
+            let state = s.view.borrow().states.get(n);
+            state.contains(ElementState::USER_VALID) || state.contains(ElementState::USER_INVALID)
+        };
+        let mut all = vec![control];
+        if self.input.judged.len() <= MOST_JUDGED {
+            let form = self.engine.doc(|d| forms::form_of(d, control).map(|f| forms::controls(d, f)));
+            all.extend(form.into_iter().flatten().filter(|n| *n != control));
+        }
+        all.retain(|n| shows(self, *n));
+        self.judge(&all);
+    }
+
+    /// These do not show it any more.
+    fn acquit(&mut self, controls: &[NodeId]) {
+        let changes = {
+            let v = &mut *self.view.borrow_mut();
+            let judged = &mut self.input.judged;
+            controls.iter().filter(|n| judged.remove(n)).filter_map(|n| v.states.set_user_validity(*n, None)).collect()
+        };
+        self.restated(changes);
+    }
+
+    /// It is not known which elements are gone.
+    pub(super) fn acquit_all(&mut self) {
+        let all: Vec<NodeId> = self.input.judged.iter().copied().collect();
+        self.acquit(&all);
     }
 
     pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
@@ -874,6 +936,7 @@ impl PageSession<'_> {
         }
         self.fire_plain(control, "input", true);
         self.fire_plain(control, "change", true);
+        self.judge(&[control]);
     }
 
     /// Notes the state of a control before it is changed for the first time.
@@ -891,6 +954,7 @@ impl PageSession<'_> {
     pub(super) fn reset_form(&mut self, form: NodeId) {
         let mut nodes = self.engine.doc(|d| forms::controls(d, form));
         self.services.borrow_mut().files.reset(&nodes);
+        self.acquit(&nodes);
         nodes.extend(nodes.clone().into_iter().flat_map(|n| self.engine.doc(|d| forms::options(d, n))));
         for (node, (value, checked, selected)) in self.defaults.clone() {
             if !nodes.contains(&node) {
@@ -948,6 +1012,7 @@ impl PageSession<'_> {
         }
         self.fire_plain(select, "input", true);
         self.fire_plain(select, "change", true);
+        self.judge(&[select]);
     }
 
     // ----- focus -----
@@ -1280,6 +1345,7 @@ impl PageSession<'_> {
         if e.reported != value {
             e.reported = value;
             self.fire_plain(node, "change", true);
+            self.judge(&[node]);
         }
     }
 
@@ -1375,6 +1441,7 @@ impl PageSession<'_> {
         self.tell_caret();
         self.fire(node, "input", fields());
         self.sync_edit();
+        self.judge_again(node);
     }
 
     /// Text from an input method, which replaces what it has sent before.
@@ -1578,7 +1645,7 @@ impl PageSession<'_> {
     /// SEAM: `lean_layout` knows this better.
     fn stops(&self) -> Option<(Vec<Stop>, Rect)> {
         let e = self.input.edit.as_ref()?;
-        let (rect, _) = self.rect_of(e.node)?;
+        let (rect, fixed) = self.rect_of(e.node)?;
         let v = self.view.borrow();
         let st = v.styles.as_ref()?.get(e.node)?.clone();
         let content = content_box(rect, &st);
@@ -1597,7 +1664,10 @@ impl PageSession<'_> {
             return Some((vec![line(start, middle)], content));
         }
         // The lines as painted: baseline, and the left end of every glyph.
-        let list = v.layout.as_ref()?.display_list(v.fonts.as_ref()?, rect);
+        let (at, size_now) = (if fixed { (0.0, 0.0) } else { v.scroll }, v.viewport());
+        // As the window shows it: what is around it may stick.
+        let view = lean_layout::View { viewport: Rect::new(at.0, at.1, size_now.width, size_now.height), clip: rect, fixed };
+        let list = v.layout.as_ref()?.display_view(v.fonts.as_ref()?, &view);
         let mut rows: Vec<(f32, Vec<f32>, f32)> = Vec::new();
         // The list may have more than the area it was made for, and outlines of
         // letters as well as the letters.
