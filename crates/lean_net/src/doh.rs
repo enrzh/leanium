@@ -183,7 +183,7 @@ fn query(host: &str, kind: u16) -> Option<Vec<u8>> {
 
 /// Reads the addresses out of an answer. Aliases (CNAME) were followed by the server; only their
 /// lifetime matters here.
-fn parse(m: &[u8], kind: u16) -> Answer {
+pub(crate) fn parse(m: &[u8], kind: u16) -> Answer {
     parse_records(m, kind).unwrap_or_else(|| Answer::Failed("malformed DNS answer".into()))
 }
 

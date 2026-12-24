@@ -301,6 +301,8 @@ mod mime;
 mod pipe;
 mod profile;
 mod proxy;
+#[cfg(test)]
+mod random;
 mod sniff;
 mod timing;
 mod upload;

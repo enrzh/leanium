@@ -86,7 +86,7 @@ pub(crate) mod diskcache;
 pub(crate) mod fsutil;
 pub(crate) mod hsts;
 pub(crate) mod seal;
-mod small;
+pub(crate) mod small;
 
 use std::fmt;
 use std::fs::{self, File};

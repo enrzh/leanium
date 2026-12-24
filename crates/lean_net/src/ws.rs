@@ -1111,7 +1111,7 @@ fn close_payload(code: u16, reason: &[u8]) -> Vec<u8> {
 
 /// What a frame header says.
 #[derive(Debug, PartialEq, Eq)]
-struct FrameHead {
+pub(crate) struct FrameHead {
     fin: bool,
     rsv1: bool,
     opcode: u8,
@@ -1121,7 +1121,7 @@ struct FrameHead {
 
 /// Parses a server frame header from the start of `b`. `Ok(None)`: more bytes are needed.
 /// `Err`: a protocol violation, with the text for the host.
-fn parse_frame_head(b: &[u8], deflate: bool) -> Result<Option<FrameHead>, &'static str> {
+pub(crate) fn parse_frame_head(b: &[u8], deflate: bool) -> Result<Option<FrameHead>, &'static str> {
     if b.len() < 2 {
         return Ok(None);
     }
