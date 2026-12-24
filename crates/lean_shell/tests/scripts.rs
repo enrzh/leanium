@@ -653,3 +653,41 @@ fn captured_pages_go_back() {
     );
     assert_eq!(text(&page, "out"), "b#b,a,c#c,b#b b");
 }
+
+/// Each of these goes on in a way of its own after it was ended.
+#[test]
+fn scripts_that_come_back() {
+    let html = r#"<!doctype html><p id=p>0</p>
+        <script>try { for (;;); } finally { for (;;); }</script>
+        <script>const again = () => { Promise.resolve().then(again); for (;;); }; again();</script>
+        <script>addEventListener('error', () => { for (;;); }); const o = { get x() { for (;;); } }; JSON.stringify(o);</script>
+        <script>customElements.define('x-y', class extends HTMLElement { connectedCallback() { try { for (;;); } catch { for (;;); } } }); document.body.append(document.createElement('x-y'));</script>
+        <script>p.textContent = 'after all'</script>"#;
+    let mut opts = options();
+    opts.scripts = ScriptOptions { budget: Duration::from_millis(4000), ..ScriptOptions::default() };
+    let t = Instant::now();
+    let (page, _) = load_with(html, vec![], &opts);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(report(&page).timed_out);
+}
+
+/// Others take the machine meanwhile.
+#[test]
+fn a_script_beside_busy_threads_has_its_time() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let html = r#"<!doctype html><p id=p>0</p>
+        <script>let x = 0; const end = performance.now() + 700; while (performance.now() < end) x++; p.textContent = 'done'</script>"#;
+    let mut opts = options();
+    // Half of it is for one script: less than that one runs on a clock.
+    opts.scripts = ScriptOptions { budget: Duration::from_millis(1000), ..ScriptOptions::default() };
+    let stop = AtomicBool::new(false);
+    let count = 6 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..count {
+            s.spawn(|| while !stop.load(Ordering::Relaxed) { std::hint::spin_loop() });
+        }
+        let (page, _) = load_with(html, vec![], &opts);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(text(&page, "p"), "done");
+    });
+}

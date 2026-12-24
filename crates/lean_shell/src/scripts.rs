@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{TrustedTypes,
     EventData, EventTarget, TrustedEvent,
-    script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
+    script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
@@ -286,83 +286,6 @@ fn allowed(page: &Url, target: &Url) -> bool {
         "http" | "https" | "data" => true,
         "file" => page.scheme() == "file",
         _ => false,
-    }
-}
-
-/// Stops scripts that do not return: a thread that interrupts the runtime when
-/// an armed deadline passes.
-pub(crate) struct Watchdog {
-    shared: Arc<(Mutex<WatchState>, Condvar)>,
-}
-
-#[derive(Default)]
-struct WatchState {
-    deadline: Option<Instant>,
-    fired: bool,
-    quit: bool,
-}
-
-impl Watchdog {
-    pub fn new(handle: InterruptHandle) -> Watchdog {
-        let shared = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
-        let theirs = shared.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
-            let (lock, wake) = &*theirs;
-            let Ok(mut state) = lock.lock() else { return };
-            while !state.quit {
-                let now = Instant::now();
-                let next = match state.deadline {
-                    Some(at) if at <= now => {
-                        // Under the lock, so it cannot hit a later task.
-                        state.fired = true;
-                        state.deadline = None;
-                        handle.interrupt();
-                        continue;
-                    }
-                    Some(at) => wake.wait_timeout(state, at - now).map(|r| r.0).map_err(drop),
-                    None => wake.wait(state).map_err(drop),
-                };
-                match next {
-                    Ok(s) => state = s,
-                    Err(()) => return,
-                }
-            }
-        }));
-        Watchdog { shared }
-    }
-
-    fn set(&self, f: impl FnOnce(&mut WatchState) -> bool) -> bool {
-        let Ok(mut state) = self.shared.0.lock() else {
-            return false;
-        };
-        let result = f(&mut state);
-        self.shared.1.notify_one();
-        result
-    }
-
-    pub fn arm(&self, deadline: Instant) {
-        self.set(|s| {
-            s.deadline = Some(deadline);
-            s.fired = false;
-            false
-        });
-    }
-
-    /// Returns whether the script was interrupted.
-    pub fn disarm(&self) -> bool {
-        self.set(|s| {
-            s.deadline = None;
-            s.fired
-        })
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.set(|s| {
-            s.quit = true;
-            false
-        });
     }
 }
 
@@ -820,17 +743,22 @@ impl Driver {
         // One script that hangs must leave time for the others.
         let limit = self.left.min(most).min(self.opts.scripts.budget / 2);
         let t = Instant::now();
-        self.js.watchdog().arm(t + limit);
+        if !self.js.watchdog().arm(limit) {
+            // One has not ended for so long that no other gets to run.
+            self.js.watchdog().disarm();
+            self.left = Duration::ZERO;
+            return;
+        }
         let result = js.on(f);
-        if self.js.watchdog().disarm() {
+        let done = self.js.watchdog().disarm();
+        if done.interrupted {
             self.js.clear_interrupt();
         }
         if let Some(Err(error)) = result {
             self.script_failed(&error);
         }
-        let spent = t.elapsed();
-        self.report.script_time += spent;
-        self.left = self.left.saturating_sub(spent);
+        self.report.script_time += t.elapsed();
+        self.left = self.left.saturating_sub(done.spent);
         let before = self.js.ran();
         let now = self.js.stir();
         if self.seen == before {
@@ -1721,9 +1649,11 @@ impl Driver {
     }
 
     fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed>> {
-        self.js.watchdog().arm(Instant::now() + Duration::from_millis(200));
+        self.js.watchdog().arm(Duration::from_millis(200));
         self.js.hide_unslotted();
-        self.js.watchdog().disarm();
+        if self.js.watchdog().disarm().interrupted {
+            self.js.clear_interrupt();
+        }
         self.drain_mutations();
         // V8 can only do it while the scripts are there.
         // They are written once the services are gone.

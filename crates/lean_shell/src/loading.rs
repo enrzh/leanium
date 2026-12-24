@@ -995,7 +995,7 @@ impl Driver {
     /// to that, so it is watched like a script.
     fn parse(&mut self, until: Option<Instant>) -> Stop {
         let services = self.services.clone();
-        self.js.watchdog().arm(Instant::now() + self.opts.scripts.budget / 2);
+        self.js.watchdog().arm(self.opts.scripts.budget / 2);
         let stop = self.js.run_parser(|doc| {
             let services = &mut *services.borrow_mut();
             match &mut services.feed {
@@ -1003,7 +1003,7 @@ impl Driver {
                 None => Stop::End,
             }
         });
-        if self.js.watchdog().disarm() {
+        if self.js.watchdog().disarm().interrupted {
             self.js.clear_interrupt();
         }
         self.collect();
