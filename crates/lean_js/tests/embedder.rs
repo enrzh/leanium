@@ -627,3 +627,41 @@ fn all_clocks_agree() {
     js.run_until_idle(BUDGET);
     assert_eq!(run(&mut js, "ok.join()"), "true,true");
 }
+
+#[test]
+fn freed_nodes_are_known_for_longer() {
+    let (mut js, _) = common::page("<body><div id=d></div>");
+    let freed = |js: &mut JsRuntime, at: u64| js.with_view(|v| (v.version, v.freed_since(at).map(|f| f.collect::<Vec<_>>())));
+    let fill = "d = document.getElementById('d'); d.innerHTML = '<i></i>'.repeat(6000)";
+    run(&mut js, fill);
+    let (at, first) = freed(&mut js, 0);
+    assert_eq!(first, None, "nothing was noted before the first question");
+    assert_eq!(freed(&mut js, at).1, Some(vec![]));
+    let old = js.with_view(|v| v.document.descendants(v.document.root()).filter(|&n| v.document.tag_name(n) == Some("i")).collect::<Vec<_>>());
+    run(&mut js, &fill.replace("i>", "b>"));
+    run(&mut js, &format!("{fill}; d.innerHTML = ''; {fill}"));
+    assert!(js.with_view(|v| v.changes_since(at).is_none()));
+    let (next, gone) = freed(&mut js, at);
+    let gone = gone.expect("known");
+    assert!(old.iter().all(|n| gone.contains(n)));
+    // What came after, without what was before.
+    run(&mut js, "d.firstChild.remove()");
+    js.collect_garbage();
+    let (last, one) = freed(&mut js, next);
+    assert_eq!(one.map(|f| f.len()), Some(1));
+    run(&mut js, "d.firstChild.remove()");
+    js.collect_garbage();
+    assert_eq!(freed(&mut js, last).1.map(|f| f.len()), Some(1));
+    assert_eq!(freed(&mut js, at).1, None, "read, and so forgotten");
+    // Too many, and then it goes on.
+    for _ in 0..18 {
+        run(&mut js, fill);
+    }
+    let (at, all) = freed(&mut js, next);
+    assert_eq!(all, None);
+    run(&mut js, "d.innerHTML = ''");
+    assert_eq!(freed(&mut js, at).1.map(|f| f.len()), Some(6000));
+    js.replace_document(lean_dom::parse_html(b"<p>", None), "about:blank")
+        .unwrap();
+    assert_eq!(freed(&mut js, at).1, None);
+}

@@ -81,6 +81,14 @@
     const EMAIL = /^[\w.!#$%&'*+/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i;
     const noEmptiness = /^(?:hidden|range|color|submit|image|reset|button)$/;
     const isDisabled = (e) => matches.call(e, ':disabled');
+    // `fixed`: the user cannot change it; `anywhere`: also in frames of others.
+    const showPicker = (e, fixed, anywhere) => {
+      if (fixed || isDisabled(e)) throw new DOMException('the control cannot be changed', 'InvalidStateError');
+      if (!anywhere && !rare(8).activation(1)) throw new DOMException('the frame is of another origin than the page', 'SecurityError');
+      if (rare(8).activation(0) < 2) throw new DOMException('the user has done nothing', 'NotAllowedError');
+      if (e.localName === 'select' && e.getClientRects().length === 0) throw new DOMException('the control is not shown', 'NotSupportedError');
+      rare(8).activation(2, e);
+    };
     // Whether a control takes part.
     const isCandidate = (e) => {
       const { localName } = e;
@@ -166,7 +174,7 @@
       valueMissing: 'Please fill out this field.', typeMismatch: 'Please enter a valid address.', patternMismatch: 'Please match the requested format.',
       rangeUnderflow: 'The value is too low.', rangeOverflow: 'The value is too high.', stepMismatch: 'Please enter a valid value.',
     };
-    return { complaints, isCandidate, isRight, examine, problemsOf, messages };
+    return { complaints, isCandidate, isRight, examine, problemsOf, messages, showPicker };
   })();
   internals.isValid = (e) => {
     if (internalsOf.has(e)) {
@@ -304,6 +312,13 @@
     // The host does not say when it has the picture. Script that waits for one
     // goes on as if it had arrived.
     later(() => { if (image.getAttribute('src')) dispatch(image, new Event('load'), true); });
+  };
+
+  // Handlers that an element has on behalf of the window, with its accessors.
+  const forWindow = (p) => {
+    for (const type of windowEvents) {
+      if (!('on' + type in p)) defineProperty(p, 'on' + type, Object.getOwnPropertyDescriptor(window, 'on' + type));
+    }
   };
 
   const members = {
@@ -615,7 +630,11 @@
         get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },
         stepUp(n = 1) { this.value = Number(this.value) + n * (Number(this.step) || 1); },
         stepDown(n = 1) { this.stepUp(-n); },
-        showPicker() {},
+        showPicker() {
+          const { type } = this;
+          const fixed = this.readOnly && !/^(?:button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(type);
+          validation().showPicker(this, fixed, type === 'file' || type === 'color');
+        },
       });
     },
     HTMLButtonElement(p) {
@@ -659,6 +678,7 @@
       define(p, validity);
       define(p, {
         get type() { return this.multiple ? 'select-multiple' : 'select-one'; },
+        showPicker() { validation().showPicker(this, false, false); },
         get options() {
           const all = optionsOf(this);
           const select = this;
@@ -819,9 +839,9 @@
     HTMLPreElement(p) { signed(p, 'width'); },
     HTMLBRElement(p) { string(p, 'clear'); },
     HTMLHtmlElement(p) { string(p, 'version'); },
-    HTMLBodyElement(p) { emptied(p, 'text link vLink aLink bgColor'); string(p, 'background'); },
+    HTMLBodyElement(p) { emptied(p, 'text link vLink aLink bgColor'); string(p, 'background'); forWindow(p); },
     HTMLFontElement(p) { emptied(p, 'color'); string(p, 'face size'); },
-    HTMLFrameSetElement(p) { string(p, 'cols rows'); },
+    HTMLFrameSetElement(p) { string(p, 'cols rows'); forWindow(p); },
     HTMLFrameElement(p) {
       string(p, 'name scrolling frameBorder');
       links(p, 'src longDesc');

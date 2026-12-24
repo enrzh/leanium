@@ -7,7 +7,10 @@ use lean_dom::{atoms, Document, NodeId};
 
 use crate::fastmap::{FastMap, FastSet};
 use crate::ffi;
-use crate::host::{ContentCheck, ContentKind};
+use crate::bindings::{Args, Ret, Scope};
+use crate::events::{call_prelude, Answer, Arg, Call};
+use crate::host::{ContentCheck, ContentKind, TrustedTypes};
+use crate::strings::to_text;
 use crate::mutation::MutationRecord;
 use crate::state::{Shared, State};
 
@@ -26,6 +29,9 @@ pub(crate) struct Policy {
     /// `<style>` elements with rules from the CSS object model, which no
     /// policy restricts.
     trusted: FastSet<NodeId>,
+    /// The text of scripts as a trusted type has given it. Only with
+    /// `require-trusted-types-for`.
+    texts: FastMap<NodeId, Box<str>>,
 }
 
 impl Policy {
@@ -37,6 +43,7 @@ impl Policy {
             self.written.remove(&node);
             self.scripted.remove(&node);
             self.trusted.remove(&node);
+            self.texts.remove(&node);
         }
     }
 }
@@ -73,6 +80,8 @@ pub(crate) fn start(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Con
     let shared = ffi::shared(scope);
     let on = shared.host.borrow_mut().has_content_policy();
     shared.policed.set(on);
+    let types = if on { shared.host.borrow_mut().trusted_types() } else { TrustedTypes::Free };
+    shared.trusted.set(types);
     let state = &mut *shared.state.borrow_mut();
     state.policy = Policy {
         on,
@@ -113,6 +122,91 @@ pub(crate) fn meta_changed(scope: &mut v8::PinScope) {
     if !shared.policed.get() {
         let context = scope.get_current_context();
         start(scope, context);
+    } else {
+        let types = shared.host.borrow_mut().trusted_types();
+        shared.trusted.set(types);
+    }
+    tell_types(scope);
+}
+
+/// Has the prelude check what becomes script, if the document asks for it.
+pub(crate) fn tell_types(scope: &mut v8::PinScope) {
+    let level = ffi::shared(scope).trusted.get();
+    if level != TrustedTypes::Free {
+        call_prelude(scope, Call::TrustedTypes, &[Arg::Number(f64::from(level as u8))]);
+    }
+}
+
+/// What the default policy makes of source text without a trusted type; `None`
+/// if it must not run. Called with nothing borrowed.
+fn trusted_code(scope: &mut v8::PinScope, text: &str, sink: &str) -> Option<String> {
+    match call_prelude(scope, Call::TrustedCode, &[Arg::Text(text), Arg::Text(sink)]) {
+        Answer::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The source text of a `javascript:` URL that may run, or `None`.
+pub(crate) fn admit_url_source(scope: &mut v8::PinScope, source: String) -> Option<String> {
+    if ffi::shared(scope).trusted.get() == TrustedTypes::Free {
+        return Some(source);
+    }
+    trusted_code(scope, &source, "Location href")
+}
+
+/// Looks at an inline script that script has put into the document. `Err` if
+/// it must not run, else the text to run instead of its own, if any.
+pub(crate) fn admit_text(scope: &mut v8::PinScope, node: NodeId) -> Result<Option<String>, ()> {
+    let shared = ffi::shared(scope);
+    if shared.trusted.get() == TrustedTypes::Free {
+        return Ok(None);
+    }
+    let text = {
+        let state = &*shared.state.borrow();
+        let runs = state.doc.is_alive(node)
+            && state.doc.tag(node) == Some(atoms::SCRIPT)
+            && state.doc.is_html_element(node)
+            && state.doc.attr(node, atoms::SRC).is_none()
+            && !state.started_scripts.contains(&node)
+            && !state.policy.written.contains(&node)
+            && crate::scripts::is_script(&state.doc, node);
+        if !runs {
+            return Ok(None);
+        }
+        state.doc.text_content(node)
+    };
+    let known = shared.state.borrow().policy.texts.get(&node).is_some_and(|t| **t == *text);
+    if known || text.is_empty() {
+        return Ok(None);
+    }
+    match trusted_code(scope, &text, "HTMLScriptElement text") {
+        Some(new) => Ok((new != text).then_some(new)),
+        None => Err(()),
+    }
+}
+
+/// `allowsTypes(name, again)`: whether a policy for trusted types may be made.
+pub(crate) fn allows_types(scope: Scope, args: Args, mut rv: Ret) {
+    let name = to_text(scope, args.get(0)).unwrap_or_default();
+    let again = args.get(1).is_true();
+    let shared = ffi::shared(scope);
+    let allowed = !shared.policed.get() || shared.host.borrow_mut().allows_trusted_policy(&name, again);
+    rv.set_bool(allowed);
+}
+
+/// `typesViolated(sink, text)`: a text was no trusted type.
+pub(crate) fn types_violated(scope: Scope, args: Args, _rv: Ret) {
+    let sink = to_text(scope, args.get(0)).unwrap_or_default();
+    let text = to_text(scope, args.get(1)).unwrap_or_default();
+    ffi::shared(scope).host.borrow_mut().trusted_types_violated(&sink, &text);
+}
+
+/// `trustScript(element, text)`: the text of a script came from a trusted type.
+pub(crate) fn trust_script(scope: Scope, args: Args, _rv: Ret) {
+    let node = crate::bindings::node_arg(scope, args.get(0));
+    if let (Some(node), Some(text)) = (node, to_text(scope, args.get(1))) {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        state.policy.texts.insert(node, text.into());
     }
 }
 
@@ -179,6 +273,14 @@ pub(crate) fn may_generate<'s>(
                 return false;
             }
             let text = s.to_rust_string_lossy(scope);
+            if modified_source.is_none() && ffi::shared(scope).trusted.get() != TrustedTypes::Free {
+                let head: String = text.chars().take(40).collect();
+                let sink = if head.starts_with('(') && head.contains("anonymous(") { "Function" } else { "eval" };
+                // What the default policy gives has to be the same text.
+                if trusted_code(scope, &text, sink).as_ref() != Some(&text) {
+                    return false;
+                }
+            }
             crate::limits::may_compile(scope, text.len())
                 && allows(ffi::shared(scope), ContentKind::Eval, &text)
         })
@@ -415,6 +517,17 @@ pub(crate) fn parse_markup(
     let made = state.doc.node_count().saturating_sub(before);
     state.created = state.created.saturating_add(made.saturating_sub(counted));
     strip_styles(shared, state, &nodes);
+    if scripts && shared.trusted.get() != TrustedTypes::Free {
+        // The markup was a trusted type, or has been let through.
+        let mut all = Vec::new();
+        for &n in &nodes {
+            crate::node::subtree(&state.doc, n, &mut all);
+        }
+        for n in all.into_iter().filter(|&n| state.doc.tag(n) == Some(atoms::SCRIPT)) {
+            let text = state.doc.text_content(n);
+            state.policy.texts.insert(n, text.into());
+        }
+    }
     nodes
 }
 

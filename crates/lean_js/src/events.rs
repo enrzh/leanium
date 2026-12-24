@@ -740,6 +740,9 @@ pub(crate) enum Call {
     AnimationEvent = 18,
     Fullscreen = 19,
     Valid = 20,
+    TrustedTypes = 21,
+    TrustedCode = 22,
+    PolicyViolation = 23,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1163,6 +1166,29 @@ impl JsRuntime {
         }
     }
 
+    /// Fires `securitypolicyviolation`, at an element that is still in the
+    /// document or at the document. For a task of its own: not from within a
+    /// method of [`JsHost`](crate::JsHost).
+    pub fn policy_violated(&mut self, element: Option<NodeId>, violation: &crate::PolicyViolation) {
+        let v = violation;
+        let element = element.filter(|&n| self.is_connected(n));
+        let args = [
+            Arg::node(element),
+            Arg::Text(if v.enforced { "enforce" } else { "report" }),
+            Arg::Number(v.status.into()),
+            Arg::Number(v.line.into()),
+            Arg::Number(v.column.into()),
+            Arg::Text(&v.document),
+            Arg::Text(&v.referrer),
+            Arg::Text(&v.blocked),
+            Arg::Text(&v.directive),
+            Arg::Text(&v.policy),
+            Arg::Text(&v.source),
+            Arg::Text(&v.sample),
+        ];
+        self.call_host(Call::PolicyViolation, &args);
+    }
+
     fn with_pointer<R>(&self, id: i32, f: impl FnOnce(&mut Pointer) -> R) -> R {
         f(self.shared().pointers.borrow_mut().0.entry(id).or_default())
     }
@@ -1530,12 +1556,31 @@ fn focused(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// `activation(0)`: what the user has done: nothing (0), something (1), or
-/// something just now (2).
-fn activation(scope: Scope, _args: Args, mut rv: Ret) {
+/// something just now (2). `(1)`: whether the page around all frames is of this
+/// origin. `(2, control)`: uses up what the user has done and has the host show
+/// the picker of the control; `false` if there was nothing.
+fn activation(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let now = shared.now();
     let (ever, just) = shared.state.borrow().live.activation(now);
-    rv.set_int32(i32::from(ever) + i32::from(just));
+    match args.get(0).uint32_value(scope) {
+        Some(1) => {
+            let remote = |f: &Rc<crate::frames::Frames>| f.remotes.above().is_some();
+            let below = shared.place.frames.get().is_some_and(remote);
+            let same = shared.place.main().is_none_or(|main| main.same_origin(&shared));
+            rv.set_bool(same && !below);
+        }
+        Some(2) => {
+            let node = node_arg(scope, args.get(1));
+            if let Some(node) = node.filter(|_| just) {
+                crate::frames::use_activation(&shared);
+                let state = &mut *shared.state.borrow_mut();
+                shared.host.borrow_mut().show_picker(&state.view(), node);
+            }
+            rv.set_bool(node.is_some() && just);
+        }
+        _ => rv.set_int32(i32::from(ever) + i32::from(just)),
+    }
 }
 
 /// `fullscreen(0)`: the element that fills the screen; `(1)`: whether one may;
