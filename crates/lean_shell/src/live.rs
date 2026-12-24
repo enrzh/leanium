@@ -211,6 +211,11 @@ impl Live {
             // What script of others has done here may have led to more.
             self.stirred = true;
         }
+        if self.d.security.has_violations() {
+            // Of a picture, say, which is not sent for here.
+            self.d.collect();
+            self.stirred = true;
+        }
         if self.d.guest {
             return self.turn_guest(slice, now);
         }
@@ -320,7 +325,7 @@ impl Live {
             None => !self.loaded && !self.d.pending_before_load(),
         };
         let posted = self.d.services.borrow().frames.has_post();
-        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() {
+        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() || self.d.security.has_violations() {
             Some(self.rest.unwrap_or(now))
         } else {
             self.timer

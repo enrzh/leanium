@@ -452,6 +452,8 @@ enum Answer {
     Stored(News),
     /// What brings a message from another frame to its listeners.
     Letter(Letter),
+    /// A policy of the document has refused something, or would have.
+    Violation(Box<lean_js::PolicyViolation>),
 }
 
 /// What the driver waits for, for the report.
@@ -953,6 +955,8 @@ impl Driver {
         self.send_requests();
         self.obey_sockets();
         self.send_for_drawn();
+        let violations = self.security.take_violations(self.services.borrow().referrer.as_deref());
+        self.answers.extend(violations.into_iter().map(|v| Answer::Violation(Box::new(v))));
         self.drain_mutations();
     }
 
@@ -997,6 +1001,7 @@ impl Driver {
                         args.extend(news.change.map(JsValue::String));
                         js.bootstrap("web_storage", &args)?;
                     }
+                    Answer::Violation(what) => js.policy_violated(None, &what),
                     Answer::Letter(_) => {}
                 }
                 Ok(())

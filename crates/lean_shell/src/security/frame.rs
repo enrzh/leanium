@@ -117,21 +117,32 @@ impl Embedding {
         self.framing.sandbox.iter().any(|p| p.sandboxes(allowance))
     }
 
+    /// Whether a document of `origin` may as well be the page that the frame is in.
+    pub(super) fn is_led_by(&self, origin: &Origin) -> bool {
+        self.by.origin == *origin
+    }
+
+    /// The same, but the page does not hear of what its policies refuse.
+    pub(super) fn silent(&self) -> Embedding {
+        Embedding { by: self.by.silent(), ..self.clone() }
+    }
+
     /// Notes why the frame stays empty.
     pub fn warn(&self, url: &str, why: &str) {
         self.by.warn(format!("a frame with {}: {why}", short(url)));
     }
 
     /// Whether the frame may show what is at `url`; it is changed if the page
-    /// has its requests upgraded. Asked again after each redirect.
-    pub(super) fn admit(&self, url: &mut Url, redirected: bool) -> Result<(), String> {
+    /// has its requests upgraded. Asked again after each redirect, with the URL
+    /// that it came `from` at first.
+    pub(super) fn admit(&self, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
         let asked = url.clone();
-        self.judge(url, redirected).inspect_err(|why| {
+        self.judge(url, from).inspect_err(|why| {
             self.by.warn(format!("a frame with {}: {why}", short(asked.as_str())));
         })
     }
 
-    fn judge(&self, url: &mut Url, redirected: bool) -> Result<(), String> {
+    fn judge(&self, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
         if url.scheme() == "http" && !is_trustworthy(url) {
             if self.by.upgrades_requests() {
                 url.set_scheme("https").map_err(|()| "mixed content".to_owned())?;
@@ -150,7 +161,7 @@ impl Embedding {
         if url.scheme() != "data" && self.framing.around.iter().filter(|a| bare(&a.url) == own).count() > 1 {
             return Err("the document contains itself".into());
         }
-        let subject = CspSubject { redirected, ..CspSubject::default() };
+        let subject = CspSubject { redirected_from: from, ..CspSubject::default() };
         self.by.check_url(CspUse::Frame, url, subject)
     }
 
@@ -383,7 +394,7 @@ mod tests {
         let inside = |at: &str, csp: &str, to: &str| {
             let mut to = url(to);
             let e = Embedding::new(&page(at, csp), None);
-            e.admit(&mut to, false).map(|()| to.to_string()).unwrap_or_default()
+            e.admit(&mut to, None).map(|()| to.to_string()).unwrap_or_default()
         };
         assert_eq!(inside("https://a.test/", "", "https://b.test/"), "https://b.test/");
         assert_eq!(inside("https://a.test/", "", "http://b.test/"), "");

@@ -2138,3 +2138,123 @@ fn data_frames_have_the_policies_of_the_page() {
         });
     }
 }
+
+/// Writes down `securitypolicyviolation`.
+const VIOLATIONS: &str = "<script nonce=n>const heard = []; document.addEventListener('securitypolicyviolation', (e) =>
+    heard.push([e.effectiveDirective, e.blockedURI, e.disposition, e.sample].join(' ').trim()));
+    const add = (tag, attrs, text = '') => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(text); document.body.append(e); return e };</script>";
+
+#[test]
+fn pages_hear_of_violations() {
+    let policy = "content-security-policy: script-src 'nonce-n' 'report-sample'; style-src 'none'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; font-src 'none'";
+    let body = format!("{VIOLATIONS}<body><p id=p onclick=\"early()\">p</p><style>p {{ color: red }}</style><form id=f action=http://me:pw@b.test/pay#x><button id=b>b</button></form>");
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("") => html(policy, &body),
+        Some("go") => (302, "location: http://c.test/secret?token=1".into(), String::new()),
+        _ => open_to_all("text/plain", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let heard = |p: &mut Page, js: &str| {
+            p.eval(&format!("{js}; 0"));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            p.eval("heard.splice(0).sort().join('; ')")
+        };
+        assert_eq!(heard(p, "0"), "script-src-attr inline enforce early(); style-src-elem inline enforce");
+        assert_eq!(heard(p, "add('script', {}, 'x'.repeat(50))"), format!("script-src-elem inline enforce {}", "x".repeat(40)));
+        assert_eq!(heard(p, "add('script', { src: 'http://b.test/s.js#frag' })"), "script-src-elem http://b.test/s.js enforce");
+        assert_eq!(heard(p, "p.setAttribute('style', 'color: red')"), "style-src-attr inline enforce");
+        assert_eq!(heard(p, "add('img', { src: 'data:image/png,secret' })"), "img-src data enforce");
+        assert_eq!(heard(p, "add('iframe', { src: 'http://b.test/f' })"), "frame-src http://b.test/f enforce");
+        assert_eq!(heard(p, "try { new Worker('/w.js').onerror = () => 0 } catch {}"), "worker-src http://a.test/w.js enforce");
+        assert_eq!(heard(p, "fetch('http://b.test/x').catch(() => 0)"), "connect-src http://b.test/x enforce");
+        // The address that it was led to is not told, and neither that there is one.
+        assert_eq!(heard(p, "fetch('/go').catch(() => 0)"), "connect-src http://a.test/go enforce");
+        assert_eq!(heard(p, "add('img', { src: '/go' })"), "img-src http://a.test/go enforce");
+        assert_eq!(heard(p, "try { (0, window.eval)('1 + 1') } catch {}"), "script-src eval enforce 1 + 1");
+        assert_eq!(heard(p, "document.head.append(Object.assign(document.createElement('base'), { href: 'http://b.test/' }))"), "base-uri inline enforce");
+        p.click("b");
+        assert_eq!(heard(p, "0"), "form-action http://b.test/pay? enforce");
+        assert_eq!(p.eval("new Promise((r) => { document.onsecuritypolicyviolation = 0; document.addEventListener('securitypolicyviolation', (e) => window.last = [e.documentURI, e.statusCode, e.bubbles, e.target === document, e.originalPolicy.startsWith('script-src'), e.sourceFile, e.lineNumber].join()); r() }); 0"), "0");
+        heard(p, "add('img', { src: 'http://b.test/last' })");
+        assert_eq!(p.eval("last"), "http://a.test/,200,true,true,true,,0");
+    });
+}
+
+/// Each policy is told on its own, and a page that causes more of them while it
+/// hears of one does not stop the browser.
+#[test]
+fn violations_of_several_policies() {
+    let policies = "content-security-policy: img-src 'none', img-src b.test\ncontent-security-policy-report-only: img-src 'none'; connect-src 'none'";
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("") => html(policies, &format!("{VIOLATIONS}<body>")),
+        _ => open_to_all("text/plain", "ok"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.eval("add('img', { src: '/i' }); fetch('/x').then(() => heard.push('fetched')); 0");
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(
+            p.eval("heard.sort().join('; ')"),
+            "connect-src http://a.test/x report; fetched; img-src http://a.test/i enforce; img-src http://a.test/i enforce; img-src http://a.test/i report"
+        );
+        p.eval("let n = 0; document.addEventListener('securitypolicyviolation', () => add('img', { src: '/i' + n++ })); add('img', { src: '/first' }); 0");
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            p.s.run(Instant::now());
+        }
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+}
+
+/// The policies of a frame are its own business.
+#[test]
+fn violations_stay_in_their_document() {
+    let inner = "<img src=http://c.test/i.png>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", &format!("{VIOLATIONS}<body><iframe id=f src=http://b.test/></iframe>")),
+        "http://b.test/" => html("content-security-policy: img-src 'none'", inner),
+        _ => open_to_all("text/plain", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("heard.length"), "0");
+    });
+}
+
+/// The page around a frame hears of what its own policies refuse, but not where
+/// a frame of others wanted to go.
+#[test]
+fn where_others_lead_a_frame_is_not_told() {
+    let around = |sandbox: &str| format!("{VIOLATIONS}<body><iframe id=f {sandbox} src=http://b.test/f></iframe>");
+    let itself = around("");
+    let boxed = around("sandbox=allow-scripts").replace("http://b.test/f", "/leads");
+    let own = around("").replace("http://b.test/f", "/leads");
+    let w = world(move |r| {
+        let policy = "content-security-policy: script-src 'nonce-n' 'unsafe-inline'; frame-src 'self' http://b.test/f";
+        let leads = "<script>location = 'http://c.test/secret?token'</script>";
+        match r.url.as_str() {
+            "http://a.test/foreign" => html(policy, &itself),
+            "http://a.test/boxed" => html(policy, &boxed),
+            "http://a.test/own" => html(policy, &own),
+            "http://b.test/f" | "http://a.test/leads" => html("", leads),
+            _ => html("", "secret"),
+        }
+    });
+    for (page, want) in [("foreign", ""), ("boxed", ""), ("own", "frame-src http://c.test/secret?token enforce")] {
+        visit(&w.client, &Navigation::to(&format!("http://a.test/{page}")), |p| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            assert_eq!(p.eval("heard.join()"), want, "{page}");
+        });
+    }
+}

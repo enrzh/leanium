@@ -1,5 +1,7 @@
 //! Content Security Policy Level 3: parsing and matching.
 
+use std::sync::Arc;
+
 use lean_net::parse_content_type;
 use lean_style::Url;
 
@@ -34,8 +36,13 @@ pub enum CspUse {
 }
 
 impl CspUse {
+    /// The one that violations name, whichever has decided.
+    pub(super) fn directive(self) -> &'static str {
+        self.directives()[0]
+    }
+
     /// The directives that govern it; the first one present decides.
-    fn directives(self) -> &'static [&'static str] {
+    pub(super) fn directives(self) -> &'static [&'static str] {
         match self {
             CspUse::Script | CspUse::JavascriptUrl => &["script-src-elem", "script-src", "default-src"],
             CspUse::ScriptAttribute => &["script-src-attr", "script-src", "default-src"],
@@ -64,6 +71,8 @@ enum Source {
     WasmUnsafeEval,
     UnsafeHashes,
     StrictDynamic,
+    /// Allows nothing.
+    ReportSample,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +90,8 @@ struct HostSource {
 /// One policy: directives by name with their sources.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Policy {
+    /// As it was given.
+    pub(super) text: Arc<str>,
     directives: Vec<(String, Vec<Source>)>,
     /// Only watched, not enforced.
     pub report_only: bool,
@@ -104,15 +115,16 @@ pub struct CspSubject<'a> {
     pub integrity: &'a str,
     /// The element comes from the document, not from a script.
     pub parser_inserted: bool,
-    /// The request was redirected; paths are then not compared.
-    pub redirected: bool,
+    /// The URL that was asked for, if the request was redirected; paths are then
+    /// not compared.
+    pub redirected_from: Option<&'a Url>,
 }
 
 impl Policy {
     /// Parses the value of a header (which may hold several policies) or a `<meta>` element.
     pub fn parse(value: &str, report_only: bool, from_meta: bool) -> Vec<Policy> {
         let parts = value.split(',').map(|part| {
-            let mut policy = Policy { report_only, from_meta, ..Policy::default() };
+            let mut policy = Policy { report_only, from_meta, text: part.trim().into(), ..Policy::default() };
             for directive in part.split(';') {
                 let mut tokens = directive.split_ascii_whitespace();
                 let Some(name) = tokens.next().map(str::to_ascii_lowercase) else { continue };
@@ -140,6 +152,12 @@ impl Policy {
             policy
         });
         parts.filter(|p| !p.directives.is_empty() || p.sandbox.is_some()).collect()
+    }
+
+    /// Whether the directive that decides about source texts wants to have the
+    /// start of those that it refuses.
+    pub(super) fn wants_sample(&self, directives: &[&str]) -> bool {
+        self.list(directives).is_some_and(|(_, sources)| sources.contains(&Source::ReportSample))
     }
 
     /// Whether text must be a trusted type to become script.
@@ -195,7 +213,7 @@ impl Policy {
     /// Whether a resource may be loaded. The error is the directive that forbids it.
     pub fn allows_url(&self, kind: CspUse, url: &Url, page: &Origin, subject: CspSubject) -> Result<(), String> {
         let Some((name, sources)) = self.list(kind.directives()) else { return Ok(()) };
-        let by_url = || sources.iter().any(|s| s.matches(url, page, subject.redirected));
+        let by_url = || sources.iter().any(|s| s.matches(url, page, subject.redirected_from.is_some()));
         let ok = match kind {
             CspUse::Script => {
                 has_nonce(sources, subject.nonce)
@@ -280,6 +298,7 @@ fn parse_source(token: &str) -> Option<Source> {
             "wasm-unsafe-eval" => Source::WasmUnsafeEval,
             "unsafe-hashes" => Source::UnsafeHashes,
             "strict-dynamic" => Source::StrictDynamic,
+            "report-sample" => Source::ReportSample,
             _ if lower.starts_with("nonce-") && quoted.len() > 6 => Source::Nonce(quoted.get(6..)?.to_owned()),
             _ => Source::Hash(Hash::parse(quoted)?),
         });
@@ -487,7 +506,7 @@ mod tests {
         }
         // After a redirect the path is ignored, so that it does not leak.
         let p = policy("img-src b.test/dir/");
-        let subject = CspSubject { redirected: true, ..CspSubject::default() };
+        let subject = CspSubject { redirected_from: Some(&u("https://b.test/")), ..CspSubject::default() };
         assert!(p.allows_url(CspUse::Image, &u("https://b.test/other"), &page, subject).is_ok());
         // An http page may load its own things over https, an opaque origin has no self.
         let p = policy("default-src 'self'");
@@ -538,7 +557,7 @@ mod tests {
             (hash.as_str(), "", "", true, false),
         ];
         for (text, nonce, integrity, parser_inserted, want) in cases {
-            let subject = CspSubject { nonce, integrity, parser_inserted, redirected: false };
+            let subject = CspSubject { nonce, integrity, parser_inserted, redirected_from: None };
             let got = policy(text).allows_url(CspUse::Script, &u("https://b.test/x.js"), &page, subject);
             assert_eq!(got.is_ok(), want, "{text} {nonce} {integrity}");
         }

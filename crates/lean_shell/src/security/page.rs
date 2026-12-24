@@ -6,6 +6,7 @@ use lean_dom::{atoms as a, Document, Namespace, NodeId};
 use lean_net::{AddressSpace, CacheMode};
 use lean_style::Url;
 
+use super::violation::Violations;
 use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Preflights, SubresourceRequest};
@@ -32,6 +33,9 @@ pub struct PageSecurity {
     /// for the page.
     pub(super) secure: bool,
     pub(super) local: bool,
+    /// The page does not hear of what is refused: it is for a worker of it, or
+    /// for a frame that others have led on.
+    pub(super) silent: bool,
     /// What is around the document if it is in a frame.
     pub(super) framing: Option<Arc<Framing>>,
     /// Set for a document that is in another one and has its URL here.
@@ -57,6 +61,7 @@ pub(super) struct Inner {
 struct Shared {
     warnings: Mutex<Vec<String>>,
     preflights: Mutex<Preflights>,
+    violations: Mutex<Violations>,
     script: Mutex<ScriptTables>,
     /// How requests use the cache unless script says so, while the page loads.
     cache: Mutex<CacheMode>,
@@ -105,6 +110,7 @@ impl PageSecurity {
             space,
             secure: url.scheme() == "https",
             local: url.scheme() == "file",
+            silent: false,
             framing: None,
             inner: None,
             tab: Confinement::default(),
@@ -168,9 +174,14 @@ impl PageSecurity {
         PageSecurity { shared: Arc::default(), ..self.clone() }
     }
 
-    /// Has its notes among those of another one.
+    /// For a worker of the page, whose notes are among those of the page.
     pub(crate) fn beside(self, page: &PageSecurity) -> PageSecurity {
-        PageSecurity { shared: page.shared.clone(), ..self }
+        PageSecurity { shared: page.shared.clone(), silent: true, ..self }
+    }
+
+    /// The same rules, but the page does not hear of what they refuse.
+    pub(crate) fn silent(&self) -> PageSecurity {
+        PageSecurity { silent: true, ..self.clone() }
     }
 
     /// For the requests that a worker of this page makes with `fetch`,
@@ -184,13 +195,13 @@ impl PageSecurity {
             new.policies.clear();
         }
         new.policies.extend(own.policies);
-        PageSecurity { url: own.url, referrer_policy: own.referrer_policy, ..new }
+        PageSecurity { url: own.url, referrer_policy: own.referrer_policy, silent: true, ..new }
     }
 
     /// For a worker made from a `data:` URL: it has an origin of its own, which
     /// is nobody's, and the policies of the page.
     pub(crate) fn of_opaque_worker(&self) -> PageSecurity {
-        PageSecurity { origin: Origin::opaque(), url: Url::parse("data:,").unwrap_or(self.url.clone()), ..self.clone() }
+        PageSecurity { origin: Origin::opaque(), url: Url::parse("data:,").unwrap_or(self.url.clone()), ..self.silent() }
     }
 
     /// Has the requests of the page use the cache like this from now on.
@@ -226,6 +237,7 @@ impl PageSecurity {
         new.url = own.url;
         new.referrer_policy = own.referrer_policy;
         new.policies.extend(own.policies);
+        new.silent = true;
         new
     }
 
@@ -284,6 +296,10 @@ impl PageSecurity {
         lock(&self.shared.warnings).clone()
     }
 
+    pub(super) fn violations(&self) -> MutexGuard<'_, Violations> {
+        lock(&self.shared.violations)
+    }
+
     pub(super) fn preflights(&self) -> MutexGuard<'_, Preflights> {
         lock(&self.shared.preflights)
     }
@@ -330,6 +346,7 @@ impl PageSecurity {
         let mut blocked = Ok(());
         for policy in &self.policies {
             if let Err(directive) = policy.allows_url(kind, url, &self.origin, subject) {
+                self.violated_by_url(policy, kind, subject.redirected_from.unwrap_or(url));
                 if policy.report_only {
                     self.warn(format!("{}: would be refused by the report-only policy ({directive})", short(url.as_str())));
                 } else if blocked.is_ok() {
@@ -346,7 +363,7 @@ impl PageSecurity {
             nonce: &request.nonce,
             integrity: "",
             parser_inserted: request.parser_inserted,
-            redirected: false,
+            redirected_from: None,
         };
         self.check_url(CspUse::Style, &request.url, subject)
     }
@@ -377,6 +394,7 @@ impl PageSecurity {
         let mut allowed = true;
         for policy in &self.policies {
             if let Err(directive) = policy.allows_inline(kind, nonce, text) {
+                self.violated_by_text(policy, kind, text);
                 let verb = if policy.report_only { "would be" } else { "was" };
                 self.warn(format!("{what} {verb} refused by the content security policy ({directive})"));
                 allowed &= policy.report_only;
@@ -454,6 +472,7 @@ impl PageSecurity {
         let mut allowed = true;
         for policy in self.policies.iter().filter(|p| !p.allows_base(url, &self.origin)) {
             let verb = if policy.report_only { "would be" } else { "was" };
+            self.violated_by_place(policy, "base-uri", None);
             self.warn(format!("a <base href> {verb} refused by the content security policy (base-uri)"));
             allowed &= policy.report_only;
         }
@@ -466,6 +485,7 @@ impl PageSecurity {
         for policy in self.policies.iter().filter(|p| !p.allows_form_action(url, &self.origin, false)) {
             let verb = if policy.report_only { "would be" } else { "was" };
             let place = Origin::of(url);
+            self.violated_by_place(policy, "form-action", Some(url));
             self.warn(format!("sending a form to {place} {verb} refused by the content security policy (form-action)"));
             allowed &= policy.report_only;
         }
@@ -479,7 +499,7 @@ impl PageSecurity {
 
     /// For a load that a link or script of this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator { url: self.url.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads") }
+        Initiator { url: self.url.clone(), origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads") }
     }
 
     /// For a load that a form of this page starts. The policies of the page

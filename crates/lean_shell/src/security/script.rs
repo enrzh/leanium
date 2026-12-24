@@ -13,11 +13,12 @@ use lean_js::{
 use lean_net::{CookieContext, MemoryCookieJar};
 use lean_style::Url;
 
-use super::csp::{CspSubject, CspUse};
+use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use super::origin::ReferrerPolicy;
 use super::origin::Origin;
 use super::page::{request_nonce, PageSecurity};
+use super::violation;
 
 /// Carries the number of a request of script to where it is sent. Not a name
 /// script could use, and never sent.
@@ -145,6 +146,7 @@ impl PageSecurity {
         let mut allowed = true;
         for policy in self.policies().iter().filter(|_| super::has_trusted_types()) {
             if !policy.allows_trusted_policy(name, again) {
+                self.violated_by_type(policy, "trusted-types", "trusted-types-policy", violation::sample(name));
                 let verb = if policy.report_only { "would be" } else { "was" };
                 self.warn(format!("the policy '{}' {verb} refused by the content security policy (trusted-types)", super::page::short(name)));
                 allowed &= policy.report_only;
@@ -155,10 +157,11 @@ impl PageSecurity {
 
     /// Notes that a text was no trusted type, once for each policy that asks for them.
     pub(crate) fn trusted_types_violated(&self, sink: &str, text: &str) {
-        let sample: String = text.chars().take(40).collect();
+        let sample = format!("{sink}|{}", violation::sample(text));
         for policy in self.policies().iter().filter(|p| p.needs_trusted_types()) {
             let verb = if policy.report_only { "would be" } else { "was" };
-            self.warn(format!("{sink}|{sample}: {verb} refused by the content security policy (require-trusted-types-for)"));
+            self.violated_by_type(policy, "require-trusted-types-for", "trusted-types-sink", sample.clone());
+            self.warn(format!("{sample}: {verb} refused by the content security policy (require-trusted-types-for)"));
         }
     }
 
@@ -172,7 +175,7 @@ impl PageSecurity {
                 nonce: check.nonce,
                 integrity: check.integrity,
                 parser_inserted: check.parser_inserted,
-                redirected: false,
+                redirected_from: None,
             };
             let result = self.check_url(CspUse::Script, &url, subject);
             if let Err(why) = &result {
@@ -180,9 +183,17 @@ impl PageSecurity {
             }
             result.is_ok()
         };
+        let compiles = |blocked: &str, allows: fn(&Policy) -> bool| {
+            let mut allowed = true;
+            for policy in self.policies().iter().filter(|p| !allows(p)) {
+                self.violated_by_code(policy, blocked, check.text);
+                allowed &= policy.report_only;
+            }
+            allowed
+        };
         match check.kind {
-            ContentKind::Eval => self.allows_eval(),
-            ContentKind::Wasm => self.allows_wasm(),
+            ContentKind::Eval => compiles("eval", Policy::allows_eval),
+            ContentKind::Wasm => compiles("wasm-eval", Policy::allows_wasm),
             ContentKind::Script => inline(CspUse::Script, "an inline script"),
             ContentKind::InlineModule => {
                 let allowed = inline(CspUse::Script, "an inline module");

@@ -68,6 +68,7 @@ mod page;
 mod script;
 mod socket;
 mod timing;
+mod violation;
 
 /// Whether `require-trusted-types-for` and `trusted-types` count. Off until the
 /// engine has passed its second review; only tests switch it on.

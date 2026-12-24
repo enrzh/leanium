@@ -1214,7 +1214,8 @@ impl JsHost for ShellHost {
     }
 
     fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
-        self.of_worker(worker).trusted_types_violated(sink, text)
+        // The event is for the worker, and not from here.
+        self.of_worker(worker).silent().trusted_types_violated(sink, text)
     }
 
     fn allows_fullscreen(&mut self) -> bool {

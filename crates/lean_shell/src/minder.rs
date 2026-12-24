@@ -47,7 +47,12 @@ impl Driver {
                 continue;
             };
             let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
-            let rules = self.minder.rules.get(&request.worker).map_or(&self.security, |r| &r.imports).clone();
+            let rules = match self.minder.rules.get(&request.worker) {
+                Some(rules) => rules.imports.clone(),
+                // The page starts it.
+                None if first => self.security.clone(),
+                None => Arc::new(self.security.silent()),
+            };
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
         }
     }
@@ -62,7 +67,7 @@ impl Driver {
             return rules.requests.clone();
         }
         if !worker.is_opaque() || self.security.origin().is_opaque() {
-            return self.security.clone();
+            return Arc::new(self.security.silent());
         }
         let own = Arc::new(self.security.of_opaque_worker());
         self.minder.rules.insert(worker.id, Rules { imports: own.clone(), requests: own.clone() });

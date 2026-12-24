@@ -126,6 +126,11 @@ impl PageSecurity {
     }
 
     /// Notes the request for the document itself, whose head has just arrived.
+    /// The status that the document came with.
+    pub(super) fn status(&self) -> u16 {
+        self.timings().navigation.as_ref().map_or(200, |n| n.status)
+    }
+
     pub(crate) fn note_navigation(&self, start: Instant, status: u16) {
         let now = Instant::now();
         let navigation = Timing {
