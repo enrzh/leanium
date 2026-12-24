@@ -762,6 +762,15 @@ impl Frames {
         }
     }
 
+    pub fn reduce_motion(&mut self, on: bool) {
+        if let Some(launch) = &mut self.launch {
+            launch.options.reduced_motion = on;
+        }
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::ReduceMotion(on));
+        }
+    }
+
     pub fn freeze(&self) {
         for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
             mail.order(Order::Freeze);

@@ -35,6 +35,7 @@ mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod moves;
 mod order;
 mod play;
 mod sheets;
@@ -137,6 +138,12 @@ pub struct SessionOptions {
     pub group: BroadcastGroup,
     /// Those of [`Navigation::refreshes`]. Set with the document.
     pub refreshes: u32,
+    /// CSS animations and transitions take place. Without, they are as if there
+    /// were none.
+    pub animations: bool,
+    /// The user wants less motion, as pages see it in
+    /// `prefers-reduced-motion`. [`Command::ReduceMotion`] tells of changes.
+    pub reduced_motion: bool,
 }
 
 impl Default for SessionOptions {
@@ -151,6 +158,8 @@ impl Default for SessionOptions {
             script_cookies: None,
             group: BroadcastGroup::default(),
             refreshes: 0,
+            animations: true,
+            reduced_motion: false,
         }
     }
 }
@@ -230,6 +239,8 @@ impl Cancel {
 /// to the viewport.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Whether the user wants less motion.
+    ReduceMotion(bool),
     /// The pointer moved or a button changed.
     Mouse {
         /// What happened.
@@ -1030,6 +1041,7 @@ impl<'a> PageSession<'a> {
         let base = security.base(&Document::new());
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
+        cx.reduced_motion = options.reduced_motion;
         let cookies = options.script_cookies.clone();
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
@@ -1070,6 +1082,7 @@ impl<'a> PageSession<'a> {
             states_changed: Vec::new(),
             states_told: Vec::new(),
             shows_focus: true,
+            moves: moves::Moves::new(options.animations),
             plays: Default::default(),
             arrived: Vec::new(),
             fonts,
@@ -1688,6 +1701,9 @@ impl<'a> PageSession<'a> {
 
     /// Whether a script waits for [`animate`](Self::animate).
     pub fn wants_animation(&self) -> bool {
+        if self.moves_at().is_some_and(|t| t <= Instant::now()) {
+            return true;
+        }
         match &self.engine {
             Engine::Live(l) => {
                 self.visible && !self.parked && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
@@ -1710,8 +1726,15 @@ impl<'a> PageSession<'a> {
             && (l.wants_layout_delivery() || self.is_outdated() || self.place() != self.observed)
     }
 
-    /// When [`run`](Self::run) should be called even without input.
+    /// When [`run`](Self::run) should be called even without input, or
+    /// [`animate`](Self::animate) once it [is wanted](Self::wants_animation).
     pub fn wake_at(&self, now: Instant) -> Option<Instant> {
+        // Once that has come it is for `animate`.
+        self.wakes(now).into_iter().chain(self.moves_at().filter(|t| *t > now)).min()
+    }
+
+    /// The same without what CSS moves.
+    fn wakes(&self, now: Instant) -> Option<Instant> {
         if self.frozen || self.is_gone() {
             return None;
         }
@@ -1934,6 +1957,10 @@ impl<'a> PageSession<'a> {
         if self.is_gone() {
             return;
         }
+        if let Command::ReduceMotion(on) = command {
+            // Not worth to thaw a page for.
+            return self.reduce_motion(on);
+        }
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -1942,6 +1969,7 @@ impl<'a> PageSession<'a> {
             self.touch(now);
         }
         match command {
+            Command::ReduceMotion(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
@@ -1994,6 +2022,7 @@ impl<'a> PageSession<'a> {
         if !self.visible && now >= self.freeze_at(now) {
             return self.freeze();
         }
+        self.view.borrow_mut().end_frame();
         self.play(now);
         let mut arrived = false;
         let was_parsing = self.is_parsing();
@@ -2037,14 +2066,16 @@ impl<'a> PageSession<'a> {
         if !self.wants_animation() {
             return;
         }
+        let now = Instant::now();
+        self.begin_frame(now);
         {
             let v = &mut *self.view.borrow_mut();
-            let now = Instant::now();
             v.framed_at = Some(now);
             v.glide(now);
         }
         self.page_moved();
         self.tell_scrolled(Instant::now());
+        self.move_on(now);
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
@@ -2069,6 +2100,7 @@ impl<'a> PageSession<'a> {
 
     /// Collects what a script has done: changes, messages, output.
     fn after_script(&mut self) {
+        self.view.borrow_mut().end_task();
         for _ in 0..50 {
             let mutations = match &mut self.engine {
                 Engine::Live(l) => l.take_mutations(),
@@ -2093,6 +2125,7 @@ impl<'a> PageSession<'a> {
                 self.message(m);
             }
         }
+        self.follow_iterations();
         if self.listens_now() != self.listens {
             self.update_listens();
         }
@@ -2436,7 +2469,9 @@ impl<'a> PageSession<'a> {
     /// Brings styles and layout up to date. Returns whether there is a new
     /// layout to paint. Does nothing if nothing changed.
     pub fn refresh(&mut self) -> bool {
-        !self.is_held(Instant::now()) && self.refresh_now()
+        let new = !self.is_held(Instant::now()) && self.refresh_now();
+        self.view.borrow_mut().end_frame();
+        new
     }
 
     /// The same, but a layout for another size of the window stops at `until`.
@@ -2639,6 +2674,7 @@ impl<'a> PageSession<'a> {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         let live = matches!(self.engine, Engine::Live(_));
+        v.keep_time();
         let look = live || !std::mem::replace(&mut self.sheets_done, self.loading.is_none());
         let done = self.sheets_done && !live;
         self.engine.view(|doc, view| {
@@ -3025,6 +3061,19 @@ impl<'a> PageSession<'a> {
             to.height.round(),
             to.device_pixel_ratio
         ));
+    }
+
+    fn reduce_motion(&mut self, on: bool) {
+        if std::mem::replace(&mut self.view.borrow_mut().cx.reduced_motion, on) == on {
+            return;
+        }
+        self.services.borrow_mut().frames.reduce_motion(on);
+        self.pending.sheets = true;
+        self.assets.sheets.check = true;
+        self.restate();
+        if !self.frozen {
+            self.call("asked()");
+        }
     }
 
     /// Calls a function of the bridge.

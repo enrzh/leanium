@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId, NodeKind};
 
+use crate::animate::Was;
 use crate::collect::SheetSet;
 use crate::containers::{ContainerSize, Questions};
 use crate::engine::{
@@ -186,7 +187,7 @@ impl RestyleResult {
     }
 
     /// Adds what changed before.
-    fn merge(&mut self, before: Vec<(NodeId, Damage)>) {
+    pub(crate) fn merge(&mut self, before: Vec<(NodeId, Damage)>) {
         let at: HashMap<NodeId, usize> = self
             .changed
             .iter()
@@ -207,104 +208,175 @@ impl RestyleResult {
 }
 
 /// How the difference between two styles shows; `None` if they are equal.
-fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
+pub(crate) fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
     let mut worst = None;
-    let collapsed = |s: &ComputedStyle| s.text.border_collapse == BorderCollapse::Collapse;
-    old.for_each_difference(new, |id| {
-        let d = match id {
-            P::Cursor | P::SizeFromKeyword | P::PointerEvents | P::UserSelect => Damage::Invisible,
-            // What this does to other values shows there.
-            P::Container | P::ContainerName | P::Scroll => Damage::Invisible,
-            // Those who scroll ask for them when they do.
-            P::ScrollBehavior
-            | P::OverscrollBehaviorX
-            | P::OverscrollBehaviorY
-            | P::ScrollMarginTop
-            | P::ScrollMarginRight
-            | P::ScrollMarginBottom
-            | P::ScrollMarginLeft
-            | P::ScrollPaddingTop
-            | P::ScrollPaddingRight
-            | P::ScrollPaddingBottom
-            | P::ScrollPaddingLeft
-            | P::ScrollSnapType
-            | P::ScrollSnapAlign
-            | P::ScrollSnapStop => Damage::Invisible,
-            P::Color
-            | P::TextShadow
-            | P::TextUnderlinePosition
-            | P::ScrollbarColor
-            | P::EmptyCells
-            | P::Opacity
-            | P::MixBlendMode
-            | P::ZIndex
-            | P::TextDecorationLine
-            | P::TextDecorationStyle
-            | P::TextDecorationColor
-            | P::TextDecorationThickness
-            | P::TransformOrigin
-            | P::BoxShadow
-            | P::OutlineWidth
-            | P::OutlineStyle
-            | P::OutlineColor
-            | P::OutlineOffset
-            | P::ObjectFit
-            | P::ObjectPosition
-            | P::Clip
-            | P::BorderTopColor
-            | P::BorderRightColor
-            | P::BorderBottomColor
-            | P::BorderLeftColor
-            | P::BorderTopLeftRadius
-            | P::BorderTopRightRadius
-            | P::BorderBottomRightRadius
-            | P::BorderBottomLeftRadius
-            | P::BackgroundColor
-            | P::BackgroundImage
-            | P::MaskImage
-            | P::MaskRepeat
-            | P::MaskPosition
-            | P::MaskSize
-            | P::MaskOrigin
-            | P::MaskClip
-            | P::MaskComposite
-            | P::AccentColor
-            | P::ImageRendering
-            | P::ColumnRuleWidth
-            | P::ColumnRuleStyle
-            | P::ColumnRuleColor
-            | P::BackgroundRepeat
-            | P::BackgroundPosition
-            | P::BackgroundSize
-            | P::BackgroundAttachment
-            | P::BackgroundOrigin
-            | P::BackgroundClip => Damage::Repaint,
-            // Styles take part in resolving the conflicts of collapsed borders.
-            P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle
-                if !collapsed(old) && !collapsed(new) =>
-            {
-                Damage::Repaint
-            }
-            P::Visibility
-                if old.text.visibility != Visibility::Collapse
-                    && new.text.visibility != Visibility::Collapse =>
-            {
-                Damage::Repaint
-            }
-            // Any transform or filter makes a containing block for fixed boxes.
-            P::Transform | P::Translate | P::Rotate | P::Scale | P::Filter | P::BackdropFilter
-                if old.holds_fixed() == new.holds_fixed() =>
-            {
-                Damage::Repaint
-            }
-            _ => Damage::Relayout,
-        };
-        worst = worst.max(Some(d));
-    });
+    old.for_each_difference(new, |id| worst = worst.max(Some(damage_of(id, old, new))));
     if worst.is_none() && !old.same_custom_properties(new) {
         worst = Some(Damage::Invisible);
     }
     worst
+}
+
+/// How another value of one property shows.
+pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Damage {
+    let collapsed = |s: &ComputedStyle| s.text.border_collapse == BorderCollapse::Collapse;
+    match id {
+        P::Cursor
+        | P::Fine
+        | P::Extra
+        | P::Resize
+        | P::TouchAction
+        | P::OverflowAnchor
+        | P::ViewTransitionName
+        | P::InterpolateSize
+        | P::TapHighlightColor
+        | P::SizeFromKeyword
+        | P::PointerEvents
+        | P::UserSelect => Damage::Invisible,
+        // What this does to other values shows there.
+        P::Container
+        | P::ContainerName
+        | P::Scroll
+        | P::Motion
+        | P::ModernColors
+        | P::AnimationName
+        | P::AnimationDuration
+        | P::AnimationTimingFunction
+        | P::AnimationIterationCount
+        | P::AnimationDirection
+        | P::AnimationPlayState
+        | P::AnimationDelay
+        | P::AnimationFillMode
+        | P::AnimationComposition
+        | P::TransitionProperty
+        | P::TransitionDuration
+        | P::TransitionTimingFunction
+        | P::TransitionDelay
+        | P::TransitionBehavior => Damage::Invisible,
+        // Those who scroll ask for them when they do.
+        P::ScrollBehavior
+        | P::OverscrollBehaviorX
+        | P::OverscrollBehaviorY
+        | P::ScrollMarginTop
+        | P::ScrollMarginRight
+        | P::ScrollMarginBottom
+        | P::ScrollMarginLeft
+        | P::ScrollPaddingTop
+        | P::ScrollPaddingRight
+        | P::ScrollPaddingBottom
+        | P::ScrollPaddingLeft
+        | P::ScrollSnapType
+        | P::ScrollSnapAlign
+        | P::ScrollSnapStop => Damage::Invisible,
+        P::Color
+        | P::CaretColor
+        | P::TextUnderlineOffset
+        | P::TextDecorationSkipInk
+        | P::TextEmphasisColor
+        | P::TextFillColor
+        | P::TextStrokeColor
+        | P::TextStrokeWidth
+        | P::PrintColorAdjust
+        | P::ForcedColorAdjust
+        | P::FontSmoothing
+        | P::FontPalette
+        | P::BackgroundBlendMode
+        | P::BorderImageSource
+        | P::BorderImageSlice
+        | P::BorderImageWidth
+        | P::BorderImageOutset
+        | P::BorderImageRepeat
+        | P::MaskBorderSource
+        | P::MaskBorderSlice
+        | P::MaskBorderWidth
+        | P::MaskBorderOutset
+        | P::MaskBorderRepeat
+        | P::MaskBorderMode
+        | P::OffsetPath
+        | P::OffsetDistance
+        | P::OffsetRotate
+        | P::OffsetAnchor
+        | P::OffsetPosition
+        | P::VectorEffect
+        | P::MaskType
+        | P::OverflowClipMargin
+        | P::BackfaceVisibility
+        | P::PerspectiveOrigin
+        | P::TransformBox
+        | P::TextShadow
+        | P::TextUnderlinePosition
+        | P::ScrollbarColor
+        | P::EmptyCells
+        | P::Opacity
+        | P::MixBlendMode
+        | P::ZIndex
+        | P::TextDecorationLine
+        | P::TextDecorationStyle
+        | P::TextDecorationColor
+        | P::TextDecorationThickness
+        | P::TransformOrigin
+        | P::BoxShadow
+        | P::OutlineWidth
+        | P::OutlineStyle
+        | P::OutlineColor
+        | P::OutlineOffset
+        | P::ObjectFit
+        | P::ObjectPosition
+        | P::Clip
+        | P::BorderTopColor
+        | P::BorderRightColor
+        | P::BorderBottomColor
+        | P::BorderLeftColor
+        | P::BorderTopLeftRadius
+        | P::BorderTopRightRadius
+        | P::BorderBottomRightRadius
+        | P::BorderBottomLeftRadius
+        | P::BackgroundColor
+        | P::BackgroundImage
+        | P::MaskImage
+        | P::MaskRepeat
+        | P::MaskPosition
+        | P::MaskSize
+        | P::MaskOrigin
+        | P::MaskClip
+        | P::MaskComposite
+        | P::AccentColor
+        | P::ImageRendering
+        | P::ColumnRuleWidth
+        | P::ColumnRuleStyle
+        | P::ColumnRuleColor
+        | P::BackgroundRepeat
+        | P::BackgroundPosition
+        | P::BackgroundSize
+        | P::BackgroundAttachment
+        | P::BackgroundOrigin
+        | P::BackgroundClip => Damage::Repaint,
+        // Styles take part in resolving the conflicts of collapsed borders.
+        P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle
+            if !collapsed(old) && !collapsed(new) =>
+        {
+            Damage::Repaint
+        }
+        P::Visibility
+            if old.text.visibility != Visibility::Collapse
+                && new.text.visibility != Visibility::Collapse =>
+        {
+            Damage::Repaint
+        }
+        // Any transform or filter makes a containing block for fixed boxes.
+        P::Transform
+        | P::Translate
+        | P::Rotate
+        | P::Scale
+        | P::Filter
+        | P::BackdropFilter
+        | P::Moving
+            if old.holds_fixed() == new.holds_fixed() =>
+        {
+            Damage::Repaint
+        }
+        _ => Damage::Relayout,
+    }
 }
 
 /// Damage by pairs of style indices, since many elements change alike.
@@ -354,6 +426,9 @@ struct Frame<'a> {
     mark: usize,
     why: Children,
     kids: Next<'a>,
+    /// Whether what is in it is not displayed, before and now. Only known
+    /// with a clock.
+    hidden: (bool, bool),
 }
 
 impl StyleMap {
@@ -421,7 +496,7 @@ impl StyleMap {
             return RestyleResult::default();
         }
         if self.containers.is_crowded() {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         self.restyle_with(doc, cx, sheets, &[], &changed)
     }
@@ -446,12 +521,12 @@ impl StyleMap {
         also: &[NodeId],
     ) -> RestyleResult {
         self.conceal();
-        self.forget_removed(doc, changes);
+        self.forget_removed(doc, cx, changes);
         if self.elements >= doc.node_count() {
             // More than there are: this is another document, or nobody told of
             // what was removed. What is known may be about other nodes.
             self.engine = None;
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         let root = doc.document_element();
         let basis = Basis::new(doc, cx, sheets);
@@ -465,10 +540,10 @@ impl StyleMap {
             root.filter(|r| self.style_index(*r).is_some() && self.root == root),
             news,
         ) else {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         };
         if HintContext::new(doc, Rc::default()).link != self.link {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         let scoped = cx.shadow.filter(|_| doc.has_shadow_roots());
         let mut tree = Tree::new(doc, cx.states);
@@ -501,7 +576,7 @@ impl StyleMap {
             None => Box::new(Engine::resume(&tree, cx, sheets, self)),
         };
         if engine.deep {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         // Shadow roots with other sheets than before, with their old scopes.
         let mut moved = Vec::new();
@@ -515,7 +590,7 @@ impl StyleMap {
         let had_parts = moved.iter().map(|m| is_new || engine.has_parts(m.1));
         let had_parts: Vec<bool> = had_parts.collect();
         if !engine.update_scopes(&tree, cx) {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         if let (Some(scoped), false) = (scoped, moved.is_empty()) {
             self.font_faces = sheets.font_faces(cx);
@@ -543,6 +618,11 @@ impl StyleMap {
         }
         tree.undefined = undefined.as_deref();
         engine.styler.trim_caches(IDLE_BUDGET);
+        engine.styler.clock = cx.now.filter(|t| t.is_finite());
+        let has_rules = !news.is_empty() || !moved.is_empty();
+        if has_rules {
+            engine.styler.find_keyframes(&tree, cx, sheets);
+        }
         if resized {
             engine.styler.set_viewport(cx.viewport);
         }
@@ -558,13 +638,22 @@ impl StyleMap {
             Some(_) => mark_in_all_trees(doc, &mut engine, &mut marks, root, changes),
         };
         if !marked {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         if let Some(shadows) = &engine.shadows {
             for (m, had_parts) in moved.iter().zip(had_parts) {
                 mark_instance(doc, shadows, &mut marks, m.0, had_parts);
             }
             self.forget_unslotted(doc, changes);
+        }
+        let mut moving = self.dirty();
+        if has_rules {
+            moving.extend(self.named());
+        }
+        for n in moving {
+            if doc.is_alive(n) && self.style_index(n).is_some() {
+                marks.mark(doc, n);
+            }
         }
         let asked = self.introduce(doc, &engine.styler.questions);
         let also = also.iter().filter(|n| self.containers.is_asked(**n));
@@ -595,23 +684,15 @@ impl StyleMap {
         // Restyling runs on one thread, a full run on several.
         let nodes = doc.node_count();
         if cx.threads != 1 && nodes >= MIN_NODES && marks.links.len() > nodes / 3 {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         if self.index.len() <= doc.node_capacity() {
             self.index.resize(doc.node_capacity() + 1, NONE);
         }
         let result = if marks.path.get(root.index()) {
-            std::mem::swap(&mut self.styles, &mut engine.styler.styles);
-            std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
-            std::mem::swap(&mut self.sized, &mut engine.styler.sized);
-            std::mem::swap(&mut self.names, &mut engine.styler.names);
-            std::mem::swap(&mut self.containers, &mut engine.styler.containers);
+            self.trade(&mut engine.styler);
             let result = self.restyle_marked(&tree, cx, &mut engine, root, marks);
-            std::mem::swap(&mut self.styles, &mut engine.styler.styles);
-            std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
-            std::mem::swap(&mut self.sized, &mut engine.styler.sized);
-            std::mem::swap(&mut self.names, &mut engine.styler.names);
-            std::mem::swap(&mut self.containers, &mut engine.styler.containers);
+            self.trade(&mut engine.styler);
             result
         } else {
             Ok(RestyleResult::default())
@@ -619,11 +700,12 @@ impl StyleMap {
         let result = match result {
             Ok(r) => r,
             Err(before) => {
-                let mut all = self.restyle_all(doc, cx, sheets);
+                let mut all = self.restyle_whole(doc, cx, sheets);
                 all.merge(before);
                 return all;
             }
         };
+        self.end_unstyled(doc, cx.now);
         self.drop_unused_styles(&mut engine.styler);
         let asked = self.introduce(doc, &engine.styler.questions);
         self.engine = Some(engine);
@@ -638,25 +720,60 @@ impl StyleMap {
         all
     }
 
+    /// Styles everything again, for when it is not known what changed or when
+    /// that is too much. Unlike with a new map from
+    /// [`compute_styles_with`](crate::compute_styles_with), animations go on,
+    /// and what is different now starts transitions.
+    ///
+    /// Ids that belong to other nodes than before have to be told with
+    /// [`forget_freed`](Self::forget_freed) first. Only elements with
+    /// another name are noticed without that.
+    pub fn restyle_all(
+        &mut self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+    ) -> RestyleResult {
+        let top = cx.states.map_or(&[][..], |s| s.top_layer());
+        self.scrollbar_room = room(cx);
+        let old = std::mem::replace(&mut self.top, top.into());
+        self.conceal();
+        self.forget_strangers(doc);
+        self.engine = None;
+        let mut result = self.restyle_whole(doc, cx, sheets);
+        let moved = moved(&old, top).into_iter();
+        let shown = moved.filter(|n| self.style_index(*n).is_some());
+        result.merge(shown.map(|n| (n, Damage::Repaint)).collect());
+        result
+    }
+
     /// Styles everything again and compares.
-    fn restyle_all(
+    fn restyle_whole(
         &mut self,
         doc: &Document,
         cx: &StyleContext,
         sheets: &SheetSet,
     ) -> RestyleResult {
         let mut old = take(self);
+        let mut animations = old.animations.take();
         let same = old.basis.same_sheets(&Basis::new(doc, cx, sheets));
         let mut containers = take(&mut old.containers).renewed(same);
+        let old = Rc::new(old);
         loop {
-            let (map, questions) = compute_in(doc, cx, sheets, containers);
+            let before = match cx.now {
+                Some(_) => Some((&old, animations.take().unwrap_or_default())),
+                None => None,
+            };
+            let (map, questions) = compute_in(doc, cx, sheets, containers, before);
             *self = map;
             if self.introduce(doc, &questions).is_empty() {
                 break;
             }
+            animations = self.animations.take();
             // Now it is known what the containers are asked.
             containers = take(&mut self.containers).renewed(true);
         }
+        self.end_unstyled(doc, cx.now);
         let mut cache = DamageCache::default();
         let mut result = RestyleResult {
             changed: Vec::new(),
@@ -695,13 +812,14 @@ impl StyleMap {
         }
     }
 
-    fn forget_removed(&mut self, doc: &Document, changes: &[StyleChange]) {
+    fn forget_removed(&mut self, doc: &Document, cx: &StyleContext, changes: &[StyleChange]) {
         let mut pseudo = Vec::new();
         for c in changes {
             if let StyleChange::Removed { nodes, .. } = c {
                 for n in nodes.iter() {
                     self.clear(n.index(), &mut pseudo);
                     self.containers.forget(*n);
+                    self.end_removed(*n, cx.now);
                     if !self.is_flat() || !doc.is_alive(*n) {
                         continue;
                     }
@@ -711,6 +829,7 @@ impl StyleMap {
                         for n in all.iter().flat_map(|n| with_shadow_trees(doc, *n)) {
                             self.clear(n.index(), &mut pseudo);
                             self.containers.forget(n);
+                            self.end_removed(n, cx.now);
                         }
                     }
                 }
@@ -719,9 +838,19 @@ impl StyleMap {
         self.update_pseudo(pseudo);
     }
 
+    /// Forgets which styles some nodes had.
+    pub(crate) fn forget_styles(&mut self, nodes: &HashSet<NodeId>) {
+        let mut pseudo = Vec::new();
+        for n in nodes {
+            self.clear(n.index(), &mut pseudo);
+            self.containers.forget(*n);
+        }
+        self.update_pseudo(pseudo);
+    }
+
     /// Replaces entries of the pseudo-element table; both styles `NONE`
     /// removes one. The last update of a node counts.
-    fn update_pseudo(&mut self, mut updates: Vec<PseudoStyles>) {
+    pub(crate) fn update_pseudo(&mut self, mut updates: Vec<PseudoStyles>) {
         let gone = PseudoStyles::is_empty;
         if updates.len() <= 16 {
             for u in updates {
@@ -800,9 +929,9 @@ impl StyleMap {
         let mut open: Vec<Frame> = Vec::new();
         let mut cur = root;
         loop {
-            let (parent, was, why) = match open.last() {
-                Some(f) => (Some(f.style), f.was, f.why),
-                None => (None, NONE, Children::Marked),
+            let (parent, was, why, around) = match open.last() {
+                Some(f) => (Some(f.style), f.was, f.why, f.hidden),
+                None => (None, NONE, Children::Marked, (false, false)),
             };
             let i = cur.index();
             let new = why == Children::New || marks.fresh.get(i);
@@ -815,6 +944,7 @@ impl StyleMap {
                 || (matches!(why, Children::Explicit | Children::Shift)
                     && self.is_explicit(styler, cur));
             let mut now = None;
+            let mut hidden = around;
             if why == Children::Shift && !visit && old != NONE {
                 // Most elements do not ask for what changed around them.
                 let scope = |i: u32| {
@@ -844,7 +974,26 @@ impl StyleMap {
                 let now = now.unwrap_or_else(|| {
                     let found = matcher.find(cur);
                     result.restyled += 1;
-                    styler.element(doc, cur, parent, &found, &matcher.lists)
+                    let gone = Styled {
+                        element: NONE,
+                        pseudo: [NONE; PSEUDOS],
+                    };
+                    let was = Was {
+                        styles: match old {
+                            NONE => gone,
+                            _ if styler.clock.is_none() => gone,
+                            element => Styled {
+                                element,
+                                pseudo: self.pseudos(cur),
+                            },
+                        },
+                        hidden: around,
+                    };
+                    let lists = &matcher.lists;
+                    match styler.clock {
+                        None => styler.element::<false>(doc, cur, parent, &found, lists, &was),
+                        Some(_) => styler.element::<true>(doc, cur, parent, &found, lists, &was),
+                    }
                 });
                 if body != styler.body_color || rem != styler.root_font_size {
                     complete = false;
@@ -863,6 +1012,15 @@ impl StyleMap {
                 }
                 inner = children_of(styles, was.element, now.element);
                 style = now.element;
+                if styler.clock.is_some() {
+                    hidden.0 |= old != NONE && styler.is_hidden(old);
+                    hidden.1 |= styler.is_hidden(style);
+                    // Animations start and end with what is displayed.
+                    let flips = hidden.0 != hidden.1 && styler.has_motion;
+                    if flips && inner != Children::New {
+                        inner = Children::Inherit;
+                    }
+                }
                 if cx.skip_hidden {
                     let hidden = styler.is_hidden(style);
                     let shown = old != NONE && !styler.is_hidden(old);
@@ -894,6 +1052,7 @@ impl StyleMap {
                     mark: matcher.open(cur),
                     why: inner,
                     kids,
+                    hidden,
                 });
             }
             let next = loop {
@@ -933,6 +1092,18 @@ impl StyleMap {
             true => Ok(result),
             false => Err(result.changed),
         }
+    }
+
+    /// Lends the styler what it needs to compute styles, or takes it back.
+    fn trade(&mut self, styler: &mut Styler) {
+        use std::mem::swap;
+        swap(&mut self.styles, &mut styler.styles);
+        swap(&mut self.explicit, &mut styler.explicit);
+        swap(&mut self.explicit_ids, &mut styler.explicit_ids);
+        swap(&mut self.sized, &mut styler.sized);
+        swap(&mut self.names, &mut styler.names);
+        swap(&mut self.containers, &mut styler.containers);
+        swap(&mut self.animations, &mut styler.animations);
     }
 
     /// Whether the element's current styles inherit something unusual.
@@ -980,8 +1151,8 @@ impl StyleMap {
         let mut kept: Vec<Rc<ComputedStyle>> = Vec::new();
         let (mut explicit, mut sized) = (Bits::default(), Bits::default());
         let pseudo = self.pseudo.iter_mut().flat_map(|p| p.styles.iter_mut());
-        for i in self.index.iter_mut().chain(pseudo).filter(|i| **i != NONE) {
-            let old = *i as usize;
+        let mut keep = |place: &mut Vec<u32>, old: u32| {
+            let old = old as usize;
             if place[old] == NONE {
                 place[old] = kept.len() as u32;
                 if self.explicit.get(old) {
@@ -992,13 +1163,20 @@ impl StyleMap {
                 }
                 kept.push(self.styles[old].clone());
             }
-            *i = place[old];
+            place[old]
+        };
+        for i in self.index.iter_mut().chain(pseudo).filter(|i| **i != NONE) {
+            *i = keep(&mut place, *i);
+        }
+        if let Some(a) = &mut self.animations {
+            let used = place.clone();
+            a.renumber(|s| used[s as usize] != NONE, |s| keep(&mut place, s));
         }
         self.styles = kept;
         self.explicit = explicit;
         self.sized = sized;
         self.names.renumber(&place);
-        styler.adopt(&mut self.styles);
+        styler.adopt(&mut self.styles, self.animations.as_deref());
         styler.live_styles = self.styles.len();
     }
 
@@ -1035,11 +1213,7 @@ impl StyleMap {
         }
         path.retain(|n| doc.is_element(*n));
         path.reverse();
-        std::mem::swap(&mut self.styles, &mut engine.styler.styles);
-        std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
-        std::mem::swap(&mut self.sized, &mut engine.styler.sized);
-        std::mem::swap(&mut self.names, &mut engine.styler.names);
-        std::mem::swap(&mut self.containers, &mut engine.styler.containers);
+        self.trade(&mut engine.styler);
         self.index
             .resize(self.index.len().max(doc.node_capacity() + 1), NONE);
         let Engine {
@@ -1072,7 +1246,7 @@ impl StyleMap {
                 return style;
             }
             let found = m.find(n);
-            let now = styler.element(doc, n, parent, &found, &m.lists);
+            let now = styler.element::<false>(doc, n, parent, &found, &m.lists, &Was::NOTHING);
             map.replace(n, now, true, &mut pseudo);
             map.revealed.push(n.index() as u32);
             now.element
@@ -1096,11 +1270,7 @@ impl StyleMap {
         }
         *atoms = take(&mut matcher.atoms);
         *lists = take(&mut matcher.lists);
-        std::mem::swap(&mut self.styles, &mut engine.styler.styles);
-        std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
-        std::mem::swap(&mut self.sized, &mut engine.styler.sized);
-        std::mem::swap(&mut self.names, &mut engine.styler.names);
-        std::mem::swap(&mut self.containers, &mut engine.styler.containers);
+        self.trade(&mut engine.styler);
         self.update_pseudo(pseudo);
         self.engine = Some(engine);
         self.undefined = undefined;

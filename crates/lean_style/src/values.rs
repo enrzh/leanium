@@ -141,6 +141,91 @@ macro_rules! keywords {
 }
 
 keywords! {
+    /// `text-decoration-skip-ink`.
+    SkipInk { Auto = "auto", None = "none", All = "all", }
+    /// `text-emphasis-style`.
+    EmphasisMark { Dot = "dot", Circle = "circle", DoubleCircle = "double-circle", Triangle = "triangle", Sesame = "sesame", }
+    /// `text-align-last`.
+    TextAlignLast {
+        Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right",
+        Center = "center", Justify = "justify",
+    }
+    /// `text-justify`.
+    TextJustify { Auto = "auto", None = "none", InterWord = "inter-word", InterCharacter = "inter-character" | "distribute", }
+    /// `text-rendering`.
+    TextRendering {
+        Auto = "auto", OptimizeSpeed = "optimizespeed", OptimizeLegibility = "optimizelegibility",
+        GeometricPrecision = "geometricprecision",
+    }
+    /// `line-break`.
+    LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere", }
+    /// `font-kerning`.
+    FontKerning { Auto = "auto", Normal = "normal", None = "none", }
+    /// `font-optical-sizing`.
+    OpticalSizing { Auto = "auto", None = "none", }
+    /// `font-variant-position`.
+    FontVariantPosition { Normal = "normal", Sub = "sub", Super = "super", }
+    /// `font-variant-emoji`.
+    FontVariantEmoji { Normal = "normal", Text = "text", Emoji = "emoji", Unicode = "unicode", }
+    /// What `font-size-adjust` makes equal.
+    FontMetric {
+        ExHeight = "ex-height", CapHeight = "cap-height", ChWidth = "ch-width",
+        IcWidth = "ic-width", IcHeight = "ic-height",
+    }
+    /// `-webkit-font-smoothing`.
+    FontSmoothing { Auto = "auto", None = "none", Antialiased = "antialiased", SubpixelAntialiased = "subpixel-antialiased", }
+    /// `print-color-adjust`.
+    PrintColorAdjust { Economy = "economy", Exact = "exact", }
+    /// `forced-color-adjust`.
+    ForcedColorAdjust { Auto = "auto", None = "none", PreserveParentColor = "preserve-parent-color", }
+    /// `interpolate-size`.
+    InterpolateSize { NumericOnly = "numeric-only", AllowKeywords = "allow-keywords", }
+    /// An edge of `text-box-edge`.
+    TextEdge { Text = "text", Ideographic = "ideographic", IdeographicInk = "ideographic-ink", Cap = "cap", Ex = "ex", Alphabetic = "alphabetic", }
+    /// `text-box-trim`.
+    TextBoxTrim { None = "none", TrimStart = "trim-start", TrimEnd = "trim-end", TrimBoth = "trim-both", }
+    /// `resize`.
+    Resize { None = "none", Both = "both", Horizontal = "horizontal", Vertical = "vertical", Block = "block", Inline = "inline", }
+    /// `overflow-anchor`.
+    OverflowAnchor { Auto = "auto", None = "none", }
+    /// `field-sizing`.
+    FieldSizing { Fixed = "fixed", Content = "content", }
+    /// `backface-visibility`.
+    BackfaceVisibility { Visible = "visible", Hidden = "hidden", }
+    /// `transform-style`.
+    TransformStyle { Flat = "flat", Preserve3d = "preserve-3d", }
+    /// `transform-box`.
+    TransformBox {
+        ViewBox = "view-box", ContentBox = "content-box", BorderBox = "border-box",
+        FillBox = "fill-box", StrokeBox = "stroke-box",
+    }
+    /// `box-decoration-break`.
+    BoxDecorationBreak { Slice = "slice", Clone = "clone", }
+    /// `vector-effect`.
+    VectorEffect { None = "none", NonScalingStroke = "non-scaling-stroke", }
+    /// `mask-type`.
+    MaskType { Luminance = "luminance", Alpha = "alpha", }
+    /// `mask-border-mode`.
+    MaskBorderMode { Alpha = "alpha", Luminance = "luminance", }
+    /// A side of `border-image-repeat`.
+    BorderRepeat { Stretch = "stretch", Repeat = "repeat", Round = "round", Space = "space", }
+    /// `baseline-source`.
+    BaselineSource { Auto = "auto", First = "first", Last = "last", }
+    /// How long a `ray()` is.
+    RaySize {
+        ClosestSide = "closest-side", ClosestCorner = "closest-corner", FarthestSide = "farthest-side",
+        FarthestCorner = "farthest-corner", Sides = "sides",
+    }
+    /// The box that an `offset-path` is in.
+    CoordBox {
+        BorderBox = "border-box", PaddingBox = "padding-box", ContentBox = "content-box",
+        FillBox = "fill-box", StrokeBox = "stroke-box", ViewBox = "view-box",
+    }
+    /// The box that a `shape-outside` is in.
+    FloatBox {
+        MarginBox = "margin-box", BorderBox = "border-box", PaddingBox = "padding-box",
+        ContentBox = "content-box",
+    }
     /// `display`. Values are already blockified for the root, floats,
     /// absolutely positioned boxes and flex/grid items.
     Display {

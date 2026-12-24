@@ -47,6 +47,8 @@ enum Condition {
     Fixed(bool),
     /// `(prefers-color-scheme: dark)` when true.
     Dark(bool),
+    /// `(prefers-reduced-motion: reduce)` when true.
+    ReducedMotion(bool),
     /// `(orientation: landscape)` when true.
     Landscape(bool),
     /// `style(--name: value)` or `style(--name)` in a container query.
@@ -174,6 +176,7 @@ impl Condition {
                 Some(op.holds(actual, *v))
             }
             Condition::Fixed(b) => Some(*b),
+            Condition::ReducedMotion(r) => Some(cx.reduced_motion == *r),
             Condition::Dark(d) => Some((cx.color_scheme == ColorScheme::Dark) == *d),
             Condition::Landscape(l) => Some((w > h) == *l),
             _ => None,
@@ -694,10 +697,20 @@ fn plain_feature(input: &mut Parser, container: bool) -> Res<Condition> {
         }
         "hover" | "any-hover" => ("hover", true),
         "pointer" | "any-pointer" => ("fine", true),
-        "prefers-reduced-motion"
-        | "prefers-reduced-transparency"
-        | "prefers-reduced-data"
-        | "prefers-contrast" => ("no-preference", false),
+        "prefers-reduced-motion" => {
+            if boolean {
+                return Ok(Condition::ReducedMotion(true));
+            }
+            let v = input.expect_ident_cloned()?;
+            return match () {
+                _ if v.eq_ignore_ascii_case("reduce") => Ok(Condition::ReducedMotion(true)),
+                _ if v.eq_ignore_ascii_case("no-preference") => Ok(Condition::ReducedMotion(false)),
+                _ => err(),
+            };
+        }
+        "prefers-reduced-transparency" | "prefers-reduced-data" | "prefers-contrast" => {
+            ("no-preference", false)
+        }
         "forced-colors" | "inverted-colors" | "scripting" => ("none", false),
         "color-gamut" => ("srgb", true),
         "dynamic-range" | "video-dynamic-range" => ("standard", true),

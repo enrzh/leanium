@@ -13,7 +13,7 @@
 //! its memory back to the system and not to the allocator.
 
 use lean_mem::{decompress, BudgetedCache, Codec, Compressor, PageVec};
-use lean_paint::Pixmap;
+use lean_paint::{Affine, Pixmap};
 
 use crate::scene::Spot;
 
@@ -409,6 +409,79 @@ impl Frame<'_> {
         for y in r.y..r.y + r.h {
             for d in self.row(r.x, y, r.w) {
                 *d = color.wrapping_add(scale(*d, keep));
+            }
+        }
+    }
+
+    /// Draws a premultiplied image where `m` brings it, with smooth edges, over
+    /// what is there. `opacity` is up to 255.
+    pub fn blend_through(&mut self, tile: &Tile, m: &Affine, clip: PxRect, opacity: u32) {
+        let clip = clip.intersect(&self.bounds());
+        let (w, h) = (tile.width as i32, tile.height as i32);
+        let whole = |v: f32| (v - v.round()).abs() < 1.0 / 64.0;
+        if (m.a, m.b, m.c, m.d) == (1.0, 0.0, 0.0, 1.0) && whole(m.e) && whole(m.f) && opacity == 255 {
+            let (x, y) = (m.e.round() as i32, m.f.round() as i32);
+            return match &tile.pixels {
+                Pixels::Solid(c) => self.blend_rect(PxRect::new(x, y, w, h), clip, *c),
+                Pixels::Bitmap(p) => self.blend(x, y, p, tile.width, clip),
+                Pixels::Packed(..) => {}
+            };
+        }
+        let det = f64::from(m.a) * f64::from(m.d) - f64::from(m.b) * f64::from(m.c);
+        // It is seen from the side, or is nowhere.
+        if clip.is_empty() || !det.is_finite() || det.abs() < 1e-9 {
+            return;
+        }
+        let [a, b, c, d] = [m.d, -m.b, -m.c, m.a].map(|v| f64::from(v) / det);
+        let texel = |x: i32, y: i32| match &tile.pixels {
+            _ if x < 0 || y < 0 || x >= w || y >= h => 0,
+            Pixels::Solid(c) => *c,
+            Pixels::Bitmap(p) => p[(y * w + x) as usize],
+            Pixels::Packed(..) => 0,
+        };
+        for y in clip.y..clip.y + clip.h {
+            // Where the middle of the first pixel is in the image, as the
+            // distance from the middle of its first one.
+            let (px, py) = (f64::from(clip.x) + 0.5 - f64::from(m.e), f64::from(y) + 0.5 - f64::from(m.f));
+            let (u, v) = (a * px + c * py - 0.5, b * px + d * py - 0.5);
+            // Which part of the row can show something of it.
+            let (mut from, mut to) = (0.0, f64::from(clip.w));
+            for (start, step, size) in [(u, a, w), (v, b, h)] {
+                let (low, high) = (-1.0 - start, f64::from(size) - start);
+                if step.abs() < 1e-12 {
+                    if low > 0.0 || high < 0.0 {
+                        to = 0.0;
+                    }
+                    continue;
+                }
+                let (s, e) = (low / step, high / step);
+                from = f64::max(from, s.min(e));
+                to = f64::min(to, s.max(e).floor() + 1.0);
+            }
+            let (from, to) = (from.ceil() as i32, to as i32);
+            if from >= to {
+                continue;
+            }
+            for (i, out) in (from..to).zip(self.row(clip.x + from, y, to - from)) {
+                let (u, v) = (u + a * f64::from(i), v + b * f64::from(i));
+                let (x, y) = (u.floor(), v.floor());
+                let (right, down) = (((u - x) * 255.0).round() as u32, ((v - y) * 255.0).round() as u32);
+                let (x, y) = (x as i32, y as i32);
+                let mix = |p: u32, q: u32, k: u32| match k {
+                    0 => p,
+                    _ if p == q => p,
+                    _ => scale(p, 255 - k).wrapping_add(scale(q, k)),
+                };
+                let top = mix(texel(x, y), texel(x + 1, y), right);
+                let mut s = if down == 0 { top } else { mix(top, mix(texel(x, y + 1), texel(x + 1, y + 1), right), down) };
+                if opacity < 255 {
+                    s = scale(s, opacity);
+                }
+                *out = match s >> 24 {
+                    0 => *out,
+                    255 => s,
+                    k => s.wrapping_add(scale(*out, 255 - k)),
+                };
             }
         }
     }

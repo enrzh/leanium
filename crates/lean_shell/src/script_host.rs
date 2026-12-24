@@ -25,7 +25,7 @@ use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
-use crate::computed::{computed_value, tracks};
+use crate::computed::{computed_value, is_sized, tracks};
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::web_storage::{WebStorage, Whose};
@@ -1313,12 +1313,10 @@ impl JsHost for ShellHost {
                 return value;
             }
         }
-        let border_box = if matches!(property, "width" | "height") {
-            self.ask(view, |p| p.size(node))
-        } else {
-            None
-        };
-        computed_value(self.services.borrow().boxes.styles.as_ref()?.get(node)?, property, border_box)
+        let style = self.services.borrow().boxes.styles.as_ref()?.get(node)?.clone();
+        let border_box = is_sized(&style, property).then(|| self.ask(view, |p| p.size(node))).flatten();
+        // Animations are for windows.
+        computed_value(&style, property, border_box, false)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

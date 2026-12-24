@@ -6,6 +6,12 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::easing::Easing;
+use crate::more::{self as x, *};
+use crate::motion::{
+    self as m, AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite,
+    Time, TransitionBehavior, TransitionProperty,
+};
 use crate::parse::{self as p, Cx, Res};
 use crate::values::*;
 use crate::vars::CustomProperties;
@@ -17,36 +23,38 @@ macro_rules! longhands {
             $( $(#[$fm:meta])* $css:literal $field:ident: $ty:ty = $init:expr, $Id:ident, $parse:expr; )*
         }
     )*
-        // A group that is only a pointer in another one until it is used.
-        ; $(#[$nm:meta])*
-        $nested:ident: $Nested:ident in $outer:ident {
+        // Groups that are only a pointer in another one until they are used.
+        $(; $(#[$nm:meta])*
+        $nested:ident: $Nested:ident in $outer:ident, inherited = $ninherited:literal {
             $( $(#[$nfm:meta])* $ncss:literal $nfield:ident: $nty:ty = $ninit:expr, $NId:ident, $nparse:expr; )*
-        }
+        })*
     ) => {
-        $(#[$nm])*
-        #[derive(Clone, Debug, PartialEq)]
-        pub struct $Nested { $( $(#[$nfm])* #[doc = concat!("\n\nCSS: `", $ncss, "`.")] pub $nfield: $nty, )* }
+        $(
+            $(#[$nm])*
+            #[derive(Clone, Debug, PartialEq)]
+            pub struct $Nested { $( $(#[$nfm])* #[doc = concat!("\n\nCSS: `", $ncss, "`.")] pub $nfield: $nty, )* }
 
-        impl $Nested {
-            /// The initial values.
-            const INITIAL: &'static $Nested = &$Nested { $($nfield: $ninit,)* };
-        }
-
-        impl Default for $Nested {
-            fn default() -> Self { $Nested::INITIAL.clone() }
-        }
-
-        impl Field for Rc<$Nested> {
-            fn feed<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
-            fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
-        }
-
-        impl ComputedStyle {
-            #[doc = concat!("The values of [`", stringify!($Nested), "`].")]
-            pub fn $nested(&self) -> &$Nested {
-                self.$outer.$nested.as_deref().unwrap_or($Nested::INITIAL)
+            impl $Nested {
+                /// The initial values.
+                const INITIAL: &'static $Nested = &$Nested { $($nfield: $ninit,)* };
             }
-        }
+
+            impl Default for $Nested {
+                fn default() -> Self { $Nested::INITIAL.clone() }
+            }
+
+            impl Field for Rc<$Nested> {
+                fn feed<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
+                fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
+            }
+
+            impl ComputedStyle {
+                #[doc = concat!("The values of [`", stringify!($Nested), "`].")]
+                pub fn $nested(&self) -> &$Nested {
+                    self.$outer.$nested.as_deref().unwrap_or($Nested::INITIAL)
+                }
+            }
+        )*
 
         $(
             $(#[$gm])*
@@ -66,38 +74,38 @@ macro_rules! longhands {
         /// A longhand property.
         #[allow(missing_docs)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[repr(u8)]
-        pub enum PropertyId { $($($Id,)*)* $($NId,)* }
+        #[repr(u16)]
+        pub enum PropertyId { $($($Id,)*)* $($($NId,)*)* }
 
         impl PropertyId {
             /// Every longhand.
-            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $(PropertyId::$NId,)*];
+            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $($(PropertyId::$NId,)*)*];
 
             /// The CSS name.
             pub fn name(self) -> &'static str {
-                match self { $($(PropertyId::$Id => $css,)*)* $(PropertyId::$NId => $ncss,)* }
+                match self { $($(PropertyId::$Id => $css,)*)* $($(PropertyId::$NId => $ncss,)*)* }
             }
 
             /// Whether the property inherits by default.
             pub fn inherited(self) -> bool {
-                match self { $($(PropertyId::$Id => $inherited,)*)* $(PropertyId::$NId => false,)* }
+                match self { $($(PropertyId::$Id => $inherited,)*)* $($(PropertyId::$NId => $ninherited,)*)* }
             }
         }
 
         /// A computed value of one longhand.
         #[derive(Clone, Debug, PartialEq)]
-        pub(crate) enum Value { $($($Id($ty),)*)* $($NId($nty),)* }
+        pub(crate) enum Value { $($($Id($ty),)*)* $($($NId($nty),)*)* }
 
         impl Value {
             pub fn id(&self) -> PropertyId {
-                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $(Value::$NId(_) => PropertyId::$NId,)* }
+                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* }
             }
         }
 
         pub(crate) fn parse_longhand(id: PropertyId, input: &mut Parser, cx: &Cx) -> Res<Value> {
             match id {
                 $($(PropertyId::$Id => $parse(input, cx).map(Value::$Id),)*)*
-                $(PropertyId::$NId => $nparse(input, cx).map(Value::$NId),)*
+                $($(PropertyId::$NId => $nparse(input, cx).map(Value::$NId),)*)*
             }
         }
 
@@ -107,10 +115,10 @@ macro_rules! longhands {
                 $(if !Rc::ptr_eq(&self.$group, &other.$group) {
                     $(if self.$group.$field != other.$group.$field { f(PropertyId::$Id) })*
                 })*
-                if self.$outer.$nested != other.$outer.$nested {
+                $(if self.$outer.$nested != other.$outer.$nested {
                     let (a, b) = (self.$nested(), other.$nested());
                     $(if a.$nfield != b.$nfield { f(PropertyId::$NId) })*
-                }
+                })*
             }
 
             /// Sets a longhand; leaves a group shared if nothing changes.
@@ -119,12 +127,20 @@ macro_rules! longhands {
                     $($(Value::$Id(v) => {
                         if self.$group.$field != *v { Rc::make_mut(&mut self.$group).$field = v.clone(); }
                     })*)*
-                    $(Value::$NId(v) => {
+                    $($(Value::$NId(v) => {
                         if self.$nested().$nfield != *v {
                             let own = Rc::make_mut(&mut self.$outer).$nested.get_or_insert_default();
                             Rc::make_mut(own).$nfield = v.clone();
                         }
-                    })*
+                    })*)*
+                }
+            }
+
+            /// The value of a longhand.
+            pub(crate) fn value(&self, id: PropertyId) -> Value {
+                match id {
+                    $($(PropertyId::$Id => Value::$Id(self.$group.$field.clone()),)*)*
+                    $($(PropertyId::$NId => Value::$NId(self.$nested().$nfield.clone()),)*)*
                 }
             }
 
@@ -136,7 +152,7 @@ macro_rules! longhands {
                             Rc::make_mut(&mut self.$group).$field = from.$group.$field.clone();
                         }
                     })*)*
-                    $(PropertyId::$NId => self.set(&Value::$NId(from.$nested().$nfield.clone())),)*
+                    $($(PropertyId::$NId => self.set(&Value::$NId(from.$nested().$nfield.clone())),)*)*
                 }
             }
         }
@@ -146,6 +162,12 @@ macro_rules! longhands {
 /// Fields without a CSS property use a name that no author can write.
 fn internal<T>(_: &mut Parser, _: &Cx) -> Res<T> {
     p::err()
+}
+
+fn blend_modes(input: &mut Parser, cx: &Cx) -> Res<List<BlendMode>> {
+    let all = p::layers(input, cx, p::blend_mode)?;
+    let normal = all.iter().all(|m| *m == BlendMode::Normal);
+    Ok(if normal { List::EMPTY } else { all })
 }
 
 longhands! {
@@ -247,6 +269,8 @@ longhands! {
         /// The number of the innermost container around the content of the
         /// element that queries can ask for its size; 0 is none.
         "-lean-container" container: u16 = 0, Container, internal;
+        /// What few pages set; see [`ComputedStyle::fine`].
+        "-lean-fine" fine: Option<Rc<FineStyle>> = None, Fine, internal;
     }
 
     /// Box generation, size and position.
@@ -558,12 +582,183 @@ longhands! {
         "appearance" appearance: Appearance = Appearance::None, Appearance, p::appearance;
         /// What [`ComputedStyle::scroll`] gives, if any of it was set.
         "-lean-scroll" scroll: Option<Rc<ScrollStyle>> = None, Scroll, internal;
+        /// What [`ComputedStyle::motion`] gives, if any of it was set.
+        "-lean-motion" motion: Option<Rc<MotionStyle>> = None, Motion, internal;
+        /// What [`ComputedStyle::extra`] gives, if any of it was set.
+        "-lean-extra" extra: Option<Rc<ExtraStyle>> = None, Extra, internal;
+        /// Set while animations of transforms or `opacity` run, so that the
+        /// layers stay the same: 1 is a stacking context, 2 holds fixed boxes.
+        "-lean-moving" moving: u8 = 0, Moving, internal;
+        /// Which colours were written in a way that makes them change through
+        /// Oklab, one bit per property.
+        "-lean-modern-colors" modern_colors: u16 = 0, ModernColors, internal;
+    }
+
+    ;
+    /// Text and fonts in detail, and other inherited properties that few
+    /// pages set. See [`ComputedStyle::fine`].
+    fine: FineStyle in text, inherited = true {
+        /// Light, dark or both; form controls, scrollbars and `light-dark()` go by it.
+        "color-scheme" color_scheme: ColorSchemes = ColorSchemes::NORMAL, ColorScheme, x::color_scheme;
+        /// The bar where text is typed; `None` is `auto`, the text colour.
+        "caret-color" caret_color: Option<Color> = None, CaretColor, p::auto_color;
+        /// From the text to the underline; percentages refer to the font size.
+        "text-underline-offset" text_underline_offset: Option<LengthPercentage> = None, TextUnderlineOffset, x::underline_offset;
+        /// Whether lines leave out letters that they would cross.
+        "text-decoration-skip-ink" text_decoration_skip_ink: SkipInk = SkipInk::Auto, TextDecorationSkipInk, p::skip_ink;
+        /// Marks at each letter.
+        "text-emphasis-style" text_emphasis_style: EmphasisStyle = EmphasisStyle::None, TextEmphasisStyle, x::emphasis_style;
+        /// Their colour.
+        "text-emphasis-color" text_emphasis_color: Color = Color::Current, TextEmphasisColor, p::color;
+        /// Where they are.
+        "text-emphasis-position" text_emphasis_position: EmphasisPosition = EmphasisPosition { under: false, left: false }, TextEmphasisPosition, x::emphasis_position;
+        /// The colour of the letters without the lines.
+        "-webkit-text-fill-color" text_fill_color: Color = Color::Current, TextFillColor, p::color;
+        /// The colour of the outline of the letters.
+        "-webkit-text-stroke-color" text_stroke_color: Color = Color::Current, TextStrokeColor, p::color;
+        /// Its width in px, half of it inside.
+        "-webkit-text-stroke-width" text_stroke_width: f32 = 0.0, TextStrokeWidth, p::line_width;
+        /// Alignment of the last line and of lines before a forced break.
+        "text-align-last" text_align_last: TextAlignLast = TextAlignLast::Auto, TextAlignLast, p::text_align_last;
+        /// Where justified lines get more room.
+        "text-justify" text_justify: TextJustify = TextJustify::Auto, TextJustify, p::text_justify;
+        /// Speed or beauty.
+        "text-rendering" text_rendering: TextRendering = TextRendering::Auto, TextRendering, p::text_rendering;
+        /// How strict the rules for line breaks are.
+        "line-break" line_break: LineBreak = LineBreak::Auto, LineBreak, p::line_break;
+        /// Punctuation that may stand outside of the line.
+        "hanging-punctuation" hanging_punctuation: HangingSet = HangingSet::NONE, HangingPunctuation, x::hanging;
+        /// What `text-box-trim` trims to.
+        "text-box-edge" text_box_edge: TextBoxEdge = TextBoxEdge::Auto, TextBoxEdge, x::text_box_edge;
+        /// Lines to keep before a break.
+        "orphans" orphans: u16 = 2, Orphans, x::lines;
+        /// Lines to keep after a break.
+        "widows" widows: u16 = 2, Widows, x::lines;
+        /// OpenType features, by tag.
+        "font-feature-settings" font_feature_settings: List<FontSetting> = List::EMPTY, FontFeatureSettings, x::font_features;
+        /// Axes of variable fonts, by tag.
+        "font-variation-settings" font_variation_settings: List<FontSetting> = List::EMPTY, FontVariationSettings, x::font_variations;
+        /// Kerning.
+        "font-kerning" font_kerning: FontKerning = FontKerning::Auto, FontKerning, p::font_kerning;
+        /// Whether the `opsz` axis follows the font size.
+        "font-optical-sizing" font_optical_sizing: OpticalSizing = OpticalSizing::Auto, FontOpticalSizing, p::optical_sizing;
+        /// Ligatures.
+        "font-variant-ligatures" font_variant_ligatures: LigatureSet = LigatureSet::NONE, FontVariantLigatures, x::ligatures;
+        /// The look of digits.
+        "font-variant-numeric" font_variant_numeric: NumericSet = NumericSet::NONE, FontVariantNumeric, x::numeric;
+        /// The look of Chinese characters.
+        "font-variant-east-asian" font_variant_east_asian: EastAsianSet = EastAsianSet::NONE, FontVariantEastAsian, x::east_asian;
+        /// Letters made for super- and subscripts.
+        "font-variant-position" font_variant_position: FontVariantPosition = FontVariantPosition::Normal, FontVariantPosition, p::font_variant_position;
+        /// Coloured or plain.
+        "font-variant-emoji" font_variant_emoji: FontVariantEmoji = FontVariantEmoji::Normal, FontVariantEmoji, p::font_variant_emoji;
+        /// Makes fonts equally large to the eye.
+        "font-size-adjust" font_size_adjust: Option<FontSizeAdjust> = None, FontSizeAdjust, x::font_size_adjust;
+        /// Colours of coloured fonts.
+        "font-palette" font_palette: FontPalette = FontPalette::Normal, FontPalette, x::font_palette;
+        /// The OpenType language to use.
+        "font-language-override" font_language_override: Option<Rc<str>> = None, FontLanguageOverride, x::language_override;
+        /// Whether phones may make text larger.
+        "text-size-adjust" text_size_adjust: TextSizeAdjust = TextSizeAdjust::Auto, TextSizeAdjust, x::text_size_adjust;
+        /// What stands at the end of a hyphenated line.
+        "hyphenate-character" hyphenate_character: Option<Rc<str>> = None, HyphenateCharacter, x::auto_string;
+        /// How short words and their parts may be.
+        "hyphenate-limit-chars" hyphenate_limit_chars: HyphenLimits = HyphenLimits([None; 3]), HyphenateLimitChars, x::hyphen_limits;
+        /// Whether sizes can change to and from `auto`.
+        "interpolate-size" interpolate_size: InterpolateSize = InterpolateSize::NumericOnly, InterpolateSize, p::interpolate_size;
+        /// Whether backgrounds are printed.
+        "print-color-adjust" print_color_adjust: PrintColorAdjust = PrintColorAdjust::Economy, PrintColorAdjust, p::print_color_adjust;
+        /// Whether the user's own colours replace these.
+        "forced-color-adjust" forced_color_adjust: ForcedColorAdjust = ForcedColorAdjust::Auto, ForcedColorAdjust, p::forced_color_adjust;
+        /// What flashes when a link is tapped.
+        "-webkit-tap-highlight-color" tap_highlight_color: Color = Color::TRANSPARENT, TapHighlightColor, p::color;
+        /// How the edges of letters are drawn.
+        "-webkit-font-smoothing" font_smoothing: FontSmoothing = FontSmoothing::Auto, FontSmoothing, p::font_smoothing;
+    }
+
+    ;
+    /// What few pages set and does not inherit. See [`ComputedStyle::extra`].
+    extra: ExtraStyle in rare, inherited = false {
+        /// Whether the user can change the size.
+        "resize" resize: Resize = Resize::None, Resize, p::resize;
+        /// What fingers do without the page.
+        "touch-action" touch_action: TouchAction = TouchAction::NONE, TouchAction, x::touch_action;
+        /// Whether scrolling may hold on to this.
+        "overflow-anchor" overflow_anchor: OverflowAnchor = OverflowAnchor::Auto, OverflowAnchor, p::overflow_anchor;
+        /// Whether form controls are as large as their text.
+        "field-sizing" field_sizing: FieldSizing = FieldSizing::Fixed, FieldSizing, p::field_sizing;
+        /// The distance of the viewer in px, for what is inside.
+        "perspective" perspective: Option<f32> = None, Perspective, x::perspective;
+        /// Where the viewer is.
+        "perspective-origin" perspective_origin: Position2D = CENTER, PerspectiveOrigin, p::position_2d;
+        /// Whether what is inside shares the space.
+        "transform-style" transform_style: TransformStyle = TransformStyle::Flat, TransformStyle, p::transform_style;
+        /// Whether the back is seen.
+        "backface-visibility" backface_visibility: BackfaceVisibility = BackfaceVisibility::Visible, BackfaceVisibility, p::backface_visibility;
+        /// The box that transforms refer to.
+        "transform-box" transform_box: TransformBox = TransformBox::ViewBox, TransformBox, p::transform_box;
+        /// Borders at breaks.
+        "box-decoration-break" box_decoration_break: BoxDecorationBreak = BoxDecorationBreak::Slice, BoxDecorationBreak, p::box_decoration_break;
+        /// By layer; empty is `normal`.
+        "background-blend-mode" background_blend_mode: List<BlendMode> = List::EMPTY, BackgroundBlendMode, blend_modes;
+        /// The room above and below the text that is taken away.
+        "text-box-trim" text_box_trim: TextBoxTrim = TextBoxTrim::None, TextBoxTrim, p::text_box_trim;
+        /// An image in place of the border.
+        "border-image-source" border_image_source: BackgroundImage = BackgroundImage::None, BorderImageSource, x::image_source;
+        /// Where it is cut.
+        "border-image-slice" border_image_slice: ImageSlice = ImageSlice::FULL, BorderImageSlice, x::image_slice;
+        /// How wide the parts are.
+        "border-image-width" border_image_width: [ImageSide; 4] = [const { ImageSide::Number(1.0) }; 4], BorderImageWidth, x::image_width;
+        /// How far it goes out of the box.
+        "border-image-outset" border_image_outset: [ImageSide; 4] = [const { ImageSide::Number(0.0) }; 4], BorderImageOutset, x::image_outset;
+        /// How the sides are filled.
+        "border-image-repeat" border_image_repeat: ImageRepeat = ImageRepeat { x: BorderRepeat::Stretch, y: BorderRepeat::Stretch }, BorderImageRepeat, x::image_repeat;
+        /// The same for a mask.
+        "mask-border-source" mask_border_source: BackgroundImage = BackgroundImage::None, MaskBorderSource, x::image_source;
+        /// See `border-image-slice`.
+        "mask-border-slice" mask_border_slice: ImageSlice = ImageSlice::NOTHING, MaskBorderSlice, x::image_slice;
+        /// See `border-image-width`.
+        "mask-border-width" mask_border_width: [ImageSide; 4] = [const { ImageSide::Auto }; 4], MaskBorderWidth, x::image_width;
+        /// See `border-image-outset`.
+        "mask-border-outset" mask_border_outset: [ImageSide; 4] = [const { ImageSide::Number(0.0) }; 4], MaskBorderOutset, x::image_outset;
+        /// See `border-image-repeat`.
+        "mask-border-repeat" mask_border_repeat: ImageRepeat = ImageRepeat { x: BorderRepeat::Stretch, y: BorderRepeat::Stretch }, MaskBorderRepeat, x::image_repeat;
+        /// What of the image is the mask.
+        "mask-border-mode" mask_border_mode: MaskBorderMode = MaskBorderMode::Alpha, MaskBorderMode, p::mask_border_mode;
+        /// The path that the box is on.
+        "offset-path" offset_path: Option<Rc<OffsetPath>> = None, OffsetPath, x::offset_path;
+        /// How far along.
+        "offset-distance" offset_distance: LengthPercentage = LengthPercentage::ZERO, OffsetDistance, p::length_percentage;
+        /// How it is turned.
+        "offset-rotate" offset_rotate: OffsetRotate = OffsetRotate { auto: true, angle: 0.0 }, OffsetRotate, x::offset_rotate;
+        /// The point of the box that is on the path; `None` is `transform-origin`.
+        "offset-anchor" offset_anchor: Option<Position2D> = None, OffsetAnchor, x::auto_position;
+        /// Where rays start.
+        "offset-position" offset_position: OffsetPosition = OffsetPosition::Normal, OffsetPosition, x::offset_position;
+        /// Lines of SVGs that keep their width.
+        "vector-effect" vector_effect: VectorEffect = VectorEffect::None, VectorEffect, p::vector_effect;
+        /// What of a `<mask>` counts.
+        "mask-type" mask_type: MaskType = MaskType::Luminance, MaskType, p::mask_type;
+        /// Its name in a view transition.
+        "view-transition-name" view_transition_name: Option<Rc<str>> = None, ViewTransitionName, x::none_or_name;
+        /// How far `overflow: clip` lets out.
+        "overflow-clip-margin" overflow_clip_margin: ClipMargin = ClipMargin { from: BackgroundBox::PaddingBox, margin: 0.0 }, OverflowClipMargin, x::clip_margin;
+        /// A factor for all sizes, which are not changed by it here.
+        "zoom" zoom: f32 = 1.0, Zoom, x::zoom;
+        /// The shape that lines next to a float follow.
+        "shape-outside" shape_outside: Option<Rc<FloatShape>> = None, ShapeOutside, x::float_shape;
+        /// Room around it; percentages refer to the width of the containing block.
+        "shape-margin" shape_margin: LengthPercentage = LengthPercentage::ZERO, ShapeMargin, p::positive;
+        /// How opaque an image has to be to count.
+        "shape-image-threshold" shape_image_threshold: f32 = 0.0, ShapeImageThreshold, p::opacity;
+        /// Which line of an inline block is on the line.
+        "baseline-source" baseline_source: BaselineSource = BaselineSource::Auto, BaselineSource, p::baseline_source;
     }
 
     ;
     /// How a box is scrolled, and how its place counts for boxes around it
     /// that are. See [`ComputedStyle::scroll`].
-    scroll: ScrollStyle in rare {
+    scroll: ScrollStyle in rare, inherited = false {
         /// Whether scrolling by scripts and links takes time.
         "scroll-behavior" scroll_behavior: ScrollBehavior = ScrollBehavior::Auto, ScrollBehavior, p::scroll_behavior;
         /// What happens at the left and right end.
@@ -598,6 +793,41 @@ longhands! {
         /// Whether there is room for a scrollbar that is not needed.
         "scrollbar-gutter" scrollbar_gutter: ScrollbarGutter = ScrollbarGutter::Auto, ScrollbarGutter, p::scrollbar_gutter;
     }
+
+    ;
+    /// Animations and transitions. See [`ComputedStyle::motion`]. The lists
+    /// repeat to match the names or properties; empty ones have the initial
+    /// value.
+    motion: MotionStyle in rare, inherited = false {
+        /// Empty is `none`.
+        "animation-name" animation_name: List<AnimationName> = List::EMPTY, AnimationName, m::animation_name;
+        /// `auto` is 0.
+        "animation-duration" animation_duration: List<Time> = List::EMPTY, AnimationDuration, m::animation_duration;
+        /// Initially `ease`.
+        "animation-timing-function" animation_timing_function: List<Easing> = List::EMPTY, AnimationTimingFunction, m::easings;
+        /// Initially 1; may be infinite.
+        "animation-iteration-count" animation_iteration_count: List<f32> = List::EMPTY, AnimationIterationCount, m::counts;
+        /// Initially `normal`.
+        "animation-direction" animation_direction: List<AnimationDirection> = List::EMPTY, AnimationDirection, m::directions;
+        /// Initially `running`.
+        "animation-play-state" animation_play_state: List<AnimationPlayState> = List::EMPTY, AnimationPlayState, m::play_states;
+        /// Initially 0.
+        "animation-delay" animation_delay: List<Time> = List::EMPTY, AnimationDelay, m::delays;
+        /// Initially `none`.
+        "animation-fill-mode" animation_fill_mode: List<AnimationFill> = List::EMPTY, AnimationFillMode, m::fills;
+        /// Initially `replace`.
+        "animation-composition" animation_composition: List<Composite> = List::EMPTY, AnimationComposition, m::composites;
+        /// Empty is `all`.
+        "transition-property" transition_property: List<TransitionProperty> = List::EMPTY, TransitionProperty, m::transition_property;
+        /// Initially 0.
+        "transition-duration" transition_duration: List<Time> = List::EMPTY, TransitionDuration, m::durations;
+        /// Initially `ease`.
+        "transition-timing-function" transition_timing_function: List<Easing> = List::EMPTY, TransitionTimingFunction, m::easings;
+        /// Initially 0.
+        "transition-delay" transition_delay: List<Time> = List::EMPTY, TransitionDelay, m::delays;
+        /// Initially `normal`.
+        "transition-behavior" transition_behavior: List<TransitionBehavior> = List::EMPTY, TransitionBehavior, m::behaviors;
+    }
 }
 
 const SQUARE: CornerRadius = CornerRadius {
@@ -608,6 +838,25 @@ const CENTER: Position2D = Position2D {
     x: LengthPercentage::Percent(0.5),
     y: LengthPercentage::Percent(0.5),
 };
+
+/// A set of longhands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdSet([u64; 5]);
+
+impl IdSet {
+    pub fn add(&mut self, id: PropertyId) {
+        self.0[id as usize / 64] |= 1 << (id as usize % 64);
+    }
+    pub fn has(&self, id: PropertyId) -> bool {
+        self.0[id as usize / 64] >> (id as usize % 64) & 1 != 0
+    }
+    pub fn add_all(&mut self, other: &IdSet) {
+        self.0.iter_mut().zip(other.0).for_each(|(a, b)| *a |= b);
+    }
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// The computed values of an element, in four shared groups.
 ///
@@ -749,6 +998,7 @@ impl ComputedStyle {
             || r.contain.0 & 3 != 0
             || r.content_visibility != ContentVisibility::Visible
             || r.will_change == Effect::Contains
+            || r.moving & 2 != 0
             || !(r.filter.is_empty() && r.backdrop_filter.is_empty())
     }
 
@@ -761,6 +1011,7 @@ impl ComputedStyle {
         r.opacity < 1.0
             || self.holds_fixed()
             || effects != [Effect::None; 2]
+            || r.moving != 0
             || r.mix_blend_mode != BlendMode::Normal
             || r.clip_path.is_some()
             || !r.mask_image.is_empty()

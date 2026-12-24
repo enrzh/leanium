@@ -500,6 +500,7 @@ impl Page {
                 state.size = Some(size);
                 self.session.command(Command::Resize(size), now);
             }
+            Order::ReduceMotion(on) => self.session.command(Command::ReduceMotion(on), now),
             Order::Shown(on) => {
                 state.shown = on;
                 self.set_shown(on);

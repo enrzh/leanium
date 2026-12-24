@@ -1,0 +1,391 @@
+//! CSS animations and transitions.
+//!
+//! `lean_style` knows what moves and when; this gives it the time, once per
+//! frame, and asks when the next frame is worth it. A page without anything
+//! that moves where somebody sees it is not woken.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{DomView, EventData, EventTarget, TrustedEvent};
+use lean_layout::Change;
+use lean_paint::Rect;
+use lean_style::{AnimationEvent, AnimationEventKind, ComputedStyle, Damage, RestyleResult, StyleMap, Tick, TransformOp};
+
+use super::view::{bring_up, View};
+use super::{Engine, PageSession, Probe};
+use crate::incremental::for_layout;
+use crate::places::shift;
+use crate::script_host::too_deep;
+use crate::shadow::{around, Sheets};
+
+/// Between two frames, the time stands still for scripts. If no frame has come
+/// for this long, none is on its way.
+const STILL: Duration = Duration::from_millis(50);
+/// Shadows and outlines reach this far beyond a box.
+const EDGE: f32 = 100.0;
+/// Events that nobody has collected.
+const MAX_EVENTS: usize = 10_000;
+
+/// Where an element was laid out, transforms aside.
+#[derive(Clone, Copy)]
+struct Spot {
+    /// The node whose box it is: the element, or what is around it.
+    node: NodeId,
+    rect: Rect,
+    fixed: bool,
+    /// Something around it is transformed, which may move as well.
+    carried: bool,
+}
+
+pub(super) struct Moves {
+    /// The time is 0 here.
+    began: Instant,
+    /// What the time in the context stands for.
+    at: Instant,
+    /// Without it, nothing moves.
+    is_on: bool,
+    /// A frame is being made: the time stays until it is ready.
+    in_frame: bool,
+    /// So it does until the script that has looked at something is done.
+    is_told: bool,
+    tick: Tick,
+    /// What scripts have not heard of yet.
+    events: Vec<AnimationEvent>,
+    /// When something moves next, for this layout and offset. `None` if that
+    /// has to be asked.
+    next: Cell<Option<(Place, Option<Instant>)>>,
+    /// Elements that keep the style they have, as nobody sees them move.
+    unseen: RefCell<HashSet<NodeId>>,
+    /// The time for which everything is right, those included.
+    whole: Option<f64>,
+    /// Those of a layout, by the count of [`View::geometry`].
+    spots: RefCell<(u64, HashMap<NodeId, Option<Spot>>)>,
+    /// `animationiteration` is listened to.
+    iterates: bool,
+}
+
+type Place = (u64, (f32, f32));
+
+impl Moves {
+    pub fn new(is_on: bool) -> Moves {
+        let now = Instant::now();
+        Moves {
+            began: now,
+            at: now,
+            is_on,
+            in_frame: false,
+            is_told: false,
+            tick: Tick::default(),
+            events: Vec::new(),
+            next: Cell::new(None),
+            unseen: RefCell::default(),
+            whole: None,
+            spots: RefCell::default(),
+            iterates: false,
+        }
+    }
+
+    /// The styles are others now.
+    pub fn changed(&self) {
+        self.next.set(None);
+    }
+
+    fn time(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.began).as_secs_f64() * 1000.0
+    }
+
+    fn moment(&self, time: f64) -> Instant {
+        // Rounded up, so that the time has come by then.
+        let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(Duration::from_secs(1 << 32));
+        self.began + after + Duration::from_nanos(1000)
+    }
+}
+
+/// Whether the transforms of an element may bring it anywhere. Turning it and
+/// making it larger does not.
+fn travels(s: &ComputedStyle) -> bool {
+    let r = &*s.rare;
+    let ops = || [&r.translate, &r.rotate, &r.scale, &r.transform].into_iter().flat_map(|l| l.iter());
+    // Without any, it is not known what is to come.
+    ops().next().is_none() || ops().any(|o| matches!(o, TransformOp::Translate(..) | TransformOp::Matrix(_)))
+}
+
+impl View {
+    /// Goes to the time of a new frame.
+    fn begin_frame(&mut self, now: Instant) {
+        let m = &mut self.moves;
+        m.in_frame = true;
+        if m.is_on {
+            (m.at, self.cx.now) = (now, Some(m.time(now)));
+        }
+    }
+
+    pub(super) fn end_frame(&mut self) {
+        self.moves.in_frame = false;
+        self.moves.is_told = false;
+    }
+
+    pub(super) fn end_task(&mut self) {
+        self.moves.is_told = false;
+    }
+
+    /// Has the time right for styles that begin to move now. It is that of the
+    /// last frame if there was one just before.
+    pub(super) fn keep_time(&mut self) {
+        let now = Instant::now();
+        let m = &mut self.moves;
+        m.changed();
+        if m.is_on && !m.in_frame && !m.is_told && (self.cx.now.is_none() || now > m.at + STILL) {
+            (m.at, self.cx.now) = (now, Some(m.time(now)));
+        }
+        m.is_told = true;
+    }
+
+    /// When something moves next, where somebody sees it, or an animation has
+    /// something to tell.
+    fn moves_at(&self, doc: &Document) -> Option<Instant> {
+        let m = &self.moves;
+        let styles = self.styles.as_ref().filter(|s| m.is_on && s.has_animations())?;
+        let place = (self.geometry, self.scroll);
+        if let Some((_, next)) = m.next.get().filter(|n| n.0 == place) {
+            return next;
+        }
+        m.unseen.borrow_mut().clear();
+        let next = styles.next_tick(&self.cx, &|node, damage| {
+            // What needs layout can move others.
+            let seen = damage >= Damage::Relayout || self.sees(doc, styles, node);
+            if !seen {
+                m.unseen.borrow_mut().insert(node);
+            }
+            seen
+        });
+        let next = next.map(|t| m.moment(t));
+        m.next.set(Some((place, next)));
+        next
+    }
+
+    /// Whether an element that moves may be in the window. When in doubt, it is.
+    fn sees(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
+        let Some(layout) = &self.layout else { return true };
+        let spot = {
+            let spots = &mut *self.moves.spots.borrow_mut();
+            if spots.0 != self.geometry {
+                *spots = (self.geometry, HashMap::new());
+            }
+            *spots.1.entry(node).or_insert_with(|| self.spot(doc, styles, node))
+        };
+        let Some(spot) = spot else { return false };
+        let mut r = spot.rect;
+        if spot.carried {
+            r = layout.transformed(spot.node, r, &mut self.index.borrow_mut());
+        }
+        if !spot.fixed {
+            (r.x, r.y) = (r.x - self.scroll.0, r.y - self.scroll.1);
+        }
+        let size = self.viewport();
+        // Turned about any point of it, it stays within its diagonal.
+        let mut room = EDGE + r.width.hypot(r.height);
+        if doc.children(node).any(|c| doc.is_element(c)) {
+            // Those inside may stick out.
+            room = room.max(size.width.max(size.height));
+        }
+        if styles.get(node).is_none_or(|s| travels(s)) {
+            room = room.max(2.0 * size.width.max(size.height));
+        }
+        r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
+    }
+
+    fn spot(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> Option<Spot> {
+        let layout = self.layout.as_ref()?;
+        let index = &mut *self.index.borrow_mut();
+        // Parts of drawings have no box, but the drawing has.
+        let within = around(doc, node).take_while(|n| doc.is_element(*n));
+        let mut out = std::iter::once(node).chain(within);
+        let (node, rect) = out.find_map(|n| {
+            let rect = layout.node_rect_with(n, index);
+            // Anything else without a box shows nothing.
+            let is_part = || doc.tag(n) != Some(a::SVG) && around(doc, n).any(|n| doc.tag(n) == Some(a::SVG));
+            match rect {
+                Some(r) => Some(Some((n, r))),
+                None if is_part() => None,
+                None => Some(None),
+            }
+        })??;
+        let ((dx, dy), fixed) = shift(doc, styles, &self.scrolls, node);
+        let carried = around(doc, node).any(|n| styles.get(n).is_some_and(|s| s.is_transformed()));
+        Some(Spot { node, rect: Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed, carried })
+    }
+
+    /// Moves everything on that is seen, or `all`. Returns what that means for
+    /// the layout, `None` for a new one, and how many of the first changes can
+    /// have brought new pictures. The styles have to be up to date.
+    fn tick(&mut self, doc: &Document, sheets: Sheets, all: bool) -> Option<(Vec<Change>, Vec<Change>)> {
+        let cx = self.cx.clone();
+        let cx = sheets.dress(&cx, Some(&self.states));
+        let m = &mut self.moves;
+        let Some(styles) = &mut self.styles else { return Some(Default::default()) };
+        let unseen = if all { HashSet::new() } else { m.unseen.take() };
+        m.whole = cx.now.filter(|_| all);
+        styles.set_iteration_events(m.iterates);
+        let is_seen = |n: NodeId, d: Damage| all || d >= Damage::Relayout || !unseen.contains(&n);
+        styles.tick(doc, &cx, sheets.document, &[], &is_seen, &mut m.tick);
+        m.changed();
+        m.events.append(&mut m.tick.events);
+        m.events.truncate(MAX_EVENTS);
+        let result = RestyleResult { changed: std::mem::take(&mut m.tick.changed), full: m.tick.full, ..Default::default() };
+        let changes = for_layout(doc, styles, &[], &result, &[]);
+        // Until layers can move by themselves, what is painted changes.
+        let moved = m.tick.composited.drain(..).map(|c| (c.node, Damage::Repaint)).collect();
+        let result = RestyleResult { changed: moved, ..Default::default() };
+        let moved = for_layout(doc, styles, &[], &result, &[]);
+        changes.zip(moved)
+    }
+
+    /// The same while scripts may look at it: the layout follows when it is
+    /// asked for, or with the frame.
+    fn tick_live(&mut self, doc: &Document, sheets: Sheets, all: bool) {
+        let result = self.tick(doc, sheets, all);
+        if result.as_ref().is_some_and(|(c, m)| c.is_empty() && m.is_empty()) {
+            return;
+        }
+        self.layout_version = None;
+        self.computed = true;
+        let (all, changed) = match result {
+            Some((changed, moved)) => (Some(changed.iter().chain(&moved).cloned().collect()), Some(changed)),
+            None => (None, None),
+        };
+        self.look.add(doc, all);
+        self.touched = match (self.touched.take(), changed) {
+            (Some(mut all), Some(new)) if all.len() + new.len() < 4000 => {
+                all.extend(new);
+                Some(all)
+            }
+            _ => None,
+        };
+    }
+
+    /// Script looks at styles: those that keep still because nobody sees them
+    /// have to be right as well.
+    pub(super) fn show_moves(&mut self, doc: &Document, sheets: Sheets) {
+        self.tick_live(doc, sheets, true);
+    }
+
+    /// Whether [`show_moves`](Self::show_moves) has something to do: once for
+    /// each script that looks.
+    pub(super) fn hides_moves(&mut self) -> bool {
+        let hides = self.is_paused() || !self.moves.unseen.borrow().is_empty();
+        if !hides || self.styles.as_ref().is_none_or(|s| !s.has_animations()) {
+            return false;
+        }
+        self.keep_time();
+        self.moves.whole != self.cx.now
+    }
+}
+
+impl PageSession<'_> {
+    /// When there is something to do for [`move_on`](Self::move_on).
+    pub(super) fn moves_at(&self) -> Option<Instant> {
+        if !self.visible || self.parked || self.frozen || self.is_gone() {
+            return None;
+        }
+        let v = self.view.borrow();
+        if v.is_paused() || v.styles.as_ref().is_none_or(|s| !s.has_animations()) {
+            return None;
+        }
+        self.engine.doc(|doc| v.moves_at(doc))
+    }
+
+    pub(super) fn begin_frame(&mut self, now: Instant) {
+        self.view.borrow_mut().begin_frame(now);
+    }
+
+    /// Moves what is animated to the time of this frame, and tells scripts what
+    /// has begun and ended.
+    pub(super) fn move_on(&mut self, now: Instant) {
+        if self.moves_at().is_none_or(|t| t > now) || self.engine.doc(too_deep) {
+            return;
+        }
+        if matches!(self.engine, Engine::Live(_)) && !self.view.borrow().look.is_kept() {
+            // From here on, it is known what scripts do.
+            if self.is_outdated() {
+                self.refresh_now();
+            }
+            if !self.is_outdated() {
+                self.version(Probe::Fresh);
+            }
+            self.view.borrow_mut().begin_frame(now);
+        } else if matches!(self.engine, Engine::Still(_)) && self.pending.any() {
+            // It is laid out in a moment, and moves with the next frame.
+            return;
+        }
+        {
+            let services = &mut *self.services.borrow_mut();
+            let v = &mut *self.view.borrow_mut();
+            self.engine.view(|doc, dom: Option<&DomView>| {
+                if let Some(dom) = dom {
+                    bring_up(services, v, dom, false);
+                } else if services.refresh_sheets(&v.cx, doc) {
+                    services.follow_scopes(&v.cx, doc, None, None);
+                }
+                let defined = |n| dom.is_some_and(|v| v.is_defined(n));
+                let sheets = services.sheets(&defined);
+                // It may be others now that are seen.
+                v.moves_at(doc);
+                if dom.is_some() {
+                    return v.tick_live(doc, sheets, false);
+                }
+                match v.tick(doc, sheets, false) {
+                    Some((mut changes, moved)) => {
+                        changes.extend(moved);
+                        if !changes.is_empty() {
+                            v.update(doc, sheets, &changes);
+                        }
+                    }
+                    None => v.lay_out(doc, sheets),
+                }
+            });
+        }
+        self.tell_moves();
+    }
+
+    /// Dispatches the events of animations.
+    fn tell_moves(&mut self) {
+        let events = std::mem::take(&mut self.view.borrow_mut().moves.events);
+        for e in events {
+            use AnimationEventKind::{Cancel, Finish, Remove};
+            // Those are for objects that only script makes.
+            if matches!(e.kind, Finish | Cancel | Remove) {
+                continue;
+            }
+            let name = e.kind.as_str();
+            if !self.heard(&[name]) || !self.engine.doc(|d| d.is_alive(e.node)) {
+                continue;
+            }
+            let event = TrustedEvent {
+                bubbles: true,
+                cancelable: e.kind == AnimationEventKind::TransitionEnd,
+                composed: false,
+                ..TrustedEvent::new(name, EventData::Plain)
+            };
+            self.stir(|js| js.dispatch(EventTarget::Node(e.node), &event));
+        }
+    }
+
+    /// Scripts have run and may listen to something else.
+    pub(super) fn follow_iterations(&mut self) {
+        if !self.view.borrow().styles.as_ref().is_some_and(StyleMap::has_animations) {
+            return;
+        }
+        let on = self.heard(&["animationiteration"]);
+        let v = &mut *self.view.borrow_mut();
+        if std::mem::replace(&mut v.moves.iterates, on) != on {
+            if let Some(s) = &mut v.styles {
+                s.set_iteration_events(on);
+            }
+            v.moves.changed();
+        }
+    }
+}

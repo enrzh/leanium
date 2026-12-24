@@ -588,8 +588,10 @@ const DATABASE: &str = "const base = (put) => new Promise((done) => {
       const r = indexedDB.open('d', 1); r.onerror = () => done('error');
       r.onupgradeneeded = () => r.result.createObjectStore('s');
       r.onsuccess = () => {
-        const s = r.result.transaction('s', 'readwrite').objectStore('s');
-        const g = s.get('k'); g.onsuccess = () => { if (put) s.put(put, 'k').onsuccess = () => done(g.result); else done(g.result) };
+        const t = r.result.transaction('s', 'readwrite'), s = t.objectStore('s');
+        const g = s.get('k'); g.onsuccess = () => { if (put) s.put(put, 'k') };
+        // Not before, or the page may be gone before it is written.
+        t.oncomplete = () => done(g.result);
       };
     });
     const swap = async (put) => { const l = localStorage.getItem('k'); if (put) localStorage.setItem('k', put); return (await base(put)) + '/' + l };";
