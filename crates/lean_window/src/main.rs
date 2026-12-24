@@ -21,7 +21,7 @@ use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
 use winit::keyboard::{Key as WinitKey, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const USAGE: &str = "\
 usage: leanium-window [OPTIONS] [URL]
@@ -263,6 +263,17 @@ type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
 
+/// What the window does about a page that fills the screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Full {
+    No,
+    /// The window was there already.
+    Was,
+    /// It is on its way there.
+    Goes,
+    There,
+}
+
 struct Open {
     window: Arc<Window>,
     /// Without the GPU.
@@ -271,6 +282,8 @@ struct Open {
     gpu: Option<lean_window::gpu::Gpu>,
     browser: Browser,
     title: String,
+    /// A page fills the screen.
+    full: Full,
     cursor: CursorIcon,
     /// The caret, while there is one and input methods may compose text.
     caret: Option<lean_paint::Rect>,
@@ -366,6 +379,7 @@ impl App {
             gpu,
             browser,
             title: String::new(),
+            full: Full::No,
             cursor: CursorIcon::Default,
             caret: None,
         });
@@ -451,6 +465,27 @@ impl App {
         if title != o.title {
             o.window.set_title(&title);
             o.title = title;
+        }
+        // The user can leave with the window as well.
+        let there = o.window.fullscreen().is_some();
+        if matches!(o.full, Full::There | Full::Was) && !there {
+            o.browser.leave_fullscreen();
+        }
+        match (o.browser.fullscreen().is_some(), o.full) {
+            // A script never takes the screen.
+            (true, Full::No) if self.runner.is_some() => {}
+            (true, Full::No) if there => o.full = Full::Was,
+            (true, Full::No) => {
+                o.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                o.full = Full::Goes;
+            }
+            (true, Full::Goes) if there => o.full = Full::There,
+            (false, Full::Goes | Full::There) => {
+                o.window.set_fullscreen(None);
+                o.full = Full::No;
+            }
+            (false, Full::Was) => o.full = Full::No,
+            _ => {}
         }
         let caret = o.browser.takes_text().then(|| o.browser.caret());
         if caret != o.caret {
@@ -572,8 +607,13 @@ impl ApplicationHandler<Wake> for App {
         let mut keep = true;
         match event {
             WindowEvent::CloseRequested => keep = false,
-            // The user may come from the settings of the system.
-            WindowEvent::Focused(true) => self.asked = None,
+            WindowEvent::Focused(on) => {
+                b.set_in_front(on);
+                if on {
+                    // The user may come from the settings of the system.
+                    self.asked = None;
+                }
+            }
             WindowEvent::Resized(s) => b.resize((s.width, s.height), scale, now),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let s = o.window.inner_size();

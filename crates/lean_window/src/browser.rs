@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, FullscreenAnswer, FullscreenAsk, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -610,6 +610,14 @@ pub struct Browser {
     tiles: Tiles,
     /// What the user chooses at the moment.
     choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
+    /// The page that fills the screen, and the name of the document in it.
+    full: Option<(PageId, String)>,
+    /// Escape has ended that and is still down.
+    escaped: bool,
+    /// The window has the keyboard.
+    in_front: bool,
+    /// Since when it has shown this tab without a break.
+    in_front_since: Instant,
     downloads: Downloads,
     /// The list of them is open.
     listing: bool,
@@ -750,6 +758,10 @@ impl Browser {
         let mut b = Browser {
             keeper,
             choosing: None,
+            full: None,
+            escaped: false,
+            in_front: true,
+            in_front_since: Instant::now(),
             downloads,
             listing: false,
             options,
@@ -1200,6 +1212,7 @@ impl Browser {
     }
 
     fn leave_tab(&mut self, now: Instant) {
+        self.leave_fullscreen();
         self.resized = (None, Vec::new());
         self.adopt_layout(self.active);
         self.take_picture();
@@ -1231,6 +1244,7 @@ impl Browser {
     }
 
     fn enter_tab(&mut self, now: Instant) {
+        self.in_front_since = now;
         let viewport = self.viewport();
         if let Some(t) = self.tabs.get_mut(self.active) {
             self.entered = t.used.map(|_| Entered { from: t.state(), at: now, first: None });
@@ -1276,6 +1290,7 @@ impl Browser {
             return true;
         }
         if index == self.active {
+            self.leave_fullscreen();
             self.tiles.clear();
             self.focused = false;
         }
@@ -1308,6 +1323,9 @@ impl Browser {
     }
 
     fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
+        if index == self.active {
+            self.leave_fullscreen();
+        }
         let viewport = self.viewport();
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
@@ -1478,6 +1496,7 @@ impl Browser {
         if self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
             return;
         }
+        self.leave_fullscreen();
         let answer = Arc::new(Mutex::new(None));
         self.choosing = Some(answer.clone());
         let waker = self.waker.clone();
@@ -1497,6 +1516,59 @@ impl Browser {
         if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page) {
             s.page.send(Command::Files { ask, paths });
         }
+    }
+
+    /// The document that fills the screen, if one does: its host.
+    pub fn fullscreen(&self) -> Option<&str> {
+        self.full.as_ref().map(|f| f.1.as_str())
+    }
+
+    /// The window got the keyboard, or lost it. Without it, no page can begin
+    /// to fill the screen.
+    pub fn set_in_front(&mut self, on: bool) {
+        self.in_front = on;
+        self.in_front_since = Instant::now();
+        self.escaped &= on;
+    }
+
+    /// Nothing fills the screen any more. The page is told, not asked, and
+    /// needs a new click to begin again.
+    pub fn leave_fullscreen(&mut self) {
+        let Some((page, _)) = self.full.take() else { return };
+        self.toolbar_dirty = true;
+        if let Some(s) = self.tabs.iter_mut().filter_map(|t| t.shown.as_mut()).find(|s| s.page.id == page) {
+            s.touched = None;
+            s.page.send(Command::Fullscreen(FullscreenAnswer::Left));
+        }
+    }
+
+    /// A page wants to fill the screen. It has to be the one that the user looks
+    /// at and has just clicked, and nothing of the browser is in use. The click
+    /// is used up either way, also for new tabs, and whichever of the documents
+    /// in the page it was in.
+    fn ask_fullscreen(&mut self, index: usize, from_loading: bool, ask: FullscreenAsk, now: Instant) {
+        let chooses = self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1);
+        let free = index == self.active && self.in_front && !self.focused && !chooses;
+        let Some(t) = self.tabs.get_mut(index) else { return };
+        let quiet = t.loading.is_none();
+        if from_loading {
+            if let Some(l) = &t.loading {
+                l.page.send(Command::Fullscreen(FullscreenAnswer::Refused(ask.number)));
+            }
+            return;
+        }
+        let since = self.in_front_since;
+        let Some(s) = &mut t.shown else { return };
+        // What was clicked before the user went elsewhere does not count.
+        let touched = s.touched.take().is_some_and(|at| at >= since && now.saturating_duration_since(at) < ACTIVATION);
+        if !(free && quiet && touched) {
+            s.page.send(Command::Fullscreen(FullscreenAnswer::Refused(ask.number)));
+            return;
+        }
+        s.page.send(Command::Fullscreen(FullscreenAnswer::Granted(ask.number)));
+        self.full = Some((s.page.id, ask.name));
+        (self.hover, self.listing) = (None, false);
+        (self.toolbar_dirty, self.dirty) = (true, true);
     }
 
     /// The files that are being saved.
@@ -1527,6 +1599,9 @@ impl Browser {
 
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
+        if self.full.is_some() {
+            return None;
+        }
         let width = self.size.0 as f32 / self.scale;
         ui::zone_at(width - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON }, self.tabs.len(), x, y)
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
@@ -1892,6 +1967,13 @@ impl Browser {
             Update::Files { ask, multiple } => {
                 let page = t.shown.as_ref().filter(|_| !from_loading && active).map(|s| s.page.id);
                 self.choose_files(page, ask, multiple);
+            }
+            Update::Fullscreen(Some(ask)) => self.ask_fullscreen(index, from_loading, ask, now),
+            Update::Fullscreen(None) => {
+                let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
+                if self.full.take_if(|f| Some(f.0) == page).is_some() {
+                    self.toolbar_dirty = true;
+                }
             }
             Update::Save(what) => self.save(what),
             Update::Navigate { to, new_tab: true, .. } => {
@@ -2459,6 +2541,10 @@ impl Browser {
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         let (x, y) = self.pointer;
+        if self.full.is_some() && y < ui::HEIGHT {
+            self.leave_fullscreen();
+            return true;
+        }
         let zone = self.zone_at(x, y);
         if zone != Some(Zone::UrlBar) && self.focused {
             self.focused = false;
@@ -2510,7 +2596,12 @@ impl Browser {
         }
         let Some((button, mut mods)) = self.pressed.take_if(|p| p.0 != 2) else { return };
         self.input_at.get_or_insert(now);
+        // The same click, which may have been used up when it went down.
+        let used = self.shown().is_some_and(|s| s.touched.is_none());
         self.touch(now);
+        if let Some(s) = self.shown_mut().filter(|_| used) {
+            s.touched = None;
+        }
         if new_tab && button == 0 {
             if cfg!(target_os = "macos") {
                 mods.meta = true;
@@ -2641,6 +2732,7 @@ impl Browser {
     }
 
     fn focus_address(&mut self) {
+        self.leave_fullscreen();
         self.composing = None;
         self.choose(None);
         self.focused = true;
@@ -2651,7 +2743,15 @@ impl Browser {
     /// A key press. Returns false if the last tab was closed.
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
+        // The page does not see this one, so it cannot keep the user in.
+        if *key == Key::Escape && (self.escaped || self.full.is_some()) {
+            self.escaped = true;
+            self.leave_fullscreen();
+            return true;
+        }
+        self.escaped = false;
         if let Some(open) = self.shortcut(key, mods, now) {
+            self.leave_fullscreen();
             return open;
         }
         if self.focused {
@@ -2664,6 +2764,9 @@ impl Browser {
 
     /// A key was released.
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
+        if *key == Key::Escape && std::mem::take(&mut self.escaped) {
+            return;
+        }
         if let Some(s) = self.shown().filter(|s| !self.focused && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
         }
@@ -2947,6 +3050,7 @@ impl Browser {
                 focused: self.focused,
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
+                full: self.full.as_ref().map(|f| f.1.as_str()),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
