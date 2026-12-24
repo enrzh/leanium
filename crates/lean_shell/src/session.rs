@@ -1384,6 +1384,7 @@ impl<'a> PageSession<'a> {
         let (services, view) = (&self.services, &self.view);
         let opts = Rc::new(self.options.load.clone());
         let clock = Clock::real();
+        view.borrow_mut().moves.follow_clock(clock);
         let cx = view.borrow().cx.clone();
         let shell = ShellHost::new(services.clone(), clock, cx, opts.scripts.console, opts.scripts.budget);
         let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
@@ -2082,6 +2083,7 @@ impl<'a> PageSession<'a> {
         self.page_moved();
         self.tell_scrolled(Instant::now());
         self.move_on(now);
+        self.tell_moves();
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }

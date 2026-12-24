@@ -9,18 +9,20 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{DomView, EventData, EventTarget, TrustedEvent};
+use lean_js::DomView;
 use lean_layout::Change;
 use lean_paint::Rect;
-use lean_style::{AnimatedPart, AnimationEvent, AnimationEventKind, Damage, RestyleResult, StyleMap, Tick};
+use lean_style::{AnimatedPart, AnimationEvent, Damage, RestyleResult, StyleContext, StyleMap, Tick};
 
 use super::play::room_around;
 use super::view::{bring_up, View};
 use super::{Engine, PageSession, Probe};
+use crate::clock::Clock;
 use crate::incremental::for_layout;
 use crate::places::shift;
 use crate::script_host::too_deep;
 use crate::shadow::{around, Sheets};
+use crate::web_moves::Scripted;
 
 /// Between two frames, the time stands still for scripts. If no frame has come
 /// for this long, none is on its way.
@@ -66,6 +68,8 @@ pub(super) struct Moves {
     spots: RefCell<(u64, HashMap<NodeId, Option<Spot>>)>,
     /// `animationiteration` is listened to.
     iterates: bool,
+    /// What scripts have to do with it.
+    web: Scripted,
 }
 
 type Place = (u64, (f32, f32));
@@ -86,7 +90,19 @@ impl Moves {
             whole: None,
             spots: RefCell::default(),
             iterates: false,
+            web: Scripted::default(),
         }
+    }
+
+    /// The clock of the scripts of the page.
+    pub fn follow_clock(&mut self, clock: Clock) {
+        self.web = Scripted::new(self.time(clock.started()));
+    }
+
+    /// Script asks for animations. Returns whether they do anything here.
+    pub fn is_asked(&mut self) -> bool {
+        self.web.is_on = self.is_on;
+        self.is_on
     }
 
     /// The styles are others now.
@@ -136,11 +152,48 @@ impl View {
         m.is_told = true;
     }
 
+    /// Goes to the time that scripts have now, if they have asked for one.
+    pub(super) fn go_to(&mut self, dom: &DomView) -> bool {
+        let m = &mut self.moves;
+        let Some(time) = dom.timeline().filter(|_| m.web.is_on) else { return false };
+        let time = time + m.web.zero;
+        m.is_told = true;
+        if self.cx.now != Some(time) {
+            (m.at, self.cx.now) = (m.moment(time), Some(time));
+            m.changed();
+        }
+        true
+    }
+
+    /// Script does something to animations.
+    pub(super) fn with_web<R>(&mut self, dom: Option<&DomView>, f: impl FnOnce(&mut Scripted, &mut StyleMap, &StyleContext) -> R) -> Option<R> {
+        if let Some(dom) = dom {
+            self.go_to(dom);
+        }
+        let m = &mut self.moves;
+        m.whole = None;
+        m.changed();
+        Some(f(&mut m.web, self.styles.as_mut()?, &self.cx))
+    }
+
+    /// The same if it only looks.
+    pub(super) fn ask_web<R>(&mut self, dom: &DomView, f: impl FnOnce(&mut Scripted, &mut StyleMap, &StyleContext) -> R) -> Option<R> {
+        self.go_to(dom);
+        Some(f(&mut self.moves.web, self.styles.as_mut()?, &self.cx))
+    }
+
+    /// Whether there is anything that moves, or script has just taken the last
+    /// of it away.
+    fn has_moves(&self) -> bool {
+        let m = &self.moves;
+        self.styles.as_ref().is_some_and(|s| s.has_animations() || m.web.is_on && m.whole.is_none())
+    }
+
     /// When something moves next, where somebody sees it, or an animation has
     /// something to tell.
     fn moves_at(&self, doc: &Document) -> Option<Instant> {
         let m = &self.moves;
-        let styles = self.styles.as_ref().filter(|s| m.is_on && s.has_animations())?;
+        let styles = self.styles.as_ref().filter(|_| m.is_on && self.has_moves())?;
         let place = (self.geometry, self.scroll);
         if let Some((_, next)) = m.next.get().filter(|n| n.0 == place) {
             return next;
@@ -281,10 +334,14 @@ impl View {
     }
 
     /// Whether [`show_moves`](Self::show_moves) has something to do: once for
-    /// each script that looks.
-    pub(super) fn hides_moves(&mut self) -> bool {
-        let hides = self.is_paused() || !self.moves.unseen.borrow().is_empty();
-        if !hides || self.styles.as_ref().is_none_or(|s| !s.has_animations()) {
+    /// each script that looks, or whenever it has moved something itself.
+    pub(super) fn hides_moves(&mut self, dom: &DomView) -> bool {
+        if self.go_to(dom) {
+            return self.moves.whole != self.cx.now && self.has_moves();
+        }
+        let m = &self.moves;
+        let hides = self.is_paused() || !m.unseen.borrow().is_empty() || m.web.is_on && m.whole.is_none();
+        if !hides || !self.has_moves() {
             return false;
         }
         self.keep_time();
@@ -299,7 +356,7 @@ impl PageSession<'_> {
             return None;
         }
         let v = self.view.borrow();
-        if v.is_paused() || v.styles.as_ref().is_none_or(|s| !s.has_animations()) {
+        if v.is_paused() || !v.has_moves() {
             return None;
         }
         self.engine.doc(|doc| v.moves_at(doc))
@@ -309,8 +366,7 @@ impl PageSession<'_> {
         self.view.borrow_mut().begin_frame(now);
     }
 
-    /// Moves what is animated to the time of this frame, and tells scripts what
-    /// has begun and ended.
+    /// Moves what is animated to the time of this frame.
     pub(super) fn move_on(&mut self, now: Instant) {
         if self.moves_at().is_none_or(|t| t > now) || self.engine.doc(too_deep) {
             return;
@@ -355,30 +411,24 @@ impl PageSession<'_> {
                 }
             });
         }
-        self.tell_moves();
     }
 
-    /// Dispatches the events of animations.
-    fn tell_moves(&mut self) {
-        let events = std::mem::take(&mut self.view.borrow_mut().moves.events);
-        for e in events {
-            use AnimationEventKind::{Cancel, Finish, Remove};
-            // Those are for objects that only script makes.
-            if matches!(e.kind, Finish | Cancel | Remove) {
-                continue;
+    /// Tells scripts what has happened to animations, and those that have some
+    /// of their own that there is a new frame.
+    pub(super) fn tell_moves(&mut self) {
+        let (time, events) = {
+            let v = &mut *self.view.borrow_mut();
+            let m = &mut v.moves;
+            if m.events.is_empty() && !m.web.is_on {
+                return;
             }
-            let name = e.kind.as_str();
-            if !self.heard(&[name]) || !self.engine.doc(|d| d.is_alive(e.node)) {
-                continue;
+            let events = m.web.events(v.styles.as_ref(), &v.cx, std::mem::take(&mut m.events));
+            if events.is_empty() && !m.web.is_on {
+                return;
             }
-            let event = TrustedEvent {
-                bubbles: true,
-                cancelable: e.kind == AnimationEventKind::TransitionEnd,
-                composed: false,
-                ..TrustedEvent::new(name, EventData::Plain)
-            };
-            self.stir(|js| js.dispatch(EventTarget::Node(e.node), &event));
-        }
+            (v.cx.now.unwrap_or(0.0) - m.web.zero, events)
+        };
+        self.stir(|js| js.deliver_animations(time, &events));
     }
 
     /// Scripts have run and may listen to something else.

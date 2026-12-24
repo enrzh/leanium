@@ -586,3 +586,23 @@ fn an_empty_frame_is_loaded_when_it_is_inserted() {
         assert_eq!(p.eval("heard.join()"), "now,then");
     });
 }
+
+/// Animations of script belong to one document: they move and end in a frame,
+/// also in one with an origin of its own, and nobody else sees them.
+#[test]
+fn frames_animate_only_themselves() {
+    let a = format!(
+        "{TELL}<body style='background:red'><script>
+         const x = document.body.animate({{backgroundColor:['rgb(255,0,0)','rgb(0,255,0)']}}, {{duration:200, fill:'forwards'}});
+         let out; try {{ out = parent.document.getAnimations().length }} catch (e) {{ out = e.name }}
+         x.onfinish = () => tell('end ' + document.getAnimations().length + ' ' + out);</script>"
+    );
+    for (sandbox, heard) in [("sandbox=allow-scripts", "end 1 SecurityError"), ("", "end 1 1")] {
+        let top = format!("<script>const own = document.documentElement.animate({{opacity:[1,1]}}, 100000)</script><iframe {sandbox} src=/a width=200 height=100></iframe>");
+        visit(&top, vec![("/a", a.clone())], |p, _| {
+            p.hears(heard);
+            p.turns(5, 5, LIME);
+            assert_eq!(p.eval("document.getAnimations().length + own.playState"), "1running");
+        });
+    }
+}

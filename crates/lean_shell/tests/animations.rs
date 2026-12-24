@@ -452,3 +452,82 @@ fn a_shadow_that_is_seen_moves() {
         });
     }
 }
+
+/// `element.animate()`: what scripts see, what is painted, and that it ends.
+#[test]
+fn scripts_animate() {
+    let html = format!("{LOG}<div id=a style='width:50px;height:50px;background:red'></div><div id=b></div>");
+    with(&html, |p| {
+        p.rests();
+        p.eval(
+            "x = a.animate({marginLeft:['0px','200px']}, {duration:300, fill:'forwards'});
+             x.onfinish = () => note('finish', getComputedStyle(a).marginLeft); x.finished.then(() => note('finished')); x.ready.then(() => note('ready')); 0",
+        );
+        assert_eq!(p.eval("getComputedStyle(a).marginLeft"), "0px");
+        p.until("the way", |p| p.number("parseFloat(getComputedStyle(a).marginLeft)") > 40.0);
+        // Both clocks are the same.
+        let off = p.number("const at = x.currentTime; Math.abs(parseFloat(getComputedStyle(a).marginLeft) - at / 300 * 200)");
+        assert!(off < 0.01, "{off}");
+        p.until("the end", |p| p.eval("log.length") == "3");
+        assert_eq!(p.eval("log.join(' ')"), "ready finished finish:200px");
+        assert_eq!(p.pixel(220, 20), [255, 0, 0]);
+        p.rests();
+        // Standing still at a time of its own, and gone.
+        assert_eq!(p.eval("x.pause(); x.currentTime = 150; getComputedStyle(a).marginLeft"), "100px");
+        assert_eq!(p.eval("x.effect.setKeyframes({marginLeft:['0px','40px']}); getComputedStyle(a).marginLeft"), "20px");
+        assert_eq!(p.eval("x.effect.updateTiming({duration:600}); getComputedStyle(a).marginLeft"), "10px");
+        assert_eq!(p.eval("x.cancel(); getComputedStyle(a).marginLeft + a.getAnimations().length"), "0px0");
+        p.until("the picture", |p| p.pixel(220, 20) == [255, 255, 255]);
+        p.rests();
+        // It stays without the animation.
+        assert_eq!(p.eval("y = a.animate({width:'80px'}, {duration:100, fill:'both'}); y.finish(); y.commitStyles(); y.cancel(); a.style.width"), "80px");
+        assert_eq!(p.eval("a.animate({width:'bogus'}, 100).effect.getKeyframes().map(k => k.width).join()"), "");
+    });
+}
+
+/// Those of style sheets are objects for scripts, too.
+#[test]
+fn scripts_find_those_of_style_sheets() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:100px}}}} #a{{height:9px;animation:go 10s linear}} #b{{opacity:1;transition:opacity 10s linear}}</style><div id=a></div><div id=b></div>"
+    );
+    with(&html, |p| {
+        assert_eq!(p.eval("x = a.getAnimations()[0]; x.animationName + x.playState + x.effect.getTiming().duration"), "gorunning10000");
+        assert_eq!(p.eval("x.pause(); x.currentTime = 5000; getComputedStyle(a).width"), "50px");
+        assert_eq!(p.eval("x.effect.getKeyframes().map(k => k.offset + k.width).join()"), "00px,1100px");
+        assert_eq!(p.eval("getComputedStyle(b).opacity; b.style.opacity = 0; y = document.getAnimations(); y.length + y[0].transitionProperty"), "2opacity");
+        p.eval("a.onanimationend = e => note(e.type, e.animationName, e.elapsedTime); x.onfinish = () => note('finish'); x.finish(); 0");
+        p.until("the end", |p| p.eval("log.length") == "2");
+        assert_eq!(p.eval("log.sort().join(' ')"), "animationend:go:10 finish");
+        p.eval("log.length = 0; b.ontransitioncancel = e => note(e.type, e.propertyName); y[0].oncancel = () => note('cancel'); y[0].cancel(); 0");
+        p.until("the cancel", |p| p.eval("log.length") == "2");
+        assert_eq!(p.eval("getComputedStyle(b).opacity + log.sort().join(' ')"), "0cancel transitioncancel:opacity");
+        p.rests();
+    });
+}
+
+/// New elements that move at once, each of them, do not make a page slow.
+#[test]
+fn many_elements_animated_by_script() {
+    let html = format!("{LOG}<style>i{{display:block;height:1px}}</style><section id=n></section>");
+    with(&html, |p| {
+        let t = Instant::now();
+        let some = "for (let k = 0; k < 1000; k++) { const e = document.createElement('i'); n.append(e); e.animate({opacity:[0,1]}, 50) } 0";
+        for _ in 0..3 {
+            let t = Instant::now();
+            p.eval(some);
+            println!("1,000 more in {:?}", t.elapsed());
+        }
+        p.eval("for (let k = 0; k < 2000; k++) { const e = document.createElement('i'); n.append(e); e.animate({opacity:[0,1]}, {duration:200, fill:'forwards'}) } 0");
+        let made = t.elapsed();
+        p.until("the end", |p| p.eval("document.getAnimations().filter(a => a.playState === 'running').length") == "0");
+        p.until("rest", |p| {
+            p.frames = 0;
+            p.run(100);
+            p.frames == 0
+        });
+        p.rests();
+        println!("made in {made:?}, all in {:?}", t.elapsed());
+        assert!(made < Duration::from_secs(5), "{made:?}");
+    });
+}
