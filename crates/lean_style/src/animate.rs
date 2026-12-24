@@ -399,7 +399,7 @@ impl Animation {
         }
         let start = self.start?;
         let now = if self.waits { start } else { now };
-        let time = (now - start) * self.rate;
+        let time = exact((now - start) * self.rate);
         Some(match () {
             _ if self.rate > 0.0 => time.min(self.timing.end_time()),
             _ if self.rate < 0.0 => time.max(0.0),
@@ -1366,6 +1366,20 @@ fn pixel_ratio(cx: &StyleContext) -> f32 {
     }
 }
 
+/// Whether there are units of it, so that others are computed with it.
+fn is_for_units(id: P) -> bool {
+    matches!(id, P::FontSize | P::LineHeight)
+}
+
+/// A difference of two times on the clock without what only comes from how
+/// large those are: whole nanoseconds.
+fn exact(ms: f64) -> f64 {
+    match ms.abs() < 1e9 {
+        true => (ms * 1e6).round() / 1e6 + 0.0,
+        false => ms,
+    }
+}
+
 /// What it costs when a property moves.
 fn cost_of(id: P, base: &ComputedStyle) -> Cost {
     match id {
@@ -1373,6 +1387,7 @@ fn cost_of(id: P, base: &ComputedStyle) -> Cost {
         id if is_transform(id) => Cost::Compositor,
         // These have a say in other values, or in the children's.
         P::FontSize
+        | P::LineHeight
         | P::FontFamily
         | P::Display
         | P::Position
@@ -2113,7 +2128,7 @@ impl Styler {
                         if matches!(id, P::Opacity | P::ClipPath | P::MaskImage) {
                             moving |= 1;
                         }
-                        if *id == P::FontSize {
+                        if is_for_units(*id) {
                             let v = fold(list_all, &t.animations, s, &base_style, &by);
                             if let Val::Long(v) = v {
                                 declared.push(Decl::Value(v));
@@ -2136,7 +2151,7 @@ impl Styler {
         let mut fix = false;
         for s in &t.stacks {
             if let Prop::Long(id) = &s.prop {
-                if *id == P::FontSize {
+                if is_for_units(*id) {
                     continue;
                 }
                 fix |= matches!(id, P::Position | P::Float | P::Display);
