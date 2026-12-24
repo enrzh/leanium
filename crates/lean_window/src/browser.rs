@@ -145,8 +145,12 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            search_url: "https://html.duckduckgo.com/html/?q=%s".into(),
+            search_url: NO_SEARCH.into(),
             load_images: true,
+/// Leads nowhere. What is mistyped in a test does not leave the machine; the
+/// program says where else to look.
+pub const NO_SEARCH: &str = "http://127.0.0.1:9/?q=%s";
+
             http_cache_bytes: 8 << 20,
             console: false,
             freeze_after: Duration::from_secs(30),

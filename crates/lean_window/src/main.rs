@@ -191,6 +191,9 @@ fn parse_args() -> Result<Args, String> {
         a.options.recovery = Some(Recovery { watcher, window, args: a.again.clone() });
     }
     if a.options.downloads.is_none() && a.script.is_none() {
+    if a.options.search_url == lean_window::NO_SEARCH && a.script.is_none() {
+        a.options.search_url = "https://html.duckduckgo.com/html/?q=%s".into();
+    }
         a.options.downloads = lean_window::downloads::default_dir();
     }
     if a.script.is_none() {
