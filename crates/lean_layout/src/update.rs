@@ -3088,7 +3088,7 @@ impl<'a> Update<'a> {
             || x.outline_width != y.outline_width
             || x.outline_offset != y.outline_offset
             || crate::looks::spread(&old) != crate::looks::spread(&st)
-            || crate::looks::clip_margin(&old) != crate::looks::clip_margin(&st)
+            || crate::looks::shown(&old) != crate::looks::shown(&st)
             || crate::border_image::outset(&old) != crate::border_image::outset(&st);
         if damage > Damage::Invisible {
             self.out = self.out.max(Updated::Repainted);

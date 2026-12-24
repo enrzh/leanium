@@ -152,11 +152,12 @@ impl Reach {
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
     }
     /// What of it is in a box or up to a distance around that.
-    fn within(&self, b: &BoxRec, far: f32) -> Reach {
+    fn within(&self, b: &BoxRec, [fx, fy]: [f32; 2]) -> Reach {
         let v = self.0;
-        let of = |v: f32, long: f32| v.clamp(-far, long.max(0.0) + far);
+        let of = |v: f32, long: f32, far: f32| v.clamp(-far, long.max(0.0) + far);
+        let (x, y) = (|v| of(v, b.w, fx), |v| of(v, b.h, fy));
         match v[0] <= v[2] && v[1] <= v[3] {
-            true => Reach([of(v[0], b.w), of(v[1], b.h), of(v[2], b.w), of(v[3], b.h)]),
+            true => Reach([x(v[0]), y(v[1]), x(v[2]), y(v[3])]),
             false => Reach::NONE,
         }
     }
@@ -444,11 +445,15 @@ impl Walk {
                     let id = done.id;
                     t.scrollers.push(Scroller { id, w, h, x, y });
                 }
-                let inside = std::mem::replace(&mut ink, own_reach(&b, st).0);
-                if let Some(m) = crate::looks::clip_margin(st) {
-                    ink.merge(inside.within(&b, m.margin), 0.0, 0.0);
+                let (own, plain) = own_reach(&b, st);
+                let inside = std::mem::replace(&mut ink, own);
+                let around = std::mem::replace(&mut scroll, plain);
+                if let Some(m) = crate::looks::shown(st) {
+                    ink.merge(inside.within(&b, m.more), 0.0, 0.0);
+                    if m.is_open() {
+                        scroll.merge(around.within(&b, m.more), 0.0, 0.0);
+                    }
                 }
-                scroll = own_reach(&b, st).1;
             }
             let i = ink.0;
             if !record {
@@ -470,8 +475,8 @@ impl Walk {
                 if context {
                     if !b.has(CLIP) {
                         all.merge(layers, 0.0, 0.0);
-                    } else if let Some(m) = crate::looks::clip_margin(st) {
-                        all.merge(layers.within(&b, m.margin), 0.0, 0.0);
+                    } else if let Some(m) = crate::looks::shown(st) {
+                        all.merge(layers.within(&b, m.more), 0.0, 0.0);
                     }
                     layers = Reach::NONE;
                 }

@@ -353,27 +353,30 @@ impl<'a> Painter<'a> {
             (r.width - by[1] - by[3]).max(0.0),
             (r.height - by[0] - by[2]).max(0.0),
         );
-        let mut shape = (area, by);
-        if let Some(m) = looks::clip_margin(st) {
+        let (mut shape, mut corners) = ((area, by), radii(st, r));
+        if let Some(m) = looks::shown(st) {
             shape = self.wider_clip(id, r, m);
+            if m.is_open() {
+                corners = CornerRadii::ZERO;
+            }
         }
         let (area, by) = shape;
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
-        let round = inner_radii(radii(st, r), by);
+        let round = inner_radii(corners, by);
         if let Some(a) = &mut self.apart {
             a.enter(area, round.is_zero());
         }
         self.list.push_clip_rounded_rect(area, round);
     }
 
-    /// The area that a box with an `overflow-clip-margin` shows, and how far
-    /// that is inside of its border box `r` on each side.
+    /// The area that such a box shows, and how far that is inside of its
+    /// border box `r` on each side.
     #[cold]
-    fn wider_clip(&self, id: u32, r: Rect, m: lean_style::ClipMargin) -> (Rect, [f32; 4]) {
+    fn wider_clip(&self, id: u32, r: Rect, m: looks::Shown) -> (Rect, [f32; 4]) {
         let (area, _) = clip_area(r, CornerRadii::ZERO, &self.edges(id), m.from);
-        let area = area.inflate(m.margin);
+        let area = wider(area, m.more);
         let by = [
             area.y - r.y,
             r.right() - area.right(),
@@ -386,8 +389,8 @@ impl<'a> Painter<'a> {
     /// Whether what a clipping box with border box `r` shows of its content
     /// may be in view.
     fn shows_inside(&self, id: u32, r: Rect) -> bool {
-        let more = looks::clip_margin(self.st(id)).map_or(0.0, |m| m.margin);
-        intersect(r.inflate(more), self.visible).is_some()
+        let more = looks::shown(self.st(id)).map_or([0.0; 2], |m| m.more);
+        intersect(wider(r, more), self.visible).is_some()
     }
 
     /// Clips to the `clip-path`, if there is one.
@@ -602,7 +605,10 @@ impl<'a> Painter<'a> {
         if !held
             && self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
-            && (b.first == NONE || b.has(CLIP) || !context || self.layers(id).is_empty())
+            && (b.first == NONE
+                || b.has(CLIP) && looks::shown(st).is_none()
+                || !context
+                || self.layers(id).is_empty())
         {
             self.back_to(around);
             return;
@@ -2218,4 +2224,9 @@ fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
         }
     }
     (before, after)
+}
+
+/// Moves the sides of a rectangle out.
+fn wider(r: Rect, [x, y]: [f32; 2]) -> Rect {
+    Rect::new(r.x - x, r.y - y, r.width + 2.0 * x, r.height + 2.0 * y)
 }
