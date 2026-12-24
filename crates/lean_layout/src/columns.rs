@@ -64,10 +64,6 @@ impl Cutter {
     }
 }
 
-/// Lines of a paragraph that stay together at the end and at the start of a
-/// column (the initial values of `orphans` and `widows`).
-const LINES_TOGETHER: usize = 2;
-
 /// Number, width and distance of the columns in a content box of width `cw`.
 pub fn columns(st: &lean_style::ComputedStyle, cw: f32) -> (u32, f32, f32) {
     let r = &st.rare;
@@ -252,8 +248,10 @@ impl Engine<'_> {
         if self.t.b(id).has(INLINE_KIDS) {
             let lines = self.t.lines_of(id);
             let n = lines.len();
+            let fine = self.st(id).fine();
+            let (orphans, widows) = (fine.orphans as usize, fine.widows as usize);
             for (i, l) in lines.iter().enumerate() {
-                let near = i > 0 && (i < LINES_TOGETHER || n - i < LINES_TOGETHER);
+                let near = i > 0 && (i < orphans || n - i < widows);
                 out.push(y + l.y, y + l.y + l.h, i > 0 && (together || near));
             }
             return;

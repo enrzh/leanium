@@ -1638,6 +1638,40 @@ const COLUMNS: &str =
     "<style>.c{column-count:3;width:300px;column-gap:0}.c *{margin:0}.h{height:30px}</style>";
 
 #[test]
+fn lines_that_stay_together_in_columns() {
+    let first = |style: &str| {
+        let p = page(&format!(
+            "{COLUMNS}<div class=c style='line-height:20px;column-count:2;{style}'>\
+             <div style='height:40px'></div>\
+             <div>a<br>b<br>c<br>d<br><i id=e>e</i><br><i id=f>f</i></div></div>"
+        ));
+        let y = |id| p.rect(id).y;
+        // How many lines are in the second column.
+        ((y("e") / 20.0).round() + 1.0, y("f") - y("e"))
+    };
+    let of = |more: &str| first(&format!("height:120px;column-fill:auto;{more}"));
+    assert_eq!(of(""), (1.0, 20.0));
+    assert_eq!(of("orphans:5"), (5.0, 20.0));
+    assert_eq!(of("orphans:1;widows:5"), (4.0, 20.0));
+}
+
+#[test]
+fn which_line_a_block_stands_on() {
+    let y = |style: &str| {
+        let p = page(&format!(
+            "<div style='line-height:20px;font-size:16px'><i id=i>x</i><div style='display:inline-block;{style}'>\
+             a<br>b<br>c</div></div>"
+        ));
+        p.rect("i").y
+    };
+    let last = y("");
+    assert_eq!(y("baseline-source:last"), last);
+    assert_eq!(y("baseline-source:first"), last - 40.0);
+    assert_eq!(y("baseline-source:last;overflow:hidden"), last);
+    assert!(y("overflow:hidden") > last);
+}
+
+#[test]
 fn columns_break_where_told() {
     let p = page(&format!(
         "{COLUMNS}<div class=c><div class=h>x</div><div class=h id=a style='break-before:column'>x</div>

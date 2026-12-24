@@ -6,8 +6,8 @@ use std::rc::Rc;
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
 use lean_style::{
-    Align, Appearance, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle, Contain, FieldSizing,
-    LengthPercentage, Size as Dim, Within,
+    Align, Appearance, BaselineSource, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle,
+    Contain, FieldSizing, LengthPercentage, Size as Dim, Within,
 };
 use lean_sys::PageVec;
 
@@ -1704,12 +1704,23 @@ impl<'a> Engine<'a> {
             }
             // These stand on the baseline without their margin.
             Some(ControlKind::Check | ControlKind::Radio) => Some(h.unwrap_or(natural + e.y())),
+            // Only those that ask for one have a line.
+            Some(ControlKind::TextArea)
+                if self.st(id).extra().baseline_source != BaselineSource::Auto =>
+            {
+                Some(e.top() + font.above)
+            }
             _ => None,
+        };
+        let more = match b.first {
+            NONE => 0.0,
+            first if area => (self.t.b(first).h - font.line_height()).max(0.0),
+            _ => 0.0,
         };
         Laid {
             h: natural + e.y(),
             first: base,
-            last: base,
+            last: base.map(|v| v + more),
             ..Default::default()
         }
     }
