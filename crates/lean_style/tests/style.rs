@@ -4816,3 +4816,31 @@ fn a_mix_of_too_many_colours_is_refused() {
     assert!(!supports_condition(&mix(65)));
     assert!(!supports_condition(&mix(100_000)));
 }
+
+/// Each factor with a percentage is a level of the result.
+#[test]
+fn calc_has_a_limit_of_levels() {
+    fn level(k: usize, factors: usize) -> String {
+        match k {
+            0 => "(1%/1px)".into(),
+            _ => format!("({}{})", level(k - 1, factors), "*(1%/1px)".repeat(factors)),
+        }
+    }
+    let page = |k, factors| {
+        let v = format!("calc(1% * {})", level(k, factors));
+        Page::new(&format!(
+            "<div id=a style='border-top-left-radius: {v}; width: {v}; margin: {v}'>x"
+        ))
+    };
+    let read = |p: &Page, name| property_value(&p.style("a"), name).unwrap();
+    let p = page(30, 250);
+    assert_eq!(read(&p, "border-top-left-radius"), "0px");
+    assert_eq!(read(&p, "width"), "auto");
+    // As many as anybody writes are fine.
+    let p = page(5, 10);
+    assert!(read(&p, "border-top-left-radius").starts_with("calc("));
+    assert!(read(&p, "width").len() > 100);
+    let long = "calc(1%".to_string() + &" * 2".repeat(200) + &" + 1px".repeat(200) + ")";
+    let p = Page::new(&format!("<div id=a style='width: {long}'>x"));
+    assert_ne!(read(&p, "width"), "auto");
+}

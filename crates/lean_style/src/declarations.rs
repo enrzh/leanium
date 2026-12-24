@@ -108,6 +108,15 @@ impl Block {
             + self.decls.iter().map(text).sum::<usize>()
     }
 
+    /// What the values point to.
+    pub fn heap(&self) -> usize {
+        let of = |d: &Decl| match d {
+            Decl::Value(v) => v.heap(),
+            _ => 0,
+        };
+        self.decls.iter().map(of).sum()
+    }
+
     pub fn normal(&self) -> &[Decl] {
         &self.decls[..self.normal]
     }

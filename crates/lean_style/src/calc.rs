@@ -11,6 +11,9 @@ use crate::values::{CalcNode, MathNode};
 const MAX_TERMS: usize = 256;
 /// Parentheses and functions inside of each other.
 const MAX_DEPTH: usize = 64;
+/// Levels of a result. More than parentheses: each factor with a percentage is
+/// one. What walks through it goes as deep.
+const MAX_LEVELS: usize = 256;
 
 /// What a value is of: the exponents of length, angle, time and resolution.
 /// Percentages count as what they are percentages of.
@@ -463,8 +466,8 @@ pub(crate) struct Calc {
 enum Val {
     /// In px, degrees, seconds or dppx.
     Plain(f64),
-    /// It has percentages.
-    Node(CalcNode),
+    /// It has percentages; with how many levels there are.
+    Node(CalcNode, usize),
 }
 
 impl Calc {
@@ -472,14 +475,14 @@ impl Calc {
     pub fn plain(&self) -> Option<f64> {
         match &self.val {
             Val::Plain(v) => Some(*v),
-            Val::Node(_) => None,
+            Val::Node(..) => None,
         }
     }
 
     /// The number that percentages over percentages are.
     pub fn ratio(&self) -> Option<f64> {
         match &self.val {
-            Val::Node(n) if self.kind == Kind::NUMBER && n.is_relative() => Some(n.of(1.0)),
+            Val::Node(n, _) if self.kind == Kind::NUMBER && n.is_relative() => Some(n.of(1.0)),
             _ => self.plain(),
         }
     }
@@ -487,7 +490,7 @@ impl Calc {
     /// What percentages with nothing else come to.
     pub fn share(&self) -> Option<f64> {
         match &self.val {
-            Val::Node(n) if self.kind == Kind::LENGTH && n.is_relative() => Some(n.of(1.0)),
+            Val::Node(n, _) if self.kind == Kind::LENGTH && n.is_relative() => Some(n.of(1.0)),
             _ => None,
         }
     }
@@ -495,7 +498,14 @@ impl Calc {
     pub fn into_node(self) -> CalcNode {
         match self.val {
             Val::Plain(v) => linear(settle(v), 0.0),
-            Val::Node(n) => n,
+            Val::Node(n, _) => n,
+        }
+    }
+
+    fn levels(&self) -> usize {
+        match self.val {
+            Val::Plain(_) => 1,
+            Val::Node(_, levels) => levels,
         }
     }
 }
@@ -535,6 +545,21 @@ fn plain(kind: Kind, v: f64) -> Calc {
     Calc { kind, val }
 }
 
+/// A result with percentages, unless it is too deep.
+fn node(kind: Kind, node: CalcNode, levels: usize) -> Res<Calc> {
+    if levels > MAX_LEVELS {
+        return err();
+    }
+    let val = Val::Node(node, levels);
+    Ok(Calc { kind, val })
+}
+
+/// Some levels times a number.
+fn scaled(kind: Kind, n: CalcNode, v: f64, levels: usize) -> Res<Calc> {
+    let more = !matches!(n, CalcNode::Linear { .. } | CalcNode::Scale(..));
+    node(kind, scale(n, settle(v)), levels + usize::from(more))
+}
+
 impl Algebra for Values<'_, '_> {
     type Value = Calc;
 
@@ -565,13 +590,13 @@ impl Algebra for Values<'_, '_> {
                 true => Kind::ANGLE,
                 false => Kind::LENGTH,
             },
-            val: Val::Node(linear(0.0, finite(v as f32))),
+            val: Val::Node(linear(0.0, finite(v as f32)), 1),
         }
     }
 
     fn name(&self, name: &str) -> Res<Calc> {
         if self.0.sized.get() && name.eq_ignore_ascii_case(SIZE) {
-            let (kind, val) = (Kind::LENGTH, Val::Node(CalcNode::Basis));
+            let (kind, val) = (Kind::LENGTH, Val::Node(CalcNode::Basis, 1));
             return Ok(Calc { kind, val });
         }
         match self.0.channel(name) {
@@ -588,45 +613,46 @@ impl Algebra for Values<'_, '_> {
         if let (Val::Plain(a), Val::Plain(b)) = (&a.val, &b.val) {
             return Ok(plain(kind, a + b));
         }
-        let node = match (a.into_node(), b.into_node()) {
+        let levels = a.levels().max(b.levels() + 1);
+        let (sum, levels) = match (a.into_node(), b.into_node()) {
             (
                 CalcNode::Linear { px, percent },
                 CalcNode::Linear {
                     px: p2,
                     percent: q2,
                 },
-            ) => linear(finite(px + p2), finite(percent + q2)),
+            ) => (linear(finite(px + p2), finite(percent + q2)), 1),
             (CalcNode::Sum(mut v), b) if v.len() < MAX_TERMS => {
                 v.push(b);
-                CalcNode::Sum(v)
+                (CalcNode::Sum(v), levels)
             }
-            (a, b) => CalcNode::Sum(vec![a, b]),
+            (a, b) => (CalcNode::Sum(vec![a, b]), levels + 1),
         };
-        let val = Val::Node(node);
-        Ok(Calc { kind, val })
+        node(kind, sum, levels)
     }
 
     fn times(&self, a: Calc, b: Calc) -> Res<Calc> {
         let kind = a.kind.with(b.kind, 1);
-        let val = match (a.val, b.val) {
-            (Val::Plain(a), Val::Plain(b)) => Val::Plain(a * b),
-            (Val::Node(n), Val::Plain(v)) | (Val::Plain(v), Val::Node(n)) => {
-                Val::Node(scale(n, settle(v)))
+        match (a.val, b.val) {
+            (Val::Plain(a), Val::Plain(b)) => Ok(plain(kind, a * b)),
+            (Val::Node(n, l), Val::Plain(v)) | (Val::Plain(v), Val::Node(n, l)) => {
+                scaled(kind, n, v, l)
             }
-            (Val::Node(a), Val::Node(b)) => Val::Node(MathNode::times(a, b)),
-        };
-        Ok(Calc { kind, val })
+            (Val::Node(a, l), Val::Node(b, m)) => node(kind, MathNode::times(a, b), l.max(m) + 1),
+        }
     }
 
     fn over(&self, a: Calc, b: Calc) -> Res<Calc> {
         let kind = a.kind.with(b.kind, -1);
-        let val = match (a.val, b.val) {
-            (Val::Plain(a), Val::Plain(b)) => Val::Plain(a / b),
-            (Val::Node(n), Val::Plain(v)) => Val::Node(scale(n, settle(1.0 / v))),
-            (Val::Plain(v), Val::Node(b)) => Val::Node(MathNode::over(linear(settle(v), 0.0), b)),
-            (Val::Node(a), Val::Node(b)) => Val::Node(MathNode::over(a, b)),
-        };
-        Ok(Calc { kind, val })
+        let levels = a.levels().max(b.levels()) + 1;
+        match (a.val, b.val) {
+            (Val::Plain(a), Val::Plain(b)) => Ok(plain(kind, a / b)),
+            (Val::Node(n, l), Val::Plain(v)) => scaled(kind, n, 1.0 / v, l),
+            (Val::Plain(v), Val::Node(b, _)) => {
+                node(kind, MathNode::over(linear(settle(v), 0.0), b), levels)
+            }
+            (Val::Node(a, _), Val::Node(b, _)) => node(kind, MathNode::over(a, b), levels),
+        }
     }
 
     fn apply(&self, f: Func, mut args: Vec<Calc>) -> Res<Calc> {
@@ -659,14 +685,15 @@ impl Algebra for Values<'_, '_> {
             .iter()
             .map(|a| match a.val {
                 Val::Plain(v) => Some(v),
-                Val::Node(_) => None,
+                Val::Node(..) => None,
             })
             .collect();
         if let Some(v) = known {
             return Ok(plain(kind, apply(f, &v)));
         }
+        let levels = args.iter().map(Calc::levels).max().unwrap_or(0);
         let mut nodes: Vec<CalcNode> = args.into_iter().map(Calc::into_node).collect();
-        let node = match f {
+        let result = match f {
             Func::Min => CalcNode::Min(nodes),
             Func::Max => CalcNode::Max(nodes),
             Func::Clamp => {
@@ -676,8 +703,8 @@ impl Algebra for Values<'_, '_> {
             }
             _ => MathNode::function(f, nodes),
         };
-        let val = Val::Node(node);
-        Ok(Calc { kind, val })
+        // `clamp()` makes two.
+        node(kind, result, levels + 2)
     }
 
     fn sibling(&self, count: bool) -> Res<Calc> {
@@ -695,7 +722,7 @@ impl Algebra for Values<'_, '_> {
             shares.push(match share {
                 None => None,
                 Some(Calc {
-                    val: Val::Node(CalcNode::Linear { px: 0.0, percent }),
+                    val: Val::Node(CalcNode::Linear { px: 0.0, percent }, _),
                     ..
                 }) => Some(f64::from(*percent).clamp(0.0, 1.0)),
                 Some(_) => return err(),

@@ -118,6 +118,11 @@ macro_rules! longhands {
             pub fn id(&self) -> PropertyId {
                 match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* $(Value::$PId(_) => PropertyId::$PId,)* }
             }
+
+            /// Bytes besides its own.
+            pub fn heap(&self) -> usize {
+                match self { $($(Value::$Id(v) => v.heap(),)*)* $($(Value::$NId(v) => v.heap(),)*)* $(Value::$PId(_) => 0,)* }
+            }
         }
 
         pub(crate) fn parse_longhand(id: PropertyId, input: &mut Parser, cx: &Cx) -> Res<Value> {

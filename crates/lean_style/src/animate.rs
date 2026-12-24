@@ -11,14 +11,17 @@
 //! [`StyleMap::restyle`], which comes here for each element it looks at
 //! ([`Styler::animated`]).
 
+use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::mem::take;
-use std::rc::Rc;
+use std::mem::{size_of, size_of_val, take};
+use std::ops::Deref;
+use std::rc::{Rc, Weak};
 
 use lean_dom::{Atom, Document, NodeId};
 
 use crate::attr;
-use crate::cascade::{adjust, modern_bit, whole_pixels, With};
+use crate::cascade::{adjust, modern_bit, whole_pixels, Computed, With};
 use crate::collect::SheetSet;
 use crate::declarations::{parse_frames_text, Block, Decl};
 use crate::easing::Easing;
@@ -50,6 +53,11 @@ const MAX_CUSTOM: usize = 1024;
 /// Properties of all animations of an element together; the lowest animations
 /// are left out beyond that.
 const MAX_LAYERS: usize = 16_384;
+/// Bytes that the keyframes of all animations of a document may take. One
+/// that has no room left has no effect; its times and events go on.
+const MAX_BYTES: usize = 32 << 20;
+/// Among how many keyframes of a rule to look for equal ones.
+const MAX_ALIKE: usize = 8;
 
 /// An animation or transition of a [`StyleMap`]. Never given out twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -305,7 +313,7 @@ enum Val {
 }
 
 /// The value of a property in a keyframe.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Frame {
     at: f64,
     easing: Easing,
@@ -319,10 +327,121 @@ struct Frame {
 }
 
 /// The keyframes of one property.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Track {
     prop: Prop,
+    /// Without those between two that say the same.
     frames: Vec<Frame>,
+    /// Where those were.
+    skipped: List<f64>,
+}
+
+impl Track {
+    /// Leaves out the last but one if it is between equal ones; gives its
+    /// bytes.
+    fn thin(&mut self, skipped: &mut Vec<f64>) -> usize {
+        let [.., a, b, c] = &self.frames[..] else {
+            return 0;
+        };
+        if a.at >= b.at || b.at >= c.at || !a.says_the_same(b) || !b.says_the_same(c) {
+            return 0;
+        }
+        let bytes = b.bytes();
+        skipped.push(b.at);
+        self.frames.remove(self.frames.len() - 2);
+        bytes
+    }
+}
+
+impl Frame {
+    fn says_the_same(&self, other: &Frame) -> bool {
+        self.value == other.value
+            && self.easing == other.easing
+            && (self.composite, self.modern, self.word)
+                == (other.composite, other.modern, other.word)
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Frame>()
+            + match &self.value {
+                Some(Val::Long(v)) => v.heap(),
+                Some(Val::Custom(v)) => v.heap(),
+                None => 0,
+            }
+    }
+}
+
+/// What the keyframes of a document take.
+#[derive(Debug, Default)]
+struct Budget(Cell<usize>);
+
+/// A part of a [`Budget`], given back in the end.
+#[derive(Debug)]
+struct Share {
+    of: Rc<Budget>,
+    bytes: usize,
+}
+
+impl Share {
+    fn new(of: &Rc<Budget>) -> Share {
+        Share {
+            of: of.clone(),
+            bytes: 0,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.of.0.set(self.of.0.get() + bytes);
+    }
+
+    /// Adds these if there is room for them.
+    fn try_add(&mut self, bytes: usize) -> bool {
+        let fits = self.of.0.get().saturating_add(bytes) <= MAX_BYTES;
+        if fits {
+            self.add(bytes);
+        }
+        fits
+    }
+
+    fn give_back(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        self.of.0.set(self.of.0.get().saturating_sub(bytes));
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.give_back(self.bytes);
+    }
+}
+
+/// The keyframes of an animation, by property.
+#[derive(Debug)]
+struct Tracks {
+    list: Vec<Track>,
+    /// There was no room for them.
+    refused: bool,
+    /// For its end.
+    _share: Share,
+}
+
+impl Tracks {
+    fn refused(budget: &Rc<Budget>) -> Tracks {
+        Tracks {
+            list: Vec::new(),
+            refused: true,
+            _share: Share::new(budget),
+        }
+    }
+}
+
+impl Deref for Tracks {
+    type Target = [Track];
+    fn deref(&self) -> &[Track] {
+        &self.list
+    }
 }
 
 /// An element, or a pseudo-element of it.
@@ -380,8 +499,10 @@ struct Animation {
     easing: Easing,
     composite: Composite,
     rule: Option<Rc<Keyframes>>,
+    /// What `rule` takes, if it is of a script.
+    share: Option<Share>,
     /// Shared by the animations of equal elements.
-    tracks: Option<Rc<Vec<Track>>>,
+    tracks: Option<Rc<Tracks>>,
     /// What it said when it was last looked at.
     moment: Moment,
     /// The progress that is in the style.
@@ -878,12 +999,17 @@ impl Target {
 struct Made {
     epoch: u64,
     all: FastMap<(usize, ResultKey), Vec<MadeOf>>,
+    /// By rule: some that were made, for elements that differ in what does
+    /// not matter to them.
+    alike: FastMap<usize, (Rc<Keyframes>, Vec<Weak<Tracks>>)>,
+    /// Rules that there was no room for.
+    refused: FastMap<usize, Rc<Keyframes>>,
 }
 
-type MadeOf = (Rc<Keyframes>, Easing, Composite, Rc<Vec<Track>>);
+type MadeOf = (Rc<Keyframes>, Easing, Composite, Rc<Tracks>);
 
 impl Made {
-    fn get(&self, a: &Animation, key: ResultKey, epoch: u64) -> Option<Rc<Vec<Track>>> {
+    fn get(&self, a: &Animation, key: ResultKey, epoch: u64) -> Option<Rc<Tracks>> {
         let rule = a.rule.as_ref().filter(|_| self.epoch == epoch)?;
         let place = (Rc::as_ptr(rule) as usize, key);
         let mut all = self.all.get(&place)?.iter();
@@ -891,18 +1017,48 @@ impl Made {
         Some(own.3.clone())
     }
 
-    fn add(&mut self, a: &Animation, key: ResultKey, epoch: u64, tracks: &Rc<Vec<Track>>) {
+    /// Whether there was no room for the keyframes of another element.
+    fn is_refused(&self, a: &Animation, epoch: u64) -> bool {
+        let rule = a.rule.as_ref().filter(|_| self.epoch == epoch);
+        rule.is_some_and(|r| self.refused.contains_key(&(Rc::as_ptr(r) as usize)))
+    }
+
+    /// Notes new ones; gives equal ones that are there already.
+    fn add(&mut self, a: &Animation, key: ResultKey, epoch: u64, tracks: Tracks) -> Rc<Tracks> {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.all.clear();
+            self.refused.clear();
+            self.alike
+                .retain(|_, (_, all)| all.iter().any(|t| t.strong_count() > 0));
         }
         // Those of scripts have keyframes of their own.
         let (Some(rule), Kind::Css { .. }) = (&a.rule, &a.kind) else {
-            return;
+            return Rc::new(tracks);
         };
-        let place = (Rc::as_ptr(rule) as usize, key);
+        let place = Rc::as_ptr(rule) as usize;
+        if tracks.refused {
+            self.refused.insert(place, rule.clone());
+            return Rc::new(tracks);
+        }
+        let (_, alike) = self
+            .alike
+            .entry(place)
+            .or_insert_with(|| (rule.clone(), Vec::new()));
+        let same = alike.iter().filter_map(Weak::upgrade);
+        let same = same.into_iter().find(|t| t.list == tracks.list);
+        let tracks = same.unwrap_or_else(|| {
+            let new = Rc::new(tracks);
+            alike.retain(|t| t.strong_count() > 0);
+            if alike.len() >= MAX_ALIKE {
+                alike.remove(0);
+            }
+            alike.push(Rc::downgrade(&new));
+            new
+        });
         let own = (rule.clone(), a.easing.clone(), a.composite, tracks.clone());
-        self.all.entry(place).or_default().push(own);
+        self.all.entry((place, key)).or_default().push(own);
+        tracks
     }
 }
 
@@ -923,6 +1079,7 @@ pub(crate) struct Animations {
     /// computed from it.
     owned: FastMap<u32, bool>,
     made: Made,
+    budget: Rc<Budget>,
     /// Look again whether they have animations that are hidden.
     recheck: Vec<Key>,
     iteration_events: bool,
@@ -1034,7 +1191,7 @@ impl Animations {
                 break;
             };
             let hidden = tracks.iter().all(|t| above.get(&t.prop).is_some());
-            if hidden && a.replace == ReplaceState::Active {
+            if hidden && !tracks.refused && a.replace == ReplaceState::Active {
                 a.replace = ReplaceState::Removed;
                 gone.push(*i);
                 let Some(node) = key.id() else { continue };
@@ -1294,7 +1451,7 @@ impl Animations {
     pub fn bytes(&self) -> usize {
         self.all.capacity() * size_of::<Option<Animation>>()
             + self.targets.capacity() * (size_of::<Target>() + 8)
-            + self.count * 256
+            + self.budget.0.get()
             + (self.rest.capacity() + self.owned.capacity()) * 9
     }
 
@@ -1691,7 +1848,7 @@ impl Styler {
         }
         // What animations set now is theirs. The values of new ones from
         // scripts are not computed yet.
-        let mut theirs: Vec<Rc<Vec<Track>>> = Vec::new();
+        let mut theirs: Vec<Rc<Tracks>> = Vec::new();
         for i in all.targets.get(&place).iter().flat_map(|t| &t.animations) {
             let Some(a) = all.at(*i) else { continue };
             let sets = match a.kind {
@@ -1702,7 +1859,7 @@ impl Styler {
             match &a.tracks {
                 _ if !sets => {}
                 Some(t) => theirs.push(t.clone()),
-                None => theirs.push(Rc::new(self.tracks(a, key, list))),
+                None => theirs.push(Rc::new(self.tracks(a, key, list, &all.budget))),
             }
         }
         let serial = all.serial;
@@ -1796,6 +1953,14 @@ impl Styler {
             let track = Track {
                 prop: prop.clone(),
                 frames: vec![frame(0.0, start), frame(1.0, end.clone())],
+                skipped: List::EMPTY,
+            };
+            let mut share = Share::new(&all.budget);
+            share.add(size_of::<Track>() + track.frames.iter().map(Frame::bytes).sum::<usize>());
+            let tracks = Tracks {
+                list: vec![track],
+                refused: false,
+                _share: share,
             };
             all.add(|id| Animation {
                 id,
@@ -1821,7 +1986,8 @@ impl Styler {
                 easing: Easing::Linear,
                 composite: Composite::Replace,
                 rule: None,
-                tracks: Some(Rc::new(vec![track])),
+                share: None,
+                tracks: Some(Rc::new(tracks)),
                 moment: Moment::IDLE,
                 shown: None,
                 finished: false,
@@ -1985,6 +2151,7 @@ impl Styler {
                 easing,
                 composite,
                 rule: Some(rule),
+                share: None,
                 tracks: None,
                 moment: Moment::IDLE,
                 shown: None,
@@ -2006,21 +2173,45 @@ impl Styler {
     }
 
     /// Computes the values of keyframes for an element.
-    fn tracks(&self, a: &Animation, key: ResultKey, list: &[u32]) -> Vec<Track> {
+    fn tracks(&self, a: &Animation, key: ResultKey, list: &[u32], budget: &Rc<Budget>) -> Tracks {
         let Some(rule) = &a.rule else {
-            return Vec::new();
+            return Tracks::refused(budget);
         };
+        let mut share = Share::new(budget);
         let is_script = matches!(a.kind, Kind::Script);
-        let mut at: Vec<(f64, &Keyframe)> = Vec::new();
-        for f in &rule.frames {
-            at.extend(f.offsets.iter().map(|o| (f64::from(*o), f)));
+        let mut at: Vec<(f64, usize)> = Vec::new();
+        for (n, f) in rule.frames.iter().enumerate() {
+            at.extend(f.offsets.iter().map(|o| (f64::from(*o), n)));
         }
         at.truncate(MAX_FRAMES);
         at.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut tracks: Vec<Track> = Vec::new();
+        let mut skipped: Vec<Vec<f64>> = Vec::new();
         let mut places = Places::default();
-        for (offset, f) in at {
-            let c = self.compute(key, list, With::Block(&f.block));
+        // Of those for several offsets.
+        let mut computed: FastMap<usize, Rc<Computed>> = FastMap::default();
+        // Offsets that the same keyframe is for, between others of it.
+        let mut within: Vec<f64> = Vec::new();
+        for (i, &(offset, n)) in at.iter().enumerate() {
+            let f = &rule.frames[n];
+            let is = |o: Option<&(f64, usize)>, order| {
+                o.is_some_and(|o| o.1 == n && offset.total_cmp(&o.0) == order)
+            };
+            let before = i.checked_sub(1).and_then(|i| at.get(i));
+            // The last one has to stay, so nothing may take its place.
+            let last = at.get(i + 1).zip(at.get(i + 2));
+            let stays = last.is_none_or(|(a, b)| a.0 != b.0);
+            if stays && is(before, Ordering::Greater) && is(at.get(i + 1), Ordering::Less) {
+                within.push(offset);
+                continue;
+            }
+            let c = computed.get(&n).cloned().unwrap_or_else(|| {
+                let c = Rc::new(self.compute(key, list, With::Block(&f.block)));
+                if f.offsets.len() > 1 {
+                    computed.insert(n, c.clone());
+                }
+                c
+            });
             let mut easing = f.easing.clone().unwrap_or_else(|| a.easing.clone());
             let mut composite = f.composite.unwrap_or(a.composite);
             for id in &c.own {
@@ -2048,26 +2239,50 @@ impl Styler {
                     modern: is_modern(&prop, &c.style),
                     word: is_word(&prop, &c.style),
                 };
+                if !share.try_add(frame.bytes()) {
+                    return Tracks::refused(budget);
+                }
                 let Some(place) = places.get(&prop) else {
                     if places.custom.len() >= MAX_CUSTOM && prop.custom().is_some() {
                         continue;
                     }
                     places.insert(&prop, tracks.len());
+                    share.add(size_of::<Track>());
                     tracks.push(Track {
                         prop,
                         frames: vec![frame],
+                        skipped: List::EMPTY,
                     });
+                    skipped.push(Vec::new());
                     continue;
                 };
-                let frames = &mut tracks[place].frames;
-                match frames.last_mut() {
+                let track = &mut tracks[place];
+                match track.frames.last_mut() {
                     // Of the rules for one place the last one wins.
-                    Some(last) if last.at == offset && !is_script => *last = frame,
-                    _ => frames.push(frame),
+                    Some(last) if last.at == offset && !is_script => {
+                        share.give_back(last.bytes());
+                        *last = frame;
+                    }
+                    _ => {
+                        share.give_back(track.thin(&mut skipped[place]));
+                        skipped[place].extend(&within);
+                        track.frames.push(frame);
+                    }
                 }
             }
+            within.clear();
         }
-        for t in &mut tracks {
+        let mut before: List<f64> = List::EMPTY;
+        for (t, mut skipped) in tracks.iter_mut().zip(skipped) {
+            share.give_back(t.thin(&mut skipped));
+            if !skipped.is_empty() {
+                // Those of one rule are mostly the same.
+                if *before != *skipped {
+                    share.add(size_of_val(&skipped[..]));
+                    before = skipped.into();
+                }
+                t.skipped = before.clone();
+            }
             let below = |at| Frame {
                 at,
                 easing: a.easing.clone(),
@@ -2082,8 +2297,13 @@ impl Styler {
             if t.frames.last().is_none_or(|f| f.at < 1.0) {
                 t.frames.push(below(1.0));
             }
+            t.frames.shrink_to_fit();
         }
-        tracks
+        Tracks {
+            list: tracks,
+            refused: false,
+            _share: share,
+        }
     }
 
     /// The style of an element with its animations; `base` if none of them
@@ -2112,12 +2332,20 @@ impl Styler {
             let Some(a) = all.all.get(i as usize).and_then(Option::as_ref) else {
                 continue;
             };
-            if a.tracks.is_none() || again && !matches!(a.kind, Kind::Transition { .. }) {
-                let tracks = all.made.get(a, key, self.epoch);
-                let tracks = tracks.unwrap_or_else(|| {
-                    let own = Rc::new(self.tracks(a, key, list));
-                    all.made.add(a, key, self.epoch, &own);
-                    own
+            let anew = match &a.tracks {
+                None => true,
+                Some(_) if matches!(a.kind, Kind::Transition { .. }) => false,
+                // Not again and again while there is little room.
+                Some(t) if t.refused && all.budget.0.get() > MAX_BYTES / 2 => false,
+                Some(_) => again,
+            };
+            if anew {
+                let tracks = all.made.get(a, key, self.epoch).unwrap_or_else(|| {
+                    let new = match all.made.is_refused(a, self.epoch) {
+                        true => Tracks::refused(&all.budget),
+                        false => self.tracks(a, key, list, &all.budget),
+                    };
+                    all.made.add(a, key, self.epoch, new)
                 });
                 if let Some(Some(a)) = all.all.get_mut(i as usize) {
                     a.tracks = Some(tracks);
@@ -2856,6 +3084,7 @@ impl StyleMap {
         let now = cx.now.unwrap_or(0.0);
         let key = Key::of(node, part as usize);
         let all = self.animations.get_or_insert_default();
+        let (rule, share) = within(rule, &all.budget);
         let order = (2, all.serial, 0);
         let id = all.add(|id| Animation {
             id,
@@ -2869,7 +3098,8 @@ impl StyleMap {
             waits: false,
             easing: Easing::Linear,
             composite,
-            rule: Some(rule),
+            rule,
+            share: Some(share),
             tracks: None,
             moment: Moment::IDLE,
             shown: None,
@@ -3161,8 +3391,13 @@ impl StyleMap {
         composite: Composite,
     ) -> Result<(), AnimationError> {
         let rule = script_frames(cx, frames)?;
+        let all = self.animations.as_ref().ok_or(AnimationError::Gone)?;
+        let budget = all.budget.clone();
         self.change(cx, id, |a, _| {
-            (a.rule, a.composite, a.tracks) = (Some(rule), composite, None);
+            // The room of the old ones is for the new ones.
+            (a.rule, a.share, a.tracks) = (None, None, None);
+            let (rule, share) = within(rule, &budget);
+            (a.rule, a.share, a.composite) = (rule, Some(share), composite);
             Ok(())
         })
     }
@@ -3179,7 +3414,11 @@ impl StyleMap {
         let auto = |c: Composite| (c != a.composite).then_some(c);
         let mut out: Vec<AnimationFrame> = Vec::new();
         for t in a.tracks.iter().flat_map(|t| t.iter()) {
-            for f in &t.frames {
+            let skipped = t.skipped.iter().filter_map(|at| {
+                let n = t.frames.partition_point(|f| f.at <= *at);
+                Some((*at, t.frames.get(n.checked_sub(1)?)?))
+            });
+            for (at, f) in t.frames.iter().map(|f| (f.at, f)).chain(skipped) {
                 let value = match (&f.value, base) {
                     (Some(v), _) => v.clone(),
                     // What is missing at the ends comes from below.
@@ -3199,7 +3438,7 @@ impl StyleMap {
                     _ => None,
                 };
                 // Without the noise of numbers with less precision.
-                let at = (f.at * 1e6).round() / 1e6;
+                let at = (at * 1e6).round() / 1e6;
                 let (easing, composite) = (Some(f.easing.clone()), auto(f.composite));
                 let place = out.iter().position(|o| {
                     o.offset == Some(at) && o.easing == easing && o.composite == composite
@@ -3222,7 +3461,7 @@ impl StyleMap {
                 }
             }
         }
-        if a.tracks.is_none() {
+        if a.tracks.as_ref().is_none_or(|t| t.refused) {
             for f in a.rule.iter().flat_map(|r| &r.frames) {
                 out.extend(f.offsets.iter().map(|at| AnimationFrame {
                     offset: Some((f64::from(*at) * 1e6).round() / 1e6),
@@ -3302,6 +3541,14 @@ impl Animation {
             (self.start, self.hold) = (Some(now - at / self.rate), None);
         }
     }
+}
+
+/// The rule of a script, if there is room for it, and what it takes.
+fn within(rule: Rc<Keyframes>, budget: &Rc<Budget>) -> (Option<Rc<Keyframes>>, Share) {
+    let mut share = Share::new(budget);
+    let of = |f: &Keyframe| size_of::<Keyframe>() + 32 + f.block.bytes() + f.block.heap();
+    let fits = share.try_add(rule.frames.iter().map(of).sum());
+    (fits.then_some(rule), share)
 }
 
 /// The keyframes of a script as a rule.

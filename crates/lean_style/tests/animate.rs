@@ -1602,3 +1602,136 @@ fn halves_of_colour_steps_go_up() {
         assert_eq!(p.get("a", "color"), want, "{from} {to} {at} {start}");
     }
 }
+
+/// `at` for some offsets, spread evenly.
+fn offsets(n: usize, mut at: impl FnMut(usize) -> String) -> String {
+    let one = |i| format!("{}% {{ {} }}", i as f64 * 100.0 / n as f64, at(i));
+    (0..n).map(one).collect()
+}
+
+#[test]
+fn many_keyframes_with_all_properties_take_little() {
+    let all: Vec<String> = (0..4096)
+        .map(|i| format!("{}%", i as f64 / 40.96))
+        .collect();
+    let mut html = format!(
+        "<style>@keyframes x {{ {} {{ all: unset }} }} div {{ animation: x 5s infinite }}</style>",
+        all.join(",")
+    );
+    for i in 0..40 {
+        html += &format!("<div id=d{i} style='width: {i}px'></div>");
+    }
+    let mut p = Page::new(&html);
+    p.tick(1.0);
+    p.tick(1000.0);
+    assert_eq!(p.get("d7", "width"), "auto");
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < 2_000_000, "{bytes}");
+    // One of many may be another one at its place.
+    let mut p = Page::new(
+        "<style>@keyframes x { 0%, 10%, 20%, 30% { left: 1px } 30% { left: 5px } to { left: 5px } }
+         #a { position: absolute; animation: x 1s linear }</style><p id=a>",
+    );
+    p.tick(150.0);
+    assert_eq!(p.get("a", "left"), "1px");
+    p.tick(250.0);
+    assert_eq!(p.get("a", "left"), "3px");
+    // Scripts still see where all of them are.
+    let mut p = Page::new(
+        "<style>@keyframes x { 0%, 10%, 20%, 30% { left: 1px; top: 2px } 40% { left: 2px } to { left: 2px } }
+         #a { position: absolute; animation: x 1s linear }</style><p id=a>",
+    );
+    p.tick(150.0);
+    assert_eq!(p.get("a", "left"), "1px");
+    p.tick(350.0);
+    assert_eq!(p.get("a", "left"), "1.5px");
+    let id = p.map.animations(&p.doc, &p.cx, None, true)[0];
+    let frames = p.map.animation_frames(id).unwrap();
+    let css: Vec<(f64, &str)> = frames
+        .iter()
+        .map(|f| (f.offset.unwrap(), &*f.css))
+        .collect();
+    let both = "left: 1px; top: 2px;";
+    assert_eq!(
+        css[..4],
+        [(0.0, both), (0.1, both), (0.2, both), (0.3, both)]
+    );
+    assert_eq!(css[4], (0.4, "left: 2px;"));
+    assert_eq!(css[5].0, 1.0);
+}
+
+/// Beyond some bytes in a document keyframes do nothing, but events go on.
+#[test]
+fn keyframes_of_a_document_have_a_limit() {
+    let limit = 34 << 20;
+    // Others for each element.
+    let names = ["width", "height", "left", "top", "right", "--x"];
+    let of = |i| names.map(|n| format!("{n}: {i}em")).join(";");
+    let frames = offsets(4000, of);
+    let mut html = format!(
+        "<style>@keyframes x {{ {frames} }} @keyframes y {{ from {{ left: 1px }} to {{ left: 3px }} }}
+         div {{ animation: x 1s linear }}</style>"
+    );
+    for i in 0..40 {
+        html += &format!("<div id=d{i} style='font-size: {}px'></div>", i + 10);
+    }
+    let mut p = Page::new(&html);
+    let events = p.tick(500.0);
+    assert_eq!(events.len(), 40);
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < limit, "{bytes}");
+    assert_eq!(p.tick(2000.0).len(), 40);
+    // Those that are gone leave room.
+    for i in 0..40 {
+        p.set(&format!("d{i}"), "style", "animation: y 1s linear");
+    }
+    p.tick(2500.0);
+    assert_eq!(p.get("d39", "left"), "2px");
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < 1_000_000, "{bytes}");
+
+    // Those of scripts.
+    let mut p = Page::new("<p id=a>x");
+    let node = p.id("a");
+    let frames: Vec<AnimationFrame> = (0..4000)
+        .map(|i| AnimationFrame {
+            css: format!("width: {i}px; --a: {i}; transform: translate({i}px) scale(2)"),
+            ..Default::default()
+        })
+        .collect();
+    let timing = EffectTiming {
+        duration: 100.0,
+        fill: AnimationFill::Both,
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
+    for _ in 0..40 {
+        let one = p.map.animate(
+            &p.cx,
+            node,
+            AnimatedPart::Element,
+            &frames,
+            timing.clone(),
+            Composite::Replace,
+        );
+        ids.push(one.unwrap());
+    }
+    p.tick(50.0);
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < limit, "{bytes}");
+    assert!(
+        p.get("a", "width").starts_with("1999."),
+        "{}",
+        p.get("a", "width")
+    );
+    let ends = p.tick(200.0);
+    let ends = ends.iter().filter(|e| e.starts_with("finish"));
+    assert_eq!(ends.count(), 40);
+    for id in ids {
+        let _ = p.map.cancel_animation(&p.cx, id);
+        p.map.forget_animation(&p.cx, id);
+    }
+    p.tick(300.0);
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < 1_000_000, "{bytes}");
+}
