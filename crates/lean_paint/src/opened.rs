@@ -6,6 +6,7 @@
 //! read. A face stays open while a context uses it, and some more stay for the
 //! next page; [`release`] closes those.
 
+use crate::features::FontFeature;
 use crate::installed::Installed;
 use fontique::{Blob, FallbackKey, FamilyId, FamilyInfo, FontInfo, GenericFamily, SourceKind};
 use harfrust::ShapePlan;
@@ -34,11 +35,20 @@ pub(crate) struct Face {
     pub known: Mutex<Known>,
 }
 
+/// A shaping plan and the features it is for: some of our own as bits, and
+/// those that the page set by hand.
+#[derive(Clone)]
+pub(crate) struct Plan {
+    pub usual: u8,
+    pub own: Box<[FontFeature]>,
+    pub plan: Arc<ShapePlan>,
+}
+
 /// What was found out about a face.
 #[derive(Default)]
 pub(crate) struct Known {
     /// Recently made shaping plans with their features, oldest first.
-    pub plans: Vec<(u8, Arc<ShapePlan>)>,
+    pub plans: Vec<Plan>,
     /// Characters and whether they have another form in vertical lines.
     pub vertical: HashMap<char, bool>,
 }

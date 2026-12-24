@@ -46,6 +46,9 @@ mod leads;
 mod letter;
 #[cfg(test)]
 mod letter_tests;
+mod looks;
+#[cfg(test)]
+mod looks_tests;
 mod nodes;
 mod paint;
 mod paint_box;

@@ -105,7 +105,7 @@ impl Page {
         }
         panic!("no element {id}")
     }
-    fn rect(&self, id: &str) -> Rect {
+    pub fn rect(&self, id: &str) -> Rect {
         self.out
             .node_rect(self.node(id))
             .unwrap_or_else(|| panic!("no box for {id}"))

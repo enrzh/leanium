@@ -124,11 +124,14 @@ impl TextCache {
         }
         Joins {
             gap: total(&self.shape_now(info, false, " ", fonts)),
-            digits: Some(Box::new(Digits {
-                one: [f32::NAN; 10],
-                pair: [[(f32::NAN, 0.0); 10]; 10],
-                checks: 8,
-            })),
+            // Features may change digits depending on more than the next one.
+            digits: (!self.has_features(info)).then(|| {
+                Box::new(Digits {
+                    one: [f32::NAN; 10],
+                    pair: [[(f32::NAN, 0.0); 10]; 10],
+                    checks: 8,
+                })
+            }),
             ascii,
             other: HashMap::new(),
         }
