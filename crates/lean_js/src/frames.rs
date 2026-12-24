@@ -718,7 +718,7 @@ pub(crate) fn enter<'s, 'i, R>(
 
 /// The same for what the runtime starts by itself in another document, which
 /// then answers for it.
-fn enter_task<'s, 'i, R>(
+pub(crate) fn enter_task<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     to: &Rc<Shared>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
@@ -885,6 +885,20 @@ fn may_steer(scope: Scope, _args: Args, _rv: Ret) {
     if from.place.dead || may_navigate(&frames, &from, &home) != Ok(false) {
         throw_dom(scope, "SecurityError", "the document may not navigate this window");
     }
+}
+
+/// Script navigates the current document to a `javascript:` URL. The caller has
+/// asked `maySteer`.
+pub(crate) fn steer_to_script(scope: &mut v8::PinScope, url: &str) {
+    let Some((_, home)) = here(scope) else { return };
+    let from = initiator(scope, &home);
+    crate::scripts::run_javascript_url(scope, &from, &home, url);
+}
+
+/// Whether a document is still that of its frame.
+pub(crate) fn is_there(shared: &Rc<Shared>) -> bool {
+    let frames = shared.place.frames.get();
+    !shared.place.dead && frames.is_none_or(|f| f.get(shared.place.id).is_some_and(|s| Rc::ptr_eq(&s, shared)))
 }
 
 /// The frame of a context.
@@ -1783,12 +1797,8 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
         let Some(target) = target else {
             return rv.set_bool(true);
         };
-        if home.same_origin(&target) && target.place.allows_scripts() {
-            let done = enter(scope, &target, |scope| {
-                crate::scripts::queue_javascript_url(scope, &url)
-            });
-            return rv.set_bool(done);
-        }
+        crate::scripts::run_javascript_url(scope, &home, &target, &url);
+        // Nothing else has to be done about it.
         return rv.set_bool(true);
     }
     if leads_to_files(&home, &url) {

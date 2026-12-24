@@ -2,15 +2,18 @@
 //! resources that inserted elements ask for. After the HTML standard's
 //! "prepare the script element".
 
+use std::rc::Rc;
+
 use lean_dom::{atoms, Document, NodeId, NodeKind};
 
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::ffi;
+use crate::frames;
 use crate::host::ContentKind;
 use crate::node::Reaction;
 use crate::policy;
-use crate::state::State;
+use crate::state::{Shared, State};
 use crate::strings::js_str;
 
 /// What a `<script>` element is, from its `type` and `language`.
@@ -301,26 +304,51 @@ fn queue_event(scope: &mut v8::PinScope, state: &mut State, node: NodeId, name: 
     ffi::shared(scope).queues.borrow_mut().tasks.push_back(call);
 }
 
-/// Queues the script of a `javascript:` URL as a task, as navigating to one
-/// does. Its result, which would replace the document, is dropped. Returns
-/// whether the content security policy allows it.
-pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool {
+/// Navigates `target` to a `javascript:` URL in the name of `from`: queues the
+/// script as a task. Its result, which would replace the document, is dropped.
+/// Returns whether it may run, which both documents have to agree to: the one
+/// that navigates could not run it itself either.
+pub(crate) fn run_javascript_url(scope: &mut v8::PinScope, from: &Rc<Shared>, target: &Rc<Shared>, url: &str) -> bool {
     let Some(source) = javascript_source(url) else {
         return false;
     };
-    let shared = ffi::shared(scope);
-    if !shared.place.allows_scripts() || !policy::allows(shared, ContentKind::JavascriptUrl, url) {
+    // It runs with the origin of the target.
+    if !frames::is_there(from) || !from.same_origin(target) {
         return false;
     }
-    let Some(source) = policy::admit_url_source(scope, source) else {
+    if !from.place.allows_scripts() || !target.place.allows_scripts() {
         return false;
-    };
+    }
+    let mut admitted = Some(source);
+    if !Rc::ptr_eq(from, target) {
+        admitted = admitted.and_then(|s| frames::enter_task(scope, from, |scope| admit_javascript_url(scope, url, s)));
+        // The default policy is script, which can do anything to a frame.
+        if !frames::is_there(target) {
+            return false;
+        }
+    }
+    let Some(source) = admitted else { return false };
+    frames::enter_task(scope, target, |scope| {
+        let source = admit_javascript_url(scope, url, source);
+        source.is_some_and(|source| queue_source(scope, &source))
+    })
+}
+
+/// What the current document makes of the source text of such a URL.
+fn admit_javascript_url(scope: &mut v8::PinScope, url: &str, source: String) -> Option<String> {
+    let shared = ffi::shared(scope);
+    let allowed = policy::allows(shared, ContentKind::JavascriptUrl, url);
+    allowed.then(|| policy::admit_url_source(scope, source)).flatten()
+}
+
+fn queue_source(scope: &mut v8::PinScope, source: &str) -> bool {
+    let shared = ffi::shared(scope);
     v8::scope!(let scope, scope);
     v8::tc_scope!(let tc, scope);
     let page = shared.state.borrow().url.clone();
     // A function from the start, so that the queue needs no second kind of
     // task. A script in it would see the same scope.
-    let run = v8::Function::builder(run_javascript_source).data(js_str(tc, &source).into());
+    let run = v8::Function::builder(run_javascript_source).data(js_str(tc, source).into());
     if let Some(function) = run.build(tc) {
         let call = event_loop::Call {
             function: v8::Global::new(tc, function),
@@ -336,7 +364,7 @@ pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool 
     false
 }
 
-/// The task of [`queue_javascript_url`].
+/// The task of [`run_javascript_url`].
 fn run_javascript_source(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
