@@ -252,6 +252,12 @@ impl Look {
         };
     }
 
+    /// Whether an element is the one whose style is there under its id, to be
+    /// asked after [`gather`](Self::gather).
+    pub fn knows(&self, node: NodeId) -> bool {
+        self.freed.as_ref().is_some_and(|freed| !freed.contains(&node))
+    }
+
     /// Notes a change that script did not make. Before it, [`gather`](Self::gather) has to be called, and after it [`goes_to`](Self::goes_to).
     pub fn tell(&mut self, change: StyleChange) {
         if let Some(told) = &mut self.told {

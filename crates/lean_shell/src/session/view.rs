@@ -771,10 +771,17 @@ impl JsHost for LiveHost {
     }
 
     fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
-        // Whoever had this id before is forgotten then. Nothing has to move for
-        // it, which would take long for many.
-        self.view.borrow_mut().go_to(dom);
-        bring_up(&mut self.services.borrow_mut(), &mut self.view.borrow_mut(), dom, false);
+        // Nothing has to move for it, which would take long for many. No
+        // transition may begin either, so a new style is only made if there is
+        // none of this element, but maybe of who had its id before.
+        {
+            let (services, v) = (&mut *self.services.borrow_mut(), &mut *self.view.borrow_mut());
+            v.go_to(dom);
+            v.look.gather(dom, &mut services.scoped);
+            if !(v.look.knows(request.node) && v.styles.as_ref().is_some_and(|s| s.get(request.node).is_some())) {
+                bring_up(services, v, dom, false);
+            }
+        }
         self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.animate(styles, cx, request)).flatten()
     }
 

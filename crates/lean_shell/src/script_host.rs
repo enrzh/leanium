@@ -1373,10 +1373,13 @@ impl JsHost for ShellHost {
 
     fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
         {
-            // Whoever had this id before is forgotten then.
+            // See the one of live pages.
             let services = &mut *self.services.borrow_mut();
             services.moves.go_to(dom);
-            if !services.boxes.are_of(dom.version).0 && !too_deep(dom.document) {
+            services.boxes.look.gather(dom, &mut services.scoped);
+            let boxes = &services.boxes;
+            let known = boxes.look.knows(request.node) && boxes.styles.as_ref().is_some_and(|s| s.get(request.node).is_some());
+            if !known && !boxes.are_of(dom.version).0 && !too_deep(dom.document) {
                 services.bring_up(dom, &self.cx, Need::Styles);
             }
         }
