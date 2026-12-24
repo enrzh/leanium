@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use lean_dom::{atoms, Atom, NodeId};
 
-use crate::bindings::{add_native, node_arg, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, Args, Ret, Scope, Natives};
 use crate::events::{Arg, Call};
 use crate::ffi;
 use crate::host::HostArg;
@@ -685,6 +685,6 @@ fn player(scope: Scope, args: Args, rv: Ret) {
     }
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "player", player);
 }

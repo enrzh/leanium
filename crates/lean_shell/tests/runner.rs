@@ -95,6 +95,33 @@ fn a_page_lives_until_its_last_words() {
     assert!(from.elapsed().as_secs() < 15);
 }
 
+/// Timers do not go off early because only a frame is on its way, or `load`.
+#[test]
+fn no_time_is_skipped_while_a_frame_loads() {
+    for page in [
+        "<body><script>if (self === top) {
+            setTimeout(() => console.log('late DONE'), 8000);
+            const f = document.createElement('iframe');
+            f.src = '/frame';
+            f.onload = () => f.remove();
+            document.body.append(f);
+            onload = () => console.log('DONE');
+        }</script>",
+        "<body><script>if (self === top) onload = () => {
+            setTimeout(() => console.log('late DONE'), 8000);
+            const f = document.createElement('iframe');
+            f.src = '/frame';
+            f.onload = () => console.log('DONE');
+            document.body.append(f);
+        }</script>",
+    ] {
+        let port = serve(page, None);
+        let out = run(&["--local-only", "--js-budget-ms", "20000", "--until-console", "DONE", &format!("http://127.0.0.1:{port}/")]);
+        let text = errors(&out);
+        assert!(text.find(": DONE") < text.find("late").or(Some(usize::MAX)) && text.contains(": DONE"), "{text}");
+    }
+}
+
 /// What the page says about the input it has, line by line.
 const INPUT: &str = "<!DOCTYPE html><style>body { margin: 0; height: 5000px } #box:hover { color: red } div, input, iframe { position: absolute; border: 0 }</style>
 <div id=box style='left: 100px; top: 100px; width: 40px; height: 20px'></div>
@@ -156,6 +183,7 @@ key c true false
 key ArrowLeft true false
 key d true false
 value aXdc text
+key Shift true false
 pointerdown true 125 108 0 true
 mousedown true 125 108 0 true
 mouseup true 125 108 0 true

@@ -33,7 +33,7 @@
       #media;
       constructor(key, media) { guard(key); super(); this.#media = media; }
       get media() { return this.#media; }
-      get matches() { return native.media(this.#media); }
+      get matches() { return rare(8).media(this.#media); }
       addListener(f) { this.addEventListener('change', f); }
       removeListener(f) { this.removeEventListener('change', f); }
     }
@@ -49,7 +49,7 @@
   // One period: those asked for by now, as long as there is time.
   const beIdle = () => {
     const last = lastIdle;
-    const time = native.idleTime();
+    const time = rare(8).idleTime();
     const end = native.now() + time;
     const step = () => {
       const now = native.now();
@@ -161,6 +161,7 @@
     splitUrl();
     followClock();
     resetTiming();
+    forgetSteps();
     applyEnvironment();
     exposeCanvas();
     finish();
@@ -168,12 +169,23 @@
   expose('console', console);
   defineProperty(window, 'document', { value: document, enumerable: true, writable: false, configurable: true });
 
+  // `scrollend` comes when there was no `scroll` for a while.
+  const scrolling = new Map();
+  const scrollEnds = (target, bubbles) => {
+    clearTimeout(scrolling.get(target));
+    scrolling.set(target, setTimeout(() => {
+      scrolling.delete(target);
+      dispatch(target, new Event('scrollend', { bubbles }), true);
+    }, 100));
+  };
   // Input of the user, which shadow trees do not keep to themselves.
   const composedTypes = /^(?:(?:dbl|aux)?click|contextmenu|(?:mouse|pointer|touch|key|drag|composition|focus)\w*|(?:before)?input|blur|wheel|drop|copy|cut|paste)$/;
   native.hooks(
     (name, message) => new DOMException(message, name),
-    (target, type, bubbles, cancelable) => dispatch(target,
-      new Event(type, { bubbles, cancelable, composed: composedTypes.test(type) }), true),
+    (target, type, bubbles, cancelable) => {
+      if (type === 'scroll' && heard.scrollend) scrollEnds(target, bubbles);
+      return dispatch(target, new Event(type, { bubbles, cancelable, composed: composedTypes.test(type) }), true);
+    },
     function () { return values.fetchParts && apply(values.fetchParts.fetchDone, undefined, arguments); },
     () => internals.deliver?.(),
     reactions,
@@ -189,7 +201,7 @@
     (url, worker, type, bytes) => {
       if (worker === undefined) {
         const blob = objectUrls.get(withoutFragment(url));
-        return isA('Blob', blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
+        return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
       }
       if (bytes !== undefined) {
         const blob = new (the('Blob'))(only, { bytes, type });
@@ -203,13 +215,44 @@
     () => values.fetchParts?.onArrived(),
     (id, list) => internals.onLayout?.(id, list),
     () => canvasParts?.flush(),
-    recorded,
+    (kind, ...more) => {
+      recorded(kind, ...more);
+      if (kind === 'loadEventStart') internals.fontsChanged?.();
+    },
     the,
     kin,
     // 12 asks for a function of `bootstrap.list`; those from 6 are made when
     // needed.
     function (call, name) {
       if (call === 12) return bootstraps[name];
+      if (call === 13) return internals.fontsChanged?.();
+      if (call === 14) {
+        const element = arguments[3];
+        return internals.navigation === undefined
+          || internals.navigation.ask(arguments[2] ? 'replace' : 'push', name, { user: true, element, hash: false, same: false });
+      }
+      if (call === 15) return internals.formControl(name, arguments[2]);
+      if (call === 16) {
+        const name = arguments[2];
+        const found = [...document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object')].filter((e) => {
+          const own = e.getAttribute('name');
+          return own === name || e.id === name && (e.localName === 'object' || e.localName === 'img' && own !== '');
+        });
+        if (found.length > 1) return asList('HTMLCollection', found);
+        return found[0]?.localName === 'iframe' ? found[0].contentWindow : found[0];
+      }
+      if (call === 17) return internals.animations?.reported(name);
+      if (call === 18) {
+        const [, target, type, transition, title, elapsedTime, pseudoElement, id] = arguments;
+        const init = { bubbles: true, elapsedTime, pseudoElement, animation: internals.animations?.byId(id) ?? null };
+        init[transition ? 'propertyName' : 'animationName'] = title;
+        return dispatch(target, new (the(transition ? 'TransitionEvent' : 'AnimationEvent'))(type, init), true);
+      }
+      if (call === 19) {
+        fullscreen();
+        return internals.fullscreenChanged(name);
+      }
+      if (call === 20) return internals.isValid(name);
       return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
     },
   );

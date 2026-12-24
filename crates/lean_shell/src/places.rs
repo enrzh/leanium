@@ -190,6 +190,30 @@ impl Places<'_> {
         (one(x, content.width - view.width), one(y, content.height - view.height))
     }
 
+    /// What has to be seen of an element that is scrolled to, in the window,
+    /// with the space that is to be left around it in what scrolls it.
+    fn target(&self, node: NodeId, around: Option<NodeId>, size: (f32, f32)) -> Option<Rect> {
+        let mut r = self.rect(node)?;
+        let index = &mut *self.index.borrow_mut();
+        let mut add = |[top, right, bottom, left]: [f32; 4]| {
+            r = Rect::new(r.x - left, r.y - top, r.width + left + right, r.height + top + bottom);
+        };
+        if let (Some(own), Some(all)) = (self.layout.node_rect_with(node, index), self.layout.scroll_target(node, index)) {
+            add([own.y - all.y, all.right() - own.right(), all.bottom() - own.bottom(), own.x - all.x]);
+        }
+        if let Some(s) = around.or_else(|| self.doc.document_element()).and_then(|n| self.styles.get(n)) {
+            let s = s.scroll();
+            let pad = |l: &lean_style::LengthOrAuto, size: f32| l.resolve(size).filter(|v| *v > 0.0).map_or(0.0, |v| v.min(size));
+            add([
+                pad(&s.scroll_padding_top, size.1),
+                pad(&s.scroll_padding_right, size.0),
+                pad(&s.scroll_padding_bottom, size.1),
+                pad(&s.scroll_padding_left, size.0),
+            ]);
+        }
+        Some(r)
+    }
+
     /// What can be scrolled around a node, innermost first.
     fn scrollers(&self, node: NodeId) -> Vec<NodeId> {
         let all = self.layout.scroll_boxes();
@@ -235,7 +259,8 @@ pub(crate) trait Scrolls {
         };
         for around in self.look(doc, |p| p.scrollers(node)).unwrap_or_default() {
             let to = self.look(doc, |p| {
-                let (r, outer, border, b) = (p.rect(node)?, p.rect(around)?, p.border(around), p.scroller(around)?);
+                let (outer, border, b) = (p.rect(around)?, p.border(around), p.scroller(around)?);
+                let r = p.target(node, Some(around), (b.rect.width, b.rect.height))?;
                 let inside = Rect::new(r.x - outer.x - border[3], r.y - outer.y - border[0], r.width, r.height);
                 Some(place(inside, (b.offset.x, b.offset.y), (b.rect.width, b.rect.height)))
             });
@@ -248,7 +273,8 @@ pub(crate) trait Scrolls {
                 return None;
             }
             let view = p.layout.viewport();
-            Some(p.limit(place(p.rect(node)?, p.scroll, (view.width, view.height))))
+            let size = (view.width, view.height);
+            Some(p.limit(place(p.target(node, None, size)?, p.scroll, size)))
         });
         if let Some(to) = to.flatten() {
             self.scroll_page(to);

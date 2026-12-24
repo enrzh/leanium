@@ -69,10 +69,18 @@ pub(crate) fn field(object: v8::Local<v8::Object>, field: i32) -> u32 {
 /// have at least one internal field.
 #[inline]
 pub(crate) fn is_wrapper(object: v8::Local<v8::Object>) -> bool {
-    let object: *const v8::Object = &*object;
+    let pointer: *const v8::Object = &*object;
     // SAFETY: a `Local` points to a slot that holds the object's tagged
     // address.
-    unsafe { layout::is_api_object(*object.cast::<usize>()) }
+    let address = unsafe { *pointer.cast::<usize>() };
+    // SAFETY: as above.
+    if unsafe { layout::is_api_object(address) } {
+        return true;
+    }
+    // Forms have properties that V8 asks for, which makes them special like
+    // collections. Those have more fields.
+    // SAFETY: as above.
+    unsafe { layout::is_special_object(address) && object.internal_field_count() == 1 }
 }
 
 /// Whether the object is a collection of nodes.
@@ -135,6 +143,86 @@ pub(crate) fn isolate_key(isolate: &v8::Isolate) -> usize {
 pub(crate) fn watch_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
     let heap = Rc::as_ptr(&shared.heap);
     isolate.add_near_heap_limit_callback(near_heap_limit, heap as *mut c_void);
+}
+
+/// Installs the callback that ends a script before its machine code, mostly
+/// that of regular expressions, fills the 256 MB of addresses that V8 has for
+/// that. V8 asks nobody then, and ends the process.
+pub(crate) fn watch_code(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
+    let heap = Rc::as_ptr(&shared.heap);
+    isolate.add_gc_epilogue_callback(after_gc, heap as *mut c_void, v8::GCType::kGCTypeAll);
+}
+
+/// With less machine code than this, nothing is done.
+const MUCH_CODE: usize = 64 << 20;
+/// What there may be when the next collection comes.
+const MOST_CODE: usize = 224 << 20;
+
+/// Whether machine code may need more addresses than [`MOST_CODE`] before V8
+/// collects garbage again. That may come when the heap is half as large again
+/// as after a collection, and all of what is new may be code.
+fn code_may_fill(isolate: &mut v8::Isolate, limit: usize) -> bool {
+    let all = isolate.get_heap_statistics();
+    let code = all.total_heap_size_executable();
+    if code < MUCH_CODE / 2 {
+        return false;
+    }
+    // Large objects begin at a multiple of 256 KB each, and are of 128 KB or
+    // more.
+    let spaces = isolate.number_of_heap_spaces();
+    let large = (0..spaces)
+        .filter_map(|i| isolate.get_heap_space_statistics(i))
+        .find(|space| space.space_name() == c"code_large_object_space")
+        .map_or(0, |space| space.space_size());
+    let used = all.used_heap_size();
+    let more = (used / 2).min(limit.saturating_sub(used));
+    let more = if large > code / 8 { more * 2 } else { more };
+    code + large >= MUCH_CODE && code + large + more > MOST_CODE
+}
+
+unsafe extern "C" fn after_gc(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: V8 passes the isolate that runs, on its thread, and `data` is the
+    // `Heap` passed in `watch_code`, which outlives the isolate.
+    let (isolate, heap) = unsafe {
+        (
+            v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate),
+            &*(data as *const Heap),
+        )
+    };
+    let limit = heap.limit_raised.get().unwrap_or(isolate.get_heap_statistics().heap_size_limit());
+    if heap.out_of_memory.get().is_some() || heap.code_checked.get() || !code_may_fill(isolate, limit) {
+        return;
+    }
+    if let Some(handle) = heap.interrupt.get() {
+        heap.code_checked.set(true);
+        handle.request_interrupt(check_code, data);
+    }
+}
+
+/// Runs in the script: ends it if a full collection does not help. That also
+/// drops the regular expressions that V8 keeps in case they are needed again.
+unsafe extern "C" fn check_code(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: as in `after_gc`.
+    let (isolate, heap) = unsafe {
+        (
+            v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate),
+            &*(data as *const Heap),
+        )
+    };
+    if heap.out_of_memory.get().is_none() {
+        let limit = heap.limit_raised.get().unwrap_or(isolate.get_heap_statistics().heap_size_limit());
+        isolate.low_memory_notification();
+        if code_may_fill(isolate, limit) {
+            heap.out_of_memory.set(Some(limit));
+            isolate.terminate_execution();
+        }
+    }
+    heap.code_checked.set(false);
 }
 
 /// Puts the heap limit back after [`near_heap_limit`] raised it.
@@ -515,10 +603,22 @@ mod layout {
         (0x422..=0x80A).contains(&unsafe { kind(word) })
     }
 
-    /// The same for one with an indexed property handler: a collection.
+    /// The same, or one of the next kind: anything made from a template of
+    /// this crate, all of which have a field.
     ///
     /// # Safety
     /// `word` is a live tagged value.
+    #[inline(always)]
+    pub unsafe fn has_fields(word: usize) -> bool {
+        // SAFETY: as above.
+        unsafe { is_api_object(word) || is_special_object(word) }
+    }
+
+    /// The same for one with a handler for properties: a collection or a form.
+    ///
+    /// # Safety
+    /// `word` is a live tagged value.
+    #[inline(always)]
     pub unsafe fn is_special_object(word: usize) -> bool {
         // SAFETY: as above. `kJSSpecialApiObjectType`
         unsafe { kind(word) == 0x410 }
@@ -668,7 +768,7 @@ impl<'q> Quick<'q> {
         // SAFETY: the receiver is a live value, and an object from a template
         // has at least one field.
         let node = unsafe {
-            if !layout::is_api_object(word.0) {
+            if !layout::has_fields(word.0) {
                 return false;
             }
             NodeId::from_index(layout::field(word.0, 0) as usize)
@@ -698,7 +798,7 @@ impl<'q> Quick<'q> {
         // SAFETY: arguments are live values, and an object from a template has
         // at least one field.
         let node = unsafe {
-            if !layout::is_api_object(word.0) {
+            if !layout::has_fields(word.0) {
                 return None;
             }
             NodeId::from_index(layout::field(word.0, 0) as usize)?

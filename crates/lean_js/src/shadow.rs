@@ -5,8 +5,7 @@ use std::rc::Rc;
 use lean_dom::{HtmlOptions, NodeId, ShadowRootInit, ShadowRootMode, SlotAssignment};
 
 use crate::bindings::{
-    check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
-};
+    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
@@ -17,14 +16,9 @@ use crate::state::State;
 use crate::strings::{js_name, js_str, to_text};
 
 /// Adds the functions of this module to the object only the prelude sees.
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     macro_rules! add {
-        ($($name:literal: $f:expr,)*) => {$({
-            let f = guarded($f);
-            crate::snapshot::record_function(f);
-            let f = v8::FunctionTemplate::new(s, f);
-            natives.set(js_name(s, $name).into(), f.into());
-        })*};
+        ($($name:literal: $f:expr,)*) => {$(crate::bindings::add_native(s, natives, $name, $f);)*};
     }
     add! {
         "attachShadow": attach_shadow,

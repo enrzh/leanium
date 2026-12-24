@@ -66,6 +66,19 @@ pub(crate) fn record_indexed(
     });
 }
 
+/// The same for one that only reads.
+pub(crate) fn record_named_reading(
+    getter: impl v8::MapFnTo<v8::NamedPropertyGetterCallback>,
+    query: impl v8::MapFnTo<v8::NamedPropertyQueryCallback>,
+) {
+    record(v8::ExternalReference {
+        named_getter: getter.map_fn_to(),
+    });
+    record(v8::ExternalReference {
+        named_query: query.map_fn_to(),
+    });
+}
+
 /// Notes the callbacks of a named property handler.
 pub(crate) fn record_named(
     getter: impl v8::MapFnTo<v8::NamedPropertyGetterCallback>,

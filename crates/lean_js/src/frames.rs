@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use lean_dom::{atoms, Document, NodeId};
 
-use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::fastmap::FastMap;
@@ -554,6 +554,14 @@ pub(crate) fn settle_place(
         (a, b) => a.or(b),
     };
     shared.place.sandbox.set(sandbox);
+    // No parser fills it, so it is complete from the start; see
+    // `begin_parsing` for one that is filled all the same.
+    {
+        let state = &mut *shared.state.borrow_mut();
+        if state.url.split(['#', '?']).next() == Some("about:blank") {
+            state.ready_state = "complete";
+        }
+    }
     let origin = match origin {
         _ if sandbox.is_some_and(|s| !s.same_origin) => Origin::new_opaque(),
         FrameOrigin::Opaque => Origin::new_opaque(),
@@ -950,6 +958,44 @@ fn owner(
     }
     let all = frames.all.borrow();
     all.values().find(|s| has(s)).cloned()
+}
+
+/// The user has done something in a document: see
+/// [`JsRuntime::user_activated`](crate::JsRuntime::user_activated).
+pub(crate) fn activate(frames: &Frames, shared: &Shared, now: f64) {
+    let below = frames.below(shared.place.id);
+    let mut above = Vec::new();
+    let mut id = shared.place.id;
+    while id != 0 {
+        let Some(frame) = frames.get(id) else { break };
+        id = frame.place.parent;
+        above.push(id);
+    }
+    for other in frames.list(false) {
+        let id = other.place.id;
+        if above.contains(&id) || (below.contains(&id) && other.same_origin(shared)) {
+            other.state.borrow().live.activate(now);
+        }
+    }
+}
+
+/// Uses up the activation in all documents of the page.
+pub(crate) fn use_activation(shared: &Shared) {
+    shared.state.borrow().live.use_activation();
+    for other in shared.place.frames.get().map(|f| f.list(false)).unwrap_or_default() {
+        other.state.borrow().live.use_activation();
+    }
+}
+
+/// The document of this origin that a node of another frame is in.
+pub(crate) fn node_elsewhere(
+    scope: &v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<(Rc<Shared>, NodeId)> {
+    let (frames, home) = here(scope).filter(|(frames, _)| frames.len() > 1)?;
+    let of = owner(&frames, scope, &home, value)?;
+    let node = ffi::wrapper_node(v8::Local::<v8::Object>::try_from(value).ok()?)?;
+    (!Rc::ptr_eq(&of, &home) && of.same_origin(&home)).then_some((of, node))
 }
 
 /// Whether frames of these two may touch each other's objects; throws if not.
@@ -1751,7 +1797,11 @@ fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     if leads_to_files(&shared, &url) {
         return rv.set_bool(true);
     }
-    rv.set_bool(shared.host.borrow_mut().open_window(&url, &name, &features));
+    let opened = shared.host.borrow_mut().open_window(&url, &name, &features);
+    if opened {
+        use_activation(&shared);
+    }
+    rv.set_bool(opened);
 }
 
 /// `submitForm(form, submitter)`: returns whether the host does it.
@@ -1809,7 +1859,7 @@ fn history_length(scope: Scope, _args: Args, mut rv: Ret) {
     }
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "post", post);
     add_native(s, natives, "posted", posted);
     add_native(s, natives, "peer", peer);

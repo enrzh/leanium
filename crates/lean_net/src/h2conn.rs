@@ -799,10 +799,13 @@ impl Inner {
             s.active += 1;
             s.site |= cmd.req.urgency == 0;
             let quiet = s.idle_since.take().map_or(Duration::ZERO, |t| t.elapsed());
-            if let Some(ping) = s.ping.as_ref().filter(|_| quiet >= self.env.idle_timeout / 2) {
+            // `h2` takes no other ping before the last one is answered. What still waits for that has
+            // had data instead, so this server is slow with pings, or ignores them.
+            let ping = s.ping.as_ref().filter(|_| quiet >= self.env.idle_timeout / 2);
+            if let Some(ping) = ping.and_then(|p| p.clone().try_lock_owned().ok()) {
                 let check = Arc::new(Check { over: tokio::sync::Semaphore::new(0), dead: AtomicBool::new(false) });
                 s.check = Some(check.clone());
-                self.handle.spawn(self.clone().ask(cmd.target.key.clone(), s.id, ping.clone(), s.life.clone(), check));
+                self.handle.spawn(self.clone().ask(cmd.target.key.clone(), s.id, ping, s.life.clone(), check));
             }
             // What must not be sent twice waits for the result, so that nothing of it is lost with
             // the connection. A body could also keep the line busy, and the ping would come late.
@@ -830,10 +833,10 @@ impl Inner {
     }
 
     /// Finds out whether a connection still works, and ends it with all its streams if not.
-    async fn ask(self: Arc<Self>, key: String, id: u64, ping: Arc<tokio::sync::Mutex<h2::PingPong>>, life: Arc<Life>, check: Arc<Check>) {
+    async fn ask(self: Arc<Self>, key: String, id: u64, mut ping: tokio::sync::OwnedMutexGuard<h2::PingPong>, life: Arc<Life>, check: Arc<Check>) {
         let limit = self.env.connect_timeout.map_or(PONG_TIMEOUT, |t| t.min(PONG_TIMEOUT));
         let before = life.heard.load(Ordering::SeqCst);
-        let mut pong = pin!(async { ping.lock().await.ping(h2::Ping::opaque()).await });
+        let mut pong = pin!(ping.ping(h2::Ping::opaque()));
         let answered = tokio::time::timeout(limit, pong.as_mut()).await;
         // The answer to a ping can be far behind that to a request.
         let alive = matches!(answered, Ok(Ok(_))) || (answered.is_err() && life.heard.load(Ordering::SeqCst) != before);
@@ -844,7 +847,7 @@ impl Inner {
         }
         check.over.close();
         if alive && answered.is_err() {
-            // `h2` takes no other ping before this one is answered.
+            // Until then there is no other check. Ends with the connection at the latest.
             let _ = pong.await;
         }
     }
@@ -1184,8 +1187,9 @@ impl Inner {
                     }
                 }
                 // A refusal needs no more of the body. Any other early answer may go with a server
-                // that is still reading.
-                if matches!(&early, Some(Ok(r)) if r.status().as_u16() >= 400) {
+                // that is still reading. A failure ends it all, also if the next piece of the body
+                // is not there yet.
+                if early.as_ref().is_some_and(|r| r.as_ref().map_or(true, |r| r.status().as_u16() >= 400)) {
                     return Poll::Ready(Ok(()));
                 }
                 sending.as_mut().poll(cx)
@@ -1268,7 +1272,18 @@ async fn send_body(out: &mut h2::SendStream<Bytes>, body: &Bytes, end: bool) -> 
 
 /// Sends a streamed body as its pieces come. `patience`: longest wait for the server to take one.
 async fn send_feed(out: &mut h2::SendStream<Bytes>, mut feed: BodyFeed, patience: Option<Duration>) -> Result<(), Fail> {
-    while let Some(piece) = feed.recv().await {
+    loop {
+        let next = {
+            let mut next = pin!(feed.recv());
+            poll_fn(|cx| match out.poll_reset(cx) {
+                // Why comes out of the response.
+                Poll::Ready(_) => Poll::Ready(None),
+                Poll::Pending => next.as_mut().poll(cx).map(Some),
+            })
+            .await
+        };
+        let Some(piece) = next else { return Ok(()) };
+        let Some(piece) = piece else { break };
         let piece = match piece {
             Ok(p) => p,
             Err(e) => {

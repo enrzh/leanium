@@ -72,6 +72,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod animations;
 mod bindings;
 mod canvas;
 mod canvas_color;
@@ -124,6 +125,11 @@ mod web;
 mod workers;
 mod writing;
 
+pub use animations::{
+    AnimationClock, AnimationComposite, AnimationDirection, AnimationEvent, AnimationEventKind,
+    AnimationFill, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationPlayState,
+    AnimationRequest, AnimationSource, AnimationTiming, CssValue,
+};
 pub use canvas::{
     CanvasCommand, CanvasComposite, CanvasFont, CanvasGradient, CanvasGradientKind, CanvasId,
     CanvasLine, CanvasPaint, CanvasSource, CanvasTextMetrics,
@@ -141,6 +147,7 @@ pub use events::{
 };
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use files::{ChosenFile, InputFile};
+pub use host::UserState;
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,
     HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,

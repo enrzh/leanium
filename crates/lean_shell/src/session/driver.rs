@@ -85,6 +85,10 @@ fn key_of(text: &str) -> Option<Key> {
         '\u{e015}' => Key::Down,
         '\u{e017}' => Key::Delete,
         '\u{e031}'..='\u{e03c}' => Key::F((u32::from(c) - 0xe030) as u8),
+        '\u{e008}' | '\u{e050}' => Key::Shift,
+        '\u{e009}' | '\u{e051}' => Key::Control,
+        '\u{e00a}' | '\u{e052}' => Key::Alt,
+        '\u{e03d}' | '\u{e053}' => Key::Meta,
         '\u{e000}'..='\u{e05d}' => return None,
         _ => Key::Text(text.to_owned()),
     })

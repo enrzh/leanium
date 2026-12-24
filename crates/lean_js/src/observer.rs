@@ -48,6 +48,8 @@ pub(crate) struct Observers {
     registrations: Vec<Registration>,
     /// `(observer, record, old value if wanted)`
     queue: Vec<(u32, Rc<Record>, Option<Rc<str>>)>,
+    /// Several changes are about to become one record.
+    pub quiet: bool,
 }
 
 impl Observers {
@@ -55,6 +57,16 @@ impl Observers {
     #[inline]
     pub fn active(&self) -> bool {
         !self.registrations.is_empty()
+    }
+
+    /// Whether somebody wants to know about the children of a node.
+    pub fn hears_children(&self, doc: &Document, node: NodeId) -> bool {
+        self.active()
+            && std::iter::once(node).chain(doc.ancestors(node)).any(|n| {
+                let near = |r: &Registration| n == node || r.options & SUBTREE != 0;
+                let mut all = self.registrations.iter().filter(|r| r.node == n);
+                all.any(|r| r.options & CHILD_LIST != 0 && near(r))
+            })
     }
 
     pub fn has_records(&self) -> bool {
@@ -180,7 +192,7 @@ impl Observers {
         wants_old: u32,
         change: impl FnOnce() -> Change,
     ) {
-        if self.queue.len() >= MAX_RECORDS {
+        if self.quiet || self.queue.len() >= MAX_RECORDS {
             return;
         }
         // Few registrations and shallow trees: a plain scan per ancestor.

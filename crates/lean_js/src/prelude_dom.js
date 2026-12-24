@@ -70,9 +70,48 @@
   const cssNames = () => native.cssNames().split(' ');
   const cssNameSet = () => (cssNameSet.set ??= new Set(cssNames()));
 
+  // A value as CSSOM shows it, or `undefined` if the property does not take it.
+  // Pages set the same few properties over and over: what the host has said is
+  // kept, and of a length or a translation only its form, as the numbers in it
+  // make no difference. Only numbers that are written as they are shown count.
+  const NUMBERS = /(?<![\d.\w])(?<!-(?=0(?!\.)))(?:0|[1-9]\d{0,4})(?:\.\d?[1-9])?(?=px|%|deg|\))/g;
+  const moving = /^(?:translate(?:3d|[XYZ])?|rotate|scale)\([^()]*\)$/;
+  const known = new Map();
+  const checkedValue = (name, value) => {
+    if (value.length > 60) return native.cssValue(name, value);
+    let form = value;
+    const last = value.charCodeAt(value.length - 1);
+    if (name === 'opacity') form = value.replace(/^(?:0(?:\.\d{0,4}[1-9])?|1)$/, '\0');
+    else if (last === 41 ? name === 'transform' && moving.test(value) : !value.includes('(') && /\d(?:px|%)/.test(value)) {
+      form = value.replace(NUMBERS, '\0');
+      // `1px 1px` may be shown as `1px`, unlike `1px 2px`.
+      if (last !== 41 && /(?:^| )(\d[\d.]*(?:px|%)) (?:.* )?\1(?: |$)/.test(value)) form = value;
+    }
+    let all = known.get(name);
+    if (all === undefined) {
+      if (known.size > 200 || name.startsWith('--')) return native.cssValue(name, value);
+      known.set(copied(name), all = new Map());
+    }
+    const found = all.get(form);
+    if (found !== undefined) return found === true ? value : found === null ? undefined : found;
+    const text = native.cssValue(name, value);
+    // Those with long numbers do not come again.
+    if (form !== value ? text !== value : /\d{4}/.test(value)) return text;
+    if (all.size > 50) all.clear();
+    all.set(copied(form), text === value ? true : text ?? null);
+    return text;
+  };
+  const checked = (map) => {
+    for (const [name, one] of map) {
+      const value = checkedValue(name, one[0]);
+      if (value === undefined) map.delete(name);
+      else one[0] = value;
+    }
+    return map;
+  };
+
   // The declarations of a `style` attribute, a CSS rule, or (read only) the
-  // computed values of an element. Values are stored as given; what the engine
-  // does not understand it skips when it styles the page.
+  // computed values of an element.
   let CSSStyleDeclaration;
   const styleClass = () => {
     if (CSSStyleDeclaration) return CSSStyleDeclaration;
@@ -87,11 +126,13 @@
         if (this.#computed) return new Map();
         const text = this.#source.read();
         if (text !== this.#text) {
-          this.#map = parseDeclarations(text);
+          this.#map = this.#parse(text);
           this.#text = text;
         }
         return this.#map;
       }
+      // Descriptors, as in `@font-face`, are not properties.
+      #parse(text) { return this.#source.loose ? parseDeclarations(text) : checked(parseDeclarations(text)); }
       #write(map) {
         this.#map = map;
         this.#text = formatDeclarations(map);
@@ -110,7 +151,8 @@
         if (!name.startsWith('--')) name = name.toLowerCase();
         value = value === null ? '' : `${value}`.trim();
         if (value === '') return void this.removeProperty(name);
-        if (splitCss(value, ';').length > 1 || /!\s*important$/i.test(value)) return;
+        if (value.includes(';') && splitCss(value, ';').length > 1 || value.includes('!') && /!\s*important$/i.test(value)) return;
+        if (!this.#source.loose && (value = checkedValue(name, value)) === undefined) return;
         const map = this.#read();
         const old = map.get(name);
         priority = priority ? 'important' : '';
@@ -136,7 +178,7 @@
         return old;
       }
       get cssText() { return formatDeclarations(this.#read()); }
-      set cssText(text) { if (!this.#computed) this.#write(parseDeclarations(`${text}`)); }
+      set cssText(text) { if (!this.#computed) this.#write(this.#parse(`${text}`)); }
       get length() { return this.#read().size; }
       get parentRule() { return this.#source.rule ?? null; }
       item(i) { return [...this.#read().keys()][i] ?? ''; }
@@ -275,6 +317,7 @@
     };
     const declarations = (s) => s.style ??= new (styleClass())(only, {
       rule: s.rule,
+      loose: s.kind === 'font-face' || s.kind === 'page',
       read: () => s.body,
       write: (t) => { s.body = t; changed(s); },
     });
@@ -679,7 +722,7 @@
         if (this.#owner) native.sheetText(this.#owner, text, false);
         else this.#text = text;
         for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
-        if (sheetIds.has(this)) native.adoptSheets(null, [sheetIds.get(this)], [text]);
+        if (sheetIds.has(this)) rare(8).adoptSheets(null, [sheetIds.get(this)], [text]);
       }
       // The rules have changed, and stay the objects they are.
       #rewrite() {
@@ -760,7 +803,7 @@
         if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++lastSheet);
         return sheetIds.get(sheet);
       });
-      native.adoptSheets(owner, ids, sheets.map((sheet) => sheet.text));
+      rare(8).adoptSheets(owner, ids, sheets.map((sheet) => sheet.text));
     };
     const proxy = new Proxy(list, {
       set(target, key, value) {
@@ -992,7 +1035,7 @@
   const putAttribute = (element, attr) => {
     const uri = attr.namespaceURI;
     if (uri === null) element.setAttribute(attr.name, attributeText(attr));
-    else native.setAttributeNS(element, uri, attr.name, attributeText(attr));
+    else rare(5).setAttributeNS(element, uri, attr.name, attributeText(attr));
   };
   section('Attr NamedNodeMap', () => {
     class Attr {
@@ -1006,9 +1049,11 @@
       }
       get name() { return this.#name; }
       get nodeName() { return this.#name; }
-      get localName() { return this.#name.slice(this.#name.indexOf(':') + 1); }
-      get prefix() { return this.#name.includes(':') ? this.#name.split(':')[0] : null; }
-      get namespaceURI() { return this.#element ? native.attributeUri(this.#element, this.#name) : this.#uri; }
+      // Without a namespace, a colon is a part of the name.
+      #colon() { return this.namespaceURI === null ? -1 : this.#name.indexOf(':'); }
+      get localName() { return this.#name.slice(this.#colon() + 1); }
+      get prefix() { return this.#colon() < 0 ? null : this.#name.slice(0, this.#colon()); }
+      get namespaceURI() { return this.#element ? rare(5).attributeUri(this.#element, this.#name) : this.#uri; }
       get nodeType() { return 2; }
       get specified() { return true; }
       get ownerElement() { return this.#element; }
@@ -1062,75 +1107,81 @@
 
   // ----- data-* -----
 
-  const UPPER = /[A-Z]/g;
-  const dashed = new Map();
-  let lastKey, lastName;
-  const dataName = (key) => (key === lastKey ? lastName : (lastName = dashName(lastKey = key)));
-  const dashName = (key) => {
-    let name = dashed.get(key);
-    if (name === undefined) {
-      name = 'data-' + key.replace(UPPER, (c) => '-' + c.toLowerCase());
-      if (dashed.size < 512) dashed.set(key, name);
-    }
-    return name;
-  };
-  class DOMStringMap {
-    #element = null;
-    static bind(map, element) { map.#element = element; }
-    static owner(map) { return map.#element; }
-  }
-  tag(DOMStringMap);
-  expose('DOMStringMap', DOMStringMap);
-  const owner = DOMStringMap.owner;
-  const datasetTraps = {
-    get(t, k) {
-      return (typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null) ?? Reflect.get(t, k);
-    },
-    has: (t, k) => (typeof k === 'string' && owner(t).hasAttribute(dataName(k))) || Reflect.has(t, k),
-    set(t, k, v) {
-      if (/-[a-z]/.test(k)) throw new DOMException(`'${k}' is not a valid property name`, 'SyntaxError');
-      owner(t).setAttribute(dataName(k), v);
-      return true;
-    },
-    deleteProperty(t, k) {
-      if (typeof k === 'string') owner(t).removeAttribute(dataName(k));
-      return true;
-    },
-    ownKeys: (t) => owner(t).getAttributeNames()
-      .filter((n) => n.startsWith('data-') && !/[A-Z]/.test(n))
-      .map((n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
-    getOwnPropertyDescriptor(t, k) {
-      const value = typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null;
-      return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
-    },
-    defineProperty(t, k, d) { return datasetTraps.set(t, k, d.value); },
-  };
-  // The dataset is a private field of the element, which is quicker to read
-  // than a WeakMap. An element that is not extensible does not take one.
-  class DatasetField extends function (element) { return element; } {
-    #dataset;
-    constructor(element, dataset) {
-      super(element);
-      this.#dataset = dataset;
-    }
-    static get(element) { return #dataset in element ? element.#dataset : undefined; }
-  }
-  const datasetField = DatasetField.get;
-  const datasets = new WeakMap();
-  const datasetOf = (element) => {
-    let set = datasetField(element) ?? datasets.get(element);
-    if (set === undefined) {
-      const target = new DOMStringMap();
-      DOMStringMap.bind(target, element);
-      set = new Proxy(target, datasetTraps);
-      try {
-        new DatasetField(element, set);
-      } catch {
-        datasets.set(element, set);
+  // In a block of its own: the scope around it has as many names as V8 keeps
+  // in a small table.
+  let datasetOf;
+  {
+    const UPPER = /[A-Z]/g;
+    const dashed = new Map();
+    let lastKey, lastName;
+    const dataName = (key) => (key === lastKey ? lastName : (lastName = dashName(lastKey = key)));
+    const dashName = (key) => {
+      let name = dashed.get(key);
+      if (name === undefined) {
+        // A name that no attribute has, as a small letter after `-` cannot be.
+        name = /-[a-z]/.test(key) ? 'data-\0' : 'data-' + key.replace(UPPER, (c) => '-' + c.toLowerCase());
+        if (dashed.size < 512) dashed.set(key, name);
       }
+      return name;
+    };
+    class DOMStringMap {
+      #element = null;
+      static bind(map, element) { map.#element = element; }
+      static owner(map) { return map.#element; }
     }
-    return set;
-  };
+    tag(DOMStringMap);
+    expose('DOMStringMap', DOMStringMap);
+    const owner = DOMStringMap.owner;
+    const datasetTraps = {
+      get(t, k) {
+        return (typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null) ?? Reflect.get(t, k);
+      },
+      has: (t, k) => (typeof k === 'string' && owner(t).hasAttribute(dataName(k))) || Reflect.has(t, k),
+      set(t, k, v) {
+        if (/-[a-z]/.test(k)) throw new DOMException(`'${k}' is not a valid property name`, 'SyntaxError');
+        owner(t).setAttribute(dataName(k), v);
+        return true;
+      },
+      deleteProperty(t, k) {
+        if (typeof k === 'string') owner(t).removeAttribute(dataName(k));
+        return true;
+      },
+      ownKeys: (t) => owner(t).getAttributeNames()
+        .filter((n) => n.startsWith('data-') && !/[A-Z]/.test(n))
+        .map((n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
+      getOwnPropertyDescriptor(t, k) {
+        const value = typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null;
+        return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
+      },
+      defineProperty(t, k, d) { return datasetTraps.set(t, k, d.value); },
+    };
+    // The dataset is a private field of the element, which is quicker to read
+    // than a WeakMap. An element that is not extensible does not take one.
+    class DatasetField extends function (element) { return element; } {
+      #dataset;
+      constructor(element, dataset) {
+        super(element);
+        this.#dataset = dataset;
+      }
+      static get(element) { return #dataset in element ? element.#dataset : undefined; }
+    }
+    const datasetField = DatasetField.get;
+    const datasets = new WeakMap();
+    datasetOf = (element) => {
+      let set = datasetField(element) ?? datasets.get(element);
+      if (set === undefined) {
+        const target = new DOMStringMap();
+        DOMStringMap.bind(target, element);
+        set = new Proxy(target, datasetTraps);
+        try {
+          new DatasetField(element, set);
+        } catch {
+          datasets.set(element, set);
+        }
+      }
+      return set;
+    };
+  }
 
   // ----- reflected attributes -----
   // These only define accessors, as `decorate` in prelude_html.js must.
@@ -1144,33 +1195,123 @@
       f(name, copied(attribute));
     }
   };
-  const reflect = {
-    string: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() { return this.getAttribute(attribute) ?? ''; },
-      function set(v) { this.setAttribute(attribute, v); })),
-    bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() { return this.hasAttribute(attribute); },
-      function set(v) { this.toggleAttribute(attribute, !!v); })),
-    number: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
-      function get() {
-        const n = parseInt(this.getAttribute(attribute), 10);
-        return Number.isNaN(n) ? fallback : n;
+  // Attributes that script reads and writes as properties of an element. Each
+  // function takes a prototype and a list of names, with the name of the
+  // attribute behind `=` if it is not the same in lower case. That is all the
+  // table there is: the lists stand in the functions that fill the prototypes,
+  // and no element keeps anything. The two methods are the native ones, whatever
+  // a page puts in their place.
+  let reflect;
+  {
+    const { getAttribute, setAttribute, removeAttribute, toggleAttribute, hasAttribute } = Element.prototype;
+    const { exec } = RegExp.prototype;
+    const { toLowerCase } = String.prototype;
+    const read = (element, name) => apply(getAttribute, element, [name]);
+    const write = (element, name, value) => { apply(setAttribute, element, [name, value]); };
+    const pattern = /^[ \t\n\f\r]*([+-]?\d+)/;
+    // The rules for parsing integers; NaN if there is none.
+    const integerOf = (text) => {
+      const found = text === null ? null : apply(exec, pattern, [text]);
+      return found === null ? NaN : +found[1] + 0;
+    };
+    const realPattern = /^[ \t\n\f\r]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/;
+    const realOf = (text) => {
+      const found = text === null ? null : apply(exec, realPattern, [text]);
+      const n = found === null ? NaN : +found[1] + 0;
+      return n - n === 0 ? n : NaN;
+    };
+    const tooSmall = () => { throw new DOMException('the number is too small', 'IndexSizeError'); };
+    const MOST = 0x7fffffff;
+    reflect = {
+      integerOf, realOf,
+      string: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return read(this, attribute) ?? ''; },
+        function set(v) { write(this, attribute, v); })),
+      // Setting null is setting the empty string.
+      emptied: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return read(this, attribute) ?? ''; },
+        function set(v) { write(this, attribute, v === null ? '' : v); })),
+      bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return apply(hasAttribute, this, [attribute]); },
+        function set(v) { apply(toggleAttribute, this, [attribute, !!v]); })),
+      signed: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          return n >= -MOST - 1 && n <= MOST ? n : fallback;
+        },
+        function set(v) { write(this, attribute, v | 0); })),
+      // -1 without a number; the length of a text.
+      length: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          return n >= 0 && n <= MOST ? n : -1;
+        },
+        function set(v) {
+          v |= 0;
+          if (v < 0) tooSmall();
+          write(this, attribute, v);
+        })),
+      // What is outside of the limits is moved into them, or if there is no
+      // upper one it counts as nothing.
+      number: (proto, list, fallback = 0, low = 0, high) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          if (high !== undefined) return n >= 0 ? n < low ? low : n > high ? high : n : fallback;
+          return n >= low && n <= MOST ? n : fallback;
+        },
+        function set(v) {
+          v >>>= 0;
+          write(this, attribute, v > MOST ? fallback : v);
+        })),
+      // Not 0: that is an error, or if `lenient` the default.
+      positive: (proto, list, fallback, lenient) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          return n > 0 && n <= MOST ? n : fallback;
+        },
+        function set(v) {
+          v >>>= 0;
+          if (v === 0 && !lenient) tooSmall();
+          write(this, attribute, v === 0 || v > MOST ? fallback : v);
+        })),
+      url: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const v = read(this, attribute);
+          return v === null ? '' : native.resolve(v) ?? v;
+        },
+        function set(v) { write(this, attribute, v); })),
+      // Null without the attribute; setting null removes it.
+      nullable: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return read(this, attribute); },
+        function set(v) {
+          if (v === null || v === undefined) apply(removeAttribute, this, [attribute]);
+          else write(this, attribute, v);
+        })),
+      // One of the keywords, `missing` without the attribute and `invalid` for
+      // all other values. A keyword may have another one behind `=` that it
+      // stands for; the empty one is `=other`. If `missing` or `invalid` can be null, null is a value.
+      keyword: (proto, list, keywords, missing = '', invalid = missing, nulls = missing === null) => {
+        // Made on first use: most of these are never read.
+        let known;
+        const table = () => {
+          known = { __proto__: null };
+          words(keywords, (name, attribute) => { known[name] = attribute; });
+        };
+        words(list, (name, attribute) => accessor(proto, name,
+          function get() {
+            const v = read(this, attribute);
+            if (v === null) return missing;
+            if (known === undefined) table();
+            // The sign for kelvin is no letter here, but its small one is.
+            return apply(indexOf, v, ['\u212a']) < 0 ? known[apply(toLowerCase, v, [])] ?? invalid : invalid;
+          },
+          function set(v) {
+            if (nulls && (v === null || v === undefined)) apply(removeAttribute, this, [attribute]);
+            else write(this, attribute, v);
+          }));
       },
-      function set(v) { this.setAttribute(attribute, Math.trunc(Number(v)) || 0); })),
-    url: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() {
-        const v = this.getAttribute(attribute);
-        return v === null ? '' : native.resolve(v) ?? v;
-      },
-      function set(v) { this.setAttribute(attribute, v); })),
-    // Null without the attribute; setting null removes it.
-    nullable: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() { return this.getAttribute(attribute); },
-      function set(v) {
-        if (v === null || v === undefined) this.removeAttribute(attribute);
-        else this.setAttribute(attribute, v);
-      })),
-  };
+    };
+  }
   // A second kind of token list, over any attribute: `relList`, `part`.
   const tokenProperty = (proto, name, attribute, supported) => {
     const lists = new WeakMap();
@@ -1248,13 +1389,14 @@
   };
   const { setAttribute } = Element.prototype;
   define(Node.prototype, {
-    normalize() { native.normalize(this); },
-    isSameNode(other) { return this === other; },
-    isEqualNode(other) { return other != null && native.equal(this, other) === true; },
-    compareDocumentPosition(other) { return native.position(this, other); },
+    normalize() { rare(5).normalize(this); },
+    isSameNode(other) { need(arguments, 1); return this === other; },
+    isEqualNode(other) { need(arguments, 1); return other != null && rare(5).equal(this, other) === true; },
+    compareDocumentPosition(other) { need(arguments, 1); return native.position(this, other); },
     get baseURI() { return native.resolve('') ?? href; },
-    lookupNamespaceURI(prefix) { return namespaceOf(scopeOf(this), prefix == null || prefix === '' ? null : `${prefix}`); },
+    lookupNamespaceURI(prefix) { need(arguments, 1); return namespaceOf(scopeOf(this), prefix == null || prefix === '' ? null : `${prefix}`); },
     lookupPrefix(uri) {
+      need(arguments, 1);
       if (uri == null || uri === '') return null;
       for (let e = scopeOf(this); e; e = e.parentElement) {
         if (e.namespaceURI === uri && e.prefix !== null) return e.prefix;
@@ -1264,7 +1406,7 @@
       }
       return null;
     },
-    isDefaultNamespace(uri) { return namespaceOf(scopeOf(this), null) === (uri === '' ? null : uri ?? null); },
+    isDefaultNamespace(uri) { need(arguments, 1); return namespaceOf(scopeOf(this), null) === (uri === '' ? null : uri ?? null); },
   });
   for (const target of [Node, Node.prototype]) {
     for (const [name, value] of [['DISCONNECTED', 1], ['PRECEDING', 2], ['FOLLOWING', 4],
@@ -1273,17 +1415,18 @@
     }
   }
   define(CharacterData.prototype, {
-    appendData(text) { native.replaceData(this, this.length, 0, text); },
+    appendData(text) { need(arguments, 1); native.replaceData(this, this.length, 0, text); },
     substringData(at, count) {
+      need(arguments, 2);
       if (at >>> 0 > this.length) throw new DOMException('offset is beyond the end of the node', 'IndexSizeError');
       return this.data.substr(at >>> 0, count >>> 0);
     },
-    insertData(at, text) { native.replaceData(this, at, 0, text); },
-    deleteData(at, count) { native.replaceData(this, at, count, ''); },
-    replaceData(at, count, text) { native.replaceData(this, at, count, text); },
+    insertData(at, text) { need(arguments, 2); native.replaceData(this, at, 0, text); },
+    deleteData(at, count) { need(arguments, 2); native.replaceData(this, at, count, ''); },
+    replaceData(at, count, text) { need(arguments, 3); native.replaceData(this, at, count, text); },
   });
   define(Text.prototype, {
-    splitText(at) { return native.splitText(this, at); },
+    splitText(at) { need(arguments, 1); return rare(5).splitText(this, at); },
     get wholeText() {
       let first = this;
       while (first.previousSibling instanceof Text) first = first.previousSibling;
@@ -1298,9 +1441,72 @@
   lazy('CDATASection', () => illegal('CDATASection', Text));
   lazy('ProcessingInstruction', () => {
     const cls = illegal('ProcessingInstruction', CharacterData);
+    // The attributes are what the data says, in the notation of
+    // `<?xml-stylesheet?>`; none if any of it is something else.
+    const notInXml = /[^\t\n\r -\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
+    const pattern = /[ \t\r\n]*([^ \t\r\n=]+)[ \t\r\n]*=[ \t\r\n]*(?:"([^"<]*)"|'([^'<]*)')(?=[ \t\r\n]|$)/y;
+    const entities = { __proto__: null, amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+    const partsOf = (data) => {
+      const parts = new Map();
+      const end = data.trimEnd().length;
+      let good = true;
+      pattern.lastIndex = 0;
+      while (good && pattern.lastIndex < end) {
+        const [, name, double, single] = pattern.exec(data) ?? [];
+        good = name !== undefined && xmlName.test(name) && !parts.has(name);
+        if (!good) break;
+        parts.set(name, (double ?? single).replace(/&(?:#(\d+)|#x([\da-fA-F]+)|(\w+));|&/g, (all, decimal, hex, entity) => {
+          const code = decimal ? parseInt(decimal, 10) : hex ? parseInt(hex, 16) : -1;
+          const text = code < 0 ? entities[entity] : code <= 0x10ffff ? String.fromCodePoint(code) : undefined;
+          good &&= text !== undefined && !notInXml.test(text);
+          return text;
+        }));
+      }
+      if (!good) parts.clear();
+      return parts;
+    };
+    const signs = { '&': 'amp', '"': 'quot', '<': 'lt', '>': 'gt' };
+    const store = (node, parts) => {
+      node.data = [...parts].map(([name, value]) => `${name}="${value.replace(/[&"<>]/g, (c) => `&${signs[c]};`)}"`).join(' ');
+    };
+    const checkName = (name) => {
+      if (!xmlName.test(name)) throw new DOMException('that is no name', 'InvalidCharacterError');
+    };
     define(cls.prototype, {
-      get target() { return native.instructionTarget(this); },
+      get target() { return rare(5).instructionTarget(this); },
       get sheet() { return null; },
+      hasAttributes() { return partsOf(this.data).size > 0; },
+      getAttributeNames() { return [...partsOf(this.data).keys()]; },
+      getAttribute(name) { need(arguments, 1); return partsOf(this.data).get(`${name}`) ?? null; },
+      hasAttribute(name) { need(arguments, 1); return partsOf(this.data).has(`${name}`); },
+      setAttribute(name, value) {
+        need(arguments, 2);
+        checkName(name = `${name}`);
+        if (notInXml.test(value = `${value}`)) throw new DOMException('the value has characters that XML does not', 'InvalidCharacterError');
+        const parts = partsOf(this.data);
+        parts.set(name, value);
+        store(this, parts);
+      },
+      removeAttribute(name) {
+        need(arguments, 1);
+        const parts = partsOf(this.data);
+        if (parts.delete(`${name}`)) store(this, parts);
+      },
+      toggleAttribute(name, force) {
+        need(arguments, 1);
+        checkName(name = `${name}`);
+        const parts = partsOf(this.data);
+        const has = parts.has(name);
+        if (force === undefined ? has : !force) {
+          if (parts.delete(name)) store(this, parts);
+          return false;
+        }
+        if (!has) {
+          parts.set(name, '');
+          store(this, parts);
+        }
+        return true;
+      },
     });
     return cls;
   });
@@ -1321,9 +1527,12 @@
     if (!parent) return null;
     return parent.insertBefore(node, place === 0 ? element : element.nextSibling);
   };
-  const byNamespace = (root, ns, name) => native.byNamespace(root, `${ns ?? ''}`, `${name}`);
+  const need = (args, n) => {
+    if (args.length < n) throw new TypeError(`${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present`);
+  };
+  const byNamespace = (root, ns, name) => rare(5).byNamespace(root, `${ns ?? ''}`, `${name}`);
   for (const { prototype } of [Element, Document, DocumentFragment]) {
-    define(prototype, { moveBefore(node, child) { native.moveBefore(this, node, child); } });
+    define(prototype, { moveBefore(node, child) { rare(5).moveBefore(this, node, child); } });
   }
 
   const { matches } = Element.prototype;
@@ -1332,9 +1541,11 @@
     set style(v) { styleOf(this).cssText = v; },
     get attributes() { return new (the('NamedNodeMap'))(only, this); },
     getAttributeNode(name) {
+      need(arguments, 1);
       return this.hasAttribute(name) ? new (the('Attr'))(only, this, `${name}`, '') : null;
     },
     getAttributeNodeNS(ns, name) {
+      need(arguments, 2);
       const found = native.attributeNS(this, ns, name, 1);
       return found === null ? null : new (the('Attr'))(only, this, found, '');
     },
@@ -1358,21 +1569,25 @@
       native.attributeNS(this, namespaceURI, localName, 2);
       return attr;
     },
-    getAttributeNS(ns, name) { return native.attributeNS(this, ns, name, 0); },
+    getAttributeNS(ns, name) { need(arguments, 2); return native.attributeNS(this, ns, name, 0); },
     setAttributeNS(ns, name, value) {
+      need(arguments, 3);
       // Most have no namespace, and those are watched.
       if ((ns == null || ns === '') && /^(?!xmlns$)[^:A-Z]+$/.test(name)) apply(setAttribute, this, [name, value]);
-      else native.setAttributeNS(this, ns ?? null, name, value);
+      else rare(5).setAttributeNS(this, ns ?? null, name, value);
     },
-    removeAttributeNS(ns, name) { native.attributeNS(this, ns, name, 2); },
-    hasAttributeNS(ns, name) { return native.attributeNS(this, ns, name, 0) !== null; },
-    getElementsByTagNameNS(ns, name) { return byNamespace(this, ns, name); },
+    removeAttributeNS(ns, name) { need(arguments, 2); native.attributeNS(this, ns, name, 2); },
+    hasAttributeNS(ns, name) { need(arguments, 2); return native.attributeNS(this, ns, name, 0) !== null; },
+    getElementsByTagNameNS(ns, name) {
+      need(arguments, 2);
+      return byNamespace(this, ns, name);
+    },
     webkitMatchesSelector: matches,
     insertAdjacentHTML(where, html) { native.insertMarkup(this, placeOf(where), html); },
-    insertAdjacentElement(where, element) { return insertAt(this, where, element); },
-    insertAdjacentText(where, text) { insertAt(this, where, document.createTextNode(text)); },
+    insertAdjacentElement(where, element) { need(arguments, 2); return insertAt(this, where, element); },
+    insertAdjacentText(where, text) { need(arguments, 2); insertAt(this, where, document.createTextNode(text)); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
-    getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
       const r = native.rect(this);
@@ -1397,9 +1612,9 @@
     scrollBy(...args) { scroll(scrolled(this), true, args); },
     scrollIntoView(how) {
       const { block = how === false ? 'end' : 'start', inline = 'nearest', behavior } = Object(how);
-      native.scrollIntoView(this, aligns.indexOf(`${block}`), aligns.indexOf(`${inline}`), behaviors.indexOf(`${behavior}`));
+      rare(8).scrollIntoView(this, aligns.indexOf(`${block}`), aligns.indexOf(`${inline}`), behaviors.indexOf(`${behavior}`));
     },
-    scrollIntoViewIfNeeded() { native.scrollIntoView(this, 3, 3, 0); },
+    scrollIntoViewIfNeeded() { rare(8).scrollIntoView(this, 3, 3, 0); },
     checkVisibility(options) {
       if (native.rect(this) === undefined) return false;
       if ((options?.visibilityProperty || options?.checkVisibilityCSS)
@@ -1415,36 +1630,144 @@
     get shadowRoot() { return native.shadowRoot(this, false); },
     attachShadow(init) { return attachShadow(this, init); },
     get assignedSlot() { return native.assignedSlot(this); },
-    animate() { return finishedAnimation(); },
-    getAnimations() { return []; },
-    async requestFullscreen() { throw new TypeError('fullscreen is not supported'); },
+    requestFullscreen(options = undefined) { return fullscreen().enter(this, options); },
     requestPointerLock() {},
   });
   reflect.string(Element.prototype, 'slot');
   tokenProperty(Element.prototype, 'part', 'part');
-  reflect.nullable(Element.prototype, 'role ariaLabel=aria-label ariaHidden=aria-hidden '
-    + 'ariaExpanded=aria-expanded ariaSelected=aria-selected ariaChecked=aria-checked '
-    + 'ariaDisabled=aria-disabled ariaCurrent=aria-current ariaPressed=aria-pressed '
-    + 'ariaLive=aria-live ariaModal=aria-modal ariaBusy=aria-busy ariaHasPopup=aria-haspopup '
-    + 'ariaLevel=aria-level ariaValueNow=aria-valuenow ariaValueMin=aria-valuemin '
-    + 'ariaValueMax=aria-valuemax ariaValueText=aria-valuetext ariaDescription=aria-description');
+  {
+    const proto = Element.prototype;
+    const { keyword, nullable } = reflect;
+    nullable(proto, 'role ariaLabel=aria-label ariaLevel=aria-level ariaValueNow=aria-valuenow '
+      + 'ariaValueMin=aria-valuemin ariaValueMax=aria-valuemax ariaValueText=aria-valuetext '
+      + 'ariaDescription=aria-description ariaColCount=aria-colcount '
+      + 'ariaColIndex=aria-colindex ariaColSpan=aria-colspan '
+      + 'ariaKeyShortcuts=aria-keyshortcuts '
+      + 'ariaPlaceholder=aria-placeholder ariaPosInSet=aria-posinset '
+      + 'ariaRoleDescription=aria-roledescription ariaRowCount=aria-rowcount '
+      + 'ariaRowIndex=aria-rowindex ariaRowSpan=aria-rowspan ariaSetSize=aria-setsize '
+      + 'ariaBrailleLabel=aria-braillelabel ariaBrailleRoleDescription=aria-brailleroledescription '
+      + 'ariaColIndexText=aria-colindextext ariaRelevant=aria-relevant ariaRowIndexText=aria-rowindextext');
+    // The states are those of ARIA 1.3.
+    keyword(proto, 'ariaBusy=aria-busy ariaDisabled=aria-disabled ariaHidden=aria-hidden ariaModal=aria-modal '
+      + 'ariaMultiLine=aria-multiline ariaMultiSelectable=aria-multiselectable ariaReadOnly=aria-readonly '
+      + 'ariaRequired=aria-required', 'true false', null, 'false');
+    keyword(proto, 'ariaAtomic=aria-atomic', 'true false', null, 'false');
+    keyword(proto, 'ariaExpanded=aria-expanded ariaSelected=aria-selected', 'true false', null);
+    keyword(proto, 'ariaChecked=aria-checked ariaPressed=aria-pressed', 'true false mixed', null);
+    keyword(proto, 'ariaOrientation=aria-orientation', 'horizontal vertical', null);
+    keyword(proto, 'ariaAutoComplete=aria-autocomplete', 'inline list both none', null, 'none');
+    keyword(proto, 'ariaCurrent=aria-current', 'page step location date time true false', null, 'true');
+    keyword(proto, 'ariaHasPopup=aria-haspopup', 'true false menu dialog listbox tree grid', null, 'false');
+    keyword(proto, 'ariaInvalid=aria-invalid', 'true false spelling grammar', null, 'true');
+    keyword(proto, 'ariaLive=aria-live', 'polite assertive off', null, 'off');
+    keyword(proto, 'ariaSort=aria-sort', 'ascending descending other none', null, 'none');
+    // Elements that script has named without an id. They count as long as the
+    // attribute is the empty string that this has made it, and while they are
+    // in a tree around the element.
+    let referred;
+    const none = (e, attribute) => {
+      const of = referred?.get(e);
+      if (of !== undefined) delete of[attribute];
+    };
+    const around = (e, other) => {
+      const root = other.getRootNode();
+      for (let r = e.getRootNode(); r; r = r.host?.getRootNode()) if (r === root) return true;
+      return false;
+    };
+    const named = (e, attribute) => {
+      const value = e.getAttribute(attribute);
+      if (value === null) return none(e, attribute), null;
+      const set = referred?.get(e)?.[attribute];
+      if (set !== undefined && value === '') return set.map((r) => r.deref()).filter((x) => x && around(e, x));
+      none(e, attribute);
+      const root = e.getRootNode();
+      return value.split(/[ \t\n\f\r]+/).map((id) => (id === '' ? null : root.getElementById?.(id)
+        ?? (root.nodeType === 1 ? root.querySelector(`#${CSS.escape(id)}`) : null))).filter(Boolean);
+    };
+    const refer = (e, attribute, list) => {
+      for (const x of list) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
+      e.setAttribute(attribute, '');
+      let of = (referred ??= new WeakMap()).get(e);
+      if (of === undefined) referred.set(e, of = create(null));
+      of[attribute] = list.map((x) => new WeakRef(x));
+    };
+    let shown;
+    const attribute = 'aria-activedescendant';
+    accessor(proto, 'ariaActiveDescendantElement',
+      function get() { return named(this, attribute)?.[0] ?? null; },
+      function set(v) {
+        if (v === null || v === undefined) this.removeAttribute(attribute);
+        else refer(this, attribute, [v]);
+      });
+    words('ariaControlsElements=aria-controls ariaDescribedByElements=aria-describedby ariaDetailsElements=aria-details '
+      + 'ariaErrorMessageElements=aria-errormessage ariaFlowToElements=aria-flowto ariaLabelledByElements=aria-labelledby '
+      + 'ariaOwnsElements=aria-owns', (name, attribute) => {
+      accessor(proto, name,
+        function get() {
+          const now = named(this, attribute);
+          if (now === null) return null;
+          // The same array as long as it has the same elements.
+          let of = (shown ??= new WeakMap()).get(this);
+          if (of === undefined) shown.set(this, of = create(null));
+          const old = of[attribute];
+          if (old?.length === now.length && now.every((x, i) => x === old[i])) return old;
+          return of[attribute] = Object.freeze(now);
+        },
+        function set(v) {
+          if (v === null || v === undefined) this.removeAttribute(attribute);
+          else refer(this, attribute, [...v]);
+        });
+    });
+  }
 
-  // Animations jump to their end: the page is shown at rest.
-  const finishedAnimation = () => {
-    const animation = as('Animation', new EventTarget());
-    defineHandlers([animation], ['finish', 'cancel']);
-    define(animation, {
-      playState: 'finished', currentTime: 0, playbackRate: 1, effect: null, pending: false,
-      play() {}, pause() {}, cancel() {}, reverse() {}, commitStyles() {}, persist() {},
-      updatePlaybackRate() {}, finish() {},
-    });
-    animation.finished = animation.ready = Promise.resolve(animation);
-    later(() => {
-      const event = new Event('finish');
-      dispatch(animation, event, true);
-    });
-    return animation;
+  // ----- fullscreen -----
+
+  const fullscreenIn = (root) => {
+    const now = rare(8).fullscreen(0);
+    if (now === null || !now.isConnected) return null;
+    const seen = native.retarget(now, root);
+    return seen.getRootNode() === root ? seen : null;
   };
+  const fullscreen = () => fullscreen.made ??= (() => {
+    // Promises until the host says what has become of it: `[element or null, resolve, reject]`.
+    let waiting = [];
+    const fire = (type, element) => dispatch(element !== null && element.isConnected ? element : document, new Event(type, { bubbles: true, composed: true }), true);
+    const refuse = (element, reject) => {
+      later(() => fire('fullscreenerror', element));
+      reject(new TypeError('the element cannot fill the screen'));
+    };
+    internals.fullscreenChanged = (to) => {
+      const old = rare(8).fullscreen(0);
+      rare(8).fullscreen(3, to);
+      if (old !== to) fire('fullscreenchange', to ?? old);
+      const all = waiting;
+      waiting = [];
+      for (const [element, resolve, reject] of all) if (element === to) resolve(); else refuse(element, reject);
+    };
+    return {
+      enter: (element, options) => new Promise((resolve, reject) => {
+        const { navigationUI } = options ?? {};
+        if (navigationUI !== undefined && !['auto', 'show', 'hide'].includes(`${navigationUI}`)) throw new TypeError(`'${navigationUI}' is not a kind of navigation UI`);
+        const possible = element.isConnected && element.ownerDocument === document && element.localName !== 'dialog'
+          && /^http:\/\/www\.w3\.org\/(?:1999\/xhtml|2000\/svg|1998\/Math\/MathML)$/.test(element.namespaceURI)
+          && !native.topLayer(0).includes(element) && rare(8).fullscreen(1);
+        if (possible && rare(8).fullscreen(0) === element) return resolve();
+        if (!possible) return refuse(element, reject);
+        // The host may answer at once.
+        const one = [element, resolve, reject];
+        waiting.push(one);
+        if (rare(8).fullscreen(2, element)) return undefined;
+        waiting = waiting.filter((w) => w !== one);
+        return refuse(element, reject);
+      }),
+      leave: (doc) => new Promise((resolve, reject) => {
+        if (doc !== document || rare(8).fullscreen(0) === null) throw new TypeError('no element fills the screen');
+        waiting.push([null, resolve, reject]);
+        if (!rare(8).fullscreen(2, null)) internals.fullscreenChanged(null);
+      }),
+    };
+  })();
 
   const focusEvents = (target, names, relatedTarget) => {
     for (const name of names) {
@@ -1470,21 +1793,31 @@
     native.focused(0, to);
     focusEvents(to, ['focus', 'focusin'], old);
   };
+  const isInert = (e) => {
+    let modal;
+    const top = native.topLayer(0);
+    for (let i = top.length - 2; i >= 0 && modal === undefined; i -= 2) if (top[i + 1] === 1) modal = top[i];
+    for (let x = e; x; x = x.assignedSlot ?? x.parentElement ?? x.getRootNode().host) {
+      if (x === modal) return x.hasAttribute('inert');
+      if (x.hasAttribute('inert') && x instanceof HTMLElement) return true;
+    }
+    return modal !== undefined;
+  };
   const focusMembers = {
     focus() {
       const root = native.shadowRoot(this, true);
       if (root?.delegatesFocus) {
         // Not if the focus is in there already.
-        if (!root.activeElement) [...root.querySelectorAll('*')].find(focusable)?.focus();
+        if (!root.activeElement) [...root.querySelectorAll('*')].find((e) => focusable(e) && !isInert(e))?.focus();
         return;
       }
-      if (this.isConnected && focusable(this)) moveFocus(this);
+      if (this.isConnected && focusable(this) && !isInert(this)) moveFocus(this);
     },
     blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
     get tabIndex() {
-      const n = parseInt(this.getAttribute('tabindex'), 10);
-      return Number.isNaN(n) ? (focusable(this) ? 0 : -1) : n;
+      const n = reflect.integerOf(this.getAttribute('tabindex'));
+      return n >= -0x80000000 && n <= 0x7fffffff ? n : focusable(this) ? 0 : -1;
     },
     set tabIndex(v) { this.setAttribute('tabindex', v | 0); },
     get nonce() { return native.nonce(this) ?? ''; },
@@ -1518,12 +1851,27 @@
     set style(v) { styleOf(this).cssText = v; },
   });
 
-  reflect.string(HTMLElement.prototype, 'title lang dir accessKey');
+  reflect.string(HTMLElement.prototype, 'title lang accessKey');
+  reflect.bool(HTMLElement.prototype, 'inert autofocus');
+  {
+    const { keyword } = reflect;
+    const proto = HTMLElement.prototype;
+    keyword(proto, 'dir', 'ltr rtl auto');
+    keyword(proto, 'enterKeyHint', 'enter done go next previous search send');
+    keyword(proto, 'inputMode', 'none text tel url email numeric decimal search');
+    keyword(proto, 'autocapitalize', 'off=none none on=sentences sentences words characters', '', 'sentences');
+    keyword(proto, 'popover', 'auto manual hint =auto', null, 'manual');
+    keyword(proto, 'writingSuggestions', 'true false =true', 'true', 'true');
+  }
   define(HTMLElement.prototype, {
-    get hidden() { return this.hasAttribute('hidden'); },
-    set hidden(v) { this.toggleAttribute('hidden', !!v); },
-    get inert() { return this.hasAttribute('inert'); },
-    set inert(v) { this.toggleAttribute('inert', !!v); },
+    get hidden() {
+      const v = this.getAttribute('hidden');
+      return v !== null && (/^until-found$/i.test(v) ? 'until-found' : true);
+    },
+    set hidden(v) {
+      if (typeof v === 'string' && /^until-found$/i.test(v)) this.setAttribute('hidden', 'until-found');
+      else this.toggleAttribute('hidden', !!v);
+    },
     get draggable() { return this.getAttribute('draggable') === 'true'; },
     set draggable(v) { this.setAttribute('draggable', !!v); },
     get spellcheck() { return this.getAttribute('spellcheck') !== 'false'; },
@@ -1536,8 +1884,6 @@
       const v = this.closest('[contenteditable]')?.getAttribute('contenteditable');
       return v !== undefined && v !== 'false';
     },
-    get popover() { return this.getAttribute('popover'); },
-    set popover(v) { if (v === null) this.removeAttribute('popover'); else this.setAttribute('popover', v); },
     get innerText() { return this.textContent; },
     set innerText(text) {
       this.textContent = '';
@@ -1585,6 +1931,28 @@
     const id = element.getAttribute('form');
     return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
   };
+  // `validity` of an element: `flags()` is what is wrong now.
+  const validities = new WeakMap();
+  const validityOf = (element, flags) => {
+    let state = validities.get(element);
+    if (state === undefined) validities.set(element, state = new (the('ValidityState'))(only, flags));
+    return state;
+  };
+  lazy('ValidityState', () => {
+    class ValidityState {
+      #flags;
+      constructor(...[key, flags]) { guard(key); this.#flags = flags; }
+      static { internals.validityFlag = (v, name) => !!v.#flags()[name]; }
+      get valid() {
+        const now = this.#flags();
+        return !FLAGS.some((name) => now[name]);
+      }
+    }
+    const FLAGS = 'valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError'.split(' ');
+    for (const name of FLAGS) define(ValidityState.prototype, { get [name]() { return internals.validityFlag(this, name); } });
+    tag(ValidityState);
+    return ValidityState;
+  });
   section('ElementInternals', () => {
     class ElementInternals {
       #element; #value = null; #flags = {}; #message = '';
@@ -1616,12 +1984,7 @@
       get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
       get validity() {
         this.#inForm();
-        const flags = this.#flags;
-        const state = {};
-        for (const name of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
-          'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError']) state[name] = !!flags[name];
-        state.valid = !Object.values(state).includes(true);
-        return as('ValidityState', state);
+        return validityOf(this.#element, () => this.#flags);
       }
       get validationMessage() { this.#inForm(); return this.#message; }
       setFormValue(value) {
@@ -1648,16 +2011,16 @@
 
   define(Text.prototype, { get assignedSlot() { return native.assignedSlot(this); } });
   define(ShadowRoot.prototype, {
-    get host() { return native.rootInfo(this)[0]; },
-    get mode() { return native.rootInfo(this)[1] ? 'closed' : 'open'; },
-    get delegatesFocus() { return native.rootInfo(this)[2]; },
-    get slotAssignment() { return native.rootInfo(this)[3] ? 'manual' : 'named'; },
-    get clonable() { return native.rootInfo(this)[4]; },
-    get serializable() { return native.rootInfo(this)[5]; },
-    get innerHTML() { return native.getHTML(this, false, []); },
+    get host() { return rare(5).rootInfo(this)[0]; },
+    get mode() { return rare(5).rootInfo(this)[1] ? 'closed' : 'open'; },
+    get delegatesFocus() { return rare(5).rootInfo(this)[2]; },
+    get slotAssignment() { return rare(5).rootInfo(this)[3] ? 'manual' : 'named'; },
+    get clonable() { return rare(5).rootInfo(this)[4]; },
+    get serializable() { return rare(5).rootInfo(this)[5]; },
+    get innerHTML() { return rare(5).getHTML(this, false, []); },
     set innerHTML(html) { native.setMarkup(this, html); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
-    getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     get activeElement() {
       const active = native.focused(0);
       if (active === null) return null;
@@ -1670,12 +2033,11 @@
     },
     get adoptedStyleSheets() { return adoptedBy(this).proxy; },
     set adoptedStyleSheets(v) { adoptedBy(this).replace(v); },
-    get fullscreenElement() { return null; },
+    get fullscreenElement() { return fullscreenIn(this); },
     get pointerLockElement() { return null; },
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
     elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); },
     getSelection: () => getSelection(),
-    getAnimations() { return []; },
   });
   defineHandlers([ShadowRoot.prototype], ['slotchange']);
   let shadowNoted = false;
@@ -1685,7 +2047,7 @@
     if (definitions.get(host.localName)?.disabled.has('shadow')) {
       throw new DOMException('the element does without a shadow root', 'NotSupportedError');
     }
-    const root = native.attachShadow(host, mode === 'closed', !!init.delegatesFocus,
+    const root = rare(5).attachShadow(host, mode === 'closed', !!init.delegatesFocus,
       init.slotAssignment === 'manual', !!init.clonable, !!init.serializable);
     if (!shadowNoted && !native.stylesShadows()) {
       shadowNoted = true;
@@ -1699,7 +2061,7 @@
   const hideUnslotted = () => {
     if (native.stylesShadows()) return;
     // An empty tree means that the component did not get to render.
-    for (const host of native.shadowHosts()) {
+    for (const host of rare(5).shadowHosts()) {
       const visible = new Set();
       for (const slot of native.shadowRoot(host, true).querySelectorAll('slot')) {
         if (!slot.closest('[hidden]')) visible.add(slot.getAttribute('name') ?? '');
@@ -1804,14 +2166,14 @@
       if (watchers.has(id)) return;
       if (watchers.size >= sweepWatchers) {
         // All targets of some may have been freed.
-        for (const old of watchers.keys()) if (!native.watches(old)) watchers.delete(old);
+        for (const old of watchers.keys()) if (!rare(8).watches(old)) watchers.delete(old);
         sweepWatchers = Math.max(64, watchers.size * 2);
       }
       watchers.set(id, receive);
     };
     const unwatch = (id, target) => {
-      native.unwatch(id, target);
-      if (!native.watches(id)) watchers.delete(id);
+      rare(8).unwatch(id, target);
+      if (!rare(8).watches(id)) watchers.delete(id);
     };
     const reportOnce = (make, deliver) => {
       const targets = new Set();
@@ -1888,7 +2250,7 @@
           rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds,
         })) return;
         const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
-        if (native.watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
+        if (rare(8).watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
           watching(this.#id, (list) => {
             for (const [node, time, on, ratio, ...r] of list) {
               const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
@@ -1954,7 +2316,7 @@
         if (!(target instanceof Element) && observeElsewhere(this, 'ResizeObserver', this.#callback, target, options)) return;
         const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
         if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
-        if (native.watchSize(this.#id, target, box)) {
+        if (rare(8).watchSize(this.#id, target, box)) {
           watching(this.#id, (list) => this.#deliver(list.map(([node, x, y, w, h, inline, block, vertical]) =>
             resizeEntry(node, [x, y, w, h], [inline, block], vertical !== 0))));
           return;
@@ -2283,7 +2645,7 @@
         // What is neither accepted, rejected nor skipped has no children to
         // look at for the first and the last child.
         const ask = this.#ask && (where === 1 || where === 2) ? (node) => this.#ask(node) || 2 : this.#ask;
-        const found = native.walk(this.#root, this.#show, this.#current, where, ask);
+        const found = rare(5).walk(this.#root, this.#show, this.#current, where, ask);
         if (found) this.#current = found;
         return found;
       }
@@ -2305,15 +2667,15 @@
         this.#show = whatToShow >>> 0;
         this.#ask = asker(filter);
         this.#filter = filter ?? null;
-        this.#id = native.iterator(this, root, this.#show);
+        this.#id = rare(5).iterator(this, root, this.#show);
       }
       get root() { return this.#root; }
       get whatToShow() { return this.#show; }
       get filter() { return this.#filter; }
-      get referenceNode() { return native.iteratorAt(this.#id, false); }
-      get pointerBeforeReferenceNode() { return native.iteratorAt(this.#id, true); }
-      nextNode() { return native.iterate(this.#id, true, this.#ask); }
-      previousNode() { return native.iterate(this.#id, false, this.#ask); }
+      get referenceNode() { return rare(5).iteratorAt(this.#id, false); }
+      get pointerBeforeReferenceNode() { return rare(5).iteratorAt(this.#id, true); }
+      nextNode() { return rare(5).iterate(this.#id, true, this.#ask); }
+      previousNode() { return rare(5).iterate(this.#id, false, this.#ask); }
       detach() {}
     }
     tag(NodeIterator);
@@ -2361,15 +2723,15 @@
       #id;
       constructor(key, id) {
         super(only);
-        this.#id = native.rangeNew(this, key === only ? id : undefined);
+        this.#id = rare(7).rangeNew(this, key === only ? id : undefined);
       }
-      #set(how, node, offset) { if (native.rangeSet(this.#id, how, node, offset)) selected(); }
-      get startContainer() { return native.rangeGet(this.#id, 0); }
-      get startOffset() { return native.rangeGet(this.#id, 1); }
-      get endContainer() { return native.rangeGet(this.#id, 2); }
-      get endOffset() { return native.rangeGet(this.#id, 3); }
-      get collapsed() { return native.rangeGet(this.#id, 5); }
-      get commonAncestorContainer() { return native.rangeGet(this.#id, 4); }
+      #set(how, node, offset) { if (rare(7).rangeSet(this.#id, how, node, offset)) selected(); }
+      get startContainer() { return rare(7).rangeGet(this.#id, 0); }
+      get startOffset() { return rare(7).rangeGet(this.#id, 1); }
+      get endContainer() { return rare(7).rangeGet(this.#id, 2); }
+      get endOffset() { return rare(7).rangeGet(this.#id, 3); }
+      get collapsed() { return rare(7).rangeGet(this.#id, 5); }
+      get commonAncestorContainer() { return rare(7).rangeGet(this.#id, 4); }
       setStart(node, offset) { this.#set(0, node, offset); }
       setEnd(node, offset) { this.#set(1, node, offset); }
       setStartBefore(node) { this.#set(2, node); }
@@ -2388,22 +2750,22 @@
         if (arguments.length < 2) throw new TypeError('2 arguments required');
         how = Math.trunc(Number(how)) & 65535;
         if (how > 3) throw new DOMException('there is no such comparison', 'NotSupportedError');
-        return native.rangeOrder(this.#id, how, other.#id);
+        return rare(7).rangeOrder(this.#id, how, other.#id);
       }
-      comparePoint(node, offset) { return native.rangePoint(this.#id, node, offset, 0); }
-      isPointInRange(node, offset) { return native.rangePoint(this.#id, node, offset, 1); }
-      intersectsNode(node) { return native.rangePoint(this.#id, node, 0, 2); }
-      cloneContents() { return native.rangeTake(this.#id, 0); }
-      extractContents() { return native.rangeTake(this.#id, 1); }
-      deleteContents() { native.rangeTake(this.#id, 2); }
-      insertNode(node) { native.rangeInsert(this.#id, node, false); }
-      surroundContents(parent) { native.rangeInsert(this.#id, parent, true); }
+      comparePoint(node, offset) { return rare(7).rangePoint(this.#id, node, offset, 0); }
+      isPointInRange(node, offset) { return rare(7).rangePoint(this.#id, node, offset, 1); }
+      intersectsNode(node) { return rare(7).rangePoint(this.#id, node, 0, 2); }
+      cloneContents() { return rare(7).rangeTake(this.#id, 0); }
+      extractContents() { return rare(7).rangeTake(this.#id, 1); }
+      deleteContents() { rare(7).rangeTake(this.#id, 2); }
+      insertNode(node) { rare(7).rangeInsert(this.#id, node, false); }
+      surroundContents(parent) { rare(7).rangeInsert(this.#id, parent, true); }
       createContextualFragment(html) {
         const node = this.startContainer;
         return native.fragment(html, node instanceof Element ? node : node.parentElement ?? document);
       }
       #boxes() {
-        const all = native.rangeRects(this.#id);
+        const all = rare(7).rangeRects(this.#id);
         if (all !== undefined) return Array.from({ length: all.length / 4 }, (_, i) => newRect(...all.slice(i * 4, i * 4 + 4)));
         // The host does not know: that of the element around it.
         const node = this.commonAncestorContainer;
@@ -2419,11 +2781,11 @@
         const top = Math.min(...large.map((r) => r.top));
         return newRect(left, top, Math.max(...large.map((r) => r.right)) - left, Math.max(...large.map((r) => r.bottom)) - top);
       }
-      toString() { return native.rangeGet(this.#id, 6); }
+      toString() { return rare(7).rangeGet(this.#id, 6); }
       detach() {}
       // Makes it the selection, or nothing; returns whether that is possible.
       static select(range, backward) {
-        const done = native.select(range?.#id, backward);
+        const done = rare(7).select(range?.#id, backward);
         if (done) selected();
         return done;
       }
@@ -2449,7 +2811,7 @@
       constructor(key) { guard(key); }
       // `[range, whether the focus is its start]`, or nothing.
       get #now() {
-        const now = native.selection();
+        const now = rare(7).selection();
         return now && [now[2] ?? new Range(only, now[0]), now[1] === 2, now[1]];
       }
       #need() {
@@ -2457,7 +2819,7 @@
         if (!now) throw new DOMException('nothing is selected', 'InvalidStateError');
         return now;
       }
-      get rangeCount() { return native.selection() ? 1 : 0; }
+      get rangeCount() { return rare(7).selection() ? 1 : 0; }
       get isCollapsed() { return this.#now?.[0].collapsed ?? true; }
       get type() { return this.rangeCount ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
       get direction() {
@@ -2489,14 +2851,14 @@
       }
       addRange(range) {
         if (!(range instanceof Range)) throw new TypeError('the parameter is not a Range');
-        if (!native.selection()) select(range, false);
+        if (!rare(7).selection()) select(range, false);
       }
       removeRange(range) {
         if (!(range instanceof Range)) throw new TypeError('the parameter is not a Range');
         if (this.#now?.[0] !== range) throw new DOMException('the range is not selected', 'NotFoundError');
         select();
       }
-      removeAllRanges() { if (native.selection()) select(); }
+      removeAllRanges() { if (rare(7).selection()) select(); }
       empty() { this.removeAllRanges(); }
       collapse(node, offset = 0) {
         if (node == null) return this.removeAllRanges();
@@ -2525,7 +2887,7 @@
       }
       setBaseAndExtent(a, i, b, j) { select(...between(a, i, b, j)); }
       deleteFromDocument() { this.#now?.[0].deleteContents(); }
-      containsNode(node, partly = false) { return native.selectionHas(node, partly); }
+      containsNode(node, partly = false) { return rare(7).selectionHas(node, partly); }
       // Moving by characters, words and lines takes layout.
       modify() {}
       toString() { return `${this.#now?.[0] ?? ''}`; }
@@ -2543,24 +2905,43 @@
   const inert = new WeakMap();
   const XHTML = 'http://www.w3.org/1999/xhtml';
   const inertDocument = (markup, type = 'text/html') => {
-    const doc = native.parseDocument(markup, type);
+    const doc = rare(5).parseDocument(markup, type);
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);
     return dressInert(doc, type);
   };
+  const setBody = function (body) {
+    if (body !== null && !(body instanceof HTMLElement)) throw new TypeError('the parameter is not an HTMLElement');
+    const root = this.documentElement;
+    if (!['body', 'frameset'].includes(body?.localName) || !root) {
+      throw new DOMException('that cannot be the body of the document', 'HierarchyRequestError');
+    }
+    const old = this.body;
+    if (old === body) return;
+    if (old) root.replaceChild(body, old);
+    else root.appendChild(body);
+  };
+  defineProperty(Document.prototype, 'body', {
+    ...Object.getOwnPropertyDescriptor(Document.prototype, 'body'), set: setBody,
+  });
   // `url` is `about:blank` if script made it from nothing.
   const dressInert = (doc, type, url = document.URL) => {
     const isHtml = type === 'text/html';
     inert.set(doc, doc);
-    const part = (name) => ({ get: () => [...doc.documentElement?.children ?? []].find((c) => c.localName === name) ?? null, configurable: true });
-    const make = (name) => (isHtml ? apply(nativeCreate, document, [name])
+    const part = (...names) => {
+      const root = doc.documentElement;
+      if (root?.localName !== 'html' || root.namespaceURI !== XHTML) return null;
+      return [...root.children].find((c) => names.includes(c.localName) && c.namespaceURI === XHTML) ?? null;
+    };
+    const make = (name) => native.madeBy(doc, isHtml ? apply(nativeCreate, document, [name])
       : document.createElementNS(type === 'application/xhtml+xml' ? XHTML : null, name));
+    let implementation;
     defineProperties(doc, {
       nodeType: { value: 9 },
       nodeName: { value: '#document' },
       documentElement: { get: () => doc.firstElementChild, configurable: true },
       doctype: { get: () => [...doc.childNodes].find((n) => n.nodeType === 10) ?? null },
-      head: part('head'),
-      body: part('body'),
+      head: { get: () => part('head'), configurable: true },
+      body: { get: () => part('body', 'frameset'), set: setBody, configurable: true },
       title: {
         get: () => (doc.querySelector('title')?.textContent ?? '').replace(/[\t\n\f\r ]+/g, ' ').trim(),
         set(v) {
@@ -2577,7 +2958,7 @@
       readyState: { value: 'complete' },
       compatMode: { value: isHtml && doc.firstChild?.nodeType !== 10 ? 'BackCompat' : 'CSS1Compat' },
       characterSet: { value: 'UTF-8' },
-      implementation: { value: document.implementation },
+      implementation: { get: () => implementation ??= new (the('DOMImplementation'))(only, doc) },
       cookie: { value: '', writable: true },
       adoptedStyleSheets: { value: [], writable: true },
       activeElement: { value: null },
@@ -2594,21 +2975,21 @@
       createCDATASection: {
         value(data) {
           if (isHtml) throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError');
-          return native.nodeOf(4, data);
+          return native.madeBy(doc, rare(5).nodeOf(4, data));
         },
       },
     });
     for (const name of ['createElementNS', 'createTextNode', 'createComment', 'createProcessingInstruction',
       'createDocumentFragment', 'createTreeWalker', 'createNodeIterator', 'createEvent',
-      'createAttribute', 'createAttributeNS', 'importNode']) {
-      defineProperty(doc, name, { value: (...args) => document[name](...args) });
+      'createAttributeNS', 'importNode']) {
+      defineProperty(doc, name, { value: (...args) => native.madeBy(doc, document[name](...args)) });
     }
     defineProperty(doc, 'adoptNode', { value: (node) => apply(Document.prototype.adoptNode, doc, [node]) });
     for (const name of ['getElementsByTagName', 'getElementsByClassName']) {
       defineProperty(doc, name, { value: (x) => doc.querySelectorAll(
         name === 'getElementsByTagName' ? x : `${x}`.trim().split(/\s+/).map((c) => '.' + CSS.escape(c)).join('')) });
     }
-    defineProperty(doc, 'getElementsByTagNameNS', { value: (ns, name) => byNamespace(doc, ns, name) });
+    defineProperty(doc, 'getElementsByTagNameNS', { value: { getElementsByTagNameNS(ns, name) { need(arguments, 2); return byNamespace(doc, ns, name); } }.getElementsByTagNameNS });
     dressAs(the(isHtml ? 'HTMLDocument' : 'XMLDocument').prototype, doc);
     return doc;
   };
@@ -2617,11 +2998,11 @@
     if (doc.contentType !== 'text/html') throw new DOMException('script cannot write XML documents', 'InvalidStateError');
   };
   const openDocument = () => {
-    const url = native.mayOpen();
+    const url = rare(8).mayOpen();
     if (url === null) return;
     // Those of the engine are attached to other objects.
     for (const target of [...native.heardNodes(), document, window]) forgetListeners(target);
-    native.openDocument(url);
+    rare(5).openDocument(url);
     if (url !== href) {
       href = url;
       splitUrl();
@@ -2634,7 +3015,7 @@
     state.parsed = state.text.length;
     doc.replaceChildren();
     // These documents are fragments, which cannot take a doctype.
-    for (const node of [...native.parseDocument(state.text, 'text/html').childNodes]) {
+    for (const node of [...rare(5).parseDocument(state.text, 'text/html').childNodes]) {
       if (node.nodeType !== 10) doc.appendChild(node);
     }
   };
@@ -2646,23 +3027,30 @@
   };
   section('DOMImplementation DOMParser XMLSerializer', () => {
     class DOMImplementation {
-      constructor(key) { guard(key); }
+      #document;
+      constructor(key, doc) { guard(key); this.#document = doc; }
       hasFeature() { return true; }
       createHTMLDocument(title) {
         return inertDocument(title === undefined ? '<!DOCTYPE html>'
           : `<!DOCTYPE html><title>${`${title}`.replace(/[<&]/g, (c) => `&#${c.charCodeAt()};`)}</title>`);
       }
       createDocument(ns, name, doctype = null) {
+        need(arguments, 2);
+        if (ns === undefined || ns === '') ns = null;
+        if (doctype !== null && !(doctype instanceof DocumentType)) throw new TypeError('the parameter is not a DocumentType');
         const type = ns === XHTML ? 'application/xhtml+xml' : ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml';
-        const root = name == null || name === '' ? null : document.createElementNS(ns, name);
+        const root = name === null || name === '' ? null : document.createElementNS(ns, name);
         const doc = native.documentOf(doctype);
         if (root) doc.appendChild(root);
         return dressInert(doc, type, 'about:blank');
       }
-      createDocumentType(name, publicId, systemId) { return native.doctype(name, publicId, systemId); }
+      createDocumentType(name, publicId, systemId) {
+        need(arguments, 3);
+        return native.madeBy(this.#document, rare(5).doctype(name, publicId, systemId));
+      }
     }
     tag(DOMImplementation);
-    const implementation = new DOMImplementation(only);
+    const implementation = new DOMImplementation(only, document);
     class DOMParser {
       parseFromString(text, type) { return inertDocument(text, `${type}`); }
     }
@@ -2670,7 +3058,7 @@
     class XMLSerializer {
       serializeToString(node) {
         if (!isNode(node)) throw new TypeError('the parameter is not a node');
-        return native.serializeXml(node);
+        return rare(5).serializeXml(node);
       }
     }
     tag(XMLSerializer);
@@ -2686,6 +3074,7 @@
   });
 
   const cookies = new Map();
+  const takes = (name, value) => (name.startsWith('--') || cssNameSet().has(name)) && native.cssValue(name, value) !== undefined;
   // The condition of `@supports`: whether it holds, and `null` for what is
   // none.
   const supported = (text, depth = 0) => {
@@ -2704,7 +3093,7 @@
       if (name === 'selector') one = native.selectorText(inner, false) !== undefined;
       else if (name === '') {
         const property = /^\s*(-{0,2}[a-z][\w-]*)\s*:\s*\S/i.exec(inner)?.[1].toLowerCase();
-        one = property ? property.startsWith('--') || cssNameSet().has(property) : supported(inner, depth + 1);
+        one = property ? takes(property, inner.slice(inner.indexOf(':') + 1).replace(/!\s*important\s*$/i, '')) : supported(inner, depth + 1);
         if (one === null) return null;
       }
       if (not) one = !one;
@@ -2727,10 +3116,9 @@
       if (c === '-' && all.length === 1) return '\\-';
       return code >= 128 || /[\w-]/.test(c) ? c : `\\${c}`;
     }),
-    // Knows the names of properties, not which values the engine handles.
     supports(property, value) {
-      if (value !== undefined) return property.startsWith('--') || cssNameSet().has(`${property}`.toLowerCase());
       property = `${property}`;
+      if (value !== undefined) return takes(property.startsWith('--') ? property : property.toLowerCase(), `${value}`);
       return (supported(property) ?? supported(`(${property})`)) === true;
     },
   };
@@ -2744,7 +3132,7 @@
   legacyEvents.textevent = 'TextEvent';
   // By the numbers in `collections.rs`.
   const list = (set) => ({
-    get() { return native.elementSet(this, set); },
+    get() { return rare(5).elementSet(this, set); },
     enumerable: true,
     configurable: true,
   });
@@ -2772,18 +3160,18 @@
       if (gone) cookies.delete(name);
       else if (cookies.size < 200 && pair.length < 4096) cookies.set(name, pair.slice(at + 1).trim());
     },
-    get referrer() { return native.player(5); },
+    get referrer() { return rare(8).player(5); },
     get domain() { return parts.hostname; },
     set domain(v) {},
-    get characterSet() { return 'UTF-8'; },
-    get charset() { return 'UTF-8'; },
-    get inputEncoding() { return 'UTF-8'; },
+    get characterSet() { return native.encoding(0); },
+    get charset() { return this.characterSet; },
+    get inputEncoding() { return this.characterSet; },
     get contentType() { return 'text/html'; },
     get lastModified() { return new Date(timeOrigin).toLocaleString('en-US'); },
     get visibilityState() { return 'visible'; },
     get hidden() { return false; },
-    get fullscreenElement() { return null; },
-    get fullscreenEnabled() { return false; },
+    get fullscreenElement() { return fullscreenIn(this); },
+    get fullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
     get pointerLockElement() { return null; },
     get activeElement() {
       const active = native.focused(0);
@@ -2818,14 +3206,20 @@
     createRange() { return new (the('Range'))(); },
     createTreeWalker(root, show = 0xffffffff, filter = null) { return new (the('TreeWalker'))(only, root, show, filter); },
     createNodeIterator(root, show = 0xffffffff, filter = null) { return new (the('NodeIterator'))(only, root, show, filter); },
-    createAttribute(name) { return new (the('Attr'))(only, null, `${name}`.toLowerCase(), ''); },
+    createAttribute(name) {
+      need(arguments, 1);
+      name = `${name}`;
+      if (!/^[^\0\t\n\f\r /=>]+$/.test(name)) throw new DOMException('that is no name of an attribute', 'InvalidCharacterError');
+      return new (the('Attr'))(only, null, (inert.get(this) ?? document).contentType === 'text/html' ? name.toLowerCase() : name, '');
+    },
     createCDATASection(text) { throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError'); },
     createProcessingInstruction(target, data) {
       if (!xmlName.test(target = `${target}`)) throw new DOMException('the target is not a name', 'InvalidCharacterError');
-      return native.nodeOf(7, data, target);
+      return rare(5).nodeOf(7, data, target);
     },
     importNode(node, deep = false) {
-      const copy = node.cloneNode(deep);
+      need(arguments, 1);
+      const copy = native.madeBy(this, node.cloneNode(deep));
       native.adopt(this, copy);
       upgradeTree(copy);
       return copy;
@@ -2835,6 +3229,7 @@
       if (native.adopt(this, node)) return node;
       const from = inert.get(node.getRootNode()) ?? document;
       node.parentNode?.removeChild(node);
+      native.madeBy(this, node);
       if (from !== this && definitions.size > 0) {
         for (const element of native.customElements(node)) {
           const adopted = upgraded.get(element)?.adopted;
@@ -2843,15 +3238,21 @@
       }
       return node;
     },
-    getElementsByName(name) { return native.byName(this, `${name}`); },
-    getElementsByTagNameNS(ns, name) { return byNamespace(this, ns, name); },
+    getElementsByName(name) {
+      need(arguments, 1);
+      return native.byName(this, `${name}`);
+    },
+    getElementsByTagNameNS(ns, name) {
+      need(arguments, 2);
+      return byNamespace(this, ns, name);
+    },
     getSelection,
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
     elementsFromPoint(x, y) {
       x = Number(x);
       y = Number(y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('the place is not a number');
-      return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : native.elementsAt(x, y);
+      return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : rare(8).elementsAt(x, y);
     },
     // The character at a place, as far as the host knows where text is.
     caretPositionFromPoint(x, y) {
@@ -2878,19 +3279,18 @@
       }
       return new (the('CaretPosition'))(only, element, 0);
     },
-    getAnimations() { return []; },
     execCommand() { return false; },
     queryCommandSupported() { return false; },
     queryCommandEnabled() { return false; },
-    async exitFullscreen() {},
+    exitFullscreen() { return fullscreen().leave(this); },
     write(...text) {
       text = text.join('');
       canWrite(this);
       if (inert.has(this)) return writeInert(this, text);
-      const kind = native.writeKind();
+      const kind = rare(5).writeKind();
       if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
       if (kind === 1) openDocument();
-      if (!native.write(text)) native.log(3, 'document.write puts its markup behind the running script');
+      if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
     },
     writeln(...text) { this.write(...text, '\n'); },
     open(...args) {
@@ -2904,7 +3304,7 @@
     },
     close() {
       canWrite(this);
-      if (!inert.has(this)) native.closeDocument();
+      if (!inert.has(this)) rare(5).closeDocument();
       else if (writtenInert.has(this)) {
         parseInert(this, writtenInert.get(this));
         writtenInert.delete(this);
@@ -2913,6 +3313,12 @@
     clear() {},
   });
 
+  for (const [name, attribute] of [['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'],
+    ['alinkColor', 'alink'], ['bgColor', 'bgcolor']]) {
+    accessor(Document.prototype, name,
+      function get() { return this.body?.getAttribute(attribute) ?? ''; },
+      function set(v) { this.body?.setAttribute(attribute, v === null ? '' : v); });
+  }
   section('FontFace', () => {
     // Fonts of the page load with its style sheets, not from script.
     class FontFace {
@@ -2926,9 +3332,36 @@
     tag(FontFace);
     const fonts = new EventTarget();
     const fontSet = new Set();
+    // Fulfilled when the document has loaded and no font is on its way; a new
+    // one each time that more fonts load.
+    let ready;
+    let done = null;
+    let loading = false;
+    const wait = () => {
+      ready = new Promise((resolve) => { done = resolve; });
+    };
+    internals.fontsChanged = () => {
+      const now = rare(8).fontsLoading(0);
+      if (now && !loading) {
+        loading = true;
+        if (done === null) wait();
+        native.task(() => dispatch(fonts, fontEvent('loading'), true));
+      }
+      if (now || document.readyState !== 'complete') return;
+      if (done !== null) done(fonts);
+      done = null;
+      if (!loading) return;
+      loading = false;
+      native.task(() => dispatch(fonts, fontEvent('loadingdone'), true));
+    };
+    const FontFaceSetLoadEvent = eventClass('FontFaceSetLoadEvent', Event, { fontfaces: [] });
+    const fontEvent = (type) => new FontFaceSetLoadEvent(type);
+    wait();
+    internals.fontsChanged();
+    defineHandlers([fonts], ['loading', 'loadingdone', 'loadingerror']);
     define(fonts, {
-      status: 'loaded',
-      ready: Promise.resolve(fonts),
+      get status() { return loading ? 'loading' : 'loaded'; },
+      get ready() { return ready; },
       check: () => true,
       load: async () => [],
       add(f) { fontSet.add(f); return fonts; },

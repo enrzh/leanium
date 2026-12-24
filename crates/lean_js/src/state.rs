@@ -34,12 +34,15 @@ use crate::sockets::Sockets;
 use crate::strings::StringCaches;
 use crate::workers::{Inside, Workers};
 
+/// The host, which `matches()` asks from the middle of a search, too.
+pub(crate) type HostCell = RefCell<Box<dyn JsHost>>;
+
 /// Everything callbacks can reach. Borrow rule: never hold a borrow of a cell
 /// while calling into JavaScript.
 pub(crate) struct Shared {
     pub state: RefCell<State>,
     pub queues: RefCell<Queues>,
-    pub host: RefCell<Box<dyn JsHost>>,
+    pub host: Rc<HostCell>,
     /// Shared with the frames of the page.
     pub templates: OnceCell<Rc<Templates>>,
     /// `HTMLDivElement` and its siblings, made on first use.
@@ -103,6 +106,8 @@ pub(crate) struct Heap {
     pub buffer_refused: Arc<AtomicBool>,
     /// The heap limit to restore after such a false alarm.
     pub limit_raised: Cell<Option<usize>>,
+    /// Whether the machine code is about to be looked at.
+    pub code_checked: Cell<bool>,
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,
@@ -137,6 +142,8 @@ pub(crate) struct State {
     pub doc: Document,
     pub url: String,
     pub ready_state: &'static str,
+    /// `characterSet`: the name of the encoding the document came in.
+    pub encoding: &'static str,
     pub user_agent: String,
     pub language: String,
     pub viewport: (u32, u32),
@@ -181,7 +188,14 @@ pub(crate) struct State {
     pub ranges: crate::ranges::Ranges,
     /// Fragments that script takes for documents, and whether they are XML
     /// documents.
+    /// The names that properties of the document have, with the versions they
+    /// are from. Made when somebody asks for what the document lacks.
+    pub names: RefCell<Option<((u64, u64), std::collections::HashSet<String>)>>,
+    /// Counts changes of names and ids.
+    pub name_version: u64,
     pub inert: crate::fastmap::FastMap<NodeId, bool>,
+    /// Which of those the roots of detached trees belong to.
+    pub made: crate::fastmap::FastMap<NodeId, NodeId>,
     /// Functions the prelude hands back to native code.
     pub hooks: Hooks,
     /// Detached wrappers that trigger the next collection pass.
@@ -194,6 +208,11 @@ pub(crate) struct State {
     pub limits: JsLimits,
     /// Nodes made by the running task.
     pub created: usize,
+    /// The time of `document.timeline`, on the clock of the host. It stands
+    /// still during a task or a frame, once somebody has asked for it.
+    pub timeline: Option<f64>,
+    /// Whether the host moves animations of script.
+    pub animates: bool,
     /// Bytes of source text compiled so far.
     pub source_bytes: usize,
     /// An empty list, kept for its memory.
@@ -301,6 +320,7 @@ impl State {
             doc,
             url: url.to_owned(),
             ready_state: "loading",
+            encoding: "UTF-8",
             user_agent: String::new(),
             language: String::new(),
             viewport: (0, 0),
@@ -328,7 +348,10 @@ impl State {
             selectors: SelectorCache::default(),
             memo: Default::default(),
             ranges: Default::default(),
+            names: Default::default(),
+            name_version: 0,
             inert: Default::default(),
+            made: Default::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
             sheets: AdoptedSheets::default(),
@@ -336,6 +359,8 @@ impl State {
             limits: JsLimits::default(),
             live: Rc::default(),
             created: 0,
+            timeline: None,
+            animates: false,
             source_bytes: 0,
             scratch: Vec::new(),
         }
@@ -385,6 +410,13 @@ impl State {
         }
     }
 
+    /// Another task begins.
+    #[inline]
+    pub fn new_task(&mut self) {
+        self.created = 0;
+        self.timeline = None;
+    }
+
     /// The document for a host that answers a question about it.
     pub fn view(&mut self) -> crate::host::DomView<'_> {
         self.note_slots();
@@ -396,6 +428,7 @@ impl State {
             live: &self.live,
             version: self.version,
             log: &self.log,
+            time: self.timeline,
         }
     }
 

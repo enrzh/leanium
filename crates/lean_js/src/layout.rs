@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use lean_dom::{Document, NodeId};
 
-use crate::bindings::{coarse, node_arg, throw_dom, wrap, Args, Ret, Scope};
+use crate::bindings::{coarse, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, checkpoint};
 use crate::fastmap::FastMap;
@@ -559,7 +559,7 @@ pub(crate) fn deliver(scope: &mut v8::PinScope) {
 // ----- what the prelude calls -----
 
 /// Adds the functions of this module to the object only the prelude sees.
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     use crate::bindings::add_native as add;
     add(s, natives, "watchSize", watch_size);
     add(s, natives, "watchSight", watch_sight);

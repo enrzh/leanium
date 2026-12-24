@@ -413,3 +413,79 @@ fn selectors_with_ids() {
         ],
     );
 }
+
+#[test]
+fn attributes_as_properties() {
+    let (mut js, _host) = page("<body><input id=i><a id=a>");
+    check(
+        &mut js,
+        &[
+            // Numbers: what is none, too large or too small is the default.
+            ("i.setAttribute('size', ' +7x'); i.size", "7"),
+            ("i.setAttribute('size', '0'); i.size", "20"),
+            ("try { i.size = 0 } catch (e) { e.name }", "IndexSizeError"),
+            ("i.size = 4294967295; i.getAttribute('size')", "20"),
+            ("i.maxLength + ',' + (i.maxLength = 5) + i.maxLength", "-1,55"),
+            ("try { i.maxLength = -2 } catch (e) { e.name }", "IndexSizeError"),
+            ("var td = document.createElement('td'); td.colSpan + '' + td.rowSpan", "11"),
+            ("td.setAttribute('colspan', '99999'); td.setAttribute('rowspan', '99999'); td.colSpan + ',' + td.rowSpan", "1000,65534"),
+            // Keywords, whatever their case; the kelvin sign is no k.
+            ("i.type = 'CHECKBOX'; i.type + i.getAttribute('type')", "checkboxCHECKBOX"),
+            ("i.type = 'chec\\u212abox'; i.type", "text"),
+            ("a.dir = 'RTL'; a.dir + (a.dir = 'x', a.dir)", "rtl"),
+            ("a.hidden = 'until-found'; a.hidden + ',' + (a.hidden = false, a.hidden)", "until-found,false"),
+            ("a.ariaLabel + (a.ariaLabel = 'x', a.getAttribute('aria-label')) + (a.ariaLabel = null, a.hasAttribute('aria-label'))", "nullxfalse"),
+            ("a.ariaBusy + (a.ariaBusy = '', a.ariaBusy) + (a.ariaBusy = 'TRUE', a.ariaBusy)", "nullfalsetrue"),
+            ("a.ariaActiveDescendantElement = i; a.getAttribute('aria-activedescendant') + (a.ariaActiveDescendantElement === i)", "true"),
+            ("a.setAttribute('aria-controls', 'i zz a'); a.ariaControlsElements.map((e) => e.id).join() + (a.ariaControlsElements === a.ariaControlsElements)", "i,atrue"),
+            ("a.ariaControlsElements = [document.createElement('b')]; a.ariaControlsElements.length", "0"),
+            ("a.dataset['x-y'] + ',' + (a.dataset.xY = 1, a.getAttribute('data-x-y')) + a.dataset['x-y']", "undefined,1undefined"),
+            // Old ones.
+            ("document.fgColor = 'red'; document.body.text + document.body.getAttribute('text')", "redred"),
+            ("document.fgColor = null; document.body.getAttribute('text')", ""),
+            ("['font', 'dir', 'frameset', 'frame', 'marquee', 'param', 'listing'].map((n) => document.createElement(n).constructor.name.slice(4, -7)).join()",
+                "Font,Directory,FrameSet,Frame,Marquee,Param,Pre"),
+            // Nothing that a page replaces decides.
+            ("Element.prototype.getAttribute = () => 'evil'; a.rel = 'me'; a.rel", "me"),
+        ],
+    );
+}
+
+#[test]
+fn attributes_of_instructions() {
+    let (mut js, _host) = page("");
+    check(
+        &mut js,
+        &[
+            ("var p = document.createProcessingInstruction('x', 'a=\"1\" b=\\'2\\''); p.getAttribute('a') + p.getAttribute('b') + p.getAttribute('c')", "12null"),
+            ("p.getAttributeNames().join() + p.hasAttributes() + p.hasAttribute('b')", "a,btruetrue"),
+            ("p.setAttribute('a', '3'); p.removeAttribute('b'); p.data", "a=\"3\""),
+            ("p.toggleAttribute('k') + p.data", "truea=\"3\" k=\"\""),
+        ],
+    );
+}
+
+#[test]
+fn the_encoding_of_the_document() {
+    let (mut js, _host) = page("");
+    assert_eq!(run(&mut js, "document.characterSet"), "UTF-8");
+    assert!(js.set_encoding("latin1"));
+    assert!(!js.set_encoding("klingon"));
+    let all = "[document.characterSet, document.charset, document.inputEncoding].join()";
+    assert_eq!(run(&mut js, all), "windows-1252,windows-1252,windows-1252");
+    let other = "new DOMParser().parseFromString('', 'text/html').characterSet";
+    assert_eq!(run(&mut js, other), "UTF-8");
+}
+
+#[test]
+fn members_of_interfaces_are_enumerable() {
+    let (mut js, _host) = page("");
+    check(
+        &mut js,
+        &[
+            ("(() => { const all = []; for (const k in new Event('x')) all.push(k); return ['type', 'preventDefault', 'constructor'].map((k) => all.includes(k)).join() })()", "true,true,false"),
+            ("Object.getOwnPropertyDescriptor(URL, 'createObjectURL').enumerable", "true"),
+            ("['length', 'name', 'prototype'].map((k) => Object.getOwnPropertyDescriptor(URL, k).enumerable).join()", "false,false,false"),
+        ],
+    );
+}

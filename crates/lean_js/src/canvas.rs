@@ -13,7 +13,7 @@
 
 use lean_dom::NodeId;
 
-use crate::bindings::{add_native, node_arg, throw_dom, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, throw_dom, Args, Ret, Scope, Natives};
 use crate::canvas_color as color;
 use crate::canvas_path::{self as path, from_svg, CanvasPath, Matrix, Outline, IDENTITY};
 use crate::collect::collect;
@@ -821,9 +821,8 @@ fn font<'s>(
 // ----- what the prelude calls -----
 
 /// Adds the functions of this module to the object only the prelude sees.
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     use add_native as add;
-    add(s, natives, "drawsCanvas", draws_canvas);
     add(s, natives, "canvasOpen", open);
     add(s, natives, "canvasPending", pending);
     add(s, natives, "canvasFlush", flush);
@@ -839,7 +838,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add(s, natives, "canvasHit", hit);
 }
 
-fn draws_canvas(scope: Scope, _args: Args, mut rv: Ret) {
+pub(crate) fn draws_canvas(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set_bool(ffi::shared(scope).host.borrow_mut().draws_canvas());
 }
 

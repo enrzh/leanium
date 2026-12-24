@@ -4,6 +4,7 @@
   // and who may go on is up to `idb.rs` and `databases.rs`; keys are strings of
   // bytes here, whose order is that of the keys.
   const makeIdb = () => {
+    const lent = native.part(0);
     const fail = (name, why) => { throw new DOMException(why, name); };
     const need = (args, n) => {
       if (args.length < n) throw new TypeError(`${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present`);
@@ -29,7 +30,7 @@
       jobs.push(job);
       if (!poked) {
         poked = true;
-        native.idbPoke(0);
+        lent.idbPoke(0);
       }
     };
     const requests = new Map();
@@ -66,7 +67,7 @@
       4: (id, old, version) => {
         const db = connections.get(id);
         if (db !== undefined) fire(db, versionEvent('versionchange', old, version || null));
-        native.idbAcknowledge(id);
+        lent.idbAcknowledge(id);
       },
       5: (id) => {
         const tx = waiting.get(id);
@@ -83,7 +84,7 @@
     // Does one thing. Returns whether there is more.
     internals.idbWork = () => {
       poked = false;
-      for (const [event, ...args] of native.idbPoll(0)) jobs.push(() => onEvent[event](...args));
+      for (const [event, ...args] of lent.idbPoll(0)) jobs.push(() => onEvent[event](...args));
       jobs.shift()?.();
       return jobs.length > 0;
     };
@@ -92,7 +93,7 @@
     // done.
     let active = [];
     const activate = (tx) => {
-      if (active.length === 0) native.idbSettle(0);
+      if (active.length === 0) lent.idbSettle(0);
       active.push(tx);
     };
     internals.idbSettle = () => {
@@ -192,8 +193,8 @@
 
     // ----- keys -----
 
-    const keyOf = (value) => native.idbKey(0, value) ?? fail('DataError', 'the value is not a valid key');
-    const valueOf = (key) => (key === undefined ? undefined : native.idbValue(0, key));
+    const keyOf = (value) => lent.idbKey(0, value) ?? fail('DataError', 'the value is not a valid key');
+    const valueOf = (key) => (key === undefined ? undefined : lent.idbValue(0, key));
 
     let bounds;
     class IDBKeyRange {
@@ -277,8 +278,8 @@
       for (const name of path.split('.')) {
         if (value === undefined || value === null) return undefined;
         if (hasOwn(value, name)) value = value[name];
-        else if ((isA('Blob', value) && (name === 'size' || name === 'type'))
-          || (isA('File', value) && (name === 'name' || name === 'lastModified'))) value = value[name];
+        else if ((internals.isBlob(value) && (name === 'size' || name === 'type'))
+          || (internals.isFile(value) && (name === 'name' || name === 'lastModified'))) value = value[name];
         else return undefined;
       }
       return value;
@@ -287,7 +288,7 @@
     const keyAt = (value, path) => {
       if (typeof path === 'string') {
         const found = follow(value, path);
-        return found === undefined ? undefined : native.idbKey(0, found) ?? null;
+        return found === undefined ? undefined : lent.idbKey(0, found) ?? null;
       }
       const all = [];
       for (const p of path) {
@@ -295,7 +296,7 @@
         if (found === undefined) return undefined;
         all.push(found);
       }
-      return native.idbKey(0, all) ?? null;
+      return lent.idbKey(0, all) ?? null;
     };
     // Whether a generated key can be put there.
     const hasRoom = (value, path) => {
@@ -324,7 +325,7 @@
       for (const { id, path, unique, multi } of indexes) {
         if (multi && typeof path === 'string') {
           const found = follow(value, path);
-          const keys = found === undefined ? [] : native.idbKey(0, found, true);
+          const keys = found === undefined ? [] : lent.idbKey(0, found, true);
           if (Array.isArray(keys)) for (const key of keys) out.push(id, unique, key);
           else if (keys !== undefined) out.push(id, unique, keys);
         } else {
@@ -335,8 +336,8 @@
       return out;
     };
     const { pack, unpack } = work();
-    const freeze = (value) => native.idbPack(0, pack(value, []).plain);
-    const thaw = (bytes) => unpack(native.idbUnpack(0, bytes), []);
+    const freeze = (value) => lent.idbPack(0, pack(value, []).plain);
+    const thaw = (bytes) => unpack(lent.idbUnpack(0, bytes), []);
 
     // ----- databases -----
 
@@ -360,7 +361,7 @@
         if (!this.#open) return;
         this.#open = false;
         connections.delete(this.#id);
-        native.idbClose(this.#id);
+        lent.idbClose(this.#id);
       }
       #changing() {
         const tx = this.#upgrade;
@@ -390,7 +391,7 @@
         const [store] = stores.splice(at, 1);
         T.forget(tx, store);
         const indexes = store.indexes.map((i) => i.id);
-        T.later(tx, (id) => native.idbClear(id, store.id, indexes, true));
+        T.later(tx, (id) => lent.idbClear(id, store.id, indexes, true));
       }
       transaction(names, mode = 'readonly', options) {
         need(arguments, 1);
@@ -406,7 +407,7 @@
           ?? fail('NotFoundError', `there is no object store '${name}'`));
         if (list.length === 0) fail('InvalidAccessError', 'a transaction needs an object store');
         if (mode === 'versionchange') throw new TypeError('a page cannot start such a transaction');
-        const id = native.idbBegin(this.#id, stores.map((s) => s.id), mode === 'readwrite');
+        const id = lent.idbBegin(this.#id, stores.map((s) => s.id), mode === 'readwrite');
         const tx = new IDBTransaction(only, this, mode, list, durability, id);
         waiting.set(id, tx);
         return tx;
@@ -489,7 +490,7 @@
         this.#state = 'finished';
         this.#error = error;
         waiting.delete(this.#id);
-        native.idbAbort(this.#id);
+        lent.idbAbort(this.#id);
         if (this.#mode === 'versionchange') {
           D.undo(this.#db);
           this.#names = D.schema(this.#db).stores.map((s) => s.name);
@@ -555,8 +556,8 @@
       #commit() {
         this.#state = 'committing';
         try {
-          if (this.#mode === 'versionchange') native.idbDescribe(this.#id, JSON.stringify(D.schema(this.#db)));
-          native.idbCommit(this.#id, this.#durability === 'strict');
+          if (this.#mode === 'versionchange') lent.idbDescribe(this.#id, JSON.stringify(D.schema(this.#db)));
+          lent.idbCommit(this.#id, this.#durability === 'strict');
         } catch (e) {
           this.#abort(e);
           return;
@@ -622,7 +623,7 @@
         const [tx, store, index] = P.of(source);
         const [start, end] = bounds(range);
         return T.ask(tx, source, (id) => {
-          const found = native.idbScan(id, store.id, index, start, end, values ? VALUES : 0, 1);
+          const found = lent.idbScan(id, store.id, index, start, end, values ? VALUES : 0, 1);
           return found.length === 0 ? undefined : what(found, 0);
         });
       },
@@ -630,7 +631,7 @@
       all: (source, values, what, query, count, always) => {
         const [tx, store, index] = P.of(source);
         let flags = values ? VALUES : 0;
-        if (always || (isObject(query) && getPrototypeOf(query) !== IDBKeyRange.prototype && native.idbKey(0, query) === undefined
+        if (always || (isObject(query) && getPrototypeOf(query) !== IDBKeyRange.prototype && lent.idbKey(0, query) === undefined
           && !Array.isArray(query) && !ArrayBuffer.isView(query))) {
           const options = query ?? {};
           query = options.query;
@@ -640,7 +641,7 @@
         const limit = count === undefined ? NO_LIMIT : whole(count, NO_LIMIT) || NO_LIMIT;
         const [start, end] = bounds(query, true);
         return T.ask(tx, source, (id) => {
-          const found = native.idbScan(id, store.id, index, start, end, flags, limit);
+          const found = lent.idbScan(id, store.id, index, start, end, flags, limit);
           const out = [];
           for (let i = 0; i < found.length; i += 3) out.push(what(found, i));
           return out;
@@ -649,7 +650,7 @@
       count: (source, query) => {
         const [tx, store, index] = P.of(source);
         const [start, end] = bounds(query, true);
-        return T.ask(tx, source, (id) => native.idbScan(id, store.id, index, start, end, COUNT, NO_LIMIT));
+        return T.ask(tx, source, (id) => lent.idbScan(id, store.id, index, start, end, COUNT, NO_LIMIT));
       },
       cursor: (source, query, direction, values) => {
         const [tx, store, index] = P.of(source);
@@ -743,10 +744,10 @@
         return T.ask(this.#tx, source, (id) => {
           let list = entries;
           if (make) {
-            const next = native.idbGenerator(id, store);
+            const next = lent.idbGenerator(id, store);
             if (next > 2 ** 53) fail('ConstraintError', 'there are no more numbers');
-            native.idbGenerator(id, store, next + 1);
-            key = native.idbKey(0, next);
+            lent.idbGenerator(id, store, next + 1);
+            key = lent.idbKey(0, next);
             if (inside) {
               inject(value, path, next);
               bytes = freeze(value);
@@ -754,11 +755,11 @@
             }
           } else if (auto && position === undefined) {
             const number = valueOf(key);
-            if (typeof number === 'number' && number >= native.idbGenerator(id, store)) {
-              native.idbGenerator(id, store, Math.min(Math.floor(number), 2 ** 53) + (number >= 2 ** 53 ? 2 : 1));
+            if (typeof number === 'number' && number >= lent.idbGenerator(id, store)) {
+              lent.idbGenerator(id, store, Math.min(Math.floor(number), 2 ** 53) + (number >= 2 ** 53 ? 2 : 1));
             }
           }
-          native.idbPut(id, store, key, bytes, list, add);
+          lent.idbPut(id, store, key, bytes, list, add);
           return valueOf(key);
         });
       }
@@ -767,13 +768,13 @@
         this.#check(true);
         const [start, end] = bounds(query);
         const { id: store } = this.#own;
-        return T.ask(this.#tx, this, (id) => native.idbDelete(id, store, start, end));
+        return T.ask(this.#tx, this, (id) => lent.idbDelete(id, store, start, end));
       }
       clear() {
         this.#check(true);
         const { id: store, indexes } = this.#own;
         const ids = indexes.map((i) => i.id);
-        return T.ask(this.#tx, this, (id) => native.idbClear(id, store, ids, false));
+        return T.ask(this.#tx, this, (id) => lent.idbClear(id, store, ids, false));
       }
       get(query) { need(arguments, 1); return S.get(this, query, true, valueFrom); }
       getKey(query) { need(arguments, 1); return S.get(this, query, false, primaryFrom); }
@@ -808,11 +809,11 @@
         T.later(this.#tx, (id) => {
           let start = '';
           for (;;) {
-            const found = native.idbScan(id, store, 0, start, END, VALUES | PART, 500);
+            const found = lent.idbScan(id, store, 0, start, END, VALUES | PART, 500);
             if (found.length === 0) return;
             for (let i = 0; i < found.length; i += 3) {
               const entries = entriesOf(valueFrom(found, i), [own]);
-              if (entries.length > 0) native.idbIndex(id, store, found[i], entries);
+              if (entries.length > 0) lent.idbIndex(id, store, found[i], entries);
             }
             start = found[found.length - 3] + END;
           }
@@ -829,7 +830,7 @@
         const [own] = indexes.splice(at, 1);
         const index = this.#indexes.get(own.id);
         if (index !== undefined) P.become(index, undefined);
-        T.later(this.#tx, (id) => native.idbDropIndex(id, own.id));
+        T.later(this.#tx, (id) => lent.idbDropIndex(id, own.id));
       }
       static {
         O = {
@@ -983,7 +984,7 @@
       #move(id, count) {
         for (let left = count - 1; left > 0;) {
           const some = Math.min(left, 1000);
-          const found = native.idbScan(id, this.#store.id, this.#index, this.#start, this.#end, this.#flags, some);
+          const found = lent.idbScan(id, this.#store.id, this.#index, this.#start, this.#end, this.#flags, some);
           if (found.length < some * 3) return this.#stop();
           const [key, primary] = found.slice(-3);
           const at = this.#flags & UNIQUE || this.#index === 0 ? key : key + primary;
@@ -991,7 +992,7 @@
           else this.#start = at + END;
           left -= some;
         }
-        const found = native.idbScan(id, this.#store.id, this.#index, this.#start, this.#end, this.#flags | (this.#values ? VALUES : 0), 1);
+        const found = lent.idbScan(id, this.#store.id, this.#index, this.#start, this.#end, this.#flags | (this.#values ? VALUES : 0), 1);
         if (found.length === 0) return this.#stop();
         [this.#at, this.#primary] = found;
         this.#key = valueOf(this.#at);
@@ -1015,7 +1016,7 @@
         const [tx] = this.#check(true);
         if (!this.#values) fail('InvalidStateError', 'the cursor has no values');
         const [store, key] = [this.#store.id, this.#primary];
-        return T.ask(tx, this, (id) => native.idbDelete(id, store, key, key + END));
+        return T.ask(tx, this, (id) => lent.idbDelete(id, store, key, key + END));
       }
       static {
         C = { go(cursor, count) { cursor.#go(count); } };
@@ -1038,7 +1039,7 @@
       const r = new IDBOpenDBRequest(only, null, null, name, wanted);
       let id;
       try {
-        id = native.idbOpen(version, name);
+        id = lent.idbOpen(version, name);
       } catch (e) {
         if (e.name === 'SecurityError') throw e;
         queueJob(() => failed(r, e));
@@ -1063,9 +1064,9 @@
         return start(`${name}`, -1, null);
       }
       async databases() {
-        const list = native.idbNames(0);
+        const list = lent.idbNames(0);
         const out = [];
-        for (let i = 0; i < list.length; i += 2) out.push({ name: list[i], version: list[i + 1] });
+        for (let i = 0; i < list.length; i += 2) if (list[i] !== internals.cacheName) out.push({ name: list[i], version: list[i + 1] });
         return out;
       }
       cmp(a, b) {

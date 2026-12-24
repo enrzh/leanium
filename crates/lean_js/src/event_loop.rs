@@ -284,6 +284,12 @@ impl Queues {
         self.next_frame
     }
 
+    /// Asks for a call at the start of the next frame.
+    pub fn first_in_frame(&mut self, call: Call) {
+        self.next_frame = self.next_frame % (i32::MAX as u32) + 1;
+        self.frames.insert(0, (self.next_frame, call));
+    }
+
     pub fn cancel_frame(&mut self, id: u32) {
         self.frames.retain(|f| f.0 != id);
         self.running_frames.retain(|f| f.0 != id);
@@ -336,7 +342,7 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     let now = now(scope);
     {
         let state = &mut *shared.state.borrow_mut();
-        state.created = 0;
+        state.new_task();
         state.memo.rest();
     }
     if shared.modules.borrow().dynamic_ready {

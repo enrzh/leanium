@@ -136,6 +136,22 @@ pub(crate) fn allows(shared: &Shared, kind: ContentKind, text: &str) -> bool {
         )
 }
 
+fn code_key<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Private> {
+    v8::Private::for_api(scope, Some(crate::strings::js_name(scope, "lean_js:code")))
+}
+
+/// `codeLike(object, text)`: `eval` of the object compiles the text.
+pub(crate) fn code_like(
+    scope: crate::bindings::Scope,
+    args: crate::bindings::Args,
+    _rv: crate::bindings::Ret,
+) {
+    if let Ok(object) = v8::Local::<v8::Object>::try_from(args.get(0)) {
+        let key = code_key(scope);
+        object.set_private(scope, key, args.get(1));
+    }
+}
+
 /// V8 wants to compile a string for `eval` or `Function`. Only called for
 /// contexts that [`start`] has restricted.
 pub(crate) fn may_generate<'s>(
@@ -143,7 +159,18 @@ pub(crate) fn may_generate<'s>(
     source: v8::Local<'s, v8::Value>,
     _is_code_like: bool,
 ) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
-    // `eval` of something else than a string returns it.
+    // `eval` of something else than a string returns it, unless it is a
+    // `TrustedScript`: that has its text where script cannot get at it.
+    let mut modified_source = None;
+    let mut source = source;
+    if let Ok(object) = v8::Local::<v8::Object>::try_from(source) {
+        let key = code_key(scope);
+        let text = object.get_private(scope, key);
+        modified_source = text.and_then(|t| v8::Local::<v8::String>::try_from(t).ok());
+        if let Some(text) = modified_source {
+            source = text.into();
+        }
+    }
     let codegen_allowed = v8::Local::<v8::String>::try_from(source).map_or(true, |s| {
         crate::frames::at_home(scope, |scope| {
             if !ffi::shared(scope).place.allows_scripts()
@@ -158,7 +185,7 @@ pub(crate) fn may_generate<'s>(
     });
     v8::ModifyCodeGenerationFromStringsResult {
         codegen_allowed,
-        modified_source: None,
+        modified_source,
     }
 }
 

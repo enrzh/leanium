@@ -4,7 +4,7 @@
 
 use lean_dom::NodeId;
 
-use crate::bindings::{add_native, node_arg, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, Args, Ret, Scope, Natives};
 use crate::ffi;
 use crate::strings::{js_str, to_text};
 
@@ -42,7 +42,7 @@ pub enum InputFile {
     },
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "chosenFiles", chosen_files);
     add_native(s, natives, "readFile", read_file);
     add_native(s, natives, "filesSet", files_set);
@@ -83,7 +83,7 @@ const PIECE: usize = 1 << 20;
 /// worked.
 fn read_file(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
-    let mut number = |i| args.get(i).number_value(scope).unwrap_or(0.0) as u64;
+    let number = |i| args.get(i).number_value(scope).unwrap_or(0.0) as u64;
     let (id, start) = (number(0), number(1));
     let Ok(array) = v8::Local::<v8::Uint8Array>::try_from(args.get(2)) else {
         return;

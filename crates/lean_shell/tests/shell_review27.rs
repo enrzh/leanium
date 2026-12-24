@@ -660,7 +660,6 @@ fn a_filled_frame_can_do_what_others_can() {
 
 /// An empty document is complete, and stays that when it is filled.
 #[test]
-#[ignore = "review27: readyState of a frame filled without write stays loading"]
 fn a_filled_frame_is_complete() {
     let w = filled("", "<iframe id=f></iframe>");
     at(&w.client, |p| {

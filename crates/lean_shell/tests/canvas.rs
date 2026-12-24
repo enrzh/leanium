@@ -359,7 +359,8 @@ fn script_measures_what_is_shown() {
     };
     for (script, want) in [
         ("look(); onload = () => { look(); say() }", "true,true,0,5,false,true,30,5"),
-        ("document.fonts.ready.then(() => { look(); say() })", "false,true,0,5"),
+        // Whether the picture is there by then is open.
+        ("document.fonts.ready.then(() => { look(); out[2] = '?'; say() })", "false,true,?,5"),
         // Also what comes later.
         (
             "onload = () => { look(); i.src = 'd.png'; look(); const n = new Image; n.id = 'n'; n.src = 'a.png'; document.body.append(n);

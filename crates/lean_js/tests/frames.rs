@@ -1101,3 +1101,68 @@ fn the_caller_is_found_when_frames_go() {
     run(&mut js, "bound()");
     assert_eq!(took(&top), "https://example.com:8080/led Push by https://example.com:8080/a");
 }
+
+/// A document that no parser fills is complete from the start, also when
+/// script fills it. `document.open` and a parser of the host change that.
+#[test]
+fn an_empty_frame_is_complete() {
+    let (mut js, id, _) = framed("about:blank", "");
+    js.eval("var d = frames[0].document, seen = []; d.onreadystatechange = () => seen.push(d.readyState)", "a").unwrap();
+    check(&mut js, &[("d.readyState", "complete"), ("d.body.innerHTML = '<p>x'; d.readyState", "complete")]);
+    js.in_frame(id, |js| js.fire_load());
+    check(&mut js, &[("seen.length", "0"), ("d.open(); d.readyState", "loading"), ("d.write('<p>y'); d.close(); 0", "0")]);
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    check(&mut js, &[("d.readyState + d.body.textContent", "completey")]);
+    let (mut js, id, _) = framed("about:blank", "");
+    js.in_frame(id, |js| js.begin_parsing());
+    check(&mut js, &[("frames[0].document.readyState", "loading")]);
+    js.in_frame(id, |js| {
+        js.end_parsing();
+        js.fire_load();
+    });
+    check(&mut js, &[("frames[0].document.readyState", "complete")]);
+}
+
+/// Blobs, files and buffers of another window of this origin are what they are.
+#[test]
+fn files_of_other_windows() {
+    let (mut js, _, _) = framed(HOME, "<input type=file id=u>");
+    js.eval("var w = frames[0], t = async (p) => { out = await new Blob(p).text() }, out", "a").unwrap();
+    let parts = [
+        "new w.File(['ab'], 'n')",
+        "new w.Blob(['ab'])",
+        "new w.Uint8Array([97, 98]).buffer",
+        "new w.Uint8Array([97, 98])",
+        "new w.DataView(new w.Uint8Array([97, 98]).buffer)",
+    ];
+    for part in parts {
+        js.eval(&format!("t([{part}, 'c'])"), "a").unwrap();
+        check(&mut js, &[("out", "abc")]);
+        js.eval(&format!("t([{part}])"), "a").unwrap();
+        check(&mut js, &[("out", "ab")]);
+    }
+    check(&mut js, &[
+        ("var f = new w.File(['ab'], 'n', { type: 'a/b' }), dt = new DataTransfer(); dt.items.add(f); dt.files.length + dt.files[0].name", "1n"),
+        ("dt.files[0] === f", "true"),
+        ("var u = document.createElement('input'); u.type = 'file'; var wt = new w.DataTransfer(); wt.items.add(f); u.files = wt.files; u.files[0].name", "n"),
+        ("w.u.files = dt.files; w.u.files.length", "1"),
+        ("var fd = new FormData(); fd.append('a', f); fd.get('a') === f", "true"),
+        ("(() => { try { u.files = [f] } catch (e) { return e.name } })()", "TypeError"),
+        ("(() => { try { u.files = Object.assign(Object.create(FileList.prototype), { length: 1, 0: { name: 'x' } }) } catch (e) { return e.name } })()", "TypeError"),
+        ("new File([{ name: 'x' }], 'y').size", "15"),
+    ]);
+}
+
+#[test]
+fn nodes_of_two_documents_are_equal() {
+    let html = "<p id=p class=a title=b>x<b data-q=1>y</b><!--c--></p>";
+    let (mut js, _, _) = framed(HOME, html);
+    js.eval(&format!("var d = document.createElement('div'); d.innerHTML = '{html}'; var w = frames[0], q = w.document.querySelector('p'), o = d.firstChild"), "a").unwrap();
+    check(&mut js, &[
+        ("o.isEqualNode(q) + ',' + q.isEqualNode(o)", "true,true"),
+        ("q.lastChild.data = 'd'; o.isEqualNode(q)", "false"),
+        ("q.lastChild.data = 'c'; q.firstChild.nextSibling.dataset.q = 2; o.isEqualNode(q)", "false"),
+        ("o.isEqualNode({}) + ',' + o.isEqualNode(null)", "false,false"),
+        ("document.implementation.createDocumentType('a', 'b', 'c').isEqualNode(w.document.implementation.createDocumentType('a', 'b', 'c'))", "true"),
+    ]);
+}

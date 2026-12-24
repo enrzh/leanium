@@ -93,6 +93,24 @@ where
     }
 }
 
+/// A method that throws if it gets fewer arguments than `N`.
+fn needing<const N: i32>(callback: impl Native) -> impl Native {
+    move |scope: &mut v8::PinScope,
+          args: v8::FunctionCallbackArguments,
+          rv: v8::ReturnValue<v8::Value>| {
+        if args.length() < N {
+            return lacks_arguments(scope, N, args.length());
+        }
+        callback(scope, args, rv);
+    }
+}
+
+#[cold]
+fn lacks_arguments(scope: &mut v8::PinScope, needed: i32, present: i32) {
+    let message = format!("at least {needed} arguments required, but only {present} present");
+    throw_type_error(scope, &message);
+}
+
 /// Like [`guarded`], for functions that make no wrapper.
 fn in_its_document<F>(
     callback: F,
@@ -129,6 +147,19 @@ struct Quicker<'a, 's, Q>(&'a Interface<'s>, Q);
 
 impl<'s, Q: Fn(Quick) -> Option<()> + Copy> Quicker<'_, 's, Q> {
     fn function(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        slow: impl Native,
+        length: i32,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
+        match length {
+            0 => self.raw(scope, slow, length),
+            1 => self.raw(scope, needing::<1>(slow), length),
+            _ => self.raw(scope, needing::<2>(slow), length),
+        }
+    }
+
+    fn raw(
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
         slow: impl Native,
@@ -264,9 +295,11 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let callback = guarded(callback);
-        snapshot::record_function(callback);
-        self.build(scope, v8::FunctionTemplate::builder(callback), length)
+        match length {
+            0 => self.made(scope, guarded(callback), length),
+            1 => self.made(scope, guarded(needing::<1>(callback)), length),
+            _ => self.made(scope, guarded(needing::<2>(callback)), length),
+        }
     }
 
     fn unguarded(
@@ -275,7 +308,19 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let callback = in_its_document(callback);
+        match length {
+            0 => self.made(scope, in_its_document(callback), length),
+            1 => self.made(scope, in_its_document(needing::<1>(callback)), length),
+            _ => self.made(scope, in_its_document(needing::<2>(callback)), length),
+        }
+    }
+
+    fn made(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        callback: impl Native,
+        length: i32,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
         snapshot::record_function(callback);
         self.build(scope, v8::FunctionTemplate::builder(callback), length)
     }
@@ -500,11 +545,28 @@ impl Templates {
         // What the document is an instance of; it adds nothing.
         let html_document = Interface::new(s, "HTMLDocument", Some(&document), 1);
         let instance = html_document.template.instance_template(s);
+        // Only asked for what neither the document nor its prototypes have.
+        let handler = v8::NamedPropertyHandlerConfiguration::new()
+            .getter(crate::events::document_named)
+            .query(crate::events::document_named_query)
+            .flags(
+                v8::PropertyHandlerFlags::NON_MASKING
+                    | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
+            );
+        instance.set_named_property_handler(handler);
         window_property(s, instance, "defaultView");
 
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
         html_collection.method(s, "namedItem", 1, named_item);
+        snapshot::record_named_reading(
+            crate::events::document_named,
+            crate::events::document_named_query,
+        );
+        snapshot::record_named_reading(
+            crate::events::form_control,
+            crate::events::form_control_query,
+        );
         snapshot::record_named(
             named_getter,
             named_setter,
@@ -532,20 +594,7 @@ impl Templates {
         // Every object from a template has a field, see `ffi::is_wrapper`.
         natives.set_internal_field_count(1);
         let global = v8::ObjectTemplate::new(s);
-        natives_into(s, natives);
-        web::natives_into(s, natives);
-        shadow::natives_into(s, natives);
-        crate::sockets::natives_into(s, natives);
-        crate::streams::natives_into(s, natives);
-        crate::crypto::natives_into(s, natives);
-        crate::layout::natives_into(s, natives);
-        crate::canvas::natives_into(s, natives);
-        crate::frames::natives_into(s, natives);
-        crate::files::natives_into(s, natives);
-        crate::writing::natives_into(s, natives);
-        crate::idb::natives_into(s, natives);
-        crate::events::natives_into(s, natives);
-        crate::media::natives_into(s, natives);
+        all_natives(s, Natives { template: natives, group: 0 });
         window_functions(s, global);
 
         let interfaces = [
@@ -702,6 +751,17 @@ impl Templates {
         if name == "HTMLIFrameElement" {
             window_property(scope, instance, "contentWindow");
         }
+        if name == "HTMLFormElement" {
+            // Only asked for what neither the form nor its prototypes have.
+            let handler = v8::NamedPropertyHandlerConfiguration::new()
+                .getter(crate::events::form_control)
+                .query(crate::events::form_control_query)
+                .flags(
+                    v8::PropertyHandlerFlags::NON_MASKING
+                        | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
+                );
+            instance.set_named_property_handler(handler);
+        }
         (
             v8::Global::new(scope, template),
             v8::Global::new(scope, instance),
@@ -736,29 +796,124 @@ fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s>
     i
 }
 
-/// Adds a function to the object only the prelude sees.
+/// An object with functions for the prelude that is being made, and which of
+/// the groups of `RARE` it is for; all others are group 0.
+#[derive(Clone, Copy)]
+pub(crate) struct Natives<'s> {
+    pub template: v8::Local<'s, v8::ObjectTemplate>,
+    group: u32,
+}
+
+/// The group of parts that have all their functions.
+const ALL: u32 = u32::MAX;
+
+/// Functions that most pages do not need. Each costs 170 bytes in every
+/// document, so they are made in groups, when the prelude asks for one with
+/// `rare(group)`.
+const RARE: &[(u32, &str)] = &[
+    (
+        5,
+        "doctype doctypePart byNamespace nodeOf serializeXml instructionTarget attributeUri \
+         setAttributeNS parseDocument openDocument closeDocument write writeKind runUrl \
+         codeLike normalize equal moveBefore splitText elementSet walk iterate iterator \
+         iteratorAt getHTML shadowHosts rootInfo assignSlot assigned attachShadow composedPath",
+    ),
+    (
+        6,
+        "closePort startPort ports posted post broadcast join leave worker terminate import \
+         isModule send close shareBlob chosenFiles filesSet readFile writeClipboard",
+    ),
+    (
+        7,
+        "rangeGet rangeInsert rangeNew rangeOrder rangePoint rangeRects rangeSet rangeTake \
+         select selection selectionHas",
+    ),
+    (
+        8,
+        "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
+         watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
+         random adoptSheets openWindow maySteer mayOpen historyGo historyPush \
+         historyLength",
+    ),
+];
+
+fn group_of(name: &str) -> u32 {
+    let has = |(_, names): &&(u32, &str)| names.split(' ').any(|n| n == name);
+    RARE.iter().find(has).map_or(0, |r| r.0)
+}
+
+/// Adds a function to the object only the prelude sees. It is no constructor,
+/// which would take an object for its prototype.
 pub(crate) fn add_native(
     s: &v8::PinScope<'_, '_, ()>,
-    natives: v8::Local<v8::ObjectTemplate>,
+    natives: Natives,
     name: &str,
     callback: impl Native,
 ) {
+    if natives.group != ALL && natives.group != group_of(name) {
+        return;
+    }
     let callback = guarded(callback);
     snapshot::record_function(callback);
-    let f = v8::FunctionTemplate::new(s, callback);
-    natives.set(js_name(s, name).into(), f.into());
+    let f = v8::FunctionTemplate::builder(callback)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(s);
+    natives.template.set(js_name(s, name).into(), f.into());
+}
+
+/// `native.part(number)`: an object with functions that few pages use, so that
+/// the others do without them.
+fn native_part(scope: Scope, args: Args, mut rv: Ret) {
+    let template = v8::ObjectTemplate::new(scope);
+    template.set_internal_field_count(1);
+    let natives = Natives {
+        template,
+        group: ALL,
+    };
+    match args.get(0).uint32_value(scope) {
+        Some(group @ 5..) => all_natives(scope, Natives { template, group }),
+        Some(0) => crate::idb::natives_into(scope, natives),
+        Some(1) => crate::canvas::natives_into(scope, natives),
+        Some(2) => crate::sockets::natives_into(scope, natives),
+        Some(4) => crate::animations::natives_into(scope, natives),
+        _ => crate::crypto::natives_into(scope, natives),
+    }
+    if let Some(part) = template.new_instance(scope) {
+        rv.set(part.into());
+    }
+}
+
+fn all_natives(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
+    natives_into(s, natives);
+    web::natives_into(s, natives);
+    shadow::natives_into(s, natives);
+    crate::streams::natives_into(s, natives);
+    crate::layout::natives_into(s, natives);
+    crate::frames::natives_into(s, natives);
+    crate::files::natives_into(s, natives);
+    crate::writing::natives_into(s, natives);
+    crate::events::natives_into(s, natives);
+    crate::media::natives_into(s, natives);
 }
 
 /// Functions only the prelude sees.
-fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     use add_native as add;
     add(s, natives, "eventPath", event_path);
-    let class_token = ffi::quick(quick::class_token, guarded(class_token));
-    snapshot::record_raw(class_token);
-    natives.set(
-        js_name(s, "classToken").into(),
-        v8::FunctionTemplate::new_raw(s, class_token).into(),
-    );
+    add(s, natives, "part", native_part);
+    add(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
+    add(s, natives, "cssValue", crate::animations::css_value);
+    if natives.group == 0 {
+        let class_token = ffi::quick(quick::class_token, guarded(class_token));
+        snapshot::record_raw(class_token);
+        natives.template.set(
+            js_name(s, "classToken").into(),
+            v8::FunctionTemplate::builder_raw(class_token)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(s)
+                .into(),
+        );
+    }
     crate::ranges::natives_into(s, natives);
     add(s, natives, "nodeOf", create_xml_node);
     add(s, natives, "byNamespace", by_namespace);
@@ -786,6 +941,8 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "handler", compile_handler);
     add(s, natives, "runUrl", run_javascript_url);
     add(s, natives, "nonce", element_nonce);
+    add(s, natives, "encoding", encoding);
+    add(s, natives, "codeLike", policy::code_like);
     add(s, natives, "setStyle", set_style);
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
@@ -1161,7 +1318,7 @@ fn nullable_text<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
 ) -> Option<String> {
-    if value.is_null() {
+    if value.is_null_or_undefined() {
         Some(String::new())
     } else {
         to_text(scope, value)
@@ -1218,9 +1375,14 @@ fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let reused = state.reusable_text(node);
+        // Observers hear of the same text as well, and it moves ranges in it.
+        let heard = match reused == Some(node) {
+            true => state.observers.active() || !state.ranges.is_empty(),
+            false => state.observers.hears_children(&state.doc, node),
+        };
         let result = with_str(scope, text, |text| {
             // A lone surrogate reads as U+FFFD, but is not the same.
-            let same = reused.is_some_and(|n| state.doc.text(n) == Some(text))
+            let same = !heard && reused.is_some_and(|n| state.doc.text(n) == Some(text))
                 && !text.contains('\u{FFFD}');
             state.strings.same_text = same;
             (!same).then(|| state.set_text_content(node, text))
@@ -1358,6 +1520,9 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     let copy = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let copy = state.clone_node(node, deep);
+        if let (Ok(copy), Some((document, _))) = (&copy, state.inert_document(node)) {
+            state.made.insert(*copy, document);
+        }
         if let Ok(copy) = copy {
             return_node(scope, &mut rv, state, Some(copy));
         }
@@ -1446,8 +1611,19 @@ fn document_url(scope: Scope, _args: Args, mut rv: Ret) {
 /// Whether a string can be an element name: a letter, then anything that
 /// would not end the name in markup.
 fn valid_name(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':' || !c.is_ascii())
-        && !name.contains(['\0', '\t', '\n', '\x0c', '\r', ' ', '/', '>'])
+    let simple = |c: char| c.is_ascii_alphanumeric() || "-.:_".contains(c) || !c.is_ascii();
+    match name.chars().next() {
+        // What the parser takes.
+        Some(first) if first.is_ascii_alphabetic() => valid_prefix(name),
+        Some(':' | '_') => name.chars().all(simple),
+        Some(first) => !first.is_ascii() && name.chars().all(simple),
+        None => false,
+    }
+}
+
+/// The same for what comes before the colon.
+fn valid_prefix(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['\0', '\t', '\n', '\x0c', '\r', ' ', '/', '>'])
 }
 
 fn create_element(scope: Scope, args: Args, mut rv: Ret) {
@@ -1491,7 +1667,7 @@ fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
     };
     let failed = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let node = check_qualified(&ns, &name).map(|()| {
+        let node = check_qualified(&ns, &name, false).map(|()| {
             if name.contains(':') {
                 return state.doc.create_element_qualified(&ns, &name);
             }
@@ -1527,12 +1703,18 @@ fn qualified_name(doc: &lean_dom::Document, node: NodeId) -> String {
 
 /// Checks a qualified name with its namespace, as `createElementNS` and
 /// `setAttributeNS` have to. Returns the exception and its message.
-fn check_qualified(ns: &str, name: &str) -> Result<(), (&'static str, &'static str)> {
-    let mut parts = name.split(':');
-    let valid = match (parts.next(), parts.next(), parts.next()) {
-        (Some(local), None, _) => valid_name(local),
-        (Some(prefix), Some(local), None) => valid_name(prefix) && valid_name(local),
-        _ => false,
+fn check_qualified(
+    ns: &str,
+    name: &str,
+    attribute: bool,
+) -> Result<(), (&'static str, &'static str)> {
+    let valid_local = |name: &str| match attribute {
+        true => valid_prefix(name) && !name.contains('='),
+        false => valid_name(name),
+    };
+    let valid = match name.split_once(':') {
+        Some((prefix, local)) => valid_prefix(prefix) && valid_local(local),
+        None => valid_local(name),
     };
     if !valid {
         return Err((
@@ -1705,7 +1887,7 @@ fn set_attribute_ns(scope: Scope, args: Args, _rv: Ret) {
     };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        check_qualified(&ns, &name).map(|()| {
+        check_qualified(&ns, &name, true).map(|()| {
             // One that is there keeps its prefix.
             let local = name.rsplit(':').next().unwrap_or(&name);
             let found = find_qualified(&state.doc, node, &ns, local);
@@ -2404,7 +2586,7 @@ fn get_elements_by_tag_name(scope: Scope, args: Args, rv: Ret) {
 /// `byNamespace(root, namespace, name)`: `getElementsByTagNameNS`.
 fn by_namespace(scope: Scope, args: Args, rv: Ret) {
     let Some(root) = node_arg(scope, args.get(0)) else {
-        return;
+        return throw_type_error(scope, "Illegal invocation");
     };
     let (Some(namespace), Some(name)) = (to_text(scope, args.get(1)), to_text(scope, args.get(2)))
     else {
@@ -2420,8 +2602,10 @@ fn by_namespace(scope: Scope, args: Args, rv: Ret) {
 
 /// `byName(root, name)`: `getElementsByName`.
 fn by_name(scope: Scope, args: Args, rv: Ret) {
-    let (Some(root), Some(name)) = (node_arg(scope, args.get(0)), to_text(scope, args.get(1)))
-    else {
+    let Some(root) = node_arg(scope, args.get(0)) else {
+        return throw_type_error(scope, "Illegal invocation");
+    };
+    let Some(name) = to_text(scope, args.get(1)) else {
         return;
     };
     let arg = {
@@ -3072,6 +3256,12 @@ fn run_javascript_url(scope: Scope, args: Args, _rv: Ret) {
 
 /// `nonce(element, value)`: the `nonce` property, which stays readable when
 /// the attribute is hidden. Sets it if there is a value.
+/// `encoding(0)`: `characterSet` of the document.
+fn encoding(scope: Scope, _args: Args, mut rv: Ret) {
+    let name = ffi::shared(scope).state.borrow().encoding;
+    rv.set(js_str(scope, name).into());
+}
+
 fn element_nonce(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
