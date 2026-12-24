@@ -3429,6 +3429,30 @@
       return (supported(property) ?? supported(`(${property})`)) === true;
     },
   };
+  for (const [name, words] of [['Element', 'slot before after replaceWith remove prepend append replaceChildren'],
+    ['Document', 'fullscreen prepend append replaceChildren'], ['DocumentFragment', 'prepend append replaceChildren'],
+    ['CharacterData', 'before after replaceWith remove'], ['DocumentType', 'before after replaceWith remove']]) {
+    const value = { __proto__: null };
+    for (const word of words.split(' ')) value[word] = true;
+    defineProperty(window[name].prototype, Symbol.unscopables, { value, configurable: true });
+  }
+  const registered = new Set();
+  define(CSS, {
+    registerProperty(definition) {
+      need(arguments, 1);
+      let { inherits, initialValue, name, syntax = '*' } = Object(definition);
+      if (name === undefined || inherits === undefined) throw new TypeError(`'${name === undefined ? 'name' : 'inherits'}' is required`);
+      name = `${name}`;
+      syntax = `${syntax}`;
+      if (initialValue !== undefined) initialValue = `${initialValue}`;
+      if (!begins(name, '--') || name.length < 3) throw new DOMException(`'${name}' is not the name of a custom property`, 'SyntaxError');
+      if (registered.has(name)) throw new DOMException(`'${name}' is registered already`, 'InvalidModificationError');
+      if (!rare(8).registerProperty(name, syntax, !!inherits, initialValue)) {
+        throw new DOMException('the syntax or the initial value is invalid', 'SyntaxError');
+      }
+      registered.add(name);
+    },
+  });
   const legacyEvents = {
     __proto__: null, svgevents: 'Event',
   };

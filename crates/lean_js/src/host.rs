@@ -952,6 +952,16 @@ pub trait JsHost {
         CssValue::Unchecked
     }
 
+    /// `CSS.registerProperty` for the document: from now on the custom property
+    /// `name` has a syntax, is inherited or not, and has an initial value.
+    /// Returns whether both the syntax and the value are valid; script gets a
+    /// `SyntaxError` if not. A name comes only once. By default it has no
+    /// effect.
+    fn register_property(&mut self, name: &str, syntax: &str, inherits: bool, initial: Option<&str>) -> bool {
+        let _ = (name, syntax, inherits, initial);
+        true
+    }
+
     /// Whether the host moves what [`animate`](JsHost::animate) tells it to,
     /// and calls
     /// [`JsRuntime::deliver_animations`](crate::JsRuntime::deliver_animations)

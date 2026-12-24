@@ -153,7 +153,7 @@
     #target = null; #current = null; #phase = 0; #path = null;
     #prevented = false; #stop = false; #stopNow = false; #passive = false;
     #trusted = false; #time = native.now();
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       this.#type = `${type}`;
       this.#bubbles = !!init?.bubbles;
@@ -641,7 +641,7 @@
   };
 
   define(EventTarget.prototype, {
-    addEventListener(type, callback, options) {
+    addEventListener(type, callback, options = undefined) {
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
@@ -665,7 +665,7 @@
         signal.addEventListener('abort', () => l.removed || unlisten(target, type, l), { once: true });
       }
     },
-    removeEventListener(type, callback, options) {
+    removeEventListener(type, callback, options = undefined) {
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;

@@ -848,7 +848,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource isHandler adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource isHandler adoptSheets isOf nameIs registerProperty openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -919,6 +919,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "part", native_part);
     add(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
     add(s, natives, "cssValue", crate::animations::css_value);
+    add(s, natives, "registerProperty", crate::animations::register_property);
     if natives.group == 0 {
         let class_token = ffi::quick(quick::class_token, guarded(class_token));
         snapshot::record_raw(class_token);
@@ -1963,6 +1964,9 @@ fn attribute_ns(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let what = args.get(3).uint32_value(scope).unwrap_or(0);
+    if !v8::Local::<v8::Object>::try_from(args.get(0)).is_ok_and(ffi::is_wrapper) {
+        return throw_type_error(scope, "Illegal invocation");
+    }
     let Some(node) = still(scope, args.get(0)) else { return };
     {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -1995,6 +1999,9 @@ fn set_attribute_ns<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     };
     let Some(value) = to_js_string(scope, value) else { return };
     let name = name.to_rust_string_lossy(scope);
+    if !v8::Local::<v8::Object>::try_from(args.get(0)).is_ok_and(ffi::is_wrapper) {
+        return throw_type_error(scope, "Illegal invocation");
+    }
     let Some(node) = still(scope, args.get(0)) else { return };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();

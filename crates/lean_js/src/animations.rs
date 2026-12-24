@@ -698,6 +698,17 @@ fn persist(scope: Scope, args: Args, _rv: Ret) {
     host.persist_animation(&state.view(), id);
 }
 
+/// `registerProperty(name, syntax, inherits, initial)`: whether it is valid.
+pub(crate) fn register_property(scope: Scope, args: Args, mut rv: Ret) {
+    let (Some(name), Some(syntax)) = (to_text(scope, args.get(0)), to_text(scope, args.get(1))) else {
+        return;
+    };
+    let initial = args.get(3).is_string().then(|| args.get(3).to_rust_string_lossy(scope));
+    let host = &ffi::shared(scope).host;
+    let valid = host.borrow_mut().register_property(&name, &syntax, args.get(2).is_true(), initial.as_deref());
+    rv.set_bool(valid);
+}
+
 /// `cssValue(property, value)`: the value as CSSOM shows it, or `undefined` if
 /// the property does not take it.
 pub(crate) fn css_value(scope: Scope, args: Args, mut rv: Ret) {
