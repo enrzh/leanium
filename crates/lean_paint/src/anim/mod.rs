@@ -359,4 +359,4 @@ fn blend(to: &mut [u8], from: &[[u8; 4]]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

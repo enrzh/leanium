@@ -8,14 +8,14 @@ const H: u32 = 12;
 /// pixels as indices into [`COLORS`] (7 is clear where the format has a clear
 /// colour).
 #[derive(Clone)]
-struct Spec {
+pub struct Spec {
     x: u32,
     y: u32,
     w: u32,
     h: u32,
     dispose: Dispose,
     /// Drawn over what is below, not instead of it.
-    over: bool,
+    pub over: bool,
     delay_ms: u32,
     cells: Vec<u8>,
 }
@@ -41,7 +41,7 @@ impl Lcg {
     }
 }
 
-fn specs(seed: u64, count: usize, first_whole: bool, clear: bool) -> Vec<Spec> {
+pub fn specs(seed: u64, count: usize, first_whole: bool, clear: bool) -> Vec<Spec> {
     let mut r = Lcg(seed);
     (0..count)
         .map(|i| {
@@ -89,7 +89,7 @@ fn expected(specs: &[Spec], clear: bool) -> Vec<Vec<u8>> {
     shown
 }
 
-fn gif_file(specs: &[Spec], plays: Option<u16>, clear: bool) -> Vec<u8> {
+pub fn gif_file(specs: &[Spec], plays: Option<u16>, clear: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let palette: Vec<u8> = COLORS.iter().flatten().copied().collect();
     {
@@ -119,7 +119,7 @@ fn gif_file(specs: &[Spec], plays: Option<u16>, clear: bool) -> Vec<u8> {
     out
 }
 
-fn apng_file(specs: &[Spec], plays: u32) -> Vec<u8> {
+pub fn apng_file(specs: &[Spec], plays: u32) -> Vec<u8> {
     let mut out = Vec::new();
     {
         let mut e = ::png::Encoder::new(&mut out, W, H);
@@ -156,7 +156,7 @@ fn riff_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
     }
 }
 
-fn webp_file(specs: &[Spec], plays: u16) -> Vec<u8> {
+pub fn webp_file(specs: &[Spec], plays: u16) -> Vec<u8> {
     let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
     let mut head = vec![0x12, 0, 0, 0];
     head.extend_from_slice(&(W - 1).to_le_bytes()[..3]);
