@@ -369,7 +369,14 @@ impl PageSession<'_> {
             return None;
         }
         let v = self.view.borrow();
-        if v.is_paused() || !v.has_moves() {
+        if v.is_paused() {
+            return None;
+        }
+        if !v.moves.events.is_empty() {
+            // Script has looked just when something ended, and has to hear of it.
+            return Some(v.moves.at);
+        }
+        if !v.has_moves() {
             return None;
         }
         self.engine.doc(|doc| v.moves_at(doc))

@@ -532,6 +532,24 @@ fn many_elements_animated_by_script() {
     });
 }
 
+/// What ends while a script looks at it is told with the next frame, and not
+/// when something else moves some day.
+#[test]
+fn an_end_that_script_has_seen_is_told() {
+    let html = format!(
+        "{LOG}<style>i{{display:block;height:20px;transition:opacity 60ms linear}} .on{{opacity:0}}</style><i id=a></i><script>
+        a.addEventListener('transitionend', () => note('end'));getComputedStyle(a).opacity;a.className='on'</script>"
+    );
+    with(&html, |p| {
+        // Without a frame between the look and the end of the test's own wait.
+        let seen = p.eval("(()=>{{const t=performance.now();while(performance.now()<t+120);}})();document.getAnimations().length+getComputedStyle(a).opacity");
+        assert_eq!(seen, "00");
+        p.run(80);
+        assert_eq!(p.eval("log.join()"), "end");
+        p.rests();
+    });
+}
+
 /// What the window has a picture of is moved without a layout and without
 /// painting the page, and comes back to it in the end.
 #[test]
