@@ -3368,3 +3368,17 @@ fn attributes_in_namespaces() {
     let left = |n| map.get(n).unwrap().layout.left.clone();
     assert_eq!((left(q), left(other)), (px(1.0), LengthOrAuto::Auto));
 }
+
+#[test]
+fn styles_of_borders_and_of_outlines() {
+    let get = |css: &str, property: &str| property_value(&inline(css), property).unwrap();
+    assert_eq!(get("border: hidden", "border-top-style"), "hidden");
+    assert_eq!(
+        get("border-left: 3px hidden red", "border-left-style"),
+        "hidden"
+    );
+    assert_eq!(get("column-rule: hidden", "column-rule-style"), "hidden");
+    assert_eq!(get("border: auto", "border-top-style"), "none");
+    assert_eq!(get("outline: hidden", "outline-style"), "none");
+    assert_ne!(get("outline: auto 1px", "outline-style"), "none");
+}

@@ -235,6 +235,11 @@ fn unit(v: [f32; 3]) -> Option<[f64; 3]> {
     (n > 0.0 && n.is_finite()).then(|| v.map(|c| c / n))
 }
 
+/// The axis with a length of 1, as it is in what lies between two rotations.
+fn even(v: [f32; 3]) -> [f32; 3] {
+    unit(v).map_or(v, |u| u.map(|c| c as f32))
+}
+
 fn quaternion(axis: [f32; 3], degrees: f32) -> [f64; 4] {
     let Some([x, y, z]) = unit(axis) else {
         return [0.0, 0.0, 0.0, 1.0];
@@ -487,10 +492,10 @@ fn pair(by: Blend, a: &SpaceOp, b: &SpaceOp) -> Option<SpaceOp> {
                 _ => None,
             };
             match axis {
-                Some(axis) => Rotate(axis, by.num(a, b)),
+                Some(axis) => Rotate(even(axis), by.num(a, b)),
                 // Whole turns do not matter to another axis.
-                None if a % 360.0 == 0.0 => Rotate(w, by.num(0.0, b)),
-                None if b % 360.0 == 0.0 => Rotate(v, by.num(a, 0.0)),
+                None if a % 360.0 == 0.0 => Rotate(even(w), by.num(0.0, b)),
+                None if b % 360.0 == 0.0 => Rotate(even(v), by.num(a, 0.0)),
                 None => {
                     let (a, b) = (quaternion(v, a), quaternion(w, b));
                     let [x, y, z, w] = blend_turns(by, a, b);
