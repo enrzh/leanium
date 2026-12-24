@@ -3324,15 +3324,21 @@ fn references_that_are_not_well_formed() {
         "var(--b,!)",
         "var(--b,;)",
         "var(--b,!important)",
-        "var(b)",
         "var()",
-        "var(--b x)",
+        "var({})",
+        "var({--b} x)",
+        "var(--b {x}, red)",
     ] {
         let p = sheet(&format!(
             "#x {{ color: red; color: {bad}; --a: 1px; --a: {bad}; top: var(--a) }}"
         ));
         let s = p.style("x");
         assert_eq!((s.text.color, &s.layout.top), (RED, &px(1.0)), "{bad}");
+    }
+    // The name is only looked at when it is needed.
+    for late in ["var(b)", "var(--b x)", "var(1px)", "var({--b, --c})"] {
+        let p = sheet(&format!("#x {{ color: red; color: {late} }}"));
+        assert_ne!(p.style("x").text.color, RED, "{late}");
     }
     let p = sheet("#x { color: red; color: var(--a, \"\n) }");
     assert_eq!(p.style("x").text.color, RED);
@@ -3921,5 +3927,22 @@ fn positions_as_scripts_see_them() {
             matches!(check, DeclarationCheck::Valid(t) if t == value),
             "{value}"
         );
+    }
+}
+
+#[test]
+fn cycles_within_cycles() {
+    // The order in which they are looked at is another one each time.
+    for _ in 0..20 {
+        let s = inline(
+            "--x: var(--a, valid); --a: var(--b, no); --b: var(--c, no); --c: var(--d, no) \
+             var(--a, no); --d: var(--b, no) var(--y); --y: valid; --s: var(--s, no)",
+        );
+        let get = |n| s.custom_property(n).map(|v| v.to_string());
+        for n in ["--a", "--b", "--c", "--d", "--s"] {
+            assert_eq!(get(n), None, "{n}");
+        }
+        assert_eq!(get("--x").as_deref(), Some("valid"));
+        assert_eq!(get("--y").as_deref(), Some("valid"));
     }
 }

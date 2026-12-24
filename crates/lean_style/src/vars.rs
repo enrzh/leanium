@@ -596,7 +596,8 @@ pub(crate) fn resolve(
         declared,
         done: PageMap::default(),
         stack: Vec::new(),
-        cyclic: PageSet::default(),
+        open: Vec::new(),
+        seen: 0,
         names,
         typing,
     };
@@ -631,13 +632,33 @@ pub(crate) fn resolve(
     set
 }
 
+/// What is known about a name.
+enum Known {
+    Value(Option<Rc<str>>),
+    /// It leads back to one that is not done yet; its number.
+    Open(usize),
+}
+
+struct Visit<'a> {
+    name: &'a str,
+    number: usize,
+    /// The lowest number of those that it leads back to, or its own.
+    low: usize,
+    /// It refers to itself.
+    looped: bool,
+}
+
 struct Resolver<'a, 't, 'c> {
     registry: &'a Registry,
     inherited: Option<&'a Rc<CustomProperties>>,
     declared: &'a PageMap<&'a str, &'a Custom>,
-    done: PageMap<&'a str, Option<Rc<str>>>,
-    stack: Vec<&'a str>,
-    cyclic: PageSet<&'a str>,
+    done: PageMap<&'a str, Known>,
+    /// Those whose values are being made, each inside of the one before.
+    stack: Vec<Visit<'a>>,
+    /// Those that are done but for whether they are part of a cycle, by number.
+    open: Vec<(usize, &'a str)>,
+    /// How many there were so far; numbers start with 1.
+    seen: usize,
     /// All names that were looked up.
     names: &'a mut Names,
     /// Without it, values are what the text says.
@@ -686,18 +707,30 @@ impl<'a> Resolver<'a, '_, '_> {
             CustomValue::Initial => return initial(self),
             CustomValue::Text(t) => t,
         };
-        if let Some(v) = self.done.get(name) {
-            return v.clone();
-        }
-        if let Some(i) = self.stack.iter().position(|n| *n == name) {
-            // Every member of a cycle is invalid, fallbacks or not.
-            self.cyclic.extend(&self.stack[i..]);
+        // Every member of a cycle is invalid, fallbacks or not. One reached
+        // on a second way belongs to it as well.
+        let back = match self.done.get(name) {
+            Some(Known::Value(v)) => return v.clone(),
+            Some(Known::Open(number)) => Some(*number),
+            None => self.stack.iter().find(|v| v.name == name).map(|v| v.number),
+        };
+        if let Some(number) = back {
+            if let Some(from) = self.stack.last_mut() {
+                from.low = from.low.min(number);
+                from.looped |= from.number == number;
+            }
             return None;
         }
         if self.stack.len() >= MAX_DEPTH {
             return None;
         }
-        self.stack.push(name);
+        self.seen += 1;
+        self.stack.push(Visit {
+            name,
+            number: self.seen,
+            low: self.seen,
+            looped: false,
+        });
         let has_links = self.typing.is_some() && has_substitution(text);
         let mut links = Vec::new();
         let result: Option<Rc<str>> = if has_substitution(text) {
@@ -711,24 +744,46 @@ impl<'a> Resolver<'a, '_, '_> {
         } else {
             Some(text.clone())
         };
-        self.stack.pop();
-        let mut banned = self.cyclic.contains(name);
         if let Some(t) = &mut self.typing {
             t.ties.links.append(&mut links);
-            banned |= t.banned.contains(name);
         }
-        let mut result = result.filter(|_| !banned);
-        let registry = self.registry;
-        if let Some(rule) = registry.typed(name) {
-            // What does not fit is as `unset`.
-            result = result.and_then(|t| self.compute(rule, &t));
-            result = result.or_else(|| match rule.inherits {
-                true => self.inherited.and_then(|c| c.get(name)).cloned(),
-                false => initial(self),
-            });
+        let visit = self.stack.pop()?;
+        if visit.low < visit.number {
+            if let Some(from) = self.stack.last_mut() {
+                from.low = from.low.min(visit.low);
+            }
+            self.open.push((visit.number, name));
+            self.done.insert(name, Known::Open(visit.number));
+            return None;
         }
-        self.done.insert(name, result.clone());
+        let rest = self.open.partition_point(|o| o.0 < visit.number);
+        let cyclic = visit.looped || rest < self.open.len();
+        for (_, n) in self.open.split_off(rest) {
+            let v = self.finish(n, None);
+            self.done.insert(n, Known::Value(v));
+        }
+        let result = self.finish(name, result.filter(|_| !cyclic));
+        self.done.insert(name, Known::Value(result.clone()));
         result
+    }
+
+    /// The value of a property that a text was made for.
+    fn finish(&mut self, name: &str, text: Option<Rc<str>>) -> Option<Rc<str>> {
+        let banned = self
+            .typing
+            .as_ref()
+            .is_some_and(|t| t.banned.contains(name));
+        let text = text.filter(|_| !banned);
+        let registry = self.registry;
+        let Some(rule) = registry.typed(name) else {
+            return text;
+        };
+        // What does not fit is as `unset`.
+        let value = text.and_then(|t| self.compute(rule, &t));
+        value.or_else(|| match rule.inherits {
+            true => self.inherited.and_then(|c| c.get(name)).cloned(),
+            false => rule.initial.clone(),
+        })
     }
 }
 
@@ -765,12 +820,15 @@ fn check(input: &mut Parser, depth: usize) -> Res<()> {
             Ok(_) => continue,
         };
         input.parse_nested_block(|i| -> Res<()> {
+            if is_var {
+                // What the name is shows when the value is computed.
+                argument(i)?;
+            }
+            if is_env {
+                i.expect_ident()?;
+                while i.try_parse(|i| i.expect_integer()).is_ok() {}
+            }
             if is_var || is_env {
-                let name = i.expect_ident_cloned()?;
-                if is_var && !name.starts_with("--") {
-                    return bad();
-                }
-                while is_env && i.try_parse(|i| i.expect_integer()).is_ok() {}
                 if i.is_exhausted() {
                     return Ok(());
                 }
@@ -786,6 +844,39 @@ fn check(input: &mut Parser, depth: usize) -> Res<()> {
             check(i, depth + 1)
         })?;
     }
+}
+
+/// Skips an argument of a function that is parsed after what is in it has been
+/// replaced: anything up to a comma, or one block in braces.
+fn argument(input: &mut Parser) -> Res<()> {
+    let bad = || Err(ParseError::custom(()));
+    let (mut parts, mut braces) = (0, false);
+    loop {
+        let before = input.state();
+        match input.next() {
+            Err(_) => break,
+            Ok(Token::Comma) => {
+                input.reset(&before);
+                break;
+            }
+            Ok(Token::Semicolon | Token::Delim('!')) => return bad(),
+            Ok(Token::CurlyBracketBlock) => {
+                braces = true;
+                input.parse_nested_block(|i| -> Res<()> {
+                    i.next()?;
+                    while i.next().is_ok() {}
+                    Ok(())
+                })?;
+            }
+            Ok(t) if t.is_parse_error() => return bad(),
+            Ok(_) => {}
+        }
+        parts += 1;
+    }
+    if parts == 0 || braces && parts > 1 {
+        return bad();
+    }
+    Ok(())
 }
 
 /// Replaces `var()` and `env()`. `None` if a reference has no value.
