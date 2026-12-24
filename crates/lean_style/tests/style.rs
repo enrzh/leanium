@@ -83,22 +83,22 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 200,
+        std::mem::size_of::<TextStyle>() <= 168,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
     assert!(
-        std::mem::size_of::<BoxStyle>() <= 368,
+        std::mem::size_of::<BoxStyle>() <= 328,
         "{}",
         std::mem::size_of::<BoxStyle>()
     );
     assert!(
-        std::mem::size_of::<VisualStyle>() <= 320,
+        std::mem::size_of::<VisualStyle>() <= 232,
         "{}",
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 784,
+        std::mem::size_of::<RareStyle>() <= 616,
         "{}",
         std::mem::size_of::<RareStyle>()
     );

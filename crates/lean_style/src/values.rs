@@ -95,9 +95,10 @@ impl<T: Field> Field for Option<T> {
     }
 }
 
-/// An immutable shared list. Cloning copies a pointer. Dereferences to a slice.
+/// An immutable shared list. Cloning copies a pointer, which is one word: most
+/// lists of a style are empty. Dereferences to a slice.
 #[derive(Debug, PartialEq)]
-pub struct List<T>(Option<Rc<[T]>>);
+pub struct List<T>(Option<Rc<Box<[T]>>>);
 
 impl<T> Default for List<T> {
     fn default() -> Self {
@@ -118,14 +119,14 @@ impl<T> List<T> {
 
 impl<T> From<Vec<T>> for List<T> {
     fn from(v: Vec<T>) -> Self {
-        List((!v.is_empty()).then(|| v.into()))
+        List((!v.is_empty()).then(|| Rc::new(v.into())))
     }
 }
 
 impl<T> Deref for List<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        self.0.as_deref().unwrap_or(&[])
+        self.0.as_deref().map_or(&[], |v| v)
     }
 }
 
@@ -137,7 +138,7 @@ impl<T: Field> Field for List<T> {
     fn heap(&self) -> usize {
         match &self.0 {
             None => 0,
-            Some(v) => 16 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
+            Some(v) => 32 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
         }
     }
 }
