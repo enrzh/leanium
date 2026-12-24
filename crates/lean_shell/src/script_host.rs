@@ -197,6 +197,8 @@ pub(crate) struct Services {
     pub sockets: Vec<SocketOrder>,
     /// Scripts that workers need.
     pub worker_scripts: Vec<WorkerRequest>,
+    /// What came with the scripts of workers from the network.
+    pub worker_pages: HashMap<u32, PageSecurity>,
     pub bell: Bell,
     /// Workers made so far.
     pub workers: usize,
@@ -435,6 +437,7 @@ impl Services {
             aborted: Vec::new(),
             sockets: Vec::new(),
             worker_scripts: Vec::new(),
+            worker_pages: HashMap::new(),
             bell: Bell::default(),
             workers: 0,
             group: BroadcastGroup::default(),
@@ -880,6 +883,12 @@ impl ShellHost {
         Ref::map(self.services.borrow(), |s| &*s.page.security)
     }
 
+    /// What says whether a worker needs trusted types: what came with its script
+    /// if it is from the network, else the page.
+    fn of_worker(&self, worker: u32) -> Ref<'_, PageSecurity> {
+        Ref::map(self.services.borrow(), |s| s.worker_pages.get(&worker).unwrap_or(&s.page.security))
+    }
+
     fn update_layout(&mut self, view: &DomView) {
         self.update(view, true);
     }
@@ -1198,6 +1207,14 @@ impl JsHost for ShellHost {
 
     fn trusted_types_violated(&mut self, sink: &str, text: &str) {
         self.security().trusted_types_violated(sink, text)
+    }
+
+    fn worker_trusted_types(&mut self, worker: u32, _: &str) -> Option<TrustedTypes> {
+        Some(self.of_worker(worker).trusted_types())
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        self.of_worker(worker).trusted_types_violated(sink, text)
     }
 
     fn allows_fullscreen(&mut self) -> bool {

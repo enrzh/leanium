@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{
+use lean_js::{TrustedTypes,
     EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,

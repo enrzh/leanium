@@ -194,6 +194,7 @@ pass! { on_or_default:
     blob(url: &str) -> Option<BlobData>;
     is_module_ready(script: &ModuleScript) -> bool;
     mark_script_started(node: NodeId);
+    is_script_touched(node: NodeId) -> bool;
     hide_unslotted();
     begin_parsing();
     end_parsing();

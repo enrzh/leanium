@@ -85,14 +85,16 @@ impl Driver {
         if first {
             let running: HashSet<u32> = self.js.workers().iter().map(|w| w.id()).collect();
             self.minder.rules.retain(|id, _| running.contains(id));
+            self.services.borrow_mut().worker_pages.retain(|id, _| running.contains(id));
             self.minder.stopped.retain(|id| running.contains(id));
             let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
             if let Some(url) = url {
-                let own = PageSecurity::new(&url, &response.headers, None);
+                let own = PageSecurity::new(&url, &response.headers, None).beside(&self.security);
                 allow_eval = own.allows_eval() && own.allows_wasm();
                 let imports = Arc::new(self.security.for_worker(&url, &response.headers));
                 let requests = Arc::new(self.security.of_worker(&url, &response.headers));
                 self.minder.rules.insert(worker, Rules { imports, requests });
+                self.services.borrow_mut().worker_pages.insert(worker, own);
             }
         }
         // Scripts of workers are always UTF-8.

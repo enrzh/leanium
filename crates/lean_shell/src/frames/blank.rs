@@ -175,6 +175,16 @@ impl JsHost for Blank {
         }
     }
 
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        Some(self.shell().and_then(|s| s.worker_trusted_types(worker, url)).unwrap_or(TrustedTypes::Required))
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        if let Some(shell) = self.shell() {
+            shell.worker_types_violated(worker, sink, text);
+        }
+    }
+
     fn allows_fullscreen(&mut self) -> bool {
         self.shell().is_some_and(|s| s.allows_fullscreen())
     }

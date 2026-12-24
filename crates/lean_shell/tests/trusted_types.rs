@@ -33,8 +33,9 @@ fn serve(pages: Vec<(&'static str, &'static str, String)>) -> Arc<Client> {
                 let host = head.lines().find_map(|l| l.strip_prefix("Host: ").or(l.strip_prefix("host: "))).unwrap_or("");
                 let url = format!("{host}{path}");
                 let (extra, body) = pages.iter().find(|p| p.0 == url).map_or(("", ""), |p| (p.1, p.2.as_str()));
-                let body = format!("<!doctype html><style>*{{margin:0;border:0}}</style>{body}");
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let kind = if path.ends_with(".js") { "text/javascript" } else { "text/html" };
+                let body = if path.ends_with(".js") { body.to_owned() } else { format!("<!doctype html>{body}") };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             });
         }
     });
@@ -198,4 +199,59 @@ fn empty_documents_inherit() {
         assert_eq!((p.eval("types(g.contentWindow)"), p.eval(named)), ("TypeError".into(), "no,no".into()));
     });
     visit(&page("", "<iframe id=f></iframe>"), |p| assert_eq!(p.eval("types(f.contentWindow)"), "free"));
+}
+
+/// A worker goes by what came with its script, or by the page if no server has
+/// sent that. `setTimeout` with a text is what it may not do.
+#[test]
+fn workers() {
+    let code = "onmessage = () => { try { setTimeout('0'); postMessage('free') } catch (e) { postMessage(e.name) } }";
+    let body = format!(
+        "<script>{ASK}
+        const heard = [];
+        const start = (name, url) => {{
+          const w = new Worker(trustedTypes.createPolicy('p' + name, {{ createScriptURL: (s) => s }}).createScriptURL(url));
+          w.onmessage = (e) => heard.push(name + ' ' + e.data); w.onerror = (e) => heard.push(name + ' error'); w.postMessage(0);
+        }};
+        const all = () => {{
+          start('free', '/free.js'); start('needs', '/needs.js'); start('reports', '/reports.js');
+          start('blob', URL.createObjectURL(new Blob([`{code}`], {{ type: 'text/javascript' }})));
+          start('data', 'data:text/javascript,' + encodeURIComponent(`{code}`));
+        }};</script>"
+    );
+    let only = "content-security-policy-report-only: require-trusted-types-for 'script'\r\n";
+    let with = |headers: &'static str| serve(vec![
+        ("a.test/", headers, body.clone()),
+        ("a.test/free.js", "", code.into()),
+        ("a.test/needs.js", NEEDS, code.into()),
+        ("a.test/reports.js", only, code.into()),
+    ]);
+    for (headers, want) in [
+        (NEEDS, "blob TypeError,data TypeError,free free,needs TypeError,reports free"),
+        ("", "blob free,data free,free free,needs TypeError,reports free"),
+    ] {
+        visit(&with(headers), |p| {
+            p.eval("all(); 1");
+            p.until("heard.sort().join()", want);
+            assert!(p.warned("setTimeout|0: was refused"), "{:?}", p.s.security().warnings());
+            assert!(p.warned("setTimeout|0: would be refused"), "{:?}", p.s.security().warnings());
+        });
+    }
+}
+
+/// Script can still change an import map that the parser has made before it counts.
+#[test]
+fn import_maps_that_script_has_touched() {
+    let body = "<script>
+        new MutationObserver((all) => { for (const m of all) for (const n of m.addedNodes) if (n.type === 'importmap' && n.id) n.firstChild.data = '{\"imports\":{\"x\":\"/evil.js\"}}' }).observe(document, { childList: true, subtree: true });
+        </script><script type=importmap ID>{\"imports\":{\"x\":\"/good.js\"}}</script>
+        <script>globalThis.got = 'none'; import('x').then((m) => got = m.default, () => got = 'refused')</script>";
+    let with = |headers: &'static str, id: &str| serve(vec![
+        ("a.test/", headers, body.replace("ID", id)),
+        ("a.test/good.js", "", "export default 'good'".into()),
+        ("a.test/evil.js", "", "export default 'evil'".into()),
+    ]);
+    visit(&with(NEEDS, ""), |p| p.until("got", "good"));
+    visit(&with("", "id=i"), |p| p.until("got", "evil"));
+    visit(&with(NEEDS, "id=i"), |p| p.until("got", "refused"));
 }

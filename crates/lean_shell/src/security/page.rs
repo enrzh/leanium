@@ -168,6 +168,11 @@ impl PageSecurity {
         PageSecurity { shared: Arc::default(), ..self.clone() }
     }
 
+    /// Has its notes among those of another one.
+    pub(crate) fn beside(self, page: &PageSecurity) -> PageSecurity {
+        PageSecurity { shared: page.shared.clone(), ..self }
+    }
+
     /// For the requests that a worker of this page makes with `fetch`,
     /// `XMLHttpRequest`, `EventSource` and `WebSocket`, if its script came from
     /// the network: the policies that came with it hold, not those of the page.

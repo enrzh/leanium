@@ -707,6 +707,14 @@ impl JsHost for LiveHost {
         self.shell.trusted_types_violated(sink, text)
     }
 
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        self.shell.worker_trusted_types(worker, url)
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        self.shell.worker_types_violated(worker, sink, text)
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.shell.element_nonce(node, nonce)
     }
@@ -995,6 +1003,11 @@ impl JsHost for LiveHost {
     fn history_go(&mut self, delta: i32) -> bool {
         self.view.borrow_mut().note("travel", vec![delta.to_string()], Vec::new());
         true
+    }
+
+    fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.push_history(url, replace, state);
+        self.view.borrow_mut().note("fragment", Vec::new(), Vec::new());
     }
 
     fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {

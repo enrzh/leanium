@@ -3366,11 +3366,8 @@ impl<'a> PageSession<'a> {
             return self.follow_fragment();
         }
         if matches!(&self.engine, Engine::Live(l) if self.bridge.is_some() && l.is_primed()) {
-            if let Some(link) = link {
-                self.point_at(link);
-            }
             // The rest comes back as messages.
-            self.call(&format!("fragment({})", js_string(to.as_str())));
+            self.stir(|js| js.go_to_fragment(to.as_str(), false, link));
             return;
         }
         if let Engine::Live(l) = &mut self.engine {
