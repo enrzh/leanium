@@ -1012,7 +1012,8 @@ pub struct TextDecorationLine {
     pub line_through: bool,
 }
 
-/// A 2D transform function; 3D functions are reduced to their 2D part.
+/// A transform function in the plane. For the others see
+/// [`SpaceOp`](crate::SpaceOp).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
     /// `matrix(a, b, c, d, e, f)`.

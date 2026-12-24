@@ -12,6 +12,7 @@ use cssparser::{ParseError, Parser, Token};
 use url::Url;
 
 use crate::properties::TextStyle;
+use crate::space::{SpaceOp, Transforms};
 use crate::values::*;
 
 pub(crate) type Res<T> = Result<T, ParseError<()>>;
@@ -2569,21 +2570,19 @@ pub(crate) fn text_shadow(input: &mut Parser, cx: &Cx) -> Res<List<Shadow>> {
     layers(input, cx, |i, cx| shadow(i, cx, false))
 }
 
-pub(crate) fn transform(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn transform(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let mut ops = Vec::new();
     while !input.is_exhausted() {
         let name = input.expect_function()?.to_ascii_lowercase();
-        let op = input.parse_nested_block(|i| transform_function(&name, i, cx))?;
-        ops.extend(op);
+        ops.push(input.parse_nested_block(|i| transform_function(&name, i, cx))?);
     }
-    if ops.is_empty() && input.is_exhausted() {
-        // Only 3D parts that vanish in 2D: still a transform.
-        ops.push(TransformOp::Scale(1.0, 1.0));
+    match ops.is_empty() {
+        true => err(),
+        false => Ok(ops.into()),
     }
-    Ok(ops.into())
 }
 
 /// A number that only the built-in sheet can set.
@@ -2600,36 +2599,43 @@ pub(crate) fn ua_flag(input: &mut Parser, cx: &Cx) -> Res<bool> {
 }
 
 /// `translate`: like the function, with an optional third axis.
-pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let x = length_percentage(input, cx)?;
-    let y = input.try_parse(|i| length_percentage(i, cx));
-    if y.is_ok() {
-        let _ = input.try_parse(|i| length(i, cx));
-    }
-    let y = y.unwrap_or(LengthPercentage::ZERO);
-    Ok(vec![TransformOp::Translate(x, y)].into())
+    let mut z = 0.0;
+    let y = match input.try_parse(|i| length_percentage(i, cx)) {
+        Ok(y) => {
+            z = input.try_parse(|i| length(i, cx)).unwrap_or(0.0);
+            y
+        }
+        Err(_) => LengthPercentage::ZERO,
+    };
+    Ok(vec![SpaceOp::Translate(x, y, z)].into())
 }
 
 /// `scale`: one to three factors.
-pub(crate) fn scale_factors(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn scale_factors(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let x = fraction(input, cx)?;
-    let y = input.try_parse(|i| fraction(i, cx));
-    if y.is_ok() {
-        let _ = input.try_parse(|i| fraction(i, cx));
-    }
-    Ok(vec![TransformOp::Scale(x, y.unwrap_or(x))].into())
+    let mut z = 1.0;
+    let y = match input.try_parse(|i| fraction(i, cx)) {
+        Ok(y) => {
+            z = input.try_parse(|i| fraction(i, cx)).unwrap_or(1.0);
+            y
+        }
+        Err(_) => x,
+    };
+    Ok(vec![SpaceOp::Scale([x, y, z])].into())
 }
 
 /// `rotate`: an angle, with an axis before or after it.
-pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<Transforms> {
     if try_word(input, "none") {
-        return Ok(List::EMPTY);
+        return Ok(Transforms::EMPTY);
     }
     let axis = |i: &mut Parser| -> Res<[f32; 3]> {
         match () {
@@ -2642,14 +2648,8 @@ pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
     let before = input.try_parse(axis).ok();
     let degrees = angle(input, cx)?;
     let axis = before.or_else(|| input.try_parse(axis).ok());
-    let [x, y, z] = axis.unwrap_or([0.0, 0.0, 1.0]);
-    let degrees = match x == 0.0 && y == 0.0 {
-        true if z < 0.0 => -degrees,
-        true => degrees,
-        // Turned out of the plane, which is not shown.
-        false => 0.0,
-    };
-    Ok(vec![TransformOp::Rotate(degrees)].into())
+    let axis = axis.unwrap_or([0.0, 0.0, 1.0]);
+    Ok(vec![SpaceOp::Rotate(axis, degrees)].into())
 }
 
 pub(crate) fn isolation(input: &mut Parser, _: &Cx) -> Res<Effect> {
@@ -3096,23 +3096,24 @@ pub(crate) fn outline_style(input: &mut Parser, cx: &Cx) -> Res<BorderStyle> {
     }
 }
 
-fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Option<TransformOp>> {
+fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<SpaceOp> {
+    use TransformOp as T;
     let zero = LengthPercentage::ZERO;
     let second = |i: &mut Parser| i.try_parse(|i| i.expect_comma()).is_ok();
-    Ok(Some(match name {
+    Ok(SpaceOp::Flat(match name {
         "matrix" => {
             let v = i.parse_comma_separated(|i| number(i, cx))?;
             match v.try_into() {
-                Ok(m) => TransformOp::Matrix(m),
+                Ok(m) => T::Matrix(m),
                 Err(_) => return err(),
             }
         }
         "matrix3d" => {
             let v = i.parse_comma_separated(|i| number(i, cx))?;
-            if v.len() != 16 {
-                return err();
-            }
-            TransformOp::Matrix([v[0], v[1], v[4], v[5], v[12], v[13]])
+            return match <[f32; 16]>::try_from(v) {
+                Ok(m) => Ok(SpaceOp::Matrix(m.into())),
+                Err(_) => err(),
+            };
         }
         "translate" => {
             let x = length_percentage(i, cx)?;
@@ -3121,44 +3122,57 @@ fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Option<Transfo
             } else {
                 zero
             };
-            TransformOp::Translate(x, y)
+            T::Translate(x, y)
         }
         "translate3d" => {
             let x = length_percentage(i, cx)?;
             i.expect_comma()?;
             let y = length_percentage(i, cx)?;
             i.expect_comma()?;
-            length(i, cx)?;
-            TransformOp::Translate(x, y)
+            return Ok(SpaceOp::Translate(x, y, length(i, cx)?));
         }
-        "translatex" => TransformOp::Translate(length_percentage(i, cx)?, zero),
-        "translatey" => TransformOp::Translate(zero, length_percentage(i, cx)?),
+        "translatex" => T::Translate(length_percentage(i, cx)?, zero),
+        "translatey" => T::Translate(zero, length_percentage(i, cx)?),
+        "translatez" => return Ok(SpaceOp::Translate(zero.clone(), zero, length(i, cx)?)),
         "scale" => {
             let x = fraction(i, cx)?;
             let y = if second(i) { fraction(i, cx)? } else { x };
-            TransformOp::Scale(x, y)
+            T::Scale(x, y)
         }
         "scale3d" => {
             let v = i.parse_comma_separated(|i| fraction(i, cx))?;
-            match v[..] {
-                [x, y, _] => TransformOp::Scale(x, y),
-                _ => return err(),
-            }
+            return match v.try_into() {
+                Ok(v) => Ok(SpaceOp::Scale(v)),
+                Err(_) => err(),
+            };
         }
-        "scalex" => TransformOp::Scale(fraction(i, cx)?, 1.0),
-        "scaley" => TransformOp::Scale(1.0, fraction(i, cx)?),
-        "rotate" | "rotatez" => TransformOp::Rotate(angle(i, cx)?),
+        "scalex" => T::Scale(fraction(i, cx)?, 1.0),
+        "scaley" => T::Scale(1.0, fraction(i, cx)?),
+        "scalez" => return Ok(SpaceOp::Scale([1.0, 1.0, fraction(i, cx)?])),
+        "rotate" | "rotatez" => T::Rotate(angle(i, cx)?),
+        "rotatex" => return Ok(SpaceOp::Rotate([1.0, 0.0, 0.0], angle(i, cx)?)),
+        "rotatey" => return Ok(SpaceOp::Rotate([0.0, 1.0, 0.0], angle(i, cx)?)),
+        "rotate3d" => {
+            let mut axis = [0.0; 3];
+            for v in &mut axis {
+                *v = number(i, cx)?;
+                i.expect_comma()?;
+            }
+            return Ok(SpaceOp::Rotate(axis, angle(i, cx)?));
+        }
+        "perspective" => {
+            if try_word(i, "none") {
+                return Ok(SpaceOp::Perspective(None));
+            }
+            return Ok(SpaceOp::Perspective(Some(positive_length(i, cx)?)));
+        }
         "skew" => {
             let x = angle(i, cx)?;
             let y = if second(i) { angle(i, cx)? } else { 0.0 };
-            TransformOp::Skew(x, y)
+            T::Skew(x, y)
         }
-        "skewx" => TransformOp::Skew(angle(i, cx)?, 0.0),
-        "skewy" => TransformOp::Skew(0.0, angle(i, cx)?),
-        "translatez" | "scalez" | "rotatex" | "rotatey" | "rotate3d" | "perspective" => {
-            while i.next().is_ok() {}
-            return Ok(None);
-        }
+        "skewx" => T::Skew(angle(i, cx)?, 0.0),
+        "skewy" => T::Skew(0.0, angle(i, cx)?),
         _ => return err(),
     }))
 }

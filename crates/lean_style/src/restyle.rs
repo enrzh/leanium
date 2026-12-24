@@ -365,6 +365,8 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         }
         // Any transform or filter makes a containing block for fixed boxes.
         P::Transform
+        | P::Perspective
+        | P::TransformStyle
         | P::Translate
         | P::Rotate
         | P::Scale

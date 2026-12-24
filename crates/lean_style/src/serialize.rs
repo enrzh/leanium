@@ -6,9 +6,10 @@ use crate::motion::Time;
 use crate::properties::{ComputedStyle, PropertyId, Value};
 use crate::short_text::sides as four;
 use crate::shorthands::{Flow, Property};
+use crate::space::{plain_text, Transforms};
 use crate::values::*;
 
-fn number(v: f32) -> String {
+pub(crate) fn number(v: f32) -> String {
     let v = (f64::from(v) * 1e4).round() / 1e4;
     // No minus in front of a zero.
     (v + 0.0).to_string()
@@ -40,7 +41,7 @@ fn calc(node: &CalcNode) -> String {
     }
 }
 
-fn length(l: &LengthPercentage) -> String {
+pub(crate) fn length(l: &LengthPercentage) -> String {
     match l {
         LengthPercentage::Px(v) => format!("{}px", number(*v)),
         LengthPercentage::Percent(f) => format!("{}%", number(f * 100.0)),
@@ -243,6 +244,15 @@ fn pair(a: String, b: String) -> String {
     match a == b {
         true => a,
         false => format!("{a} {b}"),
+    }
+}
+
+/// The value of `translate`, `rotate` or `scale`.
+fn alone(v: &Transforms, flat: impl Fn(&TransformOp) -> String) -> String {
+    match (v.space(), &**v) {
+        ([op, ..], _) => plain_text(op),
+        (_, [op, ..]) => flat(op),
+        _ => "none".into(),
     }
 }
 
@@ -718,17 +728,20 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         BoxShadow(v) => none_or(&v, ", ", |s| shadow(s, current, true));
         TextShadow(v) => none_or(&v, ", ", |s| shadow(s, current, false));
         Filter | BackdropFilter(v) => none_or(&v, " ", |f| filter(f, current));
-        Transform(v) => none_or(&v, " ", transform);
-        Translate(v) => none_or(&v, " ", |op| match op {
+        Transform(v) => match v.is_empty() {
+            true => "none".into(),
+            false => v.texts().join(" "),
+        };
+        Translate(v) => alone(&v, |op| match op {
             TransformOp::Translate(x, y) if *y == LengthPercentage::ZERO => length(x),
             TransformOp::Translate(x, y) => format!("{} {}", length(x), length(y)),
             op => transform(op),
         });
-        Rotate(v) => none_or(&v, " ", |op| match op {
+        Rotate(v) => alone(&v, |op| match op {
             TransformOp::Rotate(a) => format!("{}deg", number(*a)),
             op => transform(op),
         });
-        Scale(v) => none_or(&v, " ", |op| match op {
+        Scale(v) => alone(&v, |op| match op {
             TransformOp::Scale(x, y) => pair(number(*x), number(*y)),
             op => transform(op),
         });

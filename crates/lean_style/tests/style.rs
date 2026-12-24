@@ -2889,3 +2889,136 @@ fn what_nobody_paints_is_not_supported() {
     assert!(!supports_property("offset-path", "none"));
     assert!(supports_property("touch-action", "none"));
 }
+
+// ----- transforms in space -----
+
+#[test]
+fn hints_for_layers_stay_flat() {
+    for (css, want) in [
+        (
+            "translate3d(0, 0, 0)",
+            TransformOp::Translate(lp(0.0), lp(0.0)),
+        ),
+        ("translateZ(0)", TransformOp::Translate(lp(0.0), lp(0.0))),
+        (
+            "translate3d(5px, 6px, 0)",
+            TransformOp::Translate(lp(5.0), lp(6.0)),
+        ),
+        ("scale3d(2, 3, 1)", TransformOp::Scale(2.0, 3.0)),
+        ("rotate3d(0, 0, -2, 30deg)", TransformOp::Rotate(-30.0)),
+        (
+            "matrix3d(1,2,0,0, 3,4,0,0, 0,0,1,0, 5,6,0,1)",
+            TransformOp::Matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ),
+    ] {
+        let s = inline(&format!("transform: {css}"));
+        assert_eq!(s.rare.transform[..], [want], "{css}");
+        assert!(!s.is_spatial() && s.holds_fixed(), "{css}");
+    }
+}
+
+fn lp(v: f32) -> LengthPercentage {
+    LengthPercentage::Px(v)
+}
+
+/// Where the flat steps of a style bring a point of a 200 x 100 box.
+fn seen(s: &ComputedStyle, (x, y): (f32, f32)) -> (f32, f32) {
+    let steps: Vec<_> = s.transforms().collect();
+    steps.into_iter().rev().fold((x, y), |(x, y), op| match op {
+        TransformOp::Matrix([a, b, c, d, e, f]) => (a * x + c * y + e, b * x + d * y + f),
+        TransformOp::Translate(u, v) => (x + u.resolve(200.0), y + v.resolve(100.0)),
+        TransformOp::Scale(u, v) => (x * u, y * v),
+        TransformOp::Rotate(a) => {
+            let (sin, cos) = a.to_radians().sin_cos();
+            (x * cos - y * sin, x * sin + y * cos)
+        }
+        TransformOp::Skew(..) => unreachable!(),
+    })
+}
+
+#[test]
+fn what_is_seen_of_space_without_perspective() {
+    for css in [
+        "transform: rotateY(180deg)",
+        "transform: rotateX(60deg) translate(10%, 20%)",
+        "transform: rotateY(90deg) translateZ(30px)",
+        "transform: translate(-50%, -50%) rotate3d(1, 2, 3, 40deg) scale3d(1, 2, 3) translate3d(50%, 25%, 9px)",
+        "transform: rotate(90deg) translate(50%, 10%) rotateX(20deg)",
+        "transform: matrix3d(1,0,3,0, 0,1,0,0, 0,2,1,0, 4,5,6,2)",
+        "rotate: y 45deg",
+        "translate: 1px 2px 3px; scale: 1 2 3",
+    ] {
+        let s = inline(css);
+        assert!(s.is_spatial(), "{css}");
+        let m = s.matrix(200.0, 100.0);
+        for (x, y) in [(0.0, 0.0), (200.0, 0.0), (30.0, 100.0)] {
+            let at = |i: usize| (m[i] * x + m[i + 4] * y + m[i + 12]) / m[15];
+            let (u, v) = seen(&s, (x, y));
+            assert!((u - at(0)).abs() < 1e-2 && (v - at(1)).abs() < 1e-2, "{css} {u} {v}");
+        }
+    }
+}
+
+#[test]
+fn transforms_in_space_as_scripts_see_them() {
+    let of = |css: &str| inline(&format!("transform: {css}")).transform_text(200.0, 100.0);
+    assert_eq!(of("none"), "none");
+    assert_eq!(of("translate3d(0, 0, 0)"), "matrix(1, 0, 0, 1, 0, 0)");
+    assert_eq!(of("translate(50%, 10px)"), "matrix(1, 0, 0, 1, 100, 10)");
+    assert_eq!(
+        of("translateZ(5px)"),
+        "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 5, 1)"
+    );
+    assert_eq!(
+        of("perspective(100px)"),
+        "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.01, 0, 0, 0, 1)"
+    );
+    for (css, name, want) in [
+        ("rotate: 0 1 0 45deg", "rotate", "y 45deg"),
+        ("rotate: 1 1 0 45deg", "rotate", "1 1 0 45deg"),
+        ("scale: 1 2 3", "scale", "1 2 3"),
+        ("translate: 1px 0 3px", "translate", "1px 0px 3px"),
+        (
+            "transform: rotateX(10deg) scale(2)",
+            "transform",
+            "rotate3d(1, 0, 0, 10deg) scale(2)",
+        ),
+    ] {
+        assert_eq!(
+            property_value(&inline(css), name).as_deref(),
+            Some(want),
+            "{css}"
+        );
+    }
+}
+
+#[test]
+fn odd_numbers_in_space() {
+    for css in [
+        "perspective(0) rotateY(1e38deg) translateZ(1e38px)",
+        "matrix3d(0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0)",
+        "rotate3d(0, 0, 0, 90deg) rotate3d(1e38, 1e38, 1e38, 1e38turn)",
+        "scale3d(1e38, 1e38, 1e38) scale3d(1e38, 1e38, 1e38) translateZ(1px)",
+        "translateX(50%) perspective(9px) rotateY(9deg) translateX(50%) rotateX(1deg) translate(50%, 50%)",
+    ] {
+        let s = inline(&format!("transform: {css}"));
+        assert!(!s.rare.transform.is_empty(), "{css}");
+        assert!(s.matrix(1e7, 1e7).iter().all(|v| v.is_finite()), "{css}");
+        assert!(s.transform_text(0.0, 0.0).starts_with("matrix"), "{css}");
+    }
+    assert!(inline("transform: rotate3d(1, 1, 45deg)")
+        .rare
+        .transform
+        .is_empty());
+    assert!(inline("transform: perspective(-1px)")
+        .rare
+        .transform
+        .is_empty());
+}
+
+#[test]
+fn perspective_and_preserved_space_hold_fixed_boxes() {
+    assert!(inline("perspective: 100px").holds_fixed());
+    assert!(inline("transform-style: preserve-3d").holds_fixed());
+    assert!(!inline("resize: both; transform-style: flat").holds_fixed());
+}

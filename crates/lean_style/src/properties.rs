@@ -13,6 +13,7 @@ use crate::motion::{
     Time, TransitionBehavior, TransitionProperty,
 };
 use crate::parse::{self as p, Cx, Res};
+use crate::space::{matrix, matrix_text, Matrix4, Transforms};
 use crate::values::*;
 use crate::vars::CustomProperties;
 
@@ -39,12 +40,20 @@ macro_rules! longhands {
                 const INITIAL: &'static $Nested = &$Nested { $($nfield: $ninit,)* };
             }
 
+            impl $Nested {
+                #[allow(dead_code)]
+                fn feed_all<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
+            }
+
             impl Default for $Nested {
                 fn default() -> Self { $Nested::INITIAL.clone() }
             }
 
+            // No number in it is ever NaN. With this, equal pointers are enough.
+            impl Eq for $Nested {}
+
             impl Field for Rc<$Nested> {
-                fn feed<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
+                fn feed<H: Hasher>(&self, h: &mut H) { self.summary(h) }
                 fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
             }
 
@@ -542,14 +551,14 @@ longhands! {
         /// Initially `add`.
         "mask-composite" mask_composite: List<MaskComposite> = List::EMPTY, MaskComposite, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_composite);
         /// Applied before `rotate`, `scale` and `transform`; at most one step.
-        "translate" translate: List<TransformOp> = List::EMPTY, Translate, p::translate;
+        "translate" translate: Transforms = Transforms::EMPTY, Translate, p::translate;
         /// At most one step.
-        "rotate" rotate: List<TransformOp> = List::EMPTY, Rotate, p::rotate;
+        "rotate" rotate: Transforms = Transforms::EMPTY, Rotate, p::rotate;
         /// At most one step.
-        "scale" scale: List<TransformOp> = List::EMPTY, Scale, p::scale_factors;
+        "scale" scale: Transforms = Transforms::EMPTY, Scale, p::scale_factors;
         /// Applied left to right; empty is `none`. See also
         /// [`ComputedStyle::transforms`].
-        "transform" transform: List<TransformOp> = List::EMPTY, Transform, p::transform;
+        "transform" transform: Transforms = Transforms::EMPTY, Transform, p::transform;
         /// Relative to the border box.
         "transform-origin" transform_origin: Position2D = CENTER, TransformOrigin, p::transform_origin;
         /// Shadows, front to back.
@@ -888,6 +897,28 @@ impl Default for ComputedStyle {
     }
 }
 
+macro_rules! all_of_it {
+    ($($t:ty),*) => {$(impl $t {
+        fn summary<H: Hasher>(&self, h: &mut H) { self.feed_all(h) }
+    })*};
+}
+all_of_it!(ScrollStyle, MotionStyle, ExtraStyle);
+
+impl FineStyle {
+    /// What tells most of these apart, as hashing all of it would cost every
+    /// element that inherits one.
+    fn summary<H: Hasher>(&self, h: &mut H) {
+        self.color_scheme.feed(h);
+        self.caret_color.feed(h);
+        self.text_fill_color.feed(h);
+        self.text_underline_offset.feed(h);
+        self.font_feature_settings.feed(h);
+        self.font_variation_settings.feed(h);
+        self.font_variant_numeric.feed(h);
+        self.font_smoothing.feed(h);
+    }
+}
+
 impl ComputedStyle {
     /// For the style of a `::first-letter` whose text is not directly in the
     /// element it belongs to (`block`) but in one inside of it (`inner`): what
@@ -960,6 +991,30 @@ impl ComputedStyle {
         own.chain(r.scale.iter()).chain(r.transform.iter())
     }
 
+    /// Whether a transform leaves the plane. As long as no perspective is
+    /// about and nothing is `preserve-3d`, [`transforms`](Self::transforms)
+    /// has all that is to be seen of it; otherwise see
+    /// [`matrix`](Self::matrix).
+    pub fn is_spatial(&self) -> bool {
+        let r = &*self.rare;
+        let all = [&r.translate, &r.rotate, &r.scale, &r.transform];
+        all.iter().any(|t| !t.space().is_empty())
+    }
+
+    /// All transforms together for a border box of this size, by columns and
+    /// around its top left corner: the origin is not in it.
+    pub fn matrix(&self, width: f32, height: f32) -> Matrix4 {
+        let r = &*self.rare;
+        let all = [&r.translate, &r.rotate, &r.scale, &r.transform];
+        matrix(all.into_iter(), width, height)
+    }
+
+    /// `transform` as `getComputedStyle()` has it, for a border box of this
+    /// size: `none`, `matrix()` or `matrix3d()`.
+    pub fn transform_text(&self, width: f32, height: f32) -> String {
+        matrix_text(&self.rare.transform, width, height)
+    }
+
     /// Whether any of the transform properties is set, even if it does not
     /// move anything.
     #[inline]
@@ -1000,6 +1055,9 @@ impl ComputedStyle {
             || r.will_change == Effect::Contains
             || r.moving & 2 != 0
             || !(r.filter.is_empty() && r.backdrop_filter.is_empty())
+            || r.extra.as_ref().is_some_and(|x| {
+                x.perspective.is_some() || x.transform_style == TransformStyle::Preserve3d
+            })
     }
 
     /// Whether a box with this style is a stacking context whatever its

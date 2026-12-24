@@ -55,6 +55,7 @@ mod serialize;
 mod short_text;
 mod shorthands;
 mod slots;
+mod space;
 mod state;
 mod stylesheet;
 mod timing;
@@ -97,6 +98,7 @@ pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
 pub use selector::{is_style_rule, supports_selector};
 pub use serialize::{grid_value, property_value};
+pub use space::{Matrix4, SpaceOp, Transforms};
 pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,

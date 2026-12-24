@@ -1,7 +1,5 @@
 //! Values of registered custom properties, between two others.
 
-use std::rc::Rc;
-
 use cssparser::{Parser, Token};
 
 use crate::interpolate::{Blend, Op};
@@ -9,6 +7,7 @@ use crate::motion::{time, Time};
 use crate::parse::{self, err, Cx, Env, Res};
 use crate::properties::Value;
 use crate::serialize;
+use crate::space::Transforms;
 use crate::values::*;
 
 /// Values in a list; longer ones just flip.
@@ -24,7 +23,7 @@ enum Item {
     Integer(i32),
     /// With whether it changes through Oklab.
     Color(Color, bool),
-    Transforms(List<TransformOp>),
+    Transforms(Transforms),
 }
 
 /// The types a component can have. Those that cannot be interpolated count as
@@ -68,7 +67,7 @@ fn parse_item(kind: &str, input: &mut Parser, cx: &Cx) -> Res<Item> {
         }
         "<transform-function>" | "<transform-list>" => {
             let all = parse::transform(input, cx)?;
-            if all.is_empty() || kind == "<transform-function>" && all.len() > 1 {
+            if all.is_empty() || kind == "<transform-function>" && all.texts().len() > 1 {
                 return err();
             }
             Item::Transforms(all)
@@ -152,8 +151,7 @@ pub(crate) fn combine(
                 let Value::Transform(all) = plain.value(&a, &b)? else {
                     return None;
                 };
-                let all: Rc<[String]> = all.iter().map(serialize::transform).collect();
-                all.join(" ")
+                all.texts().join(" ")
             }
             _ => return None,
         })

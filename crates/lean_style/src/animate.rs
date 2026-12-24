@@ -31,6 +31,7 @@ use crate::reach::{Points, Reach, Way, MAX_WAYS};
 use crate::restyle::{damage, Damage, StyleChange};
 use crate::rules::FastMap;
 use crate::shorthands::Flow;
+use crate::space::Transforms;
 use crate::stylesheet::{Keyframe, Keyframes};
 use crate::timing::{AnimationPhase, EffectTiming, Moment};
 use crate::values::*;
@@ -180,7 +181,7 @@ pub struct Composited {
     pub opacity: Option<f32>,
     /// `translate`, `rotate`, `scale` and `transform`, to be applied in this
     /// order, if one of them is animated.
-    pub transform: Option<[List<TransformOp>; 4]>,
+    pub transform: Option<[Transforms; 4]>,
 }
 
 /// What [`StyleMap::tick`] found. Keep one for all ticks, then it does not
@@ -766,10 +767,13 @@ enum Cost {
     Restyle,
 }
 
-/// The functions of a transform property.
+/// The functions of a transform property that stays in the plane. How far
+/// others reach on their way is not worked out.
 fn steps(value: &Value) -> Option<&[TransformOp]> {
     match value {
-        Value::Transform(v) | Value::Translate(v) | Value::Rotate(v) | Value::Scale(v) => Some(v),
+        Value::Transform(v) | Value::Translate(v) | Value::Rotate(v) | Value::Scale(v) => {
+            v.space().is_empty().then_some(v)
+        }
         _ => None,
     }
 }
