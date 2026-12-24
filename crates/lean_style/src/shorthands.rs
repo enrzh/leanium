@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::more::{self as x, *};
 use crate::parse::{self as p, err, try_word, Cx, Res};
 use crate::properties::{parse_longhand, PropertyId, Value};
 use crate::values::*;
@@ -26,7 +27,7 @@ macro_rules! shorthands {
             const NAMES: &'static [(&'static str, Shorthand)] =
                 &[("all", Shorthand::All), $(($name, Shorthand::$Id), $(($alias, Shorthand::$Id),)*)*];
 
-            fn longhands(self) -> &'static [PropertyId] {
+            pub(crate) fn longhands(self) -> &'static [PropertyId] {
                 match self {
                     Shorthand::All => PropertyId::ALL,
                     $(Shorthand::$Id => &[$(P::$long),*],)*
@@ -77,8 +78,26 @@ shorthands! {
         BackgroundColor, BackgroundImage, BackgroundRepeat, BackgroundPosition, BackgroundSize,
         BackgroundAttachment, BackgroundOrigin, BackgroundClip,
     ];
-    Font "font" => [FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily];
-    FontVariant "font-variant" => [FontVariantCaps];
+    Font "font" => [
+        FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily,
+        FontVariantLigatures, FontVariantNumeric, FontVariantEastAsian, FontVariantPosition, FontVariantEmoji,
+        FontKerning, FontFeatureSettings, FontVariationSettings, FontSizeAdjust, FontLanguageOverride,
+        FontOpticalSizing,
+    ];
+    FontVariant "font-variant" => [
+        FontVariantLigatures, FontVariantCaps, FontVariantNumeric, FontVariantEastAsian, FontVariantPosition,
+        FontVariantEmoji,
+    ];
+    TextEmphasis "text-emphasis" | "-webkit-text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
+    TextStroke "-webkit-text-stroke" => [TextStrokeWidth, TextStrokeColor];
+    TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
+    BorderImage "border-image" | "-webkit-border-image" => [
+        BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat,
+    ];
+    MaskBorder "mask-border" => [
+        MaskBorderSource, MaskBorderSlice, MaskBorderWidth, MaskBorderOutset, MaskBorderRepeat, MaskBorderMode,
+    ];
+    Offset "offset" => [OffsetPosition, OffsetPath, OffsetDistance, OffsetRotate, OffsetAnchor];
     FontSynthesis "font-synthesis" => [FontSynthesisWeight, FontSynthesisStyle, FontSynthesisSmallCaps];
     ContainIntrinsicSize "contain-intrinsic-size" => [ContainIntrinsicWidth, ContainIntrinsicHeight];
     ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
@@ -113,6 +132,13 @@ shorthands! {
     ];
     ColumnRule "column-rule" | "-webkit-column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
     Mask "mask" | "-webkit-mask" => [MaskImage, MaskRepeat, MaskPosition, MaskSize, MaskOrigin, MaskClip, MaskComposite];
+    Animation "animation" | "-webkit-animation" => [
+        AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount,
+        AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition,
+    ];
+    Transition "transition" | "-webkit-transition" => [
+        TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior,
+    ];
     Columns "columns" | "-webkit-columns" => [ColumnWidth, ColumnCount];
 }
 
@@ -181,6 +207,8 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("contain-intrinsic-block-size", P::ContainIntrinsicHeight),
     ("font-width", P::FontStretch),
     ("-moz-tab-size", P::TabSize),
+    ("-moz-text-size-adjust", P::TextSizeAdjust),
+    ("color-adjust", P::PrintColorAdjust),
     ("-moz-appearance", P::Appearance),
 ];
 
@@ -370,6 +398,28 @@ impl Value {
 
 /// Longhands that also exist with a `-webkit-` prefix.
 const PREFIXED: &[PropertyId] = &[
+    P::TextSizeAdjust,
+    P::TextDecorationLine,
+    P::TextDecorationStyle,
+    P::TextDecorationColor,
+    P::TextDecorationSkipInk,
+    P::TextEmphasisStyle,
+    P::TextEmphasisColor,
+    P::TextEmphasisPosition,
+    P::FontFeatureSettings,
+    P::FontKerning,
+    P::FontVariantLigatures,
+    P::LineBreak,
+    P::HyphenateCharacter,
+    P::PrintColorAdjust,
+    P::Perspective,
+    P::PerspectiveOrigin,
+    P::TransformStyle,
+    P::BackfaceVisibility,
+    P::BoxDecorationBreak,
+    P::ShapeOutside,
+    P::ShapeMargin,
+    P::ShapeImageThreshold,
     P::Transform,
     P::TransformOrigin,
     P::BoxSizing,
@@ -414,6 +464,18 @@ const PREFIXED: &[PropertyId] = &[
     P::BackdropFilter,
     P::ClipPath,
     P::TextOrientation,
+    P::AnimationName,
+    P::AnimationDuration,
+    P::AnimationTimingFunction,
+    P::AnimationIterationCount,
+    P::AnimationDirection,
+    P::AnimationPlayState,
+    P::AnimationDelay,
+    P::AnimationFillMode,
+    P::TransitionProperty,
+    P::TransitionDuration,
+    P::TransitionTimingFunction,
+    P::TransitionDelay,
 ];
 
 impl Property {
@@ -676,12 +738,108 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             Ok(())
         }
         S::WhiteSpace => {
-            let v = p::white_space(i, cx)?;
-            let mode = match v {
+            let (mut kind, mut mode) = (None, None);
+            loop {
+                let known = [
+                    ("collapse", WhiteSpace::Normal),
+                    ("preserve", WhiteSpace::PreWrap),
+                    ("preserve-breaks", WhiteSpace::PreLine),
+                ];
+                if set(&mut mode, i, |i| p::text_wrap_mode(i, cx)) {
+                    continue;
+                }
+                let word = known.iter().find(|k| kind.is_none() && try_word(i, k.0));
+                match word {
+                    Some(k) => kind = Some(k.1),
+                    None => break,
+                }
+            }
+            if kind.is_none() && (mode.is_none() || !i.is_exhausted()) {
+                kind = Some(p::white_space(i, cx)?);
+            }
+            // `nowrap` alone was taken as whether lines wrap, which is the same.
+            let kind = kind.unwrap_or(WhiteSpace::Normal);
+            let own = match kind {
                 WhiteSpace::Nowrap | WhiteSpace::Pre => TextWrapMode::Nowrap,
                 _ => TextWrapMode::Wrap,
             };
-            out.extend([Value::WhiteSpace(v), Value::TextWrapMode(mode)]);
+            let mode = mode.unwrap_or(own);
+            let kind = match (kind, mode) {
+                (WhiteSpace::Normal, TextWrapMode::Nowrap) => WhiteSpace::Nowrap,
+                (WhiteSpace::PreWrap, TextWrapMode::Nowrap) => WhiteSpace::Pre,
+                (kind, _) => kind,
+            };
+            out.extend([Value::WhiteSpace(kind), Value::TextWrapMode(mode)]);
+            Ok(())
+        }
+        S::TextEmphasis => {
+            let (mut style, mut color) = (None, None);
+            while set(&mut style, i, |i| x::emphasis_style(i, cx))
+                || set(&mut color, i, |i| p::color(i, cx))
+            {}
+            if style.is_none() && color.is_none() {
+                return err();
+            }
+            out.push(Value::TextEmphasisStyle(
+                style.unwrap_or(EmphasisStyle::None),
+            ));
+            out.push(Value::TextEmphasisColor(color.unwrap_or(Color::Current)));
+            Ok(())
+        }
+        S::TextStroke => {
+            let (mut width, mut color) = (None, None);
+            while set(&mut width, i, |i| p::line_width(i, cx))
+                || set(&mut color, i, |i| p::color(i, cx))
+            {}
+            if width.is_none() && color.is_none() {
+                return err();
+            }
+            out.push(Value::TextStrokeWidth(width.unwrap_or(0.0)));
+            out.push(Value::TextStrokeColor(color.unwrap_or(Color::Current)));
+            Ok(())
+        }
+        S::TextBox => {
+            let (mut trim, mut edge) = (None, None);
+            if !try_word(i, "normal") {
+                while set(&mut trim, i, |i| p::text_box_trim(i, cx))
+                    || set(&mut edge, i, |i| x::text_box_edge(i, cx))
+                {}
+                if trim.is_none() && edge.is_none() {
+                    return err();
+                }
+                trim = trim.or(Some(TextBoxTrim::TrimBoth));
+            }
+            out.push(Value::TextBoxTrim(trim.unwrap_or(TextBoxTrim::None)));
+            out.push(Value::TextBoxEdge(edge.unwrap_or_default()));
+            Ok(())
+        }
+        S::BorderImage | S::MaskBorder => image_border(s == S::MaskBorder, i, cx, out),
+        S::Offset => {
+            let position = i.try_parse(|i| x::offset_position(i, cx)).ok();
+            let path = i.try_parse(|i| x::offset_path(i, cx)).ok();
+            if position.is_none() && path.is_none() {
+                return err();
+            }
+            let (mut distance, mut turn, mut anchor) = (None, None, None);
+            if path.is_some() {
+                while set(&mut distance, i, |i| p::length_percentage(i, cx))
+                    || set(&mut turn, i, |i| x::offset_rotate(i, cx))
+                {}
+            }
+            if slash(i) {
+                anchor = x::auto_position(i, cx)?;
+            }
+            let turn = turn.unwrap_or(OffsetRotate {
+                auto: true,
+                angle: 0.0,
+            });
+            out.extend([
+                Value::OffsetPosition(position.unwrap_or(OffsetPosition::Normal)),
+                Value::OffsetPath(path.flatten()),
+                Value::OffsetDistance(distance.unwrap_or(LengthPercentage::ZERO)),
+                Value::OffsetRotate(turn),
+                Value::OffsetAnchor(anchor),
+            ]);
             Ok(())
         }
         S::Border
@@ -699,18 +857,63 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             }
             Ok(())
         }
+        S::Animation => crate::motion::animation(i, cx, out),
+        S::Transition => crate::motion::transition(i, cx, out),
         S::BorderRadius => border_radius(i, cx, out),
         S::Background => background(i, cx, out),
         S::Mask => mask(i, cx, out),
-        S::Font => font(i, cx, out),
+        S::Font => {
+            font(i, cx, out)?;
+            // What the shorthand cannot say goes back to the start.
+            out.extend([
+                Value::FontVariantLigatures(LigatureSet::NONE),
+                Value::FontVariantNumeric(NumericSet::NONE),
+                Value::FontVariantEastAsian(EastAsianSet::NONE),
+                Value::FontVariantPosition(FontVariantPosition::Normal),
+                Value::FontVariantEmoji(FontVariantEmoji::Normal),
+                Value::FontKerning(FontKerning::Auto),
+                Value::FontFeatureSettings(List::EMPTY),
+                Value::FontVariationSettings(List::EMPTY),
+                Value::FontSizeAdjust(None),
+                Value::FontLanguageOverride(None),
+                Value::FontOpticalSizing(OpticalSizing::Auto),
+            ]);
+            Ok(())
+        }
         S::FontVariant => {
-            let mut caps = FontVariantCaps::Normal;
-            while let Ok(word) = i.expect_ident_cloned() {
-                if let Some(c) = FontVariantCaps::from_keyword(&word) {
-                    caps = c;
+            let (mut ligatures, mut numeric) = (LigatureSet::NONE, NumericSet::NONE);
+            let (mut asian, mut caps) = (EastAsianSet::NONE, None);
+            let (mut position, mut emoji) = (None, None);
+            if !try_word(i, "normal") {
+                let mut any = false;
+                // `none` is about ligatures, and stands alone.
+                while ligatures.add(i)
+                    || numeric.add(i)
+                    || asian.add(i)
+                    || set(&mut caps, i, |i| p::font_variant_caps(i, cx))
+                    || set(&mut position, i, |i| p::font_variant_position(i, cx))
+                    || set(&mut emoji, i, |i| p::font_variant_emoji(i, cx))
+                {
+                    any = true;
+                    if ligatures.has("none") {
+                        break;
+                    }
+                }
+                let normal = caps == Some(FontVariantCaps::Normal)
+                    || position == Some(FontVariantPosition::Normal)
+                    || emoji == Some(FontVariantEmoji::Normal);
+                if !any || normal {
+                    return err();
                 }
             }
-            out.push(Value::FontVariantCaps(caps));
+            out.extend([
+                Value::FontVariantLigatures(ligatures),
+                Value::FontVariantCaps(caps.unwrap_or(FontVariantCaps::Normal)),
+                Value::FontVariantNumeric(numeric),
+                Value::FontVariantEastAsian(asian),
+                Value::FontVariantPosition(position.unwrap_or(FontVariantPosition::Normal)),
+                Value::FontVariantEmoji(emoji.unwrap_or(FontVariantEmoji::Normal)),
+            ]);
             Ok(())
         }
         S::FontSynthesis => {
@@ -1056,6 +1259,61 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         Value::MaskClip(clips.into()),
         Value::MaskComposite(composites.into()),
     ]);
+    Ok(())
+}
+
+/// `border-image` and `mask-border`.
+fn image_border(mask: bool, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let (mut source, mut slice, mut repeat, mut mode) = (None, None, None, None);
+    let (mut width, mut outset) = (None, None);
+    let mut any = false;
+    loop {
+        if set(&mut slice, i, |i| x::image_slice(i, cx)) {
+            if slash(i) {
+                width = i.try_parse(|i| x::image_width(i, cx)).ok();
+                if slash(i) {
+                    outset = Some(x::image_outset(i, cx)?);
+                } else if width.is_none() {
+                    return err();
+                }
+            }
+        } else if !(set(&mut source, i, |i| x::image_source(i, cx))
+            || set(&mut repeat, i, |i| x::image_repeat(i, cx))
+            || mask && set(&mut mode, i, |i| p::mask_border_mode(i, cx)))
+        {
+            break;
+        }
+        any = true;
+    }
+    if !any {
+        return err();
+    }
+    let source = source.unwrap_or(BackgroundImage::None);
+    let repeat = repeat.unwrap_or(ImageRepeat {
+        x: BorderRepeat::Stretch,
+        y: BorderRepeat::Stretch,
+    });
+    let outset = outset.unwrap_or([const { ImageSide::Number(0.0) }; 4]);
+    if mask {
+        out.extend([
+            Value::MaskBorderSource(source),
+            Value::MaskBorderSlice(slice.unwrap_or(ImageSlice::NOTHING)),
+            Value::MaskBorderWidth(width.unwrap_or([const { ImageSide::Auto }; 4])),
+            Value::MaskBorderOutset(outset),
+            Value::MaskBorderRepeat(repeat),
+            Value::MaskBorderMode(mode.unwrap_or(MaskBorderMode::Alpha)),
+        ]);
+    } else {
+        // `border` should reset these, too, but does not: every border on a
+        // page would have to pay for it.
+        out.extend([
+            Value::BorderImageSource(source),
+            Value::BorderImageSlice(slice.unwrap_or(ImageSlice::FULL)),
+            Value::BorderImageWidth(width.unwrap_or([const { ImageSide::Number(1.0) }; 4])),
+            Value::BorderImageOutset(outset),
+            Value::BorderImageRepeat(repeat),
+        ]);
+    }
     Ok(())
 }
 

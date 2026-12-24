@@ -1,8 +1,11 @@
-//! Computed values as text, for `getComputedStyle`: the grid properties.
+//! Computed values as text, for `getComputedStyle`.
 
 use std::fmt::Write;
 
-use crate::properties::ComputedStyle;
+use crate::motion::Time;
+use crate::properties::{ComputedStyle, PropertyId, Value};
+use crate::short_text::sides as four;
+use crate::shorthands::{Flow, Property};
 use crate::values::*;
 
 fn number(v: f32) -> String {
@@ -11,14 +14,14 @@ fn number(v: f32) -> String {
     (v + 0.0).to_string()
 }
 
-fn ident(name: &str) -> String {
+pub(crate) fn ident(name: &str) -> String {
     let mut out = String::new();
     // Writing to a string does not fail.
     let _ = cssparser::serialize_identifier(name, &mut out);
     out
 }
 
-fn all<T>(list: &[T], sep: &str, f: impl Fn(&T) -> String) -> String {
+pub(crate) fn all<T>(list: &[T], sep: &str, f: impl Fn(&T) -> String) -> String {
     list.iter().map(f).collect::<Vec<_>>().join(sep)
 }
 
@@ -205,4 +208,583 @@ pub fn grid_value(style: &ComputedStyle, property: &str) -> Option<String> {
         "grid-area" => lines(&[top, left, bottom, right], &[0, 0, 0, 1]),
         _ => return None,
     })
+}
+
+fn px(v: f32) -> String {
+    format!("{}px", number(v))
+}
+
+fn rgba(c: Rgba) -> String {
+    if c.a == 255 {
+        return format!("rgb({}, {}, {})", c.r, c.g, c.b);
+    }
+    // Two digits if they are enough to get the same byte again.
+    let exact = f64::from(c.a) / 255.0;
+    let mut alpha = (exact * 100.0).round() / 100.0;
+    if (alpha * 255.0).round() != f64::from(c.a) {
+        alpha = (exact * 1000.0).round() / 1000.0;
+    }
+    format!("rgba({}, {}, {}, {alpha})", c.r, c.g, c.b)
+}
+
+fn or_auto(l: &LengthOrAuto) -> String {
+    match l {
+        LengthOrAuto::Auto => "auto".into(),
+        LengthOrAuto::Length(l) => length(l),
+    }
+}
+
+pub(crate) fn position(p: &Position2D) -> String {
+    format!("{} {}", length(&p.x), length(&p.y))
+}
+
+/// Values of which the second is left out if it is like the first.
+fn pair(a: String, b: String) -> String {
+    match a == b {
+        true => a,
+        false => format!("{a} {b}"),
+    }
+}
+
+/// One transform function.
+pub(crate) fn transform(op: &TransformOp) -> String {
+    let zero = |l: &LengthPercentage| *l == LengthPercentage::ZERO;
+    match op {
+        TransformOp::Matrix(m) => format!("matrix({})", m.map(number).join(", ")),
+        TransformOp::Translate(x, y) if zero(y) => format!("translate({})", length(x)),
+        TransformOp::Translate(x, y) => format!("translate({}, {})", length(x), length(y)),
+        TransformOp::Scale(x, y) if x == y => format!("scale({})", number(*x)),
+        TransformOp::Scale(x, y) => format!("scale({}, {})", number(*x), number(*y)),
+        TransformOp::Rotate(a) => format!("rotate({}deg)", number(*a)),
+        TransformOp::Skew(x, y) => format!("skew({}deg, {}deg)", number(*x), number(*y)),
+    }
+}
+
+fn filter(f: &FilterFunction, current: Rgba) -> String {
+    use FilterFunction::*;
+    let (name, v) = match f {
+        Blur(v) => return format!("blur({})", px(*v)),
+        HueRotate(v) => return format!("hue-rotate({}deg)", number(*v)),
+        DropShadow { x, y, blur, color } => {
+            let color = rgba(color.resolve(current));
+            return format!("drop-shadow({color} {} {} {})", px(*x), px(*y), px(*blur));
+        }
+        Url => return "none".into(),
+        Brightness(v) => ("brightness", v),
+        Contrast(v) => ("contrast", v),
+        Grayscale(v) => ("grayscale", v),
+        Invert(v) => ("invert", v),
+        Opacity(v) => ("opacity", v),
+        Saturate(v) => ("saturate", v),
+        Sepia(v) => ("sepia", v),
+    };
+    format!("{name}({})", number(*v))
+}
+
+fn shadow(s: &Shadow, current: Rgba, is_box: bool) -> String {
+    let mut out = rgba(s.color.resolve(current));
+    for v in [s.x, s.y, s.blur] {
+        out = format!("{out} {}", px(v));
+    }
+    if is_box {
+        out = format!("{out} {}", px(s.spread));
+    }
+    out + if s.inset { " inset" } else { "" }
+}
+
+pub(crate) fn shape(c: &ClipPath) -> String {
+    let radius = |r: &ShapeRadius| match r {
+        ShapeRadius::ClosestSide => "closest-side".into(),
+        ShapeRadius::FarthestSide => "farthest-side".into(),
+        ShapeRadius::Length(l) => length(l),
+    };
+    let rule = |evenodd: bool| if evenodd { "evenodd, " } else { "" };
+    match c {
+        ClipPath::Inset(sides, corners) => {
+            let mut out = format!("inset({}", four(&sides.each_ref().map(length)));
+            if corners
+                .iter()
+                .any(|c| c.x != LengthPercentage::ZERO || c.y != LengthPercentage::ZERO)
+            {
+                let x = four(&corners.each_ref().map(|c| length(&c.x)));
+                let y = four(&corners.each_ref().map(|c| length(&c.y)));
+                let _ = match x == y {
+                    true => write!(out, " round {x}"),
+                    false => write!(out, " round {x} / {y}"),
+                };
+            }
+            out + ")"
+        }
+        ClipPath::Circle(ShapeRadius::ClosestSide, p) => format!("circle(at {})", position(p)),
+        ClipPath::Circle(r, p) => format!("circle({} at {})", radius(r), position(p)),
+        ClipPath::Ellipse([ShapeRadius::ClosestSide, ShapeRadius::ClosestSide], p) => {
+            format!("ellipse(at {})", position(p))
+        }
+        ClipPath::Ellipse([x, y], p) => {
+            format!("ellipse({} {} at {})", radius(x), radius(y), position(p))
+        }
+        ClipPath::Polygon(points, r) => {
+            let points = all(points, ", ", |p| {
+                format!("{} {}", length(&p.0), length(&p.1))
+            });
+            format!("polygon({}{points})", rule(*r))
+        }
+        ClipPath::Path(d, r) => format!("path({}\"{d}\")", rule(*r)),
+        ClipPath::Other => "none".into(),
+    }
+}
+
+pub(crate) fn string(s: &str) -> String {
+    let mut out = String::new();
+    // Writing to a string does not fail.
+    let _ = cssparser::serialize_string(s, &mut out);
+    out
+}
+
+fn counter_style(s: &ListStyleType) -> String {
+    match s {
+        ListStyleType::None => "none",
+        ListStyleType::Disc => "disc",
+        ListStyleType::Circle => "circle",
+        ListStyleType::Square => "square",
+        ListStyleType::Decimal => "decimal",
+        ListStyleType::DecimalLeadingZero => "decimal-leading-zero",
+        ListStyleType::LowerAlpha => "lower-alpha",
+        ListStyleType::UpperAlpha => "upper-alpha",
+        ListStyleType::LowerRoman => "lower-roman",
+        ListStyleType::UpperRoman => "upper-roman",
+        ListStyleType::LowerGreek => "lower-greek",
+        ListStyleType::DisclosureOpen => "disclosure-open",
+        ListStyleType::DisclosureClosed => "disclosure-closed",
+        ListStyleType::String(s) => return string(s),
+        ListStyleType::Named(n) => return ident(n),
+    }
+    .into()
+}
+
+fn stops(list: &[ColorStop], current: Rgba, turn: bool) -> String {
+    all(list, ", ", |s| {
+        let color = rgba(s.color.resolve(current));
+        match &s.position {
+            None => color,
+            Some(LengthPercentage::Percent(f)) if turn => {
+                format!("{color} {}deg", number(f * 360.0))
+            }
+            Some(p) => format!("{color} {}", length(p)),
+        }
+    })
+}
+
+/// An image. The colours are those of the element.
+pub(crate) fn image(i: &BackgroundImage, current: Rgba) -> String {
+    let kind = |repeating: bool, name: &str| match repeating {
+        true => format!("repeating-{name}-gradient("),
+        false => format!("{name}-gradient("),
+    };
+    let half = LengthPercentage::Percent(0.5);
+    let at = |p: &Position2D| match p.x == half && p.y == half {
+        true => None,
+        false => Some(format!("at {}", position(p))),
+    };
+    let start = |parts: [Option<String>; 2]| {
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        match parts.is_empty() {
+            true => String::new(),
+            false => parts.join(" ") + ", ",
+        }
+    };
+    match i {
+        BackgroundImage::None | BackgroundImage::Unsupported => "none".into(),
+        BackgroundImage::Url(u) => format!("url({})", string(u)),
+        BackgroundImage::LinearGradient(g) => {
+            let to = match g.direction {
+                GradientDirection::Angle(180.0) => String::new(),
+                GradientDirection::Angle(a) => format!("{}deg, ", number(a)),
+                GradientDirection::Corner(right, bottom) => format!(
+                    "to {} {}, ",
+                    if right { "right" } else { "left" },
+                    if bottom { "bottom" } else { "top" }
+                ),
+            };
+            let stops = stops(&g.stops, current, false);
+            format!("{}{to}{stops})", kind(g.repeating, "linear"))
+        }
+        BackgroundImage::RadialGradient(g) => {
+            let circle = if g.circle { "circle" } else { "" };
+            let named = |s: &str| format!("{circle} {s}").trim().to_owned();
+            let size = match &g.size {
+                RadialSize::FarthestCorner => circle.to_owned(),
+                RadialSize::ClosestSide => named("closest-side"),
+                RadialSize::ClosestCorner => named("closest-corner"),
+                RadialSize::FarthestSide => named("farthest-side"),
+                RadialSize::Radii(x, _) if g.circle => length(x),
+                RadialSize::Radii(x, y) => format!("{} {}", length(x), length(y)),
+            };
+            let size = Some(size).filter(|s| !s.is_empty());
+            let start = start([size, at(&g.position)]);
+            let stops = stops(&g.stops, current, false);
+            format!("{}{start}{stops})", kind(g.repeating, "radial"))
+        }
+        BackgroundImage::ConicGradient(g) => {
+            let from = (g.from != 0.0).then(|| format!("from {}deg", number(g.from)));
+            let start = start([from, at(&g.position)]);
+            let stops = stops(&g.stops, current, true);
+            format!("{}{start}{stops})", kind(g.repeating, "conic"))
+        }
+    }
+}
+
+pub(crate) fn none_or<T>(list: &[T], sep: &str, f: impl Fn(&T) -> String) -> String {
+    match list {
+        [] => "none".into(),
+        list => all(list, sep, f),
+    }
+}
+
+/// The computed value of a longhand as text, where that does not need the
+/// layout. `None` for unknown properties and for a few whose values nobody
+/// has asked for yet, like gradients.
+pub fn property_value(style: &ComputedStyle, property: &str) -> Option<String> {
+    if let Some(v) = grid_value(style, property) {
+        return Some(v);
+    }
+    let (id, logical) = match Property::look_up(property)? {
+        (Property::Long(id), logical) => (id, logical),
+        // Of the sides of the text only for text that runs as usual.
+        (Property::Short(s), logical) => {
+            let flow = Flow {
+                mode: style.text.writing_mode,
+                direction: style.text.direction,
+            };
+            let first = s.longhands().first().copied()?;
+            return match logical && flow.physical(first) != first {
+                true => None,
+                false => crate::short_text::shorthand_value(style, s),
+            };
+        }
+    };
+    let flow = Flow {
+        mode: style.text.writing_mode,
+        direction: style.text.direction,
+    };
+    long_value(style, if logical { flow.physical(id) } else { id })
+}
+
+/// The same for a longhand.
+pub(crate) fn long_value(style: &ComputedStyle, id: PropertyId) -> Option<String> {
+    if id.name().starts_with("grid-") || id == PropertyId::FitTolerance {
+        return grid_value(style, id.name());
+    }
+    value_text(style, style.value(id))
+}
+
+/// A value as if it was one of this style.
+pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> {
+    let current = style.text.color;
+    let color = |c: Color| rgba(c.resolve(current));
+    macro_rules! texts {
+        ($value:expr; $($($id:ident)|+ ($v:pat) => $e:expr;)*) => {
+            match $value {
+                $($(Value::$id($v) => $e,)+)*
+                _ => return None,
+            }
+        };
+    }
+    let seconds = |l: &List<Time>| match &**l {
+        [] => "0s".into(),
+        l => all(l, ", ", |t| format!("{}s", number((t.0 / 1000.0) as f32))),
+    };
+    let words = |v: Vec<&'static str>, initial: &str| match v.is_empty() {
+        true => initial.to_owned(),
+        false => v.join(", "),
+    };
+    macro_rules! keywords {
+        ($l:expr, $initial:literal) => {
+            words($l.iter().map(|k| k.as_str()).collect(), $initial)
+        };
+    }
+    Some(texts! { value;
+        Display(v) => v.as_str().into();
+        Position(v) => v.as_str().into();
+        Float(v) => v.as_str().into();
+        Clear(v) => v.as_str().into();
+        Visibility(v) => v.as_str().into();
+        OverflowX | OverflowY(v) => v.as_str().into();
+        BoxSizing(v) => v.as_str().into();
+        ContentVisibility(v) => v.as_str().into();
+        BorderCollapse(v) => v.as_str().into();
+        FlexDirection(v) => v.as_str().into();
+        FlexWrap(v) => v.as_str().into();
+        ObjectFit(v) => v.as_str().into();
+        PointerEvents(v) => v.as_str().into();
+        MixBlendMode(v) => v.as_str().into();
+        TextTransform(v) => v.as_str().into();
+        JustifyContent | JustifyItems | JustifySelf | AlignContent | AlignItems
+        | AlignSelf(v) => v.as_str().into();
+        BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle | ColumnRuleStyle
+        | OutlineStyle(v) => v.as_str().into();
+        TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
+        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
+        PerspectiveOrigin(v) => position(&v);
+        CaretColor(v) => v.map_or("auto".into(), color);
+        TextUnderlineOffset(v) => v.map_or("auto".into(), |v| length(&v));
+        TextStrokeWidth(v) => px(v);
+        FontFeatureSettings(v) => crate::more::settings_text(&v, true);
+        FontVariationSettings(v) => crate::more::settings_text(&v, false);
+        FontLanguageOverride(v) => v.map_or("normal".into(), |v| string(&v));
+        HyphenateCharacter(v) => v.map_or("auto".into(), |v| string(&v));
+        ViewTransitionName(v) => v.map_or("none".into(), |v| ident(&v));
+        Perspective(v) => v.map_or("none".into(), px);
+        BackgroundBlendMode(v) => keywords!(v, "normal");
+        OffsetAnchor(v) => v.map_or("auto".into(), |v| position(&v));
+        ScrollBehavior | ScrollbarGutter | TextUnderlinePosition | ScrollSnapStop | ScrollbarWidth | OverscrollBehaviorX | OverscrollBehaviorY
+        | ContainerType | FontVariantCaps | ImageRendering | ListStylePosition | ColumnFill | ColumnSpan | TextOverflow | CaptionSide | EmptyCells | TableLayout | Hyphens
+        | OverflowWrap | TextAlign | TextWrapMode | TextWrapStyle | WhiteSpace | WordBreak
+        | TextDecorationStyle | Cursor | UserSelect | Direction | TextCombineUpright
+        | TextOrientation | UnicodeBidi | WritingMode | FontStyle | BreakBefore | BreakAfter
+        | BreakInside | Appearance | FontSynthesisWeight | FontSynthesisStyle
+        | FontSynthesisSmallCaps(v) => v.as_str().into();
+        FontFamily(v) => crate::short_text::families(&v);
+        MaskComposite(v) => keywords!(v, "add");
+        BackgroundAttachment(v) => keywords!(v, "scroll");
+        BackgroundOrigin(v) => keywords!(v, "padding-box");
+        BackgroundClip | MaskOrigin | MaskClip(v) => keywords!(v, "border-box");
+        BackgroundRepeat | MaskRepeat(v) => match &*v {
+            [] => "repeat".into(),
+            v => all(v, ", ", |r| match (r.x, r.y) {
+                (RepeatMode::Repeat, RepeatMode::NoRepeat) => "repeat-x".into(),
+                (RepeatMode::NoRepeat, RepeatMode::Repeat) => "repeat-y".into(),
+                (x, y) => pair(x.as_str().into(), y.as_str().into()),
+            }),
+        };
+        ListStyleImage(v) => v.map_or("none".into(), |u| format!("url({})", string(&u)));
+        ListStyleType(v) => counter_style(&v);
+        Isolation(v) => if v == Effect::None { "auto" } else { "isolate" }.into();
+        Contain(v) => {
+            use crate::values::Contain as C;
+            let sizes = [(C::SIZE, "size"), (C::INLINE_SIZE, "inline-size")];
+            let size = sizes.into_iter().find(|s| v.has(s.0));
+            let rest = [(C::LAYOUT, "layout"), (C::STYLE, "style"), (C::PAINT, "paint")];
+            let rest: Vec<_> = rest.into_iter().filter(|r| v.has(r.0)).collect();
+            match (size, rest.len()) {
+                (Some((C::SIZE, _)), 3) => "strict".into(),
+                (None, 3) => "content".into(),
+                (None, 0) => "none".into(),
+                _ => size.iter().chain(&rest).map(|r| r.1).collect::<Vec<_>>().join(" "),
+            }
+        };
+        ContainerName(v) => match &v.0 {
+            None => "none".into(),
+            Some(n) => all(n, " ", |n| ident(n)),
+        };
+        ContainIntrinsicWidth | ContainIntrinsicHeight(v) => {
+            let size = v.px().map_or("none".into(), px);
+            if v.is_auto() { format!("auto {size}") } else { size }
+        };
+        Quotes(v) => match v {
+            crate::values::Quotes::Auto => "auto".into(),
+            crate::values::Quotes::None => "none".into(),
+            crate::values::Quotes::Pairs(p) => {
+                all(&p, " ", |p| format!("{} {}", string(&p.0), string(&p.1)))
+            }
+        };
+        CounterReset | CounterIncrement | CounterSet(v) => {
+            none_or(&v, " ", |c| format!("{} {}", ident(&c.name), c.value))
+        };
+        Content(v) => match v {
+            crate::values::Content::Normal => "normal".into(),
+            crate::values::Content::None => "none".into(),
+            crate::values::Content::Items(l) => all(&l, " ", |i| match i {
+                ContentItem::String(s) => string(s),
+                ContentItem::Url(u) => format!("url({})", string(u)),
+                ContentItem::Attr(a) => format!("attr({})", ident(a)),
+                ContentItem::Counter(n, crate::values::ListStyleType::Decimal) => {
+                    format!("counter({})", ident(n))
+                }
+                ContentItem::Counter(n, s) => {
+                    format!("counter({}, {})", ident(n), counter_style(s))
+                }
+                ContentItem::Counters(n, t, crate::values::ListStyleType::Decimal) => {
+                    format!("counters({}, {})", ident(n), string(t))
+                }
+                ContentItem::Counters(n, t, s) => {
+                    format!("counters({}, {}, {})", ident(n), string(t), counter_style(s))
+                }
+                ContentItem::OpenQuote => "open-quote".into(),
+                ContentItem::CloseQuote => "close-quote".into(),
+                ContentItem::NoOpenQuote => "no-open-quote".into(),
+                ContentItem::NoCloseQuote => "no-close-quote".into(),
+            }),
+        };
+        TextDecorationLine(v) => {
+            let all = [
+                (v.underline, "underline"),
+                (v.overline, "overline"),
+                (v.line_through, "line-through"),
+            ];
+            let said: Vec<_> = all.iter().filter(|a| a.0).map(|a| a.1).collect();
+            none_or(&said, " ", |s| (*s).into())
+        };
+        Clip(v) => v.map_or("auto".into(), |c| {
+            let sides = [&c.top, &c.right, &c.bottom, &c.left];
+            format!("rect({})", all(&sides, ", ", |s| or_auto(s)))
+        });
+        ScrollSnapAlign(v) => pair(v.block.as_str().into(), v.inline.as_str().into());
+        ScrollSnapType(v) => match v.mandatory {
+            true => format!("{} mandatory", v.axis.as_str()),
+            false => v.axis.as_str().into(),
+        };
+        Color(v) => rgba(v);
+        BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor | BackgroundColor
+        | TextDecorationColor | ColumnRuleColor | OutlineColor(v) => color(v);
+        AccentColor(v) => v.map_or("auto".into(), color);
+        ScrollbarColor(v) => v.map_or("auto".into(), |v| {
+            format!("{} {}", color(v[0]), color(v[1]))
+        });
+        LetterSpacing(v) => if v == 0.0 { "normal".into() } else { px(v) };
+        FontSize | WordSpacing | BorderTopWidth | BorderRightWidth | BorderBottomWidth
+        | BorderLeftWidth | ColumnRuleWidth | OutlineWidth | OutlineOffset | ScrollMarginTop
+        | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft(v) => px(v);
+        Opacity | FlexGrow | FlexShrink | TabSize(v) => number(v);
+        FontWeight(v) => v.to_string();
+        FontStretch(v) => format!("{}%", number(v * 100.0));
+        Order(v) => v.to_string();
+        ZIndex(v) => match v {
+            crate::values::ZIndex::Auto => "auto".into(),
+            crate::values::ZIndex::Index(i) => i.to_string(),
+        };
+        ColumnCount(v) => v.map_or("auto".into(), |v| v.to_string());
+        LineClamp(v) => v.map_or("none".into(), |v| v.to_string());
+        ColumnWidth | TextDecorationThickness(v) => v.map_or("auto".into(), px);
+        MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right | Bottom | Left
+        | ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom
+        | ScrollPaddingLeft(v) => or_auto(&v);
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | TextIndent(v) => length(&v);
+        RowGap(v) => if style.rare.row_gap_normal { "normal".into() } else { length(&v) };
+        ColumnGap(v) => if style.rare.column_gap_normal { "normal".into() } else { length(&v) };
+        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight(v) => match v {
+            Size::Auto => "auto".into(),
+            Size::None => "none".into(),
+            Size::MinContent => "min-content".into(),
+            Size::MaxContent => "max-content".into(),
+            Size::Length(l) => length(&l),
+            Size::FitContent => "fit-content".into(),
+            Size::Stretch => "stretch".into(),
+        };
+        FlexBasis(v) => match v {
+            crate::values::FlexBasis::Auto => "auto".into(),
+            crate::values::FlexBasis::Content => "content".into(),
+            crate::values::FlexBasis::Length(l) => length(&l),
+            crate::values::FlexBasis::Size(s) => return value_text(style, Value::Width((*s).clone())),
+        };
+        LineHeight(v) => match v {
+            crate::values::LineHeight::Normal => "normal".into(),
+            crate::values::LineHeight::Number(v) => number(v),
+            crate::values::LineHeight::Px(v) => px(v),
+        };
+        VerticalAlign(v) => match v {
+            crate::values::VerticalAlign::Length(l) => length(&l),
+            crate::values::VerticalAlign::Baseline => "baseline".into(),
+            crate::values::VerticalAlign::Sub => "sub".into(),
+            crate::values::VerticalAlign::Super => "super".into(),
+            crate::values::VerticalAlign::TextTop => "text-top".into(),
+            crate::values::VerticalAlign::TextBottom => "text-bottom".into(),
+            crate::values::VerticalAlign::Middle => "middle".into(),
+            crate::values::VerticalAlign::Top => "top".into(),
+            crate::values::VerticalAlign::Bottom => "bottom".into(),
+        };
+        BorderSpacing(v) => pair(px(v.x), px(v.y));
+        BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius
+        | BorderBottomLeftRadius(v) => pair(length(&v.x), length(&v.y));
+        TransformOrigin | ObjectPosition(v) => position(&v);
+        BackgroundPosition | MaskPosition(v) => match &*v {
+            [] => "0% 0%".into(),
+            v => all(v, ", ", position),
+        };
+        BackgroundSize | MaskSize(v) => match &*v {
+            [] => "auto".into(),
+            v => all(v, ", ", |s| match s {
+                crate::values::BackgroundSize::Cover => "cover".into(),
+                crate::values::BackgroundSize::Contain => "contain".into(),
+                crate::values::BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto) => {
+                    "auto".into()
+                }
+                crate::values::BackgroundSize::Size(x, y) => {
+                    format!("{} {}", or_auto(x), or_auto(y))
+                }
+            }),
+        };
+        BackgroundImage | MaskImage(v) => none_or(&v, ", ", |i| image(i, current));
+        BoxShadow(v) => none_or(&v, ", ", |s| shadow(s, current, true));
+        TextShadow(v) => none_or(&v, ", ", |s| shadow(s, current, false));
+        Filter | BackdropFilter(v) => none_or(&v, " ", |f| filter(f, current));
+        Transform(v) => none_or(&v, " ", transform);
+        Translate(v) => none_or(&v, " ", |op| match op {
+            TransformOp::Translate(x, y) if *y == LengthPercentage::ZERO => length(x),
+            TransformOp::Translate(x, y) => format!("{} {}", length(x), length(y)),
+            op => transform(op),
+        });
+        Rotate(v) => none_or(&v, " ", |op| match op {
+            TransformOp::Rotate(a) => format!("{}deg", number(*a)),
+            op => transform(op),
+        });
+        Scale(v) => none_or(&v, " ", |op| match op {
+            TransformOp::Scale(x, y) => pair(number(*x), number(*y)),
+            op => transform(op),
+        });
+        ClipPath(v) => v.map_or("none".into(), |c| shape(&c));
+        AspectRatio(v) => match (v.auto, v.ratio) {
+            (_, None) => "auto".into(),
+            (true, Some(r)) => format!("auto {} / 1", number(r)),
+            (false, Some(r)) => format!("{} / 1", number(r)),
+        };
+        AnimationName(v) => none_or(&v, ", ", |n| match n.0.as_deref() {
+            None => "none".into(),
+            // Only a string can be such a name.
+            Some(n) if n.eq_ignore_ascii_case("none")
+                || n.eq_ignore_ascii_case("default")
+                || crate::parse::is_css_wide(n) => string(n),
+            Some(n) => ident(n),
+        });
+        AnimationDuration | AnimationDelay | TransitionDuration | TransitionDelay(v) => seconds(&v);
+        AnimationTimingFunction | TransitionTimingFunction(v) => match &*v {
+            [] => "ease".into(),
+            v => all(v, ", ", |e| e.to_string()),
+        };
+        AnimationIterationCount(v) => match &*v {
+            [] => "1".into(),
+            v => all(v, ", ", |n| match n.is_infinite() {
+                true => "infinite".into(),
+                false => number(*n),
+            }),
+        };
+        AnimationDirection(v) => keywords!(v, "normal");
+        AnimationFillMode(v) => keywords!(v, "none");
+        AnimationPlayState(v) => keywords!(v, "running");
+        AnimationComposition(v) => keywords!(v, "replace");
+        TransitionBehavior(v) => keywords!(v, "normal");
+        TransitionProperty(v) => match &*v {
+            [] => "all".into(),
+            v => all(v, ", ", |p| match p {
+                crate::motion::TransitionProperty::None => "none".into(),
+                crate::motion::TransitionProperty::All => "all".into(),
+                crate::motion::TransitionProperty::Named(n) => ident(n),
+            }),
+        };
+    })
+}
+
+/// A colour for a custom property.
+pub(crate) fn color(c: Rgba) -> String {
+    rgba(c)
+}
+
+/// A length or percentage for a custom property.
+pub(crate) fn length_text(l: &LengthPercentage) -> String {
+    length(l)
+}
+
+/// A number with a unit for a custom property.
+pub(crate) fn with_unit(v: f32, unit: &str) -> String {
+    format!("{}{unit}", number(v))
 }

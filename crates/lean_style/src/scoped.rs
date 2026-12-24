@@ -199,7 +199,7 @@ impl ScopedSheets {
     }
 
     /// `@keyframes` rules of all shadow trees whose `@media` matches.
-    pub fn keyframes(&self, cx: &StyleContext) -> Vec<Keyframes> {
+    pub fn keyframes(&self, cx: &StyleContext) -> Vec<Rc<Keyframes>> {
         self.scopes()
             .flat_map(|(_, s)| s.set.keyframes(cx))
             .collect()

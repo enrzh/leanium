@@ -15,6 +15,8 @@ use lean_dom::{Document, Namespace, NodeId};
 use selectors::parser::AncestorHashes;
 use url::Url;
 
+use crate::animate::{Animations, Before, Was};
+use crate::cascade::With;
 use crate::collect::{collect_sheets, SheetSet};
 use crate::containers::{Containers, Questions};
 use crate::declarations::{parse_style_attribute, Block, Decl};
@@ -33,7 +35,7 @@ use crate::scope::{ScopeRules, Shadows};
 use crate::scoped::{Scope, ScopedSheets};
 use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tree};
 use crate::slots::Slots;
-use crate::stylesheet::Stylesheet;
+use crate::stylesheet::{Keyframes, Stylesheet};
 use crate::values::*;
 use crate::vars::{CustomProperties, Names, NamesUsed, Registry};
 use crate::within::{self, Scopes};
@@ -136,16 +138,18 @@ fn ua_sheets() -> [Rc<Stylesheet>; 2] {
 /// Large documents are matched on several threads (see
 /// [`StyleContext::threads`]); the result does not depend on that.
 pub fn compute_styles_with(doc: &Document, cx: &StyleContext, sheets: &SheetSet) -> StyleMap {
-    compute_in(doc, cx, sheets, Containers::default()).0
+    compute_in(doc, cx, sheets, Containers::default(), None).0
 }
 
 /// Computes styles with what is known about containers. Also returns what the
-/// sheets ask them.
+/// sheets ask them. `before` is the map that this one replaces, with its
+/// animations.
 pub(crate) fn compute_in(
     doc: &Document,
     cx: &StyleContext,
     sheets: &SheetSet,
     containers: Containers,
+    before: Option<(&Rc<StyleMap>, Box<Animations>)>,
 ) -> (StyleMap, Questions) {
     let mut map = StyleMap {
         font_faces: sheets.font_faces(cx),
@@ -168,6 +172,7 @@ pub(crate) fn compute_in(
     }
     let Some(root) = doc.document_element() else {
         map.containers = containers;
+        map.animations = before.map(|b| b.1);
         return (map, Questions::default());
     };
     let mut tree = Tree::new(doc, cx.states);
@@ -179,6 +184,9 @@ pub(crate) fn compute_in(
         tree.undefined = Some(&undefined);
     }
     engine.styler.containers = containers;
+    if let Some((old, animations)) = before {
+        engine.styler.go_on(old, animations);
+    }
     map.index.resize(doc.node_capacity() + 1, NONE);
     map.root = Some(root);
     map.link = engine.styler.hint_cx.link;
@@ -186,6 +194,8 @@ pub(crate) fn compute_in(
     map.styles = take(&mut engine.styler.styles);
     map.styles.shrink_to_fit();
     map.explicit = take(&mut engine.styler.explicit);
+    map.explicit_ids = engine.styler.explicit_ids;
+    map.animations = take(&mut engine.styler.animations);
     map.sized = take(&mut engine.styler.sized);
     map.names = take(&mut engine.styler.names);
     map.names.shrink_to_fit();
@@ -235,6 +245,7 @@ impl Basis {
         (cx.color_scheme == ColorScheme::Dark).hash(&mut h);
         (cx.media == MediaType::Print).hash(&mut h);
         cx.skip_hidden.hash(&mut h);
+        cx.reduced_motion.hash(&mut h);
         cx.states.is_some().hash(&mut h);
         (cx.shadow.is_some(), cx.is_defined.is_some()).hash(&mut h);
         doc.quirks_mode().hash(&mut h);
@@ -521,6 +532,7 @@ impl Engine {
             }
         }
         engine.styler.register_initial();
+        engine.styler.find_keyframes(tree, cx, sheets);
         engine.styler.rule_blocks = engine.styler.blocks.len();
         if engine.has_has() && tree_depth(tree, cx) > MAX_HAS_DEPTH {
             engine.drop_has();
@@ -666,7 +678,8 @@ impl Engine {
     pub fn resume(tree: &Tree, cx: &StyleContext, sheets: &SheetSet, map: &mut StyleMap) -> Self {
         let mut engine = Engine::new(tree, cx, sheets, true);
         engine.deep |= !Plan::new(0, 1, engine.has_has(), || tree_depth(tree, cx)).is_direct();
-        engine.styler.adopt(&mut map.styles);
+        let animations = map.animations.as_deref();
+        engine.styler.adopt(&mut map.styles, animations);
         engine.styler.live_styles = map.styles.len();
         if let Some(root) = map.root.and_then(|r| map.style_index(r)) {
             engine.styler.root_font_size = map.styles[root as usize].text.font_size;
@@ -888,7 +901,7 @@ pub(crate) struct Styled {
 }
 
 /// Parent style, list, hint block and inline block.
-type ResultKey = [u32; 4];
+pub(crate) type ResultKey = [u32; 4];
 /// Set in the list number for pseudo-elements.
 const PSEUDO: u32 = 1 << 31;
 
@@ -937,6 +950,8 @@ pub(crate) struct Styler {
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
     /// As in [`StyleMap`].
+    pub explicit_ids: IdSet,
+    /// As in [`StyleMap`].
     pub sized: Bits,
     /// As in [`StyleMap`].
     pub names: NamesUsed,
@@ -944,6 +959,19 @@ pub(crate) struct Styler {
     pub registry: Registry,
     pools: Pools,
     key: String,
+    /// See [`StyleContext::now`].
+    pub clock: Option<f64>,
+    pub animations: Option<Box<Animations>>,
+    /// During a full run, what the map was before.
+    pub before: Option<Box<Before>>,
+    /// The `@keyframes` rules by name.
+    pub keyframes: PageMap<Rc<str>, Rc<Keyframes>>,
+    /// There are rules in `@starting-style`.
+    pub has_starting: bool,
+    /// Some style has properties for animations or transitions.
+    pub has_motion: bool,
+    /// Changes when the numbers in a [`ResultKey`] mean something else.
+    pub epoch: u64,
     /// How many styles were in use when that was last counted.
     pub live_styles: usize,
 }
@@ -987,11 +1015,19 @@ impl Styler {
             dark: cx.color_scheme == ColorScheme::Dark,
             styles: Vec::new(),
             explicit: Bits::default(),
+            explicit_ids: IdSet::default(),
             sized: Bits::default(),
             names: NamesUsed::default(),
             registry: Registry::default(),
             pools,
             key: String::new(),
+            clock: cx.now.filter(|t| t.is_finite()),
+            animations: None,
+            before: None,
+            keyframes: PageMap::default(),
+            has_starting: false,
+            has_motion: false,
+            epoch: 0,
             live_styles: 0,
         }
     }
@@ -1078,14 +1114,29 @@ impl Styler {
                 });
             }
             if used {
+                self.has_starting |= rule.block.starting;
                 self.blocks.push((origin, layer, rule.block.clone()));
             }
+        }
+    }
+
+    /// Finds the `@keyframes` rules; the last one with a name counts.
+    pub fn find_keyframes(&mut self, tree: &Tree, cx: &StyleContext, sheets: &SheetSet) {
+        self.keyframes.clear();
+        let mut add = |all: Vec<Rc<Keyframes>>| {
+            let all = all.into_iter().map(|k| (k.name.clone(), k));
+            self.keyframes.extend(all);
+        };
+        add(sheets.keyframes(cx));
+        if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
+            add(scoped.keyframes(cx));
         }
     }
 
     /// Drops the blocks of attributes, so that rules can be added.
     fn forget_attr_blocks(&mut self) {
         self.results = FastMap::default();
+        self.epoch += 1;
         self.variables = RefCell::default();
         self.inline = PageMap::default();
         self.hints = PageMap::default();
@@ -1104,12 +1155,18 @@ impl Styler {
 
     /// Fills the pools with existing styles, which keep their positions, and
     /// forgets everything that refers to others.
-    pub fn adopt(&mut self, styles: &mut [Rc<ComputedStyle>]) {
+    pub fn adopt(&mut self, styles: &mut [Rc<ComputedStyle>], animations: Option<&Animations>) {
+        self.epoch += 1;
         self.results.clear();
         self.variables.get_mut().clear();
         self.entered.clear();
         self.pools = Pools::default();
         for i in 0..styles.len() {
+            self.has_motion |= styles[i].rare.motion.is_some();
+            // Those that change in place stay apart.
+            if animations.is_some_and(|a| a.is_owned(i as u32)) {
+                continue;
+            }
             let (shared, key) = self.pools.intern((*styles[i]).clone());
             if key != groups(&styles[i]) {
                 styles[i] = Rc::new(shared);
@@ -1134,7 +1191,10 @@ impl Styler {
         let doc = tree.doc;
         if tree.flat {
             let kids = |n| doc.flat_children(n).filter(|n| doc.is_element(*n));
-            self.visit(tree, root, skip_hidden, source, map, kids);
+            match self.clock {
+                None => self.visit::<false, _>(tree, root, skip_hidden, source, map, kids),
+                Some(_) => self.visit::<true, _>(tree, root, skip_hidden, source, map, kids),
+            }
         } else {
             // The next one is looked up when it is its turn. After the last,
             // nobody asks again: it would start over.
@@ -1148,12 +1208,15 @@ impl Styler {
                     last
                 })
             };
-            self.visit(tree, root, skip_hidden, source, map, kids);
+            match self.clock {
+                None => self.visit::<false, _>(tree, root, skip_hidden, source, map, kids),
+                Some(_) => self.visit::<true, _>(tree, root, skip_hidden, source, map, kids),
+            }
         }
     }
 
     /// Visits the tree in document order with an explicit stack.
-    fn visit<K: Iterator<Item = NodeId>>(
+    fn visit<const MOVES: bool, K: Iterator<Item = NodeId>>(
         &mut self,
         tree: &Tree,
         root: NodeId,
@@ -1166,12 +1229,18 @@ impl Styler {
         // What is left of the children of open elements, the styles of those
         // and marks in the source.
         let mut open: Vec<(K, u32, usize)> = Vec::new();
+        // Whether each of them is hidden, before and now, for transitions.
+        let mut hidden: Vec<(bool, bool)> = Vec::new();
         let mut cur = root;
         loop {
             self.trim_caches(CACHE_BUDGET);
             let found = source.find(cur);
             let parent = open.last().map(|o| o.1);
-            let s = self.element(doc, cur, parent, &found, source.lists());
+            let mut was = Was::NOTHING;
+            if MOVES {
+                was = self.was(cur, hidden.last().copied());
+            }
+            let s = self.element::<MOVES>(doc, cur, parent, &found, source.lists(), &was);
             map.index[cur.index()] = s.element;
             map.elements += 1;
             if s.pseudo != [NONE; PSEUDOS] {
@@ -1183,6 +1252,10 @@ impl Styler {
             if !(skip_hidden && self.is_hidden(s.element)) {
                 let mut kids = kids(cur);
                 if let Some(child) = kids.next() {
+                    if MOVES {
+                        let own = self.is_hidden(s.element);
+                        hidden.push((was.hidden.0, was.hidden.1 || own));
+                    }
                     open.push((kids, s.element, source.open(cur)));
                     cur = child;
                     continue;
@@ -1198,13 +1271,39 @@ impl Styler {
                 }
                 source.close(*mark);
                 open.pop();
+                if MOVES {
+                    hidden.pop();
+                }
             }
         }
+    }
+
+    /// What an element was like in the map before. `around` is whether its
+    /// parent is hidden, before and now; the result has the element's own
+    /// state from before in it.
+    fn was(&self, id: NodeId, around: Option<(bool, bool)>) -> Was {
+        let mut was = Was {
+            hidden: around.unwrap_or_default(),
+            ..Was::NOTHING
+        };
+        if let Some(b) = &self.before {
+            was.styles = Styled {
+                element: b.map.style_index(id).unwrap_or(NONE),
+                pseudo: b.map.pseudos(id),
+            };
+        }
+        was
+    }
+
+    /// The position of the match list in a key.
+    pub fn list_of(&self, key: ResultKey) -> usize {
+        (key[1] & !PSEUDO) as usize
     }
 
     /// For when the numbers of match lists change.
     pub fn forget_results(&mut self) {
         self.results = FastMap::default();
+        self.epoch += 1;
     }
 
     pub fn is_hidden(&self, style: u32) -> bool {
@@ -1218,13 +1317,14 @@ impl Styler {
     }
 
     /// The styles for an element with these matches.
-    pub fn element(
+    pub fn element<const MOVES: bool>(
         &mut self,
         doc: &Document,
         id: NodeId,
         parent: Option<u32>,
         found: &Found,
         lists: &Lists,
+        was: &Was,
     ) -> Styled {
         let (mut hint, mut inline) = (NONE, NONE);
         if found.attrs {
@@ -1232,10 +1332,22 @@ impl Styler {
             inline = self.inline_block(doc, id);
         }
         let parent = parent.unwrap_or(NONE);
-        let (mut element, asked) = self.style([parent, found.element, hint, inline], lists);
+        let key = [parent, found.element, hint, inline];
+        let (mut element, asked) = self.style(key, lists);
+        let mut inside = None;
         if !self.containers.is_empty() {
             if let Some(size) = self.containers.size(id) {
                 element = self.enter(id, parent == NONE, element, size);
+                inside = Some(size);
+            }
+        }
+        // Without a clock nothing moves, nor on pages that do not ask for it.
+        if MOVES && (self.has_motion || self.animations.is_some()) {
+            if let Some(a) = &mut self.animations {
+                a.note_parent(parent);
+            }
+            if self.may_move(id, 0, parent, element) {
+                element = self.animated(doc, id, 0, key, element, inside, *was, lists);
             }
         }
         if parent == NONE {
@@ -1271,11 +1383,22 @@ impl Styler {
             if !is_there {
                 return NONE;
             }
-            let (i, asked) = self.style([element, list | PSEUDO, NONE, NONE], lists);
+            let key = [element, list | PSEUDO, NONE, NONE];
+            let (mut i, asked) = self.style(key, lists);
             inside[which] = asked;
             self.names.copy(element, i);
             if which == 4 {
-                return self.letter(i);
+                i = self.letter(i);
+            }
+            if MOVES && (self.has_motion || self.animations.is_some()) {
+                if let Some(a) = &mut self.animations {
+                    a.note_parent(element);
+                }
+                if self.may_move(id, which + 1, element, i) {
+                    let mut was = *was;
+                    was.hidden.1 |= self.is_hidden(element);
+                    i = self.animated(doc, id, which + 1, key, i, None, was, lists);
+                }
             }
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
@@ -1352,14 +1475,15 @@ impl Styler {
 
     /// The style for a parent style and matched blocks, and the set of what is
     /// asked of containers.
-    fn style(&mut self, key: ResultKey, lists: &Lists) -> (u32, u32) {
+    pub fn style(&mut self, key: ResultKey, lists: &Lists) -> (u32, u32) {
         if let Some(&found) = self.results.get(&key) {
             return found;
         }
-        let [parent, list, hint, inline] = key;
-        let list = &lists.lists[(list & !PSEUDO) as usize];
-        let c = self.compute(parent, list, hint, inline);
-        let i = self.add(c.style, c.explicit);
+        let list = &lists.lists[(key[1] & !PSEUDO) as usize];
+        let c = self.compute(key, list, With::Nothing);
+        self.explicit_ids.add_all(&c.explicit);
+        self.has_motion |= c.style.rare.motion.is_some();
+        let i = self.add(c.style, !c.explicit.is_empty());
         if c.sees_viewport {
             self.sized.set(i as usize);
         }
@@ -1371,7 +1495,7 @@ impl Styler {
     }
 
     /// The style of a container of this size.
-    fn enter(&mut self, id: NodeId, is_root: bool, style: u32, size: (f32, f32)) -> u32 {
+    pub fn enter(&mut self, id: NodeId, is_root: bool, style: u32, size: (f32, f32)) -> u32 {
         let own = self.styles[style as usize].clone();
         let rem = match is_root {
             true => own.text.font_size,
@@ -1405,6 +1529,7 @@ impl Styler {
     /// The window has another size.
     pub fn set_viewport(&mut self, viewport: (f32, f32)) {
         self.viewport = viewport;
+        self.epoch += 1;
         self.results = FastMap::default();
     }
 
@@ -1414,6 +1539,14 @@ impl Styler {
     /// properties that differ. `None` if there is more to it.
     pub fn shift(&mut self, old: Styled, from: u32, to: u32, names: &Names) -> Option<Styled> {
         if self.names.get(old.element).is_some_and(|n| n.meets(names)) {
+            return None;
+        }
+        if let (Some(_), Some(a)) = (self.clock, &self.animations) {
+            if [old.element, from, to].iter().any(|s| a.moves(*s)) {
+                return None;
+            }
+        }
+        if self.clock.is_some() && self.styles[old.element as usize].rare.motion.is_some() {
             return None;
         }
         let element = self.shift_one(old.element, from, to, names)?;
