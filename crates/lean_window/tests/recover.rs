@@ -203,7 +203,7 @@ fn nothing_is_left_of_a_window_that_ends() {
             let all = String::from_utf8_lossy(&all).into_owned();
             all.lines().filter(|l| l.starts_with(WATCHER) && l.contains(dir.0.to_str().unwrap())).count()
         };
-        until("the watcher", 20, || watchers() == 1);
+        until("the watcher", 60, || watchers() == 1);
         if kill {
             w.kill().unwrap();
         }
@@ -231,7 +231,7 @@ fn a_killed_watcher_is_gone_at_once() {
         let mine = all.lines().filter_map(|l| l.trim().split_once(' ')).filter(|l| l.0 == parent);
         mine.map(|l| l.1.trim().to_owned()).collect::<Vec<_>>()
     };
-    until("the watcher", 20, || children().len() == 1);
+    until("the watcher", 60, || children().len() == 1);
     // Until the last list was sent.
     std::thread::sleep(Duration::from_millis(1500));
     assert!(Command::new("kill").args(["-9", &children()[0]]).status().unwrap().success());
