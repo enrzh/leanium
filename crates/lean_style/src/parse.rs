@@ -7,11 +7,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cssparser::color::{parse_hash_color, parse_named_color};
 use cssparser::{ParseError, Parser, Token};
 use url::Url;
 
 use crate::calc::{self, linear, Kind};
+pub(crate) use crate::color::{color, from_oklab, to_oklab};
+use crate::color::{Channels, Exact};
 use crate::properties::TextStyle;
 use crate::space::{SpaceOp, Transforms};
 use crate::values::*;
@@ -38,8 +39,9 @@ pub(crate) struct Cx<'a> {
     /// Advance of the digit zero and height of an x in em, for `ch` and `ex`.
     pub zero: (f32, f32),
     pub rem: f32,
-    /// The height of a line of the element and of the root element, in px.
-    pub line: (f32, f32),
+    /// The height of a line in px: of the parent, or of the element once known,
+    /// and of the root element, unless this is it.
+    pub line: (f32, Option<f32>),
     pub viewport: (f32, f32),
     /// What `cqw` and `cqh` are a hundredth of.
     pub container: (f32, f32),
@@ -59,15 +61,33 @@ pub(crate) struct Cx<'a> {
     pub vertical: bool,
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
+    /// A length refers to `line`.
+    pub uses_line: Cell<bool>,
+    /// In the calculation of a `calc-size()`, where `size` is a length.
+    pub sized: Cell<bool>,
+    /// The place of the element among its siblings, from 1, and how many
+    /// there are, if this is about an element.
+    pub siblings: Option<(u32, u32)>,
+    /// `sibling-index()` or `sibling-count()` was used.
+    pub sees_siblings: Cell<bool>,
+    /// A length refers to the font size of the root.
+    pub uses_rem: Cell<bool>,
     /// What the names in a relative colour stand for.
     pub channels: Cell<Option<Channels>>,
     /// A colour was written in another way than those of old, so that it
     /// changes through Oklab.
     pub modern: Cell<bool>,
+    /// Those colours, a few of them.
+    pub exact: Cell<Vec<Exact>>,
     /// Quirk: unitless numbers are px for the property being parsed.
     pub unitless: Cell<bool>,
     /// In calculations, percentages are of angles.
     pub angles: Cell<bool>,
+}
+
+/// The line height of a text in px.
+pub(crate) fn line_of(height: LineHeight, em: f32) -> f32 {
+    finite(height.px(em))
 }
 
 /// Lengths beyond this are clamped; keeps layout arithmetic finite.
@@ -81,23 +101,10 @@ pub(crate) fn finite(v: f32) -> f32 {
     }
 }
 
-/// The origin colour of a relative one: its channels by name, then its alpha.
-#[derive(Clone, Copy)]
-pub(crate) struct Channels {
-    names: [&'static str; 3],
-    values: [f32; 3],
-    alpha: f32,
-}
-
 impl<'a> Cx<'a> {
     /// The number a channel name stands for.
     pub fn channel(&self, name: &str) -> Option<f32> {
-        let c = self.channels.get()?;
-        if name.eq_ignore_ascii_case("alpha") {
-            return Some(c.alpha);
-        }
-        let i = c.names.iter().position(|n| name.eq_ignore_ascii_case(n))?;
-        Some(finite(c.values[i]))
+        self.channels.get()?.get(name).map(finite)
     }
 
     /// A context for validating declarations before any element is known.
@@ -107,7 +114,7 @@ impl<'a> Cx<'a> {
             em: 16.0,
             zero: (0.5, 0.5),
             rem: 16.0,
-            line: (19.2, 19.2),
+            line: (19.2, Some(19.2)),
             viewport: (1280.0, 720.0),
             container: (1280.0, 720.0),
             medium: 16.0,
@@ -120,8 +127,14 @@ impl<'a> Cx<'a> {
             sees_viewport: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
+            uses_line: Cell::new(false),
+            sized: Cell::new(false),
+            siblings: Some((1, 1)),
+            sees_siblings: Cell::new(false),
+            uses_rem: Cell::new(false),
             channels: Cell::new(None),
             modern: Cell::new(false),
+            exact: Cell::default(),
             unitless: Cell::new(false),
             angles: Cell::new(false),
         }
@@ -140,6 +153,7 @@ impl<'a> Cx<'a> {
             dark: self.dark,
             body_color: self.body_color,
             vertical: self.vertical,
+            siblings: self.siblings,
             ..Cx::probe(self.env, self.parent)
         }
     }
@@ -161,13 +175,17 @@ impl<'a> Cx<'a> {
             self.dependent.set(true);
             x
         };
+        let rem = || {
+            self.uses_rem.set(true);
+            dep(self.rem)
+        };
         let u = |s: &str| unit.eq_ignore_ascii_case(s);
         let factor = if u("px") {
             1.0
         } else if u("em") {
             self.em()
         } else if u("rem") {
-            dep(self.rem)
+            rem()
         } else if u("pt") {
             96.0 / 72.0
         } else if u("pc") {
@@ -189,16 +207,24 @@ impl<'a> Cx<'a> {
         } else if u("ic") {
             self.em()
         } else if u("lh") {
-            self.size_relative.set(true);
-            dep(self.line.0)
+            self.em();
+            self.uses_line.set(true);
+            self.line.0
         } else if u("rex") || u("rch") {
-            dep(self.rem) * 0.5
+            rem() * 0.5
         } else if u("rcap") {
-            dep(self.rem) * 0.7
+            rem() * 0.7
         } else if u("ric") {
-            dep(self.rem)
+            rem()
         } else if u("rlh") {
-            dep(self.line.1)
+            rem();
+            match self.line.1 {
+                Some(line) => line,
+                None => {
+                    self.uses_line.set(true);
+                    self.line.0
+                }
+            }
         } else {
             // Viewport units with optional s/l/d prefix, and container units.
             let b = unit.as_bytes();
@@ -499,14 +525,23 @@ fn fraction(input: &mut Parser, cx: &Cx) -> Res<f32> {
     }
     input
         .try_parse(|i| number(i, cx))
-        .or_else(|_| match length_percentage(input, cx)? {
-            LengthPercentage::Percent(v) => Ok(v),
-            _ => err(),
-        })
+        .or_else(|_| percentage(input, cx))
 }
 
 pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
     Ok(fraction(input, cx)?.clamp(0.0, 1.0))
+}
+
+/// A percentage as a fraction.
+pub(crate) fn percentage(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    match input.next()?.clone() {
+        Token::Percentage { unit_value, .. } => Ok(finite(unit_value)),
+        Token::Function(name) => match calc::eval(&name, input, cx)?.share() {
+            Some(v) => Ok(calc::settle(v)),
+            None => err(),
+        },
+        _ => err(),
+    }
 }
 
 /// An angle in degrees.
@@ -567,8 +602,63 @@ fn intrinsic(s: &str) -> Option<Size> {
     })
 }
 
-/// A length, or `fit-content()` or `stretch()` with one.
-fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
+/// Whether the layout asks [`Size::calc_size`]. Until it does, `calc-size()`
+/// and `interpolate-size` are not known: declarations with them are dropped,
+/// and `@supports` says no. Otherwise such a size would be 0.
+pub const CALC_SIZE: bool = false;
+
+/// Which keyword a size may have besides those that all have.
+#[derive(Clone, Copy, PartialEq)]
+enum SizeKind {
+    Plain,
+    Max,
+    Flex,
+}
+
+/// The inside of a `calc-size()` whose token was consumed.
+fn calc_size(input: &mut Parser, cx: &Cx, kind: SizeKind, depth: usize) -> Res<Size> {
+    /// How many can be inside of each other.
+    const MAX_NESTED: usize = 32;
+    if depth > MAX_NESTED {
+        return err();
+    }
+    input.parse_nested_block(|i| {
+        let word = |s: &str| match () {
+            _ if s.eq_ignore_ascii_case("any") => Some(SizeBasis::Any),
+            _ if s.eq_ignore_ascii_case("content") && kind == SizeKind::Flex => {
+                Some(SizeBasis::Content)
+            }
+            _ if s.eq_ignore_ascii_case("auto") && kind != SizeKind::Max => {
+                Some(SizeBasis::Size(Size::Auto))
+            }
+            _ => intrinsic(s).map(SizeBasis::Size),
+        };
+        let length = |i: &mut Parser, sized: bool| -> Res<CalcNode> {
+            let c = calc::bare(i, cx, sized)?;
+            match c.kind == Kind::LENGTH {
+                true => Ok(c.into_node()),
+                false => err(),
+            }
+        };
+        let basis = if let Some(b) = try_ident(i, word) {
+            b
+        } else if i
+            .try_parse(|i| i.expect_function_matching("calc-size"))
+            .is_ok()
+        {
+            SizeBasis::Size(calc_size(i, cx, kind, depth + 1)?)
+        } else {
+            SizeBasis::Size(Size::Length(to_lp(length(i, false)?)))
+        };
+        i.expect_comma()?;
+        let value = length(i, basis != SizeBasis::Any)?;
+        let node = CalcNode::Sized(Box::new(CalcSize::new(basis, value)));
+        Ok(Size::Length(LengthPercentage::Calc(Rc::new(node))))
+    })
+}
+
+/// A length, or `fit-content()`, `stretch()` or `calc-size()`.
+fn length_size(input: &mut Parser, cx: &Cx, kind: SizeKind) -> Res<Size> {
     let function = |i: &mut Parser| -> Res<Within> {
         let name = i.expect_function()?;
         match () {
@@ -577,6 +667,10 @@ fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
             _ => err(),
         }
     };
+    let sized = |i: &mut Parser| i.expect_function_matching("calc-size");
+    if CALC_SIZE && input.try_parse(sized).is_ok() {
+        return calc_size(input, cx, kind, 0);
+    }
     if let Ok(f) = input.try_parse(function) {
         let l = input.parse_nested_block(|i| positive(i, cx))?;
         return Ok(Size::Length(LengthPercentage::Calc(Rc::new(
@@ -596,7 +690,7 @@ pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx)
+    length_size(input, cx, SizeKind::Plain)
 }
 
 pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
@@ -609,7 +703,7 @@ pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx)
+    length_size(input, cx, SizeKind::Max)
 }
 
 pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
@@ -620,8 +714,8 @@ pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
     }) {
         return Ok(b);
     }
-    Ok(match length_size(input, cx)? {
-        s if s.within().is_some() => FlexBasis::Size(Rc::new(s)),
+    Ok(match length_size(input, cx, SizeKind::Flex)? {
+        s if s.within().is_some() || s.calc_size().is_some() => FlexBasis::Size(Rc::new(s)),
         Size::Length(l) => FlexBasis::Length(l),
         s => FlexBasis::Size(Rc::new(s)),
     })
@@ -660,6 +754,13 @@ pub(crate) fn vertical_align(input: &mut Parser, cx: &Cx) -> Res<VerticalAlign> 
         return Ok(v);
     }
     length_percentage(input, cx).map(VerticalAlign::Length)
+}
+
+pub(crate) fn baseline_shift(input: &mut Parser, cx: &Cx) -> Res<VerticalAlign> {
+    match vertical_align(input, cx)? {
+        v if v.is_shift() => Ok(v),
+        _ => err(),
+    }
 }
 
 /// `thin`, `medium`, `thick` or a length.
@@ -1228,759 +1329,6 @@ pub(crate) fn thickness(input: &mut Parser, cx: &Cx) -> Res<Option<f32>> {
     } else {
         v.resolve(0.0)
     }))
-}
-
-// ----- colours -----
-
-pub(crate) fn color(input: &mut Parser, cx: &Cx) -> Res<Color> {
-    let start = input.position();
-    let token = input.next()?.clone();
-    match &token {
-        Token::Hash(h) | Token::IDHash(h) => return hash_color(h),
-        Token::Ident(name) => {
-            if let Some(c) = named_color(name) {
-                return Ok(c);
-            }
-        }
-        Token::Function(name) => {
-            let name = name.clone();
-            return input.parse_nested_block(|i| color_function(&name, i, cx));
-        }
-        _ => {}
-    }
-    // Quirk: `color: ff6600`.
-    if cx.unitless.get() {
-        let text = input.slice_from(start).trim();
-        if matches!(text.len(), 3 | 6) {
-            return hash_color(text);
-        }
-    }
-    err()
-}
-
-fn hash_color(h: &str) -> Res<Color> {
-    match parse_hash_color(h.as_bytes()) {
-        Ok((r, g, b, a)) => Ok(Color::Rgba(Rgba {
-            r,
-            g,
-            b,
-            a: unit_to_u8(a),
-        })),
-        Err(()) => err(),
-    }
-}
-
-fn named_color(name: &str) -> Option<Color> {
-    let is = |k: &str| name.eq_ignore_ascii_case(k);
-    if is("currentcolor") {
-        return Some(Color::Current);
-    }
-    if is("transparent") {
-        return Some(Color::TRANSPARENT);
-    }
-    if let Ok((r, g, b)) = parse_named_color(name) {
-        return Some(Color::Rgba(Rgba::rgb(r, g, b)));
-    }
-    const SYSTEM: [(&str, u32); 18] = [
-        ("-webkit-focus-ring-color", 0x005fcc),
-        ("canvas", 0xffffff),
-        ("canvastext", 0x000000),
-        ("linktext", 0x0000ee),
-        ("visitedtext", 0x551a8b),
-        ("activetext", 0xff0000),
-        ("buttonface", 0xefefef),
-        ("buttontext", 0x000000),
-        ("buttonborder", 0x000000),
-        ("field", 0xffffff),
-        ("fieldtext", 0x000000),
-        ("highlight", 0xb5d5ff),
-        ("highlighttext", 0x000000),
-        ("selecteditem", 0x0066cc),
-        ("selecteditemtext", 0xffffff),
-        ("mark", 0xffff00),
-        ("marktext", 0x000000),
-        ("graytext", 0x808080),
-    ];
-    let v = SYSTEM.iter().find(|(k, _)| is(k))?.1;
-    Some(Color::Rgba(Rgba::rgb(
-        (v >> 16) as u8,
-        (v >> 8) as u8,
-        v as u8,
-    )))
-}
-
-fn unit_to_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// A colour to mix in Oklab.
-pub(crate) fn to_oklab(c: Rgba) -> [f32; 3] {
-    let unit = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
-    MixSpace::Oklab.components(unit).0
-}
-
-/// The colour for components in Oklab.
-pub(crate) fn from_oklab(c: [f32; 3], alpha: f32) -> Rgba {
-    match rgba(MixSpace::Oklab.to_rgb(c), alpha) {
-        Color::Rgba(c) => c,
-        Color::Current => Rgba::TRANSPARENT,
-    }
-}
-
-fn rgba(c: [f32; 3], alpha: f32) -> Color {
-    Color::Rgba(Rgba {
-        r: unit_to_u8(c[0]),
-        g: unit_to_u8(c[1]),
-        b: unit_to_u8(c[2]),
-        a: unit_to_u8(alpha),
-    })
-}
-
-/// A colour channel: a number, a percentage of `full`, or `none`.
-fn channel(input: &mut Parser, cx: &Cx, full: f32) -> Res<f32> {
-    if try_word(input, "none") {
-        return Ok(0.0);
-    }
-    if let Ok(p) = input.try_parse(|i| i.expect_percentage()) {
-        return Ok(finite(p * full));
-    }
-    number(input, cx)
-}
-
-fn hue(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    if try_word(input, "none") {
-        return Ok(0.0);
-    }
-    input
-        .try_parse(|i| angle(i, cx))
-        .or_else(|_: ParseError<()>| number(input, cx))
-}
-
-fn alpha(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    if input.is_exhausted() {
-        return Ok(cx.channels.get().map_or(1.0, |c| c.alpha));
-    }
-    match input.next()? {
-        Token::Comma | Token::Delim('/') => {}
-        _ => return err(),
-    }
-    channel(input, cx, 1.0).map(|a| a.clamp(0.0, 1.0))
-}
-
-/// The channels of a colour in the units that the function `name` takes; `i`
-/// is after the colour.
-fn channels(name: &str, c: Rgba, i: &mut Parser) -> Res<Channels> {
-    let is = |k: &str| name.eq_ignore_ascii_case(k);
-    let unit = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
-    let of = |space: MixSpace| space.components(unit).0;
-    let (names, values) = match () {
-        _ if is("rgb") || is("rgba") => (["r", "g", "b"], unit.map(|v| v * 255.0)),
-        _ if is("hsl") || is("hsla") => {
-            let [h, s, l] = of(MixSpace::Hsl);
-            (["h", "s", "l"], [h, s * 100.0, l * 100.0])
-        }
-        _ if is("hwb") => {
-            let [h, w, b] = of(MixSpace::Hwb);
-            (["h", "w", "b"], [h, w * 100.0, b * 100.0])
-        }
-        _ if is("alpha") => ([""; 3], unit),
-        _ if is("lab") => (["l", "a", "b"], of(MixSpace::Lab)),
-        _ if is("oklab") => (["l", "a", "b"], of(MixSpace::Oklab)),
-        _ if is("lch") => (["l", "c", "h"], of(MixSpace::Lch)),
-        _ if is("oklch") => (["l", "c", "h"], of(MixSpace::Oklch)),
-        _ if is("color") => {
-            let start = i.state();
-            let space = i.expect_ident_cloned()?;
-            i.reset(&start);
-            let is = |k: &str| space.eq_ignore_ascii_case(k);
-            let light = unit.map(ungamma);
-            match () {
-                _ if is("srgb-linear") => (["r", "g", "b"], light),
-                _ if is("xyz") || is("xyz-d65") => (["x", "y", "z"], unmul(XYZ_D65_TO_RGB, light)),
-                _ if is("xyz-d50") => (["x", "y", "z"], unmul(XYZ_D50_TO_RGB, light)),
-                _ => match Wide::from_name(&space) {
-                    Some(w) => (["r", "g", "b"], w.from_rgb(light)),
-                    None => (["r", "g", "b"], unit),
-                },
-            }
-        }
-        _ => return err(),
-    };
-    let alpha = f32::from(c.a) / 255.0;
-    Ok(Channels {
-        names,
-        values,
-        alpha,
-    })
-}
-
-fn color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
-    if !try_word(i, "from") {
-        // Names of an outer colour mean nothing in here.
-        let outer = cx.channels.take();
-        let c = plain_color_function(name, i, cx);
-        cx.channels.set(outer);
-        return c;
-    }
-    let origin = match color(i, cx)? {
-        Color::Rgba(c) => c,
-        Color::Current => {
-            cx.dependent.set(true);
-            cx.parent.color
-        }
-    };
-    let outer = cx.channels.replace(Some(channels(name, origin, i)?));
-    let c = if name.eq_ignore_ascii_case("alpha") {
-        cx.modern.set(true);
-        if i.is_exhausted() {
-            return err();
-        }
-        alpha(i, cx).map(|a| {
-            Color::Rgba(Rgba {
-                a: unit_to_u8(a),
-                ..origin
-            })
-        })
-    } else {
-        plain_color_function(name, i, cx)
-    };
-    cx.channels.set(outer);
-    c
-}
-
-/// Whether there is a comma after the first value.
-fn commas(i: &mut Parser) -> bool {
-    let state = i.state();
-    let _ = i.next();
-    let found = i.expect_comma().is_ok();
-    i.reset(&state);
-    found
-}
-
-fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
-    let is = |k: &str| name.eq_ignore_ascii_case(k);
-    let comma = |i: &mut Parser| {
-        let _ = i.try_parse(|i| i.expect_comma());
-    };
-    if is("rgb") || is("rgba") {
-        if commas(i) {
-            // All of them are numbers or all are percentages.
-            let state = i.state();
-            let first = i.next()?.clone();
-            i.reset(&state);
-            let one = |i: &mut Parser| -> Res<f32> {
-                match first {
-                    Token::Percentage { .. } => Ok(finite(i.expect_percentage()? * 255.0)),
-                    Token::Number { .. } => number(i, cx),
-                    _ => channel(i, cx, 255.0),
-                }
-            };
-            let r = one(i)?;
-            i.expect_comma()?;
-            let g = one(i)?;
-            i.expect_comma()?;
-            let b = one(i)?;
-            return Ok(rgba([r / 255.0, g / 255.0, b / 255.0], alpha(i, cx)?));
-        }
-        let r = channel(i, cx, 255.0)?;
-        comma(i);
-        let g = channel(i, cx, 255.0)?;
-        comma(i);
-        let b = channel(i, cx, 255.0)?;
-        return Ok(rgba([r / 255.0, g / 255.0, b / 255.0], alpha(i, cx)?));
-    }
-    if is("hsl") || is("hsla") || is("hwb") {
-        let h = hue(i, cx)?;
-        comma(i);
-        let s = channel(i, cx, 100.0)? / 100.0;
-        comma(i);
-        let l = channel(i, cx, 100.0)? / 100.0;
-        let a = alpha(i, cx)?;
-        let c = if is("hwb") {
-            hwb(h, s, l)
-        } else {
-            hsl(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
-        };
-        return Ok(rgba(c, a));
-    }
-    if is("lab") || is("lch") || is("oklab") || is("oklch") {
-        cx.modern.set(true);
-        let ok = is("oklab") || is("oklch");
-        let l = channel(i, cx, if ok { 1.0 } else { 100.0 })?;
-        let (a, b) = if is("lch") || is("oklch") {
-            let c = channel(i, cx, if ok { 0.4 } else { 150.0 })?.max(0.0);
-            let (sin, cos) = hue(i, cx)?.to_radians().sin_cos();
-            (c * cos, c * sin)
-        } else {
-            let full = if ok { 0.4 } else { 125.0 };
-            (channel(i, cx, full)?, channel(i, cx, full)?)
-        };
-        let rgb = if ok { oklab(l, a, b) } else { lab(l, a, b) };
-        return Ok(rgba(rgb, alpha(i, cx)?));
-    }
-    if is("color") {
-        cx.modern.set(true);
-        let matrix = i.try_parse(|i| {
-            ident(i, |s| match () {
-                _ if s.eq_ignore_ascii_case("xyz") || s.eq_ignore_ascii_case("xyz-d65") => {
-                    Some(XYZ_D65_TO_RGB)
-                }
-                _ if s.eq_ignore_ascii_case("xyz-d50") => Some(XYZ_D50_TO_RGB),
-                _ => None,
-            })
-        });
-        if let Ok(m) = matrix {
-            let c = [
-                channel(i, cx, 1.0)?,
-                channel(i, cx, 1.0)?,
-                channel(i, cx, 1.0)?,
-            ];
-            return Ok(rgba(mul(m, c).map(gamma), alpha(i, cx)?));
-        }
-        let space = i.expect_ident_cloned()?;
-        let c = [
-            channel(i, cx, 1.0)?,
-            channel(i, cx, 1.0)?,
-            channel(i, cx, 1.0)?,
-        ];
-        let rgb = match () {
-            _ if space.eq_ignore_ascii_case("srgb") => c,
-            _ if space.eq_ignore_ascii_case("srgb-linear") => c.map(gamma),
-            _ => match Wide::from_name(&space) {
-                Some(w) => w.to_rgb(c).map(gamma),
-                None => return err(),
-            },
-        };
-        return Ok(rgba(rgb, alpha(i, cx)?));
-    }
-    if is("contrast-color") {
-        let c = match color(i, cx)? {
-            Color::Rgba(c) => c,
-            Color::Current => {
-                cx.dependent.set(true);
-                cx.parent.color
-            }
-        };
-        let [r, g, b] = [c.r, c.g, c.b].map(|v| ungamma(f32::from(v) / 255.0));
-        let light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        // The one with the higher contrast, white if they are equal.
-        let white = 1.05 / (light + 0.05) >= (light + 0.05) / 0.05;
-        return Ok(Color::Rgba(if white {
-            Rgba::rgb(255, 255, 255)
-        } else {
-            Rgba::BLACK
-        }));
-    }
-    if is("light-dark") {
-        let light = color(i, cx)?;
-        i.expect_comma()?;
-        let dark = color(i, cx)?;
-        cx.dependent.set(true);
-        return Ok(if cx.dark { dark } else { light });
-    }
-    if is("color-mix") {
-        cx.modern.set(true);
-        return color_mix(i, cx);
-    }
-    err()
-}
-
-/// A colour space with more colours than sRGB. What sRGB does not have is cut
-/// off channel by channel, as on other browsers with such a screen.
-#[derive(Clone, Copy, PartialEq)]
-enum Wide {
-    P3,
-    LinearP3,
-    A98,
-    ProPhoto,
-    Rec2020,
-}
-
-impl Wide {
-    fn from_name(name: &str) -> Option<Wide> {
-        let is = |k: &str| name.eq_ignore_ascii_case(k);
-        Some(match () {
-            _ if is("display-p3") => Wide::P3,
-            _ if is("display-p3-linear") => Wide::LinearP3,
-            _ if is("a98-rgb") => Wide::A98,
-            _ if is("prophoto-rgb") => Wide::ProPhoto,
-            _ if is("rec2020") => Wide::Rec2020,
-            _ => return None,
-        })
-    }
-
-    /// From linear light to linear light of sRGB; for ProPhoto to XYZ.
-    fn matrix(self) -> Matrix {
-        match self {
-            Wide::P3 | Wide::LinearP3 => [
-                [1.224_940_2, -0.224_940_18, 0.0],
-                [-0.042_056_955, 1.042_056_9, 0.0],
-                [-0.019_637_555, -0.078_636_04, 1.098_273_6],
-            ],
-            Wide::A98 => [
-                [1.398_355_7, -0.398_355_7, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, -0.042_928_986, 1.042_929],
-            ],
-            Wide::ProPhoto => [
-                [0.797_766_6, 0.135_181_3, 0.031_347_74],
-                [0.288_071_1, 0.711_843_2, 0.000_085_653_96],
-                [0.0, 0.0, 0.825_104_6],
-            ],
-            Wide::Rec2020 => [
-                [1.660_491, -0.587_641_1, -0.072_849_86],
-                [-0.124_550_47, 1.132_899_9, -0.008_349_422],
-                [-0.018_150_763, -0.100_578_9, 1.118_729_7],
-            ],
-        }
-    }
-
-    /// The exponent of the channels, where it is not the curve of sRGB.
-    fn exponent(self) -> Option<f32> {
-        match self {
-            Wide::P3 => None,
-            Wide::LinearP3 => Some(1.0),
-            Wide::A98 => Some(563.0 / 256.0),
-            Wide::ProPhoto => Some(1.8),
-            Wide::Rec2020 => Some(2.4),
-        }
-    }
-
-    /// To linear light of sRGB.
-    fn to_rgb(self, c: [f32; 3]) -> [f32; 3] {
-        let light = c.map(|v| match self.exponent() {
-            None => ungamma(v.abs()).copysign(v),
-            Some(_) if self == Wide::ProPhoto && v.abs() <= 0.031_25 => v / 16.0,
-            Some(e) => v.abs().powf(e).copysign(v),
-        });
-        let out = mul(self.matrix(), light);
-        match self {
-            Wide::ProPhoto => mul(XYZ_D50_TO_RGB, out),
-            _ => out,
-        }
-    }
-
-    /// From linear light of sRGB, which these spaces all contain.
-    fn from_rgb(self, light: [f32; 3]) -> [f32; 3] {
-        let from = match self {
-            Wide::ProPhoto => unmul(XYZ_D50_TO_RGB, light),
-            _ => light,
-        };
-        unmul(self.matrix(), from).map(|v| match self.exponent() {
-            None => gamma(v),
-            Some(_) if self == Wide::ProPhoto && v <= 0.001_953_125 => v * 16.0,
-            Some(e) => v.max(0.0).powf(1.0 / e),
-        })
-    }
-}
-
-/// `color-mix()`.
-fn color_mix(i: &mut Parser, cx: &Cx) -> Res<Color> {
-    i.expect_ident_matching("in")?;
-    let space = ident(i, MixSpace::from_name)?;
-    let mut way = String::new();
-    if space.hue().is_some() {
-        way = try_ident(i, |s| {
-            let known = ["shorter", "longer", "increasing", "decreasing"];
-            known
-                .iter()
-                .any(|k| s.eq_ignore_ascii_case(k))
-                .then(|| s.to_owned())
-        })
-        .unwrap_or_default();
-        if !way.is_empty() {
-            i.expect_ident_matching("hue")?;
-        }
-    }
-    i.expect_comma()?;
-    let part = |i: &mut Parser| -> Res<(Color, Option<f32>)> {
-        let before = i.try_parse(|i| i.expect_percentage()).ok();
-        let c = color(i, cx)?;
-        let p = before.or_else(|| i.try_parse(|i| i.expect_percentage()).ok());
-        match p {
-            Some(p) if !(0.0..=1.0).contains(&p) => err(),
-            p => Ok((c, p)),
-        }
-    };
-    let (c1, p1) = part(i)?;
-    i.expect_comma()?;
-    let (c2, p2) = part(i)?;
-    let (p1, p2) = match (p1, p2) {
-        (None, None) => (0.5, 0.5),
-        (Some(p), None) => (p, 1.0 - p),
-        (None, Some(p)) => (1.0 - p, p),
-        (Some(a), Some(b)) => (a, b),
-    };
-    let sum = p1 + p2;
-    if sum <= 0.0 {
-        return err();
-    }
-    // A mix that involves currentcolor uses the inherited colour, which is
-    // exact except when the same element also sets `color`.
-    let get = |c: Color| match c {
-        Color::Rgba(c) => c,
-        Color::Current => {
-            cx.dependent.set(true);
-            cx.parent.color
-        }
-    };
-    let (a, b, wa, wb) = (get(c1), get(c2), p1 / sum, p2 / sum);
-    let (aa, ab) = (a.a as f32 / 255.0 * wa, b.a as f32 / 255.0 * wb);
-    let alpha = aa + ab;
-    if alpha <= 0.0 {
-        return Ok(Color::TRANSPARENT);
-    }
-    let unit = |c: Rgba| [c.r, c.g, c.b].map(|v| v as f32 / 255.0);
-    let (mut x, x_hue) = space.components(unit(a));
-    let (mut y, y_hue) = space.components(unit(b));
-    if let Some(h) = space.hue() {
-        // Greys have no hue of their own.
-        match (x_hue, y_hue) {
-            (false, true) => x[h] = y[h],
-            (true, false) => y[h] = x[h],
-            _ => y[h] = fix_hue(x[h], y[h], &way),
-        }
-    }
-    // Colours are weighted by their alpha, hues are not.
-    let mixed = [0, 1, 2].map(|i| {
-        if space.hue() == Some(i) {
-            x[i] * wa + y[i] * wb
-        } else {
-            (x[i] * aa + y[i] * ab) / alpha
-        }
-    });
-    Ok(rgba(space.to_rgb(mixed), alpha * sum.min(1.0)))
-}
-
-fn hsl(h: f32, s: f32, l: f32) -> [f32; 3] {
-    let h = h.rem_euclid(360.0) / 30.0;
-    let a = s * l.min(1.0 - l);
-    [0.0, 8.0, 4.0].map(|n| {
-        let k = (n + h) % 12.0;
-        l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
-    })
-}
-
-fn hwb(h: f32, w: f32, b: f32) -> [f32; 3] {
-    let (w, b) = (w.max(0.0), b.max(0.0));
-    if w + b >= 1.0 {
-        return [w / (w + b); 3];
-    }
-    hsl(h, 1.0, 0.5).map(|c| c * (1.0 - w - b) + w)
-}
-
-/// Linear light to sRGB.
-fn gamma(v: f32) -> f32 {
-    if v <= 0.0031308 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
-}
-
-type Matrix = [[f32; 3]; 3];
-
-const OKLAB_TO_LMS: Matrix = [
-    [1.0, 0.396_337_78, 0.215_803_76],
-    [1.0, -0.105_561_346, -0.063_854_17],
-    [1.0, -0.089_484_18, -1.291_485_5],
-];
-const LMS_TO_RGB: Matrix = [
-    [4.076_741_7, -3.307_711_6, 0.230_969_94],
-    [-1.268_438, 2.609_757_4, -0.341_319_38],
-    [-0.004_196_086_3, -0.703_418_6, 1.707_614_7],
-];
-const XYZ_D50_TO_RGB: Matrix = [
-    [3.134_136, -1.617_386_4, -0.490_661_9],
-    [-0.978_795_5, 1.916_254_4, 0.033_442_7],
-    [0.071_955_4, -0.228_976_8, 1.405_386],
-];
-const XYZ_D65_TO_RGB: Matrix = [
-    [3.240_97, -1.537_383_2, -0.498_610_8],
-    [-0.969_243_64, 1.875_967_5, 0.041_555_06],
-    [0.055_630_08, -0.203_976_96, 1.056_971_5],
-];
-const WHITE_D50: [f32; 3] = [0.964_295_7, 1.0, 0.825_104_6];
-
-/// Solves `m * x = v` by Cramer's rule; the matrices above are regular.
-fn unmul(m: Matrix, v: [f32; 3]) -> [f32; 3] {
-    let det = |m: Matrix| {
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-    };
-    let d = det(m);
-    [0, 1, 2].map(|column| {
-        let mut n = m;
-        for row in 0..3 {
-            n[row][column] = v[row];
-        }
-        det(n) / d
-    })
-}
-
-fn oklab(l: f32, a: f32, b: f32) -> [f32; 3] {
-    let lms = mul(OKLAB_TO_LMS, [l, a, b]);
-    mul(LMS_TO_RGB, lms.map(|v| v * v * v)).map(gamma)
-}
-
-fn lab(l: f32, a: f32, b: f32) -> [f32; 3] {
-    let fy = (l + 16.0) / 116.0;
-    let inv = |t: f32| {
-        if t > 6.0 / 29.0 {
-            t * t * t
-        } else {
-            (116.0 * t - 16.0) * 27.0 / 24389.0
-        }
-    };
-    let xyz = [
-        inv(fy + a / 500.0) * WHITE_D50[0],
-        inv(fy),
-        inv(fy - b / 200.0) * WHITE_D50[2],
-    ];
-    mul(XYZ_D50_TO_RGB, xyz).map(gamma)
-}
-
-/// sRGB to linear light.
-fn ungamma(v: f32) -> f32 {
-    if v <= 0.040_45 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// The spaces `color-mix()` interpolates in. The wide-gamut RGB spaces are
-/// close to sRGB for the sRGB colours that are mixed here.
-#[derive(Clone, Copy, PartialEq)]
-enum MixSpace {
-    Srgb,
-    Linear,
-    Lab,
-    Oklab,
-    /// The rest have a hue.
-    Lch,
-    Oklch,
-    Hsl,
-    Hwb,
-}
-
-impl MixSpace {
-    fn from_name(s: &str) -> Option<Self> {
-        const NAMES: [(&str, MixSpace); 14] = [
-            ("srgb", MixSpace::Srgb),
-            ("display-p3", MixSpace::Srgb),
-            ("a98-rgb", MixSpace::Srgb),
-            ("prophoto-rgb", MixSpace::Srgb),
-            ("rec2020", MixSpace::Srgb),
-            ("srgb-linear", MixSpace::Linear),
-            ("xyz", MixSpace::Linear),
-            ("xyz-d50", MixSpace::Linear),
-            ("xyz-d65", MixSpace::Linear),
-            ("lab", MixSpace::Lab),
-            ("oklab", MixSpace::Oklab),
-            ("lch", MixSpace::Lch),
-            ("oklch", MixSpace::Oklch),
-            ("hsl", MixSpace::Hsl),
-        ];
-        if s.eq_ignore_ascii_case("hwb") {
-            return Some(MixSpace::Hwb);
-        }
-        let mut all = NAMES.iter();
-        all.find(|(n, _)| n.eq_ignore_ascii_case(s)).map(|n| n.1)
-    }
-
-    /// Position of the hue among the components.
-    fn hue(self) -> Option<usize> {
-        match self {
-            MixSpace::Hsl | MixSpace::Hwb => Some(0),
-            MixSpace::Lch | MixSpace::Oklch => Some(2),
-            _ => None,
-        }
-    }
-
-    /// Converts from sRGB. Also says whether the hue means anything.
-    fn components(self, c: [f32; 3]) -> ([f32; 3], bool) {
-        let polar = |[l, a, b]: [f32; 3], grey: f32| {
-            let chroma = a.hypot(b);
-            ([l, chroma, b.atan2(a).to_degrees()], chroma > grey)
-        };
-        let as_oklab = || {
-            let lms = unmul(LMS_TO_RGB, c.map(ungamma)).map(f32::cbrt);
-            unmul(OKLAB_TO_LMS, lms)
-        };
-        let as_lab = || {
-            let [x, y, z] = unmul(XYZ_D50_TO_RGB, c.map(ungamma));
-            let f = |t: f32| {
-                if t > 216.0 / 24389.0 {
-                    t.cbrt()
-                } else {
-                    (t * 24389.0 / 27.0 + 16.0) / 116.0
-                }
-            };
-            let (x, y, z) = (f(x / WHITE_D50[0]), f(y), f(z / WHITE_D50[2]));
-            [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
-        };
-        let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
-        let range = max - min;
-        let hue = match () {
-            _ if range <= 0.0 => 0.0,
-            _ if max == c[0] => 60.0 * (c[1] - c[2]) / range,
-            _ if max == c[1] => 60.0 * (c[2] - c[0]) / range + 120.0,
-            _ => 60.0 * (c[0] - c[1]) / range + 240.0,
-        };
-        match self {
-            MixSpace::Srgb => (c, true),
-            MixSpace::Linear => (c.map(ungamma), true),
-            MixSpace::Lab => (as_lab(), true),
-            MixSpace::Oklab => (as_oklab(), true),
-            MixSpace::Lch => polar(as_lab(), 0.15),
-            MixSpace::Oklch => polar(as_oklab(), 0.0004),
-            MixSpace::Hsl => {
-                let l = (max + min) / 2.0;
-                let room = l.min(1.0 - l);
-                let s = if room > 0.0 { (max - l) / room } else { 0.0 };
-                ([hue, s, l], range > 0.0)
-            }
-            MixSpace::Hwb => ([hue, min, 1.0 - max], range > 0.0),
-        }
-    }
-
-    fn to_rgb(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
-        let polar = |f: fn(f32, f32, f32) -> [f32; 3]| {
-            let (sin, cos) = z.to_radians().sin_cos();
-            f(x, y * cos, y * sin)
-        };
-        match self {
-            MixSpace::Srgb => [x, y, z],
-            MixSpace::Linear => [x, y, z].map(gamma),
-            MixSpace::Lab => lab(x, y, z),
-            MixSpace::Oklab => oklab(x, y, z),
-            MixSpace::Lch => polar(lab),
-            MixSpace::Oklch => polar(oklab),
-            MixSpace::Hsl => hsl(x, y, z),
-            MixSpace::Hwb => hwb(x, y, z),
-        }
-    }
-}
-
-/// Moves the second hue so that going from `a` to it takes the right way
-/// around the circle.
-fn fix_hue(a: f32, b: f32, way: &str) -> f32 {
-    let up = (b - a).rem_euclid(360.0);
-    let is = |s: &str| way.eq_ignore_ascii_case(s);
-    a + match () {
-        _ if is("increasing") => up,
-        _ if is("decreasing") && up > 0.0 => up - 360.0,
-        _ if is("longer") && up > 0.0 && up < 180.0 => up - 360.0,
-        _ if is("longer") => up,
-        _ if up > 180.0 => up - 360.0,
-        _ => up,
-    }
 }
 
 // ----- images, positions, shadows, transforms -----
@@ -3314,8 +2662,9 @@ pub(crate) fn content(input: &mut Parser, cx: &Cx) -> Res<Content> {
                 };
                 match () {
                     _ if name.eq_ignore_ascii_case("attr") => {
+                        // With more in it, it is replaced before.
                         let attr = i.expect_ident()?.to_ascii_lowercase();
-                        while i.next().is_ok() {}
+                        i.expect_exhausted()?;
                         Ok(ContentItem::Attr(attr.into()))
                     }
                     _ if name.eq_ignore_ascii_case("counter") => {
@@ -3907,5 +3256,23 @@ pub(crate) fn grid_line(input: &mut Parser, cx: &Cx) -> Res<GridLine> {
         (true, Some(s), n) => Ok(GridLine::SpanNamed(s, n.unwrap_or(1) as u32)),
         (false, None, Some(n)) => Ok(GridLine::Line(n)),
         (false, Some(s), n) => Ok(GridLine::Named(s, n.unwrap_or(0))),
+    }
+}
+
+/// White space as CSS has it: no vertical tab and nothing of Unicode.
+pub(crate) trait Blanks {
+    fn css_trim(&self) -> &str;
+    fn css_trim_start(&self) -> &str;
+}
+
+const BLANKS: [char; 5] = [' ', '\t', '\n', '\r', '\u{c}'];
+
+impl Blanks for str {
+    fn css_trim(&self) -> &str {
+        self.trim_matches(BLANKS)
+    }
+
+    fn css_trim_start(&self) -> &str {
+        self.trim_start_matches(BLANKS)
     }
 }

@@ -1315,6 +1315,294 @@ fn a_replaced_animation_comes_back_to_an_element_at_rest() {
     assert_eq!(p.next(), None);
 }
 
+#[test]
+fn units_follow_the_line_height_that_moves() {
+    let mut p = Page::new(
+        "<style>#a { width: 20lh; line-height: 10px; transition: line-height 1s linear }
+         #a.t { line-height: 20px }</style><div id=a><p id=b style='width: 1lh'>x</div>",
+    );
+    p.tick(0.0);
+    p.set("a", "class", "t");
+    assert_eq!(p.get("a", "width"), "200px");
+    p.tick(500.0);
+    assert_eq!(p.get("a", "width"), "300px");
+    assert_eq!(p.get("b", "width"), "15px");
+    p.tick(1000.0);
+    assert_eq!(p.get("a", "width"), "400px");
+    assert_eq!(p.next(), None);
+}
+
+#[test]
+fn times_far_from_zero_are_exact() {
+    let mut p = Page::new(
+        "<style>@property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg }
+         #a { --a: 100deg; transition: --a 100s cubic-bezier(0, -1.5, 1, -1.5) -50s }
+         #a.t { --a: calc(sign(20px) * 180deg) }</style><p id=a>x",
+    );
+    let begin = 123_456_789.123_456_7;
+    p.tick(begin);
+    p.cx.between_frames = true;
+    p.cx.now = Some(begin + 0.1);
+    p.set("a", "class", "t");
+    // It does not move while the script runs.
+    p.cx.now = Some(begin + 25.3);
+    p.set("a", "title", "x");
+    let a = p.style("a").custom_property("--a").unwrap().to_string();
+    let degrees: f64 = a.trim_end_matches("deg").parse().unwrap();
+    assert!((degrees - 20.0).abs() < 1e-3, "{a}");
+    let id = p.map.animations(&p.doc, &p.cx, None, false)[0];
+    p.map.pause_animation(&p.cx, id).unwrap();
+    // This starts at once, and not with the next frame.
+    p.map.play_animation(&p.cx, id).unwrap();
+    p.cx.between_frames = false;
+    p.tick(begin + 30.7);
+    let time = p.map.animation(&p.cx, id).unwrap().current_time;
+    assert_eq!(time, Some(5.4));
+    p.tick(begin + 31.7);
+    let time = p.map.animation(&p.cx, id).unwrap().current_time;
+    assert_eq!(time, Some(6.4));
+}
+
+#[test]
+fn sizes_of_the_content_change() {
+    if !CALC_SIZE {
+        return;
+    }
+    // For a size of the content of 100px and percentages of 200px, or a text.
+    let at_a_quarter = |keywords: bool, a: &str, b: &str| {
+        let word = if keywords {
+            "allow-keywords"
+        } else {
+            "numeric-only"
+        };
+        let page = Page::new(&format!(
+            "<style>@keyframes k {{ from {{ width: {a} }} to {{ width: {b} }} }}
+             #x {{ interpolate-size: {word}; animation: k 100s -25s linear paused }}
+             </style><p id=x>x"
+        ));
+        let size = page.style("x").layout.width.clone();
+        match size.calc_size() {
+            Some(c) => format!("{}", (c.resolve(100.0, 200.0) * 1e3).round() / 1e3),
+            None => page.get("x", "width"),
+        }
+    };
+    for (keywords, a, b, want) in [
+        (
+            false,
+            "calc-size(auto, size)",
+            "calc-size(auto, size * 2)",
+            "125",
+        ),
+        (false, "auto", "calc-size(any, 0px)", "75"),
+        (false, "0px", "calc-size(auto, size)", "25"),
+        (
+            false,
+            "calc-size(20px, size)",
+            "calc-size(60px, size)",
+            "30",
+        ),
+        (false, "calc-size(50%, size)", "calc-size(60px, size)", "90"),
+        (
+            false,
+            "calc-size(calc-size(min-content, size + 20px), size)",
+            "min-content",
+            "115",
+        ),
+        (false, "auto", "calc-size(min-content, size)", "auto"),
+        (false, "auto", "0px", "auto"),
+        (true, "auto", "0px", "75"),
+        (true, "20%", "max-content", "55"),
+        (true, "auto", "min-content", "auto"),
+        (true, "10px", "50px", "20px"),
+        (true, "fit-content(10px)", "50px", "fit-content(10px)"),
+        (
+            false,
+            "calc-size(auto, size)",
+            "calc-size(50%, size)",
+            "100",
+        ),
+        (false, "calc-size(auto, size)", "50%", "100"),
+        (false, "calc-size(20%, size)", "calc-size(60%, size)", "60"),
+    ] {
+        assert_eq!(at_a_quarter(keywords, a, b), want, "{a} to {b}");
+    }
+    // A percentage of something that is not definite is `auto`.
+    let page = Page::new(
+        "<style>@keyframes k { from { height: calc-size(20px, size) } }
+         #x { height: calc-size(60%, size); animation: k 100s -25s linear paused }</style><p id=x>x",
+    );
+    let size = page.style("x").layout.height.clone();
+    let size = size.calc_size().unwrap();
+    assert_eq!(
+        (size.resolve(30.0, 200.0), size.resolve_open(30.0)),
+        (45.0, 30.0)
+    );
+    // Every step doubles it.
+    let mut deep = "auto".to_owned();
+    for _ in 0..30 {
+        deep = format!("calc-size({deep}, max(size, size + 1px))");
+    }
+    assert_eq!(at_a_quarter(false, &deep, "calc-size(auto, 0px)"), "130");
+    // It is the style after the change that allows it.
+    let mut page = Page::new(
+        "<style>#x { height: 10px; transition: height 100s linear }
+         #x[a] { height: auto; interpolate-size: allow-keywords }</style><p id=x>x",
+    );
+    page.set("x", "a", "");
+    page.tick(50_000.0);
+    let size = page.style("x").layout.height.clone();
+    assert_eq!(size.calc_size().unwrap().resolve(100.0, 0.0), 55.0);
+}
+
+#[test]
+fn places_among_the_siblings_in_keyframes() {
+    let mut p = Page::new(
+        "<style>@keyframes k { from { left: 0 } to { left: calc(100px * sibling-index()) } }
+         p { animation: k 100s -50s linear paused }</style><p id=a><p id=b>",
+    );
+    assert_eq!(
+        (p.get("a", "left"), p.get("b", "left")),
+        ("50px".into(), "100px".into())
+    );
+    let a = p.id("a");
+    let gone = StyleChange::removed(&p.doc, a).unwrap();
+    p.doc.detach(a).unwrap();
+    p.restyle(&[gone]);
+    assert_eq!(p.get("b", "left"), "50px");
+}
+
+#[test]
+fn places_among_the_siblings() {
+    let mut p = Page::new(
+        "<style>
+         @property --n { syntax: '<integer>'; inherits: true; initial-value: 0 }
+         i { z-index: sibling-index(); order: calc(2 * sibling-count()); --own: sibling-index() }
+         i::before { content: ''; left: calc(1px * sibling-index() + 10%) }
+         b { z-index: var(--own); --n: calc(sibling-index() + sibling-count()) }
+         u { order: var(--n) }
+         </style><div id=d><i id=a></i>text<!-- --><i id=b><b id=x></b><b id=y><u id=u></u></b></i><i id=c style='z-index: calc(sibling-index() * 10)'></i></div>",
+    );
+    let get = |p: &Page, id: &str, name: &str| p.get(id, name);
+    let all = |p: &Page| {
+        [
+            ("a", "z-index"),
+            ("b", "z-index"),
+            ("b", "order"),
+            ("c", "z-index"),
+            ("x", "z-index"),
+            ("y", "z-index"),
+            ("u", "order"),
+        ]
+        .map(|(id, name)| get(p, id, name))
+        .join(" ")
+    };
+    assert_eq!(all(&p), "1 2 6 30 1 2 4");
+    let before = |p: &Page, id: &str| {
+        let s = p.map.before(p.id(id)).unwrap();
+        property_value(s, "left").unwrap()
+    };
+    assert_eq!(before(&p, "b"), "calc(10% + 2px)");
+    // One is gone, and one is new.
+    let (a, d) = (p.id("a"), p.id("d"));
+    let gone = StyleChange::removed(&p.doc, a).unwrap();
+    p.doc.detach(a).unwrap();
+    p.restyle(&[gone]);
+    let rest = [("b", "z-index"), ("b", "order"), ("c", "z-index")].map(|(id, n)| get(&p, id, n));
+    assert_eq!(rest.join(" "), "1 4 20");
+    assert_eq!(before(&p, "b"), "calc(10% + 1px)");
+    p.doc.append_child(d, a).unwrap();
+    p.restyle(&[StyleChange::inserted(a)]);
+    assert_eq!(all(&p), "3 1 6 20 1 2 4");
+    // Texts, and where there are no siblings.
+    for (property, value, want) in [
+        (
+            "left",
+            "calc(1em * sibling-index( ))",
+            "calc(1em * sibling-index())",
+        ),
+        (
+            "rotate",
+            "calc(sibling-index() * 2rad * pi)",
+            "calc(360deg * sibling-index())",
+        ),
+        ("z-index", "sibling-count()", "sibling-count()"),
+        ("z-index", "calc(sibling-count())", "sibling-count()"),
+        (
+            "scale",
+            "calc(2 * sibling-index())",
+            "calc(2 * sibling-index())",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Valid(want.into()),
+            "{property}: {value}"
+        );
+    }
+    for (property, value) in [
+        ("left", "calc(1px * sibling-index(1))"),
+        ("left", "calc(10 * sibling-index())"),
+        ("left", "sibling-index()"),
+        ("rotate", "calc(1px * sibling-index())"),
+    ] {
+        assert_eq!(
+            check_declaration(property, value),
+            DeclarationCheck::Invalid,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn container_queries_about_attributes() {
+    let mut p = Page::new(
+        "<style>
+         #d { --a: bar; --n: 2; color: red;
+              @container style(--a: attr(data-in)) { & { left: 1px } } }
+         @layer x { @container style(--a: attr(data-a type(<custom-ident>))) { b { order: 1 } } }
+         @container style(--n < attr(data-n type(<number>), 1)) { b { z-index: 3 } }
+         @container not style(--a: attr(data-a type(*))) { b { flex-grow: 5 } }
+         </style><div id=d><b id=x></b></div>",
+    );
+    let all = |p: &Page| {
+        ["order", "z-index", "flex-grow"]
+            .map(|n| p.get("x", n))
+            .join(" ")
+    };
+    assert_eq!(all(&p), "0 auto 5");
+    p.set("d", "data-a", "bar");
+    assert_eq!(all(&p), "1 auto 0");
+    p.set("d", "data-n", "4");
+    assert_eq!(all(&p), "1 3 0");
+    p.set("d", "data-n", "no");
+    p.set("d", "data-a", "foo");
+    assert_eq!(all(&p), "0 auto 5");
+    assert_eq!(p.get("d", "color"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn halves_of_colour_steps_go_up() {
+    let starts = [0.0, 0.1, 17.3, 1234.567, 98_765.432_1].into_iter();
+    let cases = [
+        ("black", "orange", 0.3, "rgb(77, 50, 0)"),
+        ("black", "orange", 1.5, "rgb(255, 248, 0)"),
+        ("yellow", "green", 0.3, "rgb(179, 217, 0)"),
+        ("yellow", "green", 1.5, "rgb(0, 65, 0)"),
+    ];
+    for (start, (from, to, at, want)) in starts.flat_map(|s| cases.map(|c| (s, c))) {
+        // Half of the time is `at` of the way.
+        let y = (8.0 * at - 1.0) / 6.0;
+        let mut p = Page::new(&format!(
+            "<style>#a {{ color: {from}; transition: color 100s cubic-bezier(0, {y}, 1, {y}) -50s }}\
+             .on {{ color: {to} !important }}</style><p id=a>x"
+        ));
+        p.tick(start);
+        p.set("a", "class", "on");
+        assert_eq!(p.get("a", "color"), want, "{from} {to} {at} {start}");
+    }
+}
+
 /// `at` for some offsets, spread evenly.
 fn offsets(n: usize, mut at: impl FnMut(usize) -> String) -> String {
     let one = |i| format!("{}% {{ {} }}", i as f64 * 100.0 / n as f64, at(i));

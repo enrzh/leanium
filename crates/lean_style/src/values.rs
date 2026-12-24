@@ -95,9 +95,10 @@ impl<T: Field> Field for Option<T> {
     }
 }
 
-/// An immutable shared list. Cloning copies a pointer. Dereferences to a slice.
+/// An immutable shared list. Cloning copies a pointer, which is one word: most
+/// lists of a style are empty. Dereferences to a slice.
 #[derive(Debug, PartialEq)]
-pub struct List<T>(Option<Rc<[T]>>);
+pub struct List<T>(Option<Rc<Box<[T]>>>);
 
 impl<T> Default for List<T> {
     fn default() -> Self {
@@ -118,14 +119,14 @@ impl<T> List<T> {
 
 impl<T> From<Vec<T>> for List<T> {
     fn from(v: Vec<T>) -> Self {
-        List((!v.is_empty()).then(|| v.into()))
+        List((!v.is_empty()).then(|| Rc::new(v.into())))
     }
 }
 
 impl<T> Deref for List<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        self.0.as_deref().unwrap_or(&[])
+        self.0.as_deref().map_or(&[], |v| v)
     }
 }
 
@@ -137,7 +138,7 @@ impl<T: Field> Field for List<T> {
     fn heap(&self) -> usize {
         match &self.0 {
             None => 0,
-            Some(v) => 16 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
+            Some(v) => 32 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
         }
     }
 }
@@ -561,6 +562,10 @@ pub enum CalcNode {
     /// `fit-content()` or `stretch()` around the only term of a [`Size`]; see
     /// [`Size::within`].
     Within(Within, LengthPercentage),
+    /// `calc-size()` as the only term of a [`Size`]; see [`Size::calc_size`].
+    Sized(Box<CalcSize>),
+    /// `size` in the calculation of a `calc-size()`.
+    Basis,
     /// Any other function or product of things with percentages.
     Math(Box<MathNode>),
 }
@@ -577,7 +582,181 @@ enum Math {
     Function(Func, Vec<CalcNode>),
 }
 
+/// `calc-size()`: a size made of another one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalcSize {
+    basis: SizeBasis,
+    /// With [`CalcNode::Basis`] where `size` is.
+    value: CalcNode,
+}
+
+/// What a [`CalcSize`] is made of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SizeBasis {
+    /// `any`: nothing, the calculation does not ask for it.
+    Any,
+    /// `content`, for `flex-basis` only.
+    Content,
+    /// A keyword, or a length, which may be a `calc-size()` itself. Never
+    /// `none`.
+    Size(Size),
+}
+
+impl CalcSize {
+    pub(crate) fn new(basis: SizeBasis, value: CalcNode) -> Self {
+        let value = value.tidy();
+        CalcSize { basis, value }
+    }
+
+    /// Whether the size that it is made of is one with a percentage.
+    pub(crate) fn is_part(&self) -> bool {
+        matches!(self.basis(), SizeBasis::Size(Size::Length(l)) if l.has_percent())
+    }
+
+    pub(crate) fn parts(&self) -> (&SizeBasis, &CalcNode) {
+        (&self.basis, &self.value)
+    }
+
+    pub(crate) fn parts_mut(&mut self) -> (&mut SizeBasis, &mut CalcNode) {
+        (&mut self.basis, &mut self.value)
+    }
+
+    /// The `calc-size()` that is the basis of this one.
+    fn inner(&self) -> Option<&CalcSize> {
+        match &self.basis {
+            SizeBasis::Size(s) => s.calc_size(),
+            _ => None,
+        }
+    }
+
+    /// What layout has to find the size for first, going through all that are
+    /// inside of each other. With [`SizeBasis::Any`] or a length there is
+    /// nothing to find, and [`resolve`](Self::resolve) takes any size.
+    /// Except if the length has a percentage of a size that is not definite:
+    /// then it stands for `auto`, or for `none` in the largest size.
+    pub fn basis(&self) -> &SizeBasis {
+        let mut c = self;
+        while let Some(inner) = c.inner() {
+            c = inner;
+        }
+        &c.basis
+    }
+
+    /// The value in px, never negative, for the content box size that the
+    /// [`basis`](Self::basis) stands for and what percentages are of. That is
+    /// 0 if there is nothing definite; see [`resolve_open`](Self::resolve_open)
+    /// for a basis with a percentage.
+    pub fn resolve(&self, size: f32, percent_of: f32) -> f32 {
+        self.value_of(size, percent_of, false)
+    }
+
+    /// The same if percentages are of nothing definite. One in the basis
+    /// makes it `size`, that of the content, and all others are 0.
+    pub fn resolve_open(&self, size: f32) -> f32 {
+        self.value_of(size, 0.0, true)
+    }
+
+    fn value_of(&self, size: f32, percent_of: f32, open: bool) -> f32 {
+        let size = match (self.inner(), &self.basis) {
+            (Some(inner), _) => inner.value_of(size, percent_of, open),
+            (None, SizeBasis::Size(Size::Length(l))) if !(open && l.has_percent()) => {
+                l.resolve(percent_of).max(0.0)
+            }
+            _ => size,
+        };
+        let known = CalcNode::Linear {
+            px: size,
+            percent: 0.0,
+        };
+        // Bounded in every step: they multiply.
+        let new = self.value.with_basis(&known).resolve(percent_of);
+        crate::parse::finite(new).max(0.0)
+    }
+
+    /// The same as one calculation with a keyword or nothing.
+    /// `None` if that would be too long, as it doubles when `size` is there
+    /// twice.
+    pub(crate) fn flat(&self) -> Option<CalcSize> {
+        let (basis, by) = match (&self.basis, self.inner()) {
+            (_, Some(inner)) => {
+                let inner = inner.flat()?;
+                (inner.basis, inner.value)
+            }
+            (SizeBasis::Size(Size::Length(l)), _) => (SizeBasis::Any, l.node()),
+            _ => return Some(self.clone()),
+        };
+        let new = CalcSize::new(basis, self.value.with_basis(&by));
+        (crate::interpolate::count(&new.value) <= crate::interpolate::MAX_TERMS).then_some(new)
+    }
+}
+
 impl CalcNode {
+    /// The same with the lengths first, then what `size` is multiplied by, and
+    /// then everything else, so that equal ones look the same.
+    fn tidy(self) -> CalcNode {
+        fn collect(n: CalcNode, f: f32, sum: &mut [f32; 3], rest: &mut Vec<CalcNode>) {
+            match n {
+                CalcNode::Linear { px, percent } => {
+                    sum[0] += px * f;
+                    sum[1] += percent * f;
+                }
+                CalcNode::Basis => sum[2] += f,
+                CalcNode::Scale(g, n) => collect(*n, f * g, sum, rest),
+                CalcNode::Sum(all) => all.into_iter().for_each(|n| collect(n, f, sum, rest)),
+                n => rest.push(crate::parse::scale(n, crate::parse::finite(f))),
+            }
+        }
+        let (mut sum, mut rest) = ([0.0; 3], Vec::new());
+        collect(self, 1.0, &mut sum, &mut rest);
+        let [px, percent, size] = sum.map(crate::parse::finite);
+        let mut all = Vec::new();
+        if (px, percent) != (0.0, 0.0) {
+            all.push(CalcNode::Linear { px, percent });
+        }
+        match size {
+            0.0 => {}
+            1.0 => all.push(CalcNode::Basis),
+            f => all.push(CalcNode::Scale(f, Box::new(CalcNode::Basis))),
+        }
+        for n in rest {
+            all.push(match n {
+                CalcNode::Scale(1.0, n) => *n,
+                n => n,
+            });
+        }
+        match (all.len(), all.pop()) {
+            (1, Some(n)) => n,
+            (_, Some(n)) => {
+                all.push(n);
+                CalcNode::Sum(all)
+            }
+            _ => CalcNode::Linear {
+                px: 0.0,
+                percent: 0.0,
+            },
+        }
+    }
+
+    /// With something in the place of `size`.
+    fn with_basis(&self, by: &CalcNode) -> CalcNode {
+        let all = |v: &[CalcNode]| v.iter().map(|n| n.with_basis(by)).collect();
+        match self {
+            CalcNode::Basis => by.clone(),
+            CalcNode::Sum(v) => CalcNode::Sum(all(v)),
+            CalcNode::Min(v) => CalcNode::Min(all(v)),
+            CalcNode::Max(v) => CalcNode::Max(all(v)),
+            CalcNode::Scale(f, n) => crate::parse::scale(n.with_basis(by), *f),
+            CalcNode::Math(m) => {
+                let mut m = m.clone();
+                for part in m.parts_mut() {
+                    *part = part.with_basis(by);
+                }
+                CalcNode::Math(m)
+            }
+            CalcNode::Linear { .. } | CalcNode::Within(..) | CalcNode::Sized(_) => self.clone(),
+        }
+    }
+
     /// Makes all percentages this many times as large.
     pub(crate) fn widen(&mut self, by: f32) {
         match self {
@@ -589,6 +768,18 @@ impl CalcNode {
             CalcNode::Within(_, LengthPercentage::Percent(p)) => *p *= by,
             CalcNode::Within(_, LengthPercentage::Calc(n)) => Rc::make_mut(n).widen(by),
             CalcNode::Within(..) => {}
+            // It has grown with the lengths, too.
+            CalcNode::Basis => *self = CalcNode::Scale(by, Box::new(CalcNode::Basis)),
+            CalcNode::Sized(c) => {
+                c.value.widen(by);
+                match &mut c.basis {
+                    SizeBasis::Size(Size::Length(LengthPercentage::Percent(p))) => *p *= by,
+                    SizeBasis::Size(Size::Length(LengthPercentage::Calc(n))) => {
+                        Rc::make_mut(n).widen(by)
+                    }
+                    _ => {}
+                }
+            }
             CalcNode::Math(m) => m.parts_mut().into_iter().for_each(|n| n.widen(by)),
         }
     }
@@ -676,6 +867,8 @@ impl CalcNode {
                 .map(|n| n.resolve(basis))
                 .fold(f32::NEG_INFINITY, f32::max),
             CalcNode::Within(_, l) => l.resolve(basis),
+            CalcNode::Sized(c) => c.resolve(0.0, basis),
+            CalcNode::Basis => 0.0,
             CalcNode::Math(m) => calc::settle(m.of(basis.into())),
         }
     }
@@ -692,7 +885,9 @@ impl CalcNode {
                 let min = matches!(self, CalcNode::Min(_));
                 calc::apply(if min { Func::Min } else { Func::Max }, &v)
             }
-            CalcNode::Within(..) => self.resolve(basis as f32).into(),
+            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis => {
+                self.resolve(basis as f32).into()
+            }
         }
     }
 
@@ -700,7 +895,14 @@ impl CalcNode {
     fn bytes(&self) -> usize {
         size_of::<CalcNode>()
             + match self {
-                CalcNode::Linear { .. } => 0,
+                CalcNode::Linear { .. } | CalcNode::Basis => 0,
+                CalcNode::Sized(c) => {
+                    let basis = match &c.basis {
+                        SizeBasis::Size(s) => s.heap(),
+                        _ => 0,
+                    };
+                    size_of::<CalcSize>() + basis + c.value.bytes()
+                }
                 CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
                     v.iter().map(CalcNode::bytes).sum()
                 }
@@ -719,7 +921,7 @@ impl CalcNode {
             }
             CalcNode::Scale(_, n) => n.is_relative(),
             CalcNode::Math(m) => m.parts().into_iter().all(CalcNode::is_relative),
-            CalcNode::Within(..) => false,
+            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis => false,
         }
     }
 }
@@ -880,6 +1082,28 @@ impl LengthPercentage {
     }
 }
 
+impl LengthPercentage {
+    #[inline]
+    pub(crate) fn sized(&self) -> Option<&CalcSize> {
+        let LengthPercentage::Calc(n) = self else {
+            return None;
+        };
+        match &**n {
+            CalcNode::Sized(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn node(&self) -> CalcNode {
+        let (px, percent) = match self {
+            LengthPercentage::Px(v) => (*v, 0.0),
+            LengthPercentage::Percent(v) => (0.0, *v),
+            LengthPercentage::Calc(n) => return (**n).clone(),
+        };
+        CalcNode::Linear { px, percent }
+    }
+}
+
 impl Field for LengthPercentage {
     fn feed<H: Hasher>(&self, h: &mut H) {
         discriminant(self).hash(h);
@@ -956,6 +1180,16 @@ impl Size {
         }
     }
 
+    /// The `calc-size()` that the size is. It is a [`Size::Length`] for all
+    /// that do not ask.
+    #[inline]
+    pub fn calc_size(&self) -> Option<&CalcSize> {
+        match self {
+            Size::Length(l) => l.sized(),
+            _ => None,
+        }
+    }
+
     /// The px value for a basis, if this is a length or percentage.
     pub fn resolve(&self, basis: f32) -> Option<f32> {
         match self {
@@ -1010,6 +1244,22 @@ pub enum VerticalAlign {
     TextBottom,
     /// Raised by a length; percentages refer to the line height.
     Length(LengthPercentage),
+}
+
+impl VerticalAlign {
+    /// Whether this is a value of `baseline-shift`.
+    pub(crate) fn is_shift(&self) -> bool {
+        use VerticalAlign::*;
+        matches!(self, Sub | Super | Top | Bottom | Length(_))
+    }
+
+    /// The part that is `baseline-shift`.
+    pub(crate) fn shift(&self) -> VerticalAlign {
+        match self.is_shift() {
+            true => self.clone(),
+            false => VerticalAlign::Length(LengthPercentage::ZERO),
+        }
+    }
 }
 
 /// `line-height`.

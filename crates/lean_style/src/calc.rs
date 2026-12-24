@@ -108,10 +108,20 @@ fn is_calc(name: &str) -> bool {
         .any(|n| name.eq_ignore_ascii_case(n))
 }
 
+/// The functions about the place among the siblings, without arguments.
+const SIBLINGS: [&str; 2] = ["sibling-index", "sibling-count"];
+
+/// Whether a text may have such a function in it. Nobody writes them in any
+/// other case.
+pub(crate) fn has_siblings(text: &str) -> bool {
+    text.contains("sibling-")
+}
+
 /// Whether a function is one of these.
 pub(crate) fn is_math(name: &str) -> bool {
     is_calc(name)
         || name.eq_ignore_ascii_case("calc-mix")
+        || SIBLINGS.iter().any(|n| name.eq_ignore_ascii_case(n))
         || FUNCS.iter().any(|f| name.eq_ignore_ascii_case(f.0))
 }
 
@@ -271,6 +281,8 @@ trait Algebra {
     fn times(&self, a: Self::Value, b: Self::Value) -> Res<Self::Value>;
     fn over(&self, a: Self::Value, b: Self::Value) -> Res<Self::Value>;
     fn apply(&self, f: Func, args: Vec<Self::Value>) -> Res<Self::Value>;
+    /// `sibling-count()` if so, else `sibling-index()`.
+    fn sibling(&self, count: bool) -> Res<Self::Value>;
     /// `calc-mix()`: values, some with a share.
     fn mix(&self, all: Vec<(Self::Value, Option<Self::Value>)>) -> Res<Self::Value>;
 }
@@ -372,6 +384,10 @@ fn function<A: Algebra>(a: &A, name: &str, input: &mut Parser, depth: usize) -> 
             }
         });
     }
+    if let Some(count) = SIBLINGS.iter().position(|n| name.eq_ignore_ascii_case(n)) {
+        input.parse_nested_block(|i| i.expect_exhausted().map_err(Into::into))?;
+        return a.sibling(count == 1);
+    }
     let Some((_, func)) = FUNCS.iter().find(|f| name.eq_ignore_ascii_case(f.0)) else {
         return err();
     };
@@ -471,6 +487,14 @@ impl Calc {
         }
     }
 
+    /// What percentages with nothing else come to.
+    pub fn share(&self) -> Option<f64> {
+        match &self.val {
+            Val::Node(n, _) if self.kind == Kind::LENGTH && n.is_relative() => Some(n.of(1.0)),
+            _ => None,
+        }
+    }
+
     pub fn into_node(self) -> CalcNode {
         match self.val {
             Val::Plain(v) => linear(settle(v), 0.0),
@@ -496,6 +520,15 @@ pub(crate) fn linear(px: f32, percent: f32) -> CalcNode {
 }
 
 struct Values<'a, 'c>(&'a Cx<'c>);
+
+/// Reads a calculation without a function around it, in which `size` is the
+/// basis of a `calc-size()` if `sized`.
+pub(crate) fn bare(input: &mut Parser, cx: &Cx, sized: bool) -> Res<Calc> {
+    let before = cx.sized.replace(sized);
+    let out = sum(&Values(cx), input, 0);
+    cx.sized.set(before);
+    out
+}
 
 /// Calculates a function whose token was consumed.
 pub(crate) fn eval(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
@@ -562,6 +595,10 @@ impl Algebra for Values<'_, '_> {
     }
 
     fn name(&self, name: &str) -> Res<Calc> {
+        if self.0.sized.get() && name.eq_ignore_ascii_case(SIZE) {
+            let (kind, val) = (Kind::LENGTH, Val::Node(CalcNode::Basis, 1));
+            return Ok(Calc { kind, val });
+        }
         match self.0.channel(name) {
             Some(v) => Ok(self.number(v.into())),
             None => err(),
@@ -670,6 +707,15 @@ impl Algebra for Values<'_, '_> {
         node(kind, result, levels + 2)
     }
 
+    fn sibling(&self, count: bool) -> Res<Calc> {
+        let Some((index, all)) = self.0.siblings else {
+            return err();
+        };
+        self.0.dependent.set(true);
+        self.0.sees_siblings.set(true);
+        Ok(self.number(if count { all } else { index }.into()))
+    }
+
     fn mix(&self, all: Vec<(Calc, Option<Calc>)>) -> Res<Calc> {
         let mut shares = Vec::with_capacity(all.len());
         for (_, share) in &all {
@@ -752,16 +798,50 @@ enum Tree {
     Product(Vec<Tree>),
     Invert(Box<Tree>),
     Function(Func, Vec<Tree>),
+    /// See [`Algebra::sibling`].
+    Sibling(bool),
+    /// A channel of a colour.
+    Channel(&'static str),
 }
 
-struct Texts;
+struct Texts {
+    /// Inside of a `calc-size()`.
+    sized: bool,
+    /// Percentages are of 1, so that they can be compared.
+    shares: bool,
+}
+
+/// What relative colours call their channels.
+const CHANNELS: [&str; 13] = [
+    "r", "g", "b", "h", "s", "l", "w", "a", "c", "x", "y", "z", "alpha",
+];
+
+/// The basis of a `calc-size()`, which is a unit in a [`Tree`].
+const SIZE: &str = "size";
+
+/// The text of a calculation in a `calc-size()`.
+pub(crate) fn bare_text(input: &mut Parser) -> Option<String> {
+    let tree = sum(
+        &Texts {
+            sized: true,
+            shares: false,
+        },
+        input,
+        0,
+    )
+    .ok()?;
+    let mut out = String::new();
+    tree.write(&mut out, true);
+    Some(out)
+}
 
 /// The text of a calculation, given with its function.
-pub(crate) fn text(name: &str, input: &mut Parser) -> Option<String> {
-    let tree = function(&Texts, name, input, 0).ok()?;
+pub(crate) fn text(name: &str, input: &mut Parser, shares: bool) -> Option<String> {
+    let sized = false;
+    let tree = function(&Texts { sized, shares }, name, input, 0).ok()?;
     let mut out = String::new();
     match &tree {
-        Tree::Function(..) => tree.write(&mut out, false),
+        Tree::Function(..) | Tree::Sibling(_) => tree.write(&mut out, false),
         tree => {
             out.push_str("calc(");
             tree.write(&mut out, true);
@@ -783,9 +863,11 @@ impl Tree {
         }
     }
 
-    /// The value if it can be compared with others of the same unit.
-    fn known(&self) -> Option<(f64, &str)> {
+    /// The value if it can be compared with others of the same unit; whether
+    /// percentages can depends on what they are of.
+    fn known(&self, shares: bool) -> Option<(f64, &str)> {
         match self {
+            Tree::Leaf(v, unit) if shares && &**unit == "%" => Some((*v, "%")),
             Tree::Leaf(v, unit) if matches!(&**unit, "" | "px" | "deg" | "s" | "hz" | "dppx") => {
                 Some((*v, &**unit))
             }
@@ -838,6 +920,17 @@ impl Tree {
     /// `bare` is for what is in parentheses already.
     fn write(&self, out: &mut String, bare: bool) {
         match self {
+            Tree::Leaf(v, unit) if &**unit == SIZE && *v == 1.0 => out.push_str(SIZE),
+            Tree::Leaf(v, unit) if &**unit == SIZE && !bare => {
+                out.push('(');
+                self.write(out, true);
+                out.push(')');
+            }
+            Tree::Leaf(v, unit) if &**unit == SIZE => {
+                number_tree(*v).write(out, true);
+                out.push_str(" * ");
+                out.push_str(SIZE);
+            }
             Tree::Leaf(v, unit) if v.is_finite() => out.push_str(&with_unit(*v as f32, unit)),
             Tree::Leaf(v, unit) => {
                 out.push_str(match () {
@@ -899,6 +992,11 @@ impl Tree {
                 out.push_str("1 / ");
                 t.write(out, false);
             }
+            Tree::Channel(name) => out.push_str(name),
+            Tree::Sibling(count) => {
+                out.push_str(SIBLINGS[usize::from(*count)]);
+                out.push_str("()");
+            }
             Tree::Function(f, args) => {
                 let mut inner = String::new();
                 for (i, t) in args.iter().enumerate() {
@@ -938,8 +1036,15 @@ impl Algebra for Texts {
         Tree::Leaf(v * 100.0, "%".into())
     }
 
-    fn name(&self, _: &str) -> Res<Tree> {
-        err()
+    fn name(&self, name: &str) -> Res<Tree> {
+        if self.sized {
+            return match name.eq_ignore_ascii_case(SIZE) {
+                true => Ok(Tree::Leaf(1.0, SIZE.into())),
+                false => err(),
+            };
+        }
+        let known = CHANNELS.iter().find(|c| name.eq_ignore_ascii_case(c));
+        known.map_or_else(err, |c| Ok(Tree::Channel(c)))
     }
 
     fn add(&self, a: Tree, b: Tree) -> Res<Tree> {
@@ -997,6 +1102,11 @@ impl Algebra for Texts {
             }
             rest.push(t);
         }
+        // Those without a value yet come last.
+        rest.sort_by_key(|t| matches!(t, Tree::Sibling(_)));
+        if let [Tree::Leaf(v, _), Tree::Sibling(_), ..] = &mut rest[..] {
+            *v *= std::mem::replace(&mut factor, 1.0);
+        }
         // A number goes into what it can be multiplied with.
         match &mut rest[..] {
             [] => return Ok(number_tree(factor)),
@@ -1029,10 +1139,10 @@ impl Algebra for Texts {
             // Those that can be compared become one.
             let mut out: Vec<Tree> = Vec::new();
             for t in args {
-                let same = t.known().and_then(|(v, unit)| {
+                let same = t.known(self.shares).and_then(|(v, unit)| {
                     let i = out
                         .iter()
-                        .position(|o| o.known().is_some_and(|k| k.1 == unit))?;
+                        .position(|o| o.known(self.shares).is_some_and(|k| k.1 == unit))?;
                     Some((i, v))
                 });
                 match same {
@@ -1049,11 +1159,11 @@ impl Algebra for Texts {
                 _ => Tree::Function(f, out),
             });
         }
-        let first = args[0].known().map(|k| k.1.to_owned());
+        let first = args[0].known(self.shares).map(|k| k.1.to_owned());
         let known: Option<Vec<f64>> = args
             .iter()
             .map(|a| {
-                a.known()
+                a.known(self.shares)
                     .filter(|k| Some(k.1) == first.as_deref())
                     .map(|k| k.0)
             })
@@ -1075,6 +1185,10 @@ impl Algebra for Texts {
             _ => &*unit,
         };
         Ok(Tree::Leaf(apply(f, &v), unit.into()))
+    }
+
+    fn sibling(&self, count: bool) -> Res<Tree> {
+        Ok(Tree::Sibling(count))
     }
 
     fn mix(&self, _: Vec<(Tree, Option<Tree>)>) -> Res<Tree> {
