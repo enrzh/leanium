@@ -121,19 +121,21 @@ impl Engine<'_> {
     /// `justify-self` says so. Then it is only as wide as its content.
     pub fn block_side(&self, id: u32) -> Option<Align> {
         let b = self.t.b(id);
-        let own = self.st(id).rare.justify_self;
         if b.parent == NONE || b.node == 0 || b.has(ABS | FLOAT | ATOMIC) {
             return None;
         }
+        let p = self.t.b(b.parent);
+        if p.has(INLINE_KIDS) || !matches!(p.kind, Kind::Block | Kind::Cell) {
+            return None;
+        }
+        let own = self.st(id).rare.justify_self;
         let a = match own {
             // `justify-items` means nothing to an inline box.
             Align::Auto if b.has(NO_START) => return None,
             Align::Auto => self.st(b.parent).rare.justify_items,
             a => a,
         };
-        let p = self.t.b(b.parent);
-        let moves = given(a) && !p.has(INLINE_KIDS) && matches!(p.kind, Kind::Block | Kind::Cell);
-        moves.then_some(a)
+        given(a).then_some(a)
     }
 
     /// How far a block moves to the right for that, with so much room left.

@@ -176,6 +176,10 @@ pub struct Scratch {
     rtl: bool,
     /// The text has soft hyphens.
     soft: bool,
+    /// Spaces at the end of a line may stay, because of `white-space`.
+    keeps: bool,
+    /// The text may have tabs.
+    tabs: bool,
     /// Where boxes with `box-decoration-break: clone` start and end. Their
     /// edges are on each of their lines.
     clones: Vec<Around>,
@@ -204,6 +208,7 @@ impl Scratch {
         self.frags.clear();
         self.bidi = false;
         self.rtl = false;
+        (self.keeps, self.tabs) = (false, false);
         self.next = 0;
     }
 
@@ -216,6 +221,7 @@ impl Scratch {
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
         self.lead = o.lead;
+        (self.keeps, self.tabs) = (o.keeps, o.tabs);
     }
 
     /// Whether text in `p..q` may be cut between any two characters.
@@ -573,6 +579,10 @@ impl Engine<'_> {
                 Kind::Text | Kind::Break => {
                     let st = self.st(at);
                     let ws = st.text.white_space;
+                    s.keeps |= matches!(
+                        ws,
+                        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+                    );
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
@@ -608,7 +618,7 @@ impl Engine<'_> {
                             item.level = l;
                             s.items.push(item);
                             item.nowrap_before = item.nowrap;
-                            self.measure_text(
+                            s.tabs |= self.measure_text(
                                 (style, b.style),
                                 base,
                                 off,
@@ -716,7 +726,9 @@ impl Engine<'_> {
             }
         };
         crate::breaks::find(text, &mut add, &mut s.simple);
-        self.space_breaks(text, s);
+        if s.keeps {
+            self.space_breaks(text, s);
+        }
         if !text.is_ascii() {
             let mut more = Vec::new();
             for k in s.items.iter().filter(|k| k.is == Is::Text && !k.nowrap) {
@@ -876,15 +888,16 @@ impl Engine<'_> {
         level: u8,
         sums: &mut Vec<f64>,
         line_at: &mut f64,
-    ) {
+    ) -> bool {
         let info = self.texts.index(style, self.styles, self.fonts);
         let (off, end) = (off as usize, end as usize);
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if level.is_multiple_of(2) {
-            if self.texts.widths(info, text, sums, self.fonts) {
+            let tabs = self.texts.widths(info, text, sums, self.fonts);
+            if tabs {
                 self.widen_tabs((style, root), off, end, base, sums, line_at);
             }
-            return;
+            return tabs;
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = sums.last().copied().unwrap_or(0.0);
@@ -933,6 +946,7 @@ impl Engine<'_> {
             last = *v;
         }
         self.widen_tabs((style, root), off, end, base, sums, line_at);
+        true
     }
 
     /// Moves what follows a tab to the next tab stop.
@@ -1083,7 +1097,23 @@ impl Engine<'_> {
     }
 
     /// `q` moved back over spaces that take no room at the end of a line.
+    #[inline]
     fn trimmed(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
+        let text = self.t.text.as_bytes();
+        let at = |i: u32| text.get((base + i) as usize).copied();
+        if q > p + 1 && !s.keeps {
+            // Most text ends with a letter or one space.
+            match (at(q - 2), at(q - 1)) {
+                (_, Some(b'!'..=b'~')) => return q,
+                (Some(b'!'..=b'~'), Some(b' ')) => return q - 1,
+                _ => {}
+            }
+        }
+        self.trim_end(base, p, q, s)
+    }
+
+    #[inline(never)]
+    fn trim_end(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
         let text = self.t.text.as_bytes();
         let mut e = q;
         while e > p {
@@ -1099,8 +1129,8 @@ impl Engine<'_> {
                 _ => break,
             }
         }
-        if e == q {
-            return q;
+        if e == q || !s.keeps {
+            return e;
         }
         match self.space_before(q, s) {
             Some(WhiteSpace::Pre | WhiteSpace::BreakSpaces) => {
@@ -1120,7 +1150,7 @@ impl Engine<'_> {
     }
 
     fn ends_wrapped(&self, q: u32, s: &Scratch) -> bool {
-        self.space_before(q, s) == Some(WhiteSpace::PreWrap)
+        s.keeps && self.space_before(q, s) == Some(WhiteSpace::PreWrap)
     }
 
     /// How far spaces in `e..q` show at the end of a line with some room
@@ -1934,9 +1964,11 @@ impl Engine<'_> {
             };
             matches!(align, TextAlign::Justify | TextAlign::JustifyAll)
         };
-        if counted < end && !justify {
+        let text = self.t.text.as_bytes();
+        // One ordinary space does not matter.
+        let plain = |i: u32| !s.keeps && text.get((base + i) as usize) == Some(&b' ');
+        if counted < end && !justify && !(counted + 1 == end && plain(counted)) {
             let ws = self.space_before(end, s);
-            let text = self.t.text.as_bytes();
             let odd = |b: &u8| !matches!(b, b' ' | b'\n');
             let part = text.get((base + counted) as usize..(base + end) as usize);
             if ws == Some(WhiteSpace::PreWrap) || part.is_some_and(|p| p.iter().any(odd)) {
@@ -2434,7 +2466,10 @@ impl Engine<'_> {
         let mut a = a;
         while a < z {
             let tab = |i: &u32| text.get((base + i) as usize) == Some(&b'\t');
-            let stop = (a..z).find(tab).unwrap_or(z);
+            let stop = match s.tabs {
+                true => (a..z).find(tab).unwrap_or(z),
+                false => z,
+            };
             if stop > a {
                 let w = s.width(a, stop);
                 s.entries.push(Entry {

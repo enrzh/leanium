@@ -444,11 +444,11 @@ impl Walk {
                     let id = done.id;
                     t.scrollers.push(Scroller { id, w, h, x, y });
                 }
-                let inside = std::mem::replace(&mut ink, own_reach(&b, st, true));
+                let inside = std::mem::replace(&mut ink, own_reach(&b, st).0);
                 if let Some(m) = crate::looks::clip_margin(st) {
                     ink.merge(inside.within(&b, m.margin), 0.0, 0.0);
                 }
-                scroll = own_reach(&b, st, false);
+                scroll = own_reach(&b, st).1;
             }
             let i = ink.0;
             if !record {
@@ -685,42 +685,42 @@ pub fn compact(t: &mut Tree) {
     (t.lines, t.frags) = (lines, frags);
 }
 
-fn own_reach(b: &BoxRec, st: &ComputedStyle, ink: bool) -> Reach {
+/// How far a box itself reaches, with what is painted around it and without.
+fn own_reach(b: &BoxRec, st: &ComputedStyle) -> (Reach, Reach) {
     let mut r = Reach::NONE;
     if b.kind == Kind::Inline {
-        return r;
+        return (r, r);
     }
     r.add(0.0, 0.0, b.w, b.h);
-    if ink {
-        for s in st.rare.box_shadow.iter().filter(|s| !s.inset) {
-            let d = s.blur + s.spread.max(0.0);
-            r.add(s.x - d, s.y - d, b.w + s.x + d, b.h + s.y + d);
-        }
-        if crate::border_image::has(st) {
-            let o = crate::border_image::outset(st);
-            r.add(-o[3], -o[0], b.w + o[1], b.h + o[2]);
-        }
-        let o = st.rare.outline_width + st.rare.outline_offset.max(0.0);
-        if st.rare.outline_width > 0.0 {
-            r.add(-o, -o, b.w + o, b.h + o);
-        }
-        if b.has(MARKER) {
-            let size = st.text.font_size;
-            // The first line may be flat, with the marker above the item.
-            r.add(-4.0 * size, -size, b.w + 4.0 * size, b.h.max(size * 1.5));
-        }
+    let plain = r;
+    for s in st.rare.box_shadow.iter().filter(|s| !s.inset) {
+        let d = s.blur + s.spread.max(0.0);
+        r.add(s.x - d, s.y - d, b.w + s.x + d, b.h + s.y + d);
     }
-    r
+    if crate::border_image::has(st) {
+        let o = crate::border_image::outset(st);
+        r.add(-o[3], -o[0], b.w + o[1], b.h + o[2]);
+    }
+    let o = st.rare.outline_width + st.rare.outline_offset.max(0.0);
+    if st.rare.outline_width > 0.0 {
+        r.add(-o, -o, b.w + o, b.h + o);
+    }
+    if b.has(MARKER) {
+        let size = st.text.font_size;
+        // The first line may be flat, with the marker above the item.
+        r.add(-4.0 * size, -size, b.w + 4.0 * size, b.h.max(size * 1.5));
+    }
+    (r, plain)
 }
 
 fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
     let b = t.b(id);
     let st = &styles[b.style as usize];
-    let mut ink = own_reach(b, st, true);
+    let (mut ink, plain) = own_reach(b, st);
     // What a clipping box scrolls is its content only.
     let mut scroll = match b.has(CLIP) {
         true => Reach::NONE,
-        false => own_reach(b, st, false),
+        false => plain,
     };
     let (mut spread, mut more, mut known) = (0.0f32, 0.0, (NONE, NONE));
     if b.has(INLINE_KIDS) {

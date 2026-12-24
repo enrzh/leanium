@@ -1448,9 +1448,17 @@ impl<'a> Engine<'a> {
                 if self.pause() {
                     return Laid::default();
                 }
-                let outer = (self.across.take(), self.clamp.take());
+                let outer = self.across.take();
+                // Rare, and large to move.
+                let clamp = match self.clamp.is_some() {
+                    true => self.clamp.take(),
+                    false => None,
+                };
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
-                (self.across, self.clamp) = outer;
+                self.across = outer;
+                if clamp.is_some() || self.clamp.is_some() {
+                    self.clamp = clamp;
+                }
                 if self.stopped {
                     // Some of what is inside has moved.
                     let partial = std::mem::take(&mut self.memory.partial);

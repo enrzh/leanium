@@ -201,10 +201,23 @@ pub fn trailing_space(text: &[u8]) -> u32 {
 /// Whether there may be a character for [`show_controls`] in a text.
 #[inline]
 pub fn may_have_controls(text: &str) -> bool {
-    // No early end, so that this works on many bytes at once.
-    text.bytes().fold(false, |any, b| {
-        any | (b < 0x20) & !matches!(b, b'\t' | b'\n' | b'\r') | (b == 0x7F) | (b == 0xC2)
-    })
+    const fn odd(b: u8) -> bool {
+        (b < 0x20) & !matches!(b, b'\t' | b'\n' | b'\r') | (b == 0x7F) | (b == 0xC2)
+    }
+    const ODD: [bool; 256] = {
+        let mut t = [false; 256];
+        let mut b = 0;
+        while b < 256 {
+            t[b] = odd(b as u8);
+            b += 1;
+        }
+        t
+    };
+    // No early end, so that this works on many bytes at once, if there are.
+    match text.len() < 48 {
+        true => text.bytes().fold(false, |any, b| any | ODD[b as usize]),
+        false => text.bytes().fold(false, |any, b| any | odd(b)),
+    }
 }
 
 /// Control characters that are not white space have to be visible, but fonts

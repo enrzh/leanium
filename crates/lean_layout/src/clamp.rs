@@ -25,7 +25,13 @@ pub struct Clamp {
 }
 
 /// Whether a block with this style leaves out what comes after some lines.
+#[inline]
 pub fn clamps(st: &ComputedStyle) -> bool {
+    st.rare.extra.is_some() && has_clamp(st)
+}
+
+#[inline(never)]
+fn has_clamp(st: &ComputedStyle) -> bool {
     let r = &st.rare;
     let x = st.extra();
     match x.continue_ {
