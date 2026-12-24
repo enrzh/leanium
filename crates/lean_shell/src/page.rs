@@ -195,7 +195,7 @@ impl LoadedImages {
 
     /// The URL chosen for an element, even if it failed to load.
     pub fn url_for_node(&self, node: NodeId) -> Option<&str> {
-        self.by_node.get(&node).map(|u| u.0.as_str())
+        self.by_node.get(&node).map(|u| crate::pictures::url_of(&u.0))
     }
 
     /// Number of distinct images.
@@ -210,7 +210,7 @@ impl LoadedImages {
 
     /// All images with their URLs.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &LoadedImage)> {
-        self.by_url.iter().map(|(u, i)| (u.as_str(), i))
+        self.by_url.iter().map(|(u, i)| (crate::pictures::url_of(u), i))
     }
 }
 

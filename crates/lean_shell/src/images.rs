@@ -2,7 +2,7 @@
 //! fonts, registering them.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use crate::canvas::SharedCanvases;
 use crate::fonts::{self, walk_displayed};
 use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
+use crate::pictures::{is_lazy, key_of, url_of};
 use crate::pool::{Fetcher, Job, Wake};
 use crate::security::{Credentials, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use crate::shadow::{around, below};
@@ -101,7 +102,7 @@ fn density(c: &Candidate, slot: f32) -> f32 {
 
 /// An image or a font on its way.
 pub(crate) enum Asset {
-    /// The picture of a URL.
+    /// A picture, by its [key](crate::pictures::key).
     Image(String),
     /// A file that drawings in the document refer to, by URL without fragment.
     Drawing(String),
@@ -153,21 +154,10 @@ pub(crate) fn asset_fetcher(
     })
 }
 
-/// The request of an `<img>` that is not at hand; `cors` says whether it has a
-/// `crossorigin` attribute, and whether that wants cookies.
-pub(crate) fn script_request(url: &str, cors: Option<bool>) -> Option<SubresourceRequest> {
-    let mut request = SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(Url::parse(url).ok()?, Destination::Image) };
-    if let Some(cookies) = cors {
-        request.mode = RequestMode::Cors;
-        request.credentials = if cookies { Credentials::Include } else { Credentials::SameOrigin };
-    }
-    Some(request)
-}
-
 /// The job for a picture.
 pub(crate) fn image_job(mut request: SubresourceRequest, opts: &LoadOptions) -> (Asset, Job) {
     request.accept = ACCEPT_IMAGE;
-    let asset = Asset::Image(request.url.to_string());
+    let asset = Asset::Image(key_of(&request));
     (asset, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout })
 }
 
@@ -291,8 +281,7 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
                     Some(url) => Ok(SubresourceRequest::of_element(url, destination, doc, node)),
                     None => Err(href),
                 };
-                let lazy = doc.tag(node) == Some(a::IMG)
-                    && doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
+                let lazy = doc.tag(node) == Some(a::IMG) && is_lazy(doc, node);
                 found.elements.push(Element { node, request, density, lazy });
             }
         }
@@ -345,9 +334,7 @@ pub(crate) fn blobs(
 
 /// Whether there are pictures that depend on the layout.
 pub(crate) fn has_lazy(doc: &Document) -> bool {
-    below(doc, doc.root()).any(|n| {
-        doc.tag(n) == Some(a::IMG) && doc.attr(n, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"))
-    })
+    below(doc, doc.root()).any(|n| doc.tag(n) == Some(a::IMG) && is_lazy(doc, n))
 }
 
 /// The requests that [`load_images`] would make now.
@@ -400,8 +387,11 @@ pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext)
 /// What was asked for already, so that nobody does it again.
 #[derive(Default)]
 pub(crate) struct Tried {
+    /// Of pictures, their [keys](crate::pictures::key).
     pub urls: HashSet<String>,
     pub faces: Vec<FontFace>,
+    /// Scripts still run, so what is under way for them is not dropped.
+    pub goes_on: bool,
 }
 
 /// Fetches the page's images and fonts in parallel. The images join those
@@ -455,10 +445,11 @@ pub(crate) fn load_images(
                 continue;
             }
         };
-        images.by_node.insert(element.node, (request.url.to_string(), element.density));
+        let key = key_of(&request);
+        images.by_node.insert(element.node, (key.clone(), element.density));
         if element.lazy && opts.lazy_margin.is_finite() {
             later.push((element.node, request));
-        } else if seen.insert(request.url.to_string()) {
+        } else if seen.insert(key) {
             // An image used twice is fetched as its first user asks for it.
             jobs.push(image_job(request, opts));
         }
@@ -479,6 +470,11 @@ pub(crate) fn load_images(
     let mut fonts = Vec::new();
     let mut early_fonts = Default::default();
     let mut early_images = HashSet::new();
+    // Fonts that arrived before anybody asked.
+    let mut here = VecDeque::new();
+    if jobs.is_empty() && later.is_empty() && tried.goes_on {
+        return images;
+    }
     let mut early = budget.take_early();
     if let Some(e) = &mut early {
         e.follow(page);
@@ -500,7 +496,15 @@ pub(crate) fn load_images(
                 wanted.insert(url.clone());
                 early_images.contains(url)
             }
-            Asset::Font { rule, source, url } => matches!(early_fonts.want(url, *rule, *source), Known::Flying),
+            Asset::Font { rule, source, url } => match early_fonts.want(url, *rule, *source) {
+                Known::Flying => true,
+                Known::No => false,
+                Known::Here(result) => {
+                    *in_flight += 1;
+                    here.push_back((asset, result.map(|bytes| Body { bytes, readable: false })));
+                    return;
+                }
+            },
             Asset::EarlyFont(_) | Asset::Drawing(_) => false,
         };
         *in_flight += 1;
@@ -524,21 +528,23 @@ pub(crate) fn load_images(
         });
         let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
         for (node, request) in later {
-            if is_above(doc, layout, node, bottom) && seen.insert(request.url.to_string()) {
+            if is_above(doc, layout, node, bottom) && seen.insert(key_of(&request)) {
                 let (asset, job) = image_job(request, opts);
                 submit(&fetcher, asset, job, &mut in_flight, &mut early_in_flight);
             }
         }
     }
     let mut fail = |url: &str, kind: ResourceKind, message: String| {
-        errors.push(ResourceError { url: url.chars().take(160).collect(), kind, message });
+        errors.push(ResourceError { url: url_of(url).chars().take(160).collect(), kind, message });
     };
     let give_up = Instant::now() + opts.overall_deadline;
     while in_flight > 0 {
         // Two sources of results: look at one while waiting for the other.
-        let ahead = early.as_ref().filter(|_| early_in_flight > 0);
+        let ready = here.pop_front().map(|r| (r, false));
+        let ahead = early.as_ref().filter(|_| ready.is_none() && early_in_flight > 0);
         let both = early_in_flight < in_flight;
         let next = match ahead {
+            None if ready.is_some() => ready,
             Some(e) => e.fetcher.next(if both { Duration::ZERO } else { opts.overall_deadline }).map(|r| (r, true)),
             None => None,
         };
@@ -559,8 +565,10 @@ pub(crate) fn load_images(
             },
             Asset::Image(url) if was_early && !wanted.contains(&url) => {
                 early_images.remove(&url);
-                // Without pictures this time, the next round needs it.
-                if let Some(image) = result.ok().filter(|_| !opts.load_images).and_then(|body| add(&images.store, body).ok()) {
+                // Without pictures this time, the next round needs it. Nor is
+                // it lost for an element that is not shown.
+                let needed = !opts.load_images || tried.goes_on;
+                if let Some(image) = result.ok().filter(|_| needed).and_then(|body| add(&images.store, body).ok()) {
                     images.by_url.insert(url, image);
                 }
                 continue;
@@ -569,6 +577,9 @@ pub(crate) fn load_images(
         };
         in_flight -= 1;
         early_in_flight -= usize::from(was_early);
+        if let (true, Asset::Image(url)) = (was_early, &asset) {
+            early_images.remove(url);
+        }
         match asset {
             Asset::EarlyFont(_) => {}
             Asset::Drawing(url) => match result {
@@ -595,7 +606,7 @@ pub(crate) fn load_images(
             },
         }
     }
-    if let Some(mut early) = early.filter(|_| !opts.load_images) {
+    if let Some(mut early) = early.filter(|_| !opts.load_images || tried.goes_on) {
         early.images.extend(early_images);
         early.fonts = early_fonts;
         budget.keep_early(Some(early));

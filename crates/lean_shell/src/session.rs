@@ -80,12 +80,13 @@ use crate::feed::Edits;
 use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
 use crate::fonts;
-use crate::canvas::{self, SharedCanvases};
+use crate::canvas::SharedCanvases;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
+use crate::pictures;
 use crate::pool::Wake;
 use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
@@ -1325,6 +1326,12 @@ impl<'a> PageSession<'a> {
         if s.no_engine {
             return None;
         }
+        if adopts {
+            // Nobody has looked what its pictures are.
+            let mut found = Vec::new();
+            s.engine.doc(|doc| pictures::within(doc, doc.root(), &mut HashSet::new(), &mut found));
+            s.services.borrow_mut().pictures.found = found;
+        }
         s.assets.shown = true;
         s.pending.all = true;
         s.pending.layout = true;
@@ -1572,22 +1579,29 @@ impl<'a> PageSession<'a> {
     /// Sends for images and fonts that the markup of the document names, before
     /// styles and layout ask for them.
     fn send_assets(&mut self) {
+        if let Engine::Live(l) = &mut self.engine {
+            l.mind_pictures();
+        }
         let jobs = match &mut self.engine {
             Engine::Live(l) => l.take_assets(),
             Engine::Still(_) => self.loading.as_mut().map(|l| std::mem::take(&mut l.assets)).unwrap_or_default(),
         };
         for (asset, job) in jobs {
             match &asset {
-                Asset::Image(url) => {
-                    let by_url = &mut self.view.borrow_mut().images.by_url;
-                    if by_url.contains_key(url) {
+                Asset::Image(key) => {
+                    self.view.borrow_mut().images.by_url.entry(key.clone()).or_insert(None);
+                    if !self.services.borrow_mut().pictures.begin(key) {
                         continue;
                     }
-                    by_url.insert(url.clone(), None);
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
                 Asset::Font { .. } | Asset::Drawing(_) => {}
             }
+            self.fetch(asset, job);
+        }
+        // Those that elements ask for, whether they are shown or not.
+        let jobs = self.services.borrow_mut().pictures.take_jobs();
+        for (asset, job) in jobs {
             self.fetch(asset, job);
         }
     }
@@ -2948,7 +2962,7 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
             let services = &mut *self.services.borrow_mut();
-            let (pictures, asked) = (&services.pictures, &services.canvas_fonts.asked);
+            let (pictures, asked) = (&mut services.pictures, &services.canvas_fonts.asked);
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
@@ -2974,21 +2988,21 @@ impl<'a> PageSession<'a> {
                         images.by_node.remove(&e.node);
                         continue;
                     };
-                    let key = request.url.to_string();
-                    if !images.by_url.contains_key(&key) {
-                        // Script may have loaded it already.
-                        if let Some(image) = pictures.by_url.get(&canvas::key(&key, request.mode == crate::security::RequestMode::Cors)) {
-                            images.by_url.insert(key.clone(), Some(*image));
+                    let key = pictures::key_of(&request);
+                    if !matches!(images.by_url.get(&key), Some(Some(_))) {
+                        if let Some(image) = pictures.by_url.get(&key).copied() {
+                            // It was loaded for an element that is not shown.
+                            pictures.begin(&key);
+                            images.by_url.insert(key.clone(), Some(image));
                             brought.push(image.id);
-                        }
-                    }
-                    if !images.by_url.contains_key(&key) {
-                        if e.lazy {
+                        } else if !images.by_url.contains_key(&key) && e.lazy && !pictures.flies(&key) {
                             assets.lazy.retain(|l| l.0 != e.node);
                             assets.lazy.push((e.node, request));
                         } else {
                             images.by_url.insert(key.clone(), None);
-                            jobs.push(image_job(request, opts));
+                            if pictures.begin(&key) {
+                                jobs.push(image_job(request, opts));
+                            }
                         }
                     }
                     let here = matches!(images.by_url.get(&key), Some(Some(_)));
@@ -3004,8 +3018,21 @@ impl<'a> PageSession<'a> {
                     }
                 }
                 for request in found.styles {
-                    if !images.by_url.contains_key(request.url.as_str()) {
-                        images.by_url.insert(request.url.to_string(), None);
+                    let key = pictures::key_of(&request);
+                    if matches!(images.by_url.get(&key), Some(Some(_))) {
+                        continue;
+                    }
+                    let here = pictures.by_url.get(&key).copied();
+                    let new = pictures.begin(&key);
+                    if let Some(image) = here {
+                        // Styles look their pictures up when the page is laid out.
+                        brought.push(image.id);
+                        self.pending.layout = true;
+                        v.look.relayout();
+                        v.layout_version = None;
+                    }
+                    images.by_url.insert(key, here);
+                    if new {
                         jobs.push(image_job(request, opts));
                     }
                 }
@@ -3055,6 +3082,7 @@ impl<'a> PageSession<'a> {
             let (scroll, index, images) = (v.scroll, v.index.get_mut(), &mut v.images);
             let (Some(layout), Some(fonts)) = (&v.layout, &v.fonts) else { return };
             let assets = &mut self.assets;
+            let pictures = &mut self.services.borrow_mut().pictures;
             self.engine.doc(|doc| {
                 assets.lazy.retain(|(node, request)| {
                     if !connected(doc, *node) {
@@ -3068,9 +3096,12 @@ impl<'a> PageSession<'a> {
                     if !is_near {
                         return true;
                     }
-                    if !images.by_url.contains_key(request.url.as_str()) {
-                        images.by_url.insert(request.url.to_string(), None);
-                        jobs.push(image_job(request.clone(), opts));
+                    let key = pictures::key_of(request);
+                    if !images.by_url.contains_key(&key) {
+                        images.by_url.insert(key.clone(), None);
+                        if pictures.begin(&key) {
+                            jobs.push(image_job(request.clone(), opts));
+                        }
                     }
                     false
                 });
@@ -3115,8 +3146,14 @@ impl<'a> PageSession<'a> {
 
     fn image_arrived(&mut self, url: String, result: Result<Body, String>) {
         let v = &mut *self.view.borrow_mut();
-        let Some(image) = result.ok().and_then(|body| images::add(&v.images.store, body).ok()) else { return };
+        let image = result.ok().and_then(|body| images::add(&v.images.store, body).ok());
+        self.services.borrow_mut().pictures.landed(&url, image);
+        let Some(image) = image else { return };
         v.images.store.load_svg_fonts(image.id, v.fonts.get_or_insert_with(FontContext::new));
+        if !v.images.by_url.contains_key(&url) {
+            // Only an element has asked for it that is not shown.
+            return;
+        }
         let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
         let before = v.arrived.len();
         v.arrived.extend(shows);

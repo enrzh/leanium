@@ -28,7 +28,7 @@ const WORKERS: usize = 4;
 pub(crate) struct Early {
     pub fetcher: AssetFetcher,
     pub in_flight: usize,
-    /// URLs of the pictures among them.
+    /// Keys of the pictures among them, see [`pictures`](crate::pictures).
     pub images: Vec<String>,
     /// Those sent for after scripts had run, and under which policies. If there
     /// are others now, they have to be asked for again.
@@ -291,19 +291,27 @@ pub(crate) fn send_late(
     budget: &Arc<Budget>,
     page: &Arc<PageSecurity>,
     opts: &LoadOptions,
+    wake: &Wake,
 ) {
-    let mut early = budget.take_early().unwrap_or_else(|| Early::new(client, page, budget, &Wake::default()));
+    let mut early = budget.take_early().unwrap_or_else(|| Early::new(client, page, budget, wake));
     early.fetcher.set_page(page);
     early.fetcher.set_workers(opts.workers);
     let mut urls = Vec::new();
     for (asset, job) in jobs {
-        let url = job.request.url.to_string();
+        let url = match &asset {
+            Asset::Image(key) => key.clone(),
+            _ => job.request.url.to_string(),
+        };
         if !early.images.contains(&url) && !early.fonts.0.contains_key(&url) && !urls.contains(&url) {
             urls.push(url);
             early.send(asset, job);
         }
     }
-    early.late = Some((urls, page.clone()));
+    match &mut early.late {
+        // The rules of the first ones are the ones to look at.
+        Some((known, _)) => known.extend(urls),
+        None => early.late = Some((urls, page.clone())),
+    }
     budget.keep_early(Some(early));
 }
 

@@ -36,6 +36,9 @@ pub(super) struct Minder {
     calm: Option<Instant>,
 }
 
+/// See [`Driver::awaits_pictures`].
+const PICTURE_WAIT: Duration = Duration::from_millis(1500);
+
 impl Driver {
     /// Sends for the scripts that workers have asked for.
     pub(super) fn send_for_workers(&mut self) {
@@ -109,7 +112,14 @@ impl Driver {
 
     /// Whether the page is not finished because of a request or a worker.
     pub(super) fn awaits(&mut self) -> bool {
-        self.orders.awaited() > 0 || self.sockets.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+        self.awaits_pictures() || self.orders.awaited() > 0 || self.sockets.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+    }
+
+    /// Before `load` a page waits for all pictures, later only a while: pages
+    /// tell others what the user does by asking for one.
+    fn awaits_pictures(&self) -> bool {
+        let services = self.services.borrow();
+        if services.is_loaded { services.pictures.is_waiting_since(PICTURE_WAIT) } else { services.pictures.is_waiting() }
     }
 
     /// Whether a worker starts, computes, or has a message to deal with, or the

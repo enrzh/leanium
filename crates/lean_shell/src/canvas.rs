@@ -2,42 +2,23 @@
 //!
 //! `lean_js` records what script draws, `lean_paint` draws it. The types of both
 //! mirror each other, so most of this is translation. What it adds: which
-//! element shows which canvas, and where the pictures of `<img>` elements come
-//! from.
-//!
-//! # Pictures for script
-//!
-//! `lean_js` tells of every `src` that script sets ([`Pictures::load`]). Most
-//! pages only want to hear `load`, which it fires as if the picture had
-//! arrived. One that draws it needs the picture itself: on a page with a canvas
-//! it is fetched, and `load` waits for it. Other pages do not send requests for
-//! pictures that they may never show. What a `blob:` URL stands for is there
-//! already, and gone when script revokes it, so it is always taken.
+//! element shows which canvas. The pictures that are drawn come from
+//! [`pictures`](crate::pictures).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js as js;
 use lean_layout::{ResolvedImage, Size};
-use lean_net::Client;
 use lean_paint::{self as paint, CanvasResources, CanvasStore, DeviceRect, DisplayList, FontContext, ImageId, ImageStore};
-use lean_style::{FilterFunction, FontFace, Url};
+use lean_style::{FilterFunction, FontFace};
 
-use crate::images;
-use crate::options::{Budget, LoadOptions};
-use crate::page::LoadedImage;
-use crate::pool::fetch_one;
-use crate::security::PageSecurity;
-use crate::urls::resolve_url;
 
 /// A script that draws a picture nobody has sent for yet waits this long.
 pub(crate) const DRAW_WAIT: Duration = Duration::from_secs(3);
-/// Pictures that scripts of one page may load this way.
-const MAX_PICTURES: usize = 2000;
 /// Bytes of pixels that the canvases of a hidden page keep as they are; those
 /// of the others are compressed.
 const HIDDEN: usize = 4 << 20;
@@ -407,31 +388,6 @@ fn composite(mode: js::CanvasComposite) -> paint::CanvasComposite {
 
 // ----- pictures for script -----
 
-/// A picture that a script has asked for.
-struct Picture {
-    /// As resolved.
-    url: String,
-    /// Whether to ask with CORS, and then with cookies for other origins.
-    cors: Option<bool>,
-    state: State,
-}
-
-enum State {
-    /// Nobody has sent for it, as nobody seemed to need it.
-    Untouched,
-    /// `load` or `error` follow.
-    Coming,
-    Here(LoadedImage),
-    Failed,
-}
-
-/// What fetches a picture that is needed at once.
-pub(crate) struct Loader {
-    pub client: Arc<Client>,
-    pub budget: Arc<Budget>,
-    pub opts: LoadOptions,
-}
-
 /// The web fonts that canvases of a captured page use. A script waits for
 /// `document.fonts` before it draws, but that says at once that all is here.
 /// So what draws or measures text waits for its font.
@@ -504,176 +460,6 @@ impl CanvasFonts {
     }
 }
 
-/// The pictures of `<img>` elements that scripts may draw.
-#[derive(Default)]
-pub(crate) struct Pictures {
-    of: HashMap<NodeId, Picture>,
-    /// To be sent for by whoever looks after the page.
-    wanted: Vec<(NodeId, String)>,
-    /// What came with the `src`, and whether it is a picture.
-    ready: Vec<(NodeId, bool)>,
-    /// How many elements wait for theirs.
-    coming: usize,
-    /// How often script has loaded one, and whether there was a canvas when
-    /// this was last looked at.
-    loads: usize,
-    drawn: bool,
-    /// All that have arrived, by [`key`].
-    pub by_url: HashMap<String, LoadedImage>,
-    pub loader: Option<Loader>,
-}
-
-/// One that came with CORS can be read where the same without cannot, so both
-/// are kept.
-pub(crate) fn key(url: &str, cors: bool) -> String {
-    if cors { format!("cors {url}") } else { url.to_owned() }
-}
-
-impl Pictures {
-    /// Script has given an element another picture; `url` is what it shows with
-    /// its `srcset`. Returns whether [`JsRuntime::image_done`](js::JsRuntime::image_done)
-    /// follows.
-    pub fn load(&mut self, doc: &Document, request: js::ImageRequest, url: String, canvases: &Canvases) -> bool {
-        let node = request.element;
-        if self.of.len() >= MAX_PICTURES && !self.of.contains_key(&node) {
-            return false;
-        }
-        let cors = doc.attr_by_name(node, "crossorigin").map(|v| v.trim().eq_ignore_ascii_case("use-credentials"));
-        if self.of.get(&node).is_some_and(|p| matches!(p.state, State::Coming) && p.url == url && p.cors == cors) {
-            // `src` and `srcset` are set one after the other.
-            return true;
-        }
-        self.forget(node);
-        let mut picture = Picture { url, cors, state: State::Untouched };
-        self.loads += 1;
-        if !canvases.is_empty() {
-            self.drawn = true;
-        } else if !self.drawn && self.loads.is_power_of_two() {
-            // Looking through the document each time would take too long. If
-            // one is missed, drawing waits for the picture.
-            self.drawn = crate::shadow::below(doc, doc.root()).any(|n| doc.tag(n) == Some(a::CANVAS));
-        }
-        let mut follows = false;
-        if let Some(blob) = request.blob {
-            let body = images::Body { bytes: blob.bytes, readable: true };
-            let image = images::add(&canvases.images, body).ok();
-            self.ready.push((node, image.is_some()));
-            if let Some(image) = image {
-                self.by_url.insert(key(&picture.url, false), image);
-            }
-            picture.state = image.map_or(State::Failed, State::Here);
-            follows = true;
-        } else if self.drawn && !picture.url.is_empty() {
-            picture.state = State::Coming;
-            self.coming += 1;
-            self.wanted.push((node, picture.url.clone()));
-            follows = true;
-        }
-        self.of.insert(node, picture);
-        follows
-    }
-
-    /// How far the picture of an element is, if it was sent for.
-    pub fn state(&self, node: NodeId) -> Option<js::ImageState> {
-        match self.of.get(&node)?.state {
-            State::Untouched => None,
-            State::Coming => Some(js::ImageState::Loading),
-            State::Here(_) => Some(js::ImageState::Loaded),
-            State::Failed => Some(js::ImageState::Broken),
-        }
-    }
-
-    /// Those that did not have to be fetched, once each.
-    pub fn take_ready(&mut self) -> Vec<(NodeId, bool)> {
-        std::mem::take(&mut self.ready)
-    }
-
-    /// Whether nothing is known.
-    pub fn is_empty(&self) -> bool {
-        self.of.is_empty()
-    }
-
-    /// The element is gone, or wants another picture.
-    pub fn forget(&mut self, node: NodeId) {
-        if let Some(Picture { state: State::Coming, .. }) = self.of.remove(&node) {
-            self.coming -= 1;
-            self.wanted.retain(|w| w.0 != node);
-        }
-        self.ready.retain(|r| r.0 != node);
-    }
-
-    /// Has the pictures of the document fetched before its `load` event, as
-    /// scripts may draw them then.
-    pub fn want_all(&mut self, doc: &Document, base: &Url) {
-        for node in crate::shadow::below(doc, doc.root()).filter(|&n| doc.tag(n) == Some(a::IMG)) {
-            let lazy = doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
-            if lazy || self.of.contains_key(&node) || self.of.len() >= MAX_PICTURES {
-                continue;
-            }
-            let url = doc.attr(node, a::SRC).and_then(|s| resolve_url(Some(base), s));
-            if let Some(url) = url {
-                self.of.insert(node, Picture { url: url.to_string(), cors: None, state: State::Coming });
-                self.coming += 1;
-                self.wanted.push((node, url.into()));
-            }
-        }
-    }
-
-    pub fn take_wanted(&mut self) -> Vec<(NodeId, String)> {
-        std::mem::take(&mut self.wanted)
-    }
-
-    /// Whether some are on their way.
-    pub fn is_waiting(&self) -> bool {
-        self.coming > 0
-    }
-
-    /// The picture that was wanted for an element is here, or will not come.
-    /// Returns whether it still wants that one.
-    pub fn arrived(&mut self, node: NodeId, url: &str, image: Option<LoadedImage>) -> bool {
-        let Some(p) = self.of.get_mut(&node).filter(|p| p.url == url) else { return false };
-        if matches!(p.state, State::Coming) {
-            self.coming -= 1;
-        }
-        p.state = image.map_or(State::Failed, State::Here);
-        true
-    }
-
-    /// The picture of an element. If it was not sent for, but there are
-    /// canvases to draw it on, script waits for it now.
-    pub fn get(&mut self, node: NodeId, canvases: &Canvases, page: &PageSecurity) -> Option<LoadedImage> {
-        let p = self.of.get_mut(&node)?;
-        match p.state {
-            State::Here(image) => return Some(image),
-            State::Untouched if !canvases.is_empty() => {}
-            _ => return None,
-        }
-        p.state = State::Failed;
-        let loader = self.loader.as_ref().filter(|l| l.opts.load_images)?;
-        let key = key(&p.url, p.cors.is_some());
-        let image = match self.by_url.get(&key) {
-            Some(image) => *image,
-            None => {
-                let (_, mut job) = images::image_job(images::script_request(&p.url, p.cors)?, &loader.opts);
-                job.timeout = job.timeout.min(DRAW_WAIT);
-                let response = fetch_one(&loader.client, page, &job, &loader.budget).ok()?;
-                images::add(&canvases.images, images::body_of(response).ok()?).ok()?
-            }
-        };
-        self.by_url.insert(key, image);
-        p.state = State::Here(image);
-        Some(image)
-    }
-
-    /// The picture of an element, after [`get`](Self::get).
-    pub fn here(&self, node: NodeId) -> Option<LoadedImage> {
-        match self.of.get(&node)?.state {
-            State::Here(image) => Some(image),
-            _ => None,
-        }
-    }
-}
-
 /// Shared by the hosts, the driver and the view of a page.
 pub(crate) type SharedCanvases = Rc<RefCell<Canvases>>;
 
@@ -690,27 +476,5 @@ mod tests {
         assert_eq!(f[2], paint::Filter::Opacity(0.5));
         assert!(parse_filters("nonsense").is_empty());
         assert!(parse_filters("blur(1px);background:url(https://x.test/)").is_empty());
-    }
-
-    #[test]
-    fn a_picture_belongs_to_its_last_url() {
-        let doc = lean_dom::parse_html(b"<img><img><canvas>", None);
-        let nodes: Vec<NodeId> = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::IMG)).collect();
-        let canvases = Canvases::new(Rc::new(ImageStore::new(1 << 20)));
-        let mut p = Pictures::default();
-        let load = |p: &mut Pictures, url: &str, blob: Option<&[u8]>| {
-            let blob = blob.map(|b| js::BlobData { mime: String::new(), bytes: b.to_vec() });
-            let request = js::ImageRequest { element: nodes[0], url: url.into(), blob };
-            p.load(&doc, request, url.into(), &canvases)
-        };
-        assert!(load(&mut p, "https://a.test/2", None) && load(&mut p, "https://a.test/3", None));
-        assert!(load(&mut p, "https://a.test/3", None), "the same again");
-        assert_eq!(p.take_wanted(), [(nodes[0], "https://a.test/3".to_owned())]);
-        assert_eq!((p.state(nodes[0]), p.state(nodes[1])), (Some(js::ImageState::Loading), None));
-        assert!(!p.arrived(nodes[0], "https://a.test/2", None) && p.is_waiting());
-        assert!(p.arrived(nodes[0], "https://a.test/3", None) && !p.is_waiting());
-        assert_eq!(p.state(nodes[0]), Some(js::ImageState::Broken));
-        assert!(load(&mut p, "blob:https://a.test/x", Some(b"no picture")) && !p.is_waiting());
-        assert_eq!(p.take_ready(), [(nodes[0], false)]);
     }
 }

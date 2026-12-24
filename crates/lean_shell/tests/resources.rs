@@ -282,14 +282,18 @@ fn pictures_do_not_wait_for_scripts_to_rest() {
     };
     let server = start("const i = new Image; i.src = '/c.png'; document.body.prepend(i)");
     let shown = load(&server, "/p.html");
-    assert_eq!(pictures.map(|p| server.hits(p)), [1, 1, 0, 1, 0, 1]);
+    // Nobody knows whether somebody listens to the hidden one.
+    assert_eq!(pictures.map(|p| server.hits(p)), [1, 1, 1, 1, 0, 1]);
     for path in ["/a.png", "/b.png", "/near.png"] {
         assert!(server.at(path) < server.at("/slow") + Duration::from_millis(300), "{path}");
     }
-    assert_eq!(shown.counts.images, 4, "{:?}", shown.errors);
-    // A policy that comes later counts for them too.
-    let server = start("const m = document.createElement('meta'); m.httpEquiv = 'content-security-policy'; m.content = \"img-src 'none'\"; document.head.append(m)");
-    assert_eq!(load(&server, "/p.html").counts.images, 0);
+    assert_eq!(shown.counts.images, 5, "{:?}", shown.errors);
+    // A policy that comes later is for what is asked for later: what is here
+    // stays, and nothing else comes.
+    let server = start("const m = document.createElement('meta'); m.httpEquiv = 'content-security-policy'; m.content = \"img-src 'none'\"; document.head.append(m);
+        const i = new Image; i.src = '/c.png'; document.body.prepend(i); document.querySelector('div').style.background = 'url(/far.png)'");
+    assert_eq!(load(&server, "/p.html").counts.images, 4);
+    assert_eq!(pictures.map(|p| server.hits(p)), [1, 1, 1, 1, 0, 0]);
 }
 
 /// Styles that scripts had computed are those of the page only if they know
@@ -509,4 +513,235 @@ fn drawings_use_places_in_other_files() {
         p.until("the file", |p| p.s.generation() > before && !p.s.is_fetching());
     });
     assert_eq!(server.hits("/i.svg"), 2);
+}
+
+/// Every kind of `<img>`, each in the words of its own handlers.
+const KINDS: &str = "<!doctype html><script>const L = [], n = (w, i) => L.push(w + ' ' + i.complete + i.naturalWidth);</script>
+    <img src=/a.png onload=\"n('plain', this)\" onerror=\"n('plain!', this)\">
+    <img src=/none.png onload=\"n('missing', this)\" onerror=\"n('missing!', this)\">
+    <img src=/text.png onload=\"n('text', this)\" onerror=\"n('text!', this)\">
+    <img src='' onload=\"n('empty', this)\" onerror=\"n('empty!', this)\">
+    <img src=/s.svg onload=\"n('svg', this)\" onerror=\"n('svg!', this)\">
+    <img srcset='/b.png 2x, /c.png 3x' onload=\"n('set', this)\" onerror=\"n('set!', this)\">
+    <picture><source srcset=/c.png><img src=/none2.png onload=\"n('picture ' + this.currentSrc.slice(-6), this)\" onerror=\"n('picture!', this)\"></picture>
+    <img src=/hidden.png style=display:none onload=\"n('hidden', this)\" onerror=\"n('hidden!', this)\">
+    <template><img src=/inert.png onload=\"n('inert', this)\"></template>
+    <div style=height:20000px></div><img id=far loading=lazy src=/far.png onload=\"n('far', this)\">
+    <p id=out></p>
+    <script>
+    const make = (name, src) => { const i = new Image; i.onload = () => n(name, i); i.onerror = () => n(name + '!', i); i.src = src; n(name + ' now', i); return i; };
+    make('new', '/new.png'); make('gone', '/gone.png');
+    make('decoded', '/d.png').decode().then(() => L.push('decode'), () => L.push('decode!'));
+    make('broken', '/e.png').decode().then(() => L.push('undecode'), (e) => L.push('undecode ' + e.name));
+    const d = document.createElement('div'); d.innerHTML = '<img src=/detached.png onload=\"n(\\'detached\\', this)\">';
+    onload = () => { L.push('window ' + [...document.images].map((i) => +i.complete).join('')); setTimeout(() => { out.textContent = L.join('|'); out.id = 'done' }, 100) };
+    </script>";
+
+fn kinds() -> Server {
+    let picture = |p: &str, w: u32| route(p, "image/png", png(w, 5));
+    Server::start(vec![
+        route("/p.html", "text/html", KINDS),
+        route("/q.html", "text/html", KINDS.replace("<p id=out>", "<canvas></canvas><p id=out>")),
+        picture("/a.png", 11).after(300),
+        route("/text.png", "image/png", "no picture"),
+        route("/s.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='17' height='9'/>"),
+        picture("/b.png", 24),
+        picture("/c.png", 13),
+        picture("/hidden.png", 14),
+        picture("/inert.png", 1),
+        picture("/far.png", 1),
+        picture("/new.png", 15),
+        picture("/d.png", 16),
+        picture("/detached.png", 18),
+    ])
+}
+
+/// What [`KINDS`] has written, in order of the alphabet, but for the first.
+fn heard(text: &str) {
+    let all: Vec<&str> = text.split('|').collect();
+    // What was asked for just now is never there at once.
+    assert!(["new", "gone", "decoded", "broken"].iter().all(|n| all.contains(&&*format!("{n} now false0"))), "{text}");
+    let at = |what: &str| all.iter().position(|w| *w == what).unwrap_or_else(|| panic!("{what} in {text}"));
+    let window = at("window 111111110");
+    for what in [
+        "plain true11", "missing! true0", "text! true0", "empty! true0", "svg true17", "set true12", "picture /c.png true13",
+        "hidden true14", "new true15", "gone! true0", "decoded true16", "decode", "broken! true0", "undecode EncodingError", "detached true18",
+    ] {
+        assert!(at(what) < window, "{what} after the window: {text}");
+    }
+    assert_eq!(all.len(), 4 + 15 + 1, "{text}");
+}
+
+#[test]
+fn pictures_of_every_kind_tell_what_became_of_them() {
+    for path in ["/p.html", "/q.html"] {
+        let server = kinds();
+        let page = load(&server, path);
+        let doc = &page.document;
+        let out = doc.descendants(doc.root()).find(|&n| doc.attr_by_name(n, "id") == Some("done")).expect("the page is done");
+        heard(&doc.text_content(out));
+        once(&server);
+
+        let server = kinds();
+        let client = Arc::new(Client::new(Default::default()));
+        open(&client, server.url(path), |p| {
+            p.until("the end", |p| p.eval("String(!!self.done)") == "true");
+            heard(&p.eval("done.textContent"));
+            once(&server);
+            // The lazy one when it is near.
+            assert_eq!(p.eval("far.complete + '' + far.naturalWidth"), "false0");
+            p.s.command(Command::Scroll(0.0, 19_900.0), Instant::now());
+            p.until("the lazy one", |p| p.eval("L.at(-1)") == "far true1");
+        });
+    }
+}
+
+/// Nobody has asked twice.
+fn once(server: &Server) {
+    let hits = server.hits.lock().unwrap();
+    for (path, (n, ..)) in hits.iter().filter(|h| !h.0.contains("favicon")) {
+        assert_eq!(*n, 1, "{path}");
+    }
+    assert!(!hits.contains_key("/inert.png") && !hits.contains_key("/far.png") && !hits.contains_key("/none2.png"));
+}
+
+/// An element can ask again, and for something else.
+#[test]
+fn an_element_hears_of_its_last_picture() {
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><img id=a><picture id=p><img id=b src=/b.png></picture><script>
+            var L = []; for (const i of [a, b]) { i.onload = () => L.push(i.id + i.naturalWidth); i.onerror = () => L.push(i.id + '!') }</script>"),
+        route("/b.png", "image/png", png(7, 5)),
+        route("/slow.png", "image/png", png(9, 5)).after(300),
+        route("/c.png", "image/png", png(8, 5)),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/p.html"), |p| {
+        p.until("the first", |p| p.eval("L.join()") == "b7");
+        let mut then = |js: &str, want: &str| {
+            p.eval(&format!("L.length = 0; {js}; 0"));
+            p.until(js, |p| p.eval("L.join()") == want);
+        };
+        then("a.src = '/slow.png'; a.src = '/b.png'", "a7");
+        assert_eq!(server.hits("/slow.png"), 0, "nobody has wanted it");
+        // One that is under way when another is asked for, and comes later.
+        then("a.src = '/slow.png'; setTimeout(() => a.src = '/b.png', 100); setTimeout(() => L.push('end'), 600)", "a7,end");
+        // It is at hand, and yet the event comes later, and once.
+        then("a.src = '/b.png'; a.src = '/b.png'", "a7");
+        then("a.src = ''; a.src = '/b.png'", "a7");
+        then("a.src = '/b.png'; L.push(a.complete)", "true,a7");
+        then("a.setAttribute('src', '/none.png')", "a!");
+        // Whoever tries once more asks once more.
+        then("a.src = '/none.png'", "a!");
+        then("a.src = ''; L.push(a.complete)", "true,a!");
+        then("a.removeAttribute('src'); L.push(a.complete, a.naturalWidth)", "true,0");
+        then("a.srcset = '/c.png'", "a8");
+        // A `<source>` that comes and goes.
+        then("const s = document.createElement('source'); s.srcset = '/c.png'; p.prepend(s)", "b8");
+        then("p.firstChild.remove()", "b7");
+        then("b.loading = 'lazy'; b.src = '/c.png'; b.loading = 'eager'", "b8");
+        // Broken by its server for others, but not here.
+        then("a.crossOrigin = ''", "a8");
+        then("a.removeAttribute('srcset'); a.src = URL.createObjectURL(new Blob(['x']))", "a!");
+    });
+    assert_eq!(server.hits("/none.png"), 2);
+    assert_eq!(server.hits("/slow.png"), 1);
+}
+
+/// 10,000 pictures: none is lost, and what nobody holds is given back.
+#[test]
+fn many_pictures_are_cheap() {
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><p id=p></p><script>
+            var loaded = 0, broken = 0;
+            var many = (n, src) => { for (let i = 0; i < n; i++) { const m = new Image; m.onload = () => loaded++; m.onerror = () => broken++; m.src = src(i) } };</script>"),
+        route("/a.png", "image/png", png(7, 5)),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/p.html"), |p| {
+        p.eval("many(10000, () => '/a.png'); 0");
+        let started = Instant::now();
+        p.until("all", |p| p.eval("loaded") == "10000");
+        eprintln!("10,000 of one file: {:?}", started.elapsed());
+        assert_eq!(server.hits("/a.png"), 1);
+        let markup = "loaded = 0; p.innerHTML = '<img src=/a.png onload=loaded++>'.repeat(5000); 0";
+        let started = Instant::now();
+        p.eval(markup);
+        p.until("the markup", |p| p.eval("loaded") == "5000");
+        eprintln!("5,000 in markup: {:?}", started.elapsed());
+        // A deep tree that is put together piece by piece, from above and below.
+        for way in ["at.append(d); at = d", "d.append(at); at = d; i === 1998 && p.append(at)"] {
+            p.eval("p.textContent = ''; loaded = 0; 0");
+            let started = Instant::now();
+            p.eval(&format!("{{ let at = document.createElement('img'); at.onload = () => loaded++; at.src = '/a.png'; if ('{way}'[0] === 'a') {{ p.append(at); at = p }}
+                for (let i = 0; i < 1999; i++) {{ const d = document.createElement('b'); {way} }} }} 0"));
+            p.until("the deep one", |p| p.eval("loaded") == "1");
+            eprintln!("2,000 levels: {:?}", started.elapsed());
+        }
+        // Those beyond the limit fail. When the others are gone, there is room.
+        for _ in 0..2 {
+            p.eval("p.textContent = ''; loaded = broken = 0; many(100050, () => '/a.png'); 0");
+            p.until("the many", |p| p.eval("loaded + ' ' + broken") == "100000 50");
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.s.run(Instant::now());
+        }
+        // 3,000 files of 10 kB that nobody holds afterwards.
+        p.eval("loaded = broken = 0; const head = '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"5\" height=\"5\"><!--' + 'x'.repeat(10000);
+            many(3000, (i) => 'data:image/svg+xml,' + encodeURIComponent(head + i + '--></svg>')); 0");
+        p.until("the files", |p| p.eval("loaded + broken") == "3000");
+        assert_eq!(p.eval("broken"), "0");
+        for _ in 0..3 {
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.s.run(Instant::now());
+        }
+        p.eval("many(1, () => '/a.png?last'); 0");
+        p.until("the last", |p| p.eval("loaded + broken") == "3001");
+        let kept = p.s.memory().images_encoded;
+        assert!(kept < 12 << 20, "{kept}");
+    });
+}
+
+/// The `load` event of a page whose picture never comes does come.
+#[test]
+fn a_picture_that_never_comes_does_not_hold_the_page() {
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []; onload = () => L.push('window')</script><img src=/never.png onerror=\"L.push('error')\">"),
+        route("/never.png", "image/png", png(1, 1)).after(60_000),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    let mut o = options();
+    o.load.request_timeout = Duration::from_millis(700);
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(server.url("/p.html")), o).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut p = Live { s };
+    assert_eq!(p.eval("L.join()"), "");
+    p.until("both", |p| p.eval("L.join()") == "error,window");
+}
+
+/// One that was loaded for an element that is not shown is drawn at once
+/// wherever the page wants it.
+#[test]
+fn a_picture_that_is_here_can_be_shown() {
+    let mut red = Pixmap::new(8, 8).unwrap();
+    red.data_mut().chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[255, 0, 0, 255]));
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><style>body{margin:0}div{height:3000px;background-attachment:fixed}</style><img id=i hidden src=/r.png><div id=b></div><script>0</script>"),
+        route("/r.png", "image/png", encode_png(&red)),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    for how in ["b.style.backgroundImage = 'url(/r.png)'; 0", "i.style = 'display:block;width:400px;height:300px'; 0"] {
+        open(&client, server.url("/p.html"), |p| {
+            p.until("the picture", |p| p.eval("i.complete && i.naturalWidth") == "8");
+            p.eval(how);
+            let drawn = |p: &mut Live| {
+                let picture = p.s.paint(|layout, fonts, images| {
+                    let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 400.0, 300.0));
+                    lean_paint::render(&list, images, fonts, 400, 300, 1.0, lean_paint::Color::WHITE).unwrap()
+                });
+                pixel(&picture.unwrap(), 200, 100) == [255, 0, 0]
+            };
+            p.until(how, drawn);
+        });
+    }
+    assert_eq!(server.hits("/r.png"), 2, "once for each page");
 }

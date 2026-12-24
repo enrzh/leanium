@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
+    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, ImageRequest, ImageState, InputFile, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView, TrustedTypes,
 };
 use lean_style::StyleContext;
@@ -211,6 +211,18 @@ impl JsHost for Blank {
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
         self.shell()?.layout_rect(view, node)
+    }
+
+    /// The session that adopts the document looks at all that are in it, and
+    /// tells them. A document with an element in it is adopted.
+    fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
+        self.legacy.is_some() && crate::shadow::is_connected(view.document, request.element)
+    }
+
+    fn image_state(&mut self, view: &DomView, node: NodeId) -> Option<ImageState> {
+        let doc = view.document;
+        let asks = doc.attr(node, lean_dom::atoms::SRC).is_some() || doc.attr(node, lean_dom::atoms::SRCSET).is_some();
+        (asks && self.legacy.is_some() && crate::shadow::is_connected(doc, node)).then_some(ImageState::Loading)
     }
 
     fn observes_layout(&mut self) -> bool {

@@ -46,6 +46,7 @@ mod loader;
 mod options;
 mod page;
 mod past;
+mod pictures;
 mod pipeline;
 mod places;
 mod pool;

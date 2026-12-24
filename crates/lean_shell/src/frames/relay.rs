@@ -288,8 +288,12 @@ impl JsHost for Relay {
         self.0.borrow_mut().load_image(view, request)
     }
 
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
-        self.0.borrow_mut().image_state(node)
+    fn image_state(&mut self, view: &DomView, node: NodeId) -> Option<ImageState> {
+        self.0.borrow_mut().image_state(view, node)
+    }
+
+    fn image_source(&mut self, node: NodeId) -> Option<String> {
+        self.0.borrow_mut().image_source(node)
     }
 
     fn frame_source_set(&mut self, view: &DomView, element: NodeId) {

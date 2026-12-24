@@ -236,6 +236,11 @@ impl Budget {
         *self.early.lock().unwrap_or_else(|e| e.into_inner()) = early;
     }
 
+    /// Lets somebody look at them.
+    pub fn with_early<R>(&self, f: impl FnOnce(&mut Option<Early>) -> R) -> R {
+        f(&mut self.early.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn take_early(&self) -> Option<Early> {
         self.early.lock().unwrap_or_else(|e| e.into_inner()).take()
     }

@@ -2703,3 +2703,45 @@ fn code_is_no_place_to_go_to() {
         assert!(p.leaves().is_none());
     });
 }
+
+/// Pictures that script makes follow the rules for those in the markup, and an
+/// `error` says no more than that there is no picture.
+#[test]
+fn pictures_of_scripts_follow_the_rules() {
+    const ASK: &str = "const ask = (name, src, set = {}) => new Promise((done) => { const i = Object.assign(new Image, set);
+        i.onload = () => done(name + i.naturalWidth); i.onerror = () => done(name + '!' + i.naturalWidth); i.src = src; });";
+    let all = |asks: &str| format!("{ASK} Promise.all([{asks}]).then((all) => tell(all.join()));");
+    let page = all(
+        "ask('own', '/own.svg'), ask('other', 'http://b.test/o.svg'), ask('quiet', 'http://b.test/q.svg', { referrerPolicy: 'no-referrer' }),
+         ask('closed', 'http://b.test/closed.svg', { crossOrigin: '' }), ask('led', '/led.svg'), ask('policy', 'http://c.test/p.svg'),
+         ask('inside', 'http://inside.test/i.svg'), ask('file', 'file:///etc/hosts'), ask('code', 'javascript:0')",
+    );
+    let own = "ask('own', '/own.svg'), ask('mine', 'http://a.test/x.svg', { crossOrigin: '' })";
+    let (boxed, none, foreign) = (tells(&all(own)), tells(&all("ask('none', '/n.svg'), ask('data', 'data:image/svg+xml,<svg/>')")), tells(&all("ask('inside', 'http://inside.test/f.svg')")));
+    let body = format!(
+        "<script>const tell = (what) => heard.push('page ' + what); {page}</script><iframe sandbox=allow-scripts src=/boxed></iframe><iframe src=http://b.test/none></iframe>
+         <iframe src=http://b.test/foreign></iframe><iframe sandbox src=/silent></iframe>"
+    );
+    let w = framing("content-security-policy: img-src a.test b.test inside.test", &body, move |r| match r.url.as_str() {
+        "http://a.test/boxed" => html("", &boxed),
+        "http://b.test/none" => html("content-security-policy: img-src 'none'", &none),
+        "http://b.test/foreign" => html("", &foreign),
+        "http://a.test/silent" => html("", "<img src=/silent.svg onload=\"new Image().src = '/loud.svg'\">"),
+        "http://a.test/led.svg" => (302, "location: http://c.test/led.svg".into(), String::new()),
+        _ => (200, "content-type: image/svg+xml".into(), "<svg xmlns='http://www.w3.org/2000/svg' width='6' height='6'/>".into()),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.hears(
+            "http://b.test inside!0; http://b.test none!0,data!0; null own6,mine!0; \
+             page own6,other6,quiet6,closed!0,led!0,policy!0,inside!0,file!0,code!0",
+        );
+        p.linger();
+    });
+    assert_eq!(w.inside.urls(), [] as [String; 0]);
+    let seen = w.outside.take();
+    let of = |url: &str| seen.iter().find(|r| r.url == url).unwrap_or_else(|| panic!("{url}"));
+    assert_eq!((of("http://b.test/o.svg").header("referer"), of("http://b.test/q.svg").header("referer")), ("http://a.test/", "-"));
+    assert_eq!((of("http://b.test/closed.svg").header("origin"), of("http://a.test/x.svg").header("origin")), ("http://a.test", "null"));
+    of("http://a.test/silent.svg");
+    assert!(!seen.iter().any(|r| r.url.contains("c.test") || r.url.ends_with("/n.svg") || r.url.ends_with("/loud.svg")), "{seen:?}");
+}
