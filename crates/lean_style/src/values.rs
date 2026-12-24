@@ -577,6 +577,23 @@ enum Math {
     Function(Func, Vec<CalcNode>),
 }
 
+impl CalcNode {
+    /// Makes all percentages this many times as large.
+    pub(crate) fn widen(&mut self, by: f32) {
+        match self {
+            CalcNode::Linear { percent, .. } => *percent *= by,
+            CalcNode::Sum(all) | CalcNode::Min(all) | CalcNode::Max(all) => {
+                all.iter_mut().for_each(|n| n.widen(by))
+            }
+            CalcNode::Scale(_, n) => n.widen(by),
+            CalcNode::Within(_, LengthPercentage::Percent(p)) => *p *= by,
+            CalcNode::Within(_, LengthPercentage::Calc(n)) => Rc::make_mut(n).widen(by),
+            CalcNode::Within(..) => {}
+            CalcNode::Math(m) => m.parts_mut().into_iter().for_each(|n| n.widen(by)),
+        }
+    }
+}
+
 impl MathNode {
     pub(crate) fn times(a: CalcNode, b: CalcNode) -> CalcNode {
         CalcNode::Math(Box::new(MathNode(Math::Times(a, b))))
@@ -611,6 +628,13 @@ impl MathNode {
         match &self.0 {
             Math::Times(a, b) | Math::Over(a, b) => vec![a, b],
             Math::Function(_, args) => args.iter().collect(),
+        }
+    }
+
+    fn parts_mut(&mut self) -> Vec<&mut CalcNode> {
+        match &mut self.0 {
+            Math::Times(a, b) | Math::Over(a, b) => vec![a, b],
+            Math::Function(_, args) => args.iter_mut().collect(),
         }
     }
 

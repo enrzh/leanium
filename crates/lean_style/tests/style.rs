@@ -3548,3 +3548,22 @@ fn style_queries_that_compare() {
     }
     holds(&"style(--n: 3), ".repeat(5000));
 }
+
+#[test]
+fn functions_with_percentages_under_zoom() {
+    let page = sheet(
+        "p { zoom: 2; padding-left: round(up, 50%, 10px);
+             padding-right: calc(3px * (50% / 1px)); padding-top: calc(10px + 10%) }",
+    );
+    let map = page.map.zoomed(&page.doc).unwrap();
+    let p = page
+        .doc
+        .descendants(page.doc.root())
+        .find(|n| page.doc.tag(*n) == Some(lean_dom::atoms::P))
+        .unwrap();
+    // As in a box of half the size, and then twice as large.
+    let l = &map.get(p).unwrap().layout;
+    assert_eq!(l.padding_left.resolve(100.0), 60.0);
+    assert_eq!(l.padding_right.resolve(100.0), 150.0);
+    assert_eq!(l.padding_top.resolve(100.0), 30.0);
+}
