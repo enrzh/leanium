@@ -860,16 +860,21 @@ fn opened_documents_keep_their_limits() {
             var write = (f, text) => { const d = f.contentDocument; d.open(); d.write(text); d.close(); };
             var told = []; var s = (attrs, text) => `<script ${attrs}>${text}</` + 'script>';
             for (const f of [own, box, blank]) write(f, s('', 'top.told.push(\"free\")') + s('nonce=n', 'top.told.push(' + say + ')')
-                + '<img src=pic><form id=f action=/form></form><a id=k target=_blank href=/tab>k</a>' + s('nonce=n', 'f.submit(); try { top.location = \"/away\" } catch (e) { top.told.push(e.name) } open(\"/tab\")')); 0");
+                + '<img src=pic?' + (f.id || f.parentNode.id) + '><form id=f action=/form></form><a id=k target=_blank href=/tab>k</a>' + s('nonce=n', 'onmessage = () => f.submit(); try { top.location = \"/away\" } catch (e) { top.told.push(e.name) } open(\"/tab\")')); 0");
         p.linger();
         let here = "http://a.test/,http://a.test/,http://a.test";
         // The policy of the first, the sandbox of the second; the third has
         // nothing of its own.
         assert_eq!(p.eval("told.join('; ')"), format!("{here}; free; {here}; SecurityError; free; {here}"));
         let asked = w.outside.take();
-        let of = |path: &str| asked.iter().filter(|r| r.url == format!("http://a.test{path}")).collect::<Vec<_>>();
-        // The policy of the first forbids forms, and so does the sandbox.
-        assert_eq!((of("/pic").len(), of("/form?").len(), asked.len()), (3, 1, 4), "{asked:?}");
+        let of = |path: &str| asked.iter().filter(|r| r.url.starts_with(&format!("http://a.test{path}"))).collect::<Vec<_>>();
+        assert_eq!((of("/pic").len(), asked.len()), (3, 3), "{asked:?}");
+        // Not before that: a frame ends as soon as it is led elsewhere, with all
+        // that it has not asked for by then. The policy of the first forbids
+        // forms, and so does the sandbox.
+        p.eval("for (const f of [own, box, blank]) f.contentWindow.postMessage(1, '*'); 0");
+        p.linger();
+        assert_eq!(w.outside.urls(), ["GET http://a.test/form?"]);
         assert!(of("/pic").iter().all(|r| r.header("referer") == "http://a.test/"), "{asked:?}");
         assert!(!p.updates.iter().any(|u| matches!(u, Update::Navigate { new_tab: true, .. })));
         // One without an origin can open itself, and nothing else.
