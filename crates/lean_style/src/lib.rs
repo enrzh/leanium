@@ -41,6 +41,7 @@ mod invalidate;
 mod map;
 mod matching;
 mod media;
+mod more;
 mod motion;
 mod parse;
 mod properties;
@@ -51,6 +52,7 @@ mod scope;
 mod scoped;
 mod selector;
 mod serialize;
+mod short_text;
 mod shorthands;
 mod slots;
 mod state;
@@ -76,13 +78,19 @@ pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
 pub use media::{supports_condition, MediaQueryList};
+pub use more::{
+    ClipMargin, ColorSchemes, EastAsianSet, EmphasisPosition, EmphasisStyle, FloatShape,
+    FontPalette, FontSetting, FontSizeAdjust, HangingSet, HyphenLimits, ImageRepeat, ImageSide,
+    ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition, OffsetRotate, TextBoxEdge,
+    TextSizeAdjust, TouchAction,
+};
 pub use motion::{
     AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, Time,
     TransitionBehavior, TransitionProperty,
 };
 pub use properties::{
-    BoxStyle, ComputedStyle, MotionStyle, PropertyId, RareStyle, ScrollStyle, TextStyle,
-    VisualStyle,
+    BoxStyle, ComputedStyle, ExtraStyle, FineStyle, MotionStyle, PropertyId, RareStyle,
+    ScrollStyle, TextStyle, VisualStyle,
 };
 pub use reach::Reach;
 pub use restyle::{Damage, RestyleResult, StyleChange};

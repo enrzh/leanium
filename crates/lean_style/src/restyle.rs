@@ -221,7 +221,18 @@ pub(crate) fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage>
 pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Damage {
     let collapsed = |s: &ComputedStyle| s.text.border_collapse == BorderCollapse::Collapse;
     match id {
-        P::Cursor | P::SizeFromKeyword | P::PointerEvents | P::UserSelect => Damage::Invisible,
+        P::Cursor
+        | P::Fine
+        | P::Extra
+        | P::Resize
+        | P::TouchAction
+        | P::OverflowAnchor
+        | P::ViewTransitionName
+        | P::InterpolateSize
+        | P::TapHighlightColor
+        | P::SizeFromKeyword
+        | P::PointerEvents
+        | P::UserSelect => Damage::Invisible,
         // What this does to other values shows there.
         P::Container
         | P::ContainerName
@@ -258,6 +269,40 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::ScrollSnapAlign
         | P::ScrollSnapStop => Damage::Invisible,
         P::Color
+        | P::CaretColor
+        | P::TextUnderlineOffset
+        | P::TextDecorationSkipInk
+        | P::TextEmphasisColor
+        | P::TextFillColor
+        | P::TextStrokeColor
+        | P::TextStrokeWidth
+        | P::PrintColorAdjust
+        | P::ForcedColorAdjust
+        | P::FontSmoothing
+        | P::FontPalette
+        | P::BackgroundBlendMode
+        | P::BorderImageSource
+        | P::BorderImageSlice
+        | P::BorderImageWidth
+        | P::BorderImageOutset
+        | P::BorderImageRepeat
+        | P::MaskBorderSource
+        | P::MaskBorderSlice
+        | P::MaskBorderWidth
+        | P::MaskBorderOutset
+        | P::MaskBorderRepeat
+        | P::MaskBorderMode
+        | P::OffsetPath
+        | P::OffsetDistance
+        | P::OffsetRotate
+        | P::OffsetAnchor
+        | P::OffsetPosition
+        | P::VectorEffect
+        | P::MaskType
+        | P::OverflowClipMargin
+        | P::BackfaceVisibility
+        | P::PerspectiveOrigin
+        | P::TransformBox
         | P::TextShadow
         | P::TextUnderlinePosition
         | P::ScrollbarColor
