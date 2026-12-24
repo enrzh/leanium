@@ -254,6 +254,59 @@ fn a_frame_and_its_page_share_a_click() {
     assert_eq!(t.eval("document.fullscreenElement === null"), "true");
 }
 
+/// The page fills the screen, a frame in it takes over and leaves again.
+#[test]
+fn the_bar_names_who_is_on_top() {
+    let inner = "<body id=b style='height:100vh'><script>onmousedown = () => document.fullscreenElement ? document.exitFullscreen() : b.requestFullscreen()</script>";
+    let outer = "<body id=a><iframe src=OTHER/in allow=fullscreen style='width:600px;height:200px;display:block'></iframe><script>
+        onmousedown = () => a.requestFullscreen();
+        document.onfullscreenchange = () => document.title = document.fullscreenElement?.localName ?? 'left';
+        onload = () => document.title = 'ready'</script>";
+    let origin = serve(vec![("/", outer.into()), ("/in", inner.into())]);
+    let host = origin.strip_prefix("http://").unwrap().to_owned();
+    let mut t = Bench::at(&origin);
+    t.click(300.0, HEIGHT + 300.0);
+    t.until("the page", |b| b.title() == "body");
+    assert_eq!(t.b.fullscreen(), Some(&*host));
+    t.click_page();
+    t.until("the frame", |b| b.title() == "iframe");
+    assert_ne!(t.b.fullscreen(), Some(&*host));
+    t.click_page();
+    t.until("the page again", |b| b.title() == "body" && b.fullscreen() == Some(&*host));
+}
+
+/// Keys that repeat while they are held are no clicks, before Escape or after.
+#[test]
+fn a_held_key_does_not_begin_again() {
+    let mut t = Bench::at(&page());
+    t.eval("onkeydown = () => a.requestFullscreen().catch(() => refused++); onmousedown = null; 1");
+    let (k, m) = parse_key("x").unwrap();
+    t.b.key(&k, m, Instant::now());
+    t.until("fullscreen", |b| b.fullscreen().is_some());
+    t.key("Escape");
+    for _ in 0..20 {
+        t.b.key_again(&k, m, Instant::now());
+        t.run(10);
+        assert_eq!(t.b.fullscreen(), None);
+    }
+    t.b.key_up(&k, m);
+    t.b.key(&k, m, Instant::now());
+    t.until("a new one", |b| b.fullscreen().is_some());
+}
+
+/// The page does not hear of Escape, whatever else is pressed while it is down.
+#[test]
+fn no_part_of_escape_reaches_the_page() {
+    let mut t = Bench::at(&page());
+    t.fill();
+    let (esc, m) = parse_key("Escape").unwrap();
+    t.b.key(&esc, m, Instant::now());
+    t.key("x");
+    t.b.key_up(&esc, m);
+    t.is_out();
+    assert_eq!(t.eval("keys.join()"), "keydownx,keyupx");
+}
+
 #[test]
 fn whatever_else_the_user_does_leaves() {
     let origin = page();
@@ -309,7 +362,7 @@ fn a_dialog_of_the_system_ends_it() {
         std::thread::sleep(Duration::from_millis(400));
         Vec::<PathBuf>::new()
     }));
-    let mut t = Bench::with(Options { chooser: Some(chooser), ..Options::default() });
+    let mut t = Bench::with(Options { chooser: Some(chooser.clone()), ..Options::default() });
     t.b.navigate(&origin, Instant::now());
     t.until("the page", |b| b.title() == "ready" && b.complete());
     t.fill();
@@ -321,6 +374,15 @@ fn a_dialog_of_the_system_ends_it() {
     t.click_page();
     t.until("refused", |b| b.title() == "left");
     t.run(100);
+    assert_eq!((t.eval("refused").as_str(), t.b.fullscreen()), ("1", None));
+
+    // The click was for the dialog, so it does not count when that is closed.
+    let mut t = Bench::with(Options { chooser: Some(chooser), ..Options::default() });
+    t.b.navigate(&origin, Instant::now());
+    t.until("the page", |b| b.title() == "ready" && b.complete());
+    t.eval("onmousedown = null; onclick = (e) => { if (e.target === u) return; u.click(); setTimeout(() => a.requestFullscreen().catch(() => refused++), 800) }; 1");
+    t.click_page();
+    t.run(1300);
     assert_eq!((t.eval("refused").as_str(), t.b.fullscreen()), ("1", None));
 }
 

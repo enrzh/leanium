@@ -263,14 +263,17 @@ type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
 
+/// The system may take this long to give a window the screen.
+const PATIENCE: Duration = Duration::from_secs(5);
+
 /// What the window does about a page that fills the screen.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum Full {
     No,
     /// The window was there already.
     Was,
-    /// It is on its way there.
-    Goes,
+    /// It is on its way there, since then.
+    Goes(Instant),
     There,
 }
 
@@ -471,16 +474,20 @@ impl App {
         if matches!(o.full, Full::There | Full::Was) && !there {
             o.browser.leave_fullscreen();
         }
+        if matches!(o.full, Full::Goes(at) if !there && now >= at + PATIENCE) {
+            // The system does not let it.
+            o.browser.leave_fullscreen();
+        }
         match (o.browser.fullscreen().is_some(), o.full) {
             // A script never takes the screen.
             (true, Full::No) if self.runner.is_some() => {}
             (true, Full::No) if there => o.full = Full::Was,
             (true, Full::No) => {
                 o.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                o.full = Full::Goes;
+                o.full = Full::Goes(now);
             }
-            (true, Full::Goes) if there => o.full = Full::There,
-            (false, Full::Goes | Full::There) => {
+            (true, Full::Goes(_)) if there => o.full = Full::There,
+            (false, Full::Goes(_) | Full::There) => {
                 o.window.set_fullscreen(None);
                 o.full = Full::No;
             }
@@ -630,7 +637,7 @@ impl ApplicationHandler<Wake> for App {
             }
             // While a script runs, only the script operates the browser.
             _ if self.runner.is_some() => {}
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 // Shortcuts go by the key; text goes by what it produces.
                 let typed = event
                     .text
@@ -649,6 +656,7 @@ impl ApplicationHandler<Wake> for App {
                     (k, _) => key_of(k),
                 };
                 match (key, event.state) {
+                    (Some(k), ElementState::Pressed) if event.repeat || is_synthetic => keep = b.key_again(&k, self.mods, now),
                     (Some(k), ElementState::Pressed) => keep = b.key(&k, self.mods, now),
                     (Some(k), ElementState::Released) => b.key_up(&k, self.mods),
                     _ => {}

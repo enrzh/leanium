@@ -1520,7 +1520,8 @@ impl Browser {
 
     /// The document that fills the screen, if one does: its host.
     pub fn fullscreen(&self) -> Option<&str> {
-        self.full.as_ref().map(|f| f.1.as_str())
+        let page = self.shown()?.page.id;
+        self.full.as_ref().filter(|f| f.0 == page).map(|f| f.1.as_str())
     }
 
     /// The window got the keyboard, or lost it. Without it, no page can begin
@@ -1599,7 +1600,7 @@ impl Browser {
 
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
-        if self.full.is_some() {
+        if self.fullscreen().is_some() {
             return None;
         }
         let width = self.size.0 as f32 / self.scale;
@@ -1666,6 +1667,10 @@ impl Browser {
 
     fn advance(&mut self, now: Instant) {
         self.hand_files();
+        if self.full.is_some() && self.fullscreen().is_none() {
+            // Its page is gone.
+            self.leave_fullscreen();
+        }
         // Before the inbox, so that all events of these commands are in it.
         let done = self.shown().map(|s| (s.page.id, s.page.done()));
         let events: VecDeque<_> =
@@ -1965,13 +1970,22 @@ impl Browser {
                 self.show_update(active);
             }
             Update::Files { ask, multiple } => {
-                let page = t.shown.as_ref().filter(|_| !from_loading && active).map(|s| s.page.id);
+                let shown = t.shown.as_mut().filter(|_| !from_loading && active);
+                // The click was for that.
+                let page = shown.map(|s| (s.touched = None, s.page.id).1);
                 self.choose_files(page, ask, multiple);
             }
             Update::Fullscreen(Some(ask)) => self.ask_fullscreen(index, from_loading, ask, now),
             Update::Fullscreen(None) => {
                 let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
                 if self.full.take_if(|f| Some(f.0) == page).is_some() {
+                    self.toolbar_dirty = true;
+                }
+            }
+            Update::FullscreenName(name) => {
+                let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
+                if let Some(f) = self.full.as_mut().filter(|f| Some(f.0) == page) {
+                    f.1 = name;
                     self.toolbar_dirty = true;
                 }
             }
@@ -2541,7 +2555,7 @@ impl Browser {
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         let (x, y) = self.pointer;
-        if self.full.is_some() && y < ui::HEIGHT {
+        if self.fullscreen().is_some() && y < ui::HEIGHT {
             self.leave_fullscreen();
             return true;
         }
@@ -2744,12 +2758,11 @@ impl Browser {
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         // The page does not see this one, so it cannot keep the user in.
-        if *key == Key::Escape && (self.escaped || self.full.is_some()) {
+        if *key == Key::Escape && (self.escaped || self.fullscreen().is_some()) {
             self.escaped = true;
             self.leave_fullscreen();
             return true;
         }
-        self.escaped = false;
         if let Some(open) = self.shortcut(key, mods, now) {
             self.leave_fullscreen();
             return open;
@@ -2760,6 +2773,16 @@ impl Browser {
             self.page_key(key, mods, now);
         }
         true
+    }
+
+    /// A key that is still down comes again. For pages that is no new click.
+    pub fn key_again(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        let before = self.shown().and_then(|s| s.touched);
+        let open = self.key(key, mods, now);
+        if let Some(s) = self.shown_mut() {
+            s.touched = s.touched.and(before);
+        }
+        open
     }
 
     /// A key was released.
@@ -3040,6 +3063,7 @@ impl Browser {
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
+            let full = self.fullscreen().map(str::to_owned);
             let state = ui::State {
                 tabs: &titles,
                 active: self.active,
@@ -3050,7 +3074,7 @@ impl Browser {
                 focused: self.focused,
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
-                full: self.full.as_ref().map(|f| f.1.as_str()),
+                full: full.as_deref(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
