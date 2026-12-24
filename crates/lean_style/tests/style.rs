@@ -4862,6 +4862,88 @@ fn each_side_of_a_border_has_its_own_colour() {
 }
 
 #[test]
+fn form_controls_have_their_states() {
+    let states = ElementStates::new();
+    let all = |html: &str, selector: &str| -> String {
+        let html = format!("<!doctype html><style>{selector} {{ top: 7px }}</style>{html}");
+        let doc = parse_html(html.as_bytes(), None);
+        let cx = StyleContext::new(800.0, 600.0).with_states(&states);
+        let styles = compute_styles(&doc, &cx);
+        let ids = doc.descendants(doc.root()).filter_map(|n| {
+            let is = styles.get(n)?.layout.top == px(7.0);
+            doc.attr_by_name(n, "id").filter(|_| is)
+        });
+        ids.collect::<Vec<_>>().join(" ")
+    };
+    let html = "<input id=a required><input id=b type=checkbox><input id=c type=button required>\
+        <select id=d required><option value='' id=e>x<option id=f>y</select><textarea id=g></textarea>\
+        <progress id=h></progress><progress id=i value=1></progress><p id=j contenteditable>x<b id=k>y</b>\
+        <input id=l readonly value=x><input id=m disabled><textarea id=n placeholder=x></textarea>\
+        <textarea id=o placeholder=x>y</textarea><input id=q placeholder=''><input id=r placeholder=x>\
+        <input id=s placeholder=x value=y><input id=t type=checkbox checked>";
+    for (selector, want) in [
+        (":required", "a d"),
+        (":optional", "b g l m n o q r s t"),
+        (":read-write", "a g j k n o q r s"),
+        ("input:read-only", "b c l m t"),
+        (":placeholder-shown", "n r"),
+        (":indeterminate", "h"),
+        (":default", "t"),
+        (":invalid", "a d"),
+        (":valid", "b g n o q r s t"),
+    ] {
+        assert_eq!(all(html, selector), want, "{selector}");
+    }
+    let field = |attributes: &str| {
+        let html = format!("<input id=x {attributes}>");
+        [":in-range", ":out-of-range", ":valid", ":invalid"].map(|s| !all(&html, s).is_empty())
+    };
+    let [inside, outside] = [[true, false, true, false], [false, true, false, true]];
+    let [right, wrong, unknown] = [
+        [false, false, true, false],
+        [false, false, false, true],
+        [false; 4],
+    ];
+    for (attributes, want) in [
+        ("type=number min=1 max=10 value=5", inside),
+        ("type=number min=1 max=10 value=12", outside),
+        ("type=number min=1 value=", inside),
+        ("type=number value=12", right),
+        ("type=number value=1.5", wrong),
+        ("type=number value=1.5 step=0.1", right),
+        ("type=number value=1.5 step=any", right),
+        ("type=number min=1 max=10 value=12 readonly", unknown),
+        ("type=number min=1 max=10 value=12 disabled", unknown),
+        ("type=range value=1000", inside),
+        ("type=date min=2024-02-01 value=2024-02-29", inside),
+        ("type=date max=2024-02-01 value=2024-02-29", outside),
+        ("type=date min=2024-02-01 value=2023-02-29", inside),
+        ("type=time min=22:00 max=06:00 value=23:30:01.5", inside),
+        ("type=time min=22:00 max=06:00 value=12:00", outside),
+        ("type=week min=2024-W10 value=2024-W09", outside),
+        ("type=month max=2024-10 value=2025-01", outside),
+        (
+            "type=datetime-local max=2024-10-01T10:00 value=2024-10-01T10:01",
+            outside,
+        ),
+        ("type=email value=a@b.c", right),
+        ("type=email value='a b@c'", wrong),
+        ("type=email multiple value='a@b, c@d'", right),
+        ("type=url value=x:y", right),
+        ("type=url value=x", wrong),
+        ("pattern=a value=b", unknown),
+        ("type=radio required", unknown),
+        ("type=radio required checked", right),
+        ("type=checkbox required", wrong),
+        ("type=hidden required", unknown),
+    ] {
+        assert_eq!(field(attributes), want, "{attributes}");
+    }
+    let html = "<select disabled><option id=a><optgroup id=b><option id=c></select><fieldset disabled><select><option id=d></select>";
+    assert_eq!(all(html, "option:disabled, optgroup:disabled"), "a b c d");
+}
+
+#[test]
 fn the_screen_is_not_the_viewport() {
     let mut cx = StyleContext::new(400.0, 300.0);
     let is = |cx: &StyleContext, q: &str| MediaQueryList::parse(q).matches(cx);

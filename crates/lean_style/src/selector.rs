@@ -1,7 +1,7 @@
 //! Glue between the `selectors` crate and `lean_dom`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use selectors::parser::{
 };
 use selectors::{Element, OpaqueElement, SelectorImpl};
 
+use crate::forms::FormState;
 use crate::parse::Res;
 use crate::rules::PageMap;
 use crate::state::{is_disabled, is_open, ElementState, ElementStates};
@@ -169,6 +170,9 @@ pub(crate) enum PseudoClass {
     Open,
     /// `:host-context()`; only made inside of `:host()`.
     HostContext(SelectorList<Selectors>),
+    /// `:has()` next to `:host`, about the shadow tree; only made inside of
+    /// `:host()`. The selectors start at `:host`.
+    HostHas(SelectorList<Selectors>),
     Lang(Arc<[Box<str>]>),
     /// `:dir()`; true for rtl.
     Dir(bool),
@@ -178,6 +182,8 @@ pub(crate) enum PseudoClass {
     Checked,
     /// `:disabled`, or `:enabled` if false.
     Disabled(bool),
+    /// `:required`, `:valid` and the like.
+    Form(FormState),
     /// `:heading`, or `:heading()` with the levels.
     Heading(Arc<[i32]>),
     /// `:has-slotted`.
@@ -191,6 +197,7 @@ impl ToCss for PseudoClass {
         match self {
             // Its names are what matters, see `Debug` of a selector.
             PseudoClass::HostContext(_) => dest.write_str(":host-context"),
+            PseudoClass::HostHas(_) => dest.write_str(":host-has"),
             _ => write!(dest, ":{self:?}"),
         }
     }
@@ -274,6 +281,8 @@ struct SelectorParser<'a> {
     nested: bool,
     /// There is a `:host-context()`.
     host_context: Cell<bool>,
+    /// It was changed by [`wrap_host`].
+    wrapped: bool,
     /// For `@supports`: nothing unknown is let pass.
     strict: bool,
 }
@@ -336,17 +345,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         const UNTRACKED: &[&str] = &[
             "visited",
             "target-within",
-            "indeterminate",
-            "default",
-            "required",
-            "optional",
-            "valid",
-            "invalid",
-            "in-range",
-            "out-of-range",
-            "read-only",
-            "read-write",
-            "placeholder-shown",
             "autofill",
             "-webkit-autofill",
             "playing",
@@ -385,7 +383,10 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
                 PseudoClass::Is(ElementState::FULLSCREEN)
             }
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
-            _ => return unsupported(name),
+            _ => match FormState::from_name(name) {
+                Some(s) => PseudoClass::Form(s),
+                None => return unsupported(name),
+            },
         })
     }
 
@@ -426,6 +427,26 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             return match list.slice() {
                 [one] if is_plain(one) => Ok(PseudoClass::HostContext(list)),
                 _ => Err(cssparser::ParseError::custom(SelectorError(None))),
+            };
+        }
+        if self.wrapped && name == HOST_HAS {
+            let mut all = Vec::new();
+            input.parse_comma_separated(|i| -> SelRes<()> {
+                let start = i.position();
+                while i.next().is_ok() {}
+                let text = format!(":host {}", i.slice_from(start));
+                let list = SelectorList::parse(self, &mut Parser::new(&text), ParseRelative::No)?;
+                all.extend(list.slice().iter().cloned());
+                Ok(())
+            })?;
+            let is_plain = |s: &Selector<Selectors>| {
+                s.pseudo_element().is_none() && !s.is_slotted() && !s.is_part() && !uses_has(s)
+            };
+            return match all.iter().all(is_plain) {
+                true => Ok(PseudoClass::HostHas(SelectorList::from_iter(
+                    all.into_iter(),
+                ))),
+                false => Err(cssparser::ParseError::custom(SelectorError(None))),
             };
         }
         const UNTRACKED: &[&str] = &["state", "active-view-transition-type"];
@@ -530,6 +551,7 @@ pub(crate) fn supports_strictly(input: &mut Parser, namespaces: &Namespaces) -> 
         namespaces,
         nested: true,
         host_context: Cell::new(false),
+        wrapped: false,
         strict: true,
     };
     SelectorList::parse(&parser, input, ParseRelative::No)
@@ -566,10 +588,11 @@ pub(crate) fn parse_rule_selectors(
     parent: Option<&Parent>,
     scoped: bool,
 ) -> Result<SelectorList<Selectors>, Rejected> {
-    let parser = SelectorParser {
+    let mut parser = SelectorParser {
         namespaces,
         nested: parent.is_some(),
         host_context: Cell::new(false),
+        wrapped: false,
         strict: false,
     };
     let relative = match parent {
@@ -583,9 +606,15 @@ pub(crate) fn parse_rule_selectors(
     };
     let start = input.position();
     let mut list = SelectorList::parse(&parser, input, relative).map_err(rejected)?;
-    if parser.host_context.get() {
+    let text = input.slice_from(start);
+    let has = |name: &[u8]| {
+        let mut all = text.as_bytes().windows(name.len());
+        all.any(|w| w.eq_ignore_ascii_case(name))
+    };
+    if parser.host_context.get() || has(b":has(") && has(b":host") {
         // The host has no features, so only `:host()` can look at it.
-        let text = wrap_host_context(input.slice_from(start));
+        let text = wrap_host(text);
+        parser.wrapped = true;
         let mut wrapped = Parser::new(&text);
         list = SelectorList::parse(&parser, &mut wrapped, relative).map_err(rejected)?;
     }
@@ -601,15 +630,35 @@ pub(crate) fn parse_rule_selectors(
     Ok(list.replace_parent_selector(&parent.list))
 }
 
-/// Turns `:host-context(x)` into `:host(:host-context(x))`.
-fn wrap_host_context(text: &str) -> String {
-    const NAME: &str = ":host-context(";
+/// The name of [`PseudoClass::HostHas`] in what [`wrap_host`] writes.
+const HOST_HAS: &str = "-host-has";
+
+/// Turns `:host-context(x)` into `:host(:host-context(x))`, and `:has(x)` next
+/// to `:host` into `:host(:-host-has(x))`.
+fn wrap_host(text: &str) -> String {
+    /// A pair of parentheses, or the text as a whole.
+    #[derive(Clone, Copy, Default)]
+    struct Level {
+        /// It is closed twice.
+        twice: bool,
+        /// What is in here is about the host from the start.
+        outer: bool,
+        /// The present compound selector is about the host.
+        host: bool,
+        /// There is something in that compound selector.
+        started: bool,
+    }
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    // Where the parentheses around end; `true` for the ones to close twice.
-    let mut open: Vec<bool> = Vec::new();
+    let mut out = String::with_capacity(text.len() + 24);
+    let mut open = vec![Level::default()];
     let (mut at, mut copied) = (0, 0);
     while let Some(&b) = bytes.get(at) {
+        let here = |name: &str| {
+            let own = bytes.get(at..at + name.len());
+            own.is_some_and(|h| h.eq_ignore_ascii_case(name.as_bytes()))
+        };
+        let last = open.len() - 1;
+        let now = &mut open[last];
         match b {
             b'\\' => at += 1,
             b'"' | b'\'' => {
@@ -618,25 +667,63 @@ fn wrap_host_context(text: &str) -> String {
                     at += 1 + (c == b'\\') as usize;
                 }
             }
+            b'/' if here("/*") => {
+                let end = text.get(at + 2..).and_then(|t| t.find("*/"));
+                at = end.map_or(bytes.len(), |e| at + 2 + e + 1);
+            }
+            b':' if here(":host-context(") => {
+                (now.host, now.started) = (true, true);
+                out.push_str(&text[copied..at]);
+                out.push_str(":host(");
+                (copied, at) = (at, at + ":host-context".len());
+                open.push(Level {
+                    twice: true,
+                    ..Level::default()
+                });
+            }
+            b':' if now.host && here(":has(") => {
+                out.push_str(&text[copied..at]);
+                out.push_str(":host(:");
+                out.push_str(HOST_HAS);
+                at += ":has".len();
+                copied = at;
+                open.push(Level {
+                    twice: true,
+                    ..Level::default()
+                });
+            }
             b':' => {
-                let end = at + NAME.len();
-                let here = bytes.get(at..end);
-                if here.is_some_and(|h| h.eq_ignore_ascii_case(NAME.as_bytes())) {
-                    out.push_str(&text[copied..at]);
-                    out.push_str(":host(");
-                    (copied, at) = (at, end - 1);
-                    open.push(true);
+                now.started = true;
+                let inner = [":not(", ":is(", ":where("].iter().find(|n| here(n));
+                if let Some(name) = inner {
+                    let outer = now.host;
+                    at += name.len() - 1;
+                    open.push(Level {
+                        outer,
+                        host: outer,
+                        ..Level::default()
+                    });
+                } else if here(":host") {
+                    let next = bytes.get(at + ":host".len());
+                    let goes_on = |c: &u8| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'\\') || *c > 127
+                    };
+                    now.host |= !next.is_some_and(goes_on);
                 }
             }
-            b'(' => open.push(false),
-            b')' => {
-                if open.pop() == Some(true) {
+            b'(' => open.push(Level::default()),
+            b')' if last > 0 => {
+                if now.twice {
                     out.push_str(&text[copied..at]);
                     out.push(')');
                     copied = at;
                 }
+                open.pop();
             }
-            _ => {}
+            b',' => (now.host, now.started) = (now.outer, false),
+            b'>' | b'+' | b'~' => now.host = false,
+            _ if b.is_ascii_whitespace() => now.host &= !now.started,
+            _ => now.started = true,
         }
         at += 1;
     }
@@ -654,10 +741,14 @@ pub(crate) fn host_context_specificity(s: &Selector<Selectors>) -> u32 {
             continue;
         };
         for c in inner.iter_raw_match_order() {
-            if let Component::NonTSPseudoClass(PseudoClass::HostContext(l)) = c {
-                let own = l.slice().iter().map(Selector::specificity).max();
-                specificity = specificity.saturating_sub(class) + own.unwrap_or(0);
-            }
+            // `:host` counts in each part of a `:has()`, too.
+            let (l, extra) = match c {
+                Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => (l, class),
+                Component::NonTSPseudoClass(PseudoClass::HostHas(l)) => (l, 3 * class),
+                _ => continue,
+            };
+            let own = l.slice().iter().map(Selector::specificity).max();
+            specificity = (specificity + own.unwrap_or(0)).saturating_sub(extra);
         }
     }
     specificity
@@ -753,7 +844,9 @@ pub(crate) fn uses(s: &Selector<Selectors>) -> (bool, bool) {
             Component::Is(l) | Component::Where(l) | Component::Negation(l) => any(l.slice()),
             Component::NthOf(n) => any(n.selectors()),
             Component::Host(Some(s)) | Component::Slotted(s) => uses(s),
-            Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => any(l.slice()),
+            Component::NonTSPseudoClass(PseudoClass::HostContext(l) | PseudoClass::HostHas(l)) => {
+                any(l.slice())
+            }
             Component::NonTSPseudoClass(PseudoClass::Defined) => (false, true),
             _ => continue,
         };
@@ -941,6 +1034,46 @@ impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
         None
     }
 
+    /// Whether one of the selectors matches something in the shadow tree of
+    /// this host.
+    fn has_inside(
+        &self,
+        list: &SelectorList<Selectors>,
+        cx: &mut MatchingContext<Selectors>,
+    ) -> bool {
+        thread_local! {
+            /// Every element of a tree can ask the same: what was found for
+            /// a host and a list, while a document is matched.
+            static FOUND: RefCell<(u32, HashMap<(NodeId, usize), bool>)> = RefCell::default();
+        }
+        let doc = self.tree.doc;
+        let Some(root) = doc.shadow_root(self.id) else {
+            return false;
+        };
+        let key = (self.id, list.slice().as_ptr() as usize);
+        let session = self.tree.session;
+        let known = FOUND.with_borrow(|f| match f.0 == session {
+            true => f.1.get(&key).copied(),
+            false => None,
+        });
+        if let Some(known) = known {
+            return known;
+        }
+        let mut below = doc.descendants(root).filter(|n| doc.is_element(*n));
+        let found = below.any(|n| {
+            let e = self.tree.element::<FLAT>(n);
+            let mut all = list.slice().iter();
+            all.any(|s| matches_selector(s, 0, None, e, cx))
+        });
+        FOUND.with_borrow_mut(|f| {
+            if f.0 != session {
+                *f = (session, HashMap::new());
+            }
+            f.1.insert(key, found);
+        });
+        found
+    }
+
     /// Whether one of the selectors matches the element or anything around
     /// it, out of all shadow trees.
     fn is_around(
@@ -1083,6 +1216,11 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
                 .is_some_and(|all| all.contains(&self.id)),
             PseudoClass::Open => is_open(self.tree.doc, self.id),
             PseudoClass::HostContext(list) => self.is_around(list, cx),
+            PseudoClass::HostHas(list) => self.has_inside(list, cx),
+            PseudoClass::Form(s) => {
+                let states = self.tree.states;
+                states.is_some_and(|t| s.holds(self.tree.doc, t, self.id))
+            }
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self
                 .tree
@@ -1292,6 +1430,13 @@ fn is_rtl(doc: &Document, id: NodeId) -> bool {
 fn text_is_rtl(doc: &Document, id: NodeId) -> bool {
     let first = |text: &str| text.chars().find_map(letter_is_rtl);
     if doc.tag(id) == Some(atoms::INPUT) {
+        const WITHOUT_TEXT: &str = "date month week time datetime-local number range color \
+             checkbox radio file image";
+        let mut kinds = WITHOUT_TEXT.split_ascii_whitespace();
+        let own = doc.attr(id, atoms::TYPE).unwrap_or("");
+        if kinds.any(|k| k.eq_ignore_ascii_case(own)) {
+            return false;
+        }
         return doc.attr(id, atoms::VALUE).and_then(first) == Some(true);
     }
     let mut at = doc.first_child(id);

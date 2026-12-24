@@ -38,6 +38,7 @@ mod declared;
 mod dropped;
 mod easing;
 mod engine;
+mod forms;
 mod hints;
 mod interpolate;
 mod invalidate;

@@ -141,6 +141,18 @@ impl Loose {
                     PseudoClass::HostContext(l) => {
                         l.slice().iter().for_each(|s| self.selector(rules, s))
                     }
+                    PseudoClass::HostHas(l) => {
+                        self.structure = true;
+                        l.slice().iter().for_each(|s| self.selector(rules, s))
+                    }
+                    PseudoClass::Form(s) => {
+                        self.structure |= s.asks_content() || s.asks_disabled();
+                        self.states |= s.states();
+                        s.attributes().iter().for_each(|n| self.attr(n));
+                        ["disabled", "contenteditable", "selected"]
+                            .iter()
+                            .for_each(|n| self.attr(n));
+                    }
                     PseudoClass::Never => {}
                 },
                 _ => {}
@@ -218,9 +230,28 @@ fn is_local(s: &Selector<Selectors>) -> bool {
                 | PseudoClass::Heading(_)
                 | PseudoClass::HasSlotted
                 | PseudoClass::Disabled(_)
+                | PseudoClass::Form(_)
         ),
         _ => true,
     })
+}
+
+/// Calls `f` with each selector that has a [`PseudoClass::HostHas`] in it.
+fn host_has(s: &Selector<Selectors>, f: &mut dyn FnMut(&Selector<Selectors>)) {
+    for c in s.iter_raw_match_order() {
+        match c {
+            Component::Host(Some(x)) => {
+                let is = |c| matches!(c, &Component::NonTSPseudoClass(PseudoClass::HostHas(_)));
+                if x.iter_raw_match_order().any(is) {
+                    f(x);
+                }
+            }
+            Component::Negation(l) | Component::Is(l) | Component::Where(l) => {
+                l.slice().iter().for_each(|s| host_has(s, f))
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether a selector asks for the language and the direction somewhere.
@@ -295,6 +326,8 @@ pub(crate) struct ScopeRules {
     pub host_deps: Deps,
     /// Conditions on what is around the host.
     pub loose: Loose,
+    /// What `:host:has()` looks at in the tree.
+    pub inside: Loose,
     /// The same for `::slotted()`: those are inside of the host or above it.
     pub slotted_loose: Loose,
     /// States that `::slotted()` looks at.
@@ -314,6 +347,7 @@ impl ScopeRules {
             deps: Deps::default(),
             host_deps: Deps::default(),
             loose: Loose::default(),
+            inside: Loose::default(),
             slotted_loose: Loose::default(),
             slotted_states: ElementState::NONE,
         }
@@ -355,9 +389,11 @@ impl ScopeRules {
     pub fn find_deps(&mut self, scopes: &[Within]) {
         (self.deps, self.host_deps) = Deps::of_scope(self, scopes);
         let mut loose = Loose::default();
+        let mut inside = Loose::default();
         let mut slotted_loose = Loose::default();
         let mut slotted = ElementState::NONE;
         let mut inner = |s: &Selector<Selectors>, rules: &RuleSet| {
+            host_has(s, &mut |c| inside.selector(rules, c));
             for c in s.iter_raw_match_order() {
                 match c {
                     Component::Host(Some(x)) if !is_local(x) => loose.selector(rules, x),
@@ -400,6 +436,7 @@ impl ScopeRules {
             });
         }
         self.loose = loose;
+        self.inside = inside;
         self.slotted_loose = slotted_loose;
         self.slotted_states = slotted;
     }
@@ -415,6 +452,7 @@ impl ScopeRules {
             + self.deps.bytes()
             + self.host_deps.bytes()
             + self.loose.bytes()
+            + self.inside.bytes()
             + self.slotted_loose.bytes()
     }
 }

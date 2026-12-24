@@ -25,7 +25,7 @@ impl Rng {
 
 const TAGS: &[&str] = &[
     "div", "p", "span", "ul", "li", "a", "b", "input", "fieldset", "legend", "table", "td",
-    "option", "h2", "bdi",
+    "option", "h2", "bdi", "textarea", "select", "progress",
 ];
 const CLASSES: &[&str] = &["c0", "c1", "c2", "c3", "c4", "C5", "c6", "late"];
 const VARS: &[&str] = &["--a", "--b", "--reg"];
@@ -70,7 +70,22 @@ fn compound(r: &mut Rng, depth: usize) -> String {
                     ":user-invalid",
                 ])
                 .into(),
-            10 => ":checked".into(),
+            10 => r
+                .pick(&[
+                    ":checked",
+                    ":required",
+                    ":optional",
+                    ":read-only",
+                    ":read-write",
+                    ":placeholder-shown",
+                    ":valid",
+                    ":invalid",
+                    ":in-range",
+                    ":out-of-range",
+                    ":default",
+                    ":indeterminate",
+                ])
+                .into(),
             11 => ":disabled".into(),
             12 => ":enabled".into(),
             13 => ":link".into(),
@@ -329,6 +344,14 @@ impl Page {
                     "class",
                     "headingoffset",
                     "headingreset",
+                    "type",
+                    "required",
+                    "readonly",
+                    "value",
+                    "max",
+                    "placeholder",
+                    "contenteditable",
+                    "selected",
                 ]);
                 let c = StyleChange::attribute(&self.doc, n, name);
                 if r.chance(30) {
@@ -339,6 +362,8 @@ impl Page {
                         "dir" => r.pick(&["rtl", "ltr", "auto", "x"]).into(),
                         "lang" => r.pick(&["de", "en"]).into(),
                         "style" => declarations(r),
+                        "type" => r.pick(&["number", "text", "checkbox", "email"]).into(),
+                        "value" | "contenteditable" => r.pick(&["", "3", "x"]).into(),
                         _ => r.below(3).to_string(),
                     };
                     self.doc.set_attr(n, name, &v).unwrap();

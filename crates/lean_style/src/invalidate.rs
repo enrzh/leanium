@@ -13,6 +13,7 @@ use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selecto
 
 use lean_sys::PageVec;
 
+use crate::forms::FormState;
 use crate::map::Bits;
 use crate::rules::{compound_keys, subject_keys, AtomCache, PageMap, Rule, RuleSet};
 use crate::scope::{ScopeRules, DEFINED, HAS_SLOTTED};
@@ -584,7 +585,39 @@ impl Builder<'_> {
                 self.attr("headingreset", &inherited);
             }
             // For the first, see `Loose`.
-            PseudoClass::HostContext(_) | PseudoClass::Never => {}
+            PseudoClass::HostContext(_) | PseudoClass::HostHas(_) | PseudoClass::Never => {}
+            PseudoClass::Form(s) => {
+                for name in s.attributes() {
+                    self.attr(name, path);
+                }
+                if s.asks_disabled() {
+                    self.attr("disabled", &inherited);
+                }
+                if matches!(s, FormState::Writable(_)) {
+                    self.attr("contenteditable", &inherited);
+                }
+                if s.asks_content() {
+                    // The text of a `textarea` and the options of a list.
+                    let d = self.deps(path);
+                    self.deps.empty.extend(d);
+                }
+                self.state(s.states(), path);
+                if matches!(s, FormState::Valid(_)) {
+                    // Of an option somewhere inside.
+                    let far = match path.up {
+                        0 => Path {
+                            up: ANCESTORS,
+                            own: 0,
+                            ..path.clone()
+                        },
+                        _ => Path::new(ANYWHERE),
+                    };
+                    let d = self.deps(&far);
+                    self.deps.has.extend(d);
+                    self.attr("selected", &far);
+                    self.state(s.states(), &far);
+                }
+            }
         }
     }
 

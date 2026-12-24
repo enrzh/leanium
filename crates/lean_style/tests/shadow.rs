@@ -587,6 +587,25 @@ fn hosts_nested_10000_deep() {
     );
 }
 
+#[test]
+fn has_next_to_host_looks_into_the_tree() {
+    check(
+        "<x-a id=a class=x><template><style>\
+           :host:has(.in) { color: rgb(1 0 0) } :host:has(.out) { color: rgb(2 0 0) }\
+           :host(.x):has(> .in > u) b { color: rgb(3 0 0) } :host:has(> u) b { color: rgb(4 0 0) }\
+           :host:not(:has(.none), :has(~ i)) s { color: rgb(5 0 0) } :host:not(:has(.in)) s { color: rgb(6 0 0) }\
+           :host:has(:is(.x .in)) s { color: rgb(7 0 0) } :host:HAS(.none, .in) i { color: rgb(8 0 0) }\
+           :host:has(.in) q { color: rgb(1 0 0) } :host q { color: rgb(2 0 0) }</style>\
+           <div class=in><u>x</u></div><b id=b>x</b><s id=s>x</s><i id=i>x</i><q id=q>x</q></template>\
+         <div class=out>x</div></x-a><i class=in>x</i>",
+        &[("a", 1), ("b", 3), ("s", 5), ("i", 8), ("q", 1)],
+    );
+    // Pages cannot write what stands for it.
+    assert!(!supports_selector(":host(:-host-has(a))"));
+    assert!(supports_selector(":host:has(> a, b)"));
+    assert!(!supports_selector(":host:has(:has(a))"));
+}
+
 // ----- random changes -----
 
 struct Rng(u64);
@@ -652,7 +671,14 @@ fn complex(r: &mut Rng, depth: usize) -> String {
 }
 
 fn selector(r: &mut Rng) -> String {
-    let host = |r: &mut Rng| match r.below(4) {
+    let host = |r: &mut Rng| match r.below(6) {
+        3 => format!(":host:has({})", complex(r, 2)),
+        4 => format!(
+            ":host({}):not(:has({}{}))",
+            compound(r, 2),
+            r.pick(&["", "> ", "~ "]),
+            complex(r, 2)
+        ),
         0 => ":host".to_string(),
         1 => format!(":host({})", compound(r, 0)),
         2 => format!(":host({}:hover)", compound(r, 1)),
