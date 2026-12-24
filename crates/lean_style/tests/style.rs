@@ -3946,3 +3946,161 @@ fn cycles_within_cycles() {
         assert_eq!(get("--y").as_deref(), Some("valid"));
     }
 }
+
+#[test]
+fn values_with_conditions() {
+    let html = |value: &str, x: &str| {
+        format!(
+            "<style>
+             @property --n {{ syntax: '<number>'; inherits: true; initial-value: 3 }}
+             @property --l {{ syntax: '<length>'; inherits: false; initial-value: 3px }}
+             #o {{ --i: outer; font-size: 20px }}
+             #x {{ --i: inner; {x}; --p: {value} }}</style><div id=o><p id=x>x"
+        )
+    };
+    for (x, value, want) in [
+        ("--x: 3", "if(style(--x: 3): yes)", Some("yes")),
+        (
+            "--x: 3",
+            "if( style( --x : 3 ) : yes ; else : no)",
+            Some("yes"),
+        ),
+        ("--x: 3", "if(style(--x: 4): yes; else: no;)", Some("no")),
+        ("--x: 3", "if(style(--x: 4): yes)", None),
+        ("--x: 3", "if(style(--x: 3): )", Some("")),
+        (
+            "--x: 3",
+            "if(style(--y): a; style(--x): b; else: c)",
+            Some("b"),
+        ),
+        ("--x: 3", "if(style(--x): {a; b} ; else: c)", Some("a; b")),
+        (
+            "--x: 3",
+            "a if(style(--x):b)if(style(--x):c)",
+            Some("a b/**/c"),
+        ),
+        ("--x: 3", "if(not style(--x: 3): a; else: b)", Some("b")),
+        (
+            "--x: 3",
+            "if(style(--x: 0) or (style(--x)): a; else: b)",
+            Some("a"),
+        ),
+        ("--x: 3", "if(style(--x: initial): a; else: b)", Some("b")),
+        ("--y: 1", "if(style(--x: initial): a; else: b)", Some("a")),
+        ("--x: 3", "if(style(--i: inherit): a; else: b)", Some("b")),
+        (
+            "--i: outer",
+            "if(style(--i: inherit): a; else: b)",
+            Some("a"),
+        ),
+        (
+            "--n: 3",
+            "if(style(--n: calc(1 + 2)): a; else: b)",
+            Some("a"),
+        ),
+        ("--l: 2em", "if(style(--l: 40px): a; else: b)", Some("a")),
+        ("--l: 2em", "if(style(--l >= 40px): a; else: b)", Some("a")),
+        ("--x: 2em", "if(style(--x < 41px): a; else: b)", Some("a")),
+        (
+            "--x: var(--y); --y: 3",
+            "if(style(--x: 3): a; else: b)",
+            Some("a"),
+        ),
+        (
+            "--x: 3; --y: 3",
+            "if(style(--x: var(--y)): a; else: b)",
+            Some("a"),
+        ),
+        ("--y: 3", "if(media(width >= 500px): a; else: b)", Some("a")),
+        ("--y: 3", "if(media(print): a; else: b)", Some("b")),
+        (
+            "--y: 3",
+            "if(media((width < 500px) or (height > 1px)): a; else: b)",
+            Some("a"),
+        ),
+        ("--y: 3", "if(supports(color: red): a; else: b)", Some("a")),
+        (
+            "--y: 3",
+            "if(supports(not (color: rot)): a; else: b)",
+            Some("a"),
+        ),
+        (
+            "--y: 3",
+            "if(unknown(a) or supports(color: rot): a; else: b)",
+            Some("b"),
+        ),
+        ("--y: 3", "if(not unknown(a): a; else: b)", Some("b")),
+        // Not looked at, so no cycle.
+        ("--x: 3", "if(style(--x: 3): a; else: var(--p))", Some("a")),
+        ("--x: 3", "if(style(--x: 4): a; else: var(--p))", None),
+        ("--x: 3", "if(style(--p): a; else: b)", None),
+        ("--x: var(--p)", "if(style(--x): a; else: b)", None),
+        // Not written as it should be.
+        ("--x: 3", "if()", None),
+        ("--x: 3", "if(style(--x))", None),
+        ("--x: 3", "if(style(--x) a; else: b)", None),
+        ("--x: 3", "if(style(--x): a; else: b!)", None),
+    ] {
+        let p = Page::new(&html(value, x));
+        assert_eq!(p.style("x").custom_property("--p"), want, "{x} | {value}");
+    }
+    // In other properties, and in what decides about units.
+    let p = sheet(
+        "#x { --a: 1; color: if(style(--a: 1): red; else: blue);
+         --s: if(style(1em > 1px): 30px; else: 10px); font-size: var(--s);
+         margin: if(style(--a: 2): 1px; else: 2px 3px) }",
+    );
+    let s = p.style("x");
+    assert_eq!(s.text.color, RED);
+    assert_eq!(s.layout.margin_left, px(3.0));
+    assert_eq!(s.text.font_size, 16.0, "a cycle");
+    assert!(supports_condition("color: if(else: red)"));
+    assert!(!supports_condition("color: if(red)"));
+    // Deep and long ones end.
+    let deep = format!("{}x{}", "if(else:".repeat(5000), ")".repeat(5000));
+    let s = inline(&format!(
+        "--a: {deep}; --b: {}",
+        "if(style(--c):x;else:y)".repeat(5000)
+    ));
+    assert_eq!(s.custom_property("--a"), None);
+    assert!(s.custom_property("--b").is_some());
+}
+
+#[test]
+fn deep_values_that_refer_to_deep_values() {
+    // One limit for the nesting in a text and one for the texts are not enough.
+    for (open, close) in [
+        ("(", ")"),
+        ("var(--none, ", ")"),
+        ("if(else: ", ")"),
+        ("if(style(--none: ", "): a; else: b)"),
+        ("if(style((", ")): a; else: b)"),
+        (
+            "if(style((((((((((((((((--none: ",
+            ")))))))))))))))): a; else: b)",
+        ),
+    ] {
+        let mut decls = String::from("--v0: x;");
+        for i in 1..99 {
+            let (open, close) = (open.repeat(45), close.repeat(45));
+            decls += &format!("--v{i}: {open}var(--v{}){close};", i - 1);
+        }
+        let s = inline(&decls);
+        assert_eq!(s.custom_property("--v0"), Some("x"));
+    }
+}
+
+#[test]
+fn keywords_that_are_left_after_replacing() {
+    let p = sheet(
+        "#x { --a: 1; --b: 2; --none: } #y { --a: var(--none) initial; --b: var(--none) inherit;
+         --c: var(--none) unset; --d: x var(--none) initial }",
+    );
+    let s = p.style("y");
+    let get = |n| s.custom_property(n);
+    assert_eq!(
+        (get("--a"), get("--b"), get("--c")),
+        (None, Some("2"), None)
+    );
+    assert!(get("--d").is_some());
+}

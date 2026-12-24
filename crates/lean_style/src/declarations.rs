@@ -12,7 +12,7 @@ use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::rules::{FastMap, PageSet};
 use crate::shorthands::{parse_property, Property};
-use crate::vars::{has_substitution, is_well_formed, CustomValue};
+use crate::vars::{has_substitution, is_own, is_well_formed, CustomValue};
 
 /// The CSS-wide keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl Block {
         let text = |d: &Decl| match d {
             Decl::Custom(c) => {
                 let value = match &c.1 {
-                    CustomValue::Text(t) => part(t, t.len()),
+                    CustomValue::Text(t) | CustomValue::Own(t) => part(t, t.len()),
                     _ => 0,
                 };
                 part(c, size_of::<Custom>() + part(&c.0, c.0.len()) + value)
@@ -169,7 +169,13 @@ impl Shared {
             }
         };
         let key = (Rc::as_ptr(&name).addr(), key);
-        let new = || Rc::new((name, value));
+        let new = || {
+            let value = match value {
+                CustomValue::Text(t) if is_own(&t) => CustomValue::Own(t),
+                v => v,
+            };
+            Rc::new((name, value))
+        };
         self.customs.entry(key).or_insert_with(new).clone()
     }
 }

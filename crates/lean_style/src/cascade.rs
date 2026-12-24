@@ -13,7 +13,7 @@ use crate::rules::{Origin, PageMap, PageSet};
 use crate::scope::OWN_CONTEXT;
 use crate::shorthands::{parse_property, Flow, Property, Shorthand};
 use crate::values::*;
-use crate::vars::{self, CustomProperties, Names, Ties, Typing};
+use crate::vars::{self, Asked, CustomProperties, CustomValue, Names, Ties, Typing, Values};
 use PropertyId as P;
 
 /// A block that applies to the element.
@@ -150,7 +150,14 @@ impl Styler {
         let mut cascade = Cascade::new(self, &matched, guess, extra.is_some());
         let turns = |id: P| cascade.winner(id).is_some();
         if turns(P::WritingMode) || cascade.has_flow && turns(P::Direction) {
-            let vars = cascade.variables(parent_style);
+            let vars = match cascade.has_types() {
+                false => cascade.variables(parent_style),
+                true => {
+                    let cx = Resolver::new(&cascade, parent_style, &None, is_root).values;
+                    let none = PageSet::default();
+                    cascade.typed(parent_style, &cx, is_root, &none).0
+                }
+            };
             let mut resolver = Resolver::new(&cascade, parent_style, &vars, is_root);
             let own = Flow {
                 direction: match resolver.settle(P::Direction) {
@@ -345,6 +352,8 @@ struct Cascade<'s> {
     flow: Flow,
     /// There is a logical property.
     has_flow: bool,
+    /// Some custom properties depend on more than the others.
+    own: bool,
     /// By property: which match won, and its declaration.
     /// The position in `won` and `touched` plus one; 0 is none.
     winners: [u16; PROPERTY_COUNT],
@@ -386,6 +395,7 @@ impl<'s> Cascade<'s> {
             matched: matched.to_vec(),
             flow,
             has_flow: false,
+            own: false,
             winners: [0; PROPERTY_COUNT],
             won: Vec::with_capacity(SOME),
             touched: Vec::with_capacity(SOME),
@@ -449,6 +459,7 @@ impl<'s> Cascade<'s> {
                 }
                 None => {
                     custom = true;
+                    self.own |= matches!(d, Decl::Custom(c) if matches!(c.1, CustomValue::Own(_)));
                 }
             }
         }
@@ -492,8 +503,11 @@ impl<'s> Cascade<'s> {
     }
 
     /// Whether one of the element's custom properties is registered with a
-    /// type.
+    /// type, or depends on the element in another way.
     fn has_types(&self) -> bool {
+        if self.own {
+            return true;
+        }
         let registry = &self.styler.registry;
         let mut all = self.custom.iter().flat_map(|d| d.iter());
         !self.custom.is_empty()
@@ -514,6 +528,7 @@ impl<'s> Cascade<'s> {
         let mut names = self.names.get();
         let mut typing = Typing {
             cx,
+            styler: self.styler,
             is_root,
             banned,
             ties: Ties::default(),
@@ -840,14 +855,12 @@ impl<'c, 's> Resolver<'c, 's> {
         let replaced;
         let mut text = &*late.text;
         if late.has_var {
-            let vars = self.vars.as_ref();
-            let mut names = self.cascade.names.get();
-            let mut value = |n: &str| {
-                names.add(n);
-                vars.and_then(|v| v.get(n)).cloned()
+            let mut values = Known {
+                resolver: self,
+                names: self.cascade.names.get(),
             };
-            let text_now = vars::substitute(text, &mut value);
-            self.cascade.names.set(names);
+            let text_now = vars::substitute(text, &mut values);
+            self.cascade.names.set(values.names);
             match text_now {
                 Some(s) => replaced = s,
                 None => return (LateResult::Invalid, false),
@@ -884,6 +897,28 @@ impl<'c, 's> Resolver<'c, 's> {
             Ok(()) => (LateResult::Values(values), cx.modern.get()),
             Err(_) => (LateResult::Invalid, false),
         }
+    }
+}
+
+/// The custom properties of an element, for the values of its others.
+struct Known<'r, 'c, 's> {
+    resolver: &'r Resolver<'c, 's>,
+    /// All names that were looked up.
+    names: Names,
+}
+
+impl Values for Known<'_, '_, '_> {
+    fn var(&mut self, name: &str) -> Option<Rc<str>> {
+        self.names.add(name);
+        self.resolver.vars.as_ref()?.get(name).cloned()
+    }
+
+    fn asked(&self) -> Option<Asked<'_>> {
+        Some(Asked {
+            cx: &self.resolver.values,
+            inherited: self.resolver.parent.custom.as_deref(),
+            styler: self.resolver.cascade.styler,
+        })
     }
 }
 

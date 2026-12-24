@@ -973,6 +973,8 @@ pub(crate) struct Styler {
     pub viewport: (f32, f32),
     pub pixel_ratio: f32,
     pub dark: bool,
+    print: bool,
+    reduced_motion: bool,
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
     /// As in [`StyleMap`].
@@ -1041,6 +1043,8 @@ impl Styler {
                 _ => 1.0,
             },
             dark: cx.color_scheme == ColorScheme::Dark,
+            print: cx.media == MediaType::Print,
+            reduced_motion: cx.reduced_motion,
             styles: Vec::new(),
             explicit: Bits::default(),
             explicit_ids: IdSet::default(),
@@ -1160,6 +1164,21 @@ impl Styler {
         if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
             add(scoped.keyframes(cx));
         }
+    }
+
+    /// Whether something is so in what media queries are about.
+    pub fn is_met(&self, question: impl FnOnce(&StyleContext) -> bool) -> bool {
+        let (width, height) = self.viewport;
+        let mut cx = StyleContext::new(width, height);
+        cx.device_pixel_ratio = self.pixel_ratio;
+        cx.reduced_motion = self.reduced_motion;
+        if self.dark {
+            cx.color_scheme = ColorScheme::Dark;
+        }
+        if self.print {
+            cx.media = MediaType::Print;
+        }
+        question(&cx)
     }
 
     /// Drops the blocks of attributes, so that rules can be added.

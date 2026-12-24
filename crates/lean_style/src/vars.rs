@@ -1,13 +1,15 @@
 //! Custom properties and `var()` substitution.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use cssparser::{ParseError, Parser, Token};
+use cssparser::{Delimiter, ParseError, Parser, Token};
 
-use crate::declarations::Custom;
+use crate::declarations::{Custom, Wide};
+use crate::engine::Styler;
 use crate::map::NONE;
 use crate::parse::{Cx, Res};
 use crate::rules::{FastMap, Mix, PageMap, PageSet};
@@ -511,6 +513,9 @@ impl Differences {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CustomValue {
     Text(Rc<str>),
+    /// A text that says something else on another element with the same
+    /// custom properties around it.
+    Own(Rc<str>),
     /// `initial`: the guaranteed-invalid value.
     Initial,
     Inherit,
@@ -518,9 +523,36 @@ pub(crate) enum CustomValue {
     Unset,
 }
 
+/// What the conditions of an `if()` are about.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    pub cx: &'a Cx<'a>,
+    /// What the parent has.
+    pub inherited: Option<&'a CustomProperties>,
+    pub styler: &'a Styler,
+}
+
+/// Where the functions that are replaced get their values from.
+pub(crate) trait Values {
+    /// The value of a custom property.
+    fn var(&mut self, name: &str) -> Option<Rc<str>>;
+
+    /// Without it `if()` has no value.
+    fn asked(&self) -> Option<Asked<'_>> {
+        None
+    }
+}
+
+impl<F: FnMut(&str) -> Option<Rc<str>>> Values for F {
+    fn var(&mut self, name: &str) -> Option<Rc<str>> {
+        self(name)
+    }
+}
+
 /// How values of registered properties with a type are computed.
 pub(crate) struct Typing<'a> {
     pub cx: &'a Cx<'a>,
+    pub styler: &'a Styler,
     /// This is for the root, whose font size `rem` is about.
     pub is_root: bool,
     /// Those that are part of a cycle with a property of CSS.
@@ -554,7 +586,7 @@ impl Ties {
             return PageSet::default();
         }
         let mut first = Vec::new();
-        let _ = substitute(text, &mut |n| {
+        let _ = substitute(text, &mut |n: &str| {
             first.push(Rc::from(n));
             lookup(n)
         });
@@ -640,7 +672,7 @@ enum Known {
 }
 
 struct Visit<'a> {
-    name: &'a str,
+    name: &'a Rc<str>,
     number: usize,
     /// The lowest number of those that it leads back to, or its own.
     low: usize,
@@ -692,6 +724,9 @@ impl<'a> Resolver<'a, '_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Rc<str>> {
         self.names.add(name);
         let declared = self.declared;
+        if let (Some(from), Some(t)) = (self.stack.last(), &mut self.typing) {
+            t.ties.links.push((from.name.clone(), name.into()));
+        }
         let Some((&name, value)) = declared.get_key_value(name) else {
             let base = CustomProperties::inherited(self.inherited);
             return base.and_then(|c| c.get(name)).cloned();
@@ -705,14 +740,18 @@ impl<'a> Resolver<'a, '_, '_> {
                 return self.inherited.and_then(|c| c.get(name)).cloned()
             }
             CustomValue::Initial => return initial(self),
-            CustomValue::Text(t) => t,
+            CustomValue::Text(t) | CustomValue::Own(t) => t,
         };
         // Every member of a cycle is invalid, fallbacks or not. One reached
         // on a second way belongs to it as well.
         let back = match self.done.get(name) {
             Some(Known::Value(v)) => return v.clone(),
             Some(Known::Open(number)) => Some(*number),
-            None => self.stack.iter().find(|v| v.name == name).map(|v| v.number),
+            None => self
+                .stack
+                .iter()
+                .find(|v| **v.name == *name)
+                .map(|v| v.number),
         };
         if let Some(number) = back {
             if let Some(from) = self.stack.last_mut() {
@@ -726,27 +765,24 @@ impl<'a> Resolver<'a, '_, '_> {
         }
         self.seen += 1;
         self.stack.push(Visit {
-            name,
+            name: &value.0,
             number: self.seen,
             low: self.seen,
             looped: false,
         });
-        let has_links = self.typing.is_some() && has_substitution(text);
-        let mut links = Vec::new();
-        let result: Option<Rc<str>> = if has_substitution(text) {
-            let mut one = |n: &str| {
-                if has_links {
-                    links.push((value.0.clone(), n.into()));
-                }
-                self.lookup(n)
-            };
-            substitute(text, &mut one).map(|s| s.trim().into())
-        } else {
-            Some(text.clone())
+        // Where a keyword is what is left after replacing, it counts.
+        let mut wide = None;
+        let result: Option<Rc<str>> = match has_substitution(text) {
+            true => {
+                let new = match value.1 {
+                    CustomValue::Own(_) => self.replace_own(&value.0, text),
+                    _ => substitute(text, self),
+                };
+                wide = new.as_ref().and_then(|s| Wide::from_keyword(s.trim()));
+                new.map(|s| s.trim().into())
+            }
+            false => Some(text.clone()),
         };
-        if let Some(t) = &mut self.typing {
-            t.ties.links.append(&mut links);
-        }
         let visit = self.stack.pop()?;
         if visit.low < visit.number {
             if let Some(from) = self.stack.last_mut() {
@@ -756,15 +792,52 @@ impl<'a> Resolver<'a, '_, '_> {
             self.done.insert(name, Known::Open(visit.number));
             return None;
         }
-        let rest = self.open.partition_point(|o| o.0 < visit.number);
-        let cyclic = visit.looped || rest < self.open.len();
-        for (_, n) in self.open.split_off(rest) {
+        let mut cyclic = visit.looped;
+        while let Some((_, n)) = self.open.pop_if(|o| o.0 > visit.number) {
+            cyclic = true;
             let v = self.finish(n, None);
             self.done.insert(n, Known::Value(v));
         }
-        let result = self.finish(name, result.filter(|_| !cyclic));
+        let result = match wide {
+            Some(w) if !cyclic => self.keyword(name, w),
+            _ => self.finish(name, result.filter(|_| !cyclic)),
+        };
         self.done.insert(name, Known::Value(result.clone()));
         result
+    }
+
+    /// Replaces what depends on the element itself, and notes on what.
+    fn replace_own(&mut self, name: &Rc<str>, text: &str) -> Option<String> {
+        let cx = self.typing.as_ref()?.cx;
+        let flags = [&cx.size_relative, &cx.uses_rem, &cx.uses_line];
+        let before = flags.map(|f| f.replace(false));
+        let result = substitute(text, self);
+        if let Some(t) = &mut self.typing {
+            if cx.size_relative.get() || t.is_root && cx.uses_rem.get() {
+                t.ties.font.push(name.clone());
+            }
+            if cx.uses_line.get() {
+                t.ties.line.push(name.clone());
+            }
+        }
+        for (f, was) in flags.into_iter().zip(before) {
+            f.set(f.get() || was);
+        }
+        result
+    }
+
+    /// What a keyword gives a property.
+    fn keyword(&self, name: &str, wide: Wide) -> Option<Rc<str>> {
+        let rule = self.registry.get(name);
+        let from_parent = match wide {
+            Wide::Initial => false,
+            Wide::Inherit => true,
+            _ => rule.is_none_or(|r| r.inherits),
+        };
+        match from_parent {
+            true => self.inherited.and_then(|c| c.get(name)).cloned(),
+            false => rule.and_then(|r| r.initial.clone()),
+        }
     }
 
     /// The value of a property that a text was made for.
@@ -787,12 +860,68 @@ impl<'a> Resolver<'a, '_, '_> {
     }
 }
 
-/// Whether the text may contain `var()` or `env()`. False positives (inside a
-/// string) only cost a second parse.
-pub(crate) fn has_substitution(text: &str) -> bool {
-    text.as_bytes().windows(4).any(|w| {
-        w[3] == b'(' && (w[..3].eq_ignore_ascii_case(b"var") || w[..3].eq_ignore_ascii_case(b"env"))
+impl Values for Resolver<'_, '_, '_> {
+    fn var(&mut self, name: &str) -> Option<Rc<str>> {
+        self.lookup(name)
+    }
+
+    fn asked(&self) -> Option<Asked<'_>> {
+        let t = self.typing.as_ref()?;
+        Some(Asked {
+            cx: t.cx,
+            inherited: self.inherited.map(|c| &**c),
+            styler: t.styler,
+        })
+    }
+}
+
+/// The functions that are replaced by something else before a value is parsed.
+#[derive(Clone, Copy, PartialEq)]
+enum Function {
+    Var,
+    Env,
+    If,
+}
+
+impl Function {
+    fn from_name(name: &str) -> Option<Function> {
+        Some(match () {
+            _ if name.eq_ignore_ascii_case("var") => Function::Var,
+            _ if name.eq_ignore_ascii_case("env") => Function::Env,
+            _ if name.eq_ignore_ascii_case("if") => Function::If,
+            _ => return None,
+        })
+    }
+}
+
+/// The functions in front of the opening parentheses of a text. This runs for
+/// every value, so it only looks at a few bytes.
+fn functions(text: &str) -> impl Iterator<Item = Function> + '_ {
+    let bytes = text.as_bytes();
+    let ends = (2..bytes.len()).filter(|i| bytes[*i] == b'(');
+    ends.filter_map(|end| {
+        let is = |name: &[u8]| {
+            let start = end.checked_sub(name.len());
+            start.is_some_and(|s| bytes[s..end].eq_ignore_ascii_case(name))
+        };
+        match bytes[end - 1] {
+            b'r' | b'R' if is(b"var") => Some(Function::Var),
+            b'v' | b'V' if is(b"env") => Some(Function::Env),
+            b'f' | b'F' if is(b"if") => Some(Function::If),
+            _ => None,
+        }
     })
+}
+
+/// Whether the text may contain `var()` or another one that is replaced. False
+/// positives (inside a string, or longer names) only cost a second parse.
+pub(crate) fn has_substitution(text: &str) -> bool {
+    functions(text).next().is_some()
+}
+
+/// Whether what is replaced may depend on more than custom properties.
+pub(crate) fn is_own(text: &str) -> bool {
+    functions(text).any(|f| f == Function::If)
 }
 
 /// Whether nothing is in the text that no value may contain, at any depth, and
@@ -807,42 +936,85 @@ fn check(input: &mut Parser, depth: usize) -> Res<()> {
         return bad();
     }
     loop {
-        let (is_var, is_env) = match input.next_including_whitespace_and_comments() {
+        let function = match input.next_including_whitespace_and_comments() {
             Err(_) => return Ok(()),
-            Ok(Token::Function(name)) => (
-                name.eq_ignore_ascii_case("var"),
-                name.eq_ignore_ascii_case("env"),
-            ),
+            Ok(Token::Function(name)) => Function::from_name(name),
             Ok(Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock) => {
-                (false, false)
+                None
             }
             Ok(t) if t.is_parse_error() => return bad(),
             Ok(_) => continue,
         };
         input.parse_nested_block(|i| -> Res<()> {
-            if is_var {
-                // What the name is shows when the value is computed.
-                argument(i)?;
-            }
-            if is_env {
-                i.expect_ident()?;
-                while i.try_parse(|i| i.expect_integer()).is_ok() {}
-            }
-            if is_var || is_env {
-                if i.is_exhausted() {
-                    return Ok(());
+            match function {
+                None => {}
+                Some(Function::If) => {
+                    let start = i.state();
+                    branches(i)?;
+                    i.reset(&start);
                 }
-                i.expect_comma()?;
-                let start = i.state();
-                while let Ok(t) = i.next() {
-                    if matches!(t, Token::Semicolon | Token::Delim('!')) {
+                Some(f) => {
+                    if f == Function::Env {
+                        i.expect_ident()?;
+                        while i.try_parse(|i| i.expect_integer()).is_ok() {}
+                    } else {
+                        // What the name is shows when the value is computed.
+                        argument(i)?;
+                    }
+                    if i.is_exhausted() {
+                        return Ok(());
+                    }
+                    i.expect_comma()?;
+                    let start = i.state();
+                    let (mut parts, mut braces) = (0, false);
+                    while let Ok(t) = i.next() {
+                        match t {
+                            Token::Semicolon | Token::Delim('!') => return bad(),
+                            Token::CurlyBracketBlock => braces = true,
+                            _ => {}
+                        }
+                        parts += 1;
+                    }
+                    if braces && parts > 1 {
                         return bad();
                     }
+                    i.reset(&start);
                 }
-                i.reset(&start);
             }
             check(i, depth + 1)
         })?;
+    }
+}
+
+/// Checks what is in an `if()`: conditions with a colon and a value, with
+/// semicolons between them.
+fn branches(input: &mut Parser) -> Res<()> {
+    let bad = || Err(ParseError::custom(()));
+    let mut count = 0;
+    while !input.is_exhausted() {
+        let (mut parts, mut colon) = (0, false);
+        loop {
+            match input.next() {
+                Err(_) | Ok(Token::Semicolon) => break,
+                Ok(Token::Colon) if !colon => {
+                    if parts == 0 {
+                        return bad();
+                    }
+                    colon = true;
+                }
+                Ok(Token::Delim('!')) => return bad(),
+                Ok(t) if t.is_parse_error() => return bad(),
+                Ok(_) => parts += 1,
+            }
+        }
+        if !colon {
+            return bad();
+        }
+        count += 1;
+    }
+    match count {
+        0 => bad(),
+        _ => Ok(()),
     }
 }
 
@@ -850,6 +1022,16 @@ fn check(input: &mut Parser, depth: usize) -> Res<()> {
 /// replaced: anything up to a comma, or one block in braces.
 fn argument(input: &mut Parser) -> Res<()> {
     let bad = || Err(ParseError::custom(()));
+    let start = input.state();
+    // Nearly always it is one word.
+    if input.expect_ident().is_ok() {
+        let end = input.state();
+        if matches!(input.next(), Err(_) | Ok(Token::Comma)) {
+            input.reset(&end);
+            return Ok(());
+        }
+    }
+    input.reset(&start);
     let (mut parts, mut braces) = (0, false);
     loop {
         let before = input.state();
@@ -879,14 +1061,11 @@ fn argument(input: &mut Parser) -> Res<()> {
     Ok(())
 }
 
-/// Replaces `var()` and `env()`. `None` if a reference has no value.
-pub(crate) fn substitute(
-    text: &str,
-    lookup: &mut dyn FnMut(&str) -> Option<Rc<str>>,
-) -> Option<String> {
+/// Replaces `var()`, `env()` and `if()`. `None` if one of them has no value.
+pub(crate) fn substitute(text: &str, values: &mut dyn Values) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut input = Parser::new(text);
-    expand(&mut input, lookup, &mut out).ok()?;
+    expand(&mut input, values, &mut out).ok()?;
     (out.len() <= MAX_TEXT).then_some(out)
 }
 
@@ -907,36 +1086,52 @@ fn push(out: &mut String, s: &str) -> Res<()> {
     Ok(())
 }
 
+thread_local! {
+    /// How deep the substitution is, over all texts that refer to each other.
+    static LEVEL: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One more level of a substitution, until this goes away.
+pub(crate) struct Level;
+
+impl Level {
+    /// `None` if there are too many, for the stack.
+    pub fn enter() -> Option<Level> {
+        let level = LEVEL.get();
+        (level < 2 * MAX_DEPTH).then(|| {
+            LEVEL.set(level + 1);
+            Level
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        LEVEL.set(LEVEL.get() - 1);
+    }
+}
+
 /// Copies everything up to the end of the current block.
-fn expand(
-    input: &mut Parser,
-    lookup: &mut dyn FnMut(&str) -> Option<Rc<str>>,
-    out: &mut String,
-) -> Res<()> {
+fn expand(input: &mut Parser, values: &mut dyn Values, out: &mut String) -> Res<()> {
+    let Some(_level) = Level::enter() else {
+        return Err(ParseError::custom(()));
+    };
     let mut copied = input.position();
     loop {
         let before = input.position();
         let function = match input.next_including_whitespace_and_comments() {
             Err(_) => break,
-            Ok(Token::Function(name)) => {
-                if name.eq_ignore_ascii_case("var") {
-                    Some(true)
-                } else if name.eq_ignore_ascii_case("env") {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
+            Ok(Token::Function(name)) => Function::from_name(name),
             Ok(Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock) => {
                 None
             }
             Ok(_) => continue,
         };
-        let Some(is_var) = function else {
+        let Some(function) = function else {
             // Copy the opening token, then look inside.
             let opening = input.slice(copied..input.position());
             push(out, opening)?;
-            input.parse_nested_block(|i| expand(i, lookup, out))?;
+            input.parse_nested_block(|i| expand(i, values, out))?;
             copied = input.position();
             // The nested call stops before the closing bracket.
             let close = match opening.chars().next_back() {
@@ -948,36 +1143,93 @@ fn expand(
             continue;
         };
         push(out, input.slice(copied..before))?;
-        let value = input.parse_nested_block(|i| -> Res<String> {
-            let name = i.expect_ident_cloned()?;
-            let found = if is_var {
-                if !name.starts_with("--") {
-                    return Err(ParseError::custom(()));
-                }
-                lookup(&name)
-            } else {
-                while i.try_parse(|i| i.expect_integer()).is_ok() {}
-                name.starts_with("safe-area-inset-").then(|| "0px".into())
-            };
-            let fallback = !i.is_exhausted();
-            if fallback {
-                i.expect_comma()?;
-            }
-            match found {
-                Some(v) => {
-                    while i.next().is_ok() {}
-                    Ok(v.to_string())
-                }
-                None if fallback => {
-                    let mut s = String::new();
-                    expand(i, lookup, &mut s)?;
-                    Ok(s.trim().to_owned())
-                }
-                None => Err(ParseError::custom(())),
-            }
+        let value = input.parse_nested_block(|i| match function {
+            Function::If => branch(i, values),
+            _ => reference(i, values, function),
         })?;
         push(out, &value)?;
         copied = input.position();
     }
     push(out, input.slice_from(copied))
+}
+
+/// What a `var()` or `env()` stands for.
+fn reference(i: &mut Parser, values: &mut dyn Values, function: Function) -> Res<String> {
+    let name = i.expect_ident_cloned()?;
+    let found = if function == Function::Var {
+        if !name.starts_with("--") {
+            return Err(ParseError::custom(()));
+        }
+        values.var(&name)
+    } else {
+        while i.try_parse(|i| i.expect_integer()).is_ok() {}
+        name.starts_with("safe-area-inset-").then(|| "0px".into())
+    };
+    let fallback = !i.is_exhausted();
+    if fallback {
+        i.expect_comma()?;
+    }
+    match found {
+        Some(v) => {
+            while i.next().is_ok() {}
+            Ok(v.to_string())
+        }
+        None if fallback => argument_value(i, values),
+        None => Err(ParseError::custom(())),
+    }
+}
+
+/// The rest of the input with everything replaced, or what is in the one block
+/// in braces that it is.
+fn argument_value(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
+    let start = input.state();
+    let braces = match input.next() {
+        Ok(Token::CurlyBracketBlock) => {
+            input.parse_nested_block(|i| -> Res<()> {
+                while i.next().is_ok() {}
+                Ok(())
+            })?;
+            input.is_exhausted()
+        }
+        _ => false,
+    };
+    input.reset(&start);
+    let mut s = String::new();
+    if braces {
+        input.next()?;
+        input.parse_nested_block(|i| expand(i, values, &mut s))?;
+    } else {
+        expand(input, values, &mut s)?;
+    }
+    Ok(s.trim().to_owned())
+}
+
+/// The value of the first condition in an `if()` that holds. The others are
+/// not looked at, so they are no part of a cycle.
+fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
+    while !input.is_exhausted() {
+        let start = input.position();
+        let condition = loop {
+            // The position after a function is inside of it, so not before.
+            if matches!(input.next()?, Token::Colon) {
+                let text = input.slice_from(start);
+                break text.strip_suffix(':').unwrap_or(text).trim();
+            }
+        };
+        let holds = crate::media::holds_for(condition, values);
+        let value = input.parse_until_before(Delimiter::Semicolon, |i| -> Res<_> {
+            if holds {
+                return argument_value(i, values).map(Some);
+            }
+            while i.next().is_ok() {}
+            Ok(None)
+        })?;
+        if let Some(value) = value {
+            while input.next().is_ok() {}
+            return Ok(value);
+        }
+        // The semicolon, if there is one.
+        let _ = input.next();
+    }
+    Err(ParseError::custom(()))
 }
