@@ -491,3 +491,55 @@ fn a_backdrop_in_a_group_does_not_depend_on_the_tile() {
         assert!(line.iter().zip(&whole[at..]).all(|(a, b)| a.abs_diff(*b) <= 3), "line {y}");
     }
 }
+
+/// Large blurs over each other reach farther than one of them alone, whether
+/// they are in several boxes or in one, in a group or not.
+#[test]
+fn chains_of_large_blurs_have_no_limit_of_one() {
+    let p = pictures();
+    let page = Rect::new(0.0, 0.0, 2.0, 1200.0);
+    let glass = |n| Op::Backdrop(page, 0.0, vec![Filter::Blur(240.0); n]);
+    let below = [Op::Fill(page, Color::WHITE), Op::Fill(Rect::new(0.0, 0.0, 2.0, 400.0), Color::BLACK)];
+    let boxes = |g: Vec<Op>| below.iter().cloned().chain(g).collect::<Vec<Op>>();
+    let group = vec![Op::Clip(page, vec![Op::Opacity(0.9, boxes(vec![glass(1); 4]))])];
+    for (i, all) in [group, boxes(vec![glass(4)])].into_iter().enumerate() {
+        let l = list(&all, &p);
+        let at = |y, height| region(&l, &p, 1.0, DeviceRect { x: 0, y, width: 2, height });
+        let (whole, part) = (at(0, 1200), at(1150, 50));
+        let off = part.iter().zip(&whole[1150 * 8..]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off <= 3, "{off} in {i}");
+    }
+}
+
+type How = Box<dyn Fn() -> Vec<Op>>;
+
+/// Blurs of groups and of what is below a box follow uneven scales and skews.
+#[test]
+fn filters_are_as_soft_as_their_transform_makes_them() {
+    let p = pictures();
+    let square = || Op::Fill(Rect::new(-200.0, -200.0, 200.0, 400.0), Color::BLACK);
+    // How many pixels of a row, or of a column, are neither black nor white.
+    let soft = |m: Affine, down: bool, how: &dyn Fn() -> Vec<Op>| {
+        let l = list(&[Op::Transform(Affine::translate(40.0, 40.0).concat(&m), how())], &p);
+        let px = region(&l, &p, 1.0, ALL);
+        let at = |i: usize| if down { i * 80 + 40 } else { 40 * 80 + i };
+        (0..80).filter(|i| (5..250).contains(&px[at(*i) * 4])).count() as f32
+    };
+    let blur = |s| vec![Filter::Blur(s)];
+    let group = |s: f32| -> How { Box::new(move || vec![Op::Filter(blur(s), vec![square()])]) };
+    let glass = |s: f32| -> How { Box::new(move || vec![square(), Op::Backdrop(Rect::new(-300.0, -300.0, 600.0, 600.0), 0.0, blur(s))]) };
+    let shadow = |s: f32| -> How {
+        let f = Filter::DropShadow { offset: Point::new(100.0, 0.0), sigma: s, color: Color::BLACK };
+        Box::new(move || vec![Op::Filter(vec![f], vec![Op::Fill(Rect::new(-300.0, -200.0, 200.0, 400.0), Color::BLACK)])])
+    };
+    let turn = Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 };
+    for (i, how) in [&group as &dyn Fn(f32) -> How, &glass, &shadow].iter().enumerate() {
+        let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() <= 2.0, "{what} of {i}: {a} {b}");
+        // Across the edge the scale is 1, along it 0.25 or 4.
+        let even = soft(Affine::IDENTITY, false, &how(4.0));
+        near(soft(Affine::scale(1.0, 0.25), false, &how(4.0)), even, "flat");
+        near(soft(Affine::scale(1.0, 4.0), false, &how(4.0)), even, "tall");
+        near(soft(Affine::scale(4.0, 1.0), false, &how(1.0)), even, "wide");
+        near(soft(turn.concat(&Affine::scale(4.0, 1.0)), true, &how(1.0)), even, "turned");
+    }
+}

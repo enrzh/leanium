@@ -50,17 +50,19 @@ struct Config {
     /// Refuse (RST_STREAM REFUSED_STREAM) this many requests, server wide, before serving.
     refuse_first: AtomicUsize,
     /// Answers each request that is complete with these bytes, made from its stream id, and closes
-    /// unless they are HEADERS. Pings are answered after 400 ms.
+    /// unless they are HEADERS.
     raw: Option<fn(u32) -> Vec<u8>>,
+    /// How many ms later `raw` answers a ping. Without, it also takes requests without their body.
+    pong: Option<u64>,
     handler: Handler,
 }
 
 impl Config {
     fn h2(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Config {
-        Config { alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), raw: None, handler: Arc::new(handler) }
+        Config { alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), raw: None, pong: Some(400), handler: Arc::new(handler) }
     }
     fn h1_only(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Config {
-        Config { alpn: vec![b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), raw: None, handler: Arc::new(handler) }
+        Config { alpn: vec![b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), raw: None, pong: Some(400), handler: Arc::new(handler) }
     }
 }
 
@@ -131,7 +133,7 @@ fn start(cfg: Config) -> Server {
                         let Ok(tls) = acceptor.accept(sock).await else { return };
                         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                         if let (true, Some(raw)) = (is_h2, cfg.raw) {
-                            serve_raw(tls, raw, r).await;
+                            serve_raw(tls, raw, cfg.pong, r).await;
                         } else if is_h2 {
                             serve_h2(tls, cfg, r, i, p).await;
                         } else {
@@ -271,7 +273,7 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 /// HTTP/2 by hand, for what the `h2` server does not do.
-async fn serve_raw(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, answer: fn(u32) -> Vec<u8>, requests: Arc<AtomicUsize>) {
+async fn serve_raw(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, answer: fn(u32) -> Vec<u8>, pong: Option<u64>, requests: Arc<AtomicUsize>) {
     let (mut from, to) = tokio::io::split(tls);
     let to = Arc::new(tokio::sync::Mutex::new(to));
     let send = |bytes: Vec<u8>, wait: u64| {
@@ -291,9 +293,13 @@ async fn serve_raw(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, 
         }
         match (head[3], head[4]) {
             (4, 0) => drop(send(frame(4, 1, 0, &[]), 0).await),
-            (6, 0) => drop(send(frame(6, 1, 0, &payload), 400)),
-            // HEADERS or DATA with END_STREAM.
-            (0 | 1, flags) if flags & 1 != 0 => {
+            (6, 0) => {
+                if let Some(ms) = pong {
+                    drop(send(frame(6, 1, 0, &payload), ms));
+                }
+            }
+            // HEADERS or DATA with END_STREAM, or just HEADERS if nobody cares for the body.
+            (0 | 1, flags) if flags & 1 != 0 || (head[3] == 1 && pong.is_none()) => {
                 requests.fetch_add(1, Ordering::SeqCst);
                 let bytes = answer(u32::from_be_bytes([head[5], head[6], head[7], head[8]]));
                 let goes_on = bytes.get(3) == Some(&1);
@@ -827,6 +833,53 @@ fn a_late_answer_to_a_ping_does_not_cost_the_connection() {
         std::thread::sleep(Duration::from_millis(270));
     }
     assert_eq!((s.accepted.load(Ordering::SeqCst), c.stats().h2_retries), (1, 0));
+}
+
+#[test]
+fn a_server_that_never_answers_pings_keeps_its_connection() {
+    let s = start(Config { raw: Some(|id| frame(1, 5, id, &[0x88])), pong: None, ..Config::h2(|_| Reply::ok(b"")) });
+    let c = s.client_with(ClientConfig { h2_idle_timeout: Duration::from_millis(400), h2_site_idle_timeout: Duration::from_secs(60), connect_timeout: Some(Duration::from_millis(250)), ..ClientConfig::default() });
+    let mut r = Request::get(s.url("/"));
+    r.priority = lean_net::Priority::Document;
+    for i in 0..6 {
+        if i == 4 {
+            (r.method, r.body) = ("POST".into(), b"a=1".to_vec());
+        }
+        assert_eq!(c.fetch(&r).unwrap().status, 200, "{i}");
+        std::thread::sleep(Duration::from_millis(270));
+    }
+    // The wait of a check is over by now, and nothing ended the connection.
+    assert_eq!((s.accepted.load(Ordering::SeqCst), c.stats().h2_retries), (1, 0));
+}
+
+/// The stream or the connection ends while the next piece of a body is awaited. That piece is the
+/// last one that is read.
+#[test]
+fn a_failure_ends_an_upload_that_waits_for_its_body() {
+    struct Slow(Arc<AtomicUsize>);
+    impl std::io::Read for Slow {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            b.fill(1);
+            Ok(b.len())
+        }
+    }
+    // A reset, a GOAWAY that leaves the request out, just the end, and an answer that is followed
+    // by the reset.
+    let cases: [fn(u32) -> Vec<u8>; 4] = [
+        |id| frame(3, 0, id, &2u32.to_be_bytes()),
+        |_| frame(7, 0, 0, &[0; 8]),
+        |_| Vec::new(),
+        |id| [frame(1, 4, id, &[0x88]), frame(3, 0, id, &2u32.to_be_bytes())].concat(),
+    ];
+    for (i, raw) in cases.into_iter().enumerate() {
+        let s = start(Config { raw: Some(raw), pong: None, ..Config::h2(|_| Reply::ok(b"")) });
+        let reads = Arc::new(AtomicUsize::new(0));
+        let e = s.client().fetch(&upload(s.url("/"), lean_net::UploadBody::from_reader(None, Slow(reads.clone()))));
+        assert!(e.is_err() && reads.load(Ordering::SeqCst) <= 2, "case {i}: {:?} after {reads:?}", e.map(|r| r.status));
+    }
 }
 
 #[test]
