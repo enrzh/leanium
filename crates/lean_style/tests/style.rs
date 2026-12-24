@@ -4844,3 +4844,19 @@ fn calc_has_a_limit_of_levels() {
     let p = Page::new(&format!("<div id=a style='width: {long}'>x"));
     assert_ne!(read(&p, "width"), "auto");
 }
+
+#[test]
+fn each_side_of_a_border_has_its_own_colour() {
+    let page = Page::new(
+        "<p id=a style='border-color: lime color(srgb 0 1 0)'><p id=b style='border-color: color(srgb 0 1 0) lime #0f0'>
+         <p id=c style='border-color: color(srgb 0 1 0)'>",
+    );
+    let of = |id| {
+        ["top", "right", "bottom", "left"]
+            .map(|side| property_value(&page.style(id), &format!("border-{side}-color")).unwrap())
+    };
+    let [old, new] = ["rgb(0, 255, 0)", "color(srgb 0 1 0)"];
+    assert_eq!(of("a"), [old, new, old, new]);
+    assert_eq!(of("b"), [new, old, old, old]);
+    assert_eq!(of("c"), [new; 4]);
+}

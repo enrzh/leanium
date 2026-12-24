@@ -880,10 +880,11 @@ impl<'c, 's> Resolver<'c, 's> {
             Some(Settled::Value(v)) => {
                 crate::color::forget(style, id);
                 style.set(&v);
-                if let Some(all) = &self.modern {
-                    crate::color::keep(style, &v, all);
-                }
-                if let Some(bit) = modern_bit(id).filter(|_| self.modern.is_some()) {
+                let modern = match &self.modern {
+                    Some(all) => crate::color::keep(style, &v, all),
+                    None => false,
+                };
+                if let Some(bit) = modern_bit(id).filter(|_| modern) {
                     style.set(&Value::ModernColors(style.rare.modern_colors | bit));
                 }
             }

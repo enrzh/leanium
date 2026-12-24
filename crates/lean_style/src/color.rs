@@ -529,7 +529,18 @@ pub(crate) fn from_oklab(c: [f32; 3], alpha: f32) -> Rgba {
 }
 
 impl Exact {
-    fn of(c: Rgba) -> Exact {
+    fn kept(&self, id: PropertyId, rgba: Rgba) -> ExactColor {
+        ExactColor {
+            id,
+            space: self.space,
+            none: self.none,
+            c: self.c.map(|v| v as f32),
+            alpha: self.alpha as f32,
+            rgba,
+        }
+    }
+
+    pub fn of(c: Rgba) -> Exact {
         Exact {
             space: Space::Rgb,
             c: [c.r, c.g, c.b].map(|v| f64::from(v) / 255.0),
@@ -540,7 +551,7 @@ impl Exact {
     }
 
     /// Whether it is one of the colours that only have 8 bits.
-    fn is_legacy(&self) -> bool {
+    pub fn is_legacy(&self) -> bool {
         self.legacy && self.none == 0
     }
 
@@ -1450,22 +1461,100 @@ fn is_current(v: &Value) -> bool {
     )
 }
 
+/// Which side of a border a value is the colour of.
+fn side(id: PropertyId) -> Option<usize> {
+    use PropertyId::*;
+    [
+        BorderTopColor,
+        BorderRightColor,
+        BorderBottomColor,
+        BorderLeftColor,
+    ]
+    .iter()
+    .position(|i| *i == id)
+}
+
 /// Keeps the one of `all`, the colours of a declaration, that the value has.
-pub(crate) fn keep(style: &mut ComputedStyle, v: &Value, all: &[Exact]) {
-    let Some(rgba) = color_of(v) else { return };
-    let Some(exact) = all.iter().find(|e| e.rgba() == rgba) else {
-        return;
-    };
+/// Of `border-color` there are four, one for each side. Gives whether the
+/// value was written in the way of CSS Color 4, as far as is known.
+pub(crate) fn keep(style: &mut ComputedStyle, v: &Value, all: &[Exact]) -> bool {
     let id = v.id();
-    let own = ExactColor {
-        id,
-        space: exact.space,
-        none: exact.none,
-        c: exact.c.map(|v| v as f32),
-        alpha: exact.alpha as f32,
-        rgba,
+    let own = side(id).filter(|_| all.len() == SIDES);
+    if own.is_some_and(|i| all[i].is_legacy()) {
+        return false;
+    }
+    let Some(rgba) = color_of(v) else { return true };
+    let is = |e: &&Exact| e.rgba() == rgba;
+    let exact = match own {
+        Some(i) => Some(&all[i]).filter(is),
+        None => all.iter().find(is),
     };
-    replace(style, id, Some(own));
+    if let Some(exact) = exact {
+        replace(style, id, Some(exact.kept(id, rgba)));
+    }
+    true
+}
+
+/// After a value was set by an animation: what scripts read instead.
+pub(crate) fn put(style: &mut ComputedStyle, v: &Value, exact: Option<Exact>) {
+    let own = exact.and_then(|e| Some(e.kept(v.id(), color_of(v)?)));
+    if own.is_some() || kept(style, v.id()).iter().any(|e| e.id == v.id()) {
+        replace(style, v.id(), own);
+    }
+}
+
+/// How many colours `border-color` has in the end.
+pub(crate) const SIDES: usize = 4;
+
+/// Whether a value is nothing but a colour.
+pub(crate) fn is_color(v: &Value) -> bool {
+    color_of(v).is_some() || is_current(v)
+}
+
+/// The colour with 8 bits that a value is.
+pub(crate) fn plain_of(v: &Value, current: Rgba) -> Option<Exact> {
+    match color_of(v) {
+        Some(c) => Some(Exact::of(c)),
+        None => is_current(v).then(|| Exact::of(current)),
+    }
+}
+
+/// The value with another colour in it.
+pub(crate) fn with_color(mut v: Value, new: Rgba) -> Value {
+    match &mut v {
+        Value::Color(c) => *c = new,
+        Value::BorderTopColor(c)
+        | Value::BorderRightColor(c)
+        | Value::BorderBottomColor(c)
+        | Value::BorderLeftColor(c)
+        | Value::BackgroundColor(c)
+        | Value::TextDecorationColor(c)
+        | Value::TextEmphasisColor(c)
+        | Value::TextFillColor(c)
+        | Value::TextStrokeColor(c)
+        | Value::ColumnRuleColor(c)
+        | Value::OutlineColor(c)
+        | Value::CaretColor(Some(c))
+        | Value::AccentColor(Some(c)) => *c = Color::Rgba(new),
+        _ => {}
+    }
+    v
+}
+
+/// What an animation shows between two colours of which one is of CSS Color 4.
+pub(crate) fn between(a: Exact, b: Exact, t: f64) -> Exact {
+    let ready = |c: Exact| {
+        let mut c = c.to(Space::Oklab);
+        // `transparent` has no colour of its own.
+        if c.legacy && c.alpha == 0.0 {
+            c.none |= 7;
+        }
+        c
+    };
+    let mut c = mix(ready(a), ready(b), t, "shorter");
+    c.c[0] = c.c[0].clamp(0.0, 1.0);
+    c.alpha = c.alpha.clamp(0.0, 1.0);
+    c
 }
 
 /// Those of a style that a property is among.
@@ -1502,9 +1591,14 @@ pub(crate) fn inherit(style: &mut ComputedStyle, id: PropertyId, parent: &Comput
     }
 }
 
-/// The text of a property with such a colour. One that is not the colour of
-/// the style any more, as in an animation, does not count.
+/// The text of a property with such a colour.
 pub(crate) fn exact_text(style: &ComputedStyle, id: PropertyId) -> Option<String> {
+    exact_of(style, id).map(|e| e.text())
+}
+
+/// The colour of a property, if it has more than 8 bits. One that is not the
+/// colour of the style any more does not count.
+pub(crate) fn exact_of(style: &ComputedStyle, id: PropertyId) -> Option<Exact> {
     let known = |id: PropertyId| kept(style, id).iter().find(|e| e.id == id);
     if style.extra().exact_colors.is_empty() && style.fine().exact_text.is_empty() {
         return None;
@@ -1518,12 +1612,11 @@ pub(crate) fn exact_text(style: &ComputedStyle, id: PropertyId) -> Option<String
     if kept.rgba != rgba {
         return None;
     }
-    let exact = Exact {
+    Some(Exact {
         space: kept.space,
         c: kept.c.map(f64::from),
         alpha: kept.alpha.into(),
         none: kept.none,
         legacy: false,
-    };
-    Some(exact.text())
+    })
 }

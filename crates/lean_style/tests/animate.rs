@@ -1773,3 +1773,64 @@ fn times_that_are_set_are_exact_for_every_clock() {
         }
     }
 }
+
+#[test]
+fn colours_on_their_way_have_more_than_8_bits() {
+    let at = |from: &str, to: &str, t: f64| {
+        let p = Page::new(&format!(
+            "<style>@keyframes k {{ from {{ color: {from} }} to {{ color: {to} }} }}
+             #a {{ animation: k 100s linear -{}s paused; color: oklab(0.5 0 0) }}</style><p id=a><b id=b>x",
+            t * 100.0
+        ));
+        assert_eq!(p.get("a", "color"), p.get("b", "color"));
+        p.get("a", "color")
+    };
+    let [black, white] = ["color(srgb 0 0 0)", "color(srgb 1 1 1)"];
+    for (from, to, t, want) in [
+        ("black", white, 0.0, "oklab(0 0 0)"),
+        ("black", white, 0.3, "oklab(0.3 0 0)"),
+        (black, "white", 0.6, "oklab(0.6 0 0)"),
+        (black, white, 0.3, "oklab(0.3 0 0)"),
+        (
+            "transparent",
+            "color(srgb 1 1 1 / 0.5)",
+            0.5,
+            "oklab(1 0 0 / 0.25)",
+        ),
+        ("black", "white", 0.6, "rgb(153, 153, 153)"),
+    ] {
+        assert_eq!(at(from, to, t), want, "{from} {to} {t}");
+    }
+    // From what is below, and a transition in its own style.
+    let mut p = Page::new(
+        "<style>@keyframes k { to { background-color: oklab(1 0 0) } }
+         #a { background-color: oklab(0.5 0 0); animation: k 1s linear }
+         #c { color: black; transition: color 1s linear } #c.t { color: oklab(0.8 0 0) }
+         </style><p id=a>x<p id=c>x",
+    );
+    p.tick(0.0);
+    p.set("c", "class", "t");
+    p.tick(500.0);
+    assert_eq!(p.get("a", "background-color"), "oklab(0.75 0 0)");
+    assert_eq!(p.get("c", "color"), "oklab(0.4 0 0)");
+    p.set("c", "class", "");
+    p.tick(500.0);
+    assert_eq!(p.get("c", "color"), "oklab(0.4 0 0)");
+    p.tick(1100.0);
+    assert_eq!(p.get("c", "color"), "rgb(0, 0, 0)");
+    assert_eq!(p.get("a", "background-color"), "oklab(0.5 0 0)");
+}
+
+/// The clock of styles may lag behind that of the frame that started one.
+#[test]
+fn a_clock_that_lags_does_not_go_back_before_the_start() {
+    let mut p = Page::new(
+        "<style>@keyframes k { from { left: 0 } to { left: 100px } }
+         #a { animation: k 100ms linear -50ms }</style><p id=a>x",
+    );
+    p.tick(20.0);
+    let id = p.map.animations(&p.doc, &p.cx, None, false)[0];
+    p.map.seek_animation(&p.cx, id, 50.0).unwrap();
+    p.tick(12.0);
+    assert_eq!(p.map.animation(&p.cx, id).unwrap().current_time, Some(50.0));
+}

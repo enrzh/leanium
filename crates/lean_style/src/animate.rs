@@ -23,6 +23,7 @@ use lean_dom::{Atom, Document, NodeId};
 use crate::attr;
 use crate::cascade::{adjust, modern_bit, whole_pixels, Computed, With};
 use crate::collect::SheetSet;
+use crate::color::{self, Exact};
 use crate::declarations::{parse_frames_text, Block, Decl};
 use crate::easing::Easing;
 use crate::engine::{ResultKey, Styled, Styler};
@@ -322,6 +323,8 @@ struct Frame {
     value: Option<Val>,
     /// A colour in it was written in a way that changes through Oklab.
     modern: bool,
+    /// The colour that it is, if it has more than 8 bits.
+    exact: Option<Box<Exact>>,
     /// It is a keyword that is kept as a number.
     word: bool,
 }
@@ -357,12 +360,14 @@ impl Frame {
     fn says_the_same(&self, other: &Frame) -> bool {
         self.value == other.value
             && self.easing == other.easing
+            && self.exact == other.exact
             && (self.composite, self.modern, self.word)
                 == (other.composite, other.modern, other.word)
     }
 
     fn bytes(&self) -> usize {
         size_of::<Frame>()
+            + self.exact.as_ref().map_or(0, |_| size_of::<Exact>())
             + match &self.value {
                 Some(Val::Long(v)) => v.heap(),
                 Some(Val::Custom(v)) => v.heap(),
@@ -492,6 +497,9 @@ struct Animation {
     timing: EffectTiming,
     rate: f64,
     start: Option<f64>,
+    /// The time when `start` was found; no clock is behind it, although the
+    /// one for styles may lag after that of the frame.
+    since: f64,
     hold: Option<f64>,
     /// Stays at `start` until the next frame.
     waits: bool,
@@ -520,7 +528,11 @@ impl Animation {
             return self.hold;
         }
         let start = self.start?;
-        let now = if self.waits { start } else { now };
+        let now = match () {
+            _ if self.waits => start,
+            _ if now < self.since => self.since,
+            _ => now,
+        };
         let time = exact((now - start) * self.rate);
         Some(match () {
             _ if self.rate > 0.0 => time.min(self.timing.end_time()),
@@ -760,6 +772,13 @@ fn is_word(prop: &Prop, style: &ComputedStyle) -> bool {
     }
 }
 
+fn exact_of(prop: &Prop, style: &ComputedStyle) -> Option<Exact> {
+    match prop {
+        Prop::Long(id) => color::exact_of(style, *id),
+        Prop::Custom(_) => None,
+    }
+}
+
 fn is_modern(prop: &Prop, style: &ComputedStyle) -> bool {
     let bits = style.rare.modern_colors;
     match prop {
@@ -881,6 +900,39 @@ impl Track {
         whole(&self.frames[a]) && whole(&self.frames[b])
     }
 
+    /// How far it is from one of two keyframes to the other. `None` if it is
+    /// only the first.
+    fn way(&self, p: f64, (a, b): (usize, usize)) -> Option<f64> {
+        let (x, y) = (&self.frames[a], &self.frames[b]);
+        if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
+            return None;
+        }
+        let size = y.at - x.at;
+        Some(match size > 0.0 {
+            true => x.easing.at((p - x.at) / size, false),
+            false => 1.0,
+        })
+    }
+
+    /// The colour, if it is one that has more than 8 bits. `below` is what is
+    /// below, if that is known.
+    fn exact(&self, p: f64, below: Option<Exact>, by: &Mixer) -> Option<Exact> {
+        let (a, b) = self.segment(p);
+        let of = |f: &Frame| match (&f.value, f.composite, &f.exact) {
+            (None, ..) => below,
+            (_, Composite::Replace, Some(e)) => Some(**e),
+            (Some(Val::Long(v)), Composite::Replace, None) => color::plain_of(v, by.current),
+            _ => None,
+        };
+        let is = |f: &Frame| f.modern || f.value.is_none() && below.is_some_and(|b| !b.is_legacy());
+        let (x, y) = (&self.frames[a], &self.frames[b]);
+        match self.way(p, (a, b)) {
+            None => of(x).filter(|c| !c.is_legacy()),
+            Some(_) if !is(x) && !is(y) => None,
+            Some(t) => Some(color::between(of(x)?, of(y)?, t)),
+        }
+    }
+
     fn sample(&self, p: f64, below: &Val, by: &Mixer) -> Val {
         let (a, b) = self.segment(p);
         let on_top = |f: &Frame| -> Val {
@@ -896,24 +948,20 @@ impl Track {
                 .unwrap_or_else(|| own.clone())
         };
         let (x, y) = (&self.frames[a], &self.frames[b]);
+        let t = self.way(p, (a, b));
         let padded = match self.prop {
             Prop::Long(id) => is_padded(id),
             Prop::Custom(_) => true,
         };
         // One that is a keyword becomes a `calc-size()` there, too.
         let whole = padded || by.keywords && matches!(self.prop, Prop::Long(id) if is_size(id));
-        if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
+        let Some(t) = t else {
             let own = on_top(x);
             // Sums may be out of range.
             return match padded && x.composite == Composite::Accumulate {
                 true => by.mix((&own, x), (&own, x), 1.0, &self.prop),
                 false => own,
             };
-        }
-        let size = y.at - x.at;
-        let t = match size > 0.0 {
-            true => x.easing.at((p - x.at) / size, false),
-            false => 1.0,
         };
         match t {
             0.0 if !whole => on_top(x),
@@ -1541,6 +1589,39 @@ fn fold(
     value.unwrap_or_else(|| stack.prop.of(base))
 }
 
+/// The same for a colour, with what scripts read.
+fn fold_color(
+    all: &[Option<Animation>],
+    list: &[u32],
+    stack: &Stack,
+    base: &ComputedStyle,
+    by: &Mixer,
+) -> (Val, Option<Exact>) {
+    let value = fold(all, list, stack, base, by);
+    let Val::Long(v) = &value else {
+        return (value, None);
+    };
+    let exact = || {
+        if !color::is_color(v) {
+            return None;
+        }
+        let (n, k) = stack.by.last()?;
+        let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
+        let (tracks, p) = (a.tracks.as_ref()?, a.moment.progress?);
+        // Of several on top of each other only the last one is looked at.
+        let below = match stack.by.len() {
+            1 => exact_of(&stack.prop, base)
+                .or_else(|| color::plain_of(&base.value(v.id()), by.current)),
+            _ => None,
+        };
+        tracks.get(*k as usize)?.exact(p, below, by)
+    };
+    match exact() {
+        Some(e) => (Val::Long(color::with_color(v.clone(), e.rgba())), Some(e)),
+        None => (value, None),
+    }
+}
+
 /// Lines have whole device pixels.
 fn snapped(value: Value, pixel_ratio: f32) -> Value {
     match value {
@@ -1893,11 +1974,18 @@ impl Styler {
                 let a = all.at(r)?;
                 let track = a.tracks.as_ref()?.first()?;
                 let p = a.at(now).progress?;
-                Some(track.sample(p, &end, &by))
+                let exact = track.exact(p, None, &by);
+                let value = match (track.sample(p, &end, &by), exact) {
+                    (Val::Long(v), Some(e)) => Val::Long(color::with_color(v, e.rgba())),
+                    (v, _) => v,
+                };
+                Some((value, exact))
             });
-            let start = current.unwrap_or_else(|| prop.of(&live));
+            let (start, exact) =
+                current.unwrap_or_else(|| (prop.of(&live), exact_of(&prop, &live)));
+            let exacts = [exact, exact_of(&prop, new)].map(|e| e.map(Box::new));
             let word = is_word(&prop, &live) || is_word(&prop, new);
-            let modern = is_modern(&prop, &live) || is_modern(&prop, new);
+            let modern = exact.is_some() || is_modern(&prop, &live) || is_modern(&prop, new);
             let smooth = !word
                 && by
                     .blend(Op::Mix(0.5), &start, &end, modern, prop.custom())
@@ -1941,18 +2029,20 @@ impl Styler {
                 }
             }
             stop(all);
-            let frame = |at, value| Frame {
+            let [from, to] = exacts;
+            let frame = |at, value, exact| Frame {
                 at,
                 easing: easing.clone(),
                 composite: Composite::Replace,
                 value: Some(value),
                 modern,
+                exact,
                 word,
             };
             all.waiting |= self.between_frames;
             let track = Track {
                 prop: prop.clone(),
-                frames: vec![frame(0.0, start), frame(1.0, end.clone())],
+                frames: vec![frame(0.0, start, from), frame(1.0, end.clone(), to)],
                 skipped: List::EMPTY,
             };
             let mut share = Share::new(&all.budget);
@@ -1981,6 +2071,7 @@ impl Styler {
                 .checked(),
                 rate: 1.0,
                 start: Some(now),
+                since: now,
                 hold: None,
                 waits: self.between_frames,
                 easing: Easing::Linear,
@@ -2125,7 +2216,7 @@ impl Styler {
                         }
                         AnimationPlayState::Running if a.start.is_none() => {
                             let at = a.hold.take().unwrap_or(0.0);
-                            a.start = Some(now - at / a.rate);
+                            (a.start, a.since) = (Some(now - at / a.rate), now);
                         }
                         _ => {}
                     }
@@ -2146,6 +2237,7 @@ impl Styler {
                 timing,
                 rate: 1.0,
                 start: (!paused).then_some(now),
+                since: now,
                 hold: paused.then_some(0.0),
                 waits,
                 easing,
@@ -2237,6 +2329,7 @@ impl Styler {
                     composite,
                     value: Some(prop.of(&c.style)),
                     modern: is_modern(&prop, &c.style),
+                    exact: exact_of(&prop, &c.style).map(Box::new),
                     word: is_word(&prop, &c.style),
                 };
                 if !share.try_add(frame.bytes()) {
@@ -2289,6 +2382,7 @@ impl Styler {
                 composite: Composite::Replace,
                 value: None,
                 modern: false,
+                exact: None,
                 word: false,
             };
             if t.frames.first().is_none_or(|f| f.at > 0.0) {
@@ -2431,8 +2525,11 @@ impl Styler {
                     continue;
                 }
                 fix |= matches!(id, P::Position | P::Float | P::Display);
-                if let Val::Long(v) = fold(list_all, &t.animations, s, &again, &by) {
-                    style.set(&snapped(v, self.pixel_ratio));
+                let found = fold_color(list_all, &t.animations, s, &again, &by);
+                if let (Val::Long(v), exact) = found {
+                    let v = snapped(v, self.pixel_ratio);
+                    style.set(&v);
+                    color::put(&mut style, &v, exact);
                 }
             }
         }
@@ -2724,11 +2821,16 @@ impl StyleMap {
             let mut differs = false;
             for s in &t.stacks {
                 let Prop::Long(id) = s.prop else { continue };
-                if let Val::Long(v) = fold(list, &t.animations, s, &base, &by) {
+                let (value, exact) = fold_color(list, &t.animations, s, &base, &by);
+                if let Val::Long(v) = value {
                     let v = snapped(v, ratio);
-                    if style.value(id) != v {
+                    let same = style.value(id) == v;
+                    if !same {
                         Rc::make_mut(style).set(&v);
                         differs = true;
+                    }
+                    if exact.is_some() || !same {
+                        color::put(Rc::make_mut(style), &v, exact);
                     }
                 }
             }
@@ -3094,6 +3196,7 @@ impl StyleMap {
             timing: timing.checked(),
             rate: 1.0,
             start: Some(now),
+            since: now,
             hold: None,
             waits: false,
             easing: Easing::Linear,
@@ -3317,7 +3420,9 @@ impl StyleMap {
         self.change(cx, id, |a, now| {
             let time = finite_time(time);
             match a.start {
-                Some(_) if a.rate != 0.0 => a.start = Some(now - time / a.rate),
+                Some(_) if a.rate != 0.0 => {
+                    (a.start, a.since) = (Some(now - time / a.rate), now);
+                }
                 _ => a.hold = Some(time),
             }
             Ok(())
@@ -3333,7 +3438,10 @@ impl StyleMap {
     ) -> Result<(), AnimationError> {
         self.change(cx, id, |a, now| {
             match start {
-                Some(s) => (a.start, a.hold) = (Some(finite_time(s)), None),
+                Some(s) => {
+                    (a.start, a.hold) = (Some(finite_time(s)), None);
+                    a.since = f64::NEG_INFINITY;
+                }
                 None => (a.hold, a.start) = (a.time(now), None),
             }
             Ok(())
@@ -3359,6 +3467,7 @@ impl StyleMap {
             if a.rate.abs() < 1e-6 {
                 a.rate = 0.0;
             }
+            a.since = now;
             if let (Some(_), Some(t)) = (a.start, time) {
                 match a.rate == 0.0 {
                     true => (a.start, a.hold) = (Some(now), Some(t)),
@@ -3429,6 +3538,7 @@ impl StyleMap {
                     (Prop::Long(id), Val::Long(v)) => {
                         let mut own = base.map_or_else(Default::default, |b| (**b).clone());
                         own.set(&v);
+                        color::put(&mut own, &v, f.exact.as_deref().copied());
                         crate::serialize::property_value(&own, id.name())
                             .map(|v| format!("{}: {v};", id.name()))
                     }
@@ -3529,12 +3639,13 @@ impl Animation {
     /// Ends the time of waiting for a frame.
     fn begin(&mut self, now: f64) {
         if take(&mut self.waits) {
-            self.start = Some(now);
+            (self.start, self.since) = (Some(now), now);
         }
     }
 
     /// Runs from this time on.
     fn release(&mut self, now: f64, at: f64) {
+        self.since = now;
         if self.rate == 0.0 {
             (self.start, self.hold) = (Some(now), Some(at));
         } else {
