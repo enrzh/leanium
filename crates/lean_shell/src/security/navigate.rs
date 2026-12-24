@@ -237,7 +237,7 @@ pub(super) fn redirect_target(status: u16, location: Option<&str>, current: &Url
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
     }
-    let target = current.join(location?.trim()).map(|mut next| {
+    let target = current.join(location?).map(|mut next| {
         if next.fragment().is_none() {
             next.set_fragment(current.fragment());
         }

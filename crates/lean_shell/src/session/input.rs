@@ -781,8 +781,11 @@ impl PageSession<'_> {
             return;
         }
         if let Some(code) = code {
-            let goal = if new_tab { Goal::NewTab } else { self.goal(&name) };
-            return self.run_code(&code, goal);
+            // There is nothing to save, and it is not to be run instead.
+            if new_tab || self.engine.doc(|d| d.attr_by_name(link, "download").is_some()) {
+                return;
+            }
+            return self.run_code(&code, &name);
         }
         let Some(url) = url else { return };
         let bare = |u: &Url| {
@@ -808,7 +811,7 @@ impl PageSession<'_> {
     fn save_link(&mut self, link: NodeId, new_tab: bool) -> bool {
         let found = self.engine.doc(|d| {
             let name = d.attr_by_name(link, "download")?.to_owned();
-            Some((name, self.base.join(d.attr(link, a::HREF)?.trim()).ok()?))
+            Some((name, self.base.join(d.attr(link, a::HREF)?).ok()?))
         });
         let Some((name, url)) = found.filter(|_| !new_tab) else { return false };
         let save = match url.scheme() {
@@ -905,7 +908,7 @@ impl PageSession<'_> {
         let code = self.engine.doc(|d| connected(d, form).then(|| forms::code(d, form, by, &self.base)).flatten());
         if let Some((code, name)) = code {
             if self.security.allows_form_action(&code) {
-                self.run_code(&code, self.goal(&name));
+                self.run_code(&code, &name);
             }
             return;
         }

@@ -643,8 +643,7 @@ impl Loading {
             known && crate::shadow::is_connected(doc, *n)
         };
         if self.interactive && self.scripting && !self.handlers {
-            let is_code = |a: &str| a.trim_start().get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:"));
-            let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on") || is_code(a.value));
+            let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on") || crate::urls::is_code(a.value));
             self.handlers = news.iter().any(|n| doc.is_element(*n) && is_handler(n));
         }
         news.retain(relevant);
@@ -846,7 +845,7 @@ impl Loading {
 
 /// The URL of a script, if the page may have it.
 fn script_url(base: &Url, href: &str) -> Option<Url> {
-    let href = href.trim();
+    let href = crate::urls::bare(href);
     let url = (!href.is_empty()).then(|| base.join(href).ok())?;
     url.filter(|u| allowed(base, u))
 }

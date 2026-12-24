@@ -49,6 +49,8 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::Client;
 use lean_style::Url;
 
+use crate::urls::bare;
+
 pub(crate) use group::{Group, Letter, TOP};
 pub(crate) use blank::{blank, Origin as BlankOrigin};
 pub(crate) use lead::{Asker, Lead, Whom};
@@ -378,7 +380,7 @@ impl Frames {
         let attr = |name| doc.attr_by_name(node, name);
         let src = || {
             let src = attr("src").filter(|_| attr("srcdoc").is_none())?;
-            page.base(doc).join(src.trim()).ok()
+            page.base(doc).join(src).ok()
         };
         Embedding::new(page, attr("sandbox")).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
     }
@@ -407,7 +409,7 @@ impl Frames {
     pub fn lacking_blobs(&self, doc: &Document) -> Vec<String> {
         let new = |n: &NodeId| self.list.iter().find(|f| f.node == *n).is_none_or(|f| f.source != source_of(doc, *n));
         let frames = below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).filter(new);
-        let url = |n| doc.attr(n, a::SRC).map(str::trim).filter(|s| s.starts_with("blob:"));
+        let url = |n| doc.attr(n, a::SRC).map(bare).filter(|s| s.starts_with("blob:"));
         frames.filter_map(url).map(|u| u.split('#').next().unwrap_or("").to_owned()).collect()
     }
 
@@ -420,7 +422,7 @@ impl Frames {
         let (url, inline) = match doc.attr_by_name(node, "srcdoc") {
             Some(text) => (page.url().clone(), Some(Inline::Srcdoc(text.to_owned(), base.clone()))),
             None => {
-                let src = doc.attr(node, a::SRC).map(str::trim).filter(|s| !s.is_empty())?;
+                let src = doc.attr(node, a::SRC).map(bare).filter(|s| !s.is_empty())?;
                 let url = base.join(src).ok().filter(|u| !matches!(u.scheme(), "about" | "javascript"))?;
                 let blob = if url.scheme() == "blob" { self.blob(&url) } else { None };
                 (url, blob)
@@ -666,17 +668,23 @@ impl Frames {
         }
     }
 
-    /// Which window a `target` means. A name that nobody has means this one.
+    /// Which window a `target` means. A name that nobody has means this one, though
+    /// by the standard it is that of a new tab.
     pub fn goal(&self, name: &str) -> Goal {
+        self.known_goal(name).unwrap_or(Goal::Here)
+    }
+
+    /// The same; `None` for a name that nobody has.
+    pub fn known_goal(&self, name: &str) -> Option<Goal> {
         let seat = &self.seat;
         let window = |id: u32| if id == seat.me { Goal::Here } else { Goal::Window(id) };
-        match name.trim().to_ascii_lowercase().as_str() {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "" | "_self" => Goal::Here,
             "_blank" => Goal::NewTab,
             "_top" => window(TOP),
             "_parent" => window(seat.group.around(seat.me).unwrap_or(seat.me)),
-            _ => seat.group.find(seat.me, name.trim()).map_or(Goal::Here, window),
-        }
+            _ => window(seat.group.find(seat.me, name.trim())?),
+        })
     }
 
     // ----- what frames send -----

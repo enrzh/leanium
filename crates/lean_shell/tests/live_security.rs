@@ -2556,8 +2556,52 @@ fn code_in_addresses_for_a_frame() {
 /// A new tab has nothing that it could run in, and no rights are lent to it.
 #[test]
 fn code_in_addresses_opens_no_tab() {
-    let w = framing("", &ways("_blank"), |_| html("", ""));
-    visit(&w.client, &Navigation::to("http://a.test/"), |p| p.runs(&w, None, "_blank"));
+    // That is so for a name that nobody has, too.
+    for target in ["_blank", "nobody"] {
+        let w = framing("", &ways(target), |_| html("", ""));
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| p.runs(&w, None, target));
+    }
+}
+
+/// What is to be stored does not run.
+#[test]
+fn code_in_addresses_is_no_download() {
+    let w = framing("", &format!("<a id=y download href=\"{CODE}\">y</a>"), |_| html("", ""));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.click("y");
+        p.eval("y.click(); 0");
+        p.linger();
+        assert_eq!(p.eval("heard.join()"), "");
+    });
+}
+
+/// Addresses lose only the white space of ASCII. With other one before it, it is
+/// a relative address, as script sees it.
+#[test]
+fn code_in_addresses_after_other_white_space() {
+    let places = [
+        "<a id=x href=\"JS\">l</a>",
+        "<form action=\"JS\"><button id=x>l</button></form>",
+        "<form><button formaction=\"JS\" id=x>l</button></form>",
+        "<map name=m><area id=x href=\"JS\" coords=0,0,9,9></map><img usemap=#m>",
+        "<iframe id=x src=\"JS\"></iframe>",
+    ];
+    for (space, code) in [
+        (" ", true), ("\t\r\n ", true), ("\u{b}", true), ("\u{1}", true), ("\u{1f}\u{c}", true),
+        ("\u{85}", false), ("\u{a0}", false), ("\u{1680}", false), ("\u{2003}", false), ("\u{2028}", false),
+        ("\u{202f}", false), ("\u{3000}", false), ("\u{feff}", false),
+    ] {
+        for place in places {
+            let to = format!("{space}java{}script:void(top.postMessage(`ran`, '*'))", if code { "\n" } else { "" });
+            let w = framing("", &format!("<meta charset=utf-8>{}", place.replace("JS", &to)), |_| html("", ""));
+            visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+                p.linger();
+                p.eval("if (x.localName !== 'iframe') x.click(); 0");
+                if code { p.hears("http://a.test ran") } else { p.linger() }
+                assert_eq!(p.eval("heard.join()").contains("ran"), code, "{space:?} {place}");
+            });
+        }
+    }
 }
 
 /// What a frame does to the documents around it.

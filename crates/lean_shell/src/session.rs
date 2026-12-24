@@ -875,7 +875,7 @@ pub fn resolve_link(page: &Url, base: &Url, href: &str) -> Option<Url> {
 
 /// The same for a document in another encoding.
 pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'static encoding_rs::Encoding) -> Option<Url> {
-    let href = href.trim();
+    let href = crate::urls::bare(href);
     // Fragments of a `data:` document cannot be joined to other bases.
     let base = if page.scheme() == "data" && href.starts_with('#') { page } else { base };
     let url = crate::urls::join(base, href, encoding)?;
@@ -892,7 +892,7 @@ pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'st
 /// [`resolve_link`] does not know it. It runs in a document, under the policies of
 /// that and of the one that has the address, or not at all.
 pub(crate) fn code_in(base: &Url, address: &str) -> Option<Url> {
-    base.join(address.trim()).ok().filter(|u| u.scheme() == "javascript")
+    base.join(address).ok().filter(|u| u.scheme() == "javascript")
 }
 
 /// Takes what is for the browser alone out of a fragment, so that script does not

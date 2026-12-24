@@ -447,7 +447,7 @@ impl PageSecurity {
                         }
                     }
                     Some(a::BASE) if doc.is_html_element(node) => {
-                        let target = doc.attr(node, a::HREF).and_then(|h| self.url.join(h.trim()).ok());
+                        let target = doc.attr(node, a::HREF).and_then(|h| self.url.join(h).ok());
                         if target.is_some_and(|t| !self.allows_base(&t)) {
                             strip.push((node, "href".into()));
                         }

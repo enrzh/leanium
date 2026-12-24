@@ -610,7 +610,7 @@ impl Pictures {
             if lazy || self.of.contains_key(&node) || self.of.len() >= MAX_PICTURES {
                 continue;
             }
-            let url = doc.attr(node, a::SRC).filter(|s| !s.trim().is_empty()).and_then(|s| resolve_url(Some(base), s));
+            let url = doc.attr(node, a::SRC).and_then(|s| resolve_url(Some(base), s));
             if let Some(url) = url {
                 self.of.insert(node, Picture { url: url.to_string(), cors: None, state: State::Coming });
                 self.coming += 1;

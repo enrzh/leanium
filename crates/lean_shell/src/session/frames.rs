@@ -311,12 +311,13 @@ impl PageSession<'_> {
     /// Runs the script in an address that this document has, in the document that
     /// it leads to. The engine asks the policies of both, and whether they are of
     /// one origin.
-    pub(super) fn run_code(&mut self, code: &Url, goal: Goal) {
+    pub(super) fn run_code(&mut self, code: &Url, target: &str) {
+        let goal = self.services.borrow().frames.known_goal(target);
         let id = match goal {
-            Goal::Here => None,
-            Goal::Window(id) => Some(id),
+            Some(Goal::Here) => None,
+            Some(Goal::Window(id)) => Some(id),
             // Nothing would be there that it could run in.
-            Goal::NewTab => return,
+            Some(Goal::NewTab) | None => return,
         };
         if id.is_some_and(|id| !Asker::of(&self.services.borrow()).may_lead(Whom::Window(id), false)) {
             return;

@@ -69,7 +69,7 @@ fn pick(doc: &Document, img: NodeId, cx: &StyleContext) -> Option<(String, f32)>
             }
         }
     }
-    let src = doc.attr(img, a::SRC).map(str::trim).filter(|s| !s.is_empty());
+    let src = doc.attr(img, a::SRC).map(crate::urls::bare).filter(|s| !s.is_empty());
     let mut cands = parse_srcset(doc.attr(img, a::SRCSET).unwrap_or(""));
     if cands.is_empty() {
         return src.map(|s| (s.to_owned(), 1.0));
@@ -202,7 +202,8 @@ pub(crate) struct Use {
 /// The request for the file of a [`Use`].
 fn external_use(doc: &Document, node: NodeId, base: &Url) -> Option<Use> {
     let href = |namespace| doc.attrs(node).find(|a| a.namespace == namespace && doc.atom_str(a.name) == "href");
-    let link = href(Namespace::None).or_else(|| href(Namespace::XLink))?.value.trim();
+    let link = href(Namespace::None).or_else(|| href(Namespace::XLink))?.value;
+    let link = crate::urls::bare(link);
     if link.starts_with('#') || !link.contains('#') {
         return None;
     }
@@ -236,7 +237,7 @@ pub(crate) struct Found {
 /// The reference of an element that shows a picture, with its density and
 /// what it is requested as.
 fn reference(doc: &Document, node: NodeId, cx: &StyleContext) -> Option<(String, f32, Destination)> {
-    let attr = |name| doc.attr(node, name).map(str::trim).filter(|v| !v.is_empty());
+    let attr = |name| doc.attr(node, name).map(crate::urls::bare).filter(|v| !v.is_empty());
     // Other contents are fetched for nothing.
     let picture = |href: &str| match attr(a::TYPE) {
         Some(kind) => type_supported(kind),
@@ -323,7 +324,7 @@ pub(crate) fn blobs(
     store: &ImageStore,
     has: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, LoadedImage)> {
-    let is_blob = |u: &str| u.trim_start().starts_with("blob:");
+    let is_blob = |u: &str| crate::urls::bare(u).starts_with("blob:");
     let mut urls: HashSet<String> = js.with_document(|doc| {
         let own = |n| [a::SRC, a::SRCSET, a::POSTER, a::DATA].into_iter().filter_map(move |name| doc.attr(n, name));
         let all = below(doc, doc.root()).filter(|n| doc.tag(*n) != Some(a::IFRAME)).flat_map(own).filter(|v| is_blob(v));
@@ -444,7 +445,7 @@ pub(crate) fn load_images(
             Err(href) => {
                 // Relative references in a `data:` document have nothing to
                 // resolve against.
-                if base.cannot_be_a_base() && Url::parse(href.trim()).is_err() && seen.insert(href.clone()) {
+                if base.cannot_be_a_base() && Url::parse(&href).is_err() && seen.insert(href.clone()) {
                     errors.push(ResourceError {
                         url: href.trim().chars().take(120).collect(),
                         kind: ResourceKind::Image,
