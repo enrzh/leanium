@@ -1,10 +1,12 @@
 //! `leanium-window`: opens the browser window, or runs a script in it.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,8 +22,8 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause,
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
-use winit::keyboard::{Key as WinitKey, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::keyboard::{Key as WinitKey, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const USAGE: &str = "\
 usage: leanium-window [OPTIONS] [URL]
@@ -189,6 +191,9 @@ fn parse_args() -> Result<Args, String> {
     if let (Some(window), Some(watcher)) = (window, own.map(|p| p.with_file_name(WATCHER))) {
         a.options.recovery = Some(Recovery { watcher, window, args: a.again.clone() });
     }
+    if a.options.search_url == lean_window::NO_SEARCH && a.script.is_none() {
+        a.options.search_url = "https://html.duckduckgo.com/html/?q=%s".into();
+    }
     if a.options.downloads.is_none() && a.script.is_none() {
         a.options.downloads = lean_window::downloads::default_dir();
     }
@@ -258,19 +263,95 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
 /// Sent to the event loop by page threads.
 struct Wake;
 
-type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
+/// How pixels get into the window.
+enum Surface {
+    /// They stay where they are, and the system reads them there.
+    #[cfg(target_os = "macos")]
+    Shared(lean_sys::WindowSurface),
+    /// Each frame is a new image.
+    Copied(softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>),
+}
+
+impl Surface {
+    fn new(window: &Arc<Window>, el: &ActiveEventLoop) -> Result<Surface, String> {
+        #[cfg(target_os = "macos")]
+        match lean_sys::WindowSurface::new(window) {
+            Ok(s) => return Ok(Surface::Shared(s)),
+            Err(e) => eprintln!("leanium-window: frames are copied: {e}"),
+        }
+        let context = softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
+        softbuffer::Surface::new(&context, window.clone()).map(Surface::Copied).map_err(|e| e.to_string())
+    }
+
+    /// Returns whether there was something new to show. If not, no surface is
+    /// touched, so that those that are not needed can go.
+    fn draw(&mut self, browser: &mut Browser, window: &Window, (w, h): (NonZeroU32, NonZeroU32), now: Instant) -> Result<bool, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Surface::Shared(s) => {
+                s.resize(w.get(), h.get());
+                let is_new = browser.draw_if_new(now, || s.frame())?;
+                if is_new {
+                    window.pre_present_notify();
+                    s.present();
+                }
+                Ok(is_new)
+            }
+            Surface::Copied(s) => {
+                s.resize(w, h).map_err(|e| e.to_string())?;
+                let mut buffer = s.buffer_mut().map_err(|e| e.to_string())?;
+                browser.draw(&mut buffer, now);
+                window.pre_present_notify();
+                buffer.present().map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Nothing has been drawn for a while, or the window cannot be seen.
+    fn rest(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Surface::Shared(s) = self {
+            s.rest();
+        }
+    }
+}
+
+/// Without a frame for this long, only the surface on screen is kept.
+const CALM: Duration = Duration::from_millis(500);
 
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
+
+/// The system may take this long to give a window the screen.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What the window does about a page that fills the screen.
+#[derive(Clone, Copy)]
+enum Full {
+    No,
+    /// The window was there already.
+    Was,
+    /// It is on its way there, since then.
+    Goes(Instant),
+    There,
+}
 
 struct Open {
     window: Arc<Window>,
     /// Without the GPU.
     surface: Option<Surface>,
+    /// When the surface may rest.
+    calm_at: Option<Instant>,
     #[cfg(feature = "gpu")]
     gpu: Option<lean_window::gpu::Gpu>,
     browser: Browser,
     title: String,
+    /// A page fills the screen.
+    full: Full,
+    /// Tells of Escape as long as it does.
+    #[cfg(target_os = "macos")]
+    watch: Option<lean_sys::EscapeWatch>,
     cursor: CursorIcon,
     /// The caret, while there is one and input methods may compose text.
     caret: Option<lean_paint::Rect>,
@@ -279,6 +360,10 @@ struct Open {
 struct App {
     args: Args,
     proxy: EventLoopProxy<Wake>,
+    /// What the keys that are down were when they were pressed.
+    held: HashMap<PhysicalKey, Key>,
+    /// Escape went down in fullscreen.
+    escape: Arc<AtomicBool>,
     open: Option<Open>,
     runner: Option<Runner>,
     mods: Mods,
@@ -311,8 +396,7 @@ impl App {
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
         let mut surface = None;
         if !self.args.gpu {
-            let context = softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
-            surface = Some(Surface::new(&context, window.clone()).map_err(|e| e.to_string())?);
+            surface = Some(Surface::new(&window, el)?);
         }
         #[cfg(feature = "gpu")]
         let gpu = match self.args.gpu {
@@ -362,10 +446,14 @@ impl App {
         self.open = Some(Open {
             window,
             surface,
+            calm_at: None,
             #[cfg(feature = "gpu")]
             gpu,
             browser,
             title: String::new(),
+            full: Full::No,
+            #[cfg(target_os = "macos")]
+            watch: None,
             cursor: CursorIcon::Default,
             caret: None,
         });
@@ -391,11 +479,9 @@ impl App {
             o.browser.draw_gpu(gpu, started)?;
         }
         if let Some(surface) = &mut o.surface {
-            surface.resize(w, h).map_err(|e| e.to_string())?;
-            let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
-            o.browser.draw(&mut buffer, started);
-            o.window.pre_present_notify();
-            buffer.present().map_err(|e| e.to_string())?;
+            if surface.draw(&mut o.browser, &o.window, (w, h), started)? {
+                o.calm_at = Some(started + CALM);
+            }
         }
         o.browser.frame_done(started, Instant::now(), self.period);
         // Keep the beat of the display unless this frame was late.
@@ -452,6 +538,49 @@ impl App {
             o.window.set_title(&title);
             o.title = title;
         }
+        if self.escape.swap(false, Ordering::Relaxed) {
+            o.browser.escape_seen();
+        }
+        #[cfg(target_os = "macos")]
+        if o.browser.fullscreen().is_none() || self.runner.is_some() {
+            o.watch = None;
+        } else if o.watch.is_none() {
+            let (escape, proxy) = (self.escape.clone(), self.proxy.clone());
+            o.watch = lean_sys::watch_escape(Box::new(move || {
+                escape.store(true, Ordering::Relaxed);
+                let _ = proxy.send_event(Wake);
+            }));
+        }
+        // The user can leave with the window as well.
+        let there = o.window.fullscreen().is_some();
+        if matches!(o.full, Full::There | Full::Was) && !there {
+            o.browser.leave_fullscreen();
+        }
+        if matches!(o.full, Full::Goes(at) if !there && now >= at + PATIENCE) {
+            // The system does not let it.
+            o.browser.leave_fullscreen();
+        }
+        match (o.browser.fullscreen().is_some(), o.full) {
+            // A script never takes the screen.
+            (true, Full::No) if self.runner.is_some() => {}
+            (true, Full::No) if there => o.full = Full::Was,
+            (true, Full::No) => {
+                o.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                o.full = Full::Goes(now);
+            }
+            (true, Full::Goes(_)) if there => o.full = Full::There,
+            (false, Full::Goes(_) | Full::There) => {
+                o.window.set_fullscreen(None);
+                o.full = Full::No;
+                if o.caret.take().is_some() {
+                    // The input method forgets what it was at. It is let in again
+                    // below.
+                    o.window.set_ime_allowed(false);
+                }
+            }
+            (false, Full::Was) => o.full = Full::No,
+            _ => {}
+        }
         let caret = o.browser.takes_text().then(|| o.browser.caret());
         if caret != o.caret {
             if caret.is_some() != o.caret.is_some() {
@@ -481,6 +610,12 @@ impl App {
             let at = at.max(self.frame_due);
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
+        if o.calm_at.take_if(|at| now >= *at).is_some() {
+            if let Some(s) = &mut o.surface {
+                s.rest();
+            }
+        }
+        wake = [wake, o.calm_at].into_iter().flatten().min();
         el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         Ok(())
     }
@@ -567,13 +702,27 @@ impl ApplicationHandler<Wake> for App {
         let forced = self.args.scale;
         let Some(o) = &mut self.open else { return };
         let b = &mut o.browser;
+        // This may be the key itself.
+        if self.escape.swap(false, Ordering::Relaxed) {
+            b.escape_seen();
+        }
         let now = Instant::now();
         let scale = scale_of(&o.window, forced);
         let mut keep = true;
         match event {
             WindowEvent::CloseRequested => keep = false,
-            // The user may come from the settings of the system.
-            WindowEvent::Focused(true) => self.asked = None,
+            WindowEvent::Focused(on) => {
+                b.set_in_front(on);
+                if on {
+                    // The user may come from the settings of the system.
+                    self.asked = None;
+                }
+            }
+            WindowEvent::Occluded(true) => {
+                if let Some(s) = &mut o.surface {
+                    s.rest();
+                }
+            }
             WindowEvent::Resized(s) => b.resize((s.width, s.height), scale, now),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let s = o.window.inner_size();
@@ -590,7 +739,7 @@ impl ApplicationHandler<Wake> for App {
             }
             // While a script runs, only the script operates the browser.
             _ if self.runner.is_some() => {}
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 // Shortcuts go by the key; text goes by what it produces.
                 let typed = event
                     .text
@@ -608,9 +757,16 @@ impl ApplicationHandler<Wake> for App {
                     }
                     (k, _) => key_of(k),
                 };
+                if let (Some(k), ElementState::Pressed) = (&key, event.state) {
+                    self.held.insert(event.physical_key, k.clone());
+                }
                 match (key, event.state) {
+                    (Some(k), ElementState::Pressed) if event.repeat || is_synthetic => keep = b.key_again(&k, self.mods, now),
                     (Some(k), ElementState::Pressed) => keep = b.key(&k, self.mods, now),
-                    (Some(k), ElementState::Released) => b.key_up(&k, self.mods),
+                    (Some(k), ElementState::Released) => {
+                        let pressed = self.held.remove(&event.physical_key);
+                        b.release(pressed.as_ref().unwrap_or(&k), &k, self.mods);
+                    }
                     _ => {}
                 }
             }
@@ -732,6 +888,8 @@ fn main() -> ExitCode {
     };
     let mut app = App {
         proxy: el.create_proxy(),
+        held: HashMap::new(),
+        escape: Arc::default(),
         runner: args.script.take().map(Runner::new),
         args,
         open: None,

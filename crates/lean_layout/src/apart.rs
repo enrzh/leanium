@@ -379,7 +379,7 @@ fn each_drawn(
         };
         match *command {
             Command::PushClipRect(r) if r.y == MARK && r.width == 0.0 => {
-                marks = r.x.max(0.0) as usize + 1;
+                marks = (r.x.max(0.0) as usize).saturating_add(1);
                 enter(r);
             }
             Command::PushClipRect(r) => enter(r),

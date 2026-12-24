@@ -119,7 +119,9 @@ impl Moves {
 
     fn moment(&self, time: f64) -> Instant {
         // Rounded up, so that the time has come by then.
-        let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(Duration::from_secs(1 << 32));
+        // What is further away than a clock can tell comes in a hundred years.
+        const NEVER: Duration = Duration::from_secs(1 << 32);
+        let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(NEVER).min(NEVER);
         self.began + after + Duration::from_nanos(1000)
     }
 }

@@ -16,6 +16,7 @@ use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Requ
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
+use super::fullscreen::Grant;
 use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
 use super::page::{short, Inner, PageSecurity};
@@ -56,6 +57,7 @@ pub(crate) struct Embedding {
     /// The document that the frame is in.
     by: PageSecurity,
     pub framing: Arc<Framing>,
+    fullscreen: Grant,
 }
 
 impl Embedding {
@@ -98,12 +100,31 @@ impl Embedding {
             let flags: Vec<&str> = flags.split_ascii_whitespace().filter(known).collect();
             framing.sandbox.extend(Policy::parse(&format!("sandbox {}", flags.join(" ")), false, false));
         }
-        Embedding { by: by.clone(), framing: Arc::new(framing) }
+        Embedding { by: by.clone(), framing: Arc::new(framing), fullscreen: Grant::Same }
+    }
+
+    /// With what the frame says about filling the screen. `src` is what it is
+    /// meant to show, `None` for a document that is in the page.
+    pub fn with_fullscreen(mut self, allow: Option<&str>, allowfullscreen: bool, src: impl Fn() -> Option<Url>) -> Embedding {
+        let own = &self.by.origin;
+        let src = || Some(src().map_or_else(|| own.clone(), |u| Origin::of(&u)));
+        self.fullscreen = Grant::new(allow, allowfullscreen, own, src);
+        self
     }
 
     /// Whether a sandbox takes something away from what the frame shows.
     pub fn sandboxes(&self, allowance: &str) -> bool {
         self.framing.sandbox.iter().any(|p| p.sandboxes(allowance))
+    }
+
+    /// Whether a document of `origin` may as well be the page that the frame is in.
+    pub(super) fn is_led_by(&self, origin: &Origin) -> bool {
+        self.by.origin == *origin
+    }
+
+    /// The same, but the page does not hear of what its policies refuse.
+    pub(super) fn silent(&self) -> Embedding {
+        Embedding { by: self.by.silent(), ..self.clone() }
     }
 
     /// Notes why the frame stays empty.
@@ -112,15 +133,16 @@ impl Embedding {
     }
 
     /// Whether the frame may show what is at `url`; it is changed if the page
-    /// has its requests upgraded. Asked again after each redirect.
-    pub(super) fn admit(&self, url: &mut Url, redirected: bool) -> Result<(), String> {
+    /// has its requests upgraded. Asked again after each redirect, with the URL
+    /// that it came `from` at first.
+    pub(super) fn admit(&self, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
         let asked = url.clone();
-        self.judge(url, redirected).inspect_err(|why| {
+        self.judge(url, from).inspect_err(|why| {
             self.by.warn(format!("a frame with {}: {why}", short(asked.as_str())));
         })
     }
 
-    fn judge(&self, url: &mut Url, redirected: bool) -> Result<(), String> {
+    fn judge(&self, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
         if url.scheme() == "http" && !is_trustworthy(url) {
             if self.by.upgrades_requests() {
                 url.set_scheme("https").map_err(|()| "mixed content".to_owned())?;
@@ -139,7 +161,7 @@ impl Embedding {
         if url.scheme() != "data" && self.framing.around.iter().filter(|a| bare(&a.url) == own).count() > 1 {
             return Err("the document contains itself".into());
         }
-        let subject = CspSubject { redirected, ..CspSubject::default() };
+        let subject = CspSubject { redirected_from: from, ..CspSubject::default() };
         self.by.check_url(CspUse::Frame, url, subject)
     }
 
@@ -199,8 +221,14 @@ impl Embedding {
 
     /// The document at `url` as the frame has it.
     pub fn document(&self, url: &Url, headers: &[(String, String)], space: Option<AddressSpace>) -> PageSecurity {
-        let space = if url.scheme() == "data" { Some(self.framing.space) } else { space };
-        self.enclose(PageSecurity::new(url, headers, space))
+        if url.scheme() != "data" {
+            return self.enclose(PageSecurity::new(url, headers, space));
+        }
+        // No server has sent it, so it has the policies of the page. Nobody else
+        // can lead a frame there.
+        let mut page = PageSecurity::new(url, headers, Some(self.framing.space));
+        page.confine(&self.by.policies);
+        self.enclose(page)
     }
 
     /// A document that is in the page: it is of the same origin and under the
@@ -225,6 +253,8 @@ impl Embedding {
 
     fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
         page.confine(&self.framing.sandbox);
+        // Only now is the origin the real one.
+        page.fullscreen.enclose(&page.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
         page.tab = self.by.tab.clone();
         page.secure |= self.framing.secure;
         page.framing = Some(self.framing.clone());
@@ -233,6 +263,11 @@ impl Embedding {
 }
 
 impl Framing {
+    /// The URLs around, the innermost first.
+    pub(super) fn hosts(&self) -> impl Iterator<Item = &Url> {
+        self.around.iter().map(|a| &a.url)
+    }
+
     /// The one for a document of this origin, if it is a third party.
     pub(super) fn partition(&self, own: &Origin) -> Option<Partition> {
         let site = own.site();
@@ -269,7 +304,7 @@ impl PageSecurity {
         self.partition().map_or_else(|| self.origin.site(), |p| p.key)
     }
 
-    /// Puts the document into sandboxes.
+    /// Puts the document into sandboxes, or under other policies.
     fn confine(&mut self, sandboxes: &[Policy]) {
         for s in sandboxes {
             if !self.policies.contains(s) {
@@ -359,7 +394,7 @@ mod tests {
         let inside = |at: &str, csp: &str, to: &str| {
             let mut to = url(to);
             let e = Embedding::new(&page(at, csp), None);
-            e.admit(&mut to, false).map(|()| to.to_string()).unwrap_or_default()
+            e.admit(&mut to, None).map(|()| to.to_string()).unwrap_or_default()
         };
         assert_eq!(inside("https://a.test/", "", "https://b.test/"), "https://b.test/");
         assert_eq!(inside("https://a.test/", "", "http://b.test/"), "");

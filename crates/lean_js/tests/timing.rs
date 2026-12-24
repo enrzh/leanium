@@ -1,4 +1,5 @@
 //! What pages learn about their loading and about idle time.
+#[macro_use]
 mod common;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,6 +15,7 @@ struct Host {
 }
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn uncaught(&mut self, error: &JsError) {
         panic!("{error}");

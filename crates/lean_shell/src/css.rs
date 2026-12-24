@@ -26,7 +26,7 @@ pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
         .descendants(doc.root())
         .filter(|&n| doc.tag(n) == Some(a::BASE) && doc.is_html_element(n))
         .find_map(|n| doc.attr(n, a::HREF));
-    href.and_then(|h| url.join(h.trim()).ok())
+    href.and_then(|h| url.join(h).ok())
         .filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
         .unwrap_or_else(|| url.clone())
 }
@@ -85,7 +85,7 @@ pub(crate) fn sheets_of(
                 }
                 if let Some(href) = doc
                     .attr(id, a::HREF)
-                    .map(str::trim)
+                    .map(crate::urls::bare)
                     .filter(|h| !h.is_empty())
                 {
                     if let Ok(u) = base.join(href) {

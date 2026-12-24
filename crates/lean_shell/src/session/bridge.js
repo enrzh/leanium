@@ -9,16 +9,14 @@
 // A page can replace every method and every constructor, also for the other
 // documents of its origin. So what is used after the start is taken here, and
 // what decides something does without methods of arrays, strings and regular
-// expressions, and without `[a, b] = list`. `begins`, `beforeHash`, `includes`,
-// `href`, `steps`, `enter`, `moveTo`, `navigate`, `dispatch`, `internals`, `rare` and
-// `native` are those of the prelude, and so are `Map` and `WeakMap`, which have
-// methods of their own.
+// expressions, and without `[a, b] = list`. `href`, `navigate`,
+// `internals` and `native` are those of the prelude, and so are `Map` and
+// `WeakMap`, which have methods of their own.
 (function (name, probe) {
   'use strict';
   const window = globalThis;
   const {
-    document, location, Event, PointerEvent, PopStateEvent, HashChangeEvent, MediaQueryListEvent,
-    DOMException, WeakRef,
+    document, location, Event, PointerEvent, MediaQueryListEvent, DOMException, WeakRef,
   } = window;
   const { defineProperty, getOwnPropertyDescriptor: own, assign, freeze } = Object;
   const { apply } = Reflect;
@@ -105,39 +103,14 @@
 
   // ----- navigation -----
 
-  // The prelude does all of it, and the browser keeps the entries. What is left
-  // to do here is to go to a fragment of this document: script hears of that
-  // with `popstate` too, and the browser has to scroll there.
-  const goToFragment = (url, replace, user, element) => {
-    const asked = internals.navigation;
-    const type = replace ? 'replace' : 'push';
-    if (asked !== undefined && !asked.ask(type, url, { __proto__: null, same: true, hash: true, user, element })) return;
-    const old = href;
-    const from = steps.list[steps.at];
-    if (!moveTo(url)) return;
-    enter(url, replace, null, asked?.state());
-    tellHost('fragment');
-    asked?.entered(type, from);
-    dispatch(window, new PopStateEvent('popstate', { state: null }), true);
-    later(() => dispatch(window, new HashChangeEvent('hashchange', { oldURL: old, newURL: url }), true), 0);
-  };
-  const later = window.setTimeout;
+  // The prelude does all of it, and the browser keeps the entries.
   const place = internals.placeOf(location);
   const go = (to, kind = 0) => {
     const text = `${to}`;
     // A reference is relative to the document that calls.
     const url = native.resolveFor(text);
     if (url === null) throw new DOMException(`'${text}' is not a valid URL`, 'SyntaxError');
-    if (begins(url, 'javascript:')) {
-      // The browser refuses it, whatever the policies say.
-      rare(8).maySteer();
-      return void tellHost('go', url);
-    }
-    if (url === href || !apply(includes, url, ['#']) || beforeHash(url) !== beforeHash(href)) return navigate(url, kind);
-    // Throws if the script that calls may not lead this window: the functions
-    // of a location can be called by other documents.
-    rare(8).maySteer();
-    goToFragment(url, kind === 1, false);
+    navigate(url, kind);
   };
   place.navigate = go;
   for (const target of [window, document]) getter(target, 'location', () => location, (v) => go(v));
@@ -225,8 +198,6 @@
       hear();
       if (href !== url) tellHost('opened', href);
     },
-    // The user goes there, by a link if the browser pointed at one.
-    fragment(url) { goToFragment(url, false, true, take().first); },
   };
   defineProperty(window, name, { __proto__: null, value: freeze(api) });
 })

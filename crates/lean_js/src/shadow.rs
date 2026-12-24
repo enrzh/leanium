@@ -5,7 +5,7 @@ use std::rc::Rc;
 use lean_dom::{HtmlOptions, NodeId, ShadowRootInit, ShadowRootMode, SlotAssignment};
 
 use crate::bindings::{
-    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
+    check, node_arg, return_node, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
@@ -157,19 +157,22 @@ fn assigned(scope: Scope, args: Args, mut rv: Ret) {
     rv.set(node_array(scope, state, &nodes).into());
 }
 
+/// What is in an array. Reading it may run script, so nodes are looked up
+/// afterwards.
+fn items<'s>(scope: &mut v8::PinScope<'s, '_>, list: v8::Local<v8::Array>) -> Vec<v8::Local<'s, v8::Value>> {
+    (0..list.length()).filter_map(|i| list.get_index(scope, i)).collect()
+}
+
 /// `assignSlot(slot, nodes)`
 fn assign_slot(scope: Scope, args: Args, _rv: Ret) {
-    let Some(slot) = node_arg(scope, args.get(0)) else {
-        return;
-    };
     let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
         return;
     };
-    let mut nodes = Vec::new();
-    for i in 0..list.length() {
-        let value = list.get_index(scope, i);
-        nodes.extend(value.and_then(|v| node_arg(scope, v)));
-    }
+    let list = items(scope, list);
+    let Some(slot) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let nodes: Vec<NodeId> = list.iter().filter_map(|&v| node_arg(scope, v)).collect();
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         // The host asks again; what is different, it hears from the slots.
@@ -192,16 +195,14 @@ fn assigned_slot(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `getHTML(node, serializable, roots)`
 fn get_html(scope: Scope, args: Args, mut rv: Ret) {
+    let mut roots = Vec::new();
+    if let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(2)) {
+        let list = items(scope, list);
+        roots.extend(list.iter().filter_map(|&v| node_arg(scope, v)));
+    }
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let mut roots = Vec::new();
-    if let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(2)) {
-        for i in 0..list.length() {
-            let value = list.get_index(scope, i);
-            roots.extend(value.and_then(|v| node_arg(scope, v)));
-        }
-    }
     let options = HtmlOptions {
         serializable_shadow_roots: flag(scope, &args, 1),
         shadow_roots: &roots,
@@ -362,7 +363,7 @@ fn styles_shadows(scope: Scope, _args: Args, mut rv: Ret) {
 /// `adoptSheets(root, ids, texts)`: the sheets of a shadow root. Without a
 /// root, the sheets have new texts.
 fn adopt_sheets(scope: Scope, args: Args, _rv: Ret) {
-    let root = node_arg(scope, args.get(0));
+    let shared_by_root = !args.get(0).is_null_or_undefined();
     let lists = (
         v8::Local::<v8::Array>::try_from(args.get(1)),
         v8::Local::<v8::Array>::try_from(args.get(2)),
@@ -374,19 +375,19 @@ fn adopt_sheets(scope: Scope, args: Args, _rv: Ret) {
             return;
         };
         let id = id.uint32_value(scope).unwrap_or(0);
+        let Some(text) = to_text(scope, text) else { return };
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let sheets = &mut state.sheets;
         // Most roots adopt what others have already.
-        if root.is_none() || !sheets.texts.contains_key(&id) {
-            if let Some(text) = to_text(scope, text) {
-                let news = sheets.set_text(id, &text, root.is_some());
-                if news && root.is_none() {
-                    state.record_shadow(ShadowChange::SheetText { sheet: id });
-                }
+        if !shared_by_root || !sheets.texts.contains_key(&id) {
+            let news = sheets.set_text(id, &text, shared_by_root);
+            if news && !shared_by_root {
+                state.record_shadow(ShadowChange::SheetText { sheet: id });
             }
         }
         list.push(id);
     }
+    let root = node_arg(scope, args.get(0));
     if let Some(root) = root {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         state.sheets.adopt(root, list);
@@ -456,7 +457,6 @@ impl AdoptedSheets {
 
 /// `getRootNode(options)`
 pub(crate) fn get_root_node(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(node) = this(&args) else { return };
     let composed = v8::Local::<v8::Object>::try_from(args.get(0))
         .ok()
         .and_then(|options| {
@@ -464,6 +464,7 @@ pub(crate) fn get_root_node(scope: Scope, args: Args, mut rv: Ret) {
             options.get(scope, key.into())
         })
         .is_some_and(|value| value.boolean_value(scope));
+    let Some(node) = crate::bindings::still(scope, args.this().into()) else { return };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let root = if composed {
         state.doc.composed_root_node(node)

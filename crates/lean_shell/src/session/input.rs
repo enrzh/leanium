@@ -17,7 +17,7 @@ use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
-use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
+use super::{code_in, connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
 use crate::frames::{Goal, Order};
@@ -84,6 +84,10 @@ pub struct Overlay {
     pub ink: [u8; 3],
     /// Selected text.
     pub selection: Vec<Rect>,
+    /// Text that the user looks for. Always relative to the page.
+    pub found: Vec<Rect>,
+    /// The match that the user has gone to.
+    pub found_now: Vec<Rect>,
     /// Lines under text that an input method is still working on.
     pub composed: Vec<Rect>,
     /// Around the focused element.
@@ -723,10 +727,25 @@ impl PageSession<'_> {
             }
             Action::Toggle(details) => {
                 let open = self.engine.doc(|d| d.attr_by_name(details, "open").is_some());
-                self.set_attr(details, "open", (!open).then_some(""));
-                let name = |open: bool| if open { "open" } else { "closed" }.to_owned();
-                self.fire(details, "toggle", EventData::Toggle { old_state: name(open), new_state: name(!open) });
+                self.open_details(details, !open);
             }
+        }
+    }
+
+    /// Opens or closes a `<details>`. Of those with the same name only one is
+    /// open.
+    pub(super) fn open_details(&mut self, details: NodeId, on: bool) {
+        let others = self.engine.doc(|d| {
+            let name = d.attr_by_name(details, "name").filter(|n| on && !n.is_empty());
+            let same = |n: &NodeId| *n != details && d.tag(*n) == Some(a::DETAILS) && d.attr_by_name(*n, "name") == name;
+            let root = |n: NodeId| std::iter::successors(Some(n), |n| d.parent(*n)).last().unwrap_or(n);
+            let all = name.map(|_| d.descendants(root(details)).filter(same).filter(|n| d.attr_by_name(*n, "open").is_some()));
+            all.into_iter().flatten().collect::<Vec<_>>()
+        });
+        for (node, on) in others.into_iter().map(|n| (n, false)).chain([(details, on)]) {
+            self.set_attr(node, "open", on.then_some(""));
+            let name = |open: bool| if open { "open" } else { "closed" }.to_owned();
+            self.fire(node, "toggle", EventData::Toggle { old_state: name(!on), new_state: name(on) });
         }
     }
 
@@ -746,7 +765,7 @@ impl PageSession<'_> {
     }
 
     fn follow(&mut self, link: NodeId, new_tab: bool) {
-        let (url, name, referrer) = self.engine.doc(|d| {
+        let (url, code, name, referrer) = self.engine.doc(|d| {
             let rel = d.attr(link, a::REL).unwrap_or("");
             let referrer = if rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
                 Some(ReferrerPolicy::NoReferrer)
@@ -755,10 +774,18 @@ impl PageSession<'_> {
             };
             let encoding = self.services.borrow().encoding;
             let url = d.attr(link, a::HREF).and_then(|h| resolve_link_in(&self.page_url, &self.base, h, encoding));
-            (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
+            let code = d.attr(link, a::HREF).and_then(|h| code_in(&self.base, h));
+            (url, code, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
         if self.save_link(link, new_tab) {
             return;
+        }
+        if let Some(code) = code {
+            // There is nothing to save, and it is not to be run instead.
+            if new_tab || self.engine.doc(|d| d.attr_by_name(link, "download").is_some()) {
+                return;
+            }
+            return self.run_code(&code, &name);
         }
         let Some(url) = url else { return };
         let bare = |u: &Url| {
@@ -784,7 +811,7 @@ impl PageSession<'_> {
     fn save_link(&mut self, link: NodeId, new_tab: bool) -> bool {
         let found = self.engine.doc(|d| {
             let name = d.attr_by_name(link, "download")?.to_owned();
-            Some((name, self.base.join(d.attr(link, a::HREF)?.trim()).ok()?))
+            Some((name, self.base.join(d.attr(link, a::HREF)?).ok()?))
         });
         let Some((name, url)) = found.filter(|_| !new_tab) else { return false };
         let save = match url.scheme() {
@@ -876,6 +903,13 @@ impl PageSession<'_> {
 
     pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
         if self.sandboxed("allow-forms") {
+            return;
+        }
+        let code = self.engine.doc(|d| connected(d, form).then(|| forms::code(d, form, by, &self.base)).flatten());
+        if let Some((code, name)) = code {
+            if self.security.allows_form_action(&code) {
+                self.run_code(&code, &name);
+            }
             return;
         }
         let to = self.engine.doc(|d| {
@@ -1445,8 +1479,8 @@ impl PageSession<'_> {
     }
 
     /// Text from an input method, which replaces what it has sent before.
-    pub(super) fn compose(&mut self, text: String, caret: Option<usize>, done: bool) {
-        if self.compose_in_frame(&text, caret, done) {
+    pub(super) fn compose(&mut self, text: String, caret: Option<usize>, done: bool, acts: bool) {
+        if self.compose_in_frame(&text, caret, done, acts) {
             return;
         }
         self.sync_edit();
@@ -1593,7 +1627,9 @@ impl PageSession<'_> {
             return Overlay::default();
         }
         let bars = self.bars(Instant::now());
-        Overlay { bars, ..self.marks() }
+        self.follow_search(Instant::now());
+        let (found, found_now) = self.found_marks();
+        Overlay { bars, found, found_now, ..self.marks() }
     }
 
     fn marks(&mut self) -> Overlay {

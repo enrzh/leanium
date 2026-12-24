@@ -1898,6 +1898,34 @@ fn everything_in_an_element_is_larger() {
     }
 }
 
+/// More margin that is negative than there is float, or none of it at all.
+#[test]
+fn a_float_without_a_place_has_no_shape() {
+    for side in ["left", "right"] {
+        for shape in [
+            "circle()",
+            "polygon(0 0,100% 0,0 100%)",
+            "border-box",
+            "margin-box",
+        ] {
+            for more in [
+                "margin:0 -100px 0 0",
+                "margin:0 0 0 -100px",
+                "margin:-100px 0",
+                "margin:-100px",
+                "width:0;height:0",
+            ] {
+                let p = page(&format!(
+                    "<body style='margin:0;width:300px'>
+                     <div style='float:{side};width:50px;height:50px;shape-outside:{shape};{more}'></div>
+                     <b id=l style='display:inline-block;width:5px;height:5px'></b>"
+                ));
+                assert_eq!(p.rect("l").x, 0.0, "{side} {shape} {more}");
+            }
+        }
+    }
+}
+
 #[test]
 fn lines_follow_the_shape_of_a_float() {
     let html = |style: &str| {
@@ -3091,4 +3119,17 @@ fn ratio_of_a_height_from_insets() {
          <div style='height:100%;width:100%;aspect-ratio:1/2'></div></div></div>",
     );
     p.at("x", [0.0, 0.0, 50.0, 100.0]);
+}
+
+#[test]
+fn paddings_and_gaps_of_items_are_never_negative() {
+    let p = page(
+        "<div style='display:grid;width:100px;gap:calc(100% - 900px);grid-template-columns:20px 20px'>
+         <i id=a style='padding:calc(50% - 90px);border:1px solid'></i><i id=b></i></div>
+         <div style='display:flex;width:100px;column-gap:calc(10px - 50%)'>
+         <i id=c style='width:9px'></i><i id=d style='width:9px;padding-left:calc(10px - 50%)'></i></div>",
+    );
+    assert_eq!((p.rect("a").width, p.rect("a").height), (20.0, 2.0));
+    assert_eq!(p.rect("b").x, 20.0);
+    assert_eq!((p.rect("d").x, p.rect("d").width), (9.0, 9.0));
 }

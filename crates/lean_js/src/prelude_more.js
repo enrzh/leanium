@@ -22,7 +22,7 @@
     return cls;
   };
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
-    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList MediaList PluginArray '
+    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList PluginArray '
     + 'MimeTypeArray SVGTransformList', listClass);
   // Those of the window. Their lists are native, so none is made with `asList`.
   assign(values, { NodeList, HTMLCollection });
@@ -59,11 +59,11 @@
       accessor(proto, name, function get() {
         const element = this;
         const length = {
-          get value() { return parseFloat(element.getAttribute(name)) || 0; },
-          set value(v) { element.setAttribute(name, v); },
+          get value() { return parseFloat(ownAttr(element, name)) || 0; },
+          set value(v) { putAttr(element, name, v); },
           get valueInSpecifiedUnits() { return length.value; },
-          get valueAsString() { return element.getAttribute(name) ?? '0'; },
-          set valueAsString(v) { element.setAttribute(name, v); },
+          get valueAsString() { return ownAttr(element, name) ?? '0'; },
+          set valueAsString(v) { putAttr(element, name, v); },
           unitType: 1,
         };
         return { baseVal: length, animVal: length };
@@ -72,7 +72,7 @@
   };
   // `transform` in the notation of the attribute, which has no units.
   const transformList = (element, attribute = 'transform') => {
-    const text = element.getAttribute(attribute) ?? '';
+    const text = ownAttr(element, attribute) ?? '';
     let list = [];
     try {
       list = [...text.matchAll(/\w+\s*\([^)]*\)/g)].map(([t]) => ({ matrix: new (the('DOMMatrix'))(t), type: 1 }));
@@ -110,7 +110,7 @@
       lengths(p, box);
       define(p, {
         get viewBox() {
-          const v = (this.getAttribute('viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
+          const v = (ownAttr(this, 'viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
           const rect = v.length === 4 && !v.some(Number.isNaN) ? newRect(...v) : newRect();
           return { baseVal: rect, animVal: rect };
         },
@@ -267,8 +267,8 @@
   });
   extend('HTMLButtonElement', (p) => {
     define(p, {
-      get popoverTargetElement() { return document.getElementById(this.getAttribute('popovertarget') ?? ''); },
-      get commandForElement() { return document.getElementById(this.getAttribute('commandfor') ?? ''); },
+      get popoverTargetElement() { return document.getElementById(ownAttr(this, 'popovertarget') ?? ''); },
+      get commandForElement() { return document.getElementById(ownAttr(this, 'commandfor') ?? ''); },
     });
   });
 
@@ -468,21 +468,6 @@
     get publicId() { return rare(5).doctypePart(this, 0); },
     get systemId() { return rare(5).doctypePart(this, 1); },
   });
-  // Documents without a window are fragments (see `inertDocument`). They keep
-  // the functions of one, which look at what they are called on, but are
-  // instances of `Document`.
-  let ofFragments;
-  const dressAs = (prototype, doc) => {
-    if (!ofFragments) {
-      ofFragments = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
-      delete ofFragments.constructor;
-      delete ofFragments[Symbol.toStringTag];
-    }
-    for (const key of ownKeys(ofFragments)) {
-      if (Object.getOwnPropertyDescriptor(doc, key) === undefined) defineProperty(doc, key, ofFragments[key]);
-    }
-    setPrototypeOf(doc, prototype);
-  };
   const { HTMLDocument } = window;
   values.HTMLDocument = HTMLDocument;
   tag(HTMLDocument);

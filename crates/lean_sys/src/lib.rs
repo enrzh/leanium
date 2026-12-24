@@ -13,6 +13,10 @@
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
+//! - `WindowSurface` is the picture of a window that the system shows without
+//!   a copy; only on macOS.
+//! - `watch_escape` (macOS) tells of the Escape key also when the input method keeps it.
+//! - [`ThreadClock`] tells other threads how much CPU time one has used.
 //! - [`available_parallelism`] is a thread-count helper.
 //!
 //! Every `unsafe` block carries a `SAFETY` comment and is exercised by the
@@ -22,18 +26,28 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod crash;
+#[cfg(target_os = "macos")]
+mod escape;
 mod fonts;
 mod frozen;
 mod motion;
 mod pages;
 mod pressure;
+#[cfg(target_os = "macos")]
+mod surface;
+mod thread_clock;
 mod watch;
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
+#[cfg(target_os = "macos")]
+pub use escape::{watch_escape, EscapeWatch};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use motion::reduces_motion;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
+#[cfg(target_os = "macos")]
+pub use surface::WindowSurface;
+pub use thread_clock::ThreadClock;
 pub use watch::PressureWatch;
 
 #[cfg(feature = "mimalloc")]

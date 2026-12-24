@@ -13,7 +13,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, UserState, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -24,6 +24,7 @@ use super::forms::takes_text;
 use super::glide::Glides;
 use super::moves::Moves;
 use super::play::Plays;
+use super::screen::Screen;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
@@ -31,7 +32,7 @@ use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, stuck, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{raised, too_deep, user_state, Services, ShellHost};
+use crate::script_host::{too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
 use crate::web_moves::css_value;
@@ -144,6 +145,8 @@ pub(crate) struct View {
     pub shows_focus: bool,
     /// What CSS moves.
     pub(super) moves: Moves,
+    /// What fills the screen.
+    pub(super) screen: Screen,
     /// Pictures that move.
     pub(super) plays: Plays,
     /// Elements whose picture has arrived since the last layout.
@@ -692,6 +695,30 @@ impl JsHost for LiveHost {
         self.shell.allows(check)
     }
 
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.shell.trusted_types()
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.shell.allows_trusted_policy(name, again)
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        self.shell.trusted_types_violated(sink, text)
+    }
+
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        self.shell.worker_trusted_types(worker, url)
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        self.shell.worker_types_violated(worker, sink, text)
+    }
+
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.shell.worker_allows_policy(worker, name, again)
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.shell.element_nonce(node, nonce)
     }
@@ -854,10 +881,25 @@ impl JsHost for LiveHost {
         });
     }
 
-    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
-        let v = &mut *self.view.borrow_mut();
-        let changes = v.states.set_top_layer(&raised(top));
-        v.tell_states(changes);
+    fn top_layer_changed(&mut self, dom: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        self.view.borrow_mut().set_raised(dom.document, top);
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.shell.allows_fullscreen()
+    }
+
+    fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
+        if element.is_some() {
+            // One thing for each click or key.
+            let services = &mut *self.services.borrow_mut();
+            let touched = services.just_touched().is_some();
+            services.touched = None;
+            if !touched || !services.page.security.allows_fullscreen() {
+                return false;
+            }
+        }
+        self.view.borrow_mut().wish(element)
     }
 
     fn observes_layout(&mut self) -> bool {
@@ -965,6 +1007,11 @@ impl JsHost for LiveHost {
     fn history_go(&mut self, delta: i32) -> bool {
         self.view.borrow_mut().note("travel", vec![delta.to_string()], Vec::new());
         true
+    }
+
+    fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.push_history(url, replace, state);
+        self.view.borrow_mut().note("fragment", Vec::new(), Vec::new());
     }
 
     fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {

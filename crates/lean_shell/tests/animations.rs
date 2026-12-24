@@ -506,6 +506,19 @@ fn scripts_find_those_of_style_sheets() {
     });
 }
 
+/// An end that no clock can tell, of something that nobody sees.
+#[test]
+fn an_end_beyond_all_time() {
+    with(&format!("{LOG}<div style='height:9000px'></div><p id=a>a</p>"), |p| {
+        for times in ["{duration:1e13,iterations:1.2e9}", "{duration:1e15,iterations:1e6}", "{duration:1,delay:1e22}", "1e300"] {
+            p.eval(&format!("a.animate({{opacity:[0,1]}}, {times}); 0"));
+            p.run(40);
+        }
+        assert_eq!(p.eval("a.getAnimations().length"), "4");
+        p.rests();
+    });
+}
+
 /// New elements that move at once, each of them, do not make a page slow.
 #[test]
 fn many_elements_animated_by_script() {

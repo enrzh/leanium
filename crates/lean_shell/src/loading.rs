@@ -521,7 +521,7 @@ impl Loading {
                 Stop::Script(node) => {
                     self.look(doc);
                     let security = self.security();
-                    match role(doc, node, &self.base, &security) {
+                    match role(doc, node, &self.base, &security, false) {
                         Role::None => {}
                         Role::ImportMap(map) => self.import_maps.push(map),
                         Role::Run(script, nonce) => {
@@ -643,7 +643,7 @@ impl Loading {
             known && crate::shadow::is_connected(doc, *n)
         };
         if self.interactive && self.scripting && !self.handlers {
-            let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on"));
+            let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on") || crate::urls::is_code(a.value));
             self.handlers = news.iter().any(|n| doc.is_element(*n) && is_handler(n));
         }
         news.retain(relevant);
@@ -726,7 +726,7 @@ impl Loading {
                     }
                 }
                 Some(a::SCRIPT) if doc.attr(n, a::SRC).is_some() => {
-                    if let Role::Run(script, _) = role(&doc, n, &base, &page) {
+                    if let Role::Run(script, _) = role(&doc, n, &base, &page, false) {
                         if let Some(request) = script.request {
                             orders.guess(script.module, request, &self.opts, &page);
                         }
@@ -845,13 +845,15 @@ impl Loading {
 
 /// The URL of a script, if the page may have it.
 fn script_url(base: &Url, href: &str) -> Option<Url> {
-    let href = href.trim();
+    let href = crate::urls::bare(href);
     let url = (!href.is_empty()).then(|| base.join(href).ok())?;
     url.filter(|u| allowed(base, u))
 }
 
 /// Finds out what to do with a `<script>` of the document, and its nonce.
-fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity) -> Role {
+/// `touched` says that script has given it text that was no trusted type; what
+/// that means for other scripts than import maps is up to the engine.
+fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity, touched: bool) -> Role {
     if !doc.is_html_element(node) || doc.tag(node) != Some(a::SCRIPT) {
         return Role::None;
     }
@@ -861,6 +863,12 @@ fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity) -> Ro
         ScriptKind::Data => return Role::None,
         ScriptKind::ImportMap => {
             let text = doc.text_content(node);
+            if touched && security.trusted_types() != TrustedTypes::Free {
+                security.trusted_types_violated("HTMLScriptElement text", &text);
+                if security.trusted_types() == TrustedTypes::Required {
+                    return Role::None;
+                }
+            }
             let allowed = security.allows_inline(CspUse::Script, &nonce, &text, "an import map");
             return if allowed { Role::ImportMap(text) } else { Role::None };
         }
@@ -958,7 +966,8 @@ impl Driver {
     /// Deals with a `<script>` that the parser has completed.
     fn found(&mut self, course: &mut Course, loading: &mut Loading, node: NodeId) {
         let page = self.services.borrow().page.security.clone();
-        match self.js.with_document(|doc| role(doc, node, &loading.base, &page)) {
+        let touched = self.js.is_script_touched(node);
+        match self.js.with_document(|doc| role(doc, node, &loading.base, &page, touched)) {
             Role::None => {}
             Role::ImportMap(map) => self.enter(|js| js.set_import_map(&map)),
             Role::Run(script, nonce) => {
@@ -985,7 +994,7 @@ impl Driver {
     /// to that, so it is watched like a script.
     fn parse(&mut self, until: Option<Instant>) -> Stop {
         let services = self.services.clone();
-        self.js.watchdog().arm(Instant::now() + self.opts.scripts.budget / 2);
+        self.js.watchdog().arm(self.opts.scripts.budget / 2);
         let stop = self.js.run_parser(|doc| {
             let services = &mut *services.borrow_mut();
             match &mut services.feed {
@@ -993,7 +1002,7 @@ impl Driver {
                 None => Stop::End,
             }
         });
-        if self.js.watchdog().disarm() {
+        if self.js.watchdog().disarm().interrupted {
             self.js.clear_interrupt();
         }
         self.collect();

@@ -19,7 +19,7 @@ use crate::bars::Bar;
 use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::Embedding;
-use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
+use crate::session::{Cancel, Command, FullscreenAsk, FullscreenName, Key, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
@@ -90,6 +90,11 @@ pub(crate) enum News {
     /// It wants files from the user: the number of the question, and whether it
     /// may be several.
     Files(u64, bool),
+    /// The document with this number wants to fill the screen, or does not any
+    /// more.
+    Fullscreen(u64, Option<FullscreenAsk>),
+    /// Another document in it does.
+    FullscreenName(FullscreenName),
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),
@@ -143,6 +148,9 @@ struct Box_ {
     blank: bool,
     handed: Option<Box<Handed>>,
     near: bool,
+    /// The number of the document that is there; no two in the process have the
+    /// same. 0 for none.
+    document: u64,
     /// Of the document that is under way.
     request: Option<CancelHandle>,
 }
@@ -215,7 +223,7 @@ impl Mailbox {
         }
         if s.orders.len() >= MAX_ORDERS {
             // Of the others, there are only a few.
-            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_));
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
             if let Some(i) = s.orders.iter().position(input) {
                 s.orders.remove(i);
             }
@@ -279,7 +287,18 @@ impl Mailbox {
         self.lock().status
     }
 
+    /// The number of the document in the frame, 0 without one.
+    pub fn document(&self) -> u64 {
+        let s = self.lock();
+        if s.ended { 0 } else { s.document }
+    }
+
     // ----- the frame -----
+
+    /// Another document is there from now on, or none.
+    pub fn set_document(&self, number: u64) {
+        self.lock().document = number;
+    }
 
     fn tell(&self, f: impl FnOnce(&mut Box_)) {
         f(&mut self.lock());
@@ -377,7 +396,8 @@ impl Mailbox {
 
     pub fn news(&self, news: News) {
         self.tell(|s| {
-            if s.news.len() < MAX_NEWS {
+            // Few, and the page would wait for them.
+            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(..) | News::FullscreenName(_)) {
                 s.news.push(news);
             }
         });

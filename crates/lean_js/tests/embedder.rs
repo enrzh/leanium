@@ -1,5 +1,6 @@
 //! What the embedder can do while the page is alive: parse in steps, follow
 //! changes during a script, slow the page down, take back memory.
+#[macro_use]
 mod common;
 use common::*;
 
@@ -54,6 +55,7 @@ fn describe(doc: &Document, change: &DomChange) -> String {
 }
 
 impl JsHost for Watcher {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn layout_rect(&mut self, view: &DomView, _: NodeId) -> Option<[f64; 4]> {
         let mut last = self.1.borrow_mut();
@@ -150,6 +152,7 @@ struct ParserHost {
 }
 
 impl JsHost for ParserHost {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, message: &str) {
         self.log.borrow_mut().push(message.to_owned());
     }

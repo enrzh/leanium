@@ -5,6 +5,20 @@ use std::borrow::Cow;
 use encoding_rs::{EncoderResult, Encoding, UTF_8};
 use lean_style::Url;
 
+/// An address without what the URL standard ignores around it: control characters
+/// and spaces of ASCII, and no other white space. With more taken off, an address
+/// would mean something else here than to the script that has looked at it.
+pub(crate) fn bare(address: &str) -> &str {
+    address.trim_matches(|c| c <= ' ')
+}
+
+/// Whether an address is a script, without reading all of it.
+pub(crate) fn is_code(address: &str) -> bool {
+    // The parser drops these wherever they are.
+    let mut chars = bare(address).chars().filter(|c| !matches!(c, '\t' | '\n' | '\r'));
+    "javascript:".chars().all(|want| chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&want)))
+}
+
 /// Turns what the user typed into a URL: `http(s):`, `file:`, `data:` and
 /// `about:` URLs are kept; anything else is a file path (relative paths are
 /// taken from the current directory).
@@ -33,7 +47,7 @@ pub fn parse_input_url(input: &str) -> Result<Url, String> {
 /// reaches the server. Returns `None` for empty references and for schemes
 /// that are never fetched as sub-resources.
 pub fn resolve_url(base: Option<&Url>, href: &str) -> Option<Url> {
-    let href = href.trim();
+    let href = bare(href);
     if href.is_empty() {
         return None;
     }
@@ -216,12 +230,12 @@ pub fn select_candidate(cands: &[Candidate], dpr: f32, slot_width: f32) -> Optio
 /// evaluates the media condition of an entry. Falls back to `100vw`.
 pub fn slot_width(sizes: &str, viewport_width: f32, media_matches: &dyn Fn(&str) -> bool) -> f32 {
     for entry in split_top_level(sizes) {
-        let entry = entry.trim();
+        let entry = entry.trim_ascii();
         if entry.is_empty() {
             continue;
         }
         let (cond, len) = split_last_token(entry);
-        if !cond.trim().is_empty() && !media_matches(cond.trim()) {
+        if !cond.trim_ascii().is_empty() && !media_matches(cond.trim_ascii()) {
             continue;
         }
         return parse_length(len, viewport_width).unwrap_or(viewport_width);
@@ -257,7 +271,7 @@ fn split_last_token(entry: &str) -> (&str, &str) {
             ')' => depth += 1,
             '(' => depth -= 1,
             c if c.is_ascii_whitespace() && depth == 0 => {
-                return (&entry[..i], entry[i..].trim());
+                return (&entry[..i], entry[i..].trim_ascii());
             }
             _ => {}
         }

@@ -141,7 +141,7 @@ fn links(fields: &[(String, String)], page: &Url) -> Vec<Hint> {
     for (_, value) in fields.iter().filter(|(name, _)| name.eq_ignore_ascii_case("link")) {
         for link in value.split('<').skip(1).take(100) {
             let Some((target, params)) = link.split_once('>') else { continue };
-            let Ok(url) = page.join(target.trim()) else { continue };
+            let Ok(url) = page.join(target) else { continue };
             let params: Vec<(String, &str)> = params
                 .split(';')
                 .map(|p| p.split_once('=').unwrap_or((p, "")))

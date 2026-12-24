@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use crate::error::{JsError, JsErrorKind};
+use crate::events;
 use crate::ffi;
 use crate::frames;
 use crate::messages::{self, Mail};
@@ -466,8 +467,9 @@ fn microtasks(scope: &mut v8::PinScope) {
     for _ in 0..1000 {
         scope.perform_microtask_checkpoint();
         if scope.is_execution_terminating() {
-            let error = terminated(scope);
-            report(scope, error.into());
+            let thrown = terminated(scope);
+            tidy(scope);
+            report(scope, thrown);
             break;
         }
         let mut more = false;
@@ -543,6 +545,9 @@ pub(crate) struct Thrown {
     /// It comes from a script of another origin that did not allow reading it,
     /// so the page is told only that there was an error.
     muted: bool,
+    /// An interrupt that ends the script below as well. Whoever stops it there
+    /// tells the embedder.
+    goes_on: bool,
 }
 
 impl From<JsError> for Thrown {
@@ -551,6 +556,7 @@ impl From<JsError> for Thrown {
             error,
             value: None,
             muted: false,
+            goes_on: false,
         }
     }
 }
@@ -573,8 +579,9 @@ fn ask<'s>(
         let result = hook.call(tc, this, args);
         let handled = result.is_some_and(|r| r.is_true());
         if tc.has_terminated() {
-            let error = terminated(tc);
-            shared.host.borrow_mut().uncaught(&error);
+            let thrown = terminated(tc);
+            tidy(tc);
+            tell_uncaught(tc, &thrown);
         }
         handled
     };
@@ -645,6 +652,13 @@ pub(crate) fn fire_error(scope: &mut v8::PinScope, thrown: &Thrown) -> bool {
 /// host. Called with nothing borrowed.
 pub(crate) fn report(scope: &mut v8::PinScope, thrown: Thrown) {
     if !fire_error(scope, &thrown) {
+        tell_uncaught(scope, &thrown);
+    }
+}
+
+/// Tells the host, unless somebody else will.
+fn tell_uncaught(scope: &v8::PinScope, thrown: &Thrown) {
+    if !thrown.goes_on {
         ffi::shared(scope).host.borrow_mut().uncaught(&thrown.error);
     }
 }
@@ -665,32 +679,59 @@ pub(crate) fn describe(
         error,
         value: Some(v8::Global::new(tc, value)),
         muted: message.is_opaque(),
+        goes_on: false,
     }
 }
 
-/// Lifts a termination and says why it happened.
-fn terminated(isolate: &v8::Isolate) -> JsError {
-    let shared = ffi::shared(isolate);
+/// Says why script was stopped, and lifts that if no script is below that has
+/// to stop as well.
+fn terminated(scope: &v8::PinScope) -> Thrown {
+    let shared = ffi::shared(scope);
+    let mut goes_on = false;
     // In a worker that has to end, nothing else may run, nor in a page whose
     // heap is full: each callback after this one would fill it further. The
     // runtime lifts that when it has cleaned up.
     if !shared.mail.is_stopped() && shared.heap.out_of_memory.get().is_none() {
-        isolate.cancel_terminate_execution();
+        goes_on = is_called_by_script(scope);
+        if !goes_on {
+            scope.cancel_terminate_execution();
+        }
     }
-    if shared.heap.out_of_memory.get().is_some() {
+    shared.heap.stopped.set(!goes_on);
+    let error = if shared.heap.out_of_memory.get().is_some() {
         JsError::new(JsErrorKind::OutOfMemory, "script exceeded the heap limit")
     } else {
         JsError::new(JsErrorKind::Terminated, "script was interrupted")
-    }
+    };
+    Thrown { goes_on, ..error.into() }
 }
 
-/// Turns what a `TryCatch` caught into an error, and clears termination so the
-/// isolate stays usable.
+/// Has the prelude forget what script was at that was stopped: a `finally` does
+/// not run then. Only when there is none left on the stack and new script may
+/// run; if the heap is full, that is with the next task.
+pub(crate) fn tidy(scope: &mut v8::PinScope) {
+    let heap = &ffi::shared(scope).heap;
+    if scope.is_execution_terminating() || !heap.stopped.take() {
+        return;
+    }
+    frames::forget_askers(scope);
+    frames::each(scope, |scope| drop(events::call_prelude(scope, events::Call::Stopped, &[])));
+}
+
+/// Whether there is script on the stack, which has called the engine.
+fn is_called_by_script(scope: &v8::PinScope) -> bool {
+    v8::StackTrace::current_stack_trace(scope, 1).is_some_and(|t| t.get_frame_count() > 0)
+}
+
+/// Turns what a `TryCatch` caught into an error. An interrupt goes on through
+/// all script that waits for this one, and then the isolate is usable again.
 pub(crate) fn caught<'s, 'o, 'i>(
     tc: &mut v8::PinnedRef<'s, v8::TryCatch<'_, 'o, v8::HandleScope<'i>>>,
 ) -> Thrown {
     if tc.has_terminated() {
-        return terminated(tc).into();
+        let thrown = terminated(tc);
+        tidy(tc);
+        return thrown;
     }
     let (exception, message) = (tc.exception(), tc.message());
     tc.reset();
@@ -699,6 +740,7 @@ pub(crate) fn caught<'s, 'o, 'i>(
             error: JsError::from_exception(tc, JsErrorKind::Exception, e, m),
             value: Some(v8::Global::new(tc, e)),
             muted: m.is_opaque(),
+            goes_on: false,
         },
         _ => JsError::new(JsErrorKind::Exception, "unknown error").into(),
     }

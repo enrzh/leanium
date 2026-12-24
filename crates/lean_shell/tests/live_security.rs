@@ -523,7 +523,8 @@ fn where_links_and_scripts_cannot_lead() {
             p.eval(&format!("location = {to:?}; 0"));
             assert_eq!(p.leaves(), None, "{to}");
         }
-        assert_eq!(p.eval("document.title"), "");
+        // That is no place to go to, but a script of the page itself.
+        assert_eq!(p.eval("document.title"), "ran");
         // The address of another site cannot be put on, not even by a script
         // that changes what the browser asks.
         p.eval("Object.defineProperty(Location.prototype, 'href', { get: () => 'http://bank.test/' }); history.pushState(0, ''); 0");
@@ -713,10 +714,9 @@ fn later_handlers_and_javascript_urls() {
         for (const go of [() => location = 'javascript:put(1)', () => location.assign('javascript:put(1)'), () => window.open('javascript:put(1)'),
           () => { const a = document.createElement('a'); a.href = 'javascript:put(1)'; document.body.append(a); a.click() }]) try { go() } catch (e) { put(e.name) }
         put('end')";
-    // `javascript:` URLs do not run in live pages at all, whatever the policy.
     for (policy, want) in [
-        (String::new(), "1 3 4 function end"),
-        ("script-src 'unsafe-inline'".into(), "1 3 4 function end"),
+        (String::new(), "1 3 4 function end 1 1 1"),
+        ("script-src 'unsafe-inline'".into(), "1 3 4 function end 1 1 1"),
         ("script-src 'nonce-n'".into(), "function end"),
         (format!("script-src 'nonce-n' {PUT_1}"), "function end"),
         (format!("script-src 'nonce-n' 'unsafe-hashes' {PUT_1}"), "1 function end"),
@@ -727,7 +727,7 @@ fn later_handlers_and_javascript_urls() {
         assert_eq!(warnings.contains("event handler"), !want.contains('3'), "{policy}: {warnings}");
     }
     // Clicks of the user on what a script has inserted.
-    for (policy, want) in [("", "1"), ("script-src 'nonce-n'", "")] {
+    for (policy, want) in [("", "1,2"), ("script-src 'nonce-n'", "")] {
         l.show(policy, "<div id=d></div><script nonce=n>const out = [], put = (x) => { out.push(x) }</script>");
         visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
             p.eval("d.innerHTML = '<p id=x onclick=\"put(1)\">x</p><a id=y href=\"javascript:put(2)\">y</a>'; 0");
@@ -860,16 +860,21 @@ fn opened_documents_keep_their_limits() {
             var write = (f, text) => { const d = f.contentDocument; d.open(); d.write(text); d.close(); };
             var told = []; var s = (attrs, text) => `<script ${attrs}>${text}</` + 'script>';
             for (const f of [own, box, blank]) write(f, s('', 'top.told.push(\"free\")') + s('nonce=n', 'top.told.push(' + say + ')')
-                + '<img src=pic><form id=f action=/form></form><a id=k target=_blank href=/tab>k</a>' + s('nonce=n', 'f.submit(); try { top.location = \"/away\" } catch (e) { top.told.push(e.name) } open(\"/tab\")')); 0");
+                + '<img src=pic?' + (f.id || f.parentNode.id) + '><form id=f action=/form></form><a id=k target=_blank href=/tab>k</a>' + s('nonce=n', 'onmessage = () => f.submit(); try { top.location = \"/away\" } catch (e) { top.told.push(e.name) } open(\"/tab\")')); 0");
         p.linger();
         let here = "http://a.test/,http://a.test/,http://a.test";
         // The policy of the first, the sandbox of the second; the third has
         // nothing of its own.
         assert_eq!(p.eval("told.join('; ')"), format!("{here}; free; {here}; SecurityError; free; {here}"));
         let asked = w.outside.take();
-        let of = |path: &str| asked.iter().filter(|r| r.url == format!("http://a.test{path}")).collect::<Vec<_>>();
-        // The policy of the first forbids forms, and so does the sandbox.
-        assert_eq!((of("/pic").len(), of("/form?").len(), asked.len()), (3, 1, 4), "{asked:?}");
+        let of = |path: &str| asked.iter().filter(|r| r.url.starts_with(&format!("http://a.test{path}"))).collect::<Vec<_>>();
+        assert_eq!((of("/pic").len(), asked.len()), (3, 3), "{asked:?}");
+        // Not before that: a frame ends as soon as it is led elsewhere, with all
+        // that it has not asked for by then. The policy of the first forbids
+        // forms, and so does the sandbox.
+        p.eval("for (const f of [own, box, blank]) f.contentWindow.postMessage(1, '*'); 0");
+        p.linger();
+        assert_eq!(w.outside.urls(), ["GET http://a.test/form?"]);
         assert!(of("/pic").iter().all(|r| r.header("referer") == "http://a.test/"), "{asked:?}");
         assert!(!p.updates.iter().any(|u| matches!(u, Update::Navigate { new_tab: true, .. })));
         // One without an origin can open itself, and nothing else.
@@ -2110,4 +2115,591 @@ fn hosts_of_pictures_behind_a_script() {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!((*reached.lock().unwrap() > 0, *private.lock().unwrap()), (own, 0), "{policy}");
     }
+}
+
+/// No server has sent a `data:` document, so it has the policies of the document
+/// around it. A frame cannot lead itself there.
+#[test]
+fn data_frames_have_the_policies_of_the_page() {
+    let probe = |name: &str| format!("data:text/html,<body onload=\"parent.postMessage('{name} ran', '*')\"><script>parent.postMessage('{name} ran', '*')</script><img src=http://c.test/{name}.png>");
+    let strict = "content-security-policy: script-src 'nonce-n'; img-src 'none'; frame-src data: b.test";
+    let page = format!("<script nonce=n>const heard = []; onmessage = (e) => heard.push(e.data);</script><iframe id=f src=\"{}\"></iframe>", probe("own").replace('"', "&quot;"));
+    let plain = format!("<script>const heard = []; onmessage = (e) => heard.push(e.data);</script><iframe id=f src=\"{}\"></iframe>", probe("free").replace('"', "&quot;"));
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("strict") => html(strict, &page),
+        Some("plain") => html("", &plain),
+        _ => (200, "content-type: image/png".into(), String::new()),
+    });
+    for (at, name, runs) in [("strict", "own", false), ("plain", "free", true)] {
+        visit(&w.client, &Navigation::to(format!("http://a.test/{at}")), |p| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(20));
+                p.settle();
+            }
+            let want = if runs { format!("{name} ran,{name} ran") } else { String::new() };
+            assert_eq!(p.eval("heard.join()"), want, "{at}");
+            let png = w.outside.urls().iter().any(|u| u.contains(&format!("{name}.png")));
+            assert_eq!(png, runs, "{at}");
+        });
+    }
+}
+
+/// Writes down `securitypolicyviolation`.
+const VIOLATIONS: &str = "<script nonce=n>const heard = []; document.addEventListener('securitypolicyviolation', (e) =>
+    heard.push([e.effectiveDirective, e.blockedURI, e.disposition, e.sample].join(' ').trim()));
+    const add = (tag, attrs, text = '') => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(text); document.body.append(e); return e };</script>";
+
+#[test]
+fn pages_hear_of_violations() {
+    let policy = "content-security-policy: script-src 'nonce-n' 'report-sample'; style-src 'none'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; font-src 'none'";
+    let body = format!("{VIOLATIONS}<body><p id=p onclick=\"early()\">p</p><style>p {{ color: red }}</style><form id=f action=http://me:pw@b.test/pay#x><button id=b>b</button></form>");
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("") => html(policy, &body),
+        Some("go") => (302, "location: http://c.test/secret?token=1".into(), String::new()),
+        _ => open_to_all("text/plain", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let heard = |p: &mut Page, js: &str| {
+            p.eval(&format!("{js}; 0"));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            p.eval("heard.splice(0).sort().join('; ')")
+        };
+        assert_eq!(heard(p, "0"), "script-src-attr inline enforce early(); style-src-elem inline enforce");
+        assert_eq!(heard(p, "add('script', {}, 'x'.repeat(50))"), format!("script-src-elem inline enforce {}", "x".repeat(40)));
+        assert_eq!(heard(p, "add('script', { src: 'http://b.test/s.js#frag' })"), "script-src-elem http://b.test/s.js enforce");
+        assert_eq!(heard(p, "p.setAttribute('style', 'color: red')"), "style-src-attr inline enforce");
+        assert_eq!(heard(p, "add('img', { src: 'data:image/png,secret' })"), "img-src data enforce");
+        assert_eq!(heard(p, "add('iframe', { src: 'http://b.test/f' })"), "frame-src http://b.test/f enforce");
+        assert_eq!(heard(p, "try { new Worker('/w.js').onerror = () => 0 } catch {}"), "worker-src http://a.test/w.js enforce");
+        assert_eq!(heard(p, "fetch('http://b.test/x').catch(() => 0)"), "connect-src http://b.test/x enforce");
+        // The address that it was led to is not told, and neither that there is one.
+        assert_eq!(heard(p, "fetch('/go').catch(() => 0)"), "connect-src http://a.test/go enforce");
+        assert_eq!(heard(p, "add('img', { src: '/go' })"), "img-src http://a.test/go enforce");
+        assert_eq!(heard(p, "try { (0, window.eval)('1 + 1') } catch {}"), "script-src eval enforce 1 + 1");
+        assert_eq!(heard(p, "document.head.append(Object.assign(document.createElement('base'), { href: 'http://b.test/' }))"), "base-uri inline enforce");
+        p.click("b");
+        assert_eq!(heard(p, "0"), "form-action http://b.test/pay? enforce");
+        assert_eq!(p.eval("new Promise((r) => { document.onsecuritypolicyviolation = 0; document.addEventListener('securitypolicyviolation', (e) => window.last = [e.documentURI, e.statusCode, e.bubbles, e.target === document, e.originalPolicy.startsWith('script-src'), e.sourceFile, e.lineNumber].join()); r() }); 0"), "0");
+        heard(p, "add('img', { src: 'http://b.test/last' })");
+        assert_eq!(p.eval("last"), "http://a.test/,200,true,true,true,,0");
+    });
+}
+
+/// Each policy is told on its own, and a page that causes more of them while it
+/// hears of one does not stop the browser.
+#[test]
+fn violations_of_several_policies() {
+    let policies = "content-security-policy: img-src 'none', img-src b.test\ncontent-security-policy-report-only: img-src 'none'; connect-src 'none'";
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("") => html(policies, &format!("{VIOLATIONS}<body>")),
+        _ => open_to_all("text/plain", "ok"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.eval("add('img', { src: '/i' }); fetch('/x').then(() => heard.push('fetched')); 0");
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(
+            p.eval("heard.sort().join('; ')"),
+            "connect-src http://a.test/x report; fetched; img-src http://a.test/i enforce; img-src http://a.test/i enforce; img-src http://a.test/i report"
+        );
+        p.eval("let n = 0; document.addEventListener('securitypolicyviolation', () => add('img', { src: '/i' + n++ })); add('img', { src: '/first' }); 0");
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            p.s.run(Instant::now());
+        }
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+}
+
+/// The policies of a frame are its own business.
+#[test]
+fn violations_stay_in_their_document() {
+    let inner = "<img src=http://c.test/i.png>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", &format!("{VIOLATIONS}<body><iframe id=f src=http://b.test/></iframe>")),
+        "http://b.test/" => html("content-security-policy: img-src 'none'", inner),
+        _ => open_to_all("text/plain", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("heard.length"), "0");
+    });
+}
+
+/// `import()` of what the page has itself needs the permission of `script-src`,
+/// by the URL or by the nonce of the script that imports.
+#[test]
+fn imports_of_data_and_blobs() {
+    let all = "const got = [];
+        const all = () => {
+          const code = 'export default 1; globalThis.ran = (globalThis.ran ?? 0) + 1';
+          import('data:text/javascript,' + encodeURIComponent(code)).then(() => got.push('data ran'), () => got.push('data refused'));
+          import(URL.createObjectURL(new Blob([code + ' '], { type: 'text/javascript' }))).then(() => got.push('blob ran'), () => got.push('blob refused'));
+        }; setTimeout(all)";
+    for (policy, nonce, want) in [
+        ("content-security-policy: script-src 'self'", "", "blob refused,data refused undefined"),
+        ("content-security-policy: script-src 'self' data:", "", "blob refused,data ran 1"),
+        ("content-security-policy: script-src 'self' blob:", "", "blob ran,data refused 1"),
+        ("content-security-policy: script-src 'nonce-n'", "nonce=n", "blob ran,data ran 2"),
+        // Without one, it does not get that of another script.
+        ("content-security-policy: script-src 'nonce-n' 'self'", "", "blob refused,data refused undefined"),
+        ("", "", "blob ran,data ran 2"),
+    ] {
+        let w = world(move |r| match r.url.rsplit('/').next() {
+            Some("all.js") => open_to_all("text/javascript", all),
+            _ => html(policy, &format!("<body><script nonce=n>1</script><script {nonce} src=/all.js></script>")),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            assert_eq!(p.eval("got.sort().join() + ' ' + globalThis.ran"), want, "{policy} {nonce}");
+        });
+    }
+}
+
+/// A `blob:` URL is only a module if its type says so, and never one of another
+/// document.
+#[test]
+fn blobs_that_are_no_modules() {
+    let w = world(move |r| match r.url.as_str() {
+        "http://b.test/" => html("", "<script>parent.postMessage(URL.createObjectURL(new Blob(['parent.got'], { type: 'text/javascript' })), '*')</script>"),
+        _ => html("", "<body><script>const got = [];
+            const test = (name, url) => import(url).then(() => got.push(name + ' ran'), () => got.push(name + ' refused'));
+            const make = (type) => URL.createObjectURL(new Blob(['1'], { type }));
+            test('plain', make('text/plain')); test('none', make('')); test('good', make('Text/JavaScript; charset=utf-8'));
+            const gone = make('text/javascript'); URL.revokeObjectURL(gone); test('gone', gone);
+            onmessage = (e) => test('foreign', e.data);</script><iframe src=http://b.test/></iframe><iframe sandbox=allow-scripts srcdoc=\"<script>parent.postMessage(URL.createObjectURL(new Blob(['1'], { type: 'text/javascript' })), '*')</script>\"></iframe>"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("got.sort().join()"), "foreign refused,foreign refused,gone refused,good ran,none refused,plain refused");
+    });
+}
+
+/// The page around a frame hears of what its own policies refuse, but not where
+/// a frame of others wanted to go.
+#[test]
+fn where_others_lead_a_frame_is_not_told() {
+    let around = |sandbox: &str| format!("{VIOLATIONS}<body><iframe id=f {sandbox} src=http://b.test/f></iframe>");
+    let itself = around("");
+    let boxed = around("sandbox=allow-scripts").replace("http://b.test/f", "/leads");
+    let own = around("").replace("http://b.test/f", "/leads");
+    let w = world(move |r| {
+        let policy = "content-security-policy: script-src 'nonce-n' 'unsafe-inline'; frame-src 'self' http://b.test/f";
+        let leads = "<script>location = 'http://c.test/secret?token'</script>";
+        match r.url.as_str() {
+            "http://a.test/foreign" => html(policy, &itself),
+            "http://a.test/boxed" => html(policy, &boxed),
+            "http://a.test/own" => html(policy, &own),
+            "http://b.test/f" | "http://a.test/leads" => html("", leads),
+            _ => html("", "secret"),
+        }
+    });
+    for (page, want) in [("foreign", ""), ("boxed", ""), ("own", "frame-src http://c.test/secret?token enforce")] {
+        visit(&w.client, &Navigation::to(&format!("http://a.test/{page}")), |p| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            assert_eq!(p.eval("heard.join()"), want, "{page}");
+        });
+    }
+}
+
+/// A document of others in a frame writes its URL itself. The history of the frame
+/// leads there again, and the page around it does not hear of that; of a URL that a
+/// document of its own has written it does.
+#[test]
+fn urls_that_others_have_written_are_not_told() {
+    for (frame, sandbox, want) in [
+        ("http://b.test/f", "", ""),
+        ("http://a.test/f", "sandbox=allow-scripts", ""),
+        ("http://a.test/f", "", "frame-src http://a.test/secret?token enforce"),
+    ] {
+        let page = format!("{VIOLATIONS}<body><iframe id=f {sandbox} src={frame}></iframe>");
+        let policy = format!("content-security-policy: script-src 'nonce-n' 'unsafe-inline'; frame-src {frame} http://a.test/empty");
+        let w = world(move |r| match r.url.as_str() {
+            "http://a.test/" => html(&policy, &page),
+            url if url.ends_with("/f") => html("", "<script>try { history.replaceState(1, '', '/secret?token') } catch { location.hash = 'secret' }</script>"),
+            _ => html("", "<script>onmessage = () => history.back()</script>"),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            let wait = |p: &mut Page| {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    p.settle();
+                }
+            };
+            wait(p);
+            p.eval("f.src = '/empty'; 1");
+            wait(p);
+            p.eval("f.contentWindow.postMessage(1, '*'); 1");
+            wait(p);
+            assert_eq!(p.eval("heard.join()"), want, "{frame} {sandbox}");
+        });
+    }
+}
+
+/// What a style sheet asks for may be secret; what an element asks for is not.
+#[test]
+fn urls_in_style_sheets_are_told_by_origin() {
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html(
+            "content-security-policy: script-src 'nonce-n'; img-src 'none'; font-src 'none'; style-src http://b.test/x.css",
+            &format!("{VIOLATIONS}<link rel=stylesheet href=http://b.test/x.css><body><p>x</p><img src=http://c.test/mine?x>"),
+        ),
+        "http://b.test/x.css" => open_to_all("text/css", "@import 'http://b.test/secret.css'; @font-face { font-family: s; src: url(http://c.test/secret) } p { font-family: s; background: url(http://b.test/secret?user=7) }"),
+        _ => html("", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        let got = p.eval("heard.sort().join()");
+        assert!(!got.contains("secret") && got.contains("http://c.test/mine?x"), "{got}");
+        assert!(got.contains("img-src http://b.test enforce"), "{got}");
+    });
+}
+
+/// All are told, however long the policy is, but not all at once.
+#[test]
+fn many_violations_come_a_few_at_a_time() {
+    let policy = format!("content-security-policy: script-src 'nonce-n'; connect-src 'none'; x {}", "y".repeat(5_000));
+    let w = world(move |_| html(&policy, "<body><script nonce=n>let n = 0; document.addEventListener('securitypolicyviolation', () => n++)</script>"));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.eval("for (let i = 0; i < 300; i++) fetch('/' + i).catch(() => 0); 1");
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while p.eval("n") != "300" {
+            assert!(std::time::Instant::now() < end, "{}", p.eval("n"));
+            p.settle();
+        }
+    });
+}
+
+/// Where a passage is found says something about the text, so only the user, a click
+/// and the page's own origin lead to one, and never in a frame. Script does not see
+/// what was looked for.
+#[test]
+fn who_leads_to_a_passage() {
+    let text = "<style>p { margin: 0 0 2000px }</style><p>first</p><p>a secret</p><p id=t>word</p><details><summary>s</summary><p>closed</p></details>";
+    let seen = "[location.hash, location.href, document.URL, document.baseURI, performance.getEntriesByType('navigation')[0]?.name].join()";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/around" => html("", "<body><iframe id=f src='http://a.test/#:~:text=secret'></iframe><iframe id=g sandbox=allow-scripts src='http://a.test/#:~:text=secret'></iframe><iframe id=h src='http://b.test/#:~:text=secret'></iframe><script>const got = []; onmessage = (e) => got.push(e.data)</script>"),
+        "http://a.test/other" | "http://b.test/other" => html("", "<script>1</script>"),
+        _ => html("", &format!("{text}<script>if (parent !== self) setTimeout(() => parent.postMessage(scrollY + location.hash, '*'), 300)</script>")),
+    });
+    let goes = |p: &mut Page| p.updates.iter().rev().find_map(|u| if let Update::ScrollTo(_, y) = u { Some(*y) } else { None });
+    let initiator = |url: &str| visit(&w.client, &Navigation::to(url), |p| {
+        p.updates.clear();
+        p.eval("location = 'http://a.test/x'; 1");
+        p.updates.iter().find_map(|u| if let Update::Navigate { to, .. } = u { to.initiator.clone() } else { None })
+    });
+    let (own, foreign) = (initiator("http://a.test/other"), initiator("http://b.test/other"));
+    assert!(own.is_some() && foreign.is_some());
+    let now = Some(Instant::now());
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+    for (initiator, touched, may) in [(None, None, true), (own, None, true), (foreign.clone(), None, false), (foreign.clone(), long_ago, false), (foreign, now, true)] {
+        let to = Navigation { initiator, touched, ..Navigation::to("http://a.test/#:~:text=secret") };
+        visit(&w.client, &to, |p| {
+            assert_eq!(goes(p).is_some_and(|y| y > 1000.0), may, "{to:?}");
+            assert_eq!(!p.s.overlay().found_now.is_empty(), may);
+            let got = p.eval(seen);
+            assert!(!got.contains("text=") && !got.contains(":~:"), "{got}");
+        });
+    }
+    // As the window does it after a redirect without one.
+    let mut arrived = Arrived::fetch(&w.client, &Navigation::to("http://a.test/"), SessionOptions::default()).unwrap();
+    let s = PageSession::open(&mut arrived, Some("x:~:text=secret"), None, true, &Cancel::default()).unwrap();
+    let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+    p.settle();
+    assert!(goes(&mut p).is_some_and(|y| y > 1000.0));
+    let got = p.eval(seen);
+    assert!(!got.contains(":~:"), "{got}");
+    p.s.close();
+    // With an ordinary fragment, for what is closed, and without a match.
+    visit(&w.client, &Navigation::to("http://a.test/#t:~:text=nothing"), |p| {
+        assert!(p.eval("location.hash") == "#t" && p.s.anchor().is_some_and(|y| y > 3000.0));
+        assert!(p.s.overlay().found_now.is_empty());
+        p.updates.clear();
+        p.s.command(Command::Fragment("t:~:text=closed".into()), Instant::now());
+        p.settle();
+        assert_eq!(p.eval("document.querySelector('details').open + location.hash"), "true#t");
+        assert!(goes(p).is_some_and(|y| y > 5000.0));
+    });
+    visit(&w.client, &Navigation::to("http://a.test/around"), |p| {
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("got.join()"), "0,0,0");
+    });
+}
+
+// ----- `javascript:` URLs -----
+
+/// Says where it runs, to the page at the top.
+const CODE: &str = "javascript:void(top.postMessage(`ran in ${location.pathname}#`, '*'))";
+
+/// Goes to [`CODE`] in each way that a document has, with a `target`.
+fn ways(target: &str) -> String {
+    format!("<a id=link target={target} href=\"{CODE}\">link</a>
+        <form target={target} action=\"{CODE}\"><input name=q value=1><button id=form>f</button></form>
+        <form target={target} method=post action=\"{CODE}\"><button id=post>f</button></form>
+        <form action=/no><button id=button formtarget={target} formaction=\" {CODE}\">f</button></form>")
+}
+
+const WAYS: [&str; 4] = ["link", "form", "post", "button"];
+
+impl Page<'_> {
+    /// Whether the code runs, by a click of the user and by one of script. It never
+    /// is a place to go to.
+    fn runs(&mut self, w: &World, want: Option<&str>, about: &str) {
+        self.linger();
+        w.outside.take();
+        self.updates.clear();
+        for id in WAYS {
+            for user in [true, false] {
+                self.eval("heard.length = 0");
+                if user { self.click(id) } else { drop(self.eval(&format!("document.getElementById('{id}').click(); 0"))) }
+                match want {
+                    Some(want) => self.hears(&format!("http://a.test ran in {want}#")),
+                    None => {
+                        self.linger();
+                        assert_eq!(self.eval("heard.join()"), "", "{about}: {id}, by the user: {user}");
+                    }
+                }
+            }
+        }
+        assert!(self.leaves().is_none(), "{about}");
+        assert_eq!(w.outside.urls(), Vec::<String>::new(), "{about}");
+        assert_eq!(self.eval("location.href"), "http://a.test/", "{about}");
+    }
+}
+
+#[test]
+fn code_in_addresses_runs_in_its_document() {
+    for (policy, want) in [
+        ("", Some("/")),
+        ("content-security-policy: script-src 'nonce-n' 'unsafe-inline'", None),
+        ("content-security-policy: script-src 'unsafe-inline'", Some("/")),
+        ("content-security-policy: script-src 'none'", None),
+    ] {
+        let hear = HEAR.replace("<script>", "<script nonce=n>");
+        let w = world(move |_| html(policy, &format!("{hear}{}", ways("_self"))));
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            if policy.contains("'none'") {
+                p.eval("var heard = []; onmessage = e => heard.push(e.data); 0");
+            }
+            p.runs(&w, want, policy);
+        });
+    }
+    // Where a form may go is asked too.
+    let w = framing("content-security-policy: form-action 'self'", &ways("_self"), |_| html("", ""));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.click("form");
+        p.click("post");
+        p.click("button");
+        p.linger();
+        assert_eq!(p.eval("heard.join()"), "");
+        p.click("link");
+        p.hears("http://a.test ran in /#");
+    });
+}
+
+/// A page has no other script than that.
+#[test]
+fn code_in_an_address_alone() {
+    let w = world(|_| html("", "<title>before</title><a id=y href=\" JavaScript:void(document.title='after')\">y</a>"));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.click("y");
+        p.until("document.title", "after");
+    });
+}
+
+/// It runs in another document only if both would let it run, and are of one origin.
+#[test]
+fn code_in_addresses_for_a_frame() {
+    const STRICT: &str = "content-security-policy: script-src 'nonce-n'";
+    for (page, inner, attrs, want) in [
+        ("", "", "src=/in", Some("/in")),
+        (STRICT, "", "src=/in", None),
+        ("", STRICT, "src=/in", None),
+        ("", "", "src=http://b.test/in", None),
+        ("", "", "src=/in sandbox='allow-scripts allow-same-origin'", Some("/in")),
+        ("", "", "src=/in sandbox=allow-scripts", None),
+        ("", "", "src=/in sandbox=allow-same-origin", None),
+        // The empty document has the policy of the page.
+        ("", "", "", Some("blank")),
+        (STRICT, "", "", None),
+        ("", "", "sandbox=allow-same-origin", None),
+        ("", "", "sandbox='allow-scripts allow-same-origin'", Some("blank")),
+    ] {
+        let hear = HEAR.replace("<script>", "<script nonce=n>");
+        let body = format!("{hear}{}<iframe name=in {attrs}></iframe>", ways("in"));
+        let w = world(move |r| match r.url.as_str() {
+            "http://a.test/" => html(page, &body),
+            _ => html(inner, "<p>in"),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| p.runs(&w, want, &format!("{page:?} {inner:?} {attrs}")));
+    }
+}
+
+/// A new tab has nothing that it could run in, and no rights are lent to it.
+#[test]
+fn code_in_addresses_opens_no_tab() {
+    // That is so for a name that nobody has, too.
+    for target in ["_blank", "nobody"] {
+        let w = framing("", &ways(target), |_| html("", ""));
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| p.runs(&w, None, target));
+    }
+}
+
+/// What is to be stored does not run.
+#[test]
+fn code_in_addresses_is_no_download() {
+    let w = framing("", &format!("<a id=y download href=\"{CODE}\">y</a>"), |_| html("", ""));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.click("y");
+        p.eval("y.click(); 0");
+        p.linger();
+        assert_eq!(p.eval("heard.join()"), "");
+    });
+}
+
+/// Addresses lose only the white space of ASCII. With other one before it, it is
+/// a relative address, as script sees it.
+#[test]
+fn code_in_addresses_after_other_white_space() {
+    let places = [
+        "<a id=x href=\"JS\">l</a>",
+        "<form action=\"JS\"><button id=x>l</button></form>",
+        "<form><button formaction=\"JS\" id=x>l</button></form>",
+        "<map name=m><area id=x href=\"JS\" coords=0,0,9,9></map><img usemap=#m>",
+        "<iframe id=x src=\"JS\"></iframe>",
+    ];
+    for (space, code) in [
+        (" ", true), ("\t\r\n ", true), ("\u{b}", true), ("\u{1}", true), ("\u{1f}\u{c}", true),
+        ("\u{85}", false), ("\u{a0}", false), ("\u{1680}", false), ("\u{2003}", false), ("\u{2028}", false),
+        ("\u{202f}", false), ("\u{3000}", false), ("\u{feff}", false),
+    ] {
+        for place in places {
+            let to = format!("{space}java{}script:void(top.postMessage(`ran`, '*'))", if code { "\n" } else { "" });
+            let w = framing("", &format!("<meta charset=utf-8>{}", place.replace("JS", &to)), |_| html("", ""));
+            visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+                p.linger();
+                p.eval("if (x.localName !== 'iframe') x.click(); 0");
+                if code { p.hears("http://a.test ran") } else { p.linger() }
+                assert_eq!(p.eval("heard.join()").contains("ran"), code, "{space:?} {place}");
+            });
+        }
+    }
+}
+
+/// What a frame does to the documents around it.
+#[test]
+fn code_in_addresses_of_a_frame() {
+    let click = tells("for (const id of ['link', 'form', 'post', 'button']) document.getElementById(id).click(); tell('clicked')");
+    let nest = "<iframe src=http://a.test/deep></iframe>";
+    for (attrs, target, want) in [
+        ("src=/in", "_top", true),
+        ("src=/in", "_parent", true),
+        ("src=/in", "_self", true),
+        ("src=http://b.test/in", "_top", false),
+        ("src=http://b.test/in", "_parent", false),
+        // Its engine knows the page only by a stand-in.
+        ("src=http://b.test/nest", "_top", false),
+        ("src=/in sandbox='allow-scripts allow-same-origin allow-forms allow-top-navigation'", "_top", true),
+        ("src=/in sandbox='allow-scripts allow-same-origin allow-forms'", "_top", false),
+        ("src=/in sandbox='allow-scripts allow-forms allow-top-navigation'", "_top", false),
+    ] {
+        let inner = format!("{}{click}", ways(target));
+        let w = framing("", &format!("<iframe {attrs}></iframe>"), move |r| match r.url.as_str() {
+            "http://b.test/nest" => html("", nest),
+            _ => html("", &inner),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            p.until("heard.filter(h => h.endsWith('clicked')).length", "1");
+            p.linger();
+            let ran = p.eval("heard.filter(h => h.includes('ran in')).join()");
+            let place = if target == "_self" { "/in" } else { "/" };
+            let all = vec![format!("http://a.test ran in {place}#"); 4].join(",");
+            assert_eq!(ran, if want { all } else { String::new() }, "{attrs} {target}");
+            assert!(p.leaves().is_none());
+        });
+    }
+}
+
+/// The document that has the element is the one that navigates.
+#[test]
+fn code_as_the_source_of_a_frame() {
+    const STRICT: &str = "content-security-policy: script-src 'nonce-n'";
+    for (page, attrs, want) in [
+        ("", "", "http://a.test ran in blank#"),
+        (STRICT, "", ""),
+        ("", "sandbox='allow-scripts allow-same-origin'", "http://a.test ran in blank#"),
+        ("", "sandbox=allow-scripts", ""),
+        ("", "sandbox=allow-same-origin", ""),
+        ("", "srcdoc='<p>x'", ""),
+    ] {
+        let hear = HEAR.replace("<script>", "<script nonce=n>");
+        let frame = format!("<iframe {attrs} src=\"{CODE}\"></iframe>");
+        // From the parser, and from a script later on.
+        for body in [frame.clone(), String::new()] {
+            let page_text = format!("{hear}<div id=d></div>{body}");
+            let w = world(move |_| html(page, &page_text));
+            visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+                if body.is_empty() {
+                    p.eval(&format!("d.innerHTML = {frame:?}; 0"));
+                }
+                if want.is_empty() { p.linger() } else { p.hears(want) }
+                assert_eq!(p.eval("heard.join()"), want, "{page:?} {attrs}");
+            });
+        }
+    }
+    // In what is there already, which stays.
+    let w = framing("", "<iframe id=one src=/in></iframe><iframe id=two src=http://b.test/in></iframe>", |_| html("", &tells("tell('here')")));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.hears("http://a.test here; http://b.test here");
+        p.linger();
+        w.outside.take();
+        p.eval(&format!("heard.length = 0; var was = one.contentDocument; one.src = two.src = \"{CODE}\"; 0"));
+        p.hears("http://a.test ran in /in#");
+        p.linger();
+        assert_eq!(p.eval("heard.length + ' ' + (was === one.contentDocument)"), "1 true");
+        assert_eq!(w.outside.urls(), Vec::<String>::new());
+    });
+}
+
+/// Nothing else that leads somewhere takes it: not what the user has typed or a
+/// page has asked the browser for.
+#[test]
+fn code_is_no_place_to_go_to() {
+    let w = framing("", "<meta http-equiv=refresh content=\"0; url=javascript:heard.push('refresh')\">", |r| match r.url.as_str() {
+        "http://a.test/away" => (302, "location: javascript:heard.push('redirect')".into(), String::new()),
+        _ => html("", ""),
+    });
+    for to in ["javascript:1", "http://a.test/away"] {
+        let gone = Arrived::fetch(&w.client, &Navigation::to(to), SessionOptions::default());
+        assert!(gone.is_err(), "{to}");
+    }
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.eval("try { open('javascript:heard.push(1)') } catch {} 0");
+        p.linger();
+        assert_eq!(p.eval("heard.join()"), "");
+        assert!(p.leaves().is_none());
+    });
 }

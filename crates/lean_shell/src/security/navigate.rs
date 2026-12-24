@@ -24,6 +24,8 @@ const MAX_SILENCE: Duration = Duration::from_secs(60);
 pub struct Initiator {
     /// Its URL.
     pub url: Url,
+    /// Its origin, which is not that of the URL in a sandbox.
+    pub origin: Origin,
     /// Its referrer policy.
     pub referrer_policy: ReferrerPolicy,
     /// Where it came from. It leads to no address on a more private network.
@@ -35,6 +37,10 @@ pub struct Initiator {
     /// Whether what it leads to may be saved as a file: not out of a sandbox
     /// without `allow-downloads`.
     pub may_save: bool,
+    /// It has not led to this URL: a document of another origin that was there
+    /// has written it, with `pushState` for instance. The page around that
+    /// does not hear of it.
+    pub rewritten: bool,
 }
 
 /// The sandbox of a tab that a sandboxed document has opened without
@@ -67,7 +73,7 @@ impl Initiator {
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
-        Initiator { url, referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true }
+        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false }
     }
 }
 
@@ -116,6 +122,9 @@ pub(crate) fn fetch_document(
     if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || i.url.scheme() == "data") && !web(url) && url.as_str() != "about:blank" && !(saves && url.scheme() == "data") {
         return Err(format!("a web page may not open {}: URLs", url.scheme()));
     }
+    // Where others lead the frame is not for the page around it to know.
+    let quiet = frame.filter(|f| !initiator.is_some_and(|i| !i.rewritten && f.is_led_by(&i.origin))).map(Embedding::silent);
+    let frame = quiet.as_ref().or(frame);
     let mut policy = initiator.map(|i| i.referrer_policy).unwrap_or_default();
     let mut current = url.clone();
     let mut cross_site = false;
@@ -127,7 +136,7 @@ pub(crate) fn fetch_document(
             }
         }
         if let Some(frame) = frame {
-            frame.admit(&mut current, hop > 0)?;
+            frame.admit(&mut current, (hop > 0).then_some(url))?;
         }
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         let mut request = Request::get(current.as_str());
@@ -228,7 +237,7 @@ pub(super) fn redirect_target(status: u16, location: Option<&str>, current: &Url
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
     }
-    let target = current.join(location?.trim()).map(|mut next| {
+    let target = current.join(location?).map(|mut next| {
         if next.fragment().is_none() {
             next.set_fragment(current.fragment());
         }

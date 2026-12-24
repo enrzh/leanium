@@ -79,6 +79,8 @@ pub struct Probe {
     hit: Option<(u32, Option<(Frag, f32)>)>,
     /// `point` at the time of the hit, inside of transforms.
     at: Point,
+    /// Where the box that was hit begins.
+    corner: Point,
 }
 
 impl Probe {
@@ -88,6 +90,7 @@ impl Probe {
             clips: Vec::new(),
             hit: None,
             at: point,
+            corner: Point::new(0.0, 0.0),
         }
     }
 
@@ -102,6 +105,11 @@ impl Probe {
     pub fn leave(&mut self) {
         self.clips.pop();
     }
+}
+
+/// An `<a>` or `<area>` with `href`.
+fn is_link(doc: &Document, n: NodeId) -> bool {
+    matches!(doc.tag(n), Some(atoms::A | atoms::AREA)) && doc.attr(n, atoms::HREF).is_some()
 }
 
 fn holds(r: Rect, p: Point) -> bool {
@@ -125,6 +133,7 @@ impl Painter<'_> {
         if seen && st.text.pointer_events != PointerEvents::None {
             p.hit = Some((id, text));
             p.at = p.point;
+            p.corner = Point::new(r.x, r.y);
         }
     }
 
@@ -139,6 +148,14 @@ impl Painter<'_> {
             }
         }
         best.1
+    }
+
+    /// The same in the order of the text, which is not that of the distances
+    /// where it goes to the left.
+    fn ordered_edges(&mut self, f: &Frag) -> Vec<(usize, f32)> {
+        let mut all = self.edges_of(f);
+        all.sort_by_key(|e| e.0);
+        all
     }
 
     /// The character boundaries of a piece of text and their distances from
@@ -269,13 +286,14 @@ impl LayoutResult {
             }
             at = b.parent;
         };
-        let is_link = |n: &NodeId| {
-            matches!(doc.tag(*n), Some(atoms::A | atoms::AREA))
-                && doc.attr(*n, atoms::HREF).is_some()
-        };
         let nodes = Nodes {
             doc,
             flat: self.flat,
+        };
+        let inside = Point::new(probe.at.x - probe.corner.x, probe.at.y - probe.corner.y);
+        let node = match at == id && text.is_none() {
+            true => self.inline_beside(&nodes, id, node, inside).unwrap_or(node),
+            false => node,
         };
         let own = std::iter::once(node).chain(nodes.ancestors(node));
         let st = p.st(id);
@@ -301,11 +319,53 @@ impl LayoutResult {
         };
         Some(HitResult {
             node,
-            link_href_node: own.into_iter().find(is_link),
+            link_href_node: own.into_iter().find(|n| is_link(doc, *n)),
             cursor,
             text_offset,
             scroll_node,
         })
+    }
+
+    /// The inline element around a block next to which a point is, in the box
+    /// `id` of `node`: all of the room beside the block belongs to it.
+    fn inline_beside(&self, nodes: &Nodes, id: u32, node: NodeId, p: Point) -> Option<NodeId> {
+        let t = &self.tree;
+        if t.b(id).kind != Kind::Block || t.b(id).has(INLINE_KIDS) {
+            return None;
+        }
+        let y = p.y + self.scroll_of(id).y;
+        // Not next to it in the padding of the box.
+        let (st, w) = (&self.styles[t.b(id).style as usize], t.b(id).w);
+        let left = st.visual.border_left_width + st.padding().left.resolve(w);
+        let right = st.visual.border_right_width + st.padding().right.resolve(w);
+        if p.x < left || p.x >= w - right {
+            return None;
+        }
+        let mut c = t.b(id).first;
+        while c != NONE {
+            let b = t.b(c);
+            let own = NodeId::from_index(b.node as usize).filter(|_| b.node != 0);
+            c = b.next;
+            let Some(own) = own.filter(|_| b.in_flow() && b.kind != Kind::Inline) else {
+                continue;
+            };
+            let m = self.styles[b.style as usize].margin();
+            let of = |v: &lean_style::LengthOrAuto| v.resolve(t.b(id).w).unwrap_or(0.0).max(0.0);
+            if y < b.y - of(m.top) || y >= b.y + b.h + of(m.bottom) {
+                continue;
+            }
+            // Links with nothing but the block in them have no box, but not
+            // everything without a box is inline.
+            let inline = |n: &NodeId| {
+                let of = |b: &BoxRec| b.kind == Kind::Inline && b.node as usize == n.index();
+                is_link(nodes.doc, *n) || t.boxes.iter().any(of)
+            };
+            let mut around = nodes.ancestors(own).take_while(|n| *n != node);
+            if let Some(n) = around.find(inline) {
+                return Some(n);
+            }
+        }
+        None
     }
 
     /// The place in the document of an offset in `Tree::text`.
@@ -392,6 +452,217 @@ impl LayoutResult {
             }
         }
         out
+    }
+
+    /// The rectangles that show each of many pieces of text, such as what a
+    /// search has found: like [`selection_rects`](Self::selection_rects) for
+    /// each, but all of them in one walk through the boxes. Text that cannot
+    /// be selected counts as well.
+    ///
+    /// A piece goes from its first place to a later one. With `within`, in
+    /// page coordinates, only the rectangles that touch it are returned, and
+    /// what is above or below costs next to nothing.
+    pub fn text_rects(
+        &self,
+        doc: &Document,
+        fonts: &FontContext,
+        pieces: &[(TextPosition, TextPosition)],
+        within: Option<Rect>,
+    ) -> Vec<Vec<Rect>> {
+        let mut out = vec![Vec::new(); pieces.len()];
+        let index = |p: &TextPosition| p.node.index() as u32;
+        // By the node that they start in, and where those end that go on.
+        let mut starts: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut ends: HashMap<u32, bool> = HashMap::new();
+        for (i, (from, to)) in pieces.iter().enumerate() {
+            starts.entry(index(from)).or_default().push(i as u32);
+            if from.node != to.node {
+                ends.insert(index(to), false);
+            }
+        }
+        if !ends.is_empty() {
+            self.texts_until(|id| {
+                if let Some(there) = ends.get_mut(&self.tree.b(id).node) {
+                    *there = true;
+                }
+                false
+            });
+        }
+        let mut open: Vec<(u32, bool)> = Vec::new();
+        let mut before = 0;
+        // The text boxes with a part of any piece.
+        let mut found: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut look = |id: u32| {
+            let node = self.tree.b(id).node;
+            if node != before {
+                before = node;
+                open.retain(|(_, ended)| !ended);
+                let new = starts.remove(&node).unwrap_or_default();
+                open.extend(new.into_iter().map(|i| (i, false)));
+                for (i, ended) in &mut open {
+                    let (from, to) = &pieces[*i as usize];
+                    // Without a box there, or with one before, only the start
+                    // is shown.
+                    let last = index(to);
+                    let ahead = last != index(from) && ends.get(&last) == Some(&true);
+                    *ended |= last == node || !ahead;
+                }
+                if let Some(there) = ends.get_mut(&node) {
+                    *there = false;
+                }
+            }
+            if !open.is_empty() && self.may_touch(id, within) {
+                found.push((id, open.iter().map(|o| o.0).collect()));
+            }
+            open.is_empty() && starts.is_empty()
+        };
+        if self.tree.tops.is_empty() {
+            self.texts_until(look);
+        } else {
+            let mut texts: HashMap<u32, Vec<u32>> = HashMap::new();
+            self.texts_until(|id| {
+                texts.entry(self.tree.b(id).node).or_default().push(id);
+                false
+            });
+            for n in self.nodes(doc).descendants(doc.root()) {
+                let own = texts.get(&(n.index() as u32));
+                if own.into_iter().flatten().any(|id| look(*id)) {
+                    break;
+                }
+            }
+        }
+        if found.is_empty() {
+            return out;
+        }
+        let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
+        // All that are in the lines of one block at once.
+        let mut rest = &found[..];
+        while let Some((id, _)) = rest.first() {
+            let block = self.tree.frame_of(*id);
+            let same = |f: &&(u32, Vec<u32>)| self.tree.frame_of(f.0) == block;
+            let (now, later) = rest.split_at(rest.iter().take_while(same).count());
+            rest = later;
+            self.rects_in(&mut p, doc, block, now, pieces, within, &mut out);
+        }
+        out
+    }
+
+    /// Whether the lines that a text box is in can touch `within`.
+    fn may_touch(&self, id: u32, within: Option<Rect>) -> bool {
+        let t = &self.tree;
+        let Some(within) = within.filter(|_| !t.turns) else {
+            return true;
+        };
+        let block = t.frame_of(id);
+        let lines = t.boxes.get(block as usize).and_then(|b| {
+            let ifc = t.ifcs.get(b.aux as usize)?;
+            t.lines.get(ifc.line_start as usize..ifc.line_end as usize)
+        });
+        let Some([first, .., last] | [first @ last]) = lines else {
+            return false;
+        };
+        let own = Rect::new(0.0, first.y, 0.0, last.y + last.h - first.y);
+        let r = self.on_page(block, own, true);
+        r.bottom() >= within.y && r.y <= within.bottom()
+    }
+
+    /// Adds the parts of `pieces` that are in some text boxes of one block.
+    #[allow(clippy::too_many_arguments)]
+    fn rects_in(
+        &self,
+        p: &mut Painter,
+        doc: &Document,
+        block: u32,
+        texts: &[(u32, Vec<u32>)],
+        pieces: &[(TextPosition, TextPosition)],
+        within: Option<Rect>,
+        out: &mut [Vec<Rect>],
+    ) {
+        let t = &self.tree;
+        let ifc = t.boxes.get(block as usize);
+        let Some(ifc) = ifc.and_then(|b| t.ifcs.get(b.aux as usize)) else {
+            return;
+        };
+        // What they are in the text that is shown: start, end, piece.
+        let mut parts: HashMap<u32, Vec<(usize, usize, u32)>> = HashMap::new();
+        for (id, all) in texts {
+            let b = t.b(*id);
+            let st = &self.styles[b.style as usize];
+            if st.text.visibility != lean_style::Visibility::Visible {
+                continue;
+            }
+            let Some((start, stop)) = self.text_range(*id) else {
+                continue;
+            };
+            let node = NodeId::from_index(b.node as usize).and_then(|n| doc.text(n));
+            let Some((source, shown)) = node.zip(t.text.get(start..stop)) else {
+                continue;
+            };
+            let (skipped, piece) = self.piece(*id, source);
+            let map = pairs(shown, piece, st);
+            let at = |place: &TextPosition| {
+                let i = map.partition_point(|p| skipped + p.1 < place.offset);
+                start + map.get(i).map_or(shown.len(), |p| p.0)
+            };
+            let own = |i: &u32| {
+                let (from, to) = pieces.get(*i as usize)?;
+                let here = |p: &TextPosition| p.node.index() as u32 == b.node;
+                let first = if here(from) { at(from) } else { start };
+                let end = if here(to) { at(to) } else { stop };
+                (first < end).then_some((first, end, *i))
+            };
+            let mut own: Vec<_> = all.iter().filter_map(own).collect();
+            own.sort_unstable();
+            if !own.is_empty() {
+                parts.insert(*id, own);
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let lines = t.lines.get(ifc.line_start as usize..ifc.line_end as usize);
+        let top = self.on_page(block, Rect::new(0.0, 0.0, 0.0, 0.0), true).y;
+        for l in lines.unwrap_or(&[]) {
+            let seen = |w: Rect| t.turns || top + l.y + l.h >= w.y && top + l.y <= w.bottom();
+            if !within.is_none_or(seen) {
+                continue;
+            }
+            for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text) {
+                let Some(own) = parts.get(&f.id) else {
+                    continue;
+                };
+                let (a, z) = (f.a as usize, (f.a + f.b) as usize);
+                // Pieces that overlap may end later than those after them.
+                let ordered = own.windows(2).all(|w| w[0].1 <= w[1].1);
+                let skip = match ordered {
+                    true => own.partition_point(|o| o.1 <= a),
+                    false => 0,
+                };
+                let own = own[skip..].iter().take_while(|o| o.0 < z);
+                let mut edges: Option<Vec<(usize, f32)>> = None;
+                for &(first, end, i) in own.filter(|o| o.1 > a) {
+                    let edges = edges.get_or_insert_with(|| p.ordered_edges(f));
+                    let side = |at: usize| {
+                        let at = at.clamp(a, z) - a;
+                        let i = edges.partition_point(|e| e.0 < at);
+                        edges.get(i).map_or(0.0, |e| e.1)
+                    };
+                    let (x, y) = (side(first), side(end));
+                    let (left, right) = (x.min(y), x.max(y));
+                    let r = Rect::new(f.x + left, l.y, right - left, l.h);
+                    let r = self.on_page(block, r, true);
+                    let touches = |w: Rect| {
+                        r.right() >= w.x
+                            && r.x <= w.right()
+                            && r.bottom() >= w.y
+                            && r.y <= w.bottom()
+                    };
+                    if within.is_none_or(touches) {
+                        out[i as usize].push(r);
+                    }
+                }
+            }
+        }
     }
 
     /// Visits the text boxes of nodes in the order of the boxes until
@@ -482,7 +753,7 @@ impl LayoutResult {
                 if f.kind != FragKind::Text || f.id != id || z <= first || a >= end {
                     continue;
                 }
-                let edges = p.edges_of(f);
+                let edges = p.ordered_edges(f);
                 let side = |at: usize| {
                     let at = at.clamp(a, z) - a;
                     edges.iter().find(|e| e.0 >= at).map_or(0.0, |e| e.1)

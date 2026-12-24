@@ -305,3 +305,35 @@ fn stale_ids_are_harmless() {
     );
     assert_eq!(serialize(&d, a), "");
 }
+
+#[test]
+fn ids_that_are_held_are_not_given_out() {
+    let mut doc = Document::new();
+    let [early, held, after] = [(); 3].map(|()| doc.create_element("i"));
+    doc.remove(early).unwrap();
+    doc.hold_ids(true);
+    doc.remove(held).unwrap();
+    // What was free before can be used, what goes now cannot.
+    assert_eq!(doc.create_element("b"), early);
+    let new = doc.create_element("b");
+    assert_ne!(new, held);
+    doc.remove(new).unwrap();
+    assert_eq!((doc.held_count(), doc.is_alive(held)), (2, false));
+    doc.shrink_to_fit();
+    assert!(doc.create_element("b").index() > new.index());
+    doc.hold_ids(false);
+    assert_eq!(doc.held_count(), 0);
+    let mut again = [doc.create_element("b"), doc.create_element("b")];
+    again.sort();
+    assert_eq!(again, [held, new]);
+    assert!(doc.is_alive(after));
+}
+
+#[test]
+fn a_namespace_without_a_prefix_does_not_hide_an_attribute() {
+    let mut doc = Document::new();
+    let e = doc.create_element("i");
+    doc.set_attr_qualified(e, "http://www.w3.org/2000/svg", "title", "x").unwrap();
+    // Whoever looks by its name alone has to look closer.
+    assert!(doc.has_rare_names(e));
+}

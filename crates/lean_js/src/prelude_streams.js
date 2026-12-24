@@ -708,7 +708,7 @@
 
     class ReadableStreamDefaultController {
       #c;
-      constructor(...[key, c]) { guard(key); this.#c = c; }
+      constructor(key = undefined, c = undefined) { guard(key); this.#c = c; }
       static { controllerOf = (it) => it.#c; }
       get desiredSize() { return desired(this.#c); }
       close() {
@@ -723,7 +723,7 @@
     }
     class ReadableByteStreamController {
       #c;
-      constructor(...[key, c]) { guard(key); this.#c = c; }
+      constructor(key = undefined, c = undefined) { guard(key); this.#c = c; }
       get byobRequest() { return requestFor(this.#c)?.self ?? null; }
       get desiredSize() { return desired(this.#c); }
       close() {
@@ -743,7 +743,7 @@
     }
     class ReadableStreamBYOBRequest {
       #q;
-      constructor(...[key, q]) { guard(key); this.#q = q; }
+      constructor(key = undefined, q = undefined) { guard(key); this.#q = q; }
       static { requestOf = (it) => it.#q; }
       get view() { return this.#q.view; }
       respond(count) {
@@ -1274,7 +1274,7 @@
     }
     class WritableStreamDefaultController {
       #c;
-      constructor(...[key, c]) { guard(key); this.#c = c; }
+      constructor(key = undefined, c = undefined) { guard(key); this.#c = c; }
       static { sinkOf = (it) => it.#c; }
       get signal() { return this.#c.aborter.signal; }
       error(e = undefined) { failSink(this.#c, e); }
@@ -1496,7 +1496,7 @@
     defineProperty(TransformStream, 'length', { value: 0 });
     class TransformStreamDefaultController {
       #t;
-      constructor(...[key, t]) { guard(key); this.#t = t; }
+      constructor(key = undefined, t = undefined) { guard(key); this.#t = t; }
       static { transformer = (it) => it.#t; }
       get desiredSize() { return desired(readable(this.#t.readable).controller); }
       enqueue(chunk = undefined) { this.#t.enqueue(chunk); }

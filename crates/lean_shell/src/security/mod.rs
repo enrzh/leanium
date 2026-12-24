@@ -11,6 +11,7 @@
 //!   requests.
 //! * `navigate`: fetching the document.
 //! * `frame`: documents in frames: who may embed whom, `sandbox`, third parties.
+//! * `fullscreen`: which documents may fill the screen (Permissions Policy).
 //! * `socket`: WebSockets.
 //!
 //! # Requests ahead of time
@@ -59,6 +60,7 @@ mod ahead;
 mod csp;
 mod fetch;
 mod frame;
+mod fullscreen;
 mod integrity;
 mod navigate;
 mod origin;
@@ -66,6 +68,16 @@ mod page;
 mod script;
 mod socket;
 mod timing;
+mod violation;
+
+/// Whether `require-trusted-types-for` and `trusted-types` count. Off until the
+/// engine has passed its second review; only tests switch it on.
+#[doc(hidden)]
+pub static TRUSTED_TYPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn has_trusted_types() -> bool {
+    TRUSTED_TYPES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub use csp::{CspSubject, CspUse, Policy};
 pub use fetch::{

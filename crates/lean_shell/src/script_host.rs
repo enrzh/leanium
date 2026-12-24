@@ -17,7 +17,7 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, TopLayerKind, UserState, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
@@ -197,6 +197,8 @@ pub(crate) struct Services {
     pub sockets: Vec<SocketOrder>,
     /// Scripts that workers need.
     pub worker_scripts: Vec<WorkerRequest>,
+    /// What came with the scripts of workers from the network.
+    pub worker_pages: HashMap<u32, PageSecurity>,
     pub bell: Bell,
     /// Workers made so far.
     pub workers: usize,
@@ -435,6 +437,7 @@ impl Services {
             aborted: Vec::new(),
             sockets: Vec::new(),
             worker_scripts: Vec::new(),
+            worker_pages: HashMap::new(),
             bell: Bell::default(),
             workers: 0,
             group: BroadcastGroup::default(),
@@ -880,6 +883,12 @@ impl ShellHost {
         Ref::map(self.services.borrow(), |s| &*s.page.security)
     }
 
+    /// What says whether a worker needs trusted types: what came with its script
+    /// if it is from the network, else the page.
+    fn of_worker(&self, worker: u32) -> Ref<'_, PageSecurity> {
+        Ref::map(self.services.borrow(), |s| s.worker_pages.get(&worker).unwrap_or(&s.page.security))
+    }
+
     fn update_layout(&mut self, view: &DomView) {
         self.update(view, true);
     }
@@ -1066,7 +1075,7 @@ pub(crate) fn user_state(s: ElementState) -> UserState {
         user_valid: s.contains(ElementState::USER_VALID),
         user_invalid: s.contains(ElementState::USER_INVALID),
         target: s.contains(ElementState::TARGET),
-        fullscreen: false,
+        fullscreen: s.contains(ElementState::FULLSCREEN),
     }
 }
 
@@ -1186,6 +1195,35 @@ impl JsHost for ShellHost {
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
         self.security().allows_content(check)
+    }
+
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.security().trusted_types()
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.security().allows_trusted_policy(name, again)
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        self.security().trusted_types_violated(sink, text)
+    }
+
+    fn worker_trusted_types(&mut self, worker: u32, _: &str) -> Option<TrustedTypes> {
+        Some(self.of_worker(worker).trusted_types())
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        // The event is for the worker, and not from here.
+        self.of_worker(worker).silent().trusted_types_violated(sink, text)
+    }
+
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.of_worker(worker).silent().allows_trusted_policy(name, again)
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.security().allows_fullscreen()
     }
 
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {

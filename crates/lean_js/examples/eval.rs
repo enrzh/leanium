@@ -1,11 +1,16 @@
 //! Runs scripts against a page: `eval [--html <markup>] <expression>...`.
 //! Prints each result, uncaught errors and the console.
 
+#[macro_use]
+#[path = "../tests/common/free.rs"]
+mod free;
+
 use lean_js::{FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel};
 
 struct Host(std::time::Instant);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn fetch(&mut self, _: FetchRequest) -> Result<(), String> {
         Err("no network here".to_owned())
     }

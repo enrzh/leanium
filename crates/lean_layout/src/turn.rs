@@ -482,7 +482,9 @@ impl Engine<'_> {
     ) -> Option<f32> {
         use lean_style::Size::{Auto, FitContent, MaxContent, MinContent};
         let own = &self.st(id).layout.width;
-        if !matches!(own, Auto | FitContent | MaxContent | MinContent) {
+        if !matches!(own, Auto | FitContent | MaxContent | MinContent)
+            && !crate::sized::is_auto(own)
+        {
             return None;
         }
         let c = self.t.b(id).first;

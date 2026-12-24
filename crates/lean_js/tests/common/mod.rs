@@ -1,6 +1,9 @@
 //! Shared helpers: a host with virtual time that records what it is told.
 #![allow(dead_code)]
 
+#[macro_use]
+mod free;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -33,6 +36,7 @@ pub struct Record {
 pub struct TestHost(pub Rc<RefCell<Record>>);
 
 impl JsHost for TestHost {
+    no_trusted_types!();
     fn draws_canvas(&mut self) -> bool {
         self.0.borrow().draws
     }

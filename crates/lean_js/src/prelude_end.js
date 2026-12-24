@@ -200,7 +200,7 @@
     function () { return apply(work().receive, undefined, arguments); },
     (url, worker, type, bytes) => {
       if (worker === undefined) {
-        const blob = objectUrls.get(withoutFragment(url));
+        const blob = objectUrls.get(beforeHash(url));
         return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
       }
       if (bytes !== undefined) {
@@ -235,7 +235,7 @@
       if (call === 16) {
         const name = arguments[2];
         const found = [...document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object')].filter((e) => {
-          const own = e.getAttribute('name');
+          const own = ownAttr(e, 'name');
           return own === name || e.id === name && (e.localName === 'object' || e.localName === 'img' && own !== '');
         });
         if (found.length > 1) return asList('HTMLCollection', found);
@@ -252,7 +252,13 @@
         fullscreen();
         return internals.fullscreenChanged(name);
       }
+      if (call === 28) {
+        window.event = undefined;
+        for (const forget of whenStopped) forget();
+        return;
+      }
       if (call === 20) return internals.isValid(name);
+      if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);
       if (call === 21) {
         the('trustedTypes');
@@ -266,6 +272,11 @@
         } catch {
           return undefined;
         }
+      }
+      if (call === 26 || call === 27) {
+        // These may throw.
+        the('trustedTypes');
+        return call === 26 ? internals.typedSink(name, arguments[2], arguments[3]) : internals.typedAttribute(name, arguments[2], arguments[3], arguments[4]);
       }
       if (call === 23) {
         const [, target, disposition, statusCode, lineNumber, columnNumber, documentURI, referrer, blockedURI, effectiveDirective,

@@ -47,7 +47,12 @@ impl Driver {
                 continue;
             };
             let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
-            let rules = self.minder.rules.get(&request.worker).map_or(&self.security, |r| &r.imports).clone();
+            let rules = match self.minder.rules.get(&request.worker) {
+                Some(rules) => rules.imports.clone(),
+                // The page starts it.
+                None if first => self.security.clone(),
+                None => Arc::new(self.security.silent()),
+            };
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
         }
     }
@@ -62,7 +67,7 @@ impl Driver {
             return rules.requests.clone();
         }
         if !worker.is_opaque() || self.security.origin().is_opaque() {
-            return self.security.clone();
+            return Arc::new(self.security.silent());
         }
         let own = Arc::new(self.security.of_opaque_worker());
         self.minder.rules.insert(worker.id, Rules { imports: own.clone(), requests: own.clone() });
@@ -85,14 +90,16 @@ impl Driver {
         if first {
             let running: HashSet<u32> = self.js.workers().iter().map(|w| w.id()).collect();
             self.minder.rules.retain(|id, _| running.contains(id));
+            self.services.borrow_mut().worker_pages.retain(|id, _| running.contains(id));
             self.minder.stopped.retain(|id| running.contains(id));
             let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
             if let Some(url) = url {
-                let own = PageSecurity::new(&url, &response.headers, None);
+                let own = PageSecurity::new(&url, &response.headers, None).beside(&self.security);
                 allow_eval = own.allows_eval() && own.allows_wasm();
                 let imports = Arc::new(self.security.for_worker(&url, &response.headers));
                 let requests = Arc::new(self.security.of_worker(&url, &response.headers));
                 self.minder.rules.insert(worker, Rules { imports, requests });
+                self.services.borrow_mut().worker_pages.insert(worker, own);
             }
         }
         // Scripts of workers are always UTF-8.

@@ -7,6 +7,10 @@
 //! `one <jit|jitless> <default|small> <startup|micro|dom|framed> [rounds]` for a
 //! single one (`framed` is `dom` in a page with a frame that has script), or with `html` for a page that runs the suites in a browser.
 
+#[macro_use]
+#[path = "../tests/common/free.rs"]
+mod free;
+
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -219,6 +223,7 @@ fn startup(config: JsConfig) {
 struct WorkerHost;
 
 impl JsHost for WorkerHost {
+    no_trusted_types!();
     fn log(&mut self, _level: LogLevel, message: &str) {
         println!("{message}");
     }
