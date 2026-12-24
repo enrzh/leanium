@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -344,6 +345,9 @@ struct Open {
     title: String,
     /// A page fills the screen.
     full: Full,
+    /// Tells of Escape as long as it does.
+    #[cfg(target_os = "macos")]
+    watch: Option<lean_sys::EscapeWatch>,
     cursor: CursorIcon,
     /// The caret, while there is one and input methods may compose text.
     caret: Option<lean_paint::Rect>,
@@ -352,6 +356,8 @@ struct Open {
 struct App {
     args: Args,
     proxy: EventLoopProxy<Wake>,
+    /// Escape went down in fullscreen.
+    escape: Arc<AtomicBool>,
     open: Option<Open>,
     runner: Option<Runner>,
     mods: Mods,
@@ -440,6 +446,8 @@ impl App {
             browser,
             title: String::new(),
             full: Full::No,
+            #[cfg(target_os = "macos")]
+            watch: None,
             cursor: CursorIcon::Default,
             caret: None,
         });
@@ -523,6 +531,19 @@ impl App {
         if title != o.title {
             o.window.set_title(&title);
             o.title = title;
+        }
+        if self.escape.swap(false, Ordering::Relaxed) {
+            o.browser.escape_seen();
+        }
+        #[cfg(target_os = "macos")]
+        if o.browser.fullscreen().is_none() || self.runner.is_some() {
+            o.watch = None;
+        } else if o.watch.is_none() {
+            let (escape, proxy) = (self.escape.clone(), self.proxy.clone());
+            o.watch = lean_sys::watch_escape(Box::new(move || {
+                escape.store(true, Ordering::Relaxed);
+                let _ = proxy.send_event(Wake);
+            }));
         }
         // The user can leave with the window as well.
         let there = o.window.fullscreen().is_some();
@@ -675,6 +696,10 @@ impl ApplicationHandler<Wake> for App {
         let forced = self.args.scale;
         let Some(o) = &mut self.open else { return };
         let b = &mut o.browser;
+        // This may be the key itself.
+        if self.escape.swap(false, Ordering::Relaxed) {
+            b.escape_seen();
+        }
         let now = Instant::now();
         let scale = scale_of(&o.window, forced);
         let mut keep = true;
@@ -851,6 +876,7 @@ fn main() -> ExitCode {
     };
     let mut app = App {
         proxy: el.create_proxy(),
+        escape: Arc::default(),
         runner: args.script.take().map(Runner::new),
         args,
         open: None,

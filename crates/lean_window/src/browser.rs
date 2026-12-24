@@ -2966,6 +2966,16 @@ impl Browser {
         true
     }
 
+    /// Escape went down, whoever keeps it: an input method may want the first one
+    /// for its list. In fullscreen the user is out at once. The press and the
+    /// release may still come here, and do nothing more.
+    pub fn escape_seen(&mut self) {
+        if self.fullscreen().is_some() {
+            self.escaped = true;
+            self.escape();
+        }
+    }
+
     /// Out of fullscreen, and of what an input method is at.
     fn escape(&mut self) {
         self.leave_fullscreen();

@@ -530,3 +530,36 @@ fn the_end_of_a_composition_is_no_click() {
         t.until("fullscreen", |b| b.fullscreen().is_some());
     }
 }
+
+/// The browser hears of Escape before the window does. Whatever of the key comes
+/// after that is for nobody.
+#[test]
+fn escape_that_was_seen_before() {
+    for comes in ["both", "release", "nothing"] {
+        let mut t = Bench::at(&page());
+        t.b.escape_seen();
+        assert_eq!(t.eval("keys.join()"), "", "it means nothing without fullscreen");
+        t.fill();
+        t.b.escape_seen();
+        assert_eq!(t.b.fullscreen(), None);
+        let (k, m) = parse_key("Escape").unwrap();
+        if comes == "both" {
+            t.b.key(&k, m, Instant::now());
+            t.b.key_again(&k, m, Instant::now());
+        }
+        if comes != "nothing" {
+            t.b.key_up(&k, m);
+        }
+        t.is_out();
+        assert_eq!(t.eval("keys.join()"), "", "{comes}");
+        // The next one is the page's again, if this one has ended.
+        if comes != "nothing" {
+            t.key("Escape");
+            assert_eq!(t.eval("keys.join()"), "keydownEscape,keyupEscape");
+        }
+        // And again.
+        t.fill();
+        t.b.escape_seen();
+        t.is_out();
+    }
+}
