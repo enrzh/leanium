@@ -775,12 +775,112 @@ impl<'a> Painter<'a> {
 
     /// What moves a sticky box at (`x`, `y`); `None` if nothing does.
     fn stick(&self, id: u32, x: f32, y: f32) -> Option<Stick> {
+        let by = self.carried(id);
+        self.stick_in(id, x, y, by)
+    }
+
+    /// How far a sticky box is moved with others around it, inside of the box
+    /// that scrolls both.
+    fn carried(&self, id: u32) -> Point {
+        /// More of them inside of each other do not count.
+        const MOST: usize = 32;
+        let t = self.t;
+        let mut by = Point::new(0.0, 0.0);
+        let mut around = Vec::new();
+        let mut p = t.b(id).parent;
+        while p != NONE && !self.is_port(p) {
+            if self.st(p).layout.position == Position::Sticky && around.len() < MOST {
+                around.push(p);
+            }
+            p = t.b(p).parent;
+        }
+        if p == NONE {
+            return by;
+        }
+        for k in around.into_iter().rev() {
+            let (x, y) = t.offset_to(k, p);
+            let stick = self.stick_in(k, x + by.x, y + by.y, by);
+            let d = stick.map_or(Point::new(0.0, 0.0), |s| s.offset());
+            by = Point::new(by.x + d.x, by.y + d.y);
+        }
+        by
+    }
+
+    /// Whether boxes stick to the edges of this one.
+    fn is_port(&self, id: u32) -> bool {
+        self.t.b(id).has(CLIP) && crate::finish::scrolls(self.st(id))
+    }
+
+    /// How far sticking moves a box: its own, and that of everything around
+    /// it, on the screen.
+    pub fn stuck(&mut self, id: u32) -> Point {
+        let t = self.t;
+        let mut turns = Vec::new();
+        let (mut sticky, mut at, mut pinned) = (Vec::new(), id, NONE);
+        while at != NONE {
+            let st = self.st(at);
+            if t.b(at).kind != Kind::Inline && st.is_transformed() {
+                turns.push(at);
+            }
+            if st.layout.position == Position::Sticky {
+                sticky.push((at, turns.len()));
+            }
+            if self.pinned(at) {
+                pinned = at;
+                break;
+            }
+            at = t.b(at).parent;
+        }
+        // Outer ones first, as they carry the others.
+        let zero = Point::new(0.0, 0.0);
+        let mut moves: Vec<(u32, Point)> = Vec::new();
+        let mut carried = zero;
+        for (id, inside) in sticky.into_iter().rev() {
+            self.turned = u32::from(turns.len() > inside);
+            let (mut x, mut y) = t.offset_to(id, NONE);
+            if pinned != NONE {
+                (x, y) = (x + self.port.x, y + self.port.y);
+            }
+            let stick = self.stick(id, x + carried.x, y + carried.y);
+            let d = stick.map_or(zero, |s| s.offset());
+            carried = Point::new(carried.x + d.x, carried.y + d.y);
+            moves.push((id, d));
+        }
+        self.turned = 0;
+        // Transforms turn what happens inside of them.
+        let mut out = zero;
+        let mut at = id;
+        let none = moves.iter().all(|m| m.1 == zero);
+        turns.reverse();
+        while at != NONE && !none {
+            if turns.pop_if(|t| *t == at).is_some() {
+                let b = t.b(at);
+                let m = transform(self.st(at), Rect::new(0.0, 0.0, b.w, b.h));
+                out = Affine::new(m.a, m.b, m.c, m.d, 0.0, 0.0).apply(out);
+            }
+            if let Some((_, d)) = moves.pop_if(|m| m.0 == at) {
+                out = Point::new(out.x + d.x, out.y + d.y);
+            }
+            // Those further out turn it, too.
+            at = match moves.is_empty() && turns.is_empty() {
+                true => NONE,
+                false => t.b(at).parent,
+            };
+        }
+        match out.x.is_finite() && out.y.is_finite() {
+            true => out,
+            false => zero,
+        }
+    }
+
+    /// See [`stick`](Self::stick); `by` is part of the position already.
+    fn stick_in(&self, id: u32, x: f32, y: f32, by: Point) -> Option<Stick> {
         let t = self.t;
         let b = *t.b(id);
         // The nearest box that scrolls.
         let mut port = self.port;
         let mut p = t.frame_of(id);
-        while p != NONE && !(t.b(p).has(CLIP) && crate::finish::scrolls(self.st(p))) {
+        while p != NONE && !self.is_port(p) {
             if is_inner(self.st(p)) {
                 return None;
             }
@@ -789,13 +889,14 @@ impl<'a> Painter<'a> {
         if p != NONE {
             let (dx, dy) = t.offset_to(id, p);
             let s = self.scrolled(p);
-            let k = t.b(p);
-            let by = self.edges(p).border;
+            // Its padding stays free, as in other browsers.
+            let r = self.r.port(p);
+            let edge = self.edges(p).padding;
             port = Rect::new(
-                x - dx + s.x + by[3],
-                y - dy + s.y + by[0],
-                k.w - by[1] - by[3],
-                k.h - by[0] - by[2],
+                x - by.x - dx + s.x + r.x + edge[3],
+                y - by.y - dy + s.y + r.y + edge[0],
+                (r.width - edge[1] - edge[3]).max(0.0),
+                (r.height - edge[0] - edge[2]).max(0.0),
             );
         } else if self.turned > 0 {
             return None;
@@ -824,26 +925,31 @@ impl<'a> Painter<'a> {
             hold,
         };
         let (cx, cy) = (x - dx, y - dy);
+        let (mut w, mut h) = (k.w - all(1), k.h - all(2));
+        let (mut left, mut up) = (all(3), all(0));
+        if c == p {
+            // Of the box that scrolls it, all there is to scroll to counts.
+            if let Some(s) = self.r.scroller(p) {
+                let r = self.r.port(p);
+                w = w.max(r.x + s.w - e.padding[1]);
+                h = h.max(r.y + s.h - e.padding[2]);
+                (left, up) = (left + s.x, up + s.y);
+            }
+        }
         Some(Stick {
             axes: [
                 axis(
                     x,
                     b.w,
                     port.right() - port.x,
-                    (
-                        cx + all(3) + m(margin.left),
-                        cx + k.w - all(1) - m(margin.right),
-                    ),
+                    (cx + left + m(margin.left), cx + w - m(margin.right)),
                     [inset.left, inset.right],
                 ),
                 axis(
                     y,
                     b.h,
                     port.bottom() - port.y,
-                    (
-                        cy + all(0) + m(margin.top),
-                        cy + k.h - all(2) - m(margin.bottom),
-                    ),
+                    (cy + up + m(margin.top), cy + h - m(margin.bottom)),
                     [inset.top, inset.bottom],
                 ),
             ],
