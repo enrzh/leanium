@@ -1568,9 +1568,19 @@ impl Styler {
             }
         }
         rest.for_each_difference(new, |id| {
-            let prop = Prop::Long(id);
-            if !is_fixed(id) && !differ.contains(&prop) {
-                differ.push(prop);
+            let mut add = |id| {
+                let prop = Prop::Long(id);
+                if !is_fixed(id) && !differ.contains(&prop) {
+                    differ.push(prop);
+                }
+            };
+            if id == P::BackgroundPosition && self.wanted(m, &Prop::Long(id), flow).is_none() {
+                // A transition can also be for one of its parts.
+                let parts = [P::BackgroundPositionX, P::BackgroundPositionY];
+                let is = |id: &P| rest.value(*id) != new.value(*id);
+                parts.into_iter().filter(is).for_each(add);
+            } else {
+                add(id);
             }
         });
         if !rest.same_custom_properties(new) {

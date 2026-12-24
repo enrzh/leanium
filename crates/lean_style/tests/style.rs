@@ -1520,7 +1520,7 @@ fn backgrounds() {
             y: pct(0.5)
         }
     );
-    assert_eq!(pos("center bottom 5px").y.resolve(100.0), 95.0);
+    assert_eq!(pos("left 0px bottom 5px").y.resolve(100.0), 95.0);
 }
 
 #[test]
@@ -3051,5 +3051,121 @@ fn font_resets_what_it_does_not_say() {
         ("@layer a { .a { font-kerning: normal } } .a { font: 1px a; font-kerning: revert-layer }", ("normal", "auto")),
     ] {
         assert_eq!(kerning(css), want, "{css}");
+    }
+}
+
+#[test]
+fn background_position_by_axis() {
+    let position = |css: &str| {
+        let page = Page::new(&format!(
+            "<style>{css}</style><div style='background-position: 7px 8px'><div id=x class=a></div></div>"
+        ));
+        let s = page.style("x");
+        let get = |p| lean_style::property_value(&s, p).unwrap();
+        let whole = get("background-position");
+        let (x, y) = (get("background-position-x"), get("background-position-y"));
+        if !whole.contains(',') {
+            assert_eq!(whole, format!("{x} {y}"));
+        }
+        whole
+    };
+    for (css, want) in [
+        ("", "0% 0%"),
+        (".a { background-position-x: 5px }", "5px 0%"),
+        (".a { background-position-y: bottom }", "0% 100%"),
+        (
+            ".a { background-position-x: right 10%; background-position-y: center }",
+            "90% 50%",
+        ),
+        // The later one counts.
+        (
+            ".a { background-position: 1px 2px; background-position-x: 5px }",
+            "5px 2px",
+        ),
+        (
+            ".a { background-position-x: 5px; background-position: 1px 2px }",
+            "1px 2px",
+        ),
+        (
+            ".a { background-position-x: 5px; background: red; background-position-y: 3px }",
+            "0% 3px",
+        ),
+        (
+            ".a { background-position-x: 5px !important; background-position: 1px 2px }",
+            "5px 2px",
+        ),
+        (".a { background-position-x: inherit }", "7px 0%"),
+        (
+            ".a { background-position: 1px 2px; background-position-x: initial }",
+            "0% 2px",
+        ),
+        (
+            ".a { --p: 4px; background: url(a) 1px 2px; background-position-x: var(--p) }",
+            "4px 2px",
+        ),
+        // From the shorthand of the layer below.
+        (
+            "@layer { .a { background-position: 1px 2px } } .a { background-position-x: revert-layer }",
+            "1px 2px",
+        ),
+        // Lists are repeated.
+        (
+            ".a { background-position: 1px 2px, 3px 4px; background-position-x: 5px }",
+            "5px 2px, 5px 4px",
+        ),
+        (
+            ".a { background-position-x: 1px, 2px; background-position-y: 9px }",
+            "1px 9px, 2px 9px",
+        ),
+        (".a { background-position-x: top }", "0% 0%"),
+        (".a { background-position-x: center 5px }", "0% 0%"),
+    ] {
+        assert_eq!(position(css), want, "{css}");
+    }
+}
+
+#[test]
+fn colours_of_wide_spaces() {
+    let color = |value: &str| {
+        let page = Page::new(&format!(
+            "<div id=x style='color: red; color: {value}'></div>"
+        ));
+        let c = page.style("x").text.color;
+        (c.r, c.g, c.b, c.a)
+    };
+    for (value, want) in [
+        ("color(srgb 0 0.5 1)", (0, 128, 255, 255)),
+        // White is white everywhere, and what sRGB lacks is cut off.
+        ("color(display-p3 1 1 1)", (255, 255, 255, 255)),
+        ("color(display-p3-linear 1 1 1)", (255, 255, 255, 255)),
+        ("color(a98-rgb 1 1 1)", (255, 255, 255, 255)),
+        ("color(prophoto-rgb 1 1 1)", (255, 255, 255, 255)),
+        ("color(rec2020 1 1 1)", (255, 255, 255, 255)),
+        ("color(display-p3 0 1 0 / 0.5)", (0, 255, 0, 128)),
+        ("color(display-p3 0.5 0.4 0.3)", (132, 101, 73, 255)),
+        // There and back.
+        (
+            "color(from rgb(10 100 200) display-p3 r g b)",
+            (10, 100, 200, 255),
+        ),
+        (
+            "color(from rgb(10 100 200) a98-rgb r g b)",
+            (10, 100, 200, 255),
+        ),
+        (
+            "color(from rgb(10 100 200) prophoto-rgb r g b)",
+            (10, 100, 200, 255),
+        ),
+        (
+            "color(from rgb(10 100 200) rec2020 r g b)",
+            (10, 100, 200, 255),
+        ),
+        ("color(display-p3 1e30 -1e30 none)", (255, 0, 255, 255)),
+        ("contrast-color(white)", (0, 0, 0, 255)),
+        ("contrast-color(navy)", (255, 255, 255, 255)),
+        ("alpha(from rgb(1 2 3) / 0.5)", (1, 2, 3, 128)),
+        ("rgb(10%, 20, 30%)", (255, 0, 0, 255)),
+    ] {
+        assert_eq!(color(value), want, "{value}");
     }
 }

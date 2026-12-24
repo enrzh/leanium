@@ -348,6 +348,8 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::ColumnRuleColor
         | P::BackgroundRepeat
         | P::BackgroundPosition
+        | P::BackgroundPositionX
+        | P::BackgroundPositionY
         | P::BackgroundSize
         | P::BackgroundAttachment
         | P::BackgroundOrigin

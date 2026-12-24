@@ -607,7 +607,7 @@ impl Property {
             Property::Short(Shorthand::All) => P::ALL
                 .iter()
                 .copied()
-                .filter(|&id| id != P::Direction)
+                .filter(|&id| id != P::Direction && id.whole().is_none())
                 .for_each(f),
             Property::Short(s) => s.longhands().iter().copied().for_each(f),
         }
@@ -762,8 +762,17 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::PlaceItems
         | S::PlaceSelf => {
             let state = i.state();
-            out.push(parse_longhand(ids[0], i, cx)?);
+            let first = parse_longhand(ids[0], i, cx)?;
+            let baseline = matches!(
+                first,
+                Value::AlignContent(Align::Baseline | Align::LastBaseline)
+            );
+            out.push(first);
             if i.is_exhausted() {
+                if baseline {
+                    out.push(Value::JustifyContent(Align::Start));
+                    return Ok(());
+                }
                 i.reset(&state);
             }
             out.push(parse_longhand(ids[1], i, cx)?);
@@ -832,7 +841,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                     None => break,
                 }
             }
-            if kind.is_none() && (mode.is_none() || !i.is_exhausted()) {
+            if kind.is_none() && mode.is_none() {
                 kind = Some(p::white_space(i, cx)?);
             }
             // `nowrap` alone was taken as whether lines wrap, which is the same.
@@ -960,10 +969,14 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                     || set(&mut position, i, |i| p::font_variant_position(i, cx))
                     || set(&mut emoji, i, |i| p::font_variant_emoji(i, cx))
                 {
-                    any = true;
                     if ligatures.has("none") {
+                        if any {
+                            return err();
+                        }
+                        any = true;
                         break;
                     }
+                    any = true;
                 }
                 let normal = caps == Some(FontVariantCaps::Normal)
                     || position == Some(FontVariantPosition::Normal)
@@ -1092,15 +1105,18 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         S::GridTemplate => grid_template(i, cx, out),
         S::Grid => grid(i, cx, out),
         S::Columns => {
-            let mut width = None;
-            let mut count = None;
+            let (mut width, mut count, mut autos) = (None, None, 0);
             while !i.is_exhausted() {
-                if try_word(i, "auto")
-                    || set(&mut count, i, |i| p::optional_count(i, cx))
-                    || set(&mut width, i, |i| p::column_width(i, cx))
+                if try_word(i, "auto") {
+                    autos += 1;
+                } else if !(set(&mut count, i, |i| p::column_count(i, cx))
+                    || set(&mut width, i, |i| p::column_width(i, cx)))
                 {
-                    continue;
+                    return err();
                 }
+            }
+            let given = usize::from(width.is_some()) + usize::from(count.is_some());
+            if !(1..=2).contains(&(autos + given)) {
                 return err();
             }
             out.push(Value::ColumnWidth(width.flatten()));
@@ -1220,7 +1236,7 @@ fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         let (mut attachment, mut origin, mut clip) = (None, None, None);
         let mut any = false;
         while !i.is_exhausted() {
-            if set(&mut position, i, |i| p::position_2d(i, cx)) {
+            if set(&mut position, i, |i| p::layer_position(i, cx)) {
                 if slash(i) {
                     size = Some(p::background_size(i, cx)?);
                 }
@@ -1277,7 +1293,7 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     let (mut origins, mut clips, mut composites) = (vec![], vec![], vec![]);
     i.parse_comma_separated(|i| -> Res<()> {
         let (mut image, mut repeat, mut position, mut size) = (None, None, None, None);
-        let (mut origin, mut clip, mut composite) = (None, None, None);
+        let (mut origin, mut clip, mut composite, mut mode) = (None, None, None, None);
         let mut any = false;
         while !i.is_exhausted() {
             if set(&mut position, i, |i| p::position_2d(i, cx)) {
@@ -1289,7 +1305,12 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
                 || set(&mut origin, i, |i| p::mask_box(i, cx))
                 || set(&mut clip, i, |i| p::mask_box(i, cx))
                 || set(&mut composite, i, |i| p::mask_composite(i, cx))
-                || MODES.iter().any(|m| try_word(i, m)))
+                || set(&mut mode, i, |i| {
+                    match MODES.iter().any(|m| try_word(i, m)) {
+                        true => Ok(()),
+                        false => err(),
+                    }
+                }))
             {
                 return err();
             }
@@ -1542,10 +1563,23 @@ fn grid_template(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     let mut rows = Vec::new();
     let mut strings = Vec::new();
     loop {
-        while let Ok(n) = i.try_parse(p::line_names) {
-            rows.push(GridTrack::LineNames(n));
-        }
+        // The ones after a row, and the ones before the next.
+        let names = i.try_parse(p::line_names).ok();
+        let more = match strings.is_empty() {
+            true => None,
+            false => i.try_parse(p::line_names).ok(),
+        };
+        let two = more.is_some();
+        rows.extend(
+            [names, more]
+                .into_iter()
+                .flatten()
+                .map(GridTrack::LineNames),
+        );
         let Ok(s) = i.try_parse(|i| i.expect_string_cloned()) else {
+            if two {
+                return err();
+            }
             break;
         };
         strings.push(s.to_string());
@@ -1559,7 +1593,11 @@ fn grid_template(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     }
     let areas = p::areas_from_rows(&strings)?;
     let columns = if slash(i) {
-        p::grid_template(i, cx)?
+        let columns = p::grid_template(i, cx)?;
+        if columns.is_empty() {
+            return err();
+        }
+        columns
     } else {
         List::EMPTY
     };

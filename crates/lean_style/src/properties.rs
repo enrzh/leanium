@@ -29,6 +29,9 @@ macro_rules! longhands {
         $nested:ident: $Nested:ident in $outer:ident, inherited = $ninherited:literal {
             $( $(#[$nfm:meta])* $ncss:literal $nfield:ident: $nty:ty = $ninit:expr, $NId:ident, $nparse:expr; )*
         })*
+        // Parts of a longhand above, which is where they are kept. Not
+        // inherited.
+        @ parts { $( $pcss:literal $PId:ident: $pty:ty = $get:expr, $set:expr, $pparse:expr; )* }
     ) => {
         $(
             $(#[$nm])*
@@ -89,30 +92,30 @@ macro_rules! longhands {
         #[allow(missing_docs)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u16)]
-        pub enum PropertyId { $($($Id,)*)* $($($NId,)*)* }
+        pub enum PropertyId { $($($Id,)*)* $($($NId,)*)* $($PId,)* }
 
         impl PropertyId {
             /// Every longhand.
-            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $($(PropertyId::$NId,)*)*];
+            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $($(PropertyId::$NId,)*)* $(PropertyId::$PId,)*];
 
             /// The CSS name.
             pub fn name(self) -> &'static str {
-                match self { $($(PropertyId::$Id => $css,)*)* $($(PropertyId::$NId => $ncss,)*)* }
+                match self { $($(PropertyId::$Id => $css,)*)* $($(PropertyId::$NId => $ncss,)*)* $(PropertyId::$PId => $pcss,)* }
             }
 
             /// Whether the property inherits by default.
             pub fn inherited(self) -> bool {
-                match self { $($(PropertyId::$Id => $inherited,)*)* $($(PropertyId::$NId => $ninherited,)*)* }
+                match self { $($(PropertyId::$Id => $inherited,)*)* $($(PropertyId::$NId => $ninherited,)*)* $(PropertyId::$PId => false,)* }
             }
         }
 
         /// A computed value of one longhand.
         #[derive(Clone, Debug, PartialEq)]
-        pub(crate) enum Value { $($($Id($ty),)*)* $($($NId($nty),)*)* }
+        pub(crate) enum Value { $($($Id($ty),)*)* $($($NId($nty),)*)* $($PId($pty),)* }
 
         impl Value {
             pub fn id(&self) -> PropertyId {
-                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* }
+                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* $(Value::$PId(_) => PropertyId::$PId,)* }
             }
         }
 
@@ -120,11 +123,13 @@ macro_rules! longhands {
             match id {
                 $($(PropertyId::$Id => $parse(input, cx).map(Value::$Id),)*)*
                 $($(PropertyId::$NId => $nparse(input, cx).map(Value::$NId),)*)*
+                $(PropertyId::$PId => $pparse(input, cx).map(Value::$PId),)*
             }
         }
 
         impl ComputedStyle {
-            /// Calls `f` for each longhand with another value.
+            /// Calls `f` for each longhand with another value, but not for
+            /// the parts of one.
             pub(crate) fn for_each_difference(&self, other: &Self, mut f: impl FnMut(PropertyId)) {
                 $(if !Rc::ptr_eq(&self.$group, &other.$group) {
                     $(if self.$group.$field != other.$group.$field { f(PropertyId::$Id) })*
@@ -147,6 +152,7 @@ macro_rules! longhands {
                             Rc::make_mut(own).$nfield = v.clone();
                         }
                     })*)*
+                    $(Value::$PId(v) => $set(self, v),)*
                 }
             }
 
@@ -155,6 +161,7 @@ macro_rules! longhands {
                 match id {
                     $($(PropertyId::$Id => Value::$Id(self.$group.$field.clone()),)*)*
                     $($(PropertyId::$NId => Value::$NId(self.$nested().$nfield.clone()),)*)*
+                    $(PropertyId::$PId => Value::$PId($get(self)),)*
                 }
             }
 
@@ -167,6 +174,7 @@ macro_rules! longhands {
                         }
                     })*)*
                     $($(PropertyId::$NId => self.set(&Value::$NId(from.$nested().$nfield.clone())),)*)*
+                    $(PropertyId::$PId => self.set(&Value::$PId($get(from))),)*
                 }
             }
         }
@@ -408,7 +416,7 @@ longhands! {
         /// Initially `repeat`.
         "background-repeat" background_repeat: List<BackgroundRepeat> = List::EMPTY, BackgroundRepeat, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_repeat);
         /// Initially `0% 0%`.
-        "background-position" background_position: List<Position2D> = List::EMPTY, BackgroundPosition, |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_2d);
+        "background-position" background_position: List<Position2D> = List::EMPTY, BackgroundPosition, |i: &mut Parser, c: &Cx| p::layers(i, c, p::layer_position);
         /// Initially `auto auto`.
         "background-size" background_size: List<BackgroundSize> = List::EMPTY, BackgroundSize, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_size);
         /// Initially `scroll`.
@@ -434,7 +442,7 @@ longhands! {
         /// Overflowing line ends.
         "text-overflow" text_overflow: TextOverflow = TextOverflow::Clip, TextOverflow, p::text_overflow;
         /// Lines shown before clamping.
-        "-webkit-line-clamp" line_clamp: Option<u32> = None, LineClamp, p::optional_count;
+        "-webkit-line-clamp" line_clamp: Option<u32> = None, LineClamp, p::line_clamp;
         /// Main axis.
         "flex-direction" flex_direction: FlexDirection = FlexDirection::Row, FlexDirection, p::flex_direction;
         /// Wrapping.
@@ -448,11 +456,11 @@ longhands! {
         /// Base size.
         "flex-basis" flex_basis: FlexBasis = FlexBasis::Auto, FlexBasis, p::flex_basis;
         /// Main-axis distribution.
-        "justify-content" justify_content: Align = Align::Normal, JustifyContent, p::align_content;
+        "justify-content" justify_content: Align = Align::Normal, JustifyContent, p::justify_content;
         /// Default `justify-self` of the children.
-        "justify-items" justify_items: Align = Align::Normal, JustifyItems, p::align_items;
+        "justify-items" justify_items: Align = Align::Normal, JustifyItems, p::justify_items;
         /// Inline-axis alignment in the grid area.
-        "justify-self" justify_self: Align = Align::Auto, JustifySelf, p::align_self;
+        "justify-self" justify_self: Align = Align::Auto, JustifySelf, p::justify_self;
         /// Cross-axis distribution of lines.
         "align-content" align_content: Align = Align::Normal, AlignContent, p::align_content;
         /// Default `align-self` of the children.
@@ -497,7 +505,7 @@ longhands! {
         /// Placement.
         "grid-column-end" grid_column_end: GridLine = GridLine::Auto, GridColumnEnd, p::grid_line;
         /// Multi-column count.
-        "column-count" column_count: Option<u32> = None, ColumnCount, p::optional_count;
+        "column-count" column_count: Option<u32> = None, ColumnCount, p::column_count;
         /// Multi-column width in px.
         "column-width" column_width: Option<f32> = None, ColumnWidth, p::column_width;
         /// Line between columns; used width in px, 0 when the style is `none`.
@@ -845,6 +853,11 @@ longhands! {
         /// Initially `normal`.
         "transition-behavior" transition_behavior: List<TransitionBehavior> = List::EMPTY, TransitionBehavior, m::behaviors;
     }
+
+    @ parts {
+        "background-position-x" BackgroundPositionX: List<LengthPercentage> = |s: &_| axis(s, |p| &p.x), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.x), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_x);
+        "background-position-y" BackgroundPositionY: List<LengthPercentage> = |s: &_| axis(s, |p| &p.y), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.y), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_y);
+    }
 }
 
 const SQUARE: CornerRadius = CornerRadius {
@@ -930,6 +943,48 @@ impl FineStyle {
         // `+ 0.0` turns -0.0 into 0.0, which compares equal to it.
         let more = first.map_or(0, |f| (f.value + 0.0).to_bits()) ^ color(&self.text_fill_color);
         h.write_u64(u64::from(u32::from_ne_bytes(few)) << 32 | u64::from(more));
+    }
+}
+
+/// One axis of the positions of a background.
+fn axis(s: &ComputedStyle, of: fn(&Position2D) -> &LengthPercentage) -> List<LengthPercentage> {
+    let all = s.visual.background_position.iter();
+    all.map(|p| of(p).clone()).collect::<Vec<_>>().into()
+}
+
+/// Puts other values on one axis. Lists of other lengths are repeated.
+fn set_axis(
+    s: &mut ComputedStyle,
+    new: &List<LengthPercentage>,
+    of: fn(&mut Position2D) -> &mut LengthPercentage,
+) {
+    const START: LengthPercentage = LengthPercentage::Percent(0.0);
+    const MAX: usize = 1000;
+    let old = &s.visual.background_position;
+    let (a, b) = (old.len().max(1), new.len().max(1));
+    let both = (1..=b).map(|n| n * a).find(|n| n % b == 0);
+    let both = both.filter(|n| *n <= MAX).unwrap_or(a.max(b));
+    let at = |i: usize| {
+        let mut p = old.get(i % a).cloned();
+        let p1 = p.get_or_insert(Position2D { x: START, y: START });
+        *of(p1) = new.get(i % b).cloned().unwrap_or(START);
+        p1.clone()
+    };
+    let all: Vec<Position2D> = (0..both).map(at).collect();
+    let is_start = |p: &Position2D| p.x == START && p.y == START;
+    if !(old.is_empty() && all.iter().all(is_start)) {
+        s.set(&Value::BackgroundPosition(all.into()));
+    }
+}
+
+impl PropertyId {
+    /// The longhand that this one is only a part of.
+    pub(crate) fn whole(self) -> Option<PropertyId> {
+        use PropertyId as P;
+        match self {
+            P::BackgroundPositionX | P::BackgroundPositionY => Some(P::BackgroundPosition),
+            _ => None,
+        }
     }
 }
 

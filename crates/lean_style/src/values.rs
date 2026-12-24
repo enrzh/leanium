@@ -273,7 +273,7 @@ keywords! {
     TableLayout { Auto = "auto", Fixed = "fixed", }
     /// `border-*-style` and `outline-style`.
     BorderStyle {
-        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid" | "auto",
+        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid",
         Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
     }
     /// One axis of `background-repeat`.

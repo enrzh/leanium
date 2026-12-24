@@ -961,3 +961,17 @@ fn everything_again_without_a_list_of_changes() {
     assert!(!events.iter().any(|e| e.contains("cancel")), "{events:?}");
     assert_eq!(p.get("a", "left"), "25px");
 }
+
+#[test]
+fn a_transition_of_one_axis_of_a_background() {
+    let mut p = Page::new(
+        "<style>#a { background-position: 0px 0px; transition: background-position-x 1s linear } .on { background-position: 100px 100px !important }</style>\
+         <div id=a></div>",
+    );
+    p.set("a", "class", "on");
+    p.tick(0.0);
+    p.tick(500.0);
+    let position = p.style("a").visual.background_position[0].clone();
+    assert_eq!(position.x, lean_style::LengthPercentage::Px(50.0));
+    assert_eq!(position.y, lean_style::LengthPercentage::Px(100.0));
+}

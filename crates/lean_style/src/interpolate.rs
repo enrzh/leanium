@@ -769,6 +769,9 @@ impl Blend {
             |a: &List<Position2D>, b: &List<Position2D>| {
                 self.repeated(a, b, origin.clone(), |a, b| self.position(a, b))
             } => BackgroundPosition | MaskPosition;
+            |a: &List<LengthPercentage>, b: &List<LengthPercentage>| {
+                self.repeated(a, b, LengthPercentage::Percent(0.0), |a, b| self.length(a, b))
+            } => BackgroundPositionX | BackgroundPositionY;
             |a: &List<crate::values::BackgroundSize>, b: &List<crate::values::BackgroundSize>| {
                 self.repeated(a, b, auto.clone(), |a, b| self.background_size(a, b))
             } => BackgroundSize | MaskSize;
@@ -965,6 +968,8 @@ pub(crate) fn is_padded(id: P) -> bool {
             | P::BoxShadow
             | P::TextShadow
             | P::BackgroundPosition
+            | P::BackgroundPositionX
+            | P::BackgroundPositionY
             | P::BackgroundSize
             | P::MaskPosition
             | P::MaskSize
