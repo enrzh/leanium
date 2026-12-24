@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::NodeId;
-use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Point, Rect};
+use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Point, Rect, TextRun};
 use lean_style::{AnimatedPart, ComputedStyle};
 
 use crate::boxes::*;
@@ -281,6 +281,18 @@ fn spread(filters: &[Filter]) -> f32 {
     filters.iter().map(one).sum()
 }
 
+/// How far outlines and lines stick out of what letters cover.
+fn around_letters(list: &DisplayList, run: &TextRun) -> f32 {
+    // Corners of outlines reach out by the miter limit of 4 at most.
+    let stroke = 2.0 * run.stroke;
+    let line = list.decoration(run).map_or(0.0, |d| {
+        let clean = |v: Option<f32>| v.filter(|v| v.is_finite()).unwrap_or(0.0).abs();
+        // A wave has the largest swing.
+        clean(d.offset) + 5.0 * clean(d.thickness) + 4.0
+    });
+    stroke.max(line)
+}
+
 /// What a command may touch, in its own coordinates. `None` for those that
 /// draw nothing.
 fn bounds(list: &DisplayList, command: &Command) -> Option<Rect> {
@@ -296,7 +308,7 @@ fn bounds(list: &DisplayList, command: &Command) -> Option<Rect> {
                 to = Point::new(to.x.max(g.x), to.y.max(g.y));
             }
             // Ink rarely leaves two ems around the origin of a glyph.
-            let pad = t.size * 2.0;
+            let pad = t.size * 2.0 + around_letters(list, t);
             let (x, y) = (t.origin.x, t.origin.y);
             between(
                 x + from.x - pad,
