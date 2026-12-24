@@ -6,7 +6,7 @@
 //! solid follows it, which is what makes margins collapse. Until then the top
 //! of every box that would move along is unknown (NaN).
 
-use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, Size as Dim, TextAlign};
+use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, TextAlign};
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Flowed, Laid};
@@ -1081,7 +1081,7 @@ impl Engine<'_> {
     ) -> (Laid, f32, Option<(f32, f32)>) {
         const EPS: f32 = 0.01;
         let shrinks = self.shrinks(id);
-        let fills = !shrinks && self.st(id).layout.width == Dim::Auto;
+        let fills = !shrinks && crate::sized::is_auto(&self.st(id).layout.width);
         let own = (cx + m[3], cx + cw - m[1]);
         // The height that has to be free of floats.
         let mut tall = 1.0f32;

@@ -123,7 +123,13 @@ impl Engine<'_> {
                 self.ignore = 1;
                 self.replaced_size(id, basis, None, avail).0
             }
-            (Some(Waits::Auto), _) => self.auto_width(id, avail, e),
+            (Some(Waits::Auto), _) => match self.crosses(id) {
+                true => {
+                    let high = self.known_heights(id, e).0;
+                    self.turned_width(id, None, high, e)?
+                }
+                false => self.auto_width(id, avail, e),
+            },
             (_, SizeBasis::Size(of)) => self.width_value(id, of, basis, avail, e)?,
             _ => self.content_sizes_in(id, e).1,
         };

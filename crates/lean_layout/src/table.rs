@@ -258,7 +258,7 @@ impl Engine<'_> {
 
     fn is_fixed(&self, id: u32) -> bool {
         let l = &self.st(id).layout;
-        l.table_layout == TableLayout::Fixed && l.width != Dim::Auto
+        l.table_layout == TableLayout::Fixed && !crate::sized::is_auto(&l.width)
     }
 
     fn cell_sizes(&mut self, id: u32, fixed: bool) -> Column {
@@ -482,7 +482,7 @@ impl Engine<'_> {
                 }
             }
             // Then rows without a height grow, or all if there are none.
-            let auto = |id: u32| self.st(id).layout.height == Dim::Auto;
+            let auto = |id: u32| crate::sized::is_auto(&self.st(id).layout.height);
             let mut free: Vec<bool> = g.rows.iter().map(|r| auto(r.id)).collect();
             for c in g.cells.iter().filter(|c| c.rows == 1) {
                 free[c.row as usize] &= auto(c.id);

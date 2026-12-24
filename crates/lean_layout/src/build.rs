@@ -647,7 +647,7 @@ pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>], quirks: bool) -> 
         return b.node == 0
             && b.kind == Kind::Block
             && !b.has(ABS | FLOAT | ATOMIC)
-            && st.layout.height == Size::Auto
+            && crate::sized::is_auto(&st.layout.height)
             && !is_inner(st)
             // Generated boxes are not anonymous.
             && !matches!(st.rare.content, Content::Items(_));
@@ -655,14 +655,21 @@ pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>], quirks: bool) -> 
     b.kind == Kind::Inline
         || b.kind == Kind::Block
             && !b.has(ABS)
-            && styles[b.style as usize].layout.height == Size::Auto
+            && crate::sized::is_auto(&styles[b.style as usize].layout.height)
 }
 
 /// Whether the content limits the height, even a given one, or is only a part
 /// of what makes it.
 pub fn content_limits(st: &ComputedStyle) -> bool {
     let key = |s: &Size| matches!(s, Size::MinContent | Size::MaxContent | Size::FitContent);
-    key(&st.layout.min_height) || key(&st.layout.max_height) || crate::sized::has_height(st)
+    // A height from the width is at least that of the content.
+    let grows = st.rare.aspect_ratio.ratio.is_some()
+        && st.layout.min_height == Size::Auto
+        && crate::sized::is_auto(&st.layout.height);
+    key(&st.layout.min_height)
+        || key(&st.layout.max_height)
+        || grows
+        || crate::sized::has_height(st)
 }
 
 pub fn percent_height(st: &ComputedStyle) -> bool {

@@ -246,8 +246,15 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
         else {
             return;
         };
-        self.engine
-            .set_size(id, finite(layout.size.width), layout.size.height);
+        let mut size = layout.size;
+        let filled = self.engine.filled_sides(id);
+        if filled != [false; 2] {
+            // A grid takes the size that it asked for.
+            let b = self.engine.t.b(id);
+            size.width = if filled[0] { b.w } else { size.width };
+            size.height = if filled[1] { b.h } else { size.height };
+        }
+        self.engine.set_size(id, finite(size.width), size.height);
         let b = self.engine.t.m(id);
         (b.x, b.y) = (finite(layout.location.x), finite(layout.location.y));
     }
@@ -990,6 +997,7 @@ impl<'a> Engine<'a> {
         };
         let row = self.lies(b.parent);
         let crosses = self.crosses(id);
+        let filled_sides = self.filled_sides(id);
         let known = match &r.flex_basis {
             FlexBasis::Size(s) if !grid && s.calc_size().is_some() => {
                 let v = self.calculated_basis(id, s, (w, h), outside, &e);
@@ -1035,8 +1043,13 @@ impl<'a> Engine<'a> {
                 Some(if content_box { v - e.y() } else { v }.max(0.0))
             }
         };
+        let by_ratio = match is_auto(&l.width) && l.width.calc_size().is_some() {
+            true => self.width_of_height(id, grid, h, &e),
+            false => None,
+        };
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
+                s if by_ratio.is_some() && std::ptr::eq(s, &l.width) => by_ratio?,
                 Dim::Length(_) if s.calc_size().is_some() => {
                     let max = self.content_sizes(id).1;
                     let room = w.map_or(max, |w| w - outside[1] - outside[3]);
@@ -1087,7 +1100,10 @@ impl<'a> Engine<'a> {
             Dim::Stretch => Dimension::stretch(),
             s => keyword(s).map_or(Dimension::auto(), Dimension::length),
         };
-        let size_w = width(&l.width);
+        let size_w = match filled_sides[0] {
+            true => Dimension::auto(),
+            false => width(&l.width),
+        };
         let basis = match &r.flex_basis {
             _ if known.is_some() => known.map(Dimension::length),
             FlexBasis::Size(_) if row && !grid && crosses => Some(Dimension::content()),
@@ -1153,6 +1169,8 @@ impl<'a> Engine<'a> {
             None => Lpa::auto(),
         };
         let size_h = match height(&l.height) {
+            // The calculation is for what this stands for: `layout_item`.
+            _ if filled_sides[1] => Dimension::auto(),
             Some((true, v)) => Dimension::percent(v),
             Some((false, v)) => Dimension::length(v),
             None => match &l.height {
@@ -1183,8 +1201,8 @@ impl<'a> Engine<'a> {
             let to = |own: Align, all: Align| if own == Align::Auto { all } else { own };
             to(r.justify_self, p.justify_items) == Align::Stretch
                 && to(r.align_self, p.align_items) == Align::Stretch
-                && l.width == Dim::Auto
-                && l.height == Dim::Auto
+                && is_auto(&l.width)
+                && is_auto(&l.height)
                 && ![m.top, m.right, m.bottom, m.left].contains(&&LengthOrAuto::Auto)
         };
         let ratio = ratio.filter(|_| !both && !fills);
@@ -1253,6 +1271,13 @@ impl<'a> Engine<'a> {
             flex_shrink: finite(r.flex_shrink),
             ..Style::DEFAULT
         };
+        // The limits are for what the calculation leads to.
+        if filled_sides[0] {
+            (s.min_size.width, s.max_size.width) = (Lpa::auto(), Lpa::auto());
+        }
+        if filled_sides[1] {
+            (s.min_size.height, s.max_size.height) = (Lpa::auto(), Lpa::auto());
+        }
         if grid {
             let [mx, my] = match b.parent {
                 NONE => [false; 2],
@@ -1309,6 +1334,122 @@ impl<'a> Engine<'a> {
         s
     }
 
+    /// Which sizes of an item are made of `auto` where that is the size of
+    /// its line or area: the width and the height.
+    #[inline]
+    fn filled_sides(&self, id: u32) -> [bool; 2] {
+        let l = &self.st(id).layout;
+        let of = |s: &Dim| matches!(s, Dim::Length(LengthPercentage::Calc(_))) && is_auto(s);
+        match [of(&l.width), of(&l.height)] {
+            [false, false] => [false; 2],
+            sides => self.fills_sides(id, sides),
+        }
+    }
+
+    #[cold]
+    fn fills_sides(&self, id: u32, of: [bool; 2]) -> [bool; 2] {
+        let b = self.t.b(id);
+        let p = b.parent;
+        if p == NONE || b.kind == Kind::Replaced || b.has(ABS) {
+            return [false; 2];
+        }
+        let grid = match self.t.b(p).kind {
+            Kind::Grid => true,
+            Kind::Flex => false,
+            _ => return [false; 2],
+        };
+        let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
+        let m = self.st(id).margin();
+        let free = [
+            !auto(m.left) && !auto(m.right),
+            !auto(m.top) && !auto(m.bottom),
+        ];
+        let row = self.lies(p);
+        [0, 1].map(|k| {
+            let across = grid || (k == 1) == row;
+            across && of[k] && (grid && k == 1 || free[k] && self.fills_side(id, k))
+        })
+    }
+
+    /// What the calculation makes of a size that an item has because it fills
+    /// its line or area, which is `size` large there.
+    #[cold]
+    fn sized_in_line(&mut self, id: u32, side: usize, size: f32, w: f32, cb: Cb, e: &Edges) -> f32 {
+        let st = self.st(id);
+        let (s, basis) = match side {
+            0 => (&st.layout.width, Some(cb.w)),
+            _ => (&st.layout.height, cb.h),
+        };
+        let p = self.t.b(id).parent;
+        let grid = self.t.b(p).kind == Kind::Grid;
+        let r = &self.st(p).rare;
+        // Whether the content of the items says how large the line is.
+        let open = match (grid, side) {
+            (true, 0) => r.grid_template_columns.is_empty(),
+            (true, _) => r.grid_template_rows.is_empty(),
+            (false, 0) => r.flex_wrap != FlexWrap::Nowrap,
+            (false, _) => r.flex_wrap != FlexWrap::Nowrap || cb.h.is_none(),
+        };
+        let mut v = size;
+        if open || grid {
+            let own = match side {
+                0 => self.content_sizes_in(id, e).1,
+                _ => {
+                    self.natural = true;
+                    self.probing += 1;
+                    let h = self.layout_root(id, w, None, cb, false).h;
+                    self.probing -= 1;
+                    self.forget(id);
+                    h
+                }
+            };
+            let made = self.sized(id, s, own, basis, e, side);
+            if (made - size).abs() < 0.01 {
+                // It is as large as this item with its calculation already.
+                return size;
+            }
+            if !grid {
+                v = v.max(own);
+            }
+        }
+        let v = self.sized(id, s, v, basis, e, side);
+        match side {
+            0 => self.clamp_width(id, v, basis, cb.w, e),
+            _ => {
+                let (_, min, max) = self.heights(id, basis, e);
+                v.min(max).max(min)
+            }
+        }
+    }
+
+    /// The width that `calc-size()` makes of the one that `aspect-ratio` and
+    /// the height of an item lead to, in a container that is `h` high inside.
+    #[cold]
+    fn width_of_height(&mut self, id: u32, grid: bool, h: Option<f32>, e: &Edges) -> Option<f32> {
+        let st = self.st(id);
+        st.rare.aspect_ratio.ratio?;
+        let high = match self.heights(id, h, e).0 {
+            Some(high) => high,
+            None => {
+                let p = &self.st(self.t.b(id).parent).rare;
+                let g = st.margin();
+                let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
+                let one =
+                    !grid && self.lies(self.t.b(id).parent) && p.flex_wrap == FlexWrap::Nowrap;
+                if !one || !is_auto(&st.layout.height) || auto(g.top) || auto(g.bottom) {
+                    return None;
+                }
+                if !self.fills_side(id, 1) {
+                    return None;
+                }
+                let m = self.margins(id, 0.0);
+                let line = h? - m[0] - m[2];
+                self.sized(id, &st.layout.height, line, h, e, 1).max(e.y())
+            }
+        };
+        self.ratio_width(id, high, 0.0, 0.0, e)
+    }
+
     /// How high the content makes an item, whatever its own height is.
     fn natural_height(
         &mut self,
@@ -1337,9 +1478,11 @@ impl<'a> Engine<'a> {
             true => self.sized(id, own, room, w, e, 0),
             false => self.outer_sizes(id).1.min(room),
         };
+        // Nothing refers to the container while the content is measured.
+        let open = natural || is_auto(&self.st(id).layout.height);
         let cb = Cb {
             w: w.unwrap_or(0.0),
-            h,
+            h: h.filter(|_| !open),
         };
         self.natural = natural;
         // What is found is kept, or boxes in boxes would take twice as long
@@ -1400,12 +1543,18 @@ impl<'a> Engine<'a> {
 
     /// Whether an item is as wide as its line or area if its width is `auto`.
     fn fills_line(&self, id: u32, grid: bool) -> bool {
-        let side = self.own_sides(id, grid)[usize::from(!grid)];
-        let side = match (side, self.t.b(id).parent) {
-            (Align::Auto, NONE) => side,
-            (Align::Auto, p) if grid => self.st(p).rare.justify_items,
+        self.fills_side(id, usize::from(!grid))
+    }
+
+    fn fills_side(&self, id: u32, side: usize) -> bool {
+        let p = self.t.b(id).parent;
+        let grid = p != NONE && self.t.b(p).kind == Kind::Grid;
+        let across = usize::from(!grid || side == 1);
+        let side = match (self.own_sides(id, grid)[across], p) {
+            (Align::Auto, NONE) => Align::Auto,
+            (Align::Auto, p) if across == 0 => self.st(p).rare.justify_items,
             (Align::Auto, p) => self.st(p).rare.align_items,
-            _ => side,
+            (side, _) => side,
         };
         matches!(side, Align::Auto | Align::Normal | Align::Stretch)
     }
@@ -1720,18 +1869,28 @@ impl<'a> Engine<'a> {
         };
         let own = input.sizing_mode == SizingMode::InherentSize;
         let e = self.edges(id, cb.w);
-        let known = input.known_dimensions;
+        let mut known = input.known_dimensions;
+        let filled = self.filled_sides(id);
+        if let (true, Some(w)) = (filled[0], known.width) {
+            known.width = Some(self.sized_in_line(id, 0, finite(w), 0.0, cb, &e));
+        }
         let w = match known.width {
             Some(w) => w,
             None => {
                 let m = self.margins(id, cb.w);
                 let avail = match input.available_space.width {
-                    AvailableSpace::Definite(v) => (finite(v) - m[1] - m[3]).max(0.0),
+                    // Without the margins.
+                    AvailableSpace::Definite(v) => finite(v).max(0.0),
                     AvailableSpace::MinContent => 0.0,
                     AvailableSpace::MaxContent => 1e7,
                 };
                 let l = &self.st(id).layout;
-                let w = match own {
+                // What `auto` stands for is found below.
+                let made = matches!(l.width, Dim::Length(_))
+                    && l.width.calc_size().is_some()
+                    && is_auto(&l.width)
+                    && self.t.b(id).kind != Kind::Replaced;
+                let w = match own && !made {
                     true => self.width_value(id, &l.width, basis, avail, &e),
                     false => None,
                 };
@@ -1765,7 +1924,11 @@ impl<'a> Engine<'a> {
                         let (min, max) = self.content_sizes_in(id, &e);
                         max.min(avail.max(min))
                     });
-                    match own {
+                    let w = match made && (own || filled[0]) {
+                        true => self.sized(id, &self.st(id).layout.width, w, basis, &e, 0),
+                        false => w,
+                    };
+                    match own || filled[0] {
                         true => self.clamp_width(id, w, basis, avail, &e),
                         false => w,
                     }
@@ -1781,7 +1944,15 @@ impl<'a> Engine<'a> {
         if !place && input.axis == RequestedAxis::Horizontal {
             return output(w, 0.0, None, None);
         }
-        self.natural = !own && known.height.is_none();
+        if let (true, Some(h)) = (filled[1], known.height) {
+            known.height = Some(self.sized_in_line(id, 1, finite(h), w, cb, &e));
+        }
+        // Across the line it counts how high the calculation makes it.
+        let made = filled[1]
+            || matches!(self.st(id).layout.height, Dim::Length(_))
+                && self.st(id).layout.height.calc_size().is_some()
+                && self.lies(self.t.b(id).parent);
+        self.natural = !own && !made && known.height.is_none();
         self.vague = known.height.is_some() && !input.known_dimensions_are_definite.height;
         let watched = self.watched;
         let laid = self.layout_root(id, w, known.height.map(finite), cb, full);
@@ -1896,7 +2067,7 @@ impl<'a> Engine<'a> {
             if row {
                 (a, z) = self.by_basis(c, (a, z));
             }
-            if self.t.b(c).has(CLIP) && self.st(c).layout.width == Dim::Auto {
+            if self.t.b(c).has(CLIP) && is_auto(&self.st(c).layout.width) {
                 // Scroll containers can shrink to nothing.
                 let k = self.st(c);
                 if row && k.rare.flex_shrink > 0.0 && k.layout.min_width == Dim::Auto {
@@ -2085,7 +2256,7 @@ impl<'a> Engine<'a> {
         let m = st.margin();
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
         if !matches!(own, Align::Normal | Align::Stretch)
-            || st.layout.height != Dim::Auto
+            || !is_auto(&st.layout.height)
             || auto(m.top)
             || auto(m.bottom)
         {
