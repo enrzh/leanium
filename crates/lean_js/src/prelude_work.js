@@ -360,6 +360,7 @@
         #id = 0; #pipe = null;
         constructor(url, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+          if (internals.typed) url = internals.typed('TrustedScriptURL', url, 'Worker constructor');
           const to = native.resolve(`${url}`);
           if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           const type = `${options?.type ?? 'classic'}`;
@@ -484,7 +485,9 @@
     // context made from a snapshot.
     const workerNames = 'WebAssembly DOMException Event CustomEvent EventTarget MessageEvent ErrorEvent CloseEvent ProgressEvent '
       + 'PromiseRejectionEvent AbortSignal AbortController URL URLSearchParams TextEncoder TextDecoder '
-      + 'TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream WritableStream '
+      + 'TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader '
+      + 'ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter '
+      + 'WritableStreamDefaultController TransformStreamDefaultController '
       + 'TransformStream ByteLengthQueuingStrategy CountQueuingStrategy Headers Request Response fetch Blob File '
       + 'FileReader FormData Crypto crypto structuredClone atob btoa setTimeout clearTimeout setInterval '
       + 'clearInterval queueMicrotask SubtleCrypto CryptoKey Performance PerformanceEntry PerformanceMark PerformanceMeasure '
@@ -502,6 +505,7 @@
       for (const key of languageNames) keep.add(key);
       for (const key of ownKeys(window)) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
       inWorker = true;
+      lazy('FileReaderSync', () => (the('FileReader'), values.FileReaderSync));
       const make = (cls, members) => {
         const proto = getPrototypeOf(members);
         const f = { [cls]: function () { throw new TypeError('Illegal constructor'); } }[cls];
@@ -535,6 +539,7 @@
         get navigator() { return navigator; },
         importScripts(...urls) {
           if (rare(6).isModule()) throw new TypeError('a module worker has no importScripts()');
+          if (internals.typed) urls = urls.map((url) => internals.typed('TrustedScriptURL', url, 'WorkerGlobalScope importScripts'));
           const all = urls.map((url) => native.resolve(`${url}`)
             ?? (() => { throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError'); })());
           for (const url of all) {

@@ -142,9 +142,15 @@ fn settle_now(scope: &mut v8::PinScope) {
     }
 }
 
+/// Whether the type of a `<script>` is one that runs.
+pub(crate) fn is_script(doc: &Document, node: NodeId) -> bool {
+    matches!(script_kind(doc, node), ScriptKind::Classic | ScriptKind::Module)
+}
+
 /// Decides about an inserted `<script>` or `<link>`. Returns the source of an
 /// inline script to run now.
 fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
+    let approved = policy::admit_text(scope, node).ok()?;
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
     if !state.is_connected(node) {
@@ -191,7 +197,7 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         }
         let kind = script_kind(&state.doc, node);
         let src = state.doc.attr(node, atoms::SRC).map(str::to_owned);
-        let text = state.doc.text_content(node);
+        let text = approved.unwrap_or_else(|| state.doc.text_content(node));
         if src.is_none() && text.is_empty() {
             // Not started: it may get a source later.
             return None;
@@ -294,6 +300,9 @@ pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool 
     if !shared.place.allows_scripts() || !policy::allows(shared, ContentKind::JavascriptUrl, url) {
         return false;
     }
+    let Some(source) = policy::admit_url_source(scope, source) else {
+        return false;
+    };
     v8::scope!(let scope, scope);
     v8::tc_scope!(let tc, scope);
     let page = shared.state.borrow().url.clone();

@@ -94,6 +94,20 @@ const TABLE: &[(&str, &[Atom])] = &[
     ("HTMLUnknownElement", &[]),
 ];
 
+/// Elements of HTML that are just `HTMLElement`s. All other names without a
+/// hyphen are unknown.
+const NO_OWN: &[Atom] = &[
+    a::ABBR, a::ACRONYM, a::ADDRESS, a::ARTICLE, a::ASIDE, a::B, a::BASEFONT, a::BDI,
+    a::BDO, a::BIG, a::CENTER, a::CITE, a::CODE, a::DD, a::DFN, a::DT,
+    a::EM, a::FIGCAPTION, a::FIGURE, a::FOOTER, a::HEADER, a::HGROUP, a::I, a::KBD,
+    a::MAIN, a::MARK, a::NAV, a::NOBR, a::NOEMBED, a::NOFRAMES, a::NOSCRIPT, a::PLAINTEXT,
+    a::RB, a::RP, a::RT, a::RTC, a::RUBY, a::S, a::SAMP, a::SEARCH,
+    a::SECTION, a::SMALL, a::STRIKE, a::STRONG, a::SUB, a::SUMMARY, a::SUP, a::TT,
+    a::U, a::VAR, a::WBR,
+];
+/// Stands for them in `Interfaces::by_tag`.
+const PLAIN_ROW: u8 = u8::MAX;
+
 const GRAPHICS: &str = "SVGGraphicsElement";
 const GEOMETRY: &str = "SVGGeometryElement";
 const GRADIENT: &str = "SVGGradientElement";
@@ -216,7 +230,8 @@ impl Interfaces {
         self.pending.clear();
     }
 
-    fn row(&mut self, tag: Atom) -> Option<usize> {
+    /// `name` is that of the tag.
+    fn row(&mut self, tag: Atom, name: &str) -> Option<usize> {
         if self.by_tag.is_empty() {
             for (i, (_, tags)) in TABLE.iter().enumerate() {
                 for tag in *tags {
@@ -227,9 +242,20 @@ impl Interfaces {
                     self.by_tag[at] = i as u8 + 1;
                 }
             }
+            for tag in NO_OWN {
+                let at = tag.index() as usize;
+                if self.by_tag.len() <= at {
+                    self.by_tag.resize(at + 1, 0);
+                }
+                self.by_tag[at] = PLAIN_ROW;
+            }
         }
-        let row = *self.by_tag.get(tag.index() as usize)?;
-        (row as usize).checked_sub(1)
+        match self.by_tag.get(tag.index() as usize) {
+            Some(&PLAIN_ROW) => None,
+            None | Some(0) if name.contains('-') => None,
+            None | Some(0) => row_named("HTMLUnknownElement"),
+            Some(&row) => Some(usize::from(row) - 1),
+        }
     }
 }
 
@@ -300,14 +326,33 @@ fn constructor<'s>(
     Some(function)
 }
 
+/// The prototype of an interface that has been used.
+pub(crate) fn prototype_named<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let row = row_named(name)?;
+    let function = {
+        let interfaces = ffi::shared(scope).interfaces.borrow();
+        v8::Local::new(scope, &interfaces.made.get(row)?.as_ref()?.function)
+    }
+    .get_function(scope)?;
+    let key = js_name(scope, "prototype");
+    function.get(scope, key.into())
+}
+
 /// The instance template for an HTML element, or `None` for plain
 /// `HTMLElement`s. Called with the state borrowed; the members of the
 /// interface may be missing until [`complete`] runs.
 pub(crate) fn instance_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     tag: Atom,
+    name: &str,
 ) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
-    let row = ffi::shared(scope).interfaces.borrow_mut().row(tag)?;
+    let row = ffi::shared(scope)
+        .interfaces
+        .borrow_mut()
+        .row(tag, name)?;
     template_of(scope, row)
 }
 

@@ -223,8 +223,11 @@
       get encoding() { return 'utf-8'; }
       encode(text = '') { return native.encode(`${text}`); }
       encodeInto(text, target) {
+        need(arguments, 2);
+        text = `${text}`;
+        if (!ArrayBuffer.isView(target) || apply(typeOf, target, []) !== 'Uint8Array') throw new TypeError("parameter 2 is not of type 'Uint8Array'");
         let bytes = this.encode(text);
-        let read = `${text}`.length;
+        let read = text.length;
         if (bytes.length > target.length) {
           // Cut at a character boundary.
           let end = target.length;
@@ -236,42 +239,42 @@
         return { read, written: bytes.length };
       }
     }
+    const typeOf = Object.getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
     tag(TextEncoder);
-    const labels = {
-      'utf-8': 0, utf8: 0, 'unicode-1-1-utf-8': 0, 'utf-16le': 1, 'utf-16': 1,
-      'windows-1252': 2, 'iso-8859-1': 2, latin1: 2, ascii: 2, 'us-ascii': 2,
-    };
     class TextDecoder {
-      #kind; #fatal; #ignoreBom; #rest = new Uint8Array(); #started = false;
-      constructor(label = 'utf-8', options) {
-        this.#kind = labels[`${label}`.trim().toLowerCase()];
-        if (this.#kind === undefined) throw new RangeError(`the encoding '${label}' is not supported`);
+      // `rest` are bytes that wait for the next ones, and `skip` how much of
+      // their text has been given out already.
+      #name; #fatal; #ignoreBom; #rest = null; #skip = 0; #started = false;
+      constructor(label = 'utf-8', options = undefined) {
+        this.#name = label === 'utf-8' ? label : native.encodingOf(`${label}`);
+        if (this.#name === null) throw new RangeError(`the encoding '${label}' is not supported`);
         this.#fatal = !!options?.fatal;
         this.#ignoreBom = !!options?.ignoreBOM;
       }
-      get encoding() { return ['utf-8', 'utf-16le', 'windows-1252'][this.#kind]; }
+      get encoding() { return this.#name; }
       get fatal() { return this.#fatal; }
       get ignoreBOM() { return this.#ignoreBom; }
-      decode(data, options) {
+      decode(data = undefined, options = undefined) {
         let bytes = bytesOf(data);
-        if (this.#rest.length) bytes = joinBytes([this.#rest, bytes]);
-        let end = bytes.length;
-        if (options?.stream) {
-          if (this.#kind === 1) end -= end % 2;
-          if (this.#kind === 0) {
-            // Hold back a sequence that the next chunk may complete.
-            let lead = end - 1;
-            while (lead >= 0 && end - lead < 4 && (bytes[lead] & 0xc0) === 0x80) lead--;
-            const b = bytes[lead] ?? 0;
-            const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
-            if (need > end - lead) end = lead;
-          }
+        const more = !!options?.stream;
+        const name = this.#name;
+        const [rest, skip] = [this.#rest, this.#skip];
+        if (rest !== null) bytes = joinBytes([rest, bytes]);
+        this.#rest = null;
+        this.#skip = 0;
+        let text = native.decode(bytes, name === 'utf-8' ? 0 : name, this.#fatal, more);
+        if (text === null) {
+          this.#started = false;
+          throw new TypeError('The encoded data was not valid.');
         }
-        this.#rest = bytes.slice(end);
-        let text = native.decode(bytes.subarray(0, end), this.#kind, this.#fatal);
-        if (text === null) throw new TypeError('The encoded data was not valid.');
-        if (!this.#started && !this.#ignoreBom && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-        this.#started = !!options?.stream && (this.#started || text !== '');
+        if (more) {
+          let left;
+          [text, left, this.#skip] = text;
+          if (left > 0) this.#rest = bytes.slice(bytes.length - left);
+        }
+        if (skip > 0) text = text.slice(skip);
+        if (!this.#started && !this.#ignoreBom && text.charCodeAt(0) === 0xfeff && name.startsWith('utf-')) text = text.slice(1), this.#started = true;
+        this.#started = more && (this.#started || text !== '');
         return text;
       }
     }
@@ -324,11 +327,34 @@
     });
   }
   section('Blob File', () => {
+    const typeOf = (type) => (/[^ -~]/.test(type = `${type}`) ? '' : type.toLowerCase());
+    const optionsOf = (options, isFile) => {
+      if (options === undefined || options === null) return { endings: 'transparent', type: '', time: undefined };
+      if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError('the options have to be an object');
+      let { endings = 'transparent' } = options;
+      endings = `${endings}`;
+      if (endings !== 'transparent' && endings !== 'native') throw new TypeError(`'${endings}' is not a kind of line endings`);
+      const { type = '' } = options;
+      const out = { endings, type: typeOf(type), time: undefined };
+      if (isFile) out.time = options.lastModified;
+      if (out.time !== undefined) out.time = Math.trunc(+out.time) || 0;
+      return out;
+    };
+    // Bytes of other windows of this origin are bytes, too.
+    const isBuffer = (c) => c instanceof ArrayBuffer || (native.kind(c) === 6 && native.kinOf?.(0, c) !== undefined);
+    const partsOf = (chunks) => {
+      if (typeof chunks !== 'object' && typeof chunks !== 'function' || chunks === null || typeof chunks[Symbol.iterator] !== 'function') {
+        throw new TypeError('the parts have to be a sequence');
+      }
+      const out = [];
+      for (const c of chunks) out.push(internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
+      return out;
+    };
     class Blob {
       // Either the bytes, or `[id, start, size]` of a file that the user has
       // chosen, which is read each time.
       #bytes; #file; #type;
-      constructor(chunks = [], options) {
+      constructor(chunks = undefined, options = undefined) {
         // Bytes that nobody else has.
         if (chunks === only) {
           this.#bytes = options.bytes;
@@ -336,17 +362,16 @@
           this.#type = options.type;
           return;
         }
-        chunks = [...chunks];
-        // Bytes of other windows of this origin are bytes, too.
-        const isBuffer = (c) => c instanceof ArrayBuffer || (native.kind(c) === 6 && native.kinOf?.(0, c) !== undefined);
-        if (chunks.length === 1 && typeof chunks[0] === 'object' && chunks[0] !== null && #bytes in chunks[0]) {
-          this.#bytes = chunks[0].#bytes;
-          this.#file = chunks[0].#file;
+        // A file has read its arguments already.
+        const [list, { endings, type }] = chunks === ready ? options : [chunks === undefined ? [] : partsOf(chunks), optionsOf(options, false)];
+        if (list.length === 1 && typeof list[0] === 'object' && #bytes in list[0]) {
+          this.#bytes = list[0].#bytes;
+          this.#file = list[0].#file;
         } else {
-          this.#bytes = joinBytes(chunks.map((c) => (internals.isBlob(c) ? internals.blobBytes(c)
-            : ArrayBuffer.isView(c) || isBuffer(c) ? bytesOf(c) : native.encode(`${c}`))));
+          this.#bytes = joinBytes(list.map((c) => (typeof c === 'string' ? native.encode(endings === 'native' ? c.replace(/\r\n?/g, '\n') : c)
+            : internals.isBlob(c) ? internals.blobBytes(c) : bytesOf(c))));
         }
-        this.#type = `${options?.type ?? ''}`.toLowerCase();
+        this.#type = type;
       }
       static {
         internals.ownBytes = (b) => b.#all();
@@ -363,39 +388,44 @@
       get size() { return this.#file ? this.#file[2] : this.#bytes.length; }
       get type() { return this.#type; }
       slice(start = 0, end = this.size, type = '') {
-        if (!this.#file) return new Blob([this.#bytes.slice(start, end)], { type });
-        const [id, first, size] = this.#file;
-        const at = (v) => { v = Math.trunc(v) || 0; return v < 0 ? Math.max(size + v, 0) : Math.min(v, size); };
+        const { size } = this;
+        const at = (v) => { v = Math.trunc(+v) || 0; return v < 0 ? Math.max(size + v, 0) : Math.min(v, size); };
         const from = at(start);
-        return new Blob(only, { file: [id, first + from, Math.max(at(end) - from, 0)], type: `${type}`.toLowerCase() });
+        const to = Math.max(at(end), from);
+        type = typeOf(type);
+        if (!this.#file) return new Blob(only, { bytes: this.#bytes.slice(from, to), type });
+        const [id, first] = this.#file;
+        return new Blob(only, { file: [id, first + from, to - from], type });
       }
-      async text() { return native.decode(this.#all(), 0, false); }
+      async text() { return native.decode(this.#all(), 0, false).replace(/^\ufeff/, ''); }
       async arrayBuffer() { return this.#own().buffer; }
       async bytes() { return this.#own(); }
       stream() {
-        if (!this.#file) return byteStream(this.#bytes);
-        let at = 0;
-        return new (the('ReadableStream'))({
-          pull: (c) => {
-            const size = Math.min(this.size - at, 1 << 18);
-            if (size > 0) c.enqueue(this.#part(at, size));
-            at += size;
-            if (at >= this.size) c.close();
-          },
-        });
+        the('ReadableStream');
+        return internals.byteStream(this.size, (at, size) => (this.#file ? this.#part(at, size) : this.#bytes.slice(at, at + size)));
       }
+      textStream() { return this.stream().pipeThrough(new (the('TextDecoderStream'))()); }
     }
+    const ready = {};
     tag(Blob);
     class File extends Blob {
       #name; #modified; #id;
-      constructor(chunks, name, options) {
-        super(chunks, options);
-        if (chunks === only) this.#id = options.file?.[0];
+      constructor(chunks, name, options = undefined) {
+        need(arguments, 2);
+        let read;
+        if (chunks !== only) {
+          chunks = partsOf(chunks);
+          name = `${name}`.toWellFormed();
+          read = optionsOf(options, true);
+        }
+        super(read ? ready : only, read ? [chunks, read] : options);
+        if (!read) this.#id = options.file?.[0];
         this.#name = `${name}`;
-        this.#modified = options?.lastModified ?? Date.now();
+        this.#modified = (read ? read.time : options.lastModified) ?? Math.floor(Date.now());
       }
       get name() { return this.#name; }
       get lastModified() { return this.#modified; }
+      get webkitRelativePath() { return this.#id, ''; }
       static {
         // The host's number of a file that the user has chosen.
         internals.fileId = (f) => (#id in f ? f.#id : undefined);
@@ -405,36 +435,94 @@
     tag(File);
     return { Blob, File };
   });
-  lazy('FileReader', () => {
-    const base64 = (bytes) => {
+  // Text in an encoding that somebody has named, unless its first bytes say
+  // which one it is.
+  internals.decodeAs = (bytes, label) => {
+    const [a, b, c] = bytes;
+    const mark = a === 0xef && b === 0xbb && c === 0xbf ? 'utf-8' : a === 0xff && b === 0xfe ? 'utf-16le' : a === 0xfe && b === 0xff ? 'utf-16be' : null;
+    const name = mark ?? native.encodingOf(`${label}`) ?? 'utf-8';
+    return new (the('TextDecoder'))(name).decode(bytes);
+  };
+  section('FileReader', () => {
+    const binary = (bytes) => {
       let text = '';
-      for (let i = 0; i < bytes.length; i += 4096) text += String.fromCharCode(...bytes.subarray(i, i + 4096));
-      return rare(8).btoa(text);
+      for (let i = 0; i < bytes.length; i += 4096) text += apply(String.fromCharCode, undefined, bytes.subarray(i, i + 4096));
+      return text;
+    };
+    const asBuffer = (bytes) => bytes.slice().buffer;
+    const asDataUrl = (bytes, blob) => `data:${blob.type || 'application/octet-stream'};base64,${rare(8).btoa(binary(bytes))}`;
+    const asDecoded = (bytes, blob, label) => {
+      const known = label === undefined ? null : native.encodingOf(`${label}`);
+      return internals.decodeAs(bytes, known ?? /;\s*charset="?([^;"]+)/i.exec(blob.type)?.[1] ?? 'utf-8');
+    };
+    const blobOf = (args) => {
+      need(args, 1);
+      if (!internals.isBlob(args[0])) throw new TypeError("parameter 1 is not of type 'Blob'");
+      return args[0];
     };
     class FileReader extends EventTarget {
-      readyState = 0; result = null; error = null;
-      #read(blob, convert) {
-        this.readyState = 1;
-        later(() => {
-          this.readyState = 2;
-          let end = 'load';
-          try {
-            this.result = convert(internals.blobBytes(blob));
-          } catch (e) {
-            this.error = e;
-            end = 'error';
-          }
-          for (const type of [end, 'loadend']) dispatch(this, new (the('ProgressEvent'))(type, { loaded: blob.size, total: blob.size }), true);
+      #state = 0; #result = null; #error = null;
+      // Counts what has been begun, so that what was given up ends.
+      #turn = 0;
+      get readyState() { return this.#state; }
+      get result() { return this.#result; }
+      get error() { return this.#error; }
+      #fire(type, loaded = 0, total = 0) {
+        dispatch(this, new (the('ProgressEvent'))(type, { lengthComputable: total > 0, loaded, total }), true);
+      }
+      #read(args, convert) {
+        const blob = blobOf(args);
+        if (this.#state === 1) throw new DOMException('the reader is busy', 'InvalidStateError');
+        this.#state = 1;
+        this.#result = this.#error = null;
+        const label = args[1];
+        const turn = ++this.#turn;
+        const { size } = blob;
+        native.task(() => {
+          if (turn !== this.#turn) return;
+          this.#fire('loadstart', 0, size);
+          native.task(() => {
+            if (turn !== this.#turn) return;
+            let bytes;
+            try {
+              bytes = internals.blobBytes(blob);
+            } catch (e) {
+              this.#error = e;
+            }
+            if (bytes !== undefined && size > 0) this.#fire('progress', size, size);
+            if (turn !== this.#turn) return;
+            this.#state = 2;
+            if (bytes !== undefined) this.#result = convert(bytes, blob, label);
+            this.#fire(bytes === undefined ? 'error' : 'load', size, size);
+            if (turn === this.#turn) this.#fire('loadend', size, size);
+          });
         });
       }
-      readAsText(blob) { this.#read(blob, (b) => native.decode(b, 0, false)); }
-      readAsArrayBuffer(blob) { this.#read(blob, (b) => b.slice().buffer); }
-      readAsDataURL(blob) { this.#read(blob, (b) => `data:${blob.type || 'application/octet-stream'};base64,${base64(b)}`); }
-      abort() {}
+      readAsArrayBuffer(blob) { this.#read(arguments, asBuffer); }
+      readAsBinaryString(blob) { this.#read(arguments, binary); }
+      readAsText(blob, encoding = undefined) { this.#read(arguments, asDecoded); }
+      readAsDataURL(blob) { this.#read(arguments, asDataUrl); }
+      abort() {
+        this.#result = null;
+        if (this.#state !== 1) return;
+        this.#state = 2;
+        const turn = ++this.#turn;
+        this.#error = new DOMException('the reading was given up', 'AbortError');
+        this.#fire('abort');
+        if (turn === this.#turn) this.#fire('loadend');
+      }
     }
+    constants(FileReader, 'EMPTY LOADING DONE');
     tag(FileReader);
-    defineHandlers([FileReader.prototype], ['load', 'loadstart', 'loadend', 'progress', 'error', 'abort']);
-    return FileReader;
+    defineHandlers([FileReader.prototype], ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend']);
+    class FileReaderSync {
+      readAsArrayBuffer(blob) { return asBuffer(internals.blobBytes(blobOf(arguments))); }
+      readAsBinaryString(blob) { return binary(internals.blobBytes(blobOf(arguments))); }
+      readAsText(blob, encoding = undefined) { return asDecoded(internals.blobBytes(blobOf(arguments)), blob, encoding); }
+      readAsDataURL(blob) { return asDataUrl(internals.blobBytes(blobOf(arguments)), blob); }
+    }
+    tag(FileReaderSync);
+    return { FileReader, FileReaderSync };
   });
   section('FormData', () => {
     class FormData {
@@ -487,247 +575,6 @@
     }
     tag(FormData);
     return { FormData };
-  });
-
-  // ----- streams -----
-  // Enough for code that produces or consumes chunks; queues have no limits.
-
-  section('ReadableStream', () => {
-    class ReadableStream {
-      #queue = []; #waiting = []; #state = 'open'; #error; #source; #next; #leave; #controller; #pulling = false; #again = false;
-      #reader = null; #closed = Promise.withResolvers(); #started;
-      constructor(source = {}) {
-        this.#source = source;
-        this.#next = methodOf(source, 'pull');
-        this.#leave = methodOf(source, 'cancel');
-        this.#closed.promise.catch(() => {});
-        const controller = {
-          enqueue: (chunk) => {
-            if (this.#state !== 'open') throw new TypeError('the stream is closed');
-            const w = this.#waiting.shift();
-            if (w) w.resolve({ value: chunk, done: false });
-            else this.#queue.push(chunk);
-            this.#pull();
-          },
-          close: () => {
-            if (this.#state !== 'open') throw new TypeError('the stream is closed');
-            this.#state = 'closing';
-            this.#drain();
-          },
-          error: (e) => {
-            if (this.#state === 'closed') return;
-            this.#state = 'errored';
-            this.#error = e;
-            this.#queue = [];
-            for (const w of this.#waiting.splice(0)) w.reject(e);
-            this.#closed.reject(e);
-          },
-          get desiredSize() { return 1; },
-        };
-        this.#controller = controller;
-        const start = source.start?.(controller);
-        this.#started = Promise.resolve(start).catch((e) => controller.error(e));
-      }
-      #drain() {
-        if (this.#state === 'closing' && this.#queue.length === 0) {
-          this.#state = 'closed';
-          for (const w of this.#waiting.splice(0)) w.resolve({ value: undefined, done: true });
-          this.#closed.resolve();
-        }
-      }
-      async #pull() {
-        if (!this.#next) return;
-        // Once more only if something has happened meanwhile.
-        if (this.#pulling) return void (this.#again = true);
-        this.#pulling = true;
-        try {
-          await this.#started;
-          do {
-            this.#again = false;
-            if (!this.#waiting.length || this.#state !== 'open') break;
-            await apply(this.#next, this.#source, [this.#controller]);
-          } while (this.#again);
-        } catch (e) {
-          this.#controller.error(e);
-        } finally {
-          this.#pulling = false;
-        }
-      }
-      get locked() { return this.#reader !== null; }
-      getReader() {
-        if (this.#reader) throw new TypeError('the stream is locked');
-        const stream = this;
-        const reader = this.#reader = {
-          get closed() { return stream.#closed.promise; },
-          read() {
-            if (stream.#queue.length) {
-              const value = stream.#queue.shift();
-              stream.#drain();
-              return Promise.resolve({ value, done: false });
-            }
-            if (stream.#state === 'closed') return Promise.resolve({ value: undefined, done: true });
-            if (stream.#state === 'errored') return Promise.reject(stream.#error);
-            const w = Promise.withResolvers();
-            stream.#waiting.push(w);
-            stream.#pull();
-            return w.promise;
-          },
-          releaseLock() { if (stream.#reader === reader) stream.#reader = null; },
-          cancel: (reason) => stream.#cancel(reason),
-        };
-        return reader;
-      }
-      async #cancel(reason) {
-        if (this.#state === 'closed') return;
-        this.#queue = [];
-        this.#state = 'closing';
-        this.#drain();
-        if (this.#leave) await apply(this.#leave, this.#source, [reason]);
-      }
-      cancel(reason) { return this.#cancel(reason); }
-      tee() {
-        const reader = this.getReader();
-        const targets = [];
-        let reading = null;
-        let cancelled = 0;
-        const all = (f) => {
-          reading = null;
-          // Those that were cancelled throw.
-          for (const c of targets) try { f(c); } catch {}
-        };
-        // Both wait for the same read.
-        const pull = () => (reading ??= reader.read().then(
-          ({ value, done }) => all((c) => { if (done) c.close(); else c.enqueue(value); }),
-          (e) => all((c) => c.error(e)),
-        ));
-        const cancel = (reason) => (++cancelled === 2 ? reader.cancel(reason) : undefined);
-        const make = () => new ReadableStream({ start(c) { targets.push(c); }, pull, cancel });
-        return [make(), make()];
-      }
-      async pipeTo(target) {
-        const reader = this.getReader();
-        const writer = target.getWriter();
-        try {
-          for (;;) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            await writer.write(value);
-          }
-          await writer.close();
-        } catch (e) {
-          await writer.abort(e);
-          throw e;
-        }
-      }
-      pipeThrough({ readable, writable }) {
-        this.pipeTo(writable).catch(() => {});
-        return readable;
-      }
-      async* [Symbol.asyncIterator]() {
-        const reader = this.getReader();
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) return;
-          yield value;
-        }
-      }
-      static from(items) {
-        const iterator = items[Symbol.asyncIterator]?.() ?? items[Symbol.iterator]();
-        return new (the('ReadableStream'))({
-          async pull(c) {
-            const { value, done } = await iterator.next();
-            if (done) c.close(); else c.enqueue(value);
-          },
-        });
-      }
-    }
-    tag(ReadableStream);
-    return { ReadableStream };
-  });
-  const byteStream = (bytes) => new (the('ReadableStream'))({
-    start(c) {
-      if (bytes.length) c.enqueue(bytes);
-      c.close();
-    },
-  });
-  section('WritableStream', () => {
-    class WritableStream {
-      #sink; #methods; #last; #controller; #writer = null;
-      constructor(sink = {}) {
-        this.#sink = sink;
-        this.#methods = { __proto__: null, write: methodOf(sink, 'write'), close: methodOf(sink, 'close'), abort: methodOf(sink, 'abort') };
-        this.#controller = { error() {}, signal: new (the('AbortController'))().signal };
-        this.#last = Promise.resolve(sink.start?.(this.#controller));
-      }
-      #tell(name, args) { return this.#methods[name] && apply(this.#methods[name], this.#sink, args); }
-      get locked() { return this.#writer !== null; }
-      getWriter() {
-        const stream = this;
-        const next = (f) => {
-          const result = stream.#last.then(f);
-          stream.#last = result.catch(() => {});
-          return result;
-        };
-        const done = Promise.withResolvers();
-        return (this.#writer = {
-          ready: Promise.resolve(),
-          closed: done.promise,
-          desiredSize: 1,
-          write: (chunk) => next(() => stream.#tell('write', [chunk, stream.#controller])),
-          close: () => next(() => stream.#tell('close', [stream.#controller])).then(() => done.resolve()),
-          abort: (reason) => next(() => stream.#tell('abort', [reason])),
-          releaseLock() { stream.#writer = null; },
-        });
-      }
-      abort(reason) { return this.getWriter().abort(reason); }
-      close() { return this.getWriter().close(); }
-    }
-    tag(WritableStream);
-    return { WritableStream };
-  });
-  section('TransformStream', () => {
-    class TransformStream {
-      constructor(transformer = {}) {
-        let controller;
-        const transform = methodOf(transformer, 'transform');
-        const flush = methodOf(transformer, 'flush');
-        this.readable = new (the('ReadableStream'))({ start(c) { controller = c; } });
-        const target = {
-          enqueue: (chunk) => controller.enqueue(chunk),
-          error: (e) => controller.error(e),
-          terminate: () => controller.close(),
-        };
-        this.writable = new (the('WritableStream'))({
-          start: () => transformer.start?.(target),
-          write: (chunk) => (transform ? apply(transform, transformer, [chunk, target]) : target.enqueue(chunk)),
-          async close() {
-            if (flush) await apply(flush, transformer, [target]);
-            controller.close();
-          },
-          abort: (e) => controller.error(e),
-        });
-      }
-    }
-    tag(TransformStream);
-    return { TransformStream };
-  });
-  lazy('TextDecoderStream', () => class TextDecoderStream extends the('TransformStream') {
-    constructor(label, options) {
-      const decoder = new (the('TextDecoder'))(label, options);
-      super({
-        transform(chunk, c) {
-          const text = decoder.decode(chunk, { stream: true });
-          if (text) c.enqueue(text);
-        },
-        flush(c) {
-          const text = decoder.decode();
-          if (text) c.enqueue(text);
-        },
-      });
-    }
-  });
-  lazy('TextEncoderStream', () => class TextEncoderStream extends the('TransformStream') {
-    constructor() { super({ transform(chunk, c) { c.enqueue(native.encode(`${chunk}`)); } }); }
   });
 
   // ----- fetch -----
@@ -860,8 +707,8 @@
       static {
         internals.bodyOf = (b) => b.#body;
         internals.cloneBody = (b) => {
-          if (b.#used) throw new TypeError('body stream already read');
           const body = b.#body;
+          if (b.bodyUsed || body.stream?.locked) throw new TypeError('body stream already read');
           if (!body.stream) return body;
           const [one, two] = body.stream.tee();
           body.stream = one;
@@ -869,14 +716,17 @@
         };
         internals.use = (b) => { if (b.#body.stream || b.#body.bytes !== null) b.#used = true; };
       }
-      get bodyUsed() { return this.#used; }
+      get bodyUsed() {
+        const { stream } = this.#body;
+        return this.#used || (stream !== undefined && internals.isDisturbed(stream));
+      }
       get body() {
         const b = this.#body;
         if (!b.stream && b.bytes === null) return null;
         return (b.stream ??= byteStream(b.bytes));
       }
       async #take() {
-        if (this.#used || this.#body.stream?.locked) throw new TypeError('body stream already read');
+        if (this.bodyUsed || this.#body.stream?.locked) throw new TypeError('body stream already read');
         const b = this.#body;
         if (b.bytes === null) return new Uint8Array();
         this.#used = true;
@@ -1111,6 +961,7 @@
       let more;
       let stop;
       return new (the('ReadableStream'))({
+        type: 'bytes',
         start(controller) {
           stop = () => {
             if (id === 0) return;
@@ -1128,11 +979,16 @@
               await new Promise((resolve) => arrivals.set(id, more = resolve));
               continue;
             }
-            if (piece !== null && typeof piece !== 'string') return controller.enqueue(piece);
+            if (piece !== null && typeof piece !== 'string') {
+              if (piece.length === 0) continue;
+              return controller.enqueue(piece);
+            }
             id = 0;
             signal?.removeEventListener('abort', stop);
-            if (piece === null) controller.close();
-            else controller.error(new TypeError(`network error: ${piece}`));
+            if (piece === null) {
+              controller.close();
+              controller.byobRequest?.respond(0);
+            } else controller.error(new TypeError(`network error: ${piece}`));
           }
         },
         cancel() {
@@ -1248,6 +1104,7 @@
         this.#event('readystatechange');
       }
       open(method, url, async = true) {
+        need(arguments, 2);
         method = `${method}`;
         if (!TOKEN.test(method)) throw new DOMException(`'${method}' is not a valid HTTP method`, 'SyntaxError');
         if (FORBIDDEN_METHOD.test(method)) throw new DOMException(`the method '${method}' is not allowed`, 'SecurityError');
@@ -1264,6 +1121,7 @@
         this.#to(1);
       }
       setRequestHeader(k, v) {
+        need(arguments, 2);
         if (this.#state !== 1 || this.#sent) throw new DOMException('the request is not open', 'InvalidStateError');
         try {
           this.#headers.append(k, v);
@@ -1271,7 +1129,11 @@
           throw new DOMException(e.message, 'SyntaxError');
         }
       }
-      overrideMimeType(mime) { this.#mime = `${mime}`; }
+      overrideMimeType(mime) {
+        need(arguments, 1);
+        if (this.#state > 2) throw new DOMException('the response is there already', 'InvalidStateError');
+        this.#mime = `${mime}`;
+      }
       send(data = null) {
         if (this.#state !== 1 || this.#sent) throw new DOMException('the request is not open', 'InvalidStateError');
         if (!this.#async) {
@@ -1312,23 +1174,29 @@
         this.#sent = false;
         clearTimeout(this.#timer);
         this.#status = 0;
-        this.#bytes = null;
+        this.#finalUrl = '';
+        this.#bytes = this.#received = null;
         this.#to(4);
         this.#event(type);
         this.#event('loadend');
       }
       abort() {
-        const running = this.#state === 2 || this.#state === 3 || (this.#state === 1 && this.#run > 0);
+        const running = this.#state === 2 || this.#state === 3 || (this.#state === 1 && this.#sent);
         if (running) this.#fail('abort');
-        this.#state = 0;
+        if (this.#state !== 4) return;
+        this.#state = this.#status = 0;
+        this.#finalUrl = '';
+        this.#bytes = this.#received = null;
       }
-      getResponseHeader(k) { return this.#received?.get(k) ?? null; }
+      getResponseHeader(k) {
+        need(arguments, 1);
+        return this.#received?.get(k) ?? null; }
       getAllResponseHeaders() {
         return this.#received ? [...this.#received].map(([k, v]) => `${k}: ${v}\r\n`).join('') : '';
       }
       get responseText() {
         if (this.#type !== '' && this.#type !== 'text') throw new DOMException('the response is not text', 'InvalidStateError');
-        return this.#bytes ? (this.#cached ??= native.decode(this.#bytes, 0, false)) : '';
+        return this.#bytes ? (this.#cached ??= this.#text()) : '';
       }
       get responseXML() {
         if (this.#type !== '' && this.#type !== 'document') throw new DOMException('the response is not a document', 'InvalidStateError');
@@ -1336,10 +1204,14 @@
         if (this.#state !== 4 || !this.#bytes) return null;
         return this.#document ??= this.#parse(false);
       }
+      #text() {
+        const charset = (mime) => native.encodingOf(/;\s*charset="?([^;"\s]+)/i.exec(mime ?? '')?.[1] ?? '');
+        return internals.decodeAs(this.#bytes, charset(this.#mime) ?? (/;\s*charset=/i.test(this.#mime ?? '') ? 'utf-8' : null) ?? charset(this.#received.get('content-type')) ?? 'utf-8');
+      }
       // HTML only if a document was asked for.
       #parse(html) {
         const mime = `${this.#mime ?? this.#received.get('content-type') ?? 'text/xml'}`.split(';')[0].trim().toLowerCase();
-        const text = () => native.decode(this.#bytes, 0, false);
+        const text = () => this.#text();
         if (mime === 'text/html') return html ? inertDocument(text()) : null;
         if (!/^(text|application)\/xml$|\+xml$/.test(mime)) return null;
         const known = ['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
@@ -1350,7 +1222,7 @@
         if (this.#type === '' || this.#type === 'text') return this.responseText;
         if (this.#state !== 4 || !this.#bytes) return null;
         if (this.#cached === undefined) {
-          const text = () => native.decode(this.#bytes, 0, false);
+          const text = () => native.decode(this.#bytes, 0, false).replace(/^\ufeff/, '');
           const mime = this.#mime ?? this.#received.get('content-type') ?? '';
           if (this.#type === 'arraybuffer') this.#cached = this.#bytes.slice().buffer;
           else if (this.#type === 'blob') this.#cached = new (the('Blob'))([this.#bytes], { type: mime });
