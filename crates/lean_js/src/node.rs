@@ -700,6 +700,9 @@ impl State {
             if !self.started_scripts.is_empty() {
                 self.started_scripts.remove(&node);
             }
+            if !self.made_as.is_empty() {
+                self.made_as.remove(&node);
+            }
             self.policy.forget(node);
             self.sheets.forget(node);
         }
@@ -931,6 +934,11 @@ impl State {
 
     /// Tells observers and custom elements about a change to come.
     fn before_attribute(&mut self, el: NodeId, name: Atom) {
+        if name == atoms::IS && !self.made_as.contains_key(&el) {
+            // Only what it was made with counts.
+            let is = self.doc.attr(el, name).map(Into::into);
+            self.made_as.insert(el, is);
+        }
         let custom = !self.index.custom.is_empty()
             && self
                 .doc
@@ -1202,6 +1210,15 @@ impl State {
 
     /// Copies one node without children.
     pub fn clone_one(&mut self, node: NodeId) -> Result<NodeId, CloneError> {
+        let copy = self.copy_one(node)?;
+        if let Some(is) = self.made_as.get(&node) {
+            let is = is.clone();
+            self.made_as.insert(copy, is);
+        }
+        Ok(copy)
+    }
+
+    fn copy_one(&mut self, node: NodeId) -> Result<NodeId, CloneError> {
         if !self.may_create(1) {
             return Err(CloneError::TooManyNodes);
         }

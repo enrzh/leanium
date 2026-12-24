@@ -41,6 +41,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_dom.js"),
         include_str!("prelude_html.js"),
         include_str!("prelude_net.js"),
+        include_str!("prelude_streams.js"),
         include_str!("prelude_more.js"),
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
@@ -362,6 +363,7 @@ impl JsRuntime {
             let answers = self.shared.multi.get().then_some(self.shared.place.id);
             frames::forget_askers(scope);
             let before = frames::answer_for(scope, answers);
+            crate::animations::begin_task(scope);
             let result = f(scope);
             frames::answer_for(scope, before);
             frames::each(scope, crate::canvas::finish);
@@ -578,7 +580,10 @@ impl JsRuntime {
         self.each_covered(|js| {
             let origin = js.shared.time_origin.get();
             js.with_scope(|scope| {
-                let time = crate::bindings::coarse(event_loop::now(scope) - origin);
+                // That of `deliver_animations`, if there was one.
+                let moved = ffi::shared(scope).state.borrow_mut().frame_time.take();
+                let now = moved.unwrap_or_else(|| event_loop::now(scope));
+                let time = crate::bindings::coarse(now - origin);
                 ffi::shared(scope).state.borrow_mut().timeline = Some(time + origin);
                 event_loop::run_frame(scope, time);
                 crate::canvas::sweep(ffi::shared(scope));
@@ -1701,6 +1706,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.running.clear();
     state.source_bytes = 0;
     state.started_scripts.clear();
+    state.made_as.clear();
     state.requests.clear();
     state.pinned.clear();
     state.kept.clear();
@@ -1839,6 +1845,7 @@ pub(crate) fn shared_parts(
         from_snapshot: Cell::new(false),
         undecorated: Cell::new(false),
         policed: Cell::new(false),
+        trusted: Cell::default(),
         roots: Cell::default(),
         reporting: Cell::new(false),
         unannounced: Cell::new(false),
@@ -1893,6 +1900,7 @@ fn context_from_snapshot(
     if configure.call(tc, window.into(), &[]).is_none() {
         return Err(event_loop::caught(tc).error);
     }
+    policy::tell_types(tc);
     Ok(v8::Global::new(tc, context))
 }
 
@@ -1959,6 +1967,7 @@ pub(crate) fn new_context(
         return Err(event_loop::caught(tc).error);
     }
     policy::start(tc, context);
+    policy::tell_types(tc);
     Ok(v8::Global::new(tc, context))
 }
 

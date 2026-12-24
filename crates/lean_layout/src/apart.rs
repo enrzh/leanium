@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::NodeId;
-use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Point, Rect, TextRun};
+use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Ink, Point, Rect, TextRun};
 use lean_style::{AnimatedPart, ComputedStyle};
 
 use crate::boxes::*;
@@ -337,9 +337,28 @@ fn bounds(list: &DisplayList, command: &Command) -> Option<Rect> {
     })
 }
 
+/// What text really covers, if the font can say so.
+fn covered(list: &DisplayList, command: &Command, ink: &mut Ink) -> Option<Rect> {
+    let Command::TextRun(i) = *command else {
+        return None;
+    };
+    // The pixels at the edges are covered in part.
+    let run = list.text_runs().get(i as usize)?;
+    let r = ink.of(list, run)?;
+    Some(match r.width > 0.0 && r.height > 0.0 {
+        true => r.inflate(1.0 + around_letters(list, run)),
+        false => r,
+    })
+}
+
 /// What a list draws: calls `f` with the number of marks before it and the
 /// area, after clips and transforms.
-fn each_drawn(list: &DisplayList, mut f: impl FnMut(usize, Rect)) {
+fn each_drawn(
+    list: &DisplayList,
+    ink: &mut Ink,
+    near: impl Fn(usize, &Rect) -> bool,
+    mut f: impl FnMut(usize, Rect),
+) {
     // Looking at the commands leaves a copy of them in the list.
     let list = list.clone();
     let mut marks = 0;
@@ -389,28 +408,37 @@ fn each_drawn(list: &DisplayList, mut f: impl FnMut(usize, Rect)) {
                 groups.pop();
             }
             _ => {
-                let Some(r) = bounds(&list, command) else {
+                let place = |r: Rect| {
+                    if r.width <= 0.0 || r.height <= 0.0 {
+                        return None;
+                    }
+                    let mut r = ts.map_rect(&r);
+                    if !is_finite(&r) {
+                        return Some(EVERYWHERE);
+                    }
+                    if !groups.iter().any(|g| g.is_some()) {
+                        r = cut(r, clip);
+                    }
+                    for (by, around) in groups.iter().rev().flatten() {
+                        r = match by.is_finite() {
+                            true => cut(r.inflate(*by), *around),
+                            false => *around,
+                        };
+                    }
+                    Some(r).filter(|r| r.width > 0.0 && r.height > 0.0)
+                };
+                let Some(r) = bounds(&list, command).and_then(place) else {
                     continue;
                 };
-                if r.width <= 0.0 || r.height <= 0.0 {
+                // Looking at the letters takes longer.
+                if !near(marks, &r) {
                     continue;
                 }
-                let mut r = ts.map_rect(&r);
-                if !is_finite(&r) {
-                    f(marks, EVERYWHERE);
-                    continue;
-                }
-                let filtered = groups.iter().any(|g| g.is_some());
-                if !filtered {
-                    r = cut(r, clip);
-                }
-                for (by, around) in groups.iter().rev().flatten() {
-                    r = match by.is_finite() {
-                        true => cut(r.inflate(*by), *around),
-                        false => *around,
-                    };
-                }
-                if r.width > 0.0 && r.height > 0.0 {
+                let r = match covered(&list, command, ink) {
+                    Some(r) => place(r),
+                    None => Some(r),
+                };
+                if let Some(r) = r {
                     f(marks, r);
                 }
             }
@@ -559,6 +587,7 @@ impl LayoutResult {
     pub fn split(&self, fonts: &FontContext, view: &View, apart: &[Apart]) -> Split {
         let mut stay = HashMap::new();
         let mut wanted = self.wanted(fonts, view, apart, &mut stay);
+        let mut ink = Ink::new(fonts);
         for _ in 0..TRIES {
             if wanted.is_empty() {
                 break;
@@ -585,12 +614,17 @@ impl LayoutResult {
             drop(p);
             for (_, m) in &mut done.out {
                 let mut area: Option<Rect> = None;
-                each_drawn(&m.list, |_, r| {
-                    area = Some(area.map_or(r, |a| join(a, r)));
-                });
+                each_drawn(
+                    &m.list,
+                    &mut ink,
+                    |_, _| true,
+                    |_, r| {
+                        area = Some(area.map_or(r, |a| join(a, r)));
+                    },
+                );
                 m.area = area.unwrap_or(m.area);
             }
-            let off = off_the_page(&page, &done, origin, visible);
+            let off = off_the_page(&page, &done, origin, visible, &mut ink);
             if off.iter().any(|o| o.is_some()) {
                 wanted = done.wanted;
                 for ((id, _), why) in done.out.iter().zip(off) {
@@ -933,6 +967,7 @@ fn off_the_page(
     done: &Parting,
     origin: Point,
     visible: Rect,
+    ink: &mut Ink,
 ) -> Vec<Option<Stays>> {
     let out = &done.out;
     let shown = Rect::new(
@@ -981,11 +1016,15 @@ fn off_the_page(
         all = join_or(all, *reach);
         together.push(all);
     }
-    each_drawn(page, |before, r| {
-        let r = Rect::new(r.x + origin.x, r.y + origin.y, r.width, r.height);
-        if before == 0 || !together.get(before - 1).is_some_and(|t| overlap(t, &r)) {
-            return;
-        }
+    let on_page = |r: &Rect| Rect::new(r.x + origin.x, r.y + origin.y, r.width, r.height);
+    let near = |before: usize, r: &Rect| {
+        before > 0
+            && together
+                .get(before - 1)
+                .is_some_and(|t| overlap(t, &on_page(r)))
+    };
+    each_drawn(page, ink, near, |before, r| {
+        let r = on_page(&r);
         for i in 0..before {
             if off[i].is_none() && overlap(&areas[i].0, &r) {
                 off[i] = Some(Stays::Covered);

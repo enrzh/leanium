@@ -239,6 +239,48 @@ pub struct ContentCheck<'a> {
     pub parser_inserted: bool,
 }
 
+/// What `require-trusted-types-for 'script'` in the policies of a document
+/// comes to, see [`JsHost::trusted_types`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrustedTypes {
+    /// No policy has it.
+    #[default]
+    Free,
+    /// Only policies that report have it.
+    Reported,
+    /// Text that would become script is refused.
+    Required,
+}
+
+/// What `securitypolicyviolation` tells, see
+/// [`JsRuntime::policy_violated`](crate::JsRuntime::policy_violated).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolicyViolation {
+    /// Whether the policy is enforced and not only reported.
+    pub enforced: bool,
+    /// The URL of the document, without its fragment.
+    pub document: String,
+    /// The referrer of the document.
+    pub referrer: String,
+    /// What was refused: a URL, as far as script may know it, or a word such as
+    /// `inline`, `eval`, `trusted-types-sink`.
+    pub blocked: String,
+    /// The directive that refused it, such as `script-src-elem`.
+    pub directive: String,
+    /// The policy as it was given.
+    pub policy: String,
+    /// The script that did it, or empty.
+    pub source: String,
+    /// The start of the text, if the policy asks for samples, else empty.
+    pub sample: String,
+    /// The status of the document.
+    pub status: u16,
+    /// Where in `source`, from 1, or 0.
+    pub line: u32,
+    /// Where in the line, from 1, or 0.
+    pub column: u32,
+}
+
 /// How a navigation shows in the session history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationKind {
@@ -334,6 +376,17 @@ impl DomView<'_> {
     /// pay for it, and is bounded to 16,384 changes and 1 MB of old values.
     pub fn changes_since(&self, version: u64) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
         self.log.since(version)
+    }
+
+    /// The nodes that were freed after `version`, that of an earlier view: their
+    /// ids may name others now. Known in most cases in which
+    /// [`changes_since`](DomView::changes_since) is not, as there is room for
+    /// 100,000 of them. `None` if it is not known: at the first call, which
+    /// turns this on, after even more, and for another document.
+    ///
+    /// For one reader, as what was freed before `version` is forgotten then.
+    pub fn freed_since(&self, version: u64) -> Option<impl ExactSizeIterator<Item = NodeId> + '_> {
+        self.log.freed_since(version).map(|all| all.iter().copied())
     }
 
     /// The other half of [`changes_since`](DomView::changes_since), for hosts
@@ -562,6 +615,30 @@ pub trait JsHost {
     fn allows(&mut self, check: &ContentCheck) -> bool {
         let _ = check;
         true
+    }
+
+    /// Whether text has to be a trusted type to become script. Asked with
+    /// [`has_content_policy`](JsHost::has_content_policy), if there is one, and
+    /// after [`meta_changed`](JsHost::meta_changed).
+    fn trusted_types(&mut self) -> TrustedTypes {
+        TrustedTypes::Free
+    }
+
+    /// Whether the `trusted-types` directives allow a policy with this name;
+    /// `again` if there is one with it. The host reports violations. Only
+    /// asked with a content policy.
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        let _ = (name, again);
+        true
+    }
+
+    /// Text that is not a trusted type was given to a `sink`, such as
+    /// `Element innerHTML`, and no default policy has taken it. The host
+    /// reports it for each policy with `require-trusted-types-for`; whether it
+    /// is refused has been decided by [`trusted_types`](JsHost::trusted_types).
+    /// A sample is the sink, `|`, and the first 40 characters of the text.
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        let _ = (sink, text);
     }
 
     /// Tells the nonce of an element that is about to be named in a
@@ -850,6 +927,13 @@ pub trait JsHost {
     fn request_fullscreen(&mut self, view: &DomView, element: Option<NodeId>) -> bool {
         let _ = (view, element);
         false
+    }
+
+    /// Script asks for what a control shows to choose from (a file, a date, a
+    /// colour, the options of a `<select>`), after an activation by the user
+    /// has been used up. The host need not have any.
+    fn show_picker(&mut self, view: &DomView, element: NodeId) {
+        let _ = (view, element);
     }
 
     /// Whether the host knows a value of a CSS property or a custom property:

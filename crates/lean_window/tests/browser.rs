@@ -283,6 +283,44 @@ fn fixed_boxes_stay_while_scrolling() {
 }
 
 #[test]
+fn sticky_boxes_follow_while_the_page_is_busy() {
+    // One that moves in the window, one below something else, which cannot.
+    let body = "<div style='height:100px'></div><div style='height:2000px;width:100px;float:left'>\
+        <div style='position:sticky;top:10px;height:50px;background:#ff0000'></div></div>\
+        <div style='height:2000px;width:100px;float:left;margin-left:20px;position:relative'>\
+        <div style='position:sticky;top:10px;height:50px;background:#0000ff'></div>\
+        <div style='position:absolute;top:300px;height:50px;width:100px;background:#00ff00'></div></div>\
+        <button id=b onclick='let t=Date.now();while(Date.now()-t<1500);document.title=\"done\"'\
+        style='position:absolute;left:400px;top:0;width:100px;height:300px'>x</button>";
+    let site = Site::new("busy", &[("one.html", body)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    t.click(450.0, HEIGHT + 100.0);
+    // The page has the click by then.
+    std::thread::sleep(Duration::from_millis(300));
+    for y in [40, 95, 140, 180] {
+        t.b.scroll_to(y as f32, Instant::now());
+        t.frame();
+        let top = 100u32.saturating_sub(y).max(10) as f32;
+        for (at, red) in [(top - 2.0, false), (top + 1.0, true), (top + 48.0, true), (top + 52.0, false)] {
+            assert_eq!(t.color(50.0, at, 1.0) == 0xff0000, red, "{at} at {y}");
+        }
+        assert_ne!(t.b.title(), "done", "the page was busy all the time");
+    }
+    t.until("the page goes on", |b| b.title() == "done");
+    // The other one is right as well when the page has had its say, below what covers it.
+    for y in [180, 420, 380, 700] {
+        t.b.scroll_to(y as f32, Instant::now());
+        t.settle();
+        let green = 400.0 - y as f32;
+        for at in [12.0f32, 30.0, 58.0] {
+            let want = if at >= green && at < green + 50.0 { 0x00ff00 } else { 0x0000ff };
+            assert_eq!(t.color(170.0, at, 1.0), want, "{at} at {y}");
+        }
+    }
+}
+
+#[test]
 fn sticky_boxes_are_there_once_while_scrolling() {
     // A side box in a tall column, over several rows of tiles, and heads.
     let sections: String = (0..20)
@@ -1656,4 +1694,74 @@ fn long_addresses_do_not_hold_the_window() {
     t.key("Enter");
     t.settle();
     assert!(t.b.url() == long, "{} of {}", t.b.url().len(), long.len());
+}
+
+/// Something that turns is moved by the window: the page is not laid out for
+/// it, and what is around it, over it and in the way stays right.
+#[test]
+fn a_spinner_turns_without_the_page() {
+    let turn = "@keyframes turn{to{transform:rotate(360deg)}} @keyframes slide{to{transform:translateX(200px)}}";
+    let body = format!("<style>{turn} body{{margin:0;background:#fff}}</style>\
+        <div style='position:absolute;left:100px;top:100px;width:40px;height:10px;background:#ff0000;animation:turn 1s linear infinite'></div>\
+        <div style='position:absolute;left:0;top:200px;width:20px;height:20px;background:#0000ff;animation:slide 1s linear infinite alternate'></div>\
+        <div style='position:absolute;left:100px;top:190px;width:20px;height:40px;background:#00ff00'></div>\
+        <p style='position:absolute;top:300px'>words</p><div style='height:4000px'></div>\
+        <button onclick='document.querySelectorAll(\"div\")[1].remove();document.title=\"gone\"' \
+        style='position:absolute;left:300px;top:0;width:60px;height:30px'>x</button>");
+    let site = Site::new("spinner", &[("one.html", &body)]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&site.url("one.html"), Instant::now());
+    t.until("loaded", Browser::complete);
+    // It begins on the page and is taken off it with the next layout.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let (layout, mut ends) = (t.b.layout_id(), [0, 0]);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        // The middle is always red, the ends are at times.
+        assert_eq!(t.color(120.0, 105.0, 1.0), 0xff0000);
+        ends[(t.color(120.0, 90.0, 1.0) == 0xff0000) as usize] += 1;
+        // What is above the other one stays there.
+        assert_eq!(t.color(110.0, 210.0, 1.0), 0x00ff00);
+    }
+    assert!(ends[0] > 5 && ends[1] > 5, "{ends:?}");
+    // The one that goes below something stays on the page, which is laid out
+    // for that one only.
+    assert_ne!(t.b.layout_id(), layout);
+    t.click(330.0, HEIGHT + 15.0);
+    t.until("removed", |b| b.title() == "gone");
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_millis(500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let layout = t.b.layout_id();
+    let (mut seen, start) = (std::collections::HashSet::new(), Instant::now());
+    while start.elapsed() < Duration::from_millis(1000) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        seen.insert(t.color(105.0, 105.0, 1.0));
+    }
+    assert_eq!(t.b.layout_id(), layout, "no layout for the one that turns");
+    assert!(seen.len() > 1);
+    // Out of view nothing happens; back again it still turns, once.
+    t.b.scroll_to(2000.0, Instant::now());
+    t.until("rest", Browser::settled);
+    t.b.scroll_to(60.0, Instant::now());
+    t.frame();
+    t.until("turns", |b| b.scroll().0 .1 == 60.0);
+    let start = Instant::now();
+    let mut seen = std::collections::HashSet::new();
+    while start.elapsed() < Duration::from_millis(1000) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        assert_eq!(t.color(120.0, 45.0, 1.0), 0xff0000);
+        seen.insert(t.color(105.0, 45.0, 1.0));
+    }
+    assert!(seen.len() > 1);
 }

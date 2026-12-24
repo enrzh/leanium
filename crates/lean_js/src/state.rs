@@ -81,6 +81,8 @@ pub(crate) struct Shared {
     pub undecorated: Cell<bool>,
     /// Whether the document has a content security policy.
     pub policed: Cell<bool>,
+    /// What the document says about trusted types.
+    pub trusted: Cell<crate::host::TrustedTypes>,
     /// `null`, `true` and the like, for callbacks on the quick path.
     pub roots: Cell<ffi::Roots>,
     /// Set while an `error` event is dispatched: what fails in its listeners
@@ -166,6 +168,9 @@ pub(crate) struct State {
     pub running: Vec<NodeId>,
     /// Script elements that ran or never will ("already started").
     pub started_scripts: HashSet<NodeId>,
+    /// What elements were made with as `is`, where the attribute does not tell:
+    /// because it was changed since, or because script named it.
+    pub made_as: HashMap<NodeId, Option<Box<str>>>,
     /// Resources of inserted elements, for the embedder to load.
     pub requests: Vec<ResourceRequest>,
     /// Nodes the embedder still has a request for; they must not be freed.
@@ -211,6 +216,8 @@ pub(crate) struct State {
     /// The time of `document.timeline`, on the clock of the host. It stands
     /// still during a task or a frame, once somebody has asked for it.
     pub timeline: Option<f64>,
+    /// The time the host has moved animations to for the next frame.
+    pub frame_time: Option<f64>,
     /// Whether the host moves animations of script.
     pub animates: bool,
     /// Bytes of source text compiled so far.
@@ -337,6 +344,7 @@ impl State {
             current_script: None,
             running: Vec::new(),
             started_scripts: HashSet::new(),
+            made_as: HashMap::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),
             kept: HashSet::new(),
@@ -360,6 +368,7 @@ impl State {
             live: Rc::default(),
             created: 0,
             timeline: None,
+            frame_time: None,
             animates: false,
             source_bytes: 0,
             scratch: Vec::new(),
@@ -372,6 +381,9 @@ impl State {
         self.mutations.push(record);
         if self.log.is_on() {
             self.log.push(&self.doc, self.version, record);
+        }
+        if let MutationRecord::Freed { node } = record {
+            self.log.note_freed(self.version, node);
         }
     }
 

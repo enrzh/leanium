@@ -1604,6 +1604,22 @@ impl Styler {
         if differ.is_empty() {
             return;
         }
+        // What animations set now is theirs. The values of new ones from
+        // scripts are not computed yet.
+        let mut theirs: Vec<Rc<Vec<Track>>> = Vec::new();
+        for i in all.targets.get(&place).iter().flat_map(|t| &t.animations) {
+            let Some(a) = all.at(*i) else { continue };
+            let sets = match a.kind {
+                Kind::Transition { .. } => false,
+                Kind::Css { .. } => true,
+                Kind::Script => a.replace != ReplaceState::Removed && a.at(now).progress.is_some(),
+            };
+            match &a.tracks {
+                _ if !sets => {}
+                Some(t) => theirs.push(t.clone()),
+                None => theirs.push(Rc::new(self.tracks(a, key, list))),
+            }
+        }
         let serial = all.serial;
         for (n, prop) in differ.into_iter().enumerate() {
             let is = |i: &&u32| {
@@ -1646,10 +1662,7 @@ impl Styler {
                     .is_some();
             let allowed = smooth || behavior == TransitionBehavior::AllowDiscrete;
             // The rules of animations hold above those of transitions.
-            let taken = all.targets.get(&place).is_some_and(|t| {
-                let mut list = t.animations.iter().filter_map(|i| all.at(*i));
-                list.any(|a| matches!(a.kind, Kind::Css { .. }) && a.affects(&prop))
-            });
+            let taken = theirs.iter().any(|t| t.iter().any(|t| t.prop == prop));
             if start == end || !allowed || taken || duration.max(0.0) + delay <= 0.0 {
                 stop(all);
                 continue;
