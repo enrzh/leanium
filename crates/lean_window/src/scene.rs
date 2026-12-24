@@ -146,11 +146,14 @@ impl MovingLayer {
         (node.index() as u64) << 3 | part as u64
     }
 
-    /// The same where it is in a window that shows this part of the page.
-    pub fn seen_from(mut self, window: Rect) -> MovingLayer {
+    /// The same where it is in a window that shows this part of the page. It
+    /// goes by whole pixels, of which there are `scale` to a CSS px, so that it
+    /// looks as sharp everywhere.
+    pub fn seen_from(mut self, window: Rect, scale: f32) -> MovingLayer {
         if let Some([x, y]) = self.stick {
             let by = (x.offset((window.x, window.right())), y.offset((window.y, window.bottom())));
-            self.matrix = Affine::translate(by.0, by.1).concat(&self.matrix);
+            let whole = |v: f32| (v * scale).round() / scale;
+            self.matrix = Affine::translate(whole(by.0), whole(by.1)).concat(&self.matrix);
         }
         self
     }
@@ -622,8 +625,8 @@ mod tests {
             clip: None,
             fixed: false,
         };
-        let at = |y: f32| layer.clone().seen_from(Rect::new(0.0, y, 800.0, 600.0)).matrix;
-        for (y, by) in [(0.0, 0.0), (290.0, 0.0), (400.0, 110.0), (5000.0, 650.0)] {
+        let at = |y: f32| layer.clone().seen_from(Rect::new(0.0, y, 800.0, 600.0), 2.0).matrix;
+        for (y, by) in [(0.0, 0.0), (290.0, 0.0), (400.0, 110.0), (400.6, 110.5), (5000.0, 650.0)] {
             assert_eq!(at(y), Affine::translate(0.0, by).concat(&Affine::scale(2.0, 2.0)), "at {y}");
         }
     }

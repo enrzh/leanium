@@ -407,9 +407,10 @@ fn sight_of(info: &LayoutInfo, view: PxRect) -> Sight {
 /// The parts that move, and where they are when the page shows `view`. What
 /// depends on how far it is scrolled is found out here.
 fn moving_in(info: &LayoutInfo, view: PxRect) -> Vec<MovingLayer> {
-    let px = |v: i32| v as f32 / info.viewport.device_pixel_ratio;
+    let scale = info.viewport.device_pixel_ratio;
+    let px = |v: i32| v as f32 / scale;
     let window = Rect::new(px(view.x), px(view.y), px(view.w), px(view.h));
-    info.scene.moving().into_iter().map(|l| l.seen_from(window)).collect()
+    info.scene.moving().into_iter().map(|l| l.seen_from(window, scale)).collect()
 }
 
 /// Where a scroll offset is in a new layout: at the same fraction of the page
