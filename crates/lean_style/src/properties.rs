@@ -117,6 +117,11 @@ macro_rules! longhands {
             pub fn id(&self) -> PropertyId {
                 match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* $(Value::$PId(_) => PropertyId::$PId,)* }
             }
+
+            /// Bytes besides its own.
+            pub fn heap(&self) -> usize {
+                match self { $($(Value::$Id(v) => v.heap(),)*)* $($(Value::$NId(v) => v.heap(),)*)* $(Value::$PId(_) => 0,)* }
+            }
         }
 
         pub(crate) fn parse_longhand(id: PropertyId, input: &mut Parser, cx: &Cx) -> Res<Value> {
@@ -727,12 +732,12 @@ longhands! {
         /// The room above and below the text that is taken away.
         "text-box-trim" text_box_trim: TextBoxTrim = TextBoxTrim::None, TextBoxTrim, p::text_box_trim;
         /// Lines shown before clamping.
-        "max-lines" line_clamp: Option<u32> = None, LineClamp, p::max_lines;
+        "max-lines" line_clamp: MaxLines = MaxLines::Auto, LineClamp, p::max_lines;
         /// What stands after the last line that shows.
         "block-ellipsis" block_ellipsis: Option<ThinStr> = None, BlockEllipsis, p::block_ellipsis;
         /// Whether content after a number of lines, or after those that fit,
         /// is left out.
-        "continue" continue_: Continue = Continue::Auto, Continue, p::continue_;
+        "continue" continue_: Continue = Continue::Normal, Continue, p::continue_;
         /// Only of interest for `-webkit-line-clamp`.
         "-webkit-box-orient" box_orient: BoxOrient = BoxOrient::Horizontal, BoxOrient, p::box_orient;
         /// An image in place of the border.

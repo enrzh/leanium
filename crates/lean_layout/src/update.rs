@@ -2944,7 +2944,9 @@ impl<'a> Update<'a> {
         let marks = &self.r.tree.markers;
         let mark = marks.binary_search_by_key(&id, |m| m.id);
         let mark = mark.map_or(NONE, |i| marks[i].style);
-        b.has(NO_START | NO_END | COLLAPSED)
+        let piece = b.kind == Kind::Inline || b.node == 0;
+        b.has(COLLAPSED)
+            || piece && b.has(NO_START | NO_END)
             || build::decorates(st) != build::decorates(old)
             || matches!(b.kind, Kind::Text | Kind::Break)
             || item && (mark != NONE || self.map.marker(node).is_some())
@@ -3073,6 +3075,7 @@ impl<'a> Update<'a> {
         self.finish |= (flags ^ b.flags) & LAYER != 0
             || stacks(&old) != stacks(&st)
             || old.layout.z_index != st.layout.z_index
+            || old.layout.position != st.layout.position
             || x.mix_blend_mode != y.mix_blend_mode
             || x.filter != y.filter
             || x.backdrop_filter != y.backdrop_filter
@@ -3085,7 +3088,7 @@ impl<'a> Update<'a> {
             || x.outline_width != y.outline_width
             || x.outline_offset != y.outline_offset
             || crate::looks::spread(&old) != crate::looks::spread(&st)
-            || crate::looks::clip_margin(&old) != crate::looks::clip_margin(&st)
+            || crate::looks::shown(&old) != crate::looks::shown(&st)
             || crate::border_image::outset(&old) != crate::border_image::outset(&st);
         if damage > Damage::Invisible {
             self.out = self.out.max(Updated::Repainted);

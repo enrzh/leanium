@@ -136,9 +136,10 @@ fn declarations(r: &mut Rng) -> String {
                     r.pick(&["cqw", "cqh"])
                 ),
                 0 => format!("color: rgb({k},0,0)"),
+                1 if k % 3 == 0 => format!("line-height: {}%", 95 + k),
                 1 => format!("font-size: {}%", 95 + k),
-                2 => format!("width: {k}em"),
-                3 => format!("height: {k}rem"),
+                2 => format!("width: {k}{}", ["em", "lh"][k as usize % 2]),
+                3 => format!("height: {k}{}", ["rem", "rlh"][k as usize % 2]),
                 4 => format!("{}: {k}px", r.pick(VARS)),
                 5 => format!("margin-left: var({}, 3px)", r.pick(VARS)),
                 6 => "vertical-align: inherit".into(),
