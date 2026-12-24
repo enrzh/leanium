@@ -12,6 +12,7 @@ use crate::attr::{self, Attributes, Read};
 use crate::declarations::{Custom, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
+use crate::parse::Blanks;
 use crate::parse::{Cx, Res};
 use crate::rules::{FastMap, Mix, PageMap, PageSet};
 use crate::typed::{self, Syntax};
@@ -233,7 +234,7 @@ impl Registered {
             name.into(),
             syntax,
             inherits,
-            initial.map(|v| v.trim().into()),
+            initial.map(|v| v.css_trim().into()),
         )
     }
 
@@ -812,8 +813,8 @@ impl<'a> Resolver<'a, '_, '_> {
                 });
                 wide = new
                     .as_ref()
-                    .and_then(|s| Wide::from_keyword(attr::plain(s).trim()));
-                new.map(|s| s.trim().into())
+                    .and_then(|s| Wide::from_keyword(attr::plain(s).css_trim()));
+                new.map(|s| s.css_trim().into())
             }
             false => Some(text.clone()),
         };
@@ -1327,7 +1328,7 @@ fn argument_value(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
     } else {
         expand(input, values, &mut s)?;
     }
-    Ok(s.trim().to_owned())
+    Ok(s.css_trim().to_owned())
 }
 
 /// The value of the first condition in an `if()` that holds. The others are
@@ -1340,7 +1341,7 @@ fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
             // The position after a function is inside of it, so not before.
             if matches!(input.next()?, Token::Colon) {
                 let text = input.slice_from(start);
-                break text.strip_suffix(':').unwrap_or(text).trim();
+                break text.strip_suffix(':').unwrap_or(text).css_trim();
             }
         };
         let marked = Cell::new(false);

@@ -7,6 +7,7 @@ use cssparser::{Parser, Token};
 use crate::declarations::Wide;
 use crate::interpolate::{Blend, Op};
 use crate::motion::{time, Time};
+use crate::parse::Blanks;
 use crate::parse::{self, err, Cx, Env, Res};
 use crate::properties::Value;
 use crate::serialize;
@@ -311,7 +312,7 @@ pub(crate) fn is_initial(syntax: &Syntax, text: &str) -> bool {
                 return false;
             }
         }
-        return Wide::from_keyword(text.trim()).is_none() && crate::vars::is_well_formed(text);
+        return Wide::from_keyword(text.css_trim()).is_none() && crate::vars::is_well_formed(text);
     }
     let (env, style) = Default::default();
     let cx = Cx::probe(&env, &style);

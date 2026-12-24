@@ -4748,3 +4748,47 @@ fn colours_in_declarations_as_scripts_see_them() {
         );
     }
 }
+
+#[test]
+fn has_with_relative_arguments() {
+    let page = Page::new(
+        "<style>.x:has(+ .a > .b) { top: 1px } .x:has(~ .a .b) { left: 1px } .x:has(+ .a + .c) { right: 1px }
+         .o:has(.d .e) { bottom: 1px }</style>
+         <div><p id=p1 class=x></p><p id=p2 class=x></p><div class=a><b class=b></b></div>
+         <p id=p3 class=x></p><div class=a></div><div class=c></div></div>
+         <div class='o d' id=o1><i class='o' id=o2><i class='d o' id=o3><i class=e></i></i></i></div>",
+    );
+    let set = |id: &str, p: &str| property_value(&page.style(id), p).unwrap() == "1px";
+    for (p, ids) in [
+        ("top", "p2"),
+        ("left", "p1 p2"),
+        ("right", "p3"),
+        ("bottom", "o1 o2"),
+    ] {
+        let got = ["p1", "p2", "p3", "o1", "o2", "o3"];
+        let got: Vec<_> = got.into_iter().filter(|id| set(id, p)).collect();
+        assert_eq!(got.join(" "), ids, "{p}");
+    }
+}
+
+#[test]
+fn a_vertical_tab_is_no_white_space() {
+    use lean_style::{check_declaration, DeclarationCheck};
+    for (name, value) in [
+        ("width", "5px"),
+        ("opacity", "0.5"),
+        ("transform", "rotate(10deg)"),
+    ] {
+        for good in ["\t", "\n", "\r", "\u{c}", " "] {
+            let check = check_declaration(name, &format!("{good}{value}"));
+            assert_eq!(check, DeclarationCheck::Valid(value.into()));
+        }
+        for bad in ["\u{b}", "\u{a0}", "\u{2003}"] {
+            let check = check_declaration(name, &format!("{bad}{value}"));
+            assert_eq!(check, DeclarationCheck::Invalid);
+            assert!(!supports_condition(&format!("({name}: {bad}{value})")));
+        }
+    }
+    let width = inline("width: 1px; width: \u{b}5px").layout.width.clone();
+    assert_eq!(width, inline("width: 1px").layout.width);
+}

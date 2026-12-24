@@ -9,6 +9,7 @@ use cssparser::{
 
 use crate::calc::has_siblings;
 use crate::media::StyleQuery;
+use crate::parse::Blanks;
 use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::rules::{FastMap, PageSet};
@@ -431,13 +432,13 @@ fn split_important(text: &str) -> Option<(&str, bool)> {
         }
     }
     let Some(at) = bang else {
-        return Some((text.trim(), false));
+        return Some((text.css_trim(), false));
     };
     let tail = text.get(text.len() - input.slice_from(at).len() - 1..)?;
     let mut check = Parser::new(tail);
     cssparser::parse_important(&mut check).ok()?;
     check.expect_exhausted().ok()?;
-    Some((text[..text.len() - tail.len()].trim(), true))
+    Some((text[..text.len() - tail.len()].css_trim(), true))
 }
 
 struct BodyParser<'a>(&'a mut BlockBuilder);
@@ -458,7 +459,7 @@ impl<'i> DeclarationParser<'i> for BodyParser<'_> {
 
 /// Whether a value of these properties is nothing that would be missed.
 fn is_done(text: &str) -> bool {
-    let text = text.trim_start();
+    let text = text.css_trim_start();
     let starts = |s: &str| {
         text.get(..s.len())
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
@@ -468,7 +469,7 @@ fn is_done(text: &str) -> bool {
 
 /// Whether this is the start of a shape that `clip-path` can cut out.
 fn is_shape(text: &str) -> bool {
-    let name = text.trim_start().split('(').next().unwrap_or("");
+    let name = text.css_trim_start().split('(').next().unwrap_or("");
     let shapes = [
         "none", "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh",
     ];
@@ -525,7 +526,7 @@ pub(crate) fn parse_declaration(
     let text = input.slice_from(start);
     if builder.add(name, text) {
         if builder.collect_dropped && only_stacks(name, text) && !is_done(text) {
-            let dropped = (true, name.into(), text.trim().into());
+            let dropped = (true, name.into(), text.css_trim().into());
             builder.dropped.push(dropped);
         }
         return Ok(());
@@ -533,7 +534,7 @@ pub(crate) fn parse_declaration(
     // With a block this is a nested rule such as `a:hover { }`.
     if builder.collect_dropped && !text.contains('{') {
         let known = Property::from_name(name).is_some() || name.starts_with("--");
-        let dropped = (known, name.into(), text.trim().into());
+        let dropped = (known, name.into(), text.css_trim().into());
         builder.dropped.push(dropped);
     }
     err()

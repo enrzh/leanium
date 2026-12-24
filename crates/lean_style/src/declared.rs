@@ -12,6 +12,7 @@ use crate::calc;
 use crate::declarations::is_replaced;
 use crate::declarations::BlockBuilder;
 use crate::media;
+use crate::parse::Blanks;
 use crate::parse::{self, Cx, Env};
 use crate::serialize;
 use crate::shorthands::Property;
@@ -83,7 +84,7 @@ pub fn condition_text(rule: &str, text: &str) -> String {
         let mut out = String::new();
         return match condition(&mut input, 0, Asked::Container, &mut out) {
             Some(()) => out,
-            None => text.trim().into(),
+            None => text.css_trim().into(),
         };
     }
     if input.is_exhausted() {
@@ -93,7 +94,7 @@ pub fn condition_text(rule: &str, text: &str) -> String {
         let start = i.state();
         let is_fine = media::is_media_query(i);
         while i.next().is_ok() {}
-        let whole = i.slice_from(start.position()).trim().to_owned();
+        let whole = i.slice_from(start.position()).css_trim().to_owned();
         i.reset(&start);
         let mut out = String::new();
         let shown = match is_fine {
@@ -137,7 +138,7 @@ fn supports_text(input: &mut Parser, text: &str) -> String {
     }
     let rest = text.len() - input.slice_from(copied).len();
     out.push_str(&text[rest..]);
-    out.trim().into()
+    out.css_trim().into()
 }
 
 /// What features are about.
@@ -257,7 +258,7 @@ fn feature(input: &mut Parser, is_style: bool) -> Option<String> {
     if leads && input.try_parse(|i| i.expect_colon()).is_ok() {
         let value = input.position();
         while input.next().is_ok() {}
-        let value = input.slice_from(value).trim();
+        let value = input.slice_from(value).css_trim();
         if first.starts_with("--") {
             return Some(format!("{}: {value}", serialize::ident(first)));
         }
@@ -296,7 +297,7 @@ fn feature(input: &mut Parser, is_style: bool) -> Option<String> {
             };
             break (Some(op), state.position());
         };
-        let side = input.slice(from..to).trim();
+        let side = input.slice(from..to).css_trim();
         if side.eq_ignore_ascii_case(&name) {
             out.push_str(&serialize::ident(&name));
         } else {

@@ -3258,3 +3258,21 @@ pub(crate) fn grid_line(input: &mut Parser, cx: &Cx) -> Res<GridLine> {
         (false, Some(s), n) => Ok(GridLine::Named(s, n.unwrap_or(0))),
     }
 }
+
+/// White space as CSS has it: no vertical tab and nothing of Unicode.
+pub(crate) trait Blanks {
+    fn css_trim(&self) -> &str;
+    fn css_trim_start(&self) -> &str;
+}
+
+const BLANKS: [char; 5] = [' ', '\t', '\n', '\r', '\u{c}'];
+
+impl Blanks for str {
+    fn css_trim(&self) -> &str {
+        self.trim_matches(BLANKS)
+    }
+
+    fn css_trim_start(&self) -> &str {
+        self.trim_start_matches(BLANKS)
+    }
+}

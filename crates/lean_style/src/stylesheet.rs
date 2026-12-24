@@ -16,6 +16,7 @@ use crate::dropped::{Counter, DroppedCss};
 use crate::easing::Easing;
 use crate::media::{parse_list, supports_prelude, MediaQueryList, StyleQuery};
 use crate::motion::Composite;
+use crate::parse::Blanks;
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{
     clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors,
@@ -618,7 +619,7 @@ fn registered(name: Rc<str>, input: &mut Parser) -> Res<Registered> {
             }
             end = input.position();
         }
-        let text = input.slice(start..end).trim();
+        let text = input.slice(start..end).css_trim();
         // Only a single type can be without `type()`.
         if !text.is_empty() {
             let one = text.starts_with('<') && !text.contains('|');
@@ -631,7 +632,7 @@ fn registered(name: Rc<str>, input: &mut Parser) -> Res<Registered> {
     }
     let start = input.position();
     while input.next().is_ok() {}
-    let initial = input.slice_from(start).trim().into();
+    let initial = input.slice_from(start).css_trim().into();
     Registered::new(name, syntax, true, Some(initial)).ok_or_else(|| ParseError::custom(()))
 }
 
@@ -778,7 +779,7 @@ impl SheetParser<'_> {
                     let start = i.position();
                     while i.next().is_ok() {}
                     let (n, v) = i.slice_from(start).split_once(':').unwrap_or(("", ""));
-                    Ok(crate::declarations::supports_property(n.trim(), v))
+                    Ok(crate::declarations::supports_property(n.css_trim(), v))
                 })?,
                 Err(_) => true,
             };
@@ -806,7 +807,7 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         let start = input.position();
         self.selectors(input).map_err(|why| {
             while input.next().is_ok() {}
-            let text = input.slice_from(start).trim();
+            let text = input.slice_from(start).css_trim();
             // In a style rule, a failed declaration is tried as a selector.
             let declaration = self.builder.dropped.last().is_some_and(|(_, name, value)| {
                 text.starts_with(&**name) && text.ends_with(&**value)
@@ -964,7 +965,7 @@ impl<'i> DeclarationParser<'i> for PropertyParser {
         } else if is("initial-value") {
             let start = input.position();
             while input.next().is_ok() {}
-            self.initial = Some(input.slice_from(start).trim().into());
+            self.initial = Some(input.slice_from(start).css_trim().into());
         } else {
             return err();
         }

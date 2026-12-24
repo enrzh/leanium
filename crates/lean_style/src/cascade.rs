@@ -9,6 +9,7 @@ use crate::containers::{Question, UNITS};
 use crate::declarations::{Block, Custom, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
+use crate::parse::Blanks;
 use crate::parse::{font_units, is_monospace, line_of, Cx};
 use crate::properties::*;
 use crate::rules::{Origin, PageMap, PageSet};
@@ -983,7 +984,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 Some(s) if attr::allows(&s) => replaced = attr::strip(&s),
                 _ => return (LateResult::Invalid, None),
             }
-            text = replaced.trim();
+            text = replaced.css_trim();
             if let Some(w) = Wide::from_keyword(text) {
                 return (LateResult::Wide(w), None);
             }

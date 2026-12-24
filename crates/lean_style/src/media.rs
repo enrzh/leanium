@@ -10,6 +10,7 @@ use crate::attr;
 use crate::calc::{self, Kind};
 use crate::containers::{Containers, QuerySize, Questions};
 use crate::declarations::Wide;
+use crate::parse::Blanks;
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
 use crate::rules::Keyed;
@@ -560,7 +561,7 @@ pub(crate) fn holds_for(text: &str, values: &mut dyn Values, marked: &Cell<bool>
             _ if is("supports") => {
                 let start = i.position();
                 while i.next().is_ok() {}
-                Some(supports_condition(i.slice_from(start).trim()))
+                Some(supports_condition(i.slice_from(start).css_trim()))
             }
             _ => None,
         };
@@ -633,7 +634,7 @@ fn is_value(name: &str, want: Option<&str>, values: &mut dyn Values, marked: &Ce
             Some(s) => {
                 note(&s);
                 replaced = attr::strip(&s);
-                replaced.trim()
+                replaced.css_trim()
             }
             None => return false,
         },
@@ -730,7 +731,7 @@ fn style_range(input: &mut Parser) -> Res<Condition> {
                 })?;
             }
         };
-        let side = input.slice_from(start).trim();
+        let side = input.slice_from(start).css_trim();
         if side.is_empty() || ops.len() > 2 {
             return err();
         }
@@ -766,7 +767,7 @@ fn custom_feature(input: &mut Parser) -> Res<Condition> {
     input.expect_colon()?;
     let start = input.position();
     while input.next().is_ok() {}
-    let value = input.slice_from(start).trim();
+    let value = input.slice_from(start).css_trim();
     Ok(Condition::Custom(name, Some(value.into())))
 }
 
