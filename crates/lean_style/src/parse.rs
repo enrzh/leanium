@@ -605,7 +605,7 @@ fn intrinsic(s: &str) -> Option<Size> {
 /// Whether the layout asks [`Size::calc_size`]. Until it does, `calc-size()`
 /// and `interpolate-size` are not known: declarations with them are dropped,
 /// and `@supports` says no. Otherwise such a size would be 0.
-pub const CALC_SIZE: bool = false;
+pub const CALC_SIZE: bool = true;
 
 /// Which keyword a size may have besides those that all have.
 #[derive(Clone, Copy, PartialEq)]

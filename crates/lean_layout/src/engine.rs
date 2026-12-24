@@ -14,6 +14,7 @@ use lean_sys::PageVec;
 use crate::box_map::BoxMap;
 use crate::boxes::*;
 use crate::flow::{Flow, Partial, Strut};
+use crate::sized::{waits, Waits};
 use crate::text::{FontInfo, TextCache};
 use crate::Size;
 
@@ -327,6 +328,8 @@ pub struct Engine<'a> {
     pub probing: u32,
     /// The next `layout_root` ignores the height properties.
     pub natural: bool,
+    /// The next `layout_root` has the height that its content leads to.
+    sure: bool,
     /// Flex and grid items are only placed to find baselines.
     pub dry: bool,
     /// The items of the next grid have the heights they have by themselves.
@@ -399,6 +402,7 @@ impl<'a> Engine<'a> {
             full_quirks: quirks == QuirksMode::Quirks,
             probing: 0,
             natural: false,
+            sure: false,
             dry: false,
             loose: false,
             open: false,
@@ -518,8 +522,14 @@ impl<'a> Engine<'a> {
     /// A length, or `None` for keywords and percentages without a basis.
     pub fn length(&self, s: &Dim, basis: Option<f32>) -> Option<f32> {
         let Dim::Length(l) = s else { return None };
-        if s.within().is_some() {
-            return None;
+        if let LengthPercentage::Calc(_) = l {
+            if let Some(c) = s.calc_size() {
+                let known = waits(s, basis.is_some()).is_none();
+                return known.then(|| finite(c.resolve(0.0, basis.unwrap_or(0.0))));
+            }
+            if s.within().is_some() {
+                return None;
+            }
         }
         let v = match (l.to_px(), basis) {
             (Some(px), _) => px,
@@ -549,6 +559,9 @@ impl<'a> Engine<'a> {
     ) -> Option<f32> {
         match s {
             Dim::Auto | Dim::None => None,
+            Dim::Length(LengthPercentage::Calc(_)) if s.calc_size().is_some() => {
+                self.calculated_width(id, s, basis, avail, e)
+            }
             Dim::Length(_) => {
                 let outer = |v: f32| {
                     let bars = crate::finish::gutter(self.t, id, self.st(id));
@@ -580,7 +593,7 @@ impl<'a> Engine<'a> {
 
     /// What a table in the collapsing model has around its content: half of
     /// its outer borders (CSS 2.2 section 17.6.2).
-    fn outer_halves(&self, id: u32) -> [f32; 4] {
+    pub fn outer_halves(&self, id: u32) -> [f32; 4] {
         let b = self.t.b(id);
         match b.kind == Kind::Table && b.has(COLLAPSED) {
             true => self.t.collapsed_border(id).map_or([0.0; 4], |c| c.width),
@@ -600,11 +613,26 @@ impl<'a> Engine<'a> {
         // `fit-content()` stays between the content sizes even if its argument
         // refers to nothing yet.
         let fits = |s: &Dim| matches!(s.within(), Some((Within::FitContent, _)));
+        let open = |s: &Dim| waits(s, basis.is_some()) == Some(Waits::Auto);
         let max = match self.width_value(id, &l.max_width, basis, avail, e) {
+            _ if open(&l.max_width) => f32::INFINITY,
             None if fits(&l.max_width) => self.content_sizes_in(id, e).1,
             v => v.unwrap_or(f32::INFINITY),
         };
         let min = match self.width_value(id, &l.min_width, basis, avail, e) {
+            _ if open(&l.min_width) => {
+                let st = self.st(id);
+                let by_ratio = st.rare.aspect_ratio.ratio.is_some()
+                    && crate::sized::is_auto(&l.width)
+                    && !self.t.b(id).has(CLIP)
+                    && self.known_heights(id, e).0.is_some();
+                let own = if by_ratio {
+                    self.content_sizes(id).0
+                } else {
+                    e.x()
+                };
+                self.sized(id, &l.min_width, own, basis, e, 0)
+            }
             None if fits(&l.min_width) => self.content_sizes_in(id, e).0,
             v => v.unwrap_or(0.0),
         };
@@ -674,36 +702,20 @@ impl<'a> Engine<'a> {
                 false => Self::border_box(st, v, e.y() + halves[0] + halves[2], bars[0] + bars[2]),
             })
         };
-        let max = v(&l.max_height).unwrap_or(f32::INFINITY);
-        let min = v(&l.min_height).unwrap_or(0.0).max(e.y());
-        let mut h = v(&l.height);
+        let v = |s: &Dim, least: bool| match v(s) {
+            None if s.calc_size().is_some() => self.calculated_height(id, s, basis, e, least),
+            v => v,
+        };
+        let max = v(&l.max_height, false).unwrap_or(f32::INFINITY);
+        let min = v(&l.min_height, true).unwrap_or(0.0).max(e.y());
+        let mut h = v(&l.height, false);
         if h.is_none() && self.contained(id, Contain::SIZE) && st.rare.aspect_ratio.ratio.is_none()
         {
-            h = Some(e.y() + self.empty_size(id).1);
+            let empty = e.y() + self.empty_size(id).1;
+            h = Some(self.sized(id, &l.height, empty, basis, e, 1));
         }
         let h = h.map(|h| h.min(max).max(min));
         (h, min, max.max(min))
-    }
-
-    /// A given height within limits such as `min-height: min-content`.
-    #[inline]
-    pub fn limit_by_content(&self, id: u32, h: f32, content: f32) -> f32 {
-        let st = self.st(id);
-        if !crate::build::content_limits(st) {
-            return h;
-        }
-        let key = |s: &Dim| matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent);
-        let l = &st.layout;
-        let h = if key(&l.max_height) {
-            h.min(content)
-        } else {
-            h
-        };
-        if key(&l.min_height) {
-            h.max(content)
-        } else {
-            h
-        }
     }
 
     /// The border box height that `stretch` and `stretch()` stand for.
@@ -725,7 +737,9 @@ impl<'a> Engine<'a> {
         // The quirk that percentages look further up is not for these.
         let up = self.t.b(id).parent;
         let quirk = self.full_quirks && id != 0 && !self.t.b(id).has(ABS) && {
-            self.t.b(up).kind == Kind::Block && up != 0 && self.st(up).layout.height == Dim::Auto
+            self.t.b(up).kind == Kind::Block
+                && up != 0
+                && crate::sized::is_auto(&self.st(up).layout.height)
         };
         let basis = basis.filter(|_| !quirk);
         let h = match s {
@@ -816,7 +830,7 @@ impl<'a> Engine<'a> {
         }
         let around = self.height_around(id, depth);
         let (mut h, min, max) = self.heights(id, around, &e);
-        if h.is_none() && st.layout.height == Dim::Auto {
+        if h.is_none() && crate::sized::is_auto(&st.layout.height) {
             h = self.height_through(id, around);
             if h.is_some() {
                 return h;
@@ -824,14 +838,16 @@ impl<'a> Engine<'a> {
             let w = self.length(&st.layout.width, None);
             h = w
                 .and_then(|w| Self::ratio_height(st, w, &e))
-                .or_else(|| self.stretched_item(id, depth))
+                .or_else(|| self.stretched_item(id, around))
+                .map(|h| self.sized(id, &st.layout.height, h, around, &e, 1))
                 .map(|h| h.min(max).max(min));
         }
         Some((h? - e.y()).max(0.0))
     }
 
-    /// The height of an item that fills the only line of a flex container.
-    fn stretched_item(&self, id: u32, depth: u32) -> Option<f32> {
+    /// The height of an item that fills the only line of a flex container
+    /// that is `around` high inside.
+    fn stretched_item(&self, id: u32, around: Option<f32>) -> Option<f32> {
         use lean_style::{Align, FlexDirection, FlexWrap, LengthOrAuto};
         let (b, st) = (self.t.b(id), self.st(id));
         let p = b.parent;
@@ -856,7 +872,7 @@ impl<'a> Engine<'a> {
             return None;
         }
         let m = self.margins(id, 0.0);
-        Some(self.height_inside(p, depth + 1)? - m[0] - m[2])
+        Some(around? - m[0] - m[2])
     }
 
     /// Quirks mode: the height the root element or the body at least has.
@@ -870,6 +886,7 @@ impl<'a> Engine<'a> {
 
     fn room_at_top(&self, id: u32) -> Option<f32> {
         let (root, body) = (self.t.root, self.t.body);
+        // Not if a calculation is made with it.
         let open = |id: u32| {
             let b = self.t.b(id);
             b.kind == Kind::Block && b.in_flow() && self.st(id).layout.height == Dim::Auto
@@ -914,11 +931,52 @@ impl<'a> Engine<'a> {
         let mut l = std::borrow::Cow::Borrowed(&*st.layout);
         if ignore != 0 {
             let l = l.to_mut();
-            let (size, min, max) = match ignore {
-                1 => (&mut l.width, &mut l.min_width, &mut l.max_width),
-                _ => (&mut l.height, &mut l.min_height, &mut l.max_height),
-            };
-            (*size, *min, *max) = (Dim::Auto, Dim::Auto, Dim::None);
+            for (bit, size, min, max) in [
+                (1, &mut l.width, &mut l.min_width, &mut l.max_width),
+                (2, &mut l.height, &mut l.min_height, &mut l.max_height),
+            ] {
+                if ignore & bit != 0 {
+                    (*size, *min, *max) = (Dim::Auto, Dim::Auto, Dim::None);
+                }
+            }
+        }
+        if [&l.width, &l.min_width, &l.max_width]
+            .iter()
+            .any(|s| waits(s, basis.is_some()).is_some())
+        {
+            // Without them it is what they are made of.
+            self.ignore = ignore | 1;
+            let own = self.replaced_size(id, basis, basis_h, avail).0;
+            let l = l.to_mut();
+            self.replace_waiting(
+                [&mut l.width, &mut l.min_width],
+                id,
+                own,
+                basis,
+                avail,
+                &e,
+                0,
+            );
+            self.replace_waiting([&mut l.max_width], id, own, basis, avail, &e, 0);
+        }
+        if [&l.height, &l.min_height, &l.max_height]
+            .iter()
+            .any(|s| waits(s, basis_h.is_some()).is_some())
+        {
+            self.ignore = ignore | 2;
+            let own = self.replaced_size(id, basis, basis_h, avail).1;
+            let l = l.to_mut();
+            let room = basis_h.unwrap_or(own);
+            self.replace_waiting(
+                [&mut l.height, &mut l.min_height],
+                id,
+                own,
+                basis_h,
+                room,
+                &e,
+                1,
+            );
+            self.replace_waiting([&mut l.max_height], id, own, basis_h, room, &e, 1);
         }
         let inner = |v: f32, e: f32| match l.box_sizing {
             BoxSizing::ContentBox => v,
@@ -1240,6 +1298,13 @@ impl<'a> Engine<'a> {
         let e = self.edges(id, 0.0);
         let l = &self.st(id).layout;
         let (mut min, mut max) = match &l.width {
+            s if waits(s, false).is_some() && self.t.b(id).kind != Kind::Replaced => {
+                let own = match self.ratio_content(id, &e) {
+                    Some(w) => (w, w),
+                    None => self.content_sizes(id),
+                };
+                self.calculated_sizes(id, s, own, &e)
+            }
             s @ (Dim::Length(_) | Dim::MinContent | Dim::MaxContent) => {
                 match self.width_value(id, s, None, 0.0, &e) {
                     Some(w) => (w, w),
@@ -1327,13 +1392,14 @@ impl<'a> Engine<'a> {
         let st = self.st(id);
         let kind = self.t.b(id).kind;
         let q = st.rare.aspect_ratio.ratio?;
-        if st.layout.width != Dim::Auto
+        if !crate::sized::is_auto(&st.layout.width)
             || !(q.is_finite() && q > 0.0)
             || matches!(kind, Kind::Replaced | Kind::Table | Kind::Control)
         {
             return None;
         }
         let w = Self::width_by_ratio(st, h, q, e);
+        let w = self.sized(id, &st.layout.width, w, Some(basis), e, 0);
         Some(self.clamp_width(id, w, Some(basis), avail, e))
     }
 
@@ -1352,6 +1418,7 @@ impl<'a> Engine<'a> {
         }
         if self.crosses(id) && self.st(id).rare.justify_self != Align::Stretch {
             if let Some(w) = self.turned_width(id, cb.h, None, e) {
+                let w = self.sized(id, &self.st(id).layout.width, w, Some(cb.w), e, 0);
                 return self.clamp_width(id, w, Some(cb.w), avail, e);
             }
         }
@@ -1378,15 +1445,24 @@ impl<'a> Engine<'a> {
             };
         }
         let (mut own, mut min, mut max) = self.heights(id, cb.h, &e);
-        if std::mem::take(&mut self.natural) {
+        let natural = std::mem::take(&mut self.natural);
+        if natural {
             let empty = self.contained(id, Contain::SIZE);
             let empty = empty.then(|| e.y() + self.empty_size(id).1);
             (own, min, max) = (empty, e.y(), f32::INFINITY);
         }
+        let by_content = fixed.is_none() && !natural && crate::build::content_limits(self.st(id));
+        let two = by_content && self.looks_other(id);
+        // Then this may only tell how high it is. Two layouts in each of many
+        // boxes in boxes would never end.
+        let sure = std::mem::take(&mut self.sure);
+        let all = full;
+        let full = full && (sure || !two);
         if own.is_none() && fixed.is_none() && !matches!(b.kind, Kind::Cell | Kind::Table) {
             if let Some(h) = Self::ratio_height(self.st(id), w, &e) {
-                let h = h.min(max).max(min);
-                if b.has(CLIP | PCT_H) {
+                let size = &self.st(id).layout.height;
+                let h = self.sized(id, size, h, cb.h, &e, 1).min(max).max(min);
+                if b.has(CLIP | PCT_H) || crate::sized::has_height(self.st(id)) {
                     own = Some(h);
                 } else {
                     min = h;
@@ -1474,19 +1550,48 @@ impl<'a> Engine<'a> {
         };
         let h = match def {
             // Tables grow with their content, and captions come on top.
-            _ if b.kind == Kind::Table => laid.h.max(min),
-            Some(h) if fixed.is_none() && b.kind == Kind::Block => {
-                self.limit_by_content(id, h, laid.h)
+            _ if by_content => {
+                let limits = (min, max);
+                let h = self.height_by_content(id, def, laid.h, limits, cb.h, &e);
+                match b.kind {
+                    Kind::Table => h.max(laid.h),
+                    Kind::Block | Kind::Flex | Kind::Grid | Kind::Control => h,
+                    _ => def.unwrap_or(h),
+                }
             }
+            _ if b.kind == Kind::Table => laid.h.max(min),
             Some(h) => h,
             None => laid.h.min(max).max(min),
         };
+        if two && (h - def.unwrap_or(laid.h)).abs() > 0.01 {
+            return self.layout_root(id, w, Some(h), cb, all);
+        }
+        if all && !full {
+            self.sure = true;
+            return self.layout_root(id, w, None, cb, all);
+        }
         self.set_size(id, w, h);
         Laid {
             h,
             content: laid.h,
             ..laid
         }
+    }
+
+    /// Whether a box with a height that `calc-size()` makes of that of its
+    /// content looks different inside if it is that high.
+    #[cold]
+    fn looks_other(&self, id: u32) -> bool {
+        let (b, st) = (self.t.b(id), self.st(id));
+        // Lines are broken as if the height was not known.
+        let wraps = b.kind == Kind::Flex
+            && st.rare.flex_wrap != lean_style::FlexWrap::Nowrap
+            && !self.lies(id);
+        (crate::sized::has_height(st) || st.rare.aspect_ratio.ratio.is_some())
+            && !wraps
+            && (matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Control)
+                || b.has(BUTTON)
+                || crate::build::content_shift(st).is_some())
     }
 
     /// Puts a legend onto the upper border of its fieldset and returns how
@@ -1496,8 +1601,8 @@ impl<'a> Engine<'a> {
         let e = self.edges(id, cw);
         let m = self.margins(id, cw);
         let avail = cw - m[1] - m[3];
-        let own = match self.st(id).layout.width {
-            Dim::Auto => {
+        let own = match &self.st(id).layout.width {
+            s if crate::sized::is_auto(s) => {
                 let (min, max) = self.outer_sizes(id);
                 max.min(avail.max(min))
             }
@@ -1540,6 +1645,12 @@ impl<'a> Engine<'a> {
                 skip = skip.wrapping_sub(1);
                 skip == u8::MAX
             });
+            // The height of the content is asked for again and again, others
+            // only from outside.
+            let open = |i: u32| self.memory.memos[i as usize].key.h.is_none();
+            if key.h.is_some() && old.is_some_and(open) {
+                old = self.memo_of(&m, |s| s.key.h.is_some()).or(old);
+            }
             m.turn = (m.turn + 1) % MEMOS;
         }
         match old {
@@ -1580,7 +1691,7 @@ impl<'a> Engine<'a> {
 
     pub fn set_size(&mut self, id: u32, w: f32, h: f32) {
         let b = self.t.m(id);
-        b.w = w;
+        b.w = finite(w).max(0.0);
         b.h = finite(h).max(0.0);
     }
 

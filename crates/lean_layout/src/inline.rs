@@ -484,7 +484,7 @@ impl Engine<'_> {
                 _ if b.node == 0 && up.kind == Kind::Cell => Some(up.style),
                 _ => None,
             };
-            cell.is_some_and(|s| self.styles[s as usize].layout.width == lean_style::Size::Auto)
+            cell.is_some_and(|s| crate::sized::is_auto(&self.styles[s as usize].layout.width))
         };
         // Where the current line of preformatted text starts, for tabs.
         let mut line_at = -f64::from(finite(self.st(id).text.text_indent.resolve(basis)));
