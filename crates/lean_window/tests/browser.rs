@@ -1695,3 +1695,73 @@ fn long_addresses_do_not_hold_the_window() {
     t.settle();
     assert!(t.b.url() == long, "{} of {}", t.b.url().len(), long.len());
 }
+
+/// Something that turns is moved by the window: the page is not laid out for
+/// it, and what is around it, over it and in the way stays right.
+#[test]
+fn a_spinner_turns_without_the_page() {
+    let turn = "@keyframes turn{to{transform:rotate(360deg)}} @keyframes slide{to{transform:translateX(200px)}}";
+    let body = format!("<style>{turn} body{{margin:0;background:#fff}}</style>\
+        <div style='position:absolute;left:100px;top:100px;width:40px;height:10px;background:#ff0000;animation:turn 1s linear infinite'></div>\
+        <div style='position:absolute;left:0;top:200px;width:20px;height:20px;background:#0000ff;animation:slide 1s linear infinite alternate'></div>\
+        <div style='position:absolute;left:100px;top:190px;width:20px;height:40px;background:#00ff00'></div>\
+        <p style='position:absolute;top:300px'>words</p><div style='height:4000px'></div>\
+        <button onclick='document.querySelectorAll(\"div\")[1].remove();document.title=\"gone\"' \
+        style='position:absolute;left:300px;top:0;width:60px;height:30px'>x</button>");
+    let site = Site::new("spinner", &[("one.html", &body)]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&site.url("one.html"), Instant::now());
+    t.until("loaded", Browser::complete);
+    // It begins on the page and is taken off it with the next layout.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let (layout, mut ends) = (t.b.layout_id(), [0, 0]);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        // The middle is always red, the ends are at times.
+        assert_eq!(t.color(120.0, 105.0, 1.0), 0xff0000);
+        ends[(t.color(120.0, 90.0, 1.0) == 0xff0000) as usize] += 1;
+        // What is above the other one stays there.
+        assert_eq!(t.color(110.0, 210.0, 1.0), 0x00ff00);
+    }
+    assert!(ends[0] > 5 && ends[1] > 5, "{ends:?}");
+    // The one that goes below something stays on the page, which is laid out
+    // for that one only.
+    assert_ne!(t.b.layout_id(), layout);
+    t.click(330.0, HEIGHT + 15.0);
+    t.until("removed", |b| b.title() == "gone");
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_millis(500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let layout = t.b.layout_id();
+    let (mut seen, start) = (std::collections::HashSet::new(), Instant::now());
+    while start.elapsed() < Duration::from_millis(1000) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        seen.insert(t.color(105.0, 105.0, 1.0));
+    }
+    assert_eq!(t.b.layout_id(), layout, "no layout for the one that turns");
+    assert!(seen.len() > 1);
+    // Out of view nothing happens; back again it still turns, once.
+    t.b.scroll_to(2000.0, Instant::now());
+    t.until("rest", Browser::settled);
+    t.b.scroll_to(60.0, Instant::now());
+    t.frame();
+    t.until("turns", |b| b.scroll().0 .1 == 60.0);
+    let start = Instant::now();
+    let mut seen = std::collections::HashSet::new();
+    while start.elapsed() < Duration::from_millis(1000) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        assert_eq!(t.color(120.0, 45.0, 1.0), 0xff0000);
+        seen.insert(t.color(105.0, 45.0, 1.0));
+    }
+    assert!(seen.len() > 1);
+}

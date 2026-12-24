@@ -537,9 +537,14 @@ impl Laid {
         // Sticky boxes that stay on the page are in other places later. It is
         // not known which of the two is above the other.
         let stuck: Vec<Rect> = self.stuck(&self.sticky).filter(|b| b.axes.is_none_or(|a| a.iter().any(|a| a.range() != (0.0, 0.0)))).map(swept).collect();
-        let place = |l: &MovingLayer| self.sticky.iter().find(|b| b.part.is_some_and(|(n, p)| MovingLayer::id_of(n, p) == l.id)).map(swept);
+        let is = |l: &MovingLayer, n, p| MovingLayer::id_of(n, p) == l.id;
+        let place = |l: &MovingLayer| {
+            let sticks = self.sticky.iter().find(|b| b.part.is_some_and(|(n, p)| is(l, n, p))).map(swept);
+            sticks.or_else(|| self.apart.iter().find(|a| is(l, a.node, a.part)).map(|a| a.reach))
+        };
         let free = |l: &&MovingLayer| place(l).is_none_or(|r| !stuck.iter().any(|s| s.y < r.bottom() && r.y < s.bottom() && s.x < r.right() && r.x < s.right()));
-        let mut can: Vec<&MovingLayer> = layers.iter().filter(free).collect();
+        // What is in a box that does not scroll is in its picture.
+        let mut can: Vec<&MovingLayer> = layers.iter().filter(|l| !l.fixed).filter(free).collect();
         can.sort_by_key(|l| l.stick.is_none());
         let mut room = PICTURES;
         can.retain(|l| {
@@ -873,6 +878,7 @@ impl Worker<'_, '_> {
     /// Drops everything that can be made again.
     fn hide(&mut self) {
         self.laid.scene.clear();
+        self.session.set_apart([]);
         self.laid.same = None;
         self.unfilled = false;
         self.session.drop_caches();
@@ -884,7 +890,7 @@ impl Worker<'_, '_> {
     fn unhide(&mut self) {
         self.prepared = false;
         self.record_layers();
-        self.record_moving();
+        self.record_moving(false);
         self.unfilled = true;
         self.laid.scene.announce();
         (self.post.waker)();
@@ -899,6 +905,7 @@ impl Worker<'_, '_> {
         } else if self.visible && self.has_drawn() && !self.laid.scene.is_behind() {
             self.repaint();
         }
+        self.follow();
         if overlay != self.overlay {
             self.overlay = overlay.clone();
             self.post.send(PageEvent::Overlay(overlay));
@@ -947,7 +954,7 @@ impl Worker<'_, '_> {
         self.laid.same = None;
         if layers {
             self.record_layers();
-            self.record_moving();
+            self.record_moving(true);
         }
         let view = self.view();
         self.record(rows.into_iter().filter(|r| view.contains(r)).collect());
@@ -1050,7 +1057,7 @@ impl Worker<'_, '_> {
         if self.visible {
             if !same {
                 self.record_layers();
-                self.record_moving();
+                self.record_moving(false);
             }
             let view = self.view();
             self.record(view.clone().collect());
@@ -1162,8 +1169,15 @@ impl Worker<'_, '_> {
 
     /// Finds out which parts of the page can move on top of it, and records
     /// them. Rows are recorded without those from then on, so this comes first.
-    fn record_moving(&mut self) {
-        self.laid.apart = self.laid.sticky.iter().filter_map(Apart::sticky).collect();
+    /// `again` if the rows stay, which lack those of the last time.
+    fn record_moving(&mut self, again: bool) {
+        if !again {
+            let laid = &mut self.laid;
+            laid.apart = laid.sticky.iter().filter_map(Apart::sticky).collect();
+            // A box that sticks as well is painted with the page when it fades.
+            let sticks = |a: &Apart| laid.sticky.iter().any(|b| b.part == Some((a.node, a.part)));
+            laid.apart.extend(self.session.may_be_apart().into_iter().filter(|a| !sticks(a)));
+        }
         let scale = self.laid.viewport.device_pixel_ratio;
         let mut layers = Vec::new();
         while !self.laid.apart.is_empty() {
@@ -1203,6 +1217,20 @@ impl Worker<'_, '_> {
             layers.clear();
         }
         self.laid.scene.put_moving(layers);
+        // Of these, the page need not be painted when they move by themselves.
+        self.session.set_apart(self.laid.apart.iter().filter(|a| !a.sticky).map(|a| (a.node, a.part)));
+    }
+
+    /// Moves what the window has pictures of, without a new layout.
+    fn follow(&mut self) {
+        let mut any = false;
+        for m in self.session.take_moved() {
+            any |= self.laid.scene.move_layer(MovingLayer::id_of(m.piece.0, m.piece.1), m.matrix, m.opacity);
+        }
+        if any && self.visible {
+            self.laid.scene.announce();
+            (self.post.waker)();
+        }
     }
 
     /// Records the parts that do not scroll.
