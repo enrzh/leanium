@@ -504,6 +504,9 @@ impl<'a> Painter<'a> {
     /// its owner.
     fn layer(&mut self, l: &Layer, x: f32, y: f32) {
         let id = l.id;
+        if self.leaves_out(id) {
+            return;
+        }
         // Scrolling between the stacking context and the box.
         let moved = match self.r.scrolled.is_empty() {
             true => Point::new(0.0, 0.0),

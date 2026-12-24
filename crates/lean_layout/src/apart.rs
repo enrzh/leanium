@@ -206,6 +206,8 @@ pub struct Parting {
     wanted: HashMap<u32, Wanted>,
     /// Those that were found on the way but cannot be apart.
     stay: HashMap<u32, Stays>,
+    /// These are not painted at all.
+    without: HashSet<u32>,
     /// These layers and those around them.
     held: HashSet<u32>,
     pub around: Around,
@@ -405,6 +407,12 @@ fn each_drawn(list: &DisplayList, mut f: impl FnMut(usize, Rect)) {
 }
 
 impl Painter<'_> {
+    /// Whether a layer is not to be painted, with all that is in it.
+    #[inline]
+    pub fn leaves_out(&self, id: u32) -> bool {
+        self.apart.as_ref().is_some_and(|a| a.without.contains(&id))
+    }
+
     /// Whether a layer must be visited wherever it is.
     #[inline]
     pub fn holds(&self, id: u32) -> bool {
@@ -619,6 +627,30 @@ impl LayoutResult {
                 Some(stay.get(&id).copied().unwrap_or(Stays::TooMany))
             }),
         }
+    }
+
+    /// Records a part of the page like [`display_view`](Self::display_view),
+    /// but without these elements. Nothing is checked: they are those that
+    /// [`split`](Self::split) recorded apart for an area with all of
+    /// `view.clip` in it, which may be recorded in pieces this way. `reach`
+    /// and `sticky` do not matter.
+    pub fn display_without(
+        &self,
+        fonts: &FontContext,
+        view: &View,
+        apart: &[Apart],
+    ) -> DisplayList {
+        let places = apart.iter().filter_map(|a| self.place(a.node, a.part));
+        let without: HashSet<u32> = places.map(|p| p.id).collect();
+        let mut p = paint::painter(self, fonts, view, None);
+        if !without.is_empty() {
+            p.apart = Some(Box::new(Parting {
+                without,
+                ..Default::default()
+            }));
+        }
+        p.draw();
+        std::mem::take(&mut p.list)
     }
 
     /// The boxes to record apart, and why some are not even tried.
