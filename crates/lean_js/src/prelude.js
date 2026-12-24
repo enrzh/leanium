@@ -14,6 +14,12 @@
   const { apply, ownKeys } = Reflect;
   const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
+  // For V8, an object that has been a prototype has one shape of its own, and
+  // not one more for each of its properties, all of which stay.
+  // Functions that few pages need, in groups: see `RARE` in `bindings.rs`.
+  const rare = (n) => rare[n] ??= native.part(n);
+  setPrototypeOf(rare, null);
+  create(native);
   // A page may replace the methods of every built-in, for its own document and
   // for others of its origin. So nothing that the page must not see, and no
   // decision that it must not change, may go through them: not through a method
@@ -94,6 +100,18 @@
   const platform = new Map();
   const tag = (cls, name = cls.name) => {
     platform.set(cls.prototype, name);
+    // The members of a class are not enumerable by themselves, unlike those
+    // of an interface.
+    for (const target of [cls.prototype, cls]) {
+      const names = Object.getOwnPropertyNames(target);
+      for (let i = 0; i < names.length; i++) {
+        const key = names[i];
+        if (key === 'constructor' || key === 'prototype' || key === 'length' && target === cls || key === 'name' && target === cls) continue;
+        const d = Object.getOwnPropertyDescriptor(target, key);
+        if (d.enumerable || !d.configurable) continue;
+        defineProperty(target, key, { enumerable: true });
+      }
+    }
     defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   };
 
@@ -103,6 +121,7 @@
   // ----- errors -----
 
   const codes = {
+    __proto__: null,
     IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
     NoModificationAllowedError: 7, InvalidModificationError: 13, InvalidAccessError: 15, TypeMismatchError: 17, URLMismatchError: 21,
     NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12,
@@ -166,7 +185,7 @@
       // Around shadow trees, more is known than the nodes with listeners.
       const plain = Array.isArray(path);
       const nodes = plain ? path : path.nodes;
-      const list = native.composedPath(plain ? path[0] : path.origin, this.#composed,
+      const list = rare(5).composedPath(plain ? path[0] : path.origin, this.#composed,
         plain ? null : path.related, this.#current === window ? document : this.#current);
       if (list === undefined) return nodes.slice();
       if (nodes[nodes.length - 1] === window) list[list.length] = window;
@@ -226,18 +245,16 @@
     const cls = { [name]: class extends parent {} }[name];
     for (const key in fields) {
       const fallback = fields[key];
-      defineProperty(cls.prototype, key, {
-        get() { return internals.field(this, key) ?? fallback; },
-        enumerable: true,
-        configurable: true,
-      });
+      define(cls.prototype, { get [key]() { return internals.field(this, key) ?? fallback; } });
     }
+    defineProperty(cls, 'length', { value: 1 });
     tag(cls, name);
     return cls;
   };
   const CustomEvent = eventClass('CustomEvent', Event, { detail: null });
   define(CustomEvent.prototype, {
-    initCustomEvent(type, bubbles, cancelable, detail) {
+    initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
+      need(arguments, 1);
       this.initEvent(type, bubbles, cancelable);
       internals.setFields(this, { detail });
     },
@@ -305,8 +322,8 @@
       CompositionEvent: ['UIEvent', { data: '' }],
       TextEvent: ['UIEvent', { data: '' }],
       TouchEvent: ['UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
-      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
-      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
+      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
+      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
       ClipboardEvent: ['Event', { clipboardData: null }],
       ProgressEvent: ['Event', { lengthComputable: false, loaded: 0, total: 0 }],
       MessageEvent: ['Event', { data: null, origin: '', lastEventId: '', source: null, ports: [] }],
@@ -587,6 +604,7 @@
 
   define(EventTarget.prototype, {
     addEventListener(type, callback, options) {
+      if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
       if (callback === null || callback === undefined) return;
@@ -610,6 +628,7 @@
       }
     },
     removeEventListener(type, callback, options) {
+      if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
       const capture = typeof options === 'object' && options !== null ? !!options.capture : !!options;
@@ -695,6 +714,7 @@
         return s;
       }
       static timeout(ms) {
+        need(arguments, 1);
         const s = internals.signal();
         setTimeout(() => internals.abort(s, new DOMException('signal timed out', 'TimeoutError')), ms);
         return s;
@@ -729,8 +749,8 @@
 
   const kinds = {
     ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
-    PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
-    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
+    ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
+    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12,
   };
   for (const target of [Node, Node.prototype]) {
     for (const name in kinds) defineProperty(target, name, { value: kinds[name], enumerable: true });
@@ -812,14 +832,15 @@
       constructor(key, element) { guard(key); this.#element = element; }
       get value() { return this.#element.getAttribute('class') ?? ''; }
       set value(v) { this.#element.setAttribute('class', v); }
-      supports() { return false; }
+      supports() { throw new TypeError('no tokens are known to be supported'); }
       #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
       get length() { return this.#tokens().length; }
-      item(i) { return this.#tokens()[i] ?? null; }
-      contains(t) { return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
+      item(i) { need(arguments, 1); return this.#tokens()[i >>> 0] ?? null; }
+      contains(t) { need(arguments, 1); return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
       add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
       remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
       toggle(t, force) {
+        need(arguments, 1);
         t = token(t);
         // 3 flips the token and tells which way it went.
         if (force === undefined) return native.classToken(this.#element, t, 3);
@@ -828,6 +849,7 @@
         return want;
       }
       replace(a, b) {
+        need(arguments, 2);
         a = token(a);
         b = token(b);
         const tokens = this.#tokens();
@@ -840,6 +862,14 @@
       toString() { return this.value; }
       forEach(f, self) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
       [Symbol.iterator]() { return this.#tokens().values(); }
+      static {
+        // `classList[0]`: asked for what the list and its prototype lack.
+        const at = /^(?:0|[1-9]\d{0,8})$/;
+        setPrototypeOf(DOMTokenList.prototype, new Proxy(Object.prototype, {
+          get: (target, key, list) => (typeof key === 'string' && at.test(key) && #element in list
+            ? list.#tokens()[key] : target[key]),
+        }));
+      }
     }
     tag(DOMTokenList);
     return { DOMTokenList };
@@ -909,16 +939,20 @@
     const url = native.resolveFor(`${to}`);
     const here = url !== null && url !== href && apply(includes, url, ['#']) && beforeHash(url) === beforeHash(href);
     const code = url !== null && begins(url, 'javascript:');
-    if (here || code) native.maySteer();
-    if (code) return native.runUrl(url);
+    if (here || code) rare(8).maySteer();
+    if (code) return rare(5).runUrl(url);
     if (url !== null && begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
+    const asked = internals.navigation;
+    if (asked !== undefined && url !== null
+      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: here, hash: here })) return;
     if (here) {
       const old = href;
+      const from = steps.list[steps.at];
       moveTo(url);
-      historyState = null;
-      native.historyPush(url, kind === 1, [null, []]);
+      enter(url, kind === 1, null, asked?.state());
+      asked?.entered(kind === 1 ? 'replace' : 'push', from);
       setTimeout(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true), 0);
       return;
     }
@@ -927,6 +961,8 @@
     }
   };
   const reload = () => {
+    const asked = internals.navigation;
+    if (asked !== undefined && !asked.ask('reload', href)) return;
     if (!native.navigate(ownFrame, href, 2)) native.log(3, `navigation from script is not supported yet: ${href}`);
   };
   section('Location', () => {
@@ -969,11 +1005,48 @@
   defineProperty(document, 'location', fixedLocation);
 
   let historyState = null;
-  // The host went to another entry of this document.
-  const restored = (state, url) => {
-    const old = href;
-    moveTo(url);
+  // The entries of this document as `navigation` shows them: their number, URL
+  // and a state of its own. The first has the URL that the document came with.
+  let steps;
+  const forgetSteps = () => { steps = { first: startUrl, list: [{ n: 0, url: null, state: undefined }], at: 0, last: 0 }; };
+  forgetSteps();
+  // There is another entry with what `history.state` is now, or instead of this
+  // one.
+  const enter = (url, replace, state, own) => {
+    const { list } = steps;
+    const entry = { n: ++steps.last, url, state: own };
+    if (replace) {
+      entry.key = list[steps.at].key;
+    } else {
+      list.length = ++steps.at;
+      if (steps.at === 100) {
+        list.shift();
+        steps.at--;
+      }
+    }
+    list[steps.at] = entry;
     historyState = state;
+    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain);
+  };
+  // The host went to another entry of this document.
+  const restored = (packed, url) => {
+    const old = href;
+    const n = packed === null ? 0 : packed[1];
+    const { list } = steps;
+    let at = 0;
+    while (at < list.length && list[at].n !== n) at++;
+    const from = list[steps.at];
+    if (at < list.length) {
+      if (internals.navigation !== undefined && at !== steps.at) internals.navigation.travel(list[at]);
+      steps.at = at;
+    } else {
+      // Older than all that are known here.
+      steps.list = [{ n, url, state: undefined }];
+      steps.at = 0;
+    }
+    moveTo(url);
+    const state = historyState = packed === null ? null : packed[0];
+    if (from !== steps.list[steps.at]) internals.navigation?.entered('traverse', from);
     dispatch(window, new (the('PopStateEvent'))('popstate', { state }), true);
     if (href !== old && href.split('#')[0] === old.split('#')[0]) {
       dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: href }), true);
@@ -985,27 +1058,35 @@
     class History {
       #length = 1;
       constructor(key) { guard(key); }
-      get length() { return native.historyLength() ?? this.#length; }
+      get length() { return rare(8).historyLength() ?? this.#length; }
       get state() { return historyState; }
       scrollRestoration = 'auto';
       #change(state, url, replace) {
-        const { clone, pack } = work();
+        const { clone } = work();
         const copy = clone(state, []).data;
-        if (url !== undefined && url !== null) {
-          const to = native.resolve(`${url}`);
-          if (to === null || !moveTo(to)) {
-            throw new DOMException('the document cannot have this URL', 'SecurityError');
-          }
+        const to = url === undefined || url === null ? href : native.resolve(`${url}`);
+        const type = replace ? 'replace' : 'push';
+        const asked = internals.navigation;
+        const old = href;
+        if (to === null || (to !== old && !moveTo(to))) {
+          throw new DOMException('the document cannot have this URL', 'SecurityError');
         }
-        historyState = copy;
-        native.historyPush(href, replace, pack(copy, []).plain);
+        const from = steps.list[steps.at];
+        if (asked !== undefined) {
+          // Now that it is known that the document may have the URL.
+          moveTo(old);
+          if (!asked.ask(type, to, { same: true })) return;
+          moveTo(to);
+        }
+        enter(to, replace, copy, asked?.state());
+        asked?.entered(type, from);
       }
       pushState(state, title, url) { this.#change(state, url, false); this.#length++; }
       replaceState(state, title, url) { this.#change(state, url, true); }
-      back() { native.historyGo(-1); }
-      forward() { native.historyGo(1); }
+      back() { rare(8).historyGo(-1); }
+      forward() { rare(8).historyGo(1); }
       go(delta) {
-        if (delta | 0) native.historyGo(delta | 0);
+        if (delta | 0) rare(8).historyGo(delta | 0);
         else reload();
       }
     }
@@ -1035,7 +1116,7 @@
       get doNotTrack() { return null; }
       get plugins() { return asList('PluginArray', []); }
       get mimeTypes() { return asList('MimeTypeArray', []); }
-      get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
+      get userActivation() { the('UserActivation'); return values.userActivation; }
       get pdfViewerEnabled() { return false; }
       javaEnabled() { return false; }
       get clipboard() { the('Clipboard'); return internals.clipboard(); }
@@ -1291,7 +1372,7 @@
       constructor(key) { guard(key); }
       async estimate() {
         const usage = [localStorage, sessionStorage].reduce((n, s) => n + areaOf(s).length * 2, 0);
-        const [used, most] = native.idbUsage(0);
+        const [used, most] = native.part(0).idbUsage(0);
         return { usage: usage + used, quota: 20_000_000 + most };
       }
       async persist() { return false; }

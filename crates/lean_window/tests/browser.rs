@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
+use lean_window::recover::Wake;
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options, TabState};
 
@@ -1055,13 +1056,23 @@ fn the_old_state_stays_until_the_new_one_is_painted() {
     let mut seen = [0; 2];
     for i in 0..200 {
         t.b.scroll_to((i * 20) as f32, Instant::now());
-        t.frame();
-        for y in [5.0, 200.0, 310.0] {
-            match t.color(300.0, y, 1.0) {
-                0x00ff00 => seen[0] += 1,
-                0x0000ff => seen[1] += 1,
-                other => panic!("{other:06x} at frame {i}, y {y}"),
+        // What has come into the window was never painted, so it may be empty
+        // for as long as that takes. What was there before may not, in any frame.
+        let start = Instant::now();
+        loop {
+            t.frame();
+            for y in [5.0, 200.0, 290.0] {
+                match t.color(300.0, y, 1.0) {
+                    0x00ff00 => seen[0] += 1,
+                    0x0000ff => seen[1] += 1,
+                    other => panic!("{other:06x} at frame {i}, y {y}"),
+                }
             }
+            if t.color(300.0, 310.0, 1.0) != 0xffffff {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing is painted at frame {i}");
+            let _ = t.wake.recv_timeout(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(4));
     }
@@ -1421,4 +1432,228 @@ fn a_page_moves_once_per_frame() {
     }
     assert!(wakes < 100 && t.b.ticks() - before < 60, "{wakes} wakes");
     assert_eq!(t.y(), 0.0);
+}
+
+/// Nobody else knows that a page has a use for these keys.
+#[test]
+fn access_keys_reach_a_page_without_scripts() {
+    let mut t = Bench::new(1.0);
+    t.open("data:text/html,<body style='height:5000px'><a href='%23there' accesskey=s>x</a>");
+    t.key("ctrl+alt+s");
+    t.until("the link", |b| b.url().ends_with("#there"));
+}
+
+/// Serves pages, counts the requests, and answers `/slow` late.
+fn serve_slowly(pages: &'static [(&'static str, &'static str)]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = text.split_whitespace().nth(1).unwrap_or("/");
+                let Some((_, body)) = pages.iter().find(|p| p.0 == path) else { return };
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if path == "/slow" {
+                    std::thread::sleep(Duration::from_millis(3000));
+                }
+                let body = format!("<!doctype html><title>{path}</title><body style='margin:0'>{body}");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    (origin, count)
+}
+
+impl Bench {
+    /// The same until there is this title, or for much longer than it takes.
+    fn watch_until(&mut self, title: &str) -> Vec<String> {
+        let (start, mut out) = (Instant::now(), Vec::new());
+        while start.elapsed() < Duration::from_secs(20) && self.b.title() != title {
+            out.extend(self.watch(Duration::from_millis(20)));
+        }
+        out.push(self.b.title().to_owned());
+        out.dedup();
+        out
+    }
+
+    /// Runs for a while. Returns the titles that were seen, one after another.
+    fn watch(&mut self, time: Duration) -> Vec<String> {
+        let start = Instant::now();
+        let mut out: Vec<String> = Vec::new();
+        while start.elapsed() < time {
+            let _ = self.wake.recv_timeout(Duration::from_millis(5));
+            self.frame();
+            if out.last().is_none_or(|l| l != self.b.title()) {
+                out.push(self.b.title().to_owned());
+            }
+        }
+        out
+    }
+}
+
+/// Two pages that lead to each other at once: both are seen, and the network
+/// has its rest.
+#[test]
+fn pages_that_refresh_each_other_have_a_limit() {
+    let (origin, count) = serve_slowly(&[
+        ("/a", "<meta http-equiv=refresh content='0;url=/b'>a"),
+        ("/b", "<meta http-equiv=refresh content='0;url=/a'>b"),
+        ("/c", "<p>c"),
+    ]);
+    let requests = || count.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let mut t = Bench::with(Options { freeze_after: Duration::from_millis(1500), ..Options::default() }, 1.0);
+    t.b.navigate(&format!("{origin}/a"), Instant::now());
+    let seen = t.watch(Duration::from_secs(3));
+    let all = requests();
+    assert!((8..16).contains(&all), "{all} requests, {seen:?}");
+    assert!(seen.len() >= 8 && seen.iter().any(|s| s == "/a") && seen.iter().any(|s| s == "/b"), "{seen:?}");
+    // In the background it comes to an end, until someone looks again.
+    t.b.open_tab(&format!("{origin}/c"), false, Instant::now());
+    t.watch(Duration::from_secs(4));
+    requests();
+    t.watch(Duration::from_secs(3));
+    assert_eq!(requests(), 0);
+    t.until("rest", |b| b.tab_memory()[0].state != TabState::Hidden);
+    t.b.select_tab(0, Instant::now());
+    assert!(t.watch(Duration::from_secs(3)).len() > 1);
+}
+
+/// The page that is left does not hold back who leaves it.
+#[test]
+fn a_page_does_not_stop_the_user_from_leaving() {
+    let (origin, _) = serve_slowly(&[
+        ("/slow", "<p>slow"),
+        ("/other", "<p>other"),
+        ("/refresh", "<a href=/slow style='display:block;height:50px'>x</a><meta http-equiv=refresh content='2;url=/other'>"),
+        ("/script", "<script>setTimeout(() => location = '/other', 2000)</script>"),
+        ("/again", "<script>setTimeout(() => location.reload(), 2000)</script>"),
+        ("/back", "<script>setTimeout(() => history.back(), 2000)</script>"),
+        ("/alone", "<script>setTimeout(() => location = '/slow', 100); setTimeout(() => location = '/other', 600)</script>"),
+    ]);
+    for page in ["/refresh", "/script", "/again", "/back"] {
+        let mut t = Bench::new(1.0);
+        t.open(&format!("{origin}/other"));
+        t.b.navigate(&format!("{origin}{page}"), Instant::now());
+        t.until(page, |b| b.title() == page && !b.loading());
+        t.b.navigate(&format!("{origin}/slow"), Instant::now());
+        assert_eq!(t.watch_until("/slow"), [page, "/slow"], "{page}");
+    }
+    // The same for a link.
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&format!("{origin}/refresh"), Instant::now());
+    t.until("the page", |b| b.title() == "/refresh" && b.complete());
+    t.click(5.0, HEIGHT + 10.0);
+    assert_eq!(t.watch_until("/slow"), ["/refresh", "/slow"]);
+    // A page may change its own mind.
+    t.b.navigate(&format!("{origin}/alone"), Instant::now());
+    t.until("the other page", |b| b.title() == "/other");
+}
+
+/// What a page can do about the tabs that come back after a crash.
+#[test]
+fn saved_tabs_keep_their_limits() {
+    let origin = serve(&[
+        ("/confined", "<iframe src=link sandbox=allow-popups style='border:0;width:300px;height:200px'></iframe>"),
+        ("/free", "<iframe src=link sandbox='allow-popups allow-popups-to-escape-sandbox' style='border:0;width:300px;height:200px'></iframe>"),
+        ("/link", "<a href=two target=_blank style='display:block;height:100px'>open</a>"),
+        ("/two", LONG),
+    ]);
+    let mut t = Bench::new(1.0);
+    for (page, confined) in [("/confined", true), ("/free", false)] {
+        t.open(&format!("{origin}{page}"));
+        t.click(20.0, HEIGHT + 20.0);
+        t.until("a second tab", |b| b.tab_count().0 == 2);
+        t.b.select_tab(1, Instant::now());
+        t.until("its page", |b| b.title() == "/two");
+        t.settle();
+        t.b.scroll_to(700.0, Instant::now());
+        t.settle();
+        let saved = t.b.saved();
+        assert_eq!((saved.tabs.len(), saved.active, saved.tabs[0].led), (2, 1, None));
+        let two = &saved.tabs[1];
+        if confined {
+            // Without its sandbox the page must not come back, whoever clicks.
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.led, two.wake), ("", "/two", None, Wake::Asked));
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.frame();
+            assert_eq!(again.b.tabs_line(), format!("discarded {origin}/confined, *lost "));
+            let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+            assert!(dark > 1000, "there is a note: {dark}");
+            again.click(300.0, HEIGHT + 100.0);
+            again.b.reload(false, Instant::now());
+            again.b.traverse(-1, Instant::now());
+            assert!(!again.b.loading());
+            let two = again.b.saved().tabs.remove(1);
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.wake), ("", "/two", Wake::Asked), "it stays as it is");
+            // But the tab is as good as any other.
+            again.open(&format!("{origin}/two"));
+            assert_eq!(again.b.saved().tabs[1].url, format!("{origin}/two"));
+        } else {
+            assert!(two.led.is_some(), "a page has led to it");
+            assert_eq!((saved.active, two.scroll), (1, (0.0, 700.0)));
+
+            // The other window, where nothing is loaded that is not looked at.
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.settle();
+            assert_eq!((again.b.title().to_owned(), again.y()), ("/two".into(), 700.0));
+            assert_eq!(again.b.tab_memory()[0].state, TabState::Discarded);
+            assert_eq!(again.b.saved().tabs[1].led, two.led, "that is not forgotten");
+        }
+        t.b.close_tab(1, Instant::now());
+    }
+
+    // One that has to be asked for does not load by itself.
+    let mut saved = t.b.saved();
+    saved.tabs[0].wake = Wake::Guilty;
+    let mut again = Bench::with(Options { saved, ..Options::default() }, 1.0);
+    again.frame();
+    std::thread::sleep(Duration::from_millis(300));
+    again.frame();
+    assert!(!again.b.loading() && again.b.address().ends_with("/free"));
+    let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+    assert!(dark > 1000, "there is a note: {dark}");
+    assert_eq!(again.b.saved().tabs[0].wake, Wake::Guilty);
+    again.click(300.0, HEIGHT + 100.0);
+    assert!(again.b.loading());
+    again.settle();
+    assert_eq!(again.b.title(), "/free");
+    assert_eq!(again.b.saved().tabs[0].wake, Wake::Shown);
+}
+
+/// A page may give itself addresses of megabytes, one after another.
+#[test]
+fn long_addresses_do_not_hold_the_window() {
+    let origin = serve(&[("/", "<p>long</p><script>const text='x'.repeat(1900000),more='y'.repeat(20000000);let n=0;
+        const go=()=>{history.replaceState(0,'','?'+(++n)+text);if(n%10===5)try{history.replaceState(0,'','?'+more)}catch{}
+        if(n<40)setTimeout(go,1);else document.body.append('ready')};onclick=go</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.shows("long");
+    t.click_on("p");
+    let (start, mut longest) = (Instant::now(), Duration::ZERO);
+    while !t.b.url().contains("?40x") {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", &t.b.address()[..60]);
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        let now = Instant::now();
+        t.frame();
+        longest = longest.max(now.elapsed());
+    }
+    assert!(longest < Duration::from_millis(500), "{longest:?}");
+    assert_eq!((t.b.address().len(), t.b.url().len() > 1_900_000), (2000, true));
+
+    // What is not shown is not forgotten.
+    let long = format!("{origin}/echo?q={}end", "x".repeat(3000));
+    t.open(&long);
+    assert_eq!(t.b.address(), &long[..2000]);
+    let primary = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    t.b.key(&lean_window::input::Key::Text("l".into()), primary, Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert!(t.b.url() == long, "{} of {}", t.b.url().len(), long.len());
 }

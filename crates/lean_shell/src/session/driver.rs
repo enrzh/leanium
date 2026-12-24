@@ -85,6 +85,10 @@ fn key_of(text: &str) -> Option<Key> {
         '\u{e015}' => Key::Down,
         '\u{e017}' => Key::Delete,
         '\u{e031}'..='\u{e03c}' => Key::F((u32::from(c) - 0xe030) as u8),
+        '\u{e008}' | '\u{e050}' => Key::Shift,
+        '\u{e009}' | '\u{e051}' => Key::Control,
+        '\u{e00a}' | '\u{e052}' => Key::Alt,
+        '\u{e03d}' | '\u{e053}' => Key::Meta,
         '\u{e000}'..='\u{e05d}' => return None,
         _ => Key::Text(text.to_owned()),
     })
@@ -206,7 +210,8 @@ fn watch(mut s: PageSession<'_>, end: Instant, waits: bool) -> PageSession<'_> {
         if s.wake_at(now).is_some_and(|t| t <= now) {
             s.run(now);
         }
-        let moves = s.wants_animation() && now < acted + MOVES;
+        let moves = s.wants_animation() || s.moves_at().is_some_and(|t| t <= now + SOON);
+        let moves = moves && now < acted + MOVES;
         if now >= frame {
             frame = now + FRAME;
             s.animate();
@@ -223,7 +228,7 @@ fn watch(mut s: PageSession<'_>, end: Instant, waits: bool) -> PageSession<'_> {
             around.follow(&mut s, now);
             acted = now;
         }
-        let soon = s.wake_at(now).is_some_and(|t| t <= now + SOON);
+        let soon = s.wakes(now).is_some_and(|t| t <= now + SOON);
         if s.is_fetching() || soon || moves || answer.is_some() || s.inputs.as_ref().is_some_and(|i| !i.is_empty()) || waits {
             quiet = now;
         } else if now >= quiet + QUIET {

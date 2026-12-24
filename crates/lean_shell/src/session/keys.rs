@@ -33,6 +33,14 @@ pub enum Key {
     PageDown,
     /// Function key.
     F(u8),
+    /// Shift, on its own.
+    Shift,
+    /// Control.
+    Control,
+    /// Alt or Option.
+    Alt,
+    /// Command or Super.
+    Meta,
 }
 
 /// Modifier keys.
@@ -75,6 +83,23 @@ impl From<Mods> for lean_js::Modifiers {
 }
 
 impl Key {
+    /// Whether it does nothing by itself.
+    pub fn is_modifier(&self) -> bool {
+        matches!(self, Key::Shift | Key::Control | Key::Alt | Key::Meta)
+    }
+
+    /// The modifiers in the event for this key, which it is one of when it goes
+    /// down, and none when it goes up.
+    pub(crate) fn mods_with(&self, mods: Mods, down: bool) -> Mods {
+        match self {
+            Key::Shift => Mods { shift: down, ..mods },
+            Key::Control => Mods { ctrl: down, ..mods },
+            Key::Alt => Mods { alt: down, ..mods },
+            Key::Meta => Mods { meta: down, ..mods },
+            _ => mods,
+        }
+    }
+
     /// `key`, `code` and `keyCode` after the UI Events specification. The code
     /// is that of a US keyboard, as only the text of a key is known.
     pub(crate) fn names(&self) -> (String, String, u32) {
@@ -93,6 +118,10 @@ impl Key {
             Key::End => named("End", 35),
             Key::PageUp => named("PageUp", 33),
             Key::PageDown => named("PageDown", 34),
+            Key::Shift => ("Shift".into(), "ShiftLeft".into(), 16),
+            Key::Control => ("Control".into(), "ControlLeft".into(), 17),
+            Key::Alt => ("Alt".into(), "AltLeft".into(), 18),
+            Key::Meta => ("Meta".into(), "MetaLeft".into(), 91),
             Key::F(n) => named(&format!("F{n}"), 111 + u32::from(*n)),
             Key::Text(t) => {
                 let c = t.chars().next().unwrap_or(' ');

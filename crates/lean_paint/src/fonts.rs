@@ -6,18 +6,20 @@
 //! pressure, so only the small record per id is permanent. Fonts of the system
 //! are shared by all contexts (see `opened.rs`).
 
+use crate::features::{tune, Axis, FontVariation};
 use crate::glyphs::GlyphCache;
 use crate::installed;
-use crate::opened::{self, Face};
+use crate::opened::{self, Face, Plan};
 use crate::webfont::{matching, unpack_font, FontError, FontFace, FontFaceStyle, WebFace};
 use fontique::{
     Attributes, Blob, Collection, FallbackKey, FamilyId, FamilyInfo, FontInfo, FontInfoOverride,
     FontStyle, FontWeight, FontWidth, Language, ScriptExt,
 };
-use harfrust::{Buffer, ShapePlan};
+use harfrust::Buffer;
 use skrifa::Font;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -78,7 +80,7 @@ impl FontFamily {
 }
 
 /// What CSS asks for: families, weight, slant and language.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FontRequest {
     /// Families in order of preference. Serif is the last resort.
     pub families: Vec<FontFamily>,
@@ -91,6 +93,24 @@ pub struct FontRequest {
     pub lang: Option<Box<str>>,
     /// What may be made up if a family does not have it.
     pub font_synthesis: FontSynthesis,
+    /// Axes of variable fonts, on top of what weight and slant set.
+    pub variations: Vec<FontVariation>,
+    /// Whether fonts with an axis for it look different in each size.
+    pub optical_sizing: bool,
+}
+
+impl Hash for FontRequest {
+    /// Each piece of text looks for its fonts, so what is rare costs nothing.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.families.hash(state);
+        self.weight.hash(state);
+        self.italic.hash(state);
+        self.lang.hash(state);
+        self.font_synthesis.hash(state);
+        if !self.variations.is_empty() {
+            self.variations.hash(state);
+        }
+    }
 }
 
 /// Which styles may be made from other faces of a family (CSS
@@ -135,7 +155,14 @@ impl FontRequest {
             italic: false,
             lang: None,
             font_synthesis: FontSynthesis::default(),
+            variations: Vec::new(),
+            optical_sizing: true,
         }
+    }
+
+    /// Whether axes of fonts are set by hand.
+    fn tunes(&self) -> bool {
+        !self.variations.is_empty() || !self.optical_sizing
     }
 
     /// Sets the weight.
@@ -266,7 +293,7 @@ pub(crate) struct Loaded {
     pub face: Arc<Face>,
     /// Shaping plans of the face with their features, oldest first. They are
     /// looked up here first, as that takes no lock.
-    pub plans: Vec<(u8, Arc<ShapePlan>)>,
+    pub plans: Vec<Plan>,
     used: u64,
 }
 
@@ -748,13 +775,24 @@ impl Inner {
                 None if request.italic && !slanted => skew = 14,
                 _ => {}
             }
+            let mut size_axis = web.size_axis;
+            if request.tunes() {
+                let own = web.data.clone().and_then(|data| Font::new(data as FontBytes, 0));
+                let own = own.iter().flat_map(|f| f.axes().iter()).map(|a| Axis {
+                    tag: a.tag().to_be_bytes(),
+                    min: a.min_value(),
+                    max: a.max_value(),
+                    default: a.default_value(),
+                });
+                let open = tune(&mut axes, request, own, self.records.len());
+                size_axis = size_axis.filter(|_| open);
+            }
             let key = RecordKey {
                 source: Source::Web(i),
                 axes,
                 embolden: request.font_synthesis.weight && weight >= 600 && high < 600,
                 skew: if request.font_synthesis.style { skew } else { 0 },
             };
-            let size_axis = web.size_axis;
             out.push(self.intern(key, size_axis, None));
         }
         true
@@ -781,10 +819,21 @@ impl Inner {
             .iter()
             .find(|a| a.tag.into_bytes() == *b"opsz")
             .map(|a| (a.min, a.max));
-        let axes = synthesis
+        let mut axes = synthesis
             .variation_settings()
             .map(|(tag, v)| (tag.to_bytes(), v.to_bits()))
             .collect();
+        let mut opsz = opsz;
+        if request.tunes() {
+            let own = face.axes().iter().map(|a| Axis {
+                tag: a.tag.into_bytes(),
+                min: a.min,
+                max: a.max,
+                default: a.default,
+            });
+            let open = tune(&mut axes, request, own, self.records.len());
+            opsz = opsz.filter(|_| open);
+        }
         let may = request.font_synthesis;
         let skew = synthesis.skew().filter(|_| may.style);
         Some(self.intern(

@@ -351,6 +351,13 @@ impl Affine {
         self.a.hypot(self.b).max(self.c.hypot(self.d))
     }
 
+    /// How far at most something ends up that was one away.
+    pub(crate) fn reach(&self) -> f32 {
+        let sum = self.a * self.a + self.b * self.b + self.c * self.c + self.d * self.d;
+        let area = 2.0 * (self.a * self.d - self.b * self.c);
+        ((sum + ((sum - area) * (sum + area)).max(0.0).sqrt()) / 2.0).sqrt().max(self.max_scale())
+    }
+
     /// A size along the axes.
     pub(crate) fn stretch(&self, (w, h): (f32, f32)) -> (f32, f32) {
         (w * self.a.hypot(self.b), h * self.c.hypot(self.d))

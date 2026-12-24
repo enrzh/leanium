@@ -60,7 +60,7 @@
       };
       const special = (v, name) => {
         const entry = portable[name];
-        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob?.(v)) refuse(v);
+        if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
         const made = entry[0](v);
         if (mode === OUT) {
           const c = keep(v, {});
@@ -212,12 +212,12 @@
       if (pipe === null || pipe.started || pipe.closed) return;
       pipe.started = true;
       pipe.queue.forEach(() => native.task(deliverNext, pipe));
-      if (pipe.id !== 0) native.startPort(pipe.id);
+      if (pipe.id !== 0) rare(6).startPort(pipe.id);
     };
     const sendRemote = (id, data, transfer) => {
       const { plain, buffers, ports } = pack(data, transfer);
       const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
-      native.send(id, plain, buffers, ids);
+      rare(6).send(id, plain, buffers, ids);
       for (const port of ports) internals.takePipe(port);
       for (const gone of ids) remote.delete(gone);
     };
@@ -225,7 +225,7 @@
     const postTo = (id, data, transfer, target) => {
       const { plain, buffers, ports } = pack(data, transfer);
       const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
-      native.post(id, plain, buffers, ids, target);
+      rare(6).post(id, plain, buffers, ids, target);
       for (const port of ports) internals.takePipe(port);
       for (const gone of ids) remote.delete(gone);
     };
@@ -233,14 +233,14 @@
     const goRemote = (pipe) => {
       if (pipe.id !== 0) return pipe.id;
       const { other } = pipe;
-      const ids = native.ports();
+      const ids = rare(6).ports();
       const ends = [pipe, other];
       ends.forEach((end, i) => {
-        if (end === null || end.closed) return native.closePort(ids[i]);
+        if (end === null || end.closed) return rare(6).closePort(ids[i]);
         end.id = ids[i];
         end.other = null;
         remote.set(end.id, end);
-        if (end.started) native.startPort(end.id);
+        if (end.started) rare(6).startPort(end.id);
       });
       ends.forEach((end, i) => {
         if (end === null || end.closed) return;
@@ -265,7 +265,7 @@
       pipe.closed = true;
       pipe.queue = [];
       if (pipe.id !== 0) {
-        native.closePort(pipe.id);
+        rare(6).closePort(pipe.id);
         remote.delete(pipe.id);
       } else if (pipe.other !== null && !pipe.other.closed) native.task(fireClose, pipe.other);
     };
@@ -332,17 +332,17 @@
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
           super();
           this.#name = `${name}`;
-          this.#id = native.join(this.#name);
+          this.#id = rare(6).join(this.#name);
           channels.set(this.#id, this);
         }
         get name() { return this.#name; }
         postMessage(data) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
           if (this.#id === 0) throw new DOMException('the channel is closed', 'InvalidStateError');
-          native.broadcast(this.#id, pack(data, []).plain);
+          rare(6).broadcast(this.#id, pack(data, []).plain);
         }
         close() {
-          native.leave(this.#id);
+          rare(6).leave(this.#id);
           channels.delete(this.#id);
           this.#id = 0;
         }
@@ -371,7 +371,7 @@
           super();
           const blob = protocol === 'blob:' ? objectUrls.get(withoutFragment(to)) : null;
           const source = blob ? native.decode(internals.blobBytes(blob), 0, false).replace(/^\ufeff/, '') : undefined;
-          const made = blob === undefined ? 'there is no such blob' : native.worker(to, type === 'module',
+          const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, type === 'module',
             `${options?.name ?? ''}`, ['same-origin', 'omit', 'include'].indexOf(`${options?.credentials}`), source);
           if (typeof made === 'string') {
             // As with connections, the object is there and reports that its
@@ -398,7 +398,7 @@
         }
         terminate() {
           if (!workers.has(this.#id)) return;
-          native.terminate(this.#id);
+          rare(6).terminate(this.#id);
           this.#end();
         }
       }
@@ -460,7 +460,7 @@
           return worker !== undefined && !dispatch(worker, new (the('ErrorEvent'))('error', { cancelable: true, message, filename, lineno, colno }), true);
         }
         case 6: {
-          const posted = native.posted();
+          const posted = rare(6).posted();
           if (posted === undefined) return;
           const [value, ids, origin, source] = posted;
           const ports = portsOf(ids);
@@ -494,7 +494,9 @@
       + 'crossOriginIsolated event onerror onmessage onmessageerror onunhandledrejection onrejectionhandled '
       + 'onlanguagechange onoffline ononline indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase '
       + 'IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord '
-      + 'IDBVersionChangeEvent DOMStringList';
+      + 'IDBVersionChangeEvent DOMStringList Observable Subscriber '
+      + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
+      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches';
     const enterWorker = (port, name) => {
       const keep = new Set(workerNames.split(' '));
       for (const key of languageNames) keep.add(key);
@@ -532,12 +534,12 @@
         get location() { return location; },
         get navigator() { return navigator; },
         importScripts(...urls) {
-          if (native.isModule()) throw new TypeError('a module worker has no importScripts()');
+          if (rare(6).isModule()) throw new TypeError('a module worker has no importScripts()');
           const all = urls.map((url) => native.resolve(`${url}`)
             ?? (() => { throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError'); })());
           for (const url of all) {
             const blob = objectUrls.get(withoutFragment(url));
-            native.import(url, blob && native.decode(internals.blobBytes(blob), 0, false));
+            rare(6).import(url, blob && native.decode(internals.blobBytes(blob), 0, false));
           }
         },
       }, EventTarget.prototype));
@@ -546,7 +548,7 @@
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
           post(pipe, data, options);
         },
-        close() { native.close(); },
+        close() { rare(6).close(); },
       }, scope)));
       expose('name', name);
     };

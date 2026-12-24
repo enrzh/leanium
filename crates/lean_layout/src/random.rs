@@ -468,6 +468,11 @@ pub const EFFECTS: &[&str] = &[
     "writing-mode:vertical-lr;display:flex;inline-size:80px",
     "writing-mode:vertical-rl;display:grid;block-size:90px;overflow:auto",
     "writing-mode:horizontal-tb",
+    "text-decoration:underline;text-underline-offset:150px",
+    "text-underline-offset:auto",
+    "box-decoration-break:clone;padding:0 9px;border:2px solid",
+    "-webkit-text-stroke:40px red",
+    "-webkit-text-stroke:0;-webkit-text-fill-color:blue",
 ];
 
 const PAINT_PROPS: &[&str] = &[
@@ -1711,6 +1716,17 @@ fn updates_of_tables() {
     stays_local("<table><tr><td>a<td id=x>b b<td>c<tr><td colspan=3>d</table><p>e");
     stays_local("<table><tr><td>a<tr id=x><td>b b<tr><td>d</table><p>e");
     stays_local("<table><tr><td><p>a<p id=x>b b<p>c<td style='vertical-align:middle'>d</table>e");
+    // Borders that meet are those of the table and of both neighbours.
+    let style = "<style>table{border-collapse:collapse;border:3px solid} td{border:1px solid} \
+        tr+tr{border-top:4px dotted}</style>";
+    for table in [
+        "<table><tr><td>a<td id=x>b b<td>c<tr><td colspan=3>d</table><p>e",
+        "<table><tr><td>a<tr id=x><td>b b<tr><td>d</table><p>e",
+        "<table><tbody><tr id=x><td>b b<tbody><tr><td>d</table><p>e",
+        "<table><tr><td><p>a<p id=x>b b<p>c<td style='vertical-align:middle'>d</table>e",
+    ] {
+        stays_local(&format!("{style}{table}"));
+    }
 }
 
 #[test]

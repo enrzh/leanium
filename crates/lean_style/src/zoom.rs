@@ -11,8 +11,9 @@ use lean_dom::{Document, NodeId};
 use lean_sys::PageVec;
 
 use crate::map::{PseudoStyles, NONE};
-use crate::more::{ClipMargin, FloatShape, ImageSide, OffsetPath, OffsetPosition};
+use crate::more::{ClipMargin, FloatShape, ImageSide, ImageSides, OffsetPath, OffsetPosition};
 use crate::properties::{BoxStyle, ComputedStyle, RareStyle, TextStyle, VisualStyle};
+use crate::space::{SpaceOp, Transforms};
 use crate::values::*;
 use crate::StyleMap;
 
@@ -263,6 +264,23 @@ zoom_parts! {
         TransformOp::Matrix(m) => { m[4].zoom(z); m[5].zoom(z) }
         _ => {}
     };
+    SpaceOp: v, z => match v {
+        SpaceOp::Flat(op) => op.zoom(z),
+        SpaceOp::Translate(x, y, depth) => { x.zoom(z); y.zoom(z); depth.zoom(z) }
+        SpaceOp::Perspective(d) => d.zoom(z),
+        SpaceOp::Matrix(m) => {
+            // Lengths are moved, and lengths are made into perspective.
+            let m = Rc::make_mut(m);
+            [12, 13, 14].into_iter().for_each(|i| m[i].zoom(z));
+            [3, 7, 11].into_iter().for_each(|i| m[i].zoom(1.0 / z));
+        }
+        SpaceOp::Scale(_) | SpaceOp::Rotate(..) => {}
+    };
+    Transforms: v, z => if !v.is_empty() {
+        let mut all = v.all();
+        all.iter_mut().for_each(|op| op.zoom(z));
+        *v = all.into();
+    };
     FilterFunction: v, z => match v {
         FilterFunction::Blur(b) => b.zoom(z),
         FilterFunction::DropShadow { x, y, blur, .. } => { x.zoom(z); y.zoom(z); blur.zoom(z) }
@@ -292,6 +310,10 @@ zoom_parts! {
     };
     ClipRect: v, z => [&mut v.top, &mut v.right, &mut v.bottom, &mut v.left].into_iter().for_each(|l| l.zoom(z));
     ImageSide: v, z => if let ImageSide::Length(l) = v { l.zoom(z) };
+    ImageSides: v, z => match v {
+        ImageSides::All(side) => side.zoom(z),
+        ImageSides::Each(sides) => sides.zoom(z),
+    };
     ClipMargin: v, z => v.margin.zoom(z);
     FloatShape: v, z => match v {
         FloatShape::Shape(s, _) => s.zoom(z),
@@ -449,6 +471,7 @@ fn rare(r: &mut RareStyle, z: f32) {
 
 #[cfg(test)]
 mod tests {
+    use crate::space::SpaceOp;
     use crate::*;
 
     fn node(doc: &lean_dom::Document, id: &str) -> lean_dom::NodeId {
@@ -460,7 +483,7 @@ mod tests {
     #[test]
     fn lengths_are_larger_in_a_second_map() {
         let html = "<style>#a{zoom:2;font-size:10px;width:calc(5px + 50%);border:1px solid;line-height:1.5}
-            #b{zoom:1.5;padding:4px;margin:10%;border:1px solid;background-position:1px 50%}
+            #b{zoom:1.5;padding:4px;margin:10%;border:1px solid;background-position:1px 50%;transform:translate3d(1px,0,4px)}
             #b::before{content:'';width:3px} #c{width:7px}</style>
             <div id=a><div id=b><p id=t></div></div><div id=c></div>";
         let doc = lean_dom::parse_html(html.as_bytes(), None);
@@ -484,6 +507,9 @@ mod tests {
         );
         assert_eq!(b.layout.padding_top, LengthPercentage::Px(12.0));
         assert_eq!(b.layout.margin_top.resolve(100.0), Some(10.0));
+        let space = b.rare.transform.space();
+        let depth = matches!(space, [SpaceOp::Translate(_, _, z)] if *z == 12.0);
+        assert!(depth, "{space:?}");
         let before = zoomed.before(node(&doc, "b")).unwrap();
         assert_eq!(before.layout.width, Size::Length(LengthPercentage::Px(9.0)));
         // What scripts see is as before, and nothing else is copied.

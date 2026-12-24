@@ -124,11 +124,14 @@ impl TextCache {
         }
         Joins {
             gap: total(&self.shape_now(info, false, " ", fonts)),
-            digits: Some(Box::new(Digits {
-                one: [f32::NAN; 10],
-                pair: [[(f32::NAN, 0.0); 10]; 10],
-                checks: 8,
-            })),
+            // Features may change digits depending on more than the next one.
+            digits: (!self.has_features(info)).then(|| {
+                Box::new(Digits {
+                    one: [f32::NAN; 10],
+                    pair: [[(f32::NAN, 0.0); 10]; 10],
+                    checks: 8,
+                })
+            }),
             ascii,
             other: HashMap::new(),
         }
@@ -400,7 +403,7 @@ fn prefix_sums(runs: &[ShapedRun], len: usize, sums: &mut PageVec<f32>) {
 
 /// Whether justified lines are spread between a character and the next one, as
 /// in Chinese and Japanese; Korean has spaces.
-fn is_wide(c: char) -> bool {
+pub fn is_wide(c: char) -> bool {
     matches!(u32::from(c),
         0x2E80..=0x312F | 0x3190..=0x9FFF | 0xA000..=0xA4CF | 0xF900..=0xFAFF
         | 0xFE30..=0xFE4F | 0xFF00..=0xFF64 | 0x20000..=0x3FFFF)

@@ -2,9 +2,9 @@
 //! and repetition (CSS Backgrounds 3, Images 3 and 4, Masking 1).
 
 use lean_paint::{
-    background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat as Fit, Color,
-    CornerRadii, GradientKind, GradientStop, IntrinsicSize, MaskComposite, MaskImage, MaskLayer,
-    MaskMode, Point, RadialExtent, Rect, Sampling, Tiling,
+    background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat as Fit,
+    BlendMode, Color, CornerRadii, GradientKind, GradientStop, IntrinsicSize, MaskComposite,
+    MaskImage, MaskLayer, MaskMode, Point, RadialExtent, Rect, Sampling, Tiling,
 };
 use lean_style::{
     BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, ColorStop, ComputedStyle,
@@ -13,7 +13,7 @@ use lean_style::{
 };
 
 use crate::engine::{finite, Edges};
-use crate::paint::Painter;
+use crate::paint::{blend_mode, Painter};
 use crate::paint_box::{clip_area, color, intersect, place};
 use crate::turn::Turn;
 
@@ -28,6 +28,22 @@ struct Layer<'a> {
 /// Layer `i` of a list that is repeated as often as needed.
 pub fn nth<T>(v: &[T], i: usize) -> Option<&T> {
     v.get(i % v.len().max(1))
+}
+
+/// More layers than this are not mixed, as each takes a surface.
+const MIXED: usize = 64;
+
+/// How layer `i` is mixed with those below, if any layer is.
+pub fn mix(st: &ComputedStyle) -> Option<impl Fn(usize) -> BlendMode + '_> {
+    let modes = st.rare.extra.as_deref().map(|x| &x.background_blend_mode)?;
+    let images = &st.visual.background_image;
+    let layers = images.len().min(MIXED);
+    let mode = move |i: usize| match (nth(modes, i), images.get(i)) {
+        (Some(m), Some(image)) if i < layers && *image != BackgroundImage::None => blend_mode(*m),
+        _ => BlendMode::Normal,
+    };
+    let any = (0..layers).any(|i| mode(i) != BlendMode::Normal);
+    any.then_some(mode)
 }
 
 /// How to scale the pictures of a box.
@@ -422,7 +438,7 @@ fn tiling(l: &Layer, natural: Option<IntrinsicSize>, area: Rect) -> Option<Tilin
 
 /// The size of a tile, from the natural dimensions of a picture (gradients
 /// have none), by the "default sizing algorithm" of CSS Images 3.
-fn tile_size(size: &BackgroundSize, natural: Option<IntrinsicSize>, area: Rect) -> (f32, f32) {
+pub fn tile_size(size: &BackgroundSize, natural: Option<IntrinsicSize>, area: Rect) -> (f32, f32) {
     let natural = natural.unwrap_or_default();
     let ratio = natural.ratio.filter(|q| q.is_finite() && *q > 0.0);
     let (fit_w, fit_h) = (area.width, area.height);
@@ -462,9 +478,9 @@ fn tile_size(size: &BackgroundSize, natural: Option<IntrinsicSize>, area: Rect) 
     }
 }
 
-type Shape = (GradientKind, Vec<GradientStop>);
+pub type Shape = (GradientKind, Vec<GradientStop>);
 
-fn linear(g: &LinearGradient, r: Rect, st: &ComputedStyle) -> Shape {
+pub fn linear(g: &LinearGradient, r: Rect, st: &ComputedStyle) -> Shape {
     let degrees = match g.direction {
         GradientDirection::Angle(d) => d,
         GradientDirection::Corner(right, bottom) => {
@@ -486,7 +502,7 @@ fn linear(g: &LinearGradient, r: Rect, st: &ComputedStyle) -> Shape {
     )
 }
 
-fn radial(g: &RadialGradient, r: Rect, st: &ComputedStyle) -> Shape {
+pub fn radial(g: &RadialGradient, r: Rect, st: &ComputedStyle) -> Shape {
     let (x, y) = place(&g.position, r.width, r.height);
     let center = Point::new(r.x + x, r.y + y);
     let extent = |e| radial_gradient_radii(r, center, g.circle, e);
@@ -507,7 +523,7 @@ fn radial(g: &RadialGradient, r: Rect, st: &ComputedStyle) -> Shape {
     )
 }
 
-fn conic(g: &ConicGradient, r: Rect, st: &ComputedStyle) -> Shape {
+pub fn conic(g: &ConicGradient, r: Rect, st: &ComputedStyle) -> Shape {
     let (x, y) = place(&g.position, r.width, r.height);
     let kind = GradientKind::Conic {
         center: Point::new(r.x + x, r.y + y),

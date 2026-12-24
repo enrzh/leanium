@@ -7,27 +7,34 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
+use lean_js::{
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
+};
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
-    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
+    ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
+use super::forms::takes_text;
 use super::glide::Glides;
+use super::moves::Moves;
+use super::play::Plays;
 use crate::canvas::{self, SharedCanvases};
-use crate::computed::{computed_value, tracks};
+use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
-use crate::incremental::Look;
+use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{too_deep, Services, ShellHost};
+use crate::script_host::{raised, too_deep, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
+use crate::web_moves::css_value;
 
 /// Scripts can have style and layout computed for this long per task. After
 /// that they get the last answers, however old.
@@ -92,6 +99,8 @@ pub(crate) struct Message {
     pub kind: String,
     pub args: Vec<String>,
     pub nodes: Vec<NodeId>,
+    /// Of an entry in the history, as the script engine wrote it.
+    pub state: Vec<u8>,
 }
 
 pub(crate) struct View {
@@ -128,6 +137,15 @@ pub(crate) struct View {
     pub shown: (bool, bool),
     /// States that the styles do not know yet.
     pub states_changed: Vec<StyleChange>,
+    /// Those that scripts have changed, until the session has taken them over.
+    pub states_told: Vec<StyleChange>,
+    /// Whether something that gets the focus shows it (`:focus-visible`). Not
+    /// after the pointer has given it to something, until a key is pressed.
+    pub shows_focus: bool,
+    /// What CSS moves.
+    pub(super) moves: Moves,
+    /// Pictures that move.
+    pub(super) plays: Plays,
     /// Elements whose picture has arrived since the last layout.
     pub arrived: Vec<NodeId>,
     pub fonts: Option<FontContext>,
@@ -140,6 +158,9 @@ pub(crate) struct View {
     /// What was scrolled by script since the last frame, which fires `scroll`:
     /// elements, or `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
+    /// While that is of interest: what has been scrolled, where it was before,
+    /// and whether it was among `scrolled` by then.
+    pub(super) journal: Option<Vec<(Option<NodeId>, Point, bool)>>,
     /// Where the page begins: at the right for `vertical-rl`.
     pub start: Point,
     /// Finds boxes in the layout.
@@ -158,9 +179,6 @@ pub(crate) struct View {
     pub observing: bool,
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
-    /// Whether the script that has just asked may lead this window; see `may`
-    /// in `bridge.js`.
-    pub may_lead: bool,
     pub messages: Vec<Message>,
     pub console: Vec<(LogLevel, String)>,
     /// Script has opened the document anew, and with that no listener is there
@@ -173,11 +191,13 @@ impl View {
         Size::new(self.cx.viewport.0, self.cx.viewport.1)
     }
 
-    /// Styles the whole document.
-    pub fn style_all(&mut self, doc: &Document, sheets: Sheets) {
+    /// Styles the whole document. `freed` are the nodes freed since it was styled
+    /// last, if that is known: then what moves goes on.
+    pub fn style_all(&mut self, doc: &Document, sheets: Sheets, freed: Option<Vec<NodeId>>) {
+        self.keep_time();
         let cx = self.cx.clone();
         let cx = sheets.dress(&cx, Some(&self.states));
-        self.styles = Some(compute_styles_with(doc, &cx, sheets.document));
+        style_anew(&mut self.styles, doc, &cx, sheets.document, freed);
         self.look.forget();
         self.states_changed.clear();
     }
@@ -185,6 +205,7 @@ impl View {
     /// Brings the styles up to date with a document as `look` has followed it,
     /// as while a script runs.
     pub fn follow(&mut self, doc: &Document, sheets: Sheets) {
+        self.keep_time();
         let cx = self.cx.clone();
         let states = std::mem::take(&mut self.states_changed);
         let cx = sheets.dress(&cx, Some(&self.states));
@@ -225,12 +246,9 @@ impl View {
         let mut new = layout_near(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, near, &relevant);
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
-        self.scrolls.retain(|node, at| {
-            *at = new.scroll_to(*node, *at);
-            *at != Point::new(0.0, 0.0)
-        });
         self.index.get_mut().clear();
         let old = self.layout.replace(new);
+        self.keep_offsets();
         let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
         *self.rebuilt.entry(why).or_default() += 1;
         if self.old.is_none() && !self.edited {
@@ -251,9 +269,17 @@ impl View {
             let old = std::mem::replace(&mut self.start, start);
             self.scroll_page((self.scroll.0 + start.x - old.x, self.scroll.1 + start.y - old.y));
         }
+        let Some(styles) = &self.styles else { return };
+        let mut snaps = false;
+        self.leaves_out = false;
+        for s in styles.styles() {
+            self.leaves_out |= s.rare.content_visibility == ContentVisibility::Auto;
+            snaps |= s.scroll().scroll_snap_type.axis != lean_style::SnapAxis::None;
+        }
+        if snaps {
+            self.snap_again();
+        }
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else { return };
-        let auto = |s: &std::rc::Rc<lean_style::ComputedStyle>| s.rare.content_visibility == ContentVisibility::Auto;
-        self.leaves_out = styles.styles().iter().any(auto);
         if !self.leaves_out || layout.pending_viewport().is_some() {
             return;
         }
@@ -338,18 +364,36 @@ impl View {
             *self.rebuilt.entry(why).or_default() += 1;
         }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
-        if resized {
-            self.scrolls.retain(|node, at| {
-                *at = layout.scroll_to(*node, *at);
-                *at != Point::new(0.0, 0.0)
-            });
-        }
+        self.keep_offsets();
         if updated > Updated::Repainted || settled {
             self.moved();
         } else if updated == Updated::Repainted {
             self.repainted();
         }
         self.show_near(doc, sheets);
+    }
+
+    /// Elements stay scrolled in another layout, as far as they reach. Those
+    /// without a box now have their place again when they come back.
+    fn keep_offsets(&mut self) {
+        let Some(layout) = self.layout.as_mut().filter(|_| !self.scrolls.is_empty()) else { return };
+        let mut less = Vec::new();
+        let mut index = BoxIndex::default();
+        for (node, at) in &mut self.scrolls {
+            if layout.node_rect_with(*node, &mut index).is_none() {
+                continue;
+            }
+            let old = std::mem::replace(at, layout.scroll_to(*node, *at));
+            if old != *at {
+                less.push((*node, old));
+            }
+        }
+        for (node, old) in less {
+            if !self.scrolled.contains(&Some(node)) {
+                self.scrolled.push(Some(node));
+            }
+            self.glides.moved(Some(node), old, Instant::now());
+        }
     }
 
     /// The layout looks different now, without being a new one.
@@ -365,21 +409,46 @@ impl View {
         self.generation += 1;
     }
 
+    fn note_scroll(&mut self, node: Option<NodeId>, from: Point) {
+        let known = |j: &Vec<(Option<NodeId>, Point, bool)>| j.iter().any(|e| e.0 == node);
+        if self.journal.as_ref().is_some_and(|j| !known(j)) {
+            let told = self.scrolled.contains(&node);
+            self.journal.get_or_insert_default().push((node, from, told));
+        }
+    }
+
     /// Scrolls the content of an element. Returns the offset it has now.
     pub fn scroll_box(&mut self, node: NodeId, to: Point) -> Point {
         let Some(layout) = &mut self.layout else { return Point::new(0.0, 0.0) };
         let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
         if now != old {
+            self.note_scroll(Some(node), old);
             self.scrolls.insert(node, now);
             self.moved();
         }
         now
     }
 
+    /// The focus has moved. Scripts that hear of it see the new styles already.
+    pub fn focus(&mut self, doc: &Document, to: Option<NodeId>) {
+        let visible = to.is_some_and(|n| self.shows_focus || takes_text(doc, n));
+        let changes = self.states.set_focused(doc, to, visible);
+        self.tell_states(changes);
+    }
+
+    /// The states of elements have changed while a script runs.
+    pub fn tell_states(&mut self, changes: Vec<StyleChange>) {
+        if !changes.is_empty() {
+            self.states_changed.extend(changes.iter().cloned());
+            self.states_told.extend(changes);
+            (self.style_version, self.layout_version) = (None, None);
+        }
+    }
+
     fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
         if self.messages.len() < 1000 {
-            self.messages.push(Message { kind: kind.to_owned(), args, nodes });
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes, state: Vec::new() });
         }
     }
 }
@@ -427,7 +496,7 @@ impl LiveHost {
     fn current_url(&self) -> String {
         let v = self.view.borrow();
         let page = &self.services.borrow().page.security;
-        let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "hash" | "push" | "replace"));
+        let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "push" | "replace"));
         let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.url(), u));
         told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
     }
@@ -435,36 +504,12 @@ impl LiveHost {
     fn update(&mut self, dom: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
-        let version = Some(dom.version);
-        let styled = v.styles.is_some() && v.style_version == version;
-        let laid = v.layout.is_some() && v.layout_version == version;
-        if styled && (laid || !layout) {
-            return;
+        if v.hides_moves(dom) && !too_deep(dom.document) {
+            bring_up(services, v, dom, false);
+            let defined = |n: NodeId| dom.is_defined(n);
+            v.show_moves(dom.document, services.sheets(&defined));
         }
-        let late = services.layout_time >= LAYOUT_BUDGET && v.styles.is_some() && v.layout.is_some();
-        if late || too_deep(dom.document) {
-            return;
-        }
-        let t = Instant::now();
-        if !styled {
-            services.refresh_sheets(&v.cx, dom.document);
-            v.look.gather(dom, &mut services.scoped);
-            services.follow_scopes(&v.cx, dom.document, Some(dom), v.look.told());
-        }
-        let defined = |n: NodeId| dom.is_defined(n);
-        let sheets = services.sheets(&defined);
-        if !styled {
-            v.follow(dom.document, sheets);
-            v.style_version = version;
-        }
-        // `@container` rules are part of the styles.
-        if layout || v.styles.as_ref().is_some_and(|s| s.has_containers()) {
-            v.catch_up(dom.document, sheets);
-            v.layout_version = version;
-            services.layouts += 1;
-        }
-        v.computed = true;
-        services.layout_time += t.elapsed();
+        bring_up(services, v, dom, layout);
     }
 
     /// Has the box of a node made, wherever it is.
@@ -480,6 +525,41 @@ impl LiveHost {
         self.update(dom, true);
         self.view.borrow().look(dom.document, f).flatten()
     }
+}
+
+/// Brings styles, and with `layout` that too, up to date with the document as
+/// scripts see it.
+pub(super) fn bring_up(services: &mut Services, v: &mut View, dom: &DomView, layout: bool) {
+    let version = Some(dom.version);
+    let styled = v.styles.is_some() && v.style_version == version;
+    let laid = v.layout.is_some() && v.layout_version == version;
+    if styled && (laid || !layout) {
+        return;
+    }
+    let late = services.layout_time >= LAYOUT_BUDGET && v.styles.is_some() && v.layout.is_some();
+    if late || too_deep(dom.document) {
+        return;
+    }
+    let t = Instant::now();
+    if !styled {
+        services.refresh_sheets(&v.cx, dom.document);
+        v.look.gather(dom, &mut services.scoped);
+        services.follow_scopes(&v.cx, dom.document, Some(dom), v.look.told());
+    }
+    let defined = |n: NodeId| dom.is_defined(n);
+    let sheets = services.sheets(&defined);
+    if !styled {
+        v.follow(dom.document, sheets);
+        v.style_version = version;
+    }
+    // `@container` rules are part of the styles.
+    if layout || v.styles.as_ref().is_some_and(|s| s.has_containers()) {
+        v.catch_up(dom.document, sheets);
+        v.layout_version = version;
+        services.layouts += 1;
+    }
+    v.computed = true;
+    services.layout_time += t.elapsed();
 }
 
 impl Scrolls for View {
@@ -506,6 +586,7 @@ impl Scrolls for View {
 
     fn scroll_page(&mut self, to: (f32, f32)) {
         if self.scroll != to {
+            self.note_scroll(None, Point::new(self.scroll.0, self.scroll.1));
             self.scroll = to;
             self.page_moved = true;
             if !self.scrolled.contains(&None) {
@@ -645,9 +726,6 @@ impl JsHost for LiveHost {
             return self.shell.told(dom, name, values);
         }
         let v = &mut *self.view.borrow_mut();
-        if name == "may" {
-            return JsValue::Bool(std::mem::take(&mut v.may_lead));
-        }
         let (mut args, mut nodes) = (Vec::new(), Vec::new());
         for value in values {
             match value {
@@ -684,17 +762,89 @@ impl JsHost for LiveHost {
         self.shell.uncaught(error);
     }
 
+    fn css_value(&mut self, property: &str, value: &str) -> CssValue {
+        css_value(property, value)
+    }
+
+    fn animates(&mut self) -> bool {
+        self.view.borrow_mut().moves.is_asked()
+    }
+
+    fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
+        // Nothing has to move for it, which would take long for many. No
+        // transition may begin either, so a new style is only made if there is
+        // none of this element, but maybe of who had its id before.
+        {
+            let (services, v) = (&mut *self.services.borrow_mut(), &mut *self.view.borrow_mut());
+            v.go_to(dom);
+            v.look.gather(dom, &mut services.scoped);
+            if !(v.look.knows(request.node) && v.styles.as_ref().is_some_and(|s| s.get(request.node).is_some())) {
+                bring_up(services, v, dom, false);
+            }
+        }
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.animate(styles, cx, request)).flatten()
+    }
+
+    fn set_animation_clock(&mut self, dom: &DomView, id: AnimationNumber, clock: AnimationClock) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.set_clock(styles, cx, id, clock));
+    }
+
+    fn set_animation_timing(&mut self, dom: &DomView, id: AnimationNumber, timing: AnimationTiming) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.set_timing(styles, cx, id, &timing));
+    }
+
+    fn set_animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber, keyframes: Vec<AnimationKeyframe>, composite: AnimationComposite) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.set_keyframes(styles, cx, id, keyframes, composite));
+    }
+
+    fn animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber) -> Vec<AnimationKeyframe> {
+        self.update(dom, false);
+        self.view.borrow_mut().ask_web(dom, |web, styles, _| web.keyframes(styles, id)).unwrap_or_default()
+    }
+
+    fn animation(&mut self, dom: &DomView, id: AnimationNumber) -> Option<AnimationInfo> {
+        self.view.borrow_mut().ask_web(dom, |web, styles, cx| web.info(styles, cx, id)).flatten()
+    }
+
+    fn animations(&mut self, dom: &DomView, node: Option<NodeId>, below: bool) -> Vec<AnimationNumber> {
+        self.update(dom, false);
+        let list = self.view.borrow_mut().ask_web(dom, |web, styles, cx| web.list(styles, dom.document, cx, node, below));
+        list.unwrap_or_default()
+    }
+
+    fn animation_styles(&mut self, dom: &DomView, id: AnimationNumber) -> Option<Vec<(String, String)>> {
+        self.update(dom, false);
+        self.view.borrow_mut().ask_web(dom, |web, styles, _| web.commit(styles, id)).flatten()
+    }
+
+    fn persist_animation(&mut self, dom: &DomView, id: AnimationNumber) {
+        self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.persist(styles, cx, id));
+    }
+
+    fn drop_animation(&mut self, id: AnimationNumber) {
+        self.view.borrow_mut().with_web(None, |web, styles, cx| web.drop(styles, cx, id));
+    }
+
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
         self.reveal(dom, node);
         self.ask(dom, |p| p.bounds(node))
     }
 
-    fn focus_changed(&mut self, _: &DomView, element: Option<NodeId>) {
-        self.view.borrow_mut().messages.push(Message {
+    fn focus_changed(&mut self, dom: &DomView, element: Option<NodeId>) {
+        let v = &mut *self.view.borrow_mut();
+        v.focus(dom.document, element);
+        v.messages.push(Message {
             kind: "focus".into(),
             args: Vec::new(),
             nodes: element.into_iter().collect(),
+            state: Vec::new(),
         });
+    }
+
+    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let v = &mut *self.view.borrow_mut();
+        let changes = v.states.set_top_layer(&raised(top));
+        v.tell_states(changes);
     }
 
     fn observes_layout(&mut self) -> bool {
@@ -718,18 +868,15 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.scroll_box(node))
     }
 
-    // `scroll-behavior` is not among the styles, so `Auto` means at once.
     fn scroll_to(&mut self, dom: &DomView, node: Option<NodeId>, to: [f64; 2], how: ScrollBehavior) {
         self.update(dom, true);
-        let smooth = how == ScrollBehavior::Smooth;
-        self.view.borrow_mut().scroll_how(smooth, |v| v.scroll(dom.document, node, to));
+        self.view.borrow_mut().scroll_how(dom.document, how, |v| v.scroll(dom.document, node, to));
     }
 
     fn scroll_into_view(&mut self, dom: &DomView, node: NodeId, how: ScrollIntoView) {
         self.update(dom, true);
         self.reveal(dom, node);
-        let smooth = how.behavior == ScrollBehavior::Smooth;
-        self.view.borrow_mut().scroll_how(smooth, |v| v.show(dom.document, node, how));
+        self.view.borrow_mut().scroll_how(dom.document, how.behavior, |v| v.show(dom.document, node, how));
     }
 
     fn idle_time(&mut self) -> f64 {
@@ -740,9 +887,8 @@ impl JsHost for LiveHost {
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
-        let sized = matches!(property, "width" | "height");
         let tracks = tracks(property);
-        self.update(dom, sized || tracks.is_some());
+        self.update(dom, tracks.is_some());
         if let Some(rows) = tracks {
             let view = self.view.borrow();
             let value = view.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut view.index.borrow_mut()));
@@ -750,13 +896,12 @@ impl JsHost for LiveHost {
                 return value;
             }
         }
-        let border_box = if sized {
-            self.view.borrow().look(dom.document, |p| p.size(node)).flatten()
-        } else {
-            None
-        };
+        let style = self.view.borrow().styles.as_ref()?.get(node)?.clone();
+        let border_box = is_sized(&style, property).then(|| self.ask(dom, |p| p.size(node))).flatten();
         let v = self.view.borrow();
-        computed_value(v.styles.as_ref()?.get(node)?, property, border_box)
+        // Sizes of containers may have changed it.
+        let style = v.styles.as_ref()?.get(node)?;
+        computed_value(style, property, border_box, v.cx.now.is_some())
     }
 
     fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {
@@ -782,11 +927,6 @@ impl JsHost for LiveHost {
             (frames.seat.me, frames.desk.clone())
         };
         let desk = &mut *desk.borrow_mut();
-        if request.url == "leanium-ask:" {
-            // See `may` in `bridge.js`, which now asks for the answer.
-            self.view.borrow_mut().may_lead = desk.may_lead(Whom::Window(me), request);
-            return true;
-        }
         let is_own = desk.is_own(request, &self.services);
         if !is_own || me != TOP {
             // The document around a frame has the last word about where that is
@@ -803,6 +943,26 @@ impl JsHost for LiveHost {
         }
         self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()], Vec::new());
         true
+    }
+
+    fn history_go(&mut self, delta: i32) -> bool {
+        self.view.borrow_mut().note("travel", vec![delta.to_string()], Vec::new());
+        true
+    }
+
+    fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
+        let v = &mut *self.view.borrow_mut();
+        // Some pages write down where the user is many times a second.
+        if let Some(last) = v.messages.last_mut().filter(|m| replace && matches!(&*m.kind, "push" | "replace")) {
+            last.args[0] = url.to_owned();
+            last.state = state.to_owned();
+            return;
+        }
+        let held = v.messages.len();
+        v.note(if replace { "replace" } else { "push" }, vec![url.to_owned()], Vec::new());
+        if let Some(new) = v.messages.get_mut(held) {
+            new.state = state.to_owned();
+        }
     }
 
     fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {

@@ -9,25 +9,29 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
+use lean_js::{
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
+};
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
-use lean_style::{Adopted, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
+use lean_style::{Adopted, ElementState, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
-use crate::computed::{computed_value, tracks};
+use crate::computed::{computed_value, is_sized, tracks};
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
+use crate::web_moves::{css_value, Captured, Scripted};
 use crate::web_storage::{WebStorage, Whose};
 use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
 use crate::session::files::Chosen;
@@ -37,6 +41,7 @@ use crate::frames::{windows, Frames, Place};
 use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::page::ResourceError;
+use crate::past::Past;
 use crate::pool::{fetch_one, Wake};
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
@@ -218,6 +223,8 @@ pub(crate) struct Services {
     pub scrolled: Vec<Option<NodeId>>,
     /// When the user has last clicked or typed in the document.
     pub touched: Option<Instant>,
+    /// The user has done something in it at some time.
+    pub acted: bool,
     /// What scripts draw on, with all pictures of the page.
     pub canvases: SharedCanvases,
     /// The limit for its pictures.
@@ -235,6 +242,8 @@ pub(crate) struct Services {
     /// has come, and whether it does so for fonts in any case.
     pub is_loaded: bool,
     pub asks_for_fonts: bool,
+    /// Script has been told that fonts are on their way.
+    pub fonts_told: bool,
     /// The version of the document that was last looked through for them.
     looked_through: Option<u64>,
     /// The fonts that they draw with.
@@ -242,6 +251,8 @@ pub(crate) struct Services {
     /// The documents in this one.
     pub frames: Frames,
     pub web: WebStorage,
+    /// Without a session around it.
+    pub past: Past,
     /// The encoding of the document.
     pub encoding: &'static encoding_rs::Encoding,
     /// `document.referrer`, if it is not for the engine to say.
@@ -256,6 +267,8 @@ pub(crate) struct Services {
     pub states: ElementStates,
     states_changed: Vec<StyleChange>,
     focused: Option<NodeId>,
+    /// Animations of a page that is only captured.
+    pub moves: Captured,
 }
 
 /// Whose storage a document sees. Those with an origin of their own have none.
@@ -387,17 +400,20 @@ impl Services {
             without: RefCell::default(),
             is_loaded: false,
             asks_for_fonts: false,
+            fonts_told: false,
             looked_through: None,
             canvas_fonts: CanvasFonts::default(),
             frames: Frames::default(),
             web: WebStorage::default(),
             encoding: encoding_rs::UTF_8,
+            past: Past::default(),
             referrer: None,
             last_words: None,
             opened: false,
             states: ElementStates::new(),
             states_changed: Vec::new(),
             focused: None,
+            moves: Captured::default(),
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -434,6 +450,7 @@ impl Services {
             scrolls: HashMap::new(),
             scrolled: Vec::new(),
             touched: None,
+            acted: false,
         }
     }
 
@@ -586,6 +603,13 @@ impl Services {
         self.complete && self.scopes_complete && (self.scoped_arrivals == self.arrivals || !doc.has_shadow_roots()) && self.sign(doc) == self.signature
     }
 
+    fn tell_states(&mut self, changes: Vec<StyleChange>) {
+        if !changes.is_empty() {
+            self.states_changed.extend(changes);
+            (self.boxes.style_version, self.boxes.layout_version) = (u64::MAX, u64::MAX);
+        }
+    }
+
     /// What is taken out of the document loses the focus, which nobody is told.
     pub fn follow_focus(&mut self, doc: &Document) {
         if self.focused.take_if(|n| !doc.is_connected(*n)).is_some() {
@@ -597,8 +621,15 @@ impl Services {
     /// It must not be too deep.
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
         let (t, doc) = (Instant::now(), view.document);
-        let (is_styled, is_laid) = self.boxes.are_of(view.version);
-        if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare {
+        let (is_styled, mut is_laid) = self.boxes.are_of(view.version);
+        let now;
+        let cx = if self.moves.is_on {
+            now = self.moves.at(cx);
+            &now
+        } else {
+            cx
+        };
+        if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare && !self.moves.is_on {
             // Nobody asks what is different, and this is faster then.
             self.boxes = Boxes::default();
         }
@@ -624,6 +655,15 @@ impl Services {
             boxes.look.restyle(&mut boxes.styles, doc, &sheets.dress(cx, Some(&self.states)), &self.sheets, states);
             boxes.style_version = view.version;
         }
+        if self.moves.is_behind(boxes.styles.as_ref()) {
+            if let Some(styles) = &mut boxes.styles {
+                let changes = self.moves.tick(styles, doc, &sheets.dress(cx, Some(&self.states)), &self.sheets);
+                if changes.as_ref().is_none_or(|c| !c.is_empty()) {
+                    boxes.look.add(doc, changes);
+                    (is_laid, boxes.layout_version) = (false, u64::MAX);
+                }
+            }
+        }
         let styled = Instant::now();
         self.cost.restyle += styled - t;
         let Some(styles) = &mut boxes.styles else { return };
@@ -647,15 +687,24 @@ impl Services {
                 let why = if layout.is_none() { "first layout" } else { "too many changes to tell" };
                 debug_assert!(layout.is_none() || changes.is_none());
                 let size = Size { width: cx.viewport.0, height: cx.viewport.1 };
-                let mut new = lean_layout::layout_document(doc, styles, fonts, &shown, size);
-                self.scrolls.retain(|node, at| {
-                    *at = new.scroll_to(*node, *at);
-                    *at != Point::new(0.0, 0.0)
-                });
-                *layout = Some(new);
+                *layout = Some(lean_layout::layout_document(doc, styles, fonts, &shown, size));
                 Some(why)
             }
         };
+        if let Some(layout) = &mut boxes.layout {
+            // Elements stay scrolled as far as they reach.
+            let scrolled = &mut self.scrolled;
+            self.scrolls.retain(|&node, at| {
+                if layout.node_rect(node).is_none() {
+                    return true;
+                }
+                let old = std::mem::replace(at, layout.scroll_to(node, *at));
+                if *at != old && !scrolled.contains(&Some(node)) {
+                    scrolled.push(Some(node));
+                }
+                *at != Point::default()
+            });
+        }
         if let Some(why) = rebuilt {
             *self.rebuilt.entry(why).or_default() += 1;
         }
@@ -677,6 +726,11 @@ impl Services {
         boxes.index.get_mut().clear();
         boxes.layout_version = view.version;
         self.layouts += 1;
+    }
+
+    /// Whether a style sheet of the document names fonts.
+    pub fn names_fonts(&self, doc: &Document) -> bool {
+        names_fonts(doc, &self.css)
     }
 
     /// Whether script that asks for a layout waits for what it shows.
@@ -785,6 +839,12 @@ impl Services {
     }
 }
 
+/// The top layer as `lean_style` wants to have it.
+pub(crate) fn raised(top: &[(NodeId, TopLayerKind)]) -> Vec<(NodeId, ElementState)> {
+    let state = |kind| if kind == TopLayerKind::Modal { ElementState::MODAL } else { ElementState::POPOVER_OPEN };
+    top.iter().map(|&(node, kind)| (node, state(kind))).collect()
+}
+
 pub(crate) struct ShellHost {
     pub services: Rc<RefCell<Services>>,
     /// Those of `services`.
@@ -828,7 +888,9 @@ impl ShellHost {
     /// document, if there is time.
     fn update(&mut self, view: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
+        services.moves.go_to(view);
         let (styled, laid) = services.boxes.are_of(view.version);
+        let styled = styled && !services.moves.is_behind(services.boxes.styles.as_ref());
         let waits = layout && services.waits_for_shown() && services.looked_through != Some(view.version);
         if styled && (laid && !waits || !layout) {
             return;
@@ -855,6 +917,17 @@ impl ShellHost {
         }
     }
 
+    /// Script asks something about animations, or does something to them.
+    fn with_web<R>(&mut self, view: Option<&DomView>, f: impl FnOnce(&mut Scripted, &mut StyleMap, &StyleContext) -> R) -> Option<R> {
+        let services = &mut *self.services.borrow_mut();
+        if let Some(view) = view {
+            services.moves.go_to(view);
+        }
+        let cx = services.moves.at(&self.cx);
+        services.moves.stir();
+        Some(f(&mut services.moves.web, services.boxes.styles.as_mut()?, &cx))
+    }
+
     /// Asks the layout of the document as it is now.
     fn ask<R>(&mut self, view: &DomView, f: impl FnOnce(&Places) -> Option<R>) -> Option<R> {
         self.update_layout(view);
@@ -878,7 +951,9 @@ impl Scrolls for Services {
 
     fn scroll_element(&mut self, node: NodeId, to: Point) {
         let Some(layout) = &mut self.boxes.layout else { return };
+        let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
+        let now = layout.scroll_to(node, layout.snap(Some(node), old, now));
         if self.scrolls.insert(node, now).unwrap_or_default() != now && !self.scrolled.contains(&Some(node)) {
             self.scrolled.push(Some(node));
         }
@@ -888,6 +963,10 @@ impl Scrolls for Services {
     }
 
     fn scroll_page(&mut self, to: (f32, f32)) {
+        let to = self.boxes.layout.as_ref().map_or(to, |l| {
+            let at = l.snap(None, Point::new(self.scroll.0, self.scroll.1), Point::new(to.0, to.1));
+            (at.x, at.y)
+        });
         if std::mem::replace(&mut self.scroll, to) != to && !self.scrolled.contains(&None) {
             self.scrolled.push(None);
         }
@@ -979,6 +1058,16 @@ fn is_prefetch(request: &FetchRequest) -> bool {
 }
 
 impl JsHost for ShellHost {
+    fn history_go(&mut self, delta: i32) -> bool {
+        self.services.borrow_mut().past.go(delta);
+        true
+    }
+
+    fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
+        let services = &mut *self.services.borrow_mut();
+        services.past.push(services.page.security.url().as_str(), url, replace, state);
+    }
+
     fn styles_shadow_trees(&mut self) -> bool {
         true
     }
@@ -1201,10 +1290,13 @@ impl JsHost for ShellHost {
         // Nobody has used a pointer, so the focus is to be seen.
         services.focused = element;
         let changes = services.states.set_focused(view.document, element, true);
-        if !changes.is_empty() {
-            services.states_changed.extend(changes);
-            (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
-        }
+        services.tell_states(changes);
+    }
+
+    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let services = &mut *self.services.borrow_mut();
+        let changes = services.states.set_top_layer(&raised(top));
+        services.tell_states(changes);
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {
@@ -1269,6 +1361,71 @@ impl JsHost for ShellHost {
         self.services.borrow_mut().show(view.document, node, how);
     }
 
+    fn css_value(&mut self, property: &str, value: &str) -> CssValue {
+        css_value(property, value)
+    }
+
+    fn animates(&mut self) -> bool {
+        let moves = &mut self.services.borrow_mut().moves;
+        moves.web.is_on = moves.is_on;
+        moves.is_on
+    }
+
+    fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
+        {
+            // See the one of live pages.
+            let services = &mut *self.services.borrow_mut();
+            services.moves.go_to(dom);
+            services.boxes.look.gather(dom, &mut services.scoped);
+            let boxes = &services.boxes;
+            let known = boxes.look.knows(request.node) && boxes.styles.as_ref().is_some_and(|s| s.get(request.node).is_some());
+            if !known && !boxes.are_of(dom.version).0 && !too_deep(dom.document) {
+                services.bring_up(dom, &self.cx, Need::Styles);
+            }
+        }
+        self.with_web(Some(dom), |web, styles, cx| web.animate(styles, cx, request)).flatten()
+    }
+
+    fn set_animation_clock(&mut self, dom: &DomView, id: AnimationNumber, clock: AnimationClock) {
+        self.with_web(Some(dom), |web, styles, cx| web.set_clock(styles, cx, id, clock));
+    }
+
+    fn set_animation_timing(&mut self, dom: &DomView, id: AnimationNumber, timing: AnimationTiming) {
+        self.with_web(Some(dom), |web, styles, cx| web.set_timing(styles, cx, id, &timing));
+    }
+
+    fn set_animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber, keyframes: Vec<AnimationKeyframe>, composite: AnimationComposite) {
+        self.with_web(Some(dom), |web, styles, cx| web.set_keyframes(styles, cx, id, keyframes, composite));
+    }
+
+    fn animation_keyframes(&mut self, dom: &DomView, id: AnimationNumber) -> Vec<AnimationKeyframe> {
+        self.update(dom, false);
+        self.with_web(Some(dom), |web, styles, _| web.keyframes(styles, id)).unwrap_or_default()
+    }
+
+    fn animation(&mut self, dom: &DomView, id: AnimationNumber) -> Option<AnimationInfo> {
+        self.with_web(Some(dom), |web, styles, cx| web.info(styles, cx, id)).flatten()
+    }
+
+    fn animations(&mut self, dom: &DomView, node: Option<NodeId>, below: bool) -> Vec<AnimationNumber> {
+        self.update(dom, false);
+        let list = self.with_web(Some(dom), |web, styles, cx| web.list(styles, dom.document, cx, node, below));
+        list.unwrap_or_default()
+    }
+
+    fn animation_styles(&mut self, dom: &DomView, id: AnimationNumber) -> Option<Vec<(String, String)>> {
+        self.update(dom, false);
+        self.with_web(Some(dom), |web, styles, _| web.commit(styles, id)).flatten()
+    }
+
+    fn persist_animation(&mut self, dom: &DomView, id: AnimationNumber) {
+        self.with_web(Some(dom), |web, styles, cx| web.persist(styles, cx, id));
+    }
+
+    fn drop_animation(&mut self, id: AnimationNumber) {
+        self.with_web(None, |web, styles, cx| web.drop(styles, cx, id));
+    }
+
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let tracks = tracks(property);
         self.update(view, tracks.is_some());
@@ -1279,12 +1436,10 @@ impl JsHost for ShellHost {
                 return value;
             }
         }
-        let border_box = if matches!(property, "width" | "height") {
-            self.ask(view, |p| p.size(node))
-        } else {
-            None
-        };
-        computed_value(self.services.borrow().boxes.styles.as_ref()?.get(node)?, property, border_box)
+        let style = self.services.borrow().boxes.styles.as_ref()?.get(node)?.clone();
+        let border_box = is_sized(&style, property).then(|| self.ask(view, |p| p.size(node))).flatten();
+        let moves = self.services.borrow().moves.is_on;
+        computed_value(&style, property, border_box, moves)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

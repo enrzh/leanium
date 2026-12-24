@@ -12,7 +12,7 @@ use crate::fonts;
 use crate::images::{asset_fetcher, image_job, pick_image_source, Asset, AssetFetcher};
 use crate::options::{Budget, LoadOptions};
 use crate::pool::{Job, Wake};
-use crate::security::{preconnect, Destination, PageSecurity, RequestMode, SubresourceRequest};
+use crate::security::{preconnect, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width};
 
 /// Most hosts that are connected to on suspicion.
@@ -151,7 +151,8 @@ impl Warm {
 }
 
 /// Looks through the next piece of a document: connects to the hosts that it
-/// announces, and lists its preloads and first pictures.
+/// announces, and lists its preloads and first pictures. To the hosts of
+/// pictures behind a script it only connects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn look(
     warm: &mut Warm,
@@ -224,6 +225,11 @@ pub(crate) fn look(
                 let url = pick_image_source(doc, node, cx).filter(|_| !lazy);
                 let Some(url) = url.and_then(|h| resolve_url(Some(base), &h)) else { continue };
                 if *scripted {
+                    // Its name alone can say something, so not to a host that
+                    // the policies forbid.
+                    if url.scheme() == "https" && security.would_allow(CspUse::Image, url.as_str()) {
+                        announce(&url);
+                    }
                     if held.len() < MAX_EARLY && url.scheme() == "http" && url.origin() == page.origin() {
                         held.push(url);
                     }

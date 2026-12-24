@@ -3,8 +3,9 @@
 //! Text is split where the font, script or bidi level changes. Each piece is
 //! shaped once and becomes a [`ShapedRun`].
 
+use crate::features::FontFeature;
 use crate::fonts::{clean_size, FontContext, FontId, FontRequest, Inner};
-use crate::opened::MAX_PLANS;
+use crate::opened::{Plan, MAX_PLANS};
 use harfrust::{Direction, Feature, Script, ShapePlan, ShaperFont, Tag};
 use skrifa::raw::TableProvider;
 use std::ops::Range;
@@ -92,7 +93,7 @@ pub enum BaseDirection {
 
 /// Text properties that affect shaping but not font choice.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct ShapeOptions {
+pub struct ShapeOptions<'a> {
     /// Paragraph direction.
     pub direction: BaseDirection,
     /// Extra space after each cluster, in pixels. Turns ligatures off if not zero.
@@ -106,9 +107,12 @@ pub struct ShapeOptions {
     /// How the glyphs stand. Upright ones use the vertical forms and measures
     /// of the font.
     pub orientation: Orientation,
+    /// More features, which win over the ones above. Of each tag there should
+    /// be one, in some order that is always the same.
+    pub features: &'a [FontFeature],
 }
 
-impl Default for ShapeOptions {
+impl Default for ShapeOptions<'_> {
     fn default() -> Self {
         Self {
             direction: BaseDirection::Ltr,
@@ -117,6 +121,7 @@ impl Default for ShapeOptions {
             kerning: true,
             ligatures: true,
             orientation: Orientation::Along,
+            features: &[],
         }
     }
 }
@@ -419,8 +424,13 @@ fn shape_item(
         Narrow::Quarter => Some(b"qwid"),
     };
     features.extend(form.map(|tag| Feature::new(Tag::new(tag), 1, ..)));
-    let fits = |(features, p): &(u8, Arc<ShapePlan>)| {
-        *features == feature_key
+    let own = options.features;
+    // The last one of a tag counts.
+    features.extend(own.iter().map(|f| Feature::new(Tag::new(&f.tag), f.value, ..)));
+    let fits = |known: &Plan| {
+        let p = &known.plan;
+        known.usual == feature_key
+            && *known.own == *own
             && p.direction() == direction
             && p.script() == Some(item.script)
             && p.language() == lang
@@ -435,7 +445,7 @@ fn shape_item(
         .plans
         .iter()
         .find(|p| fits(p))
-        .map(|p| p.1.clone());
+        .map(|p| p.plan.clone());
     let plan = match known {
         Some(plan) => plan,
         None => {
@@ -443,12 +453,16 @@ fn shape_item(
             let plan = shared.unwrap_or_else(|| {
                 let script = Some(item.script);
                 let plan = ShapePlan::new(&font, direction, script, lang, &features);
-                let plan = (feature_key, Arc::new(plan));
+                let plan = Plan {
+                    usual: feature_key,
+                    own: own.into(),
+                    plan: Arc::new(plan),
+                };
                 keep(&mut loaded.face.known().plans, plan.clone());
                 plan
             });
             keep(&mut loaded.plans, plan.clone());
-            plan.1
+            plan.plan
         }
     };
 

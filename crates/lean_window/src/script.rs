@@ -30,12 +30,15 @@
 //! | `resize W H` | changes the size of the window |
 //! | `drag-size W H W2 H2 MS` | changes it from one size to the other, a step per frame |
 //! | `screenshot FILE` | writes the composed frame as PNG |
+//! | `reduce-motion on\|off` | tells pages that the user wants less motion |
 //! | `idle SECONDS` | does nothing and measures CPU time and frames |
 //! | `mark NAME` | notes the memory use for the statistics |
 //! | `reset-stats` | starts the frame statistics over |
 //! | `stats FILE` | writes statistics as JSON (`-` for the standard output) |
 //! | `expect-url TEXT`, `expect-title TEXT`, `expect-address TEXT` | fail unless it contains TEXT |
 //! | `expect-scroll MIN MAX`, `expect-pointer link\|plain`, `expect-tabs N` | fail unless true |
+//! | `tabs FILE` | adds a line to FILE: the state of each tab and its address, the one in front marked by `*` |
+//! | `crash TEXT` | ends the process by a crash in the first page whose address contains TEXT |
 //! | `quit` | ends the script |
 
 use std::path::Path;
@@ -91,6 +94,7 @@ pub enum Command {
     DragSize([f32; 5]),
     Screenshot(String),
     Idle(f32),
+    ReduceMotion(bool),
     Mark(String),
     ResetStats,
     Stats(String),
@@ -100,6 +104,8 @@ pub enum Command {
     ExpectScroll(f32, f32),
     ExpectPointer(bool),
     ExpectTabs(usize),
+    Tabs(String),
+    Crash(String),
     Quit,
 }
 
@@ -172,6 +178,11 @@ fn parse_line(line: &str) -> Option<Command> {
         }
         "screenshot" => Command::Screenshot(text()?),
         "idle" => Command::Idle(number(rest).filter(|s| *s > 0.0)?),
+        "reduce-motion" => Command::ReduceMotion(match rest {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        }),
         "mark" => Command::Mark(text()?),
         "reset-stats" => Command::ResetStats,
         "stats" => Command::Stats(text()?),
@@ -185,6 +196,8 @@ fn parse_line(line: &str) -> Option<Command> {
             _ => return None,
         }),
         "expect-tabs" => Command::ExpectTabs(rest.parse().ok()?),
+        "tabs" => Command::Tabs(text()?),
+        "crash" => Command::Crash(text()?),
         "quit" => Command::Quit,
         _ => return None,
     })
@@ -336,6 +349,14 @@ impl Runner {
                 let is = tabs.get(n - 1).map_or("missing", |t| t.state.name());
                 expect(is == state, format!("tab {n} is {is}"))?;
             }
+            Command::Tabs(file) => {
+                use std::io::Write;
+                let mut line = b.tabs_line();
+                line.push('\n');
+                let open = std::fs::File::options().create(true).append(true).open(file);
+                open.and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| format!("cannot write {file}: {e}"))?;
+            }
+            Command::Crash(text) => expect(b.crash(text), "there is no such page".into())?,
             Command::Drag([x, y, ..]) => {
                 b.pointer_moved(*x, *y);
                 b.pointer_pressed(Mods::default(), now);
@@ -373,6 +394,7 @@ impl Runner {
                     frames: b.stats.frames,
                 });
             }
+            Command::ReduceMotion(on) => b.set_reduced_motion(*on),
             Command::Mark(name) => {
                 lean_sys::release_free_memory();
                 let m = lean_sys::memory();

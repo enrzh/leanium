@@ -3,16 +3,197 @@
 
   // Runs when native code first needs an interface, with the document locked:
   // define properties here and nothing else.
-  const { string, bool, number, url: links, nullable } = reflect;
-  const inputs = 'autocomplete name placeholder pattern min max step accept alt autocapitalize '
-    + 'enterKeyHint inputMode formTarget formMethod formEnctype';
+  const { string, emptied, bool, signed, number, positive, length: lengthOf, url: links, keyword, realOf } = reflect;
+  const policies = 'no-referrer no-referrer-when-downgrade same-origin origin strict-origin '
+    + 'origin-when-cross-origin strict-origin-when-cross-origin unsafe-url';
+  const shares = 'anonymous use-credentials';
+  const encodings = 'application/x-www-form-urlencoded multipart/form-data text/plain';
+  const FORM = 'application/x-www-form-urlencoded';
+  // Numbers that need not be whole. What is not above `floor` is ignored.
+  const real = (proto, list, fallback = 0, floor = -Infinity) => {
+    for (const name of list.split(' ')) {
+      accessor(proto, name,
+        function get() {
+          const n = realOf(this.getAttribute(name));
+          return n > floor ? n : fallback;
+        },
+        function set(v) {
+          v = +v;
+          if (v - v !== 0) throw new TypeError('the number is not finite');
+          if (v > floor) this.setAttribute(name, v);
+        });
+    }
+  };
+  // The attribute, or the URL of the document if it is empty or not there.
+  const actionOf = (proto, name) => accessor(proto, name,
+    function get() {
+      const v = this.getAttribute(name.toLowerCase());
+      return v ? native.resolve(v) ?? v : document.URL;
+    },
+    function set(v) { this.setAttribute(name.toLowerCase(), v); });
+  // ----- validation -----
+
+  // Made for the first page that asks for it.
+  const validation = () => validation.made ??= (() => {
+    // What `setCustomValidity()` was told.
+    const complaints = new WeakMap();
+    // Times of the controls as numbers: ms since 1970, or months for months.
+    const DAY = 86400000;
+    const timeOfDay = (text) => {
+      const m = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,3}))?)?$/.exec(text);
+      return m === null ? NaN : ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? '0').padEnd(3, '0');
+    };
+    const dayOf = (text) => {
+      const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(text);
+      if (m === null || +m[1] < 1) return NaN;
+      const date = new Date(0);
+      date.setUTCFullYear(+m[1], m[2] - 1, +m[3]);
+      return date.getUTCMonth() === m[2] - 1 && date.getUTCDate() === +m[3] ? date.getTime() : NaN;
+    };
+    const numbersOf = {
+      __proto__: null,
+      number: (text) => (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? +text : NaN),
+      date: dayOf,
+      time: timeOfDay,
+      month: (text) => {
+        const m = /^(\d{4,})-(0[1-9]|1[0-2])$/.exec(text);
+        return m === null || +m[1] < 1 ? NaN : (m[1] - 1970) * 12 + (m[2] - 1);
+      },
+      week: (text) => {
+        const m = /^(\d{4,})-W(\d\d)$/.exec(text);
+        if (m === null || +m[1] < 1 || +m[2] < 1) return NaN;
+        // The fourth of January is in the first week.
+        const mondayOf = (year) => {
+          const day = dayOf(`${`${year}`.padStart(4, '0')}-01-04`);
+          return day - (new Date(day).getUTCDay() + 6) % 7 * DAY;
+        };
+        const at = mondayOf(+m[1]) + (m[2] - 1) * 7 * DAY;
+        return at < mondayOf(+m[1] + 1) ? at : NaN;
+      },
+      'datetime-local': (text) => {
+        const [day, time, ...more] = text.split(/[T ]/);
+        return more.length > 0 ? NaN : dayOf(day) + timeOfDay(time ?? '');
+      },
+    };
+    numbersOf.range = numbersOf.number;
+    // The step, what it is multiplied with, and where steps begin.
+    const stepsOf = { __proto__: null, number: [1, 1, 0], range: [1, 1, 0], date: [1, DAY, 0], time: [60, 1000, 0], month: [1, 1, 0], week: [1, 7 * DAY, -259200000], 'datetime-local': [60, 1000, 0] };
+    const EMAIL = /^[\w.!#$%&'*+/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i;
+    const noEmptiness = /^(?:hidden|range|color|submit|image|reset|button)$/;
+    const isDisabled = (e) => matches.call(e, ':disabled');
+    // Whether a control takes part.
+    const isCandidate = (e) => {
+      const { localName } = e;
+      if (!/^(?:input|select|textarea|button)$/.test(localName) || isDisabled(e) || e.closest('datalist') !== null) return false;
+      if (localName === 'button') return e.type === 'submit';
+      if (localName === 'select') return true;
+      return !(localName === 'input' && /^(?:hidden|reset|button)$/.test(e.type)) && !(e.hasAttribute('readonly') && (localName === 'textarea' || !/^(?:checkbox|radio|file|submit|image|range|color)$/.test(e.type)));
+    };
+    const missing = (e, type, value) => {
+      if (type === 'radio') {
+        const name = e.getAttribute('name');
+        if (!name) return e.hasAttribute('required') && !e.checked;
+        const { form } = e;
+        const group = [...(form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]')].filter((x) => x.getAttribute('name') === name && x.form === form);
+        if (!group.includes(e)) group.push(e);
+        return group.some((x) => x.hasAttribute('required')) && !group.some((x) => x.checked);
+      }
+      if (!e.hasAttribute('required')) return false;
+      if (type === 'checkbox') return !e.checked;
+      if (type === 'file') return e.files.length === 0;
+      if (type === 'select') {
+        const all = e.options;
+        const [first] = all;
+        const placeholder = !e.multiple && e.size <= 1 && first !== undefined && first.value === '' && first.parentNode === e ? first : null;
+        return ![...e.selectedOptions].some((o) => o !== placeholder && !o.disabled);
+      }
+      return !noEmptiness.test(type) && !e.hasAttribute('readonly') && value === '';
+    };
+    const problemsOf = (e) => {
+      const { localName } = e;
+      const type = localName === 'input' ? e.type : localName;
+      const out = { customError: complaints.has(e) };
+      if (localName === 'button' || localName === 'fieldset' || localName === 'output' || localName === 'object') return out;
+      const value = type === 'select' ? '' : e.value;
+      out.valueMissing = !isDisabled(e) && missing(e, type, value);
+      if (localName !== 'input' || value === '') return out;
+      const text = /^(?:text|search|tel|url|email|password)$/.test(type);
+      const values = type === 'email' && e.hasAttribute('multiple') ? value.split(',').map((v) => v.trim()) : [value];
+      if (type === 'email') out.typeMismatch = !values.every((v) => EMAIL.test(v));
+      else if (type === 'url') out.typeMismatch = native.url(value) === null;
+      const pattern = text ? e.getAttribute('pattern') : null;
+      if (pattern !== null) {
+        try {
+          new RegExp(pattern, 'v');
+          const whole = new RegExp(`^(?:${pattern})$`, 'v');
+          out.patternMismatch = !values.every((v) => whole.test(v));
+        } catch {}
+      }
+      const read = numbersOf[type];
+      if (read === undefined) return out;
+      const n = read(value);
+      if (Number.isNaN(n)) return out;
+      const limit = (name) => read((e.getAttribute(name) ?? '').trim());
+      const [min, max] = [limit('min'), limit('max')];
+      const least = type === 'range' && Number.isNaN(min) ? 0 : min;
+      const most = type === 'range' && Number.isNaN(max) ? Math.max(100, least) : max;
+      if (type === 'time' && most < least) out.rangeUnderflow = out.rangeOverflow = n > most && n < least;
+      else {
+        out.rangeUnderflow = n < least;
+        out.rangeOverflow = n > most;
+      }
+      const step = (e.getAttribute('step') ?? '').trim();
+      if (/^any$/i.test(step)) return out;
+      const [usual, scale, start] = stepsOf[type];
+      const own = numbersOf.number(step);
+      const size = (own > 0 ? own : usual) * scale;
+      const initialValue = read(e.getAttribute('value') ?? '');
+      const base = Number.isNaN(min) ? (type === 'number' && !Number.isNaN(initialValue) && initialValue !== n ? initialValue : start) : min;
+      const steps = (n - base) / size;
+      out.stepMismatch = Math.abs(steps - Math.round(steps)) > 1e-7 * Math.max(1, Math.abs(steps) * 1e-3);
+      return out;
+    };
+    const isRight = (e) => validityOf(e, () => problemsOf(e)).valid;
+    // Tells the control; `show` for what the user is to see.
+    const examine = (e, show = false) => {
+      if (!isCandidate(e) || isRight(e)) return true;
+      if (dispatch(e, new Event('invalid', { cancelable: true }), true) && show && native.focused(0) === null) e.focus();
+      return false;
+    };
+    // Texts for each problem, the first of which counts.
+    const messages = {
+      __proto__: null,
+      valueMissing: 'Please fill out this field.', typeMismatch: 'Please enter a valid address.', patternMismatch: 'Please match the requested format.',
+      rangeUnderflow: 'The value is too low.', rangeOverflow: 'The value is too high.', stepMismatch: 'Please enter a valid value.',
+    };
+    return { complaints, isCandidate, isRight, examine, problemsOf, messages };
+  })();
+  internals.isValid = (e) => {
+    if (internalsOf.has(e)) {
+      const it = internalsOf.get(e);
+      return internals.formState(it) && it.willValidate ? it.validity.valid : null;
+    }
+    return validation().isCandidate(e) ? validation().isRight(e) : null;
+  };
   const validity = {
-    get willValidate() { return !this.disabled; },
-    get validity() { return { valid: !(this.required && !this.value), valueMissing: !!(this.required && !this.value), customError: false }; },
-    get validationMessage() { return ''; },
-    checkValidity() { return this.validity.valid; },
-    reportValidity() { return this.validity.valid; },
-    setCustomValidity() {},
+    get willValidate() { return validation().isCandidate(this); },
+    get validity() { return validityOf(this, () => validation().problemsOf(this)); },
+    get validationMessage() {
+      const { isCandidate, problemsOf, complaints, messages } = validation();
+      if (!isCandidate(this)) return '';
+      const now = problemsOf(this);
+      if (now.customError) return complaints.get(this);
+      for (const name in messages) if (now[name]) return messages[name];
+      return '';
+    },
+    checkValidity() { return validation().examine(this); },
+    reportValidity() { return validation().examine(this, true); },
+    setCustomValidity(message) {
+      need(arguments, 1);
+      message = `${message}`.replace(/\r\n?/g, '\n');
+      if (message === '') validation().complaints.delete(this);
+      else validation().complaints.set(this, message);
+    },
   };
   const formOf = {
     get form() {
@@ -25,6 +206,28 @@
       return native.nodeList(this, around && !byId.includes(around) ? [...byId, around] : byId);
     },
   };
+  // The controls of a form in the order of the tree, also those that are
+  // elsewhere and name it.
+  const controlsOf = (form) => {
+    const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...formNames];
+    const id = form.id;
+    const all = [];
+    for (const e of form.querySelectorAll(kinds.join())) {
+      if (!e.hasAttribute('form') || e.getAttribute('form') === id) all.push(e);
+    }
+    if (id === '' || !form.isConnected) return all;
+    const others = [...form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`)]
+      .filter((e) => !form.contains(e) && e.matches(kinds.join()));
+    if (others.length === 0) return all;
+    return [...all, ...others].sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+  };
+  // One, a list of several, or undefined.
+  const controlNamed = (all, name) => {
+    const found = all.filter((e) => e.id === name || e.getAttribute('name') === name);
+    return found.length < 2 ? found[0] : asList('RadioNodeList', found);
+  };
+  internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
+    ?? controlNamed([...form.querySelectorAll('img')], name);
   const textControl = {
     select() {},
     setSelectionRange(start, end, direction = 'none') { selections.set(this, [start, end, direction]); },
@@ -41,7 +244,7 @@
   const inputFiles = new WeakMap();
   const filesOf = internals.filesOf = (input) => {
     let now = inputFiles.get(input);
-    const told = native.chosenFiles(input);
+    const told = rare(6).chosenFiles(input);
     const ids = [];
     if (told) for (let i = 0; i < told.length; i += 5) ids[ids.length] = told[i];
     const same = now?.ids && now.ids.length === ids.length && now.ids.every((id, i) => id === ids[i]);
@@ -58,12 +261,13 @@
     const parts = [];
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
+      if (!internals.isFile(file)) throw new TypeError('the list has something that is not a File');
       const id = internals.fileId(file);
       if (id === undefined) parts.push(file.name, file.type, internals.blobBytes(file));
       else parts.push(id);
     }
     inputFiles.set(input, { list });
-    native.filesSet(input, parts);
+    rare(6).filesSet(input, parts);
   };
   // The value a control had in the markup. Rendering reads attributes and text,
   // so that is where script changes go too.
@@ -94,7 +298,7 @@
     deleteRow(index) { this.rows[index < 0 ? this.rows.length - 1 : index]?.remove(); },
   };
   // 1 if it loads, 0 if nobody knows, see `ImageState`.
-  const pictureState = (image) => mediaParts?.pictureState(image) ?? native.player(0, image);
+  const pictureState = (image) => mediaParts?.pictureState(image) ?? rare(8).player(0, image);
   const requestImage = (image) => {
     if (pictureState(image) === 1) return;
     // The host does not say when it has the picture. Script that waits for one
@@ -103,9 +307,11 @@
   };
 
   const members = {
+    __proto__: null,
     HTMLAnchorElement(p) {
       links(p, 'href');
-      string(p, 'target rel download type hreflang name ping referrerPolicy');
+      string(p, 'target rel download type hreflang name ping coords charset rev shape');
+      keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       urlPart(p, URL_PARTS.slice(1));
       define(p, {
@@ -116,20 +322,26 @@
     },
     HTMLAreaElement(p) {
       links(p, 'href');
-      string(p, 'target alt coords shape rel');
+      string(p, 'target alt coords shape rel download ping hreflang type');
+      bool(p, 'noHref');
+      keyword(p, 'referrerPolicy', policies);
+      tokenProperty(p, 'relList', 'rel');
       urlPart(p, URL_PARTS.slice(1));
     },
-    HTMLBaseElement(p) { links(p, 'href'); string(p, 'target'); },
+    HTMLBaseElement(p) { actionOf(p, 'href'); string(p, 'target'); },
     HTMLLinkElement(p) {
       links(p, 'href');
-      string(p, 'rel type media as hreflang integrity referrerPolicy fetchPriority imageSrcset imageSizes');
-      nullable(p, 'crossOrigin');
+      string(p, 'rel type media hreflang integrity imageSrcset imageSizes charset rev target');
+      keyword(p, 'as', 'fetch audio document embed font image manifest object report script sharedworker style track video worker xslt');
+      keyword(p, 'referrerPolicy', policies);
+      keyword(p, 'fetchPriority', 'high low auto', 'auto');
+      keyword(p, 'crossOrigin', shares, null, 'anonymous');
       bool(p, 'disabled');
       tokenProperty(p, 'relList', 'rel', ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate']);
       tokenProperty(p, 'sizes', 'sizes');
       accessor(p, 'sheet', function get() { return /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; });
     },
-    HTMLMetaElement(p) { string(p, 'name content media httpEquiv=http-equiv charset'); },
+    HTMLMetaElement(p) { string(p, 'name content media httpEquiv=http-equiv charset scheme'); },
     HTMLStyleElement(p) {
       string(p, 'media type');
       accessor(p, 'sheet', function get() { return sheetOf(this); });
@@ -138,8 +350,10 @@
     },
     HTMLScriptElement(p) {
       links(p, 'src');
-      string(p, 'type charset integrity referrerPolicy fetchPriority event htmlFor=for');
-      nullable(p, 'crossOrigin');
+      string(p, 'type charset integrity event htmlFor=for');
+      keyword(p, 'referrerPolicy', policies);
+      keyword(p, 'fetchPriority', 'high low auto', 'auto');
+      keyword(p, 'crossOrigin', shares, null, 'anonymous');
       bool(p, 'defer noModule');
       // Scripts made by script are async unless told otherwise.
       const ordered = new WeakSet();
@@ -158,34 +372,41 @@
     },
     HTMLTemplateElement(p) {
       accessor(p, 'content', function get() { return native.templateContent(this); });
-      string(p, 'shadowRootMode');
+      keyword(p, 'shadowRootMode', 'open closed');
       bool(p, 'shadowRootDelegatesFocus shadowRootClonable shadowRootSerializable');
     },
     HTMLSlotElement(p) {
       string(p, 'name');
       define(p, {
-        assignedNodes(options) { return native.assigned(this, !!options?.flatten); },
-        assignedElements(options) { return native.assigned(this, !!options?.flatten).filter((n) => n instanceof Element); },
+        assignedNodes(options) { return rare(5).assigned(this, !!options?.flatten); },
+        assignedElements(options) { return rare(5).assigned(this, !!options?.flatten).filter((n) => n instanceof Element); },
         assign(...nodes) {
           if (!nodes.every((n) => n instanceof Element || n instanceof Text)) throw new TypeError('only elements and text have a slot');
-          native.assignSlot(this, nodes);
+          rare(5).assignSlot(this, nodes);
         },
       });
     },
     HTMLImageElement(p) {
-      string(p, 'alt srcset sizes loading decoding useMap referrerPolicy fetchPriority name align');
-      nullable(p, 'crossOrigin');
+      string(p, 'alt srcset sizes useMap name align');
+      emptied(p, 'border');
+      links(p, 'lowsrc longDesc');
+      number(p, 'hspace vspace');
+      keyword(p, 'loading', 'lazy eager', 'eager');
+      keyword(p, 'decoding', 'async sync auto', 'auto');
+      keyword(p, 'referrerPolicy', policies);
+      keyword(p, 'fetchPriority', 'high low auto', 'auto');
+      keyword(p, 'crossOrigin', shares, null, 'anonymous');
       bool(p, 'isMap');
       const size = (name, axis) => accessor(p, name,
         function get() {
           const r = native.rect(this);
           if (r) return Math.round(r[axis + 2]);
-          return parseInt(this.getAttribute(name), 10) || (native.imageSize(this)?.[axis] ?? 0);
+          return parseInt(this.getAttribute(name), 10) || (rare(8).imageSize(this)?.[axis] ?? 0);
         },
-        function set(v) { this.setAttribute(name, v | 0); });
+        function set(v) { v >>>= 0; this.setAttribute(name, v > 0x7fffffff ? 0 : v); });
       size('width', 0);
       size('height', 1);
-      const natural = (image, axis) => native.imageSize(image)?.[axis]
+      const natural = (image, axis) => rare(8).imageSize(image)?.[axis]
         ?? (pictureState(image) === 0 && parseInt(image.getAttribute(['width', 'height'][axis]), 10) || 0);
       define(p, {
         get src() {
@@ -206,18 +427,29 @@
       });
     },
     HTMLIFrameElement(p) {
-      links(p, 'src');
-      string(p, 'name width height allow loading srcdoc referrerPolicy');
+      links(p, 'src longDesc');
+      string(p, 'name width height allow srcdoc align scrolling frameBorder');
+      emptied(p, 'marginHeight marginWidth');
+      keyword(p, 'loading', 'lazy eager', 'eager');
+      keyword(p, 'referrerPolicy', policies);
       bool(p, 'allowFullscreen');
       tokenProperty(p, 'sandbox', 'sandbox');
       // `contentWindow` is a property of each element, see `frames::window_of`.
       define(p, { get contentDocument() { return native.frameDocument(this); } });
     },
-    HTMLEmbedElement(p) { links(p, 'src'); string(p, 'type width height'); },
-    HTMLObjectElement(p) { links(p, 'data'); string(p, 'type name width height'); },
+    HTMLEmbedElement(p) { links(p, 'src'); string(p, 'type width height align name'); },
+    HTMLObjectElement(p) {
+      links(p, 'data codeBase');
+      string(p, 'type name useMap width height align archive code standby codeType');
+      emptied(p, 'border');
+      bool(p, 'declare');
+      number(p, 'hspace vspace');
+    },
+    HTMLParamElement(p) { string(p, 'name value type valueType'); },
     HTMLMediaElement(p) {
       links(p, 'src');
-      nullable(p, 'crossOrigin');
+      keyword(p, 'crossOrigin', shares, null, 'anonymous');
+      keyword(p, 'loading', 'lazy eager', 'eager');
       bool(p, 'autoplay loop controls defaultMuted=muted');
       // The rest is in `prelude_media.js`.
     },
@@ -225,19 +457,25 @@
       number(p, 'width height');
       links(p, 'poster');
       bool(p, 'playsInline');
+      tokenProperty(p, 'controlsList', 'controlslist', ['nodownload', 'nofullscreen', 'noremoteplayback']);
       define(p, {
         get videoWidth() { return media().stateOf(this).width; },
         get videoHeight() { return media().stateOf(this).height; },
       });
     },
     HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); },
-    HTMLTrackElement(p) { links(p, 'src'); string(p, 'kind label srclang'); },
+    HTMLTrackElement(p) {
+      links(p, 'src');
+      string(p, 'label srclang');
+      bool(p, 'default');
+      keyword(p, 'kind', 'subtitles captions descriptions chapters metadata', 'subtitles', 'metadata');
+    },
     HTMLCanvasElement(p) {
       for (const [name, fallback] of [['width', 300], ['height', 150]]) {
         accessor(p, name,
           function get() {
-            const m = /^[ \t\n\f\r]*\+?(\d+)/.exec(this.getAttribute(name));
-            return m && m[1] <= 0x7fffffff ? Number(m[1]) : fallback;
+            const n = reflect.integerOf(this.getAttribute(name));
+            return n >= 0 && n <= 0x7fffffff ? n : fallback;
           },
           function set(v) {
             v = `${v >>> 0 <= 0x7fffffff ? v >>> 0 : fallback}`;
@@ -257,25 +495,32 @@
       });
     },
     HTMLFormElement(p) {
-      string(p, 'name target acceptCharset=accept-charset autocomplete rel');
+      string(p, 'name target acceptCharset=accept-charset rel');
       bool(p, 'noValidate');
+      actionOf(p, 'action');
+      keyword(p, 'autocomplete', 'on off', 'on');
+      keyword(p, 'enctype encoding=enctype', encodings, FORM);
+      keyword(p, 'method', 'get post dialog', 'get');
+      tokenProperty(p, 'relList', 'rel');
       define(p, {
-        get action() { return native.resolve(this.getAttribute('action') ?? '') ?? ''; },
-        set action(v) { this.setAttribute('action', v); },
-        get method() { return /^(post|dialog)$/i.exec(this.getAttribute('method'))?.[0].toLowerCase() ?? 'get'; },
-        set method(v) { this.setAttribute('method', v); },
-        get enctype() { return this.getAttribute('enctype') ?? 'application/x-www-form-urlencoded'; },
-        set enctype(v) { this.setAttribute('enctype', v); },
         get elements() {
-          const all = [...this.querySelectorAll(['button, fieldset, input:not([type=image i]), object, output, select, textarea',
-            ...formNames].join())];
-          for (const e of all) for (const name of [e.name, e.id]) if (name && !(name in all)) all[name] = e;
-          all.namedItem = (name) => all.find((e) => e.id === name || e.name === name) ?? null;
+          const all = controlsOf(this);
+          for (const e of all) {
+            for (const name of [e.getAttribute('name'), e.id]) {
+              if (name && !(name in all)) defineProperty(all, name, { value: controlNamed(all, name), configurable: true });
+            }
+          }
+          defineProperty(all, 'namedItem', { value: (name) => controlNamed(all, `${name}`) ?? null, configurable: true });
           return asList('HTMLFormControlsCollection', all);
         },
         get length() { return this.elements.length; },
         submit() { if (!native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
+          if (submitter !== null && submitter !== undefined) {
+            if (!/^(?:submit|image)$/.test(submitter.type)) throw new TypeError('the submitter is not a submit button');
+            if (submitter.form !== this) throw new DOMException('the submitter is not of this form', 'NotFoundError');
+          }
+          if (!this.noValidate && !submitter?.formNoValidate && !this.reportValidity()) return;
           const event = new (the('SubmitEvent'))('submit', { bubbles: true, cancelable: true, submitter });
           // A host may have put its own `submit` in the place of this one.
           if (dispatch(this, event, true) && !native.submitForm(this, submitter)) this.submit();
@@ -289,8 +534,13 @@
             if (callback) guarded(() => apply(callback, e, []));
           }
         },
-        checkValidity() { return this.elements.every((e) => e.checkValidity?.() ?? true); },
-        reportValidity() { return this.checkValidity(); },
+        // Each of them hears about it.
+        checkValidity() {
+          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).checkValidity() : validation().examine(e))).every(Boolean);
+        },
+        reportValidity() {
+          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).reportValidity() : validation().examine(e, true))).every(Boolean);
+        },
       });
     },
     HTMLLabelElement(p) {
@@ -304,19 +554,23 @@
       });
     },
     HTMLInputElement(p) {
-      string(p, inputs);
-      links(p, 'src formAction');
+      string(p, 'autocomplete name placeholder pattern min max step accept alt dirName align useMap formTarget');
+      links(p, 'src');
+      actionOf(p, 'formAction');
+      keyword(p, 'formEnctype', encodings, '', FORM);
+      keyword(p, 'formMethod', 'get post dialog', '', 'get');
+      keyword(p, 'popoverTargetAction', 'toggle show hide', 'toggle');
       number(p, 'width height');
-      number(p, 'maxLength minLength', -1);
-      number(p, 'size', 20);
-      bool(p, 'disabled readOnly required multiple autofocus formNoValidate');
+      lengthOf(p, 'maxLength minLength');
+      positive(p, 'size', 20);
+      bool(p, 'disabled readOnly required multiple formNoValidate switch');
+      keyword(p, 'type', 'hidden text search tel url email password date month week time datetime-local number range color '
+        + 'checkbox radio file submit image reset button', 'text');
       define(p, formOf);
       define(p, validity);
       define(p, textControl);
       const mixed = new WeakSet();
       define(p, {
-        get type() { return (this.getAttribute('type') ?? 'text').toLowerCase() || 'text'; },
-        set type(v) { this.setAttribute('type', v); },
         get value() {
           if (this.type === 'file') {
             const list = filesOf(this);
@@ -354,7 +608,8 @@
         get files() { return this.type === 'file' ? filesOf(this) : null; },
         set files(list) {
           if (list === null || list === undefined) return;
-          if (!isA('FileList', list)) throw new TypeError('the value is not a FileList');
+          const other = native.kinOf(0, list)?.the('FileList');
+          if (!isA('FileList', list) && !(other && list instanceof other)) throw new TypeError('the value is not a FileList');
           if (this.type === 'file') setFiles(this, list);
         },
         get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },
@@ -364,22 +619,22 @@
       });
     },
     HTMLButtonElement(p) {
-      string(p, 'name value formTarget formMethod');
-      links(p, 'formAction');
-      bool(p, 'disabled autofocus formNoValidate');
+      string(p, 'name value formTarget command');
+      actionOf(p, 'formAction');
+      keyword(p, 'formEnctype', encodings, '', FORM);
+      keyword(p, 'formMethod', 'get post dialog', '', 'get');
+      keyword(p, 'popoverTargetAction', 'toggle show hide', 'toggle');
+      keyword(p, 'type', 'submit reset button', 'submit');
+      bool(p, 'disabled formNoValidate');
       define(p, formOf);
       define(p, validity);
-      define(p, {
-        get type() { return /^(button|reset)$/i.exec(this.getAttribute('type'))?.[0].toLowerCase() ?? 'submit'; },
-        set type(v) { this.setAttribute('type', v); },
-      });
     },
     HTMLTextAreaElement(p) {
-      string(p, 'name placeholder wrap autocomplete');
-      number(p, 'rows', 2);
-      number(p, 'cols', 20);
-      number(p, 'maxLength minLength', -1);
-      bool(p, 'disabled readOnly required autofocus');
+      string(p, 'name placeholder wrap autocomplete dirName');
+      positive(p, 'rows', 2, true);
+      positive(p, 'cols', 20, true);
+      lengthOf(p, 'maxLength minLength');
+      bool(p, 'disabled readOnly required');
       define(p, formOf);
       define(p, validity);
       define(p, textControl);
@@ -399,7 +654,7 @@
     HTMLSelectElement(p) {
       string(p, 'name autocomplete');
       number(p, 'size');
-      bool(p, 'disabled required multiple autofocus');
+      bool(p, 'disabled required multiple');
       define(p, formOf);
       define(p, validity);
       define(p, {
@@ -474,6 +729,7 @@
     },
     HTMLOutputElement(p) {
       string(p, 'name');
+      tokenProperty(p, 'htmlFor', 'for');
       define(p, formOf);
       accessor(p, 'value', function get() { return this.textContent; }, function set(v) { this.textContent = v; });
     },
@@ -484,21 +740,26 @@
       define(p, { get elements() { return this.querySelectorAll('button, fieldset, input, output, select, textarea'); } });
     },
     HTMLProgressElement(p) {
+      real(p, 'max', 1, 0);
       define(p, {
-        get value() { return Number(this.getAttribute('value')) || 0; },
-        set value(v) { this.setAttribute('value', v); },
-        get max() { return Number(this.getAttribute('max')) || 1; },
-        set max(v) { this.setAttribute('max', v); },
+        get value() { return Math.min(Math.max(realOf(this.getAttribute('value')) || 0, 0), this.max); },
+        set value(v) {
+          v = +v;
+          if (v - v !== 0) throw new TypeError('the number is not finite');
+          this.setAttribute('value', v);
+        },
         get position() { return this.hasAttribute('value') ? Math.min(1, this.value / this.max) : -1; },
       });
     },
-    HTMLMeterElement(p) { number(p, 'value min low high optimum'); number(p, 'max', 1); },
+    HTMLMeterElement(p) { real(p, 'value min low high optimum'); real(p, 'max', 1); },
     HTMLDetailsElement(p) { bool(p, 'open'); string(p, 'name'); },
     HTMLDialogElement(p) {
       bool(p, 'open');
       define(p, dialogMembers);
     },
     HTMLTableElement(p) {
+      string(p, 'align border frame rules summary width');
+      emptied(p, 'bgColor cellPadding cellSpacing');
       define(p, {
         get caption() { return this.querySelector(':scope > caption'); },
         get tHead() { return this.querySelector(':scope > thead'); },
@@ -516,8 +777,12 @@
         deleteRow(index) { rowMembers.deleteRow.call(this, index); },
       });
     },
-    HTMLTableSectionElement(p) { define(p, rowMembers); },
+    HTMLTableSectionElement(p) { string(p, cellLines); define(p, rowMembers); },
+    HTMLTableCaptionElement(p) { string(p, 'align'); },
+    HTMLTableColElement(p) { number(p, 'span', 1, 1, 1000); string(p, `${cellLines} width`); },
     HTMLTableRowElement(p) {
+      string(p, cellLines);
+      emptied(p, 'bgColor');
       define(p, {
         get cells() { return this.querySelectorAll(':scope > td, :scope > th'); },
         get rowIndex() { return [...this.closest('table')?.rows ?? []].indexOf(this); },
@@ -529,17 +794,58 @@
       });
     },
     HTMLTableCellElement(p) {
-      number(p, 'colSpan rowSpan', 1);
-      string(p, 'headers scope abbr');
+      number(p, 'colSpan', 1, 1, 1000);
+      number(p, 'rowSpan', 1, 0, 65534);
+      string(p, `headers abbr axis height width ${cellLines}`);
+      emptied(p, 'bgColor');
+      bool(p, 'noWrap');
+      keyword(p, 'scope', 'row col rowgroup colgroup');
       define(p, { get cellIndex() { return [...this.parentNode?.children ?? []].indexOf(this); } });
     },
-    HTMLOListElement(p) { number(p, 'start', 1); bool(p, 'reversed'); string(p, 'type'); },
-    HTMLLIElement(p) { number(p, 'value'); },
+    HTMLOListElement(p) { signed(p, 'start', 1); bool(p, 'reversed compact'); string(p, 'type'); },
+    HTMLUListElement(p) { bool(p, 'compact'); string(p, 'type'); },
+    HTMLDListElement(p) { bool(p, 'compact'); },
+    HTMLMenuElement(p) { bool(p, 'compact'); },
+    HTMLDirectoryElement(p) { bool(p, 'compact'); },
+    HTMLLIElement(p) { signed(p, 'value'); string(p, 'type'); },
+    HTMLParagraphElement(p) { string(p, 'align'); },
+    HTMLDivElement(p) { string(p, 'align'); },
+    HTMLHeadingElement(p) { string(p, 'align'); },
+    HTMLLegendElement(p) {
+      string(p, 'align');
+      accessor(p, 'form', function get() { const parent = this.parentNode; return parent?.localName === 'fieldset' ? parent.form : null; });
+    },
+    HTMLHRElement(p) { string(p, 'align color size width'); bool(p, 'noShade'); },
+    HTMLPreElement(p) { signed(p, 'width'); },
+    HTMLBRElement(p) { string(p, 'clear'); },
+    HTMLHtmlElement(p) { string(p, 'version'); },
+    HTMLBodyElement(p) { emptied(p, 'text link vLink aLink bgColor'); string(p, 'background'); },
+    HTMLFontElement(p) { emptied(p, 'color'); string(p, 'face size'); },
+    HTMLFrameSetElement(p) { string(p, 'cols rows'); },
+    HTMLFrameElement(p) {
+      string(p, 'name scrolling frameBorder');
+      links(p, 'src longDesc');
+      bool(p, 'noResize');
+      emptied(p, 'marginHeight marginWidth');
+      define(p, { get contentDocument() { return native.frameDocument(this); } });
+    },
+    HTMLMarqueeElement(p) {
+      string(p, 'bgColor height width');
+      keyword(p, 'behavior', 'scroll slide alternate', 'scroll');
+      keyword(p, 'direction', 'up right down left', 'left');
+      number(p, 'hspace vspace');
+      number(p, 'scrollAmount', 6);
+      number(p, 'scrollDelay', 85);
+      bool(p, 'trueSpeed');
+      define(p, { start() {}, stop() {} });
+    },
+    HTMLModElement(p) { links(p, 'cite'); string(p, 'dateTime'); },
     HTMLTimeElement(p) { string(p, 'dateTime'); },
     HTMLDataElement(p) { string(p, 'value'); },
     HTMLQuoteElement(p) { links(p, 'cite'); },
     HTMLMapElement(p) { string(p, 'name'); },
   };
+  const cellLines = 'align ch=char chOff=charoff vAlign';
   const unselected = new WeakSet();
   const decorate = (name, proto) => {
     members[name]?.(proto);

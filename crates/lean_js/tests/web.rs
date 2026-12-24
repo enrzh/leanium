@@ -148,7 +148,7 @@ fn mutation_observer() {
         &mut js,
         &[
             ("seen = []; d = document.getElementById('d'); o = new MutationObserver((rs, me) => { for (const r of rs) seen.push([r.type, r.target.nodeName, r.attributeName, r.oldValue, r.addedNodes.length, r.removedNodes.length].join(':')); same = me === o }); o.observe(d, { childList: true, subtree: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true }); d.setAttribute('a', 2); d.firstChild.firstChild.data = 'y'; d.innerHTML = '<b></b><i></i>'; seen.length", "0"),
-            ("seen.join(' ')", "attributes:DIV:a:1:0:0 characterData:#text::x:0:0 childList:DIV:::0:1 childList:DIV:::2:0"),
+            ("seen.join(' ')", "attributes:DIV:a:1:0:0 characterData:#text::x:0:0 childList:DIV:::2:1"),
             ("same", "true"),
             ("seen = []; d.append('t'); o.takeRecords().length + ':' + seen.length", "1:0"),
             ("o.disconnect(); d.append('t'); 0", "0"),

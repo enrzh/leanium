@@ -29,6 +29,7 @@ mod apart;
 mod apart_tests;
 mod background;
 mod baseline;
+mod border_image;
 mod box_map;
 mod boxes;
 mod breaks;
@@ -51,6 +52,9 @@ mod letter;
 #[cfg(test)]
 mod letter_tests;
 mod letters;
+mod looks;
+#[cfg(test)]
+mod looks_tests;
 mod nodes;
 mod paint;
 mod paint_box;

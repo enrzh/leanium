@@ -34,6 +34,11 @@ impl Clock {
         self.skips
     }
 
+    /// When the time was 0.
+    pub fn started(self) -> Instant {
+        self.started
+    }
+
     /// Real time since the page began. The runtime adds what it skipped.
     pub fn now(self) -> Duration {
         self.started.elapsed()

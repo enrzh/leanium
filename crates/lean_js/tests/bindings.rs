@@ -119,7 +119,7 @@ fn cached_answers_are_never_stale() {
             ("Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get.call(Object.create(a))", "!Uncaught TypeError: Illegal invocation"),
             ("Element.prototype.getAttribute.call(document, 'id')", "!Uncaught TypeError: Illegal invocation"),
             // Names in capitals, other types and missing arguments.
-            ("a.getAttribute('ID') + a.getAttribute({ toString: () => 'id' }) + a.getAttribute()", "aanull"),
+            ("a.getAttribute('ID') + a.getAttribute({ toString: () => 'id' }) + a.getAttribute(undefined)", "aanull"),
             ("a.contains(new EventTarget()) + ',' + a.contains(a.childNodes) + ',' + a.contains(null)", "false,false,false"),
             // Script strings that are not in the document stay out of it.
             ("let n = 0; for (let i = 0; i < 5000; i++) n += a.getAttribute('absent' + i) === null; n", "5000"),

@@ -12,7 +12,7 @@ use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::rules::{FastMap, PageSet};
 use crate::shorthands::{parse_property, Property};
-use crate::vars::{has_substitution, CustomValue};
+use crate::vars::{has_substitution, is_well_formed, CustomValue};
 
 /// The CSS-wide keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +148,14 @@ impl Shared {
         new
     }
 
+    /// Whether the text can be the value of a custom property or have
+    /// references. One that is known was looked at before.
+    fn is_fine(&self, text: &str) -> bool {
+        // Without these there is nothing that could be wrong.
+        let suspicious = |b: u8| matches!(b, b'(' | b'"' | b'\'' | b'[' | b'{');
+        !text.bytes().any(suspicious) || self.texts.contains(text) || is_well_formed(text)
+    }
+
     fn custom(&mut self, name: &str, value: Option<Wide>, text: &str) -> Rc<Custom> {
         let name = self.text(name);
         let (value, key) = match value {
@@ -260,7 +268,7 @@ impl BlockBuilder {
         };
         let wide = Wide::from_keyword(text);
         let Some(property) = property else {
-            if name.len() == 2 {
+            if name.len() == 2 || wide.is_none() && !self.shared.is_fine(text) {
                 return false;
             }
             out.push(Decl::Custom(self.shared.custom(name, wide, text)));
@@ -270,10 +278,13 @@ impl BlockBuilder {
             return false;
         }
         if let Some(w) = wide {
-            property.for_each_longhand(|id| out.push(Decl::Wide(id, w, logical)));
+            property.for_each_declared(|id| out.push(Decl::Wide(id, w, logical)));
             return true;
         }
         let has_var = has_substitution(text);
+        if has_var && !self.shared.is_fine(text) {
+            return false;
+        }
         if !has_var {
             let cx = Cx::probe(&self.env, &self.initial);
             self.values.clear();
@@ -299,7 +310,7 @@ impl BlockBuilder {
                 env: self.env.clone(),
             })
         });
-        property.for_each_longhand(|id| out.push(Decl::Late(id, late.clone())));
+        property.for_each_declared(|id| out.push(Decl::Late(id, late.clone())));
         true
     }
 }
@@ -411,7 +422,6 @@ fn is_shape(text: &str) -> bool {
 /// Properties that scripts can read and animate, but that nobody lays out or
 /// paints yet. A page that asks first gets to know, so that it can do without.
 const AWAITED: &[&str] = &[
-    "border-image",
     "corner-shape",
     "font-palette",
     "font-size-adjust",
@@ -419,7 +429,6 @@ const AWAITED: &[&str] = &[
     "interpolate-size",
     "mask-border",
     "offset",
-    "overflow-clip-margin",
     "shape-image-threshold",
     "text-emphasis",
     "view-transition-name",

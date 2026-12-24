@@ -4,12 +4,12 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    Affine, BlendMode, BorderSide, Color, Decoration, DecorationLines, DisplayList, Filter,
-    FontContext, LineStyle, Point, PositionedGlyph, Rect, Sampling,
+    Affine, BlendMode, BorderSide, Color, CornerRadii, Decoration, DecorationLines, DisplayList,
+    Filter, FontContext, LineStyle, Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
     BackgroundBox, ClipPath, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage,
-    Position, TextDecorationStyle, Visibility,
+    Position, SkipInk, TextDecorationStyle, Visibility,
 };
 
 use crate::apart::{Around, Parting, Stays};
@@ -18,10 +18,11 @@ use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
 use crate::finish::{is_item, page_transform, stacks, transform};
 use crate::hit::Probe;
-use crate::paint_box::{color, inner_radii, intersect, radii, rounded, Ends, WHOLE};
+use crate::looks;
+use crate::paint_box::{clip_area, color, inner_radii, intersect, radii, rounded, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
-use crate::words::{gaps, until_gap};
+use crate::words::{gaps, is_wide, until_gap};
 use crate::{LayoutResult, StickAxis, StickyBox, View};
 
 /// Lines are looked up by position; glyphs may stick out by this much.
@@ -204,7 +205,7 @@ fn filters(list: &[FilterFunction], st: &ComputedStyle) -> Vec<Filter> {
     list.iter().filter_map(one).collect()
 }
 
-fn blend_mode(m: lean_style::BlendMode) -> BlendMode {
+pub fn blend_mode(m: lean_style::BlendMode) -> BlendMode {
     use lean_style::BlendMode as S;
     match m {
         S::Normal => BlendMode::Normal,
@@ -342,6 +343,11 @@ impl<'a> Painter<'a> {
             (r.width - by[1] - by[3]).max(0.0),
             (r.height - by[0] - by[2]).max(0.0),
         );
+        let mut shape = (area, by);
+        if let Some(m) = looks::clip_margin(st) {
+            shape = self.wider_clip(id, r, m);
+        }
+        let (area, by) = shape;
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
@@ -350,6 +356,28 @@ impl<'a> Painter<'a> {
             a.enter(area, round.is_zero());
         }
         self.list.push_clip_rounded_rect(area, round);
+    }
+
+    /// The area that a box with an `overflow-clip-margin` shows, and how far
+    /// that is inside of its border box `r` on each side.
+    #[cold]
+    fn wider_clip(&self, id: u32, r: Rect, m: lean_style::ClipMargin) -> (Rect, [f32; 4]) {
+        let (area, _) = clip_area(r, CornerRadii::ZERO, &self.edges(id), m.from);
+        let area = area.inflate(m.margin);
+        let by = [
+            area.y - r.y,
+            r.right() - area.right(),
+            r.bottom() - area.bottom(),
+            area.x - r.x,
+        ];
+        (area, by)
+    }
+
+    /// Whether what a clipping box with border box `r` shows of its content
+    /// may be in view.
+    fn shows_inside(&self, id: u32, r: Rect) -> bool {
+        let more = looks::clip_margin(self.st(id)).map_or(0.0, |m| m.margin);
+        intersect(r.inflate(more), self.visible).is_some()
     }
 
     /// Clips to the `clip-path`, if there is one.
@@ -901,7 +929,8 @@ impl<'a> Painter<'a> {
         if b.has(OVERFLOWS) {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }
-        let mut out = (-LINE_SLACK, b.h + LINE_SLACK);
+        let slack = LINE_SLACK + self.t.spread;
+        let mut out = (-slack, b.h + slack);
         for k in self.layers(l.id) {
             if depth < 8 && !self.pinned(k.id) {
                 let (_, y) = self.t.offset_to(k.id, l.id);
@@ -1009,7 +1038,7 @@ impl<'a> Painter<'a> {
             self.decorate(id, r, WHOLE);
             let clip = b.has(CLIP);
             let layers = self.layers(id);
-            if clip && layers.is_empty() && intersect(r, self.visible).is_none() {
+            if clip && layers.is_empty() && !self.shows_inside(id, r) {
                 if shaped {
                     self.leave_shape(id);
                 }
@@ -1203,7 +1232,7 @@ impl<'a> Painter<'a> {
                 continue;
             }
             if k.has(CLIP) {
-                if intersect(r, self.visible).is_some() {
+                if self.shows_inside(at, r) {
                     self.clip(at, r);
                     let s = self.scrolled(at);
                     deep(|| self.inside(at, kx - s.x, ky - s.y));
@@ -1226,8 +1255,9 @@ impl<'a> Painter<'a> {
             return;
         };
         let lines = t.lines_of(id);
-        let mut top = self.visible.y - y - LINE_SLACK;
-        let mut bottom = self.visible.bottom() - y + LINE_SLACK;
+        let slack = LINE_SLACK + t.spread;
+        let mut top = self.visible.y - y - slack;
+        let mut bottom = self.visible.bottom() - y + slack;
         if t.b(id).extra & (TALL_LINES | SHUFFLED) != 0 {
             (top, bottom) = (f32::NEG_INFINITY, f32::INFINITY);
         }
@@ -1313,10 +1343,11 @@ impl<'a> Painter<'a> {
         }
         let size = st.text.font_size;
         let v = self.visible;
-        if x > v.right() + size
-            || x + f.w < v.x - size
-            || y > v.bottom() + LINE_SLACK + size
-            || y < v.y - LINE_SLACK - size
+        let around = size + self.t.spread;
+        if x > v.right() + around
+            || x + f.w < v.x - around
+            || y > v.bottom() + LINE_SLACK + around
+            || y < v.y - LINE_SLACK - around
         {
             return;
         }
@@ -1343,10 +1374,11 @@ impl<'a> Painter<'a> {
             c.a = (f32::from(c.a) * fade).round() as u8;
             c
         };
-        let mut ink = dim(color(lean_style::Color::Current, st));
+        let mut ink = dim(looks::ink(st));
         if ink.a == 0 {
             ink = dim(self.behind(f.id).unwrap_or(ink));
         }
+        let stroke = looks::stroke(st).map(|(w, c)| (w, dim(c)));
         // Innermost decoration first.
         let deco = |d: u32| {
             let k = t.decos.get(d as usize)?;
@@ -1376,15 +1408,17 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let (x, y) = (x + s.x, y + s.y);
+            let stroke = stroke.map(|(w, _)| (w, c));
             if s.blur <= 1.0 {
-                self.runs(info, text, f, x, y, c, None);
+                self.inked(info, text, f, (x, y), c, stroke, None);
                 continue;
             }
             // No blurred text to paint with: a few faint copies side by side.
             let d = (s.blur * 0.4).min(size * 0.5);
             let c = Color::rgba(c.r, c.g, c.b, (u16::from(c.a) / 4) as u8);
             for (dx, dy) in [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)] {
-                self.runs(info, text, f, x + dx, y + dy, c, None);
+                let stroke = stroke.map(|(w, _)| (w, c));
+                self.inked(info, text, f, (x + dx, y + dy), c, stroke, None);
             }
         }
         if font.letters != Letters::Along {
@@ -1406,7 +1440,7 @@ impl<'a> Painter<'a> {
                     self.vertical_line(&font, middle, f.w, d, line, right);
                 }
             }
-            let end = self.runs(info, text, f, x, y, ink, None);
+            let end = self.inked(info, text, f, (x, y), ink, stroke, None);
             for d in more.iter().rev().chain(&first) {
                 self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, right);
             }
@@ -1417,16 +1451,32 @@ impl<'a> Painter<'a> {
             return;
         }
         use lean_style::UnderlinePosition as Under;
-        let place = st.text.text_underline_position;
-        if matches!(place, Under::Under | Under::UnderLeft | Under::UnderRight) {
-            for d in more.iter_mut().rev().chain(&mut first) {
-                self.line_below(&font, Point::new(x, y), f.w, d);
+        // Offsets count from the baseline, unless something else was asked for.
+        let zero = match st.text.text_underline_position {
+            Under::Under | Under::UnderLeft | Under::UnderRight => Some(font.descent),
+            // The font says where the upper edge is, however thick the line.
+            Under::FromFont | Under::FromFontLeft | Under::FromFontRight if first.is_some() => {
+                let id = self
+                    .fonts
+                    .primary_font(self.texts.request(&font), font.size);
+                id.map(|id| self.fonts.metrics(id, font.size).underline_offset)
             }
-            more.retain(|d| d.lines != DecorationLines::NONE);
-            first = first.filter(|d| d.lines != DecorationLines::NONE);
+            _ => None,
+        };
+        if let Some(zero) = zero {
+            for d in more.iter_mut().chain(&mut first) {
+                d.offset = Some(zero + d.offset.unwrap_or(0.0));
+            }
         }
         // Under- and overlines go below the text, line-through on top.
         for d in more.iter().rev() {
+            // Where these leave out letters, they have to know them.
+            let crosses = d.lines.contains(DecorationLines::UNDERLINE)
+                || d.lines.contains(DecorationLines::OVERLINE);
+            if d.skip_ink && crosses {
+                self.runs(info, text, f, x, y, Color::TRANSPARENT, Some(*d));
+                continue;
+            }
             let first = text.chars().next().unwrap_or(' ');
             let first = self
                 .texts
@@ -1437,37 +1487,50 @@ impl<'a> Painter<'a> {
             self.list
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
-        let end = self.runs(info, text, f, x, y, ink, first);
+        let end = self.inked(info, text, f, (x, y), ink, stroke, first);
         self.after(info, f, end, y, ink);
         if flips {
             self.list.pop_transform();
         }
     }
 
-    /// Draws the underline of a decoration below the letters and takes it out
-    /// of the decoration.
-    fn line_below(&mut self, font: &FontInfo, at: Point, long: f32, d: &mut Decoration) {
-        if !d.lines.contains(DecorationLines::UNDERLINE) {
-            return;
-        }
-        let Some(id) = self.fonts.primary_font(self.texts.request(font), font.size) else {
-            return;
+    /// Draws text, and then its outline if it has one. Returns where it ends.
+    #[allow(clippy::too_many_arguments)]
+    fn inked(
+        &mut self,
+        info: u32,
+        text: &str,
+        f: &Frag,
+        (x, y): (f32, f32),
+        ink: Color,
+        stroke: Option<(f32, Color)>,
+        d: Option<Decoration>,
+    ) -> f32 {
+        let Some((width, color)) = stroke else {
+            return self.runs(info, text, f, x, y, ink, d);
         };
-        let m = self.fonts.metrics(id, font.size);
-        let thick = d.thickness.unwrap_or(m.underline_thickness).max(1.0);
-        // From where painting puts it by itself.
-        let y = at.y + font.descent + thick / 2.0 - m.underline_offset;
-        let line = Decoration {
-            lines: DecorationLines::UNDERLINE,
-            ..*d
+        // The line through the text is above both.
+        let only = |through: bool| {
+            let d = d?;
+            let all = [
+                DecorationLines::UNDERLINE,
+                DecorationLines::OVERLINE,
+                DecorationLines::LINE_THROUGH,
+            ];
+            let mut lines = DecorationLines::NONE;
+            for l in all.into_iter().filter(|l| d.lines.contains(*l)) {
+                if (l == DecorationLines::LINE_THROUGH) == through {
+                    lines = lines | l;
+                }
+            }
+            (lines != DecorationLines::NONE).then_some(Decoration { lines, ..d })
         };
-        let none = std::iter::empty::<PositionedGlyph>();
-        let at = Point::new(at.x, y);
-        self.list
-            .text_run(id, font.size, d.color, at, long, none, Some(line));
-        let rest = [DecorationLines::OVERLINE, DecorationLines::LINE_THROUGH];
-        let rest = rest.into_iter().filter(|l| d.lines.contains(*l));
-        d.lines = rest.fold(DecorationLines::NONE, |a, b| a | b);
+        self.runs(info, text, f, x, y, ink, only(false));
+        self.list.set_text_stroke(width);
+        let end = self.runs(info, text, f, x, y, color, only(true));
+        self.after(info, f, end, y, color);
+        self.list.set_text_stroke(0.0);
+        end
     }
 
     /// Draws one of the lines of a decoration along letters that stand upright
@@ -1486,7 +1549,10 @@ impl<'a> Painter<'a> {
             return;
         }
         let thick = d.thickness.unwrap_or((font.size / 10.0).floor()).max(1.0);
-        let beside = font.size / 2.0 + 1.0;
+        let beside = match d.offset {
+            Some(offset) => font.size / 2.0 + offset,
+            None => font.size / 2.0 + 1.0,
+        };
         let over = (font.ascent + font.descent) / 2.0;
         // From the middle of the letters to the upper edge of the line.
         let (y, usual) = if line == DecorationLines::UNDERLINE {
@@ -1503,10 +1569,16 @@ impl<'a> Painter<'a> {
         // Where painting puts it by itself.
         let m = self.fonts.metrics(id, font.size);
         let own = [m.underline_offset, -m.ascent, m.strikeout_offset][usual];
-        let at = Point::new(middle.x, middle.y + y + thick / 2.0 - own);
+        let (mut at, mut offset) = (middle, None);
+        if line == DecorationLines::UNDERLINE {
+            offset = Some(y);
+        } else {
+            at.y += y + thick / 2.0 - own;
+        }
         let d = Decoration {
             lines: line,
             thickness: Some(thick),
+            offset,
             ..*d
         };
         let none = std::iter::empty::<PositionedGlyph>();
@@ -1704,6 +1776,15 @@ impl<'a> Painter<'a> {
         // Start of the run that is being collected, and the end of the text.
         let (mut from, mut pen) = (0.0f32, 0.0f32);
         let mut font: Option<(lean_paint::FontId, f32)> = None;
+        // Lines go through Chinese and such, whose letters reach far down.
+        let skips = d.is_some_and(|d| d.skip_ink) && !text.is_ascii();
+        let mut solid = false;
+        let line = |solid: bool| {
+            d.map(|d| Decoration {
+                skip_ink: d.skip_ink && !solid,
+                ..d
+            })
+        };
         let bytes = text.as_bytes();
         let mut i = 0;
         while let Some(b) = bytes.get(i) {
@@ -1745,13 +1826,23 @@ impl<'a> Painter<'a> {
                 }
             };
             for r in runs {
+                let part = || word.get(r.text_range.clone()).unwrap_or("");
+                let ends = skips && part().chars().any(is_wide) != solid;
                 let new = (r.font_id, r.size_px);
-                if let Some((id, size)) = font.filter(|f| *f != new) {
+                if let Some((id, size)) = font.filter(|f| *f != new || ends) {
                     let origin = Point::new(at.x + from, at.y);
-                    self.list
-                        .text_run(id, size, c, origin, pen - from, glyphs.drain(..), d);
+                    self.list.text_run(
+                        id,
+                        size,
+                        c,
+                        origin,
+                        pen - from,
+                        glyphs.drain(..),
+                        line(solid),
+                    );
                     from = pen;
                 }
+                solid ^= ends;
                 font = Some(new);
                 glyphs.extend(r.glyphs.iter().map(|g| {
                     let x = pen - from + g.x_offset;
@@ -1767,8 +1858,15 @@ impl<'a> Painter<'a> {
         }
         if let Some((id, size)) = font {
             let origin = Point::new(at.x + from, at.y);
-            self.list
-                .text_run(id, size, c, origin, pen - from, glyphs.drain(..), d);
+            self.list.text_run(
+                id,
+                size,
+                c,
+                origin,
+                pen - from,
+                glyphs.drain(..),
+                line(solid),
+            );
         }
         self.glyphs = glyphs;
         at.x + pen
@@ -1777,15 +1875,21 @@ impl<'a> Painter<'a> {
     /// One line of text in a style's color.
     pub fn plain_text(&mut self, style: u32, text: &str, at: Point) -> f32 {
         let st = &self.r.styles[style as usize];
-        let ink = color(lean_style::Color::Current, st);
+        let ink = looks::ink(st);
+        let stroke = looks::stroke(st);
         let info = self.texts.index(style, &self.r.styles, self.fonts);
         let runs = self.texts.shape(info, false, text, self.fonts);
         let mut x = at.x;
-        for r in runs.iter() {
-            self.list
-                .shaped_run(r, Point::new(x, snap(at.y)), ink, None);
-            x += r.advance;
+        for (width, ink) in [(0.0, ink)].into_iter().chain(stroke) {
+            x = at.x;
+            self.list.set_text_stroke(width);
+            for r in runs.iter() {
+                self.list
+                    .shaped_run(r, Point::new(x, snap(at.y)), ink, None);
+                x += r.advance;
+            }
         }
+        self.list.set_text_stroke(0.0);
         x - at.x
     }
 
@@ -1906,6 +2010,8 @@ fn decoration(st: &ComputedStyle, dim: &dyn Fn(Color) -> Color) -> Decoration {
             TextDecorationStyle::Wavy => LineStyle::Wavy,
         },
         thickness: d.text_decoration_thickness,
+        offset: looks::underline_offset(st),
+        skip_ink: st.fine().text_decoration_skip_ink != SkipInk::None,
     }
 }
 

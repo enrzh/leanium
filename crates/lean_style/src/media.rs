@@ -8,6 +8,7 @@ use cssparser::{Parser, Token};
 use crate::containers::{Containers, QuerySize, Questions};
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
+use crate::selector::{supports_strictly, Namespaces};
 use crate::values::ContainerNames;
 use crate::{ColorScheme, MediaType, StyleContext};
 
@@ -64,6 +65,10 @@ enum Feature {
     AspectRatio,
     /// Device pixels per CSS px.
     Resolution,
+    /// The same as a number.
+    PixelRatio,
+    /// Something of the screen that never changes.
+    Known(i16),
 }
 
 /// A length whose font sizes are not known yet: parts in px, em and rem.
@@ -171,7 +176,8 @@ impl Condition {
                     Feature::Width => w,
                     Feature::Height => h,
                     Feature::AspectRatio => w / h.max(f32::MIN_POSITIVE),
-                    Feature::Resolution => cx.device_pixel_ratio,
+                    Feature::Resolution | Feature::PixelRatio => cx.device_pixel_ratio,
+                    Feature::Known(v) => f32::from(*v),
                 };
                 Some(op.holds(actual, *v))
             }
@@ -477,6 +483,11 @@ fn parse_query(input: &mut Parser) -> Res<Query> {
     };
     let mut parts = Vec::new();
     while p::try_word(input, "and") {
+        if parts.is_empty() && p::try_word(input, "not") {
+            let c = in_parens(input, 0, &feature)?;
+            parts.push(Condition::Not(Box::new(c)));
+            break;
+        }
         parts.push(in_parens(input, 0, &feature)?);
     }
     let condition = (!parts.is_empty()).then_some(Condition::And(parts));
@@ -553,6 +564,11 @@ fn feature(input: &mut Parser, function: Option<&str>) -> Condition {
     }
 }
 
+/// Whether a feature has values that can be compared.
+pub(crate) fn is_range(name: &str) -> bool {
+    range_name(name, true).is_some() || range_name(name, false).is_some()
+}
+
 fn range_name(name: &str, container: bool) -> Option<Feature> {
     let is = |s: &str| name.eq_ignore_ascii_case(s);
     if container {
@@ -567,8 +583,12 @@ fn range_name(name: &str, container: bool) -> Option<Feature> {
         _ if is("width") || is("device-width") => Feature::Width,
         _ if is("height") || is("device-height") => Feature::Height,
         _ if is("aspect-ratio") || is("device-aspect-ratio") => Feature::AspectRatio,
-        _ if is("resolution") || is("-webkit-device-pixel-ratio") || is("device-pixel-ratio") => {
-            Feature::Resolution
+        _ if is("resolution") => Feature::Resolution,
+        _ if is("-webkit-device-pixel-ratio") => Feature::PixelRatio,
+        _ if is("color") => Feature::Known(8),
+        _ if is("color-index") || is("monochrome") => Feature::Known(0),
+        _ if is("horizontal-viewport-segments") || is("vertical-viewport-segments") => {
+            Feature::Known(1)
         }
         _ => return None,
     })
@@ -589,20 +609,75 @@ fn feature_value(input: &mut Parser, f: Feature) -> Res<f32> {
             } else {
                 1.0
             };
-            Ok(a / b.max(f32::MIN_POSITIVE))
+            // Nothing divided by nothing is also as wide as can be.
+            Ok(if b > 0.0 { a / b } else { f32::INFINITY })
         }
-        Feature::Resolution => match input.next()? {
-            Token::Number { value, .. } => Ok(*value),
-            Token::Dimension { value, unit, .. } => match () {
-                _ if unit.eq_ignore_ascii_case("dppx") || unit.eq_ignore_ascii_case("x") => {
-                    Ok(*value)
-                }
-                _ if unit.eq_ignore_ascii_case("dpi") => Ok(*value / 96.0),
-                _ if unit.eq_ignore_ascii_case("dpcm") => Ok(*value * 2.54 / 96.0),
-                _ => err(),
-            },
-            _ => err(),
+        Feature::PixelRatio => p::number(input, &cx),
+        Feature::Known(_) => Ok(p::integer(input, &cx)? as f32),
+        Feature::Resolution => resolution(input, &cx),
+    }
+}
+
+/// How many dppx one of a unit is.
+fn dots(unit: &str) -> Option<f32> {
+    let is = |s: &str| unit.eq_ignore_ascii_case(s);
+    match () {
+        _ if is("dppx") || is("x") => Some(1.0),
+        _ if is("dpi") => Some(1.0 / 96.0),
+        _ if is("dpcm") => Some(2.54 / 96.0),
+        _ => None,
+    }
+}
+
+/// A resolution in dppx.
+pub(crate) fn resolution(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    let start = input.position();
+    match input.next()?.clone() {
+        Token::Ident(w) if w.eq_ignore_ascii_case("infinite") => Ok(f32::INFINITY),
+        Token::Dimension { value, unit, .. } => match dots(&unit) {
+            Some(d) => Ok(value * d),
+            None => err(),
         },
+        Token::Function(_) => {
+            // Calculated like lengths, with a dppx as a px. Lengths of its
+            // own can only be inside of `sign()`.
+            input.parse_nested_block(|i| -> Res<()> {
+                while i.next().is_ok() {}
+                Ok(())
+            })?;
+            let mut text = String::new();
+            in_px(&mut Parser::new(input.slice_from(start)), 0, &mut text)?;
+            let value = p::length(&mut Parser::new(&text), cx);
+            value
+        }
+        _ => err(),
+    }
+}
+
+/// Copies a calculation with px in the place of resolutions.
+fn in_px(input: &mut Parser, depth: u32, out: &mut String) -> Res<()> {
+    if depth > MAX_DEPTH {
+        return err();
+    }
+    loop {
+        let start = input.position();
+        let is_block = match input.next_including_whitespace() {
+            Err(_) => return Ok(()),
+            Ok(Token::Dimension { value, unit, .. }) => {
+                if let Some(d) = dots(unit) {
+                    out.push_str(&format!("{}px", value * d));
+                    continue;
+                }
+                false
+            }
+            Ok(Token::Function(_) | Token::ParenthesisBlock) => true,
+            Ok(_) => false,
+        };
+        out.push_str(input.slice_from(start));
+        if is_block {
+            input.parse_nested_block(|i| in_px(i, depth + 1, out))?;
+            out.push(')');
+        }
     }
 }
 
@@ -674,68 +749,92 @@ fn plain_feature(input: &mut Parser, container: bool) -> Res<Condition> {
     if container && name != "orientation" {
         return err();
     }
-    // Discrete features: the value that is true here, and whether the bare
-    // feature name is true.
-    let (current, truthy) = match name.as_str() {
-        "orientation" => {
-            if boolean {
-                return Ok(Condition::Fixed(true));
-            }
-            let v = input.expect_ident_cloned()?;
-            return Ok(Condition::Landscape(v.eq_ignore_ascii_case("landscape")));
+    if boolean && KEYWORDS.iter().any(|k| k.0 == name && k.2 == ANY) {
+        return Ok(Condition::Fixed(true));
+    }
+    if boolean && name == "prefers-reduced-motion" {
+        return Ok(Condition::ReducedMotion(true));
+    }
+    if matches!(name.as_str(), "grid" | "-webkit-transform-3d") {
+        let own = i32::from(name != "grid");
+        if boolean {
+            return Ok(Condition::Fixed(own == 1));
         }
-        "prefers-color-scheme" => {
-            if boolean {
-                return Ok(Condition::Fixed(true));
-            }
-            let v = input.expect_ident_cloned()?;
-            return match () {
-                _ if v.eq_ignore_ascii_case("dark") => Ok(Condition::Dark(true)),
-                _ if v.eq_ignore_ascii_case("light") => Ok(Condition::Dark(false)),
-                _ => err(),
-            };
-        }
-        "hover" | "any-hover" => ("hover", true),
-        "pointer" | "any-pointer" => ("fine", true),
-        "prefers-reduced-motion" => {
-            if boolean {
-                return Ok(Condition::ReducedMotion(true));
-            }
-            let v = input.expect_ident_cloned()?;
-            return match () {
-                _ if v.eq_ignore_ascii_case("reduce") => Ok(Condition::ReducedMotion(true)),
-                _ if v.eq_ignore_ascii_case("no-preference") => Ok(Condition::ReducedMotion(false)),
-                _ => err(),
-            };
-        }
-        "prefers-reduced-transparency" | "prefers-reduced-data" | "prefers-contrast" => {
-            ("no-preference", false)
-        }
-        "forced-colors" | "inverted-colors" | "scripting" => ("none", false),
-        "color-gamut" => ("srgb", true),
-        "dynamic-range" | "video-dynamic-range" => ("standard", true),
-        "update" => ("fast", true),
-        "display-mode" => ("browser", true),
-        "overflow-block" | "overflow-inline" => ("scroll", true),
-        "scan" => ("progressive", true),
-        "color" | "min-color" => ("", true),
-        "color-index" | "monochrome" | "grid" | "-ms-high-contrast" => ("0", false),
-        _ => return Ok(consume_unknown(input)),
+        return match input.expect_integer()? {
+            v @ (0 | 1) => Ok(Condition::Fixed(v == own)),
+            _ => err(),
+        };
+    }
+    let Some((_, values, current)) = KEYWORDS.iter().find(|k| k.0 == name) else {
+        return Ok(consume_unknown(input));
     };
     if boolean {
-        return Ok(Condition::Fixed(truthy));
+        return Ok(Condition::Fixed(!matches!(
+            *current,
+            "none" | "no-preference"
+        )));
     }
-    let hit = match input.next()?.clone() {
-        Token::Ident(v) => v.eq_ignore_ascii_case(current),
-        Token::Number { value, .. } => match name.as_str() {
-            "color" => value == 8.0,
-            "min-color" => value <= 8.0,
-            _ => value == 0.0,
-        },
-        _ => false,
-    };
-    Ok(Condition::Fixed(hit))
+    let word = input.expect_ident()?.to_ascii_lowercase();
+    if !values.split(' ').any(|v| v == word) {
+        return err();
+    }
+    Ok(match (name.as_str(), word.as_str()) {
+        ("orientation", w) => Condition::Landscape(w == "landscape"),
+        ("prefers-color-scheme", w) => Condition::Dark(w == "dark"),
+        ("prefers-reduced-motion", w) => Condition::ReducedMotion(w == "reduce"),
+        (_, w) => Condition::Fixed(w == *current),
+    })
 }
+
+/// Of a feature that depends on the context.
+const ANY: &str = "";
+
+/// Features with keywords: the values they can have, and the one that they
+/// have here.
+const KEYWORDS: &[(&str, &str, &str)] = &[
+    ("orientation", "portrait landscape", ANY),
+    ("prefers-color-scheme", "light dark", ANY),
+    (
+        "prefers-reduced-motion",
+        "no-preference reduce",
+        "no-preference",
+    ),
+    (
+        "prefers-reduced-transparency",
+        "no-preference reduce",
+        "no-preference",
+    ),
+    (
+        "prefers-reduced-data",
+        "no-preference reduce",
+        "no-preference",
+    ),
+    (
+        "prefers-contrast",
+        "no-preference more less custom",
+        "no-preference",
+    ),
+    ("hover", "none hover", "hover"),
+    ("any-hover", "none hover", "hover"),
+    ("pointer", "none coarse fine", "fine"),
+    ("any-pointer", "none coarse fine", "fine"),
+    ("forced-colors", "none active", "none"),
+    ("inverted-colors", "none inverted", "none"),
+    ("scripting", "none initial-only enabled", "enabled"),
+    ("color-gamut", "srgb p3 rec2020", "srgb"),
+    ("dynamic-range", "standard high", "standard"),
+    ("video-dynamic-range", "standard high", "standard"),
+    ("update", "none slow fast", "fast"),
+    (
+        "display-mode",
+        "fullscreen standalone minimal-ui browser picture-in-picture window-controls-overlay",
+        "browser",
+    ),
+    ("overflow-block", "none scroll paged", "scroll"),
+    ("overflow-inline", "none scroll", "scroll"),
+    ("scan", "interlace progressive", "progressive"),
+    ("-ms-high-contrast", "none active", "none"),
+];
 
 fn consume_unknown(input: &mut Parser) -> Condition {
     while input.next().is_ok() {}
@@ -798,42 +897,97 @@ fn range_feature(input: &mut Parser, container: bool) -> Res<Condition> {
         return Ok(first);
     }
     let op = operator(input)?;
+    // Both have to point the same way.
+    let up = |op: Op| matches!(op, Op::Lt | Op::Le);
+    if op == Op::Eq || turned == Op::Eq || up(op) == up(turned) {
+        return err();
+    }
     Ok(Condition::And(vec![first, range(input, f, op, container)?]))
+}
+
+/// Whether a media query can be parsed.
+pub(crate) fn is_media_query(input: &mut Parser) -> bool {
+    parse_query(input).is_ok() && input.is_exhausted()
 }
 
 /// Evaluates the condition of an `@supports` rule, as `CSS.supports(text)`
 /// does. That one also takes a declaration without parentheses.
 pub fn supports_condition(text: &str) -> bool {
-    let whole = |text: &str| supports_prelude(&mut Parser::new(text)).unwrap_or(false);
+    let whole = |text: &str| {
+        let none = Namespaces::default();
+        supports_prelude(&mut Parser::new(text), &none).unwrap_or(false)
+    };
     whole(text) || whole(&format!("({text})"))
 }
 
+/// The at-rules that this crate knows, for `at-rule()` in `@supports`.
+const AT_RULES: &[&str] = &[
+    "container",
+    "counter-style",
+    "font-face",
+    "import",
+    "keyframes",
+    "layer",
+    "media",
+    "namespace",
+    "property",
+    "scope",
+    "starting-style",
+    "supports",
+    "-webkit-keyframes",
+];
+/// For `font-format()` and `font-tech()`: what the fonts of pages can be.
+const FONT_FORMATS: &[&str] = &["collection", "opentype", "truetype", "woff", "woff2"];
+const FONT_TECHS: &[&str] = &[
+    "color-colrv0",
+    "color-colrv1",
+    "color-sbix",
+    "features-opentype",
+    "variations",
+];
+
 /// Evaluates an `@supports` prelude.
-pub(crate) fn supports_prelude(input: &mut Parser) -> Res<bool> {
+pub(crate) fn supports_prelude(input: &mut Parser, namespaces: &Namespaces) -> Res<bool> {
     let c = condition(input, 0, &|i, function| {
         let start = i.position();
-        match function {
-            Some(f) if f.eq_ignore_ascii_case("selector") => {
-                Condition::Fixed(i.try_parse(crate::selector::parse_selectors).is_ok())
-            }
-            Some(_) => {
+        // What is not understood is not supported; the opposite is true then.
+        Condition::Fixed(match function {
+            Some(f) => {
+                let is = |s: &str| f.eq_ignore_ascii_case(s);
+                let one_of = |i: &mut Parser, all: &[&str]| {
+                    i.expect_ident_cloned()
+                        .is_ok_and(|w| all.iter().any(|a| w.eq_ignore_ascii_case(a)))
+                        && i.is_exhausted()
+                };
+                let known = match () {
+                    _ if is("selector") => supports_strictly(i, namespaces),
+                    _ if is("font-format") => one_of(i, FONT_FORMATS),
+                    _ if is("font-tech") => one_of(i, FONT_TECHS),
+                    _ if is("at-rule") => {
+                        let word = match i.next() {
+                            Ok(Token::AtKeyword(w)) => Some(w.clone()),
+                            _ => None,
+                        };
+                        word.is_some_and(|w| AT_RULES.iter().any(|a| w.eq_ignore_ascii_case(a)))
+                            && i.is_exhausted()
+                    }
+                    _ => false,
+                };
                 while i.next().is_ok() {}
-                Condition::Fixed(false)
+                known
             }
             None => {
-                let Ok(name) = i.try_parse(|i| -> Res<_> {
+                let name = i.try_parse(|i| -> Res<_> {
                     let n = i.expect_ident_cloned()?;
                     i.expect_colon()?;
                     Ok(n)
-                }) else {
-                    return Condition::Unknown;
-                };
+                });
                 while i.next().is_ok() {}
                 let text = i.slice_from(start);
                 let value = text.split_once(':').map_or("", |v| v.1);
-                Condition::Fixed(crate::declarations::supports_property(&name, value))
+                name.is_ok_and(|n| crate::declarations::supports_property(&n, value))
             }
-        }
+        })
     })?;
     input.expect_exhausted()?;
     // Nothing in here depends on the context.

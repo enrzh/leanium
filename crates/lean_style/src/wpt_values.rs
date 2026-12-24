@@ -10,7 +10,8 @@ use lean_dom::NodeId;
 
 use crate::properties::Value;
 use crate::shorthands::{Flow, Property};
-use crate::values::{List, TransformOp};
+use crate::space::matrix;
+use crate::values::TransformOp;
 use crate::*;
 
 /// What the scripts are made of, as far as it is needed.
@@ -354,38 +355,6 @@ fn parts(page: &str, open: &str, close: &str) -> String {
     out
 }
 
-fn matrix(list: &List<TransformOp>, w: f32, h: f32) -> [f32; 6] {
-    let mut m = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for op in list.iter() {
-        let n = match op {
-            TransformOp::Matrix(n) => *n,
-            TransformOp::Translate(x, y) => [1.0, 0.0, 0.0, 1.0, x.resolve(w), y.resolve(h)],
-            TransformOp::Scale(x, y) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
-            TransformOp::Rotate(a) => {
-                let (s, c) = a.to_radians().sin_cos();
-                [c, s, -s, c, 0.0, 0.0]
-            }
-            TransformOp::Skew(x, y) => [
-                1.0,
-                y.to_radians().tan(),
-                x.to_radians().tan(),
-                1.0,
-                0.0,
-                0.0,
-            ],
-        };
-        m = [
-            m[0] * n[0] + m[2] * n[1],
-            m[1] * n[0] + m[3] * n[1],
-            m[0] * n[2] + m[2] * n[3],
-            m[1] * n[2] + m[3] * n[3],
-            m[0] * n[4] + m[2] * n[5] + m[4],
-            m[1] * n[4] + m[3] * n[5] + m[5],
-        ];
-    }
-    m
-}
-
 /// A value as text, with the box for transforms.
 fn show(style: &ComputedStyle, property: &str) -> String {
     let current = style.text.color;
@@ -412,14 +381,17 @@ fn show(style: &ComputedStyle, property: &str) -> String {
         let v = match &v {
             Value::Transform(l) if !l.is_empty() => {
                 let px = |s: &Size| s.resolve(0.0).unwrap_or(100.0);
-                format!(
-                    "{:?}",
-                    matrix(l, px(&style.layout.width), px(&style.layout.height))
-                )
+                let size = (px(&style.layout.width), px(&style.layout.height));
+                format!("{:?}", matrix(std::iter::once(l), size.0, size.1))
             }
-            Value::Rotate(l) if matches!(l[..], [TransformOp::Rotate(0.0)]) => {
-                "Rotate(List(Some([Rotate(0.0)])))".into()
+            Value::Rotate(l) if !l.space().is_empty() => {
+                let m = matrix(std::iter::once(l), 0.0, 0.0);
+                match m[0] + m[5] + m[10] > 2.99999 {
+                    true => "no turn".into(),
+                    false => format!("{m:?}"),
+                }
             }
+            Value::Rotate(l) if matches!(l[..], [TransformOp::Rotate(0.0)]) => "no turn".into(),
             v => format!("{v:?}"),
         };
         let current = format!("Rgba({current:?})");
@@ -560,7 +532,7 @@ struct Score {
     wrong: usize,
     /// Needs a property or value that the engine does not know.
     unknown: usize,
-    /// Needs 3D transforms.
+    /// Has 3D transforms; those are counted above, too.
     deep: usize,
 }
 
@@ -687,10 +659,7 @@ impl Runner {
             .chain(points.iter().flat_map(|p| all_values(&p.1)));
         let used: Vec<(String, String)> = used.map(|(p, v)| (p, v.text())).collect();
         let n: usize = points.iter().map(|p| all_values(&p.1).len()).sum();
-        if used.iter().any(|(p, v)| is_3d(p, v)) {
-            self.score.deep += n;
-            return;
-        }
+        self.score.deep += n * usize::from(used.iter().any(|(p, v)| is_3d(p, v)));
         let fits = |(p, v): &(String, String)| {
             v.is_empty()
                 || p.starts_with("--")

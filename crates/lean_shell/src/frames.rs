@@ -54,6 +54,7 @@ pub(crate) use blank::{blank, Origin as BlankOrigin};
 pub(crate) use lead::{Asker, Lead, Whom};
 pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Step, Target, Wish};
 
+pub(crate) use child::LINE;
 use child::{Around, Birth, Leave, Near, State};
 use windows::Desk;
 
@@ -478,7 +479,7 @@ impl Frames {
     fn spawn(&mut self, index: usize, live: impl FnOnce() + Send + 'static) {
         let f = &mut self.list[index];
         let thread = std::thread::Builder::new().name("frame".into()).stack_size(8 << 20);
-        match thread.spawn(live) {
+        match thread.spawn(lean_sys::same_job(live)) {
             Ok(thread) => {
                 // The one before has nothing to do any more.
                 let _ = f.thread.replace(thread).map(JoinHandle::join);
@@ -758,6 +759,15 @@ impl Frames {
         self.hidden = hidden;
         for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
             mail.order(Order::Visible(!hidden));
+        }
+    }
+
+    pub fn reduce_motion(&mut self, on: bool) {
+        if let Some(launch) = &mut self.launch {
+            launch.options.reduced_motion = on;
+        }
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::ReduceMotion(on));
         }
     }
 

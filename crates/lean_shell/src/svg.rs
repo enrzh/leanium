@@ -20,7 +20,8 @@ use lean_dom::{atoms as a, Atom, Document, Namespace, NodeId};
 use lean_layout::{ResolvedImage, Size};
 use lean_paint::{FontContext, ImageStore};
 use lean_style::{
-    ComputedStyle, Display, FontFamily, FontStyle, Rgba, StyleMap, TextStyle, Url, Visibility, PAINT_PROPERTIES,
+    ComputedStyle, Display, FontFamily, FontStyle, MaskType, Rgba, StyleMap, TextStyle, Url, VectorEffect, Visibility,
+    PAINT_PROPERTIES,
 };
 
 use crate::security::PageSecurity;
@@ -240,6 +241,8 @@ struct Writer<'a> {
     elsewhere: Vec<(Rc<File>, String)>,
     /// In front of all ids.
     prefix: &'a str,
+    /// How much larger the picture is than the `viewBox` says.
+    scale: f32,
     failed: bool,
 }
 
@@ -300,6 +303,52 @@ impl Writer<'_> {
         if new("letter-spacing", |a, b| a.letter_spacing == b.letter_spacing) && (t.letter_spacing != 0.0 || above.is_some()) {
             let _ = write!(css, "letter-spacing:{}px;", t.letter_spacing);
         }
+    }
+
+    /// `usvg` does not know `vector-effect: non-scaling-stroke`: writes the
+    /// lengths of a stroke smaller by what they are going to be scaled.
+    /// SEAM: where both directions are scaled differently, or a `<use>` scales
+    /// too, the line has another width than it should.
+    fn fixed_stroke(&self, node: NodeId, css: &mut String) {
+        let mut scale = self.scale;
+        for n in std::iter::once(node).chain(self.doc.ancestors(node)) {
+            if self.doc.namespace(n) != Some(Namespace::Svg) || self.doc.tag_name(n) == Some("svg") {
+                break;
+            }
+            let own = self.styles.get(n).and_then(|s| matrix(s));
+            let own = own.as_deref().or_else(|| self.doc.attr_by_name(n, "transform"));
+            scale *= own.map_or(1.0, growth);
+        }
+        if !(scale > 1e-6 && scale.is_finite()) || (scale - 1.0).abs() < 1e-4 {
+            return;
+        }
+        for (property, usual) in [("stroke-width", Some("1")), ("stroke-dasharray", None), ("stroke-dashoffset", None)] {
+            let Some(value) = self.stroke_value(node, property).or(usual.map(str::to_owned)) else { continue };
+            let lengths = value.split([' ', ',']).filter(|v| !v.is_empty()).map(|v| {
+                let v = v.strip_suffix("px").unwrap_or(v).parse::<f32>().ok()?;
+                Some(format!("{}", v / scale))
+            });
+            if let Some(lengths) = lengths.take(1000).collect::<Option<Vec<_>>>() {
+                let _ = write!(css, "{property}:{};", lengths.join(" "));
+            }
+        }
+    }
+
+    /// A property of strokes, from the element or what it inherits from.
+    fn stroke_value(&self, node: NodeId, property: &str) -> Option<String> {
+        let custom = PAINT_PROPERTIES.iter().find(|p| p.0 == property)?.1;
+        let of = |n: NodeId| self.styles.get(n).and_then(|s| s.custom_property(custom));
+        for n in std::iter::once(node).chain(self.doc.ancestors(node)) {
+            let style = self.styles.get(n).map(|s| &**s);
+            let text = self.doc.attr_by_name(n, "style").unwrap_or("");
+            let written = text.split(';').filter_map(|d| d.split_once(':')).rfind(|d| d.0.trim() == property);
+            let sheet = of(n).filter(|v| self.doc.parent(n).and_then(of) != Some(*v));
+            let value = written.map(|d| d.1).or(sheet).or_else(|| self.doc.attr_by_name(n, property));
+            if let Some(v) = value {
+                return Some(substitute(v, style).trim().to_owned());
+            }
+        }
+        None
     }
 
     fn in_text(&self, node: NodeId) -> bool {
@@ -469,6 +518,14 @@ impl Writer<'_> {
                 _ => {}
             }
         }
+        if let Some(x) = style.and_then(|s| s.rare.extra.as_deref()) {
+            if name == "mask" && x.mask_type == MaskType::Alpha {
+                css.push_str("mask-type:alpha;");
+            }
+            if x.vector_effect == VectorEffect::NonScalingStroke {
+                self.fixed_stroke(node, &mut css);
+            }
+        }
         if !css.is_empty() {
             self.attribute("style", &css);
         }
@@ -521,6 +578,34 @@ fn matrix(style: &ComputedStyle) -> Option<String> {
     }
     let _ = write!(all, " translate({} {})", -x, -y);
     Some(all)
+}
+
+/// How much a `transform` attribute makes things larger, as the mean of both
+/// directions.
+fn growth(transform: &str) -> f32 {
+    let mut area = 1.0f32;
+    for step in transform.split(')') {
+        let Some((name, inside)) = step.split_once('(') else { break };
+        let v: Vec<f32> = inside.split([' ', ',']).filter_map(|v| v.trim().parse().ok()).take(6).collect();
+        area *= match (name.trim_matches([' ', ',']), &v[..]) {
+            ("scale", [x]) => x * x,
+            ("scale", [x, y, ..]) => x * y,
+            ("matrix", [a, b, c, d, ..]) => a * d - b * c,
+            _ => 1.0,
+        };
+    }
+    area.abs().sqrt()
+}
+
+/// How much larger a drawing of a size is than its `viewBox`.
+fn view_scale(doc: &Document, svg: NodeId, (w, h): (f32, f32)) -> f32 {
+    let Some(view) = view_box(doc, svg) else { return 1.0 };
+    let (x, y) = (w / view.0, h / view.1);
+    match doc.attr_by_name(svg, "preserveAspectRatio") {
+        Some(v) if v.trim() == "none" => (x * y).sqrt(),
+        Some(v) if v.trim().ends_with("slice") => x.max(y),
+        _ => x.min(y),
+    }
 }
 
 /// The numbers of a `viewBox` that give a size.
@@ -588,6 +673,7 @@ fn serialize(
         files: Some(files),
         elsewhere: Vec::new(),
         prefix: "",
+        scale: view_scale(doc, svg, size),
         failed: false,
     };
     w.element(svg, Some(size), 0);
@@ -622,6 +708,7 @@ fn serialize(
             files: None,
             elsewhere: Vec::new(),
             prefix: &file.prefix,
+            scale: 1.0,
             failed,
         };
         while let Some(id) = w.wanted.pop() {
@@ -804,6 +891,23 @@ mod tests {
     }
 
     /// Classes as Tailwind makes them, with colours that `usvg` cannot read.
+    #[test]
+    fn strokes_can_keep_their_width() {
+        let svg = |inside: &str| {
+            let html = format!("<style>.n{{vector-effect:non-scaling-stroke}} mask{{mask-type:alpha}}</style><svg width=80 height=40 viewBox='0 0 8 4'>{inside}</svg>");
+            draw(&html).0
+        };
+        let has = |inside: &str, want: &str| {
+            let out = svg(inside);
+            assert!(out.contains(want), "{want} in {out}");
+        };
+        has("<path class=n d='M0 0h1' stroke-width=2 />", "stroke-width:0.2;");
+        has("<path class=n d='M0 0h1'/>", "stroke-width:0.1;");
+        has("<g stroke-width=3 transform='scale(2)'><path class=n transform='rotate(9) scale(1.5,1.5)' style='stroke-dasharray:3px,6' d='M0 0h1'/></g>", "stroke-width:0.1;stroke-dasharray:0.1 0.2;");
+        assert!(!svg("<path d='M0 0h1' stroke-width=2 />").contains("stroke-width:"));
+        has("<mask id=m><path d='M0 0h1'/></mask>", "mask-type:alpha");
+    }
+
     #[test]
     fn any_color_works() {
         let (text, _) = draw(

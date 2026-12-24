@@ -55,6 +55,7 @@ mod serialize;
 mod short_text;
 mod shorthands;
 mod slots;
+mod space;
 mod state;
 mod stylesheet;
 mod timing;
@@ -73,7 +74,7 @@ pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
 pub use declarations::{supports_property, PAINT_PROPERTIES};
-pub use declared::{check_declaration, DeclarationCheck};
+pub use declared::{check_declaration, condition_text, DeclarationCheck};
 pub use dropped::DroppedCss;
 pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};
@@ -82,8 +83,8 @@ pub use media::{supports_condition, MediaQueryList};
 pub use more::{
     ClipMargin, ColorSchemes, EastAsianSet, EmphasisPosition, EmphasisStyle, FloatShape,
     FontPalette, FontSetting, FontSizeAdjust, HangingSet, HyphenLimits, ImageRepeat, ImageSide,
-    ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition, OffsetRotate, TextBoxEdge,
-    TextSizeAdjust, TouchAction,
+    ImageSides, ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition, OffsetRotate,
+    TextBoxEdge, TextSizeAdjust, TouchAction,
 };
 pub use motion::{
     AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, Time,
@@ -98,6 +99,7 @@ pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
 pub use selector::{is_style_rule, supports_selector};
 pub use serialize::{grid_value, property_value};
+pub use space::{Matrix4, SpaceOp, Transforms};
 pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,

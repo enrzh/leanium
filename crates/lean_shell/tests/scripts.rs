@@ -476,6 +476,33 @@ fn endless_pages_end() {
     assert!(t.elapsed() < options().scripts.budget, "{:?}", t.elapsed());
 }
 
+/// Who waits for words has as many frames as there is time for, and sees what
+/// moves; any other picture is taken as if no time went by.
+#[test]
+fn a_test_has_frames_and_animations() {
+    let html = r#"<!doctype html><style>#a { opacity: 1; transition: opacity 1s linear }</style><body><p id=p></p><i id=a></i><i id=b></i><script>
+        let n = 0; const list = [];
+        const b = document.getElementById('b'), a = document.getElementById('a'), of = (e, p) => getComputedStyle(e)[p];
+        const x = b.animate({ marginLeft: ['0px', '100px'] }, 1000);
+        x.pause(); x.currentTime = 500;
+        list.push(of(b, 'marginLeft')); of(a, 'opacity'); a.style.opacity = 0; list.push(of(a, 'opacity'));
+        a.ontransitionend = (e) => { list.push(e.propertyName, of(a, 'opacity')); p.textContent = list.join(); console.log('all ' + 'done') };
+        const frame = () => { n++; if (n === 30) list.push(of(a, 'opacity') > 0.3 && of(a, 'opacity') < 0.7); requestAnimationFrame(frame) };
+        requestAnimationFrame(frame);
+        </script></body>"#;
+    let mut opts = options();
+    opts.scripts.budget = Duration::from_secs(20);
+    opts.scripts.until = Until::Console("all done".into());
+    let t = Instant::now();
+    let (page, _) = load_with(html, Vec::new(), &opts);
+    let r = report(&page);
+    assert_eq!(text(&page, "p"), "50px,1,true,opacity,0");
+    assert!(!r.timed_out && (50..90).contains(&r.frames), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let page = load(html, Vec::new());
+    assert_eq!((text(&page, "p").as_str(), report(&page).frames), ("", 10));
+}
+
 /// While a request is under way, timers run in real time: a timeout must not
 /// win against an answer that is on its way.
 #[test]
@@ -612,4 +639,17 @@ fn grids_as_computed_styles() {
     );
     let want = "[a] 50px 250px|\"x y\"|dense|1 / span 2|[a] 50px 1fr|[a] 50px 100px";
     assert_eq!(text(&page, "out"), want);
+}
+
+/// A captured page has the entries that its scripts make.
+#[test]
+fn captured_pages_go_back() {
+    let page = load(
+        "<p id=out><script>const heard = [], to = [-1, -1, 2, -9]; addEventListener('popstate', e => {
+         heard.push(e.state + location.hash); to.length ? history.go(to.shift()) : 0; out.textContent = heard.join() });
+         history.replaceState('a', ''); history.pushState('b', '', '#b'); history.pushState('c', '', '#c'); history.go(to.shift());
+         setTimeout(() => navigation.back().finished.then(() => out.textContent += ' ' + history.state), 100)</script>",
+        vec![],
+    );
+    assert_eq!(text(&page, "out"), "b#b,a,c#c,b#b b");
 }

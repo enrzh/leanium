@@ -23,6 +23,7 @@
 //! `lean_js` offers no hooks for typed input events, navigation and history
 //! yet. `session/bridge.js` adds them; see there.
 
+mod again;
 mod driver;
 mod edit;
 pub(crate) mod files;
@@ -34,7 +35,12 @@ mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod layers;
+mod moves;
+mod order;
+mod play;
 mod sheets;
+mod states;
 pub(crate) mod view;
 
 use std::cell::RefCell;
@@ -50,7 +56,7 @@ use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, Mut
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
-use lean_paint::{FontContext, ImageStore, Rect};
+use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub(crate) use driver::drive;
@@ -60,6 +66,7 @@ pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
+pub use layers::{Moved, Piece};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
@@ -88,6 +95,7 @@ use crate::shadow::{above, around, below, is_connected as connected, walk_shown}
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
+use states::States;
 use view::{Images, LiveHost, View};
 
 /// Script tasks run for about this long before the page looks at its input
@@ -132,6 +140,14 @@ pub struct SessionOptions {
     /// Pages that hear each other on `BroadcastChannel`s if they have the same
     /// origin. Options that are cloned for every page of a profile share it.
     pub group: BroadcastGroup,
+    /// Those of [`Navigation::refreshes`]. Set with the document.
+    pub refreshes: u32,
+    /// CSS animations and transitions take place. Without, they are as if there
+    /// were none.
+    pub animations: bool,
+    /// The user wants less motion, as pages see it in
+    /// `prefers-reduced-motion`. [`Command::ReduceMotion`] tells of changes.
+    pub reduced_motion: bool,
 }
 
 impl Default for SessionOptions {
@@ -145,6 +161,9 @@ impl Default for SessionOptions {
             image_patience: Duration::from_millis(100),
             script_cookies: None,
             group: BroadcastGroup::default(),
+            refreshes: 0,
+            animations: true,
+            reduced_motion: false,
         }
     }
 }
@@ -155,7 +174,7 @@ impl Command {
     pub(crate) fn is_activation(&self) -> bool {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
-            Command::Key { key, down, .. } => *down && *key != Key::Escape,
+            Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { .. } => true,
             _ => false,
         }
@@ -181,6 +200,9 @@ pub struct Navigation {
     /// When the user did what leads there, if that was just before. A page may
     /// start one download for each.
     pub touched: Option<Instant>,
+    /// How many pages in a row have led here by `<meta http-equiv=refresh>`,
+    /// without the user having done anything in them.
+    pub refreshes: u32,
 }
 
 impl Navigation {
@@ -221,6 +243,8 @@ impl Cancel {
 /// to the viewport.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Whether the user wants less motion.
+    ReduceMotion(bool),
     /// The pointer moved or a button changed.
     Mouse {
         /// What happened.
@@ -470,6 +494,7 @@ impl Arrived {
     ) -> Result<Reply, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
+        options.refreshes = to.refreshes;
         if to.cache_mode != CacheMode::Default {
             options.load.cache_mode = to.cache_mode;
         }
@@ -723,6 +748,10 @@ struct Pending {
     changes: Vec<StyleChange>,
     /// The changes are not known; style everything.
     all: bool,
+    /// Nodes that are gone, and whether there were more of them: others may have
+    /// their ids by now.
+    freed: Vec<NodeId>,
+    more_freed: bool,
     /// The window has another size.
     size: bool,
     /// The page has to be laid out from scratch.
@@ -759,6 +788,10 @@ fn displayed(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
         .filter(|&n| doc.is_element(n))
         .all(|n| styles.get(n).is_some_and(|s| s.layout.display != Display::None))
 }
+
+/// Longer addresses that a script gives its page are not kept, as in other
+/// browsers.
+const MOST_URL: usize = 2 << 20;
 
 /// Whether a document may claim to be at `to` without a load
 /// (`history.pushState`; "can have its URL rewritten" in the HTML standard).
@@ -906,6 +939,8 @@ pub struct PageSession<'a> {
     engine: Engine,
     /// The document while it is not complete; a script engine takes it over.
     loading: Option<Loading>,
+    /// Whether it leads elsewhere by itself.
+    again: again::Again,
     /// The engine could not be started.
     no_engine: bool,
     /// `document.referrer`.
@@ -936,6 +971,8 @@ pub struct PageSession<'a> {
     /// Number of the current history entry, and the last one given out.
     entry: u32,
     last_entry: u32,
+    /// What script has written into the entries, by their number.
+    states: States,
     title: String,
     bridge: Option<Bridge>,
     before: Option<Before>,
@@ -1018,6 +1055,7 @@ impl<'a> PageSession<'a> {
         let base = security.base(&Document::new());
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
+        cx.reduced_motion = options.reduced_motion;
         let cookies = options.script_cookies.clone();
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
@@ -1056,6 +1094,10 @@ impl<'a> PageSession<'a> {
             shown: (false, false),
             touched: None,
             states_changed: Vec::new(),
+            states_told: Vec::new(),
+            shows_focus: true,
+            moves: moves::Moves::new(options.animations),
+            plays: Default::default(),
             arrived: Vec::new(),
             fonts,
             images: Images {
@@ -1066,11 +1108,11 @@ impl<'a> PageSession<'a> {
                 drawings: RefCell::new(Drawings::new(&security)),
             },
             scroll: (0.0, 0.0),
-            may_lead: false,
             messages: Vec::new(),
             page_moved: false,
             glides: glide::Glides::new(visible),
             scrolled: Vec::new(),
+            journal: None,
             start: Default::default(),
             index: RefCell::default(),
             until: None,
@@ -1091,6 +1133,7 @@ impl<'a> PageSession<'a> {
         Some(PageSession {
             engine: Engine::Still(Box::new(document)),
             loading: Some(loading),
+            again: Default::default(),
             no_engine: false,
             referrer: referrer.clone(),
             unread: false,
@@ -1110,6 +1153,7 @@ impl<'a> PageSession<'a> {
             url: current,
             entry: 0,
             last_entry: 0,
+            states: States::default(),
             title: String::new(),
             bridge: None,
             before: None,
@@ -1224,14 +1268,14 @@ impl<'a> PageSession<'a> {
     fn free(self) -> PageSession<'static> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
-            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
+            engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
-            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
+            engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
         }
@@ -1350,6 +1394,7 @@ impl<'a> PageSession<'a> {
         let (services, view) = (&self.services, &self.view);
         let opts = Rc::new(self.options.load.clone());
         let clock = Clock::real();
+        view.borrow_mut().moves.follow_clock(clock);
         let cx = view.borrow().cx.clone();
         let shell = ShellHost::new(services.clone(), clock, cx, opts.scripts.console, opts.scripts.budget);
         let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
@@ -1496,7 +1541,7 @@ impl<'a> PageSession<'a> {
                     if followed {
                         v.follow(doc, sheets);
                     } else {
-                        v.style_all(doc, sheets);
+                        v.style_all(doc, sheets, None);
                     }
                 }
             });
@@ -1509,10 +1554,13 @@ impl<'a> PageSession<'a> {
         }
         // The styles are up to date from here on.
         self.pending.all = false;
+        self.pending.more_freed = false;
+        self.pending.freed.clear();
         self.pending.changes.clear();
         self.pending.layout = true;
         let root = self.engine.doc(|d| d.root());
         self.find_assets(&[root]);
+        self.tell_fonts();
         let until = Instant::now() + self.options.image_patience;
         while self.assets.in_flight > 0 && Instant::now() < until {
             if cancel.is_cancelled() {
@@ -1671,6 +1719,9 @@ impl<'a> PageSession<'a> {
 
     /// Whether a script waits for [`animate`](Self::animate).
     pub fn wants_animation(&self) -> bool {
+        if self.moves_at().is_some_and(|t| t <= Instant::now()) {
+            return true;
+        }
         match &self.engine {
             Engine::Live(l) => {
                 self.visible && !self.parked && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
@@ -1693,8 +1744,15 @@ impl<'a> PageSession<'a> {
             && (l.wants_layout_delivery() || self.is_outdated() || self.place() != self.observed)
     }
 
-    /// When [`run`](Self::run) should be called even without input.
+    /// When [`run`](Self::run) should be called even without input, or
+    /// [`animate`](Self::animate) once it [is wanted](Self::wants_animation).
     pub fn wake_at(&self, now: Instant) -> Option<Instant> {
+        // Once that has come it is for `animate`.
+        self.wakes(now).into_iter().chain(self.moves_at().filter(|t| *t > now)).min()
+    }
+
+    /// The same without what CSS moves.
+    fn wakes(&self, now: Instant) -> Option<Instant> {
         if self.frozen || self.is_gone() {
             return None;
         }
@@ -1718,6 +1776,12 @@ impl<'a> PageSession<'a> {
         if self.unread || self.has_frame_news() {
             add(Some(now));
         }
+        if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
+            // Once that has come it is for `animate`.
+            add(self.view.borrow().glides.due().filter(|t| *t > now));
+        }
+        add(self.plays_at());
+        add(self.again_at(now));
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -1812,16 +1876,22 @@ impl<'a> PageSession<'a> {
     /// Whether [`take_canvas_damage`](Self::take_canvas_damage) may have
     /// something.
     pub fn has_drawn(&self) -> bool {
-        self.view.borrow().images.canvases.borrow().is_drawn()
+        let v = self.view.borrow();
+        let drawn = v.images.canvases.borrow().is_drawn();
+        drawn || !v.plays.damage.is_empty()
     }
 
-    /// What scripts have drawn on canvases since the last call, in pixels of
-    /// each: the pictures in [`paint`](Self::paint) have changed without a new
+    /// What scripts have drawn on canvases since the last call, and where
+    /// pictures have moved, in pixels of each: the pictures in [`paint`](Self::paint) have changed without a new
     /// layout.
     pub fn take_canvas_damage(&mut self) -> Vec<(lean_paint::ImageId, lean_paint::DeviceRect)> {
-        let v = self.view.borrow();
+        let v = &mut *self.view.borrow_mut();
+        let mut out = std::mem::take(&mut v.plays.damage);
         let canvases = &mut *v.images.canvases.borrow_mut();
-        if canvases.is_drawn() { canvases.take_damage() } else { Vec::new() }
+        if canvases.is_drawn() {
+            out.append(&mut canvases.take_damage());
+        }
+        out
     }
 
     /// The images that stand for `<iframe>` elements which look different since
@@ -1905,6 +1975,10 @@ impl<'a> PageSession<'a> {
         if self.is_gone() {
             return;
         }
+        if let Command::ReduceMotion(on) = command {
+            // Not worth to thaw a page for.
+            return self.reduce_motion(on);
+        }
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -1913,6 +1987,7 @@ impl<'a> PageSession<'a> {
             self.touch(now);
         }
         match command {
+            Command::ReduceMotion(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
@@ -1935,7 +2010,7 @@ impl<'a> PageSession<'a> {
             Command::Fragment(f) => {
                 let mut to = self.url.clone();
                 to.set_fragment(Some(&f));
-                self.go_to_fragment(to);
+                self.go_to_fragment(to, None);
             }
             Command::Eval(source) => {
                 let result = match &mut self.engine {
@@ -1965,6 +2040,8 @@ impl<'a> PageSession<'a> {
         if !self.visible && now >= self.freeze_at(now) {
             return self.freeze();
         }
+        self.view.borrow_mut().end_frame();
+        self.play(now);
         let mut arrived = false;
         let was_parsing = self.is_parsing();
         self.unread = false;
@@ -1995,6 +2072,8 @@ impl<'a> PageSession<'a> {
         self.follow_frames();
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
+        self.tell_fonts();
+        self.go_again(now);
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
@@ -2006,14 +2085,17 @@ impl<'a> PageSession<'a> {
         if !self.wants_animation() {
             return;
         }
+        let now = Instant::now();
+        self.begin_frame(now);
         {
             let v = &mut *self.view.borrow_mut();
-            let now = Instant::now();
             v.framed_at = Some(now);
             v.glide(now);
         }
         self.page_moved();
-        self.tell_scrolled();
+        self.tell_scrolled(Instant::now());
+        self.move_on(now);
+        self.tell_moves();
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
@@ -2038,6 +2120,7 @@ impl<'a> PageSession<'a> {
 
     /// Collects what a script has done: changes, messages, output.
     fn after_script(&mut self) {
+        self.view.borrow_mut().end_task();
         for _ in 0..50 {
             let mutations = match &mut self.engine {
                 Engine::Live(l) => l.take_mutations(),
@@ -2046,6 +2129,7 @@ impl<'a> PageSession<'a> {
             self.follow_security();
             self.follow_opening();
             self.absorb(mutations);
+            self.pending.changes.append(&mut self.view.borrow_mut().states_told);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
                 (std::mem::take(&mut v.messages), std::mem::take(&mut v.console))
@@ -2061,6 +2145,7 @@ impl<'a> PageSession<'a> {
                 self.message(m);
             }
         }
+        self.follow_iterations();
         if self.listens_now() != self.listens {
             self.update_listens();
         }
@@ -2136,7 +2221,7 @@ impl<'a> PageSession<'a> {
                 if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
                     let bare = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_owned();
                     if url.fragment().is_some() && bare(&url) == bare(&self.url) {
-                        return self.go_to_fragment(url);
+                        return self.go_to_fragment(url, None);
                     }
                     self.navigate(url, None, false, arg(1) == "1", None, false);
                 }
@@ -2159,22 +2244,24 @@ impl<'a> PageSession<'a> {
             }
             "reload" => self.updates.push(Update::Reload(self.security.space())),
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
+            "fragment" => self.follow_fragment(),
             "opened" => {
                 let own = |u: &Url| u.origin().ascii_serialization() == self.security.origin().to_string();
                 if let Some(url) = Url::parse(&arg(0)).ok().filter(own) {
                     self.same_document(url, self.entry, false);
                 }
             }
-            "hash" | "push" | "replace" => {
+            "push" | "replace" => {
                 // The script behind this message runs in the page.
-                let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(&self.page_url, u)) else { return };
-                let hash = m.kind == "hash";
-                let push = m.kind == "push" || (hash && arg(1) != "1");
-                let state = number(if hash { 2 } else { 1 }) as u32;
-                self.same_document(url, state, push);
-                if hash {
-                    self.follow_fragment();
+                let text = arg(0);
+                if text.len() > MOST_URL {
+                    return self.security.warn("the address of a script is too long for the history: the one before stays".into());
                 }
+                let Some(url) = Url::parse(&text).ok().filter(|u| may_become(&self.page_url, u)) else { return };
+                let push = m.kind == "push";
+                let entry = if push { self.last_entry + 1 } else { self.entry };
+                self.states.put(self.entry, entry, m.state);
+                self.same_document(url, entry, push);
             }
             _ => {}
         }
@@ -2224,7 +2311,7 @@ impl<'a> PageSession<'a> {
                 let look = &mut view.borrow_mut().look;
                 match &news {
                     Some(news) => news.iter().for_each(|n| look.tell(n.clone())),
-                    None => look.forget(),
+                    None => look.lose(),
                 }
                 (dom.adopted_version(), news)
             });
@@ -2238,7 +2325,9 @@ impl<'a> PageSession<'a> {
             }
         }
         if m.overflowed {
+            self.look_again(&m);
             self.pending.all = true;
+            self.pending.more_freed = true;
             self.pending.layout = true;
             self.pending.images = true;
             self.pending.title = true;
@@ -2253,6 +2342,7 @@ impl<'a> PageSession<'a> {
         if m.records.is_empty() {
             return;
         }
+        self.look_again(&m);
         if !self.services.borrow().files.is_empty() {
             self.tidy_files();
         }
@@ -2315,9 +2405,11 @@ impl<'a> PageSession<'a> {
                         p.changes.push(StyleChange::Text { node });
                     }
                     MutationRecord::Freed { node } => {
+                        p.freed.push(node);
                         v.states.remove(node);
                         v.images.by_node.remove(&node);
                         v.scrolls.remove(&node);
+                        v.glides.forget(node);
                     }
                 }
             }
@@ -2401,7 +2493,9 @@ impl<'a> PageSession<'a> {
     /// Brings styles and layout up to date. Returns whether there is a new
     /// layout to paint. Does nothing if nothing changed.
     pub fn refresh(&mut self) -> bool {
-        !self.is_held(Instant::now()) && self.refresh_now()
+        let new = !self.is_held(Instant::now()) && self.refresh_now();
+        self.view.borrow_mut().end_frame();
+        new
     }
 
     /// The same, but a layout for another size of the window stops at `until`.
@@ -2604,6 +2698,7 @@ impl<'a> PageSession<'a> {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         let live = matches!(self.engine, Engine::Live(_));
+        v.keep_time();
         let look = live || !std::mem::replace(&mut self.sheets_done, self.loading.is_none());
         let done = self.sheets_done && !live;
         self.engine.view(|doc, view| {
@@ -2634,13 +2729,16 @@ impl<'a> PageSession<'a> {
             let cx = v.cx.clone();
             let cx = sheets.dress(&cx, Some(&v.states));
             let Some(styles) = v.styles.as_mut().filter(|_| !pending.all) else {
-                v.style_all(doc, sheets);
+                v.style_all(doc, sheets, Some(pending.freed.clone()).filter(|_| !pending.more_freed));
                 return None;
             };
             v.states_changed.clear();
             v.touched = Some(Vec::new());
             if changes.is_empty() && !sheets_changed && !pending.size && !pending.sheets {
                 return Some(v.arrived.iter().map(|n| Change::Content(*n)).collect());
+            }
+            if styles.has_animations() {
+                styles.forget_freed(pending.freed.iter().copied());
             }
             let result = styles.restyle(doc, &cx, sheets.document, changes);
             for_layout(doc, styles, changes, &result, &v.arrived)
@@ -2752,6 +2850,7 @@ impl<'a> PageSession<'a> {
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
+            let mut brought = Vec::new();
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
                 if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
@@ -2778,6 +2877,7 @@ impl<'a> PageSession<'a> {
                         // Script may have loaded it already.
                         if let Some(image) = pictures.by_url.get(&canvas::key(&key, request.mode == crate::security::RequestMode::Cors)) {
                             images.by_url.insert(key.clone(), Some(*image));
+                            brought.push(image.id);
                         }
                     }
                     if !images.by_url.contains_key(&key) {
@@ -2808,6 +2908,7 @@ impl<'a> PageSession<'a> {
                     }
                 }
             });
+            brought.into_iter().for_each(|id| v.may_play(id));
         }
         let mut blobs = Vec::new();
         jobs.retain(|(asset, job)| match asset {
@@ -2920,6 +3021,7 @@ impl<'a> PageSession<'a> {
             v.look.relayout();
         }
         v.images.by_url.insert(url, Some(image));
+        v.may_play(image.id);
         // A layout made for a script lacks the picture.
         v.layout_version = None;
     }
@@ -2942,6 +3044,19 @@ impl<'a> PageSession<'a> {
                 }
             }
         }
+    }
+
+    /// For `document.fonts.ready`: whether fonts are on their way, or here and
+    /// not in use yet.
+    fn tell_fonts(&mut self) {
+        let some = self.assets.fonts_in_flight > 0 || !self.assets.fonts.is_empty();
+        if some == self.services.borrow().fonts_told || self.view.borrow().styles.is_none() {
+            return;
+        }
+        let Engine::Live(l) = &mut self.engine else { return };
+        self.services.borrow_mut().fonts_told = some;
+        l.run(|js| js.set_fonts_loading(some));
+        self.after_script();
     }
 
     /// Registers the fonts that are here once all are, or some have waited a
@@ -2988,6 +3103,19 @@ impl<'a> PageSession<'a> {
         ));
     }
 
+    fn reduce_motion(&mut self, on: bool) {
+        if std::mem::replace(&mut self.view.borrow_mut().cx.reduced_motion, on) == on {
+            return;
+        }
+        self.services.borrow_mut().frames.reduce_motion(on);
+        self.pending.sheets = true;
+        self.assets.sheets.check = true;
+        self.restate();
+        if !self.frozen {
+            self.call("asked()");
+        }
+    }
+
     /// Calls a function of the bridge.
     fn call(&mut self, what: &str) -> Option<lean_js::JsValue> {
         let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) else { return None };
@@ -3024,7 +3152,14 @@ impl<'a> PageSession<'a> {
             self.load_near();
             return self.place_frames();
         }
-        let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
+        let old = {
+            let v = &mut *self.view.borrow_mut();
+            let old = std::mem::replace(&mut v.scroll, (x, y));
+            if old != (x, y) {
+                v.glides.moved(None, Point::new(old.0, old.1), Instant::now() + glide::REST);
+            }
+            old
+        };
         self.show_near();
         self.page_moved();
         self.load_near();
@@ -3044,6 +3179,7 @@ impl<'a> PageSession<'a> {
         }
         self.visible = on;
         self.view.borrow_mut().glides.allowed = on;
+        self.set_playing(on);
         self.frozen = false;
         self.hidden_since = now;
         self.set_activity(if on && !self.parked { Activity::Active } else { self.hidden_activity() });
@@ -3111,7 +3247,8 @@ impl<'a> PageSession<'a> {
             Reliever::Images => {
                 let store = &v.images.store;
                 let canvases = if all { v.images.canvases.borrow_mut().trim() } else { 0 };
-                canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
+                let scratch = if critical { lean_paint::release_scratch() } else { 0 };
+                scratch + canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
             }
             Reliever::Layout => {
                 let live = matches!(self.engine, Engine::Live(_));
@@ -3199,16 +3336,25 @@ impl<'a> PageSession<'a> {
         self.updates.push(Update::SameDocument { url: self.url.to_string(), state, push });
     }
 
-    /// Follows a link to a place of this page.
-    fn go_to_fragment(&mut self, to: Url) {
-        let push = to != self.url;
-        let number = self.call(&format!("hash({},{push})", js_string(to.as_str())));
-        let state = match number {
-            Some(lean_js::JsValue::Number(n)) => n as u32,
-            _ if push => self.last_entry + 1,
-            _ => self.entry,
-        };
-        self.same_document(to, state, push);
+    /// The user goes to a place of this page, by a link if there is one. Script
+    /// may have something else in mind.
+    fn go_to_fragment(&mut self, to: Url, link: Option<NodeId>) {
+        if to == self.url {
+            return self.follow_fragment();
+        }
+        if matches!(&self.engine, Engine::Live(l) if self.bridge.is_some() && l.is_primed()) {
+            if let Some(link) = link {
+                self.point_at(link);
+            }
+            // The rest comes back as messages.
+            self.call(&format!("fragment({})", js_string(to.as_str())));
+            return;
+        }
+        if let Engine::Live(l) = &mut self.engine {
+            l.run(|js| js.restore_history(to.as_str(), None));
+        }
+        self.states.put(self.entry, self.last_entry + 1, Vec::new());
+        self.same_document(to, self.last_entry + 1, true);
         self.follow_fragment();
     }
 
@@ -3245,13 +3391,29 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    fn travel(&mut self, url: &str, state: u32) {
+    fn travel(&mut self, url: &str, entry: u32) {
         let Ok(url) = Url::parse(url) else { return };
-        let hash = url.fragment() != self.url.fragment();
-        self.call(&format!("travel({},{state},{hash})", js_string(url.as_str())));
-        self.set_url(url);
-        self.entry = state;
+        // Before script runs, which may go on from here.
+        self.set_url(url.clone());
+        self.entry = entry;
+        if let Engine::Live(l) = &mut self.engine {
+            let state = self.states.get(entry);
+            l.run(|js| js.restore_history(url.as_str(), state));
+        }
+        self.after_script();
         self.mark_target();
+    }
+
+    /// Asks the page whether the user may leave it for another URL, which it can
+    /// show by itself instead.
+    fn may_leave_for(&mut self, url: &Url, by: NodeId) -> bool {
+        let Engine::Live(l) = &mut self.engine else { return true };
+        if !l.is_primed() {
+            return true;
+        }
+        let go = l.run(|js| js.navigate_event(url.as_str(), false, Some(by))).unwrap_or(true);
+        self.after_script();
+        go
     }
 }
 

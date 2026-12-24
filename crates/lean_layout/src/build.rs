@@ -2629,7 +2629,8 @@ pub fn style_images(
 ) {
     for st in styles {
         let layers = st.visual.background_image.iter();
-        for layer in layers.chain(st.rare.mask_image.iter()) {
+        let border = st.rare.extra.as_deref().map(|x| &x.border_image_source);
+        for layer in layers.chain(st.rare.mask_image.iter()).chain(border) {
             if let BackgroundImage::Url(u) = layer {
                 if !out.contains_key(u) {
                     if let Some(i) = images.url_image(u) {

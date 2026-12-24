@@ -4,7 +4,7 @@
 //! attribute selectors (all operators, `i`/`s` flags), the combinators
 //! descendant, `>`, `+` and `~`, the structural pseudo-classes, `:not()`,
 //! `:is()`, `:where()`, `:has()` and the states of form controls that show in
-//! attributes. States that need a user, such as `:hover`, never match, nor do
+//! attributes. States that nothing here knows, such as `:visited`, never match, nor do
 //! pseudo-elements. Names are those of the style engine, which
 //! `tests/selectors.rs` checks. Anything else is a parse error, which script
 //! sees as a `SyntaxError`.
@@ -108,10 +108,9 @@ enum Simple {
 
 /// Pseudo-classes that are known, but that nothing here has.
 const NEVER: &[&str] = &[
-    "hover", "active", "focus-visible", "visited", "target", "target-within", "indeterminate",
-    "default", "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range",
-    "read-only", "read-write", "autofill", "-webkit-autofill", "fullscreen",
-    "-webkit-full-screen", "picture-in-picture", "local-link", "blank", "active-view-transition",
+    "visited", "target-within", "indeterminate",
+    "default", "valid", "invalid", "in-range", "out-of-range",
+    "read-only", "read-write", "autofill", "-webkit-autofill", "picture-in-picture", "local-link", "blank", "active-view-transition",
     "seeking", "buffering", "stalled", "muted", "volume-locked", "host",
 ];
 
@@ -152,10 +151,17 @@ enum State {
 /// What does not show in the document.
 #[derive(Clone, Copy, Debug)]
 enum LiveState {
+    Target,
+    UserValid,
+    UserInvalid,
+    Fullscreen,
     Modal,
     Popover,
     Focus,
     FocusWithin,
+    FocusVisible,
+    Hover,
+    Active,
     Playing,
     Paused,
 }
@@ -195,6 +201,34 @@ struct Parser<'a, 'd> {
     ended: bool,
 }
 
+/// Takes the comments out. Inside of brackets they part two words.
+fn without_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let (mut quote, mut brackets) = (None, 0);
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        if quote.is_none() && rest.starts_with("/*") {
+            rest = rest[2..].split_once("*/").map_or("", |r| r.1);
+            if brackets > 0 {
+                out.push(' ');
+            }
+            continue;
+        }
+        let mut len = c.len_utf8();
+        match c {
+            '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+            '"' | '\'' if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            '[' if quote.is_none() => brackets += 1,
+            ']' if quote.is_none() => brackets -= 1,
+            _ => {}
+        }
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out
+}
+
 /// Parses a selector list, interning its names in `doc`. `custom` has the names
 /// of the defined custom elements; if one is added, a list with `:defined` in
 /// it has to be parsed again.
@@ -204,6 +238,12 @@ pub(crate) fn parse(
     custom: &FastSet<Atom>,
     live: &Rc<Live>,
 ) -> Result<SelectorList, String> {
+    if src.contains("/*") {
+        let bare = without_comments(src);
+        if !bare.contains("/*") {
+            return parse(&bare, doc, custom, live);
+        }
+    }
     let mut p = Parser {
         src,
         pos: 0,
@@ -446,6 +486,15 @@ impl Parser<'_, '_> {
             "paused" => Simple::Live(LiveState::Paused, self.live.clone()),
             "focus" => Simple::Live(LiveState::Focus, self.live.clone()),
             "focus-within" => Simple::Live(LiveState::FocusWithin, self.live.clone()),
+            "focus-visible" => Simple::Live(LiveState::FocusVisible, self.live.clone()),
+            "hover" => Simple::Live(LiveState::Hover, self.live.clone()),
+            "active" => Simple::Live(LiveState::Active, self.live.clone()),
+            "target" => Simple::Live(LiveState::Target, self.live.clone()),
+            "user-valid" => Simple::Live(LiveState::UserValid, self.live.clone()),
+            "user-invalid" => Simple::Live(LiveState::UserInvalid, self.live.clone()),
+            "fullscreen" | "-webkit-full-screen" => {
+                Simple::Live(LiveState::Fullscreen, self.live.clone())
+            }
             "open" => Simple::Open,
             "has-slotted" => Simple::HasSlotted,
             "heading" => Simple::Heading(Vec::new()),
@@ -1411,6 +1460,13 @@ fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
             LiveState::Popover => live.is_popover(el),
             LiveState::Focus => live.focused() == Some(el),
             LiveState::FocusWithin => live.has_focus_within(doc, el),
+            LiveState::FocusVisible => live.has_visible_focus(el) || live.user(el).focus_visible,
+            LiveState::Hover => live.is_hovered(doc, el) || live.user(el).hover,
+            LiveState::Active => live.is_active(doc, el) || live.user(el).active,
+            LiveState::Target => live.user(el).target,
+            LiveState::UserValid => live.user(el).user_valid,
+            LiveState::UserInvalid => live.user(el).user_invalid,
+            LiveState::Fullscreen => live.fullscreen.get() == Some(el) || live.user(el).fullscreen,
             LiveState::Playing => is_media(doc, el) && live.is_playing(el),
             LiveState::Paused => is_media(doc, el) && !live.is_playing(el),
         },

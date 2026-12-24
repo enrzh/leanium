@@ -31,6 +31,7 @@ use crate::reach::{Points, Reach, Way, MAX_WAYS};
 use crate::restyle::{damage, Damage, StyleChange};
 use crate::rules::FastMap;
 use crate::shorthands::Flow;
+use crate::space::Transforms;
 use crate::stylesheet::{Keyframe, Keyframes};
 use crate::timing::{AnimationPhase, EffectTiming, Moment};
 use crate::values::*;
@@ -180,7 +181,7 @@ pub struct Composited {
     pub opacity: Option<f32>,
     /// `translate`, `rotate`, `scale` and `transform`, to be applied in this
     /// order, if one of them is animated.
-    pub transform: Option<[List<TransformOp>; 4]>,
+    pub transform: Option<[Transforms; 4]>,
 }
 
 /// What [`StyleMap::tick`] found. Keep one for all ticks, then it does not
@@ -766,10 +767,13 @@ enum Cost {
     Restyle,
 }
 
-/// The functions of a transform property.
+/// The functions of a transform property that stays in the plane. How far
+/// others reach on their way is not worked out.
 fn steps(value: &Value) -> Option<&[TransformOp]> {
     match value {
-        Value::Transform(v) | Value::Translate(v) | Value::Rotate(v) | Value::Scale(v) => Some(v),
+        Value::Transform(v) | Value::Translate(v) | Value::Rotate(v) | Value::Scale(v) => {
+            v.space().is_empty().then_some(v)
+        }
         _ => None,
     }
 }
@@ -1564,9 +1568,19 @@ impl Styler {
             }
         }
         rest.for_each_difference(new, |id| {
-            let prop = Prop::Long(id);
-            if !is_fixed(id) && !differ.contains(&prop) {
-                differ.push(prop);
+            let mut add = |id| {
+                let prop = Prop::Long(id);
+                if !is_fixed(id) && !differ.contains(&prop) {
+                    differ.push(prop);
+                }
+            };
+            if id == P::BackgroundPosition && self.wanted(m, &Prop::Long(id), flow).is_none() {
+                // A transition can also be for one of its parts.
+                let parts = [P::BackgroundPositionX, P::BackgroundPositionY];
+                let is = |id: &P| rest.value(*id) != new.value(*id);
+                parts.into_iter().filter(is).for_each(add);
+            } else {
+                add(id);
             }
         });
         if !rest.same_custom_properties(new) {
@@ -2626,14 +2640,16 @@ impl StyleMap {
         points.reach()
     }
 
-    /// Ends the animations of elements that have no style any more.
-    pub(crate) fn end_unstyled(&mut self, doc: &Document, now: Option<f64>) {
+    /// Ends the animations of elements that have no style any more: of those
+    /// in `lost`, or of all after a full run.
+    pub(crate) fn end_unstyled(&mut self, doc: &Document, now: Option<f64>, full: bool) {
+        let mut lost = take(&mut self.lost);
         let Some(mut all) = self.animations.take() else {
             return;
         };
         let now = now.unwrap_or(0.0);
         let mut gone: Vec<Key> = Vec::new();
-        for (key, t) in &all.targets {
+        let mut look = |key: &Key, t: &Target| {
             let there = match key.part {
                 0 => self
                     .index
@@ -2645,6 +2661,20 @@ impl StyleMap {
             };
             if !there || t.slot != NONE && !all.owned.contains_key(&t.slot) {
                 gone.push(*key);
+            }
+        };
+        if full || lost.len() > all.targets.len() {
+            all.targets.iter().for_each(|(key, t)| look(key, t));
+        } else {
+            lost.sort_unstable();
+            lost.dedup();
+            for node in lost {
+                for part in 0..AnimatedPart::ALL.len() as u8 {
+                    let key = Key { node, part };
+                    if let Some(t) = all.targets.get(&key) {
+                        look(&key, t);
+                    }
+                }
             }
         }
         gone.sort_unstable_by_key(|k| (k.node, k.part));

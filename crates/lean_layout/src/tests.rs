@@ -105,7 +105,7 @@ impl Page {
         }
         panic!("no element {id}")
     }
-    fn rect(&self, id: &str) -> Rect {
+    pub fn rect(&self, id: &str) -> Rect {
         self.out
             .node_rect(self.node(id))
             .unwrap_or_else(|| panic!("no box for {id}"))
@@ -505,11 +505,11 @@ fn underlines_below() {
     let lines = |css: &str| {
         let list = page(&format!("<u style='font:20px sans-serif;{css}'>agy</u>")).paint();
         let all = list.text_runs().iter();
-        let all = all.filter(|r| {
-            list.decoration(r)
-                .is_some_and(|d| d.lines != lean_paint::DecorationLines::NONE)
-        });
-        all.map(|r| r.origin.y).collect::<Vec<_>>()
+        let all = all.filter_map(|r| Some((r.origin.y, list.decoration(r)?)));
+        let all = all.filter(|(_, d)| d.lines != lean_paint::DecorationLines::NONE);
+        // Without an offset the font says where the line is: close to 2 px.
+        all.map(|(y, d)| y + d.offset.unwrap_or(2.0))
+            .collect::<Vec<_>>()
     };
     let (usual, under) = (lines(""), lines("text-underline-position:under"));
     assert_eq!((usual.len(), under.len()), (1, 1));
@@ -572,6 +572,10 @@ fn bidi_order() {
 
 #[test]
 fn ellipsis_and_clamp() {
+    // A line that would have gone on is as wide as the others.
+    let p = page("<div style='width:100px;line-clamp:1;text-align:justify'>a b cccccccccccccccccccccccccc</div>");
+    let f = p.out.tree.frags.iter().rev().find(|f| f.ellipsis).unwrap();
+    assert!(f.x + f.w > 60.0, "{f:?}");
     let p = page("<div style='width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>a long line of text</div>");
     let f = p.out.tree.frags[0];
     assert!(f.ellipsis && f.w < 60.0);

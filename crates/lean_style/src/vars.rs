@@ -521,6 +521,54 @@ pub(crate) fn has_substitution(text: &str) -> bool {
     })
 }
 
+/// Whether nothing is in the text that no value may contain, at any depth, and
+/// each `var()` and `env()` is written as it should be.
+pub(crate) fn is_well_formed(text: &str) -> bool {
+    check(&mut Parser::new(text), 0).is_ok()
+}
+
+fn check(input: &mut Parser, depth: usize) -> Res<()> {
+    let bad = || Err(ParseError::custom(()));
+    if depth > MAX_DEPTH {
+        return bad();
+    }
+    loop {
+        let (is_var, is_env) = match input.next_including_whitespace_and_comments() {
+            Err(_) => return Ok(()),
+            Ok(Token::Function(name)) => (
+                name.eq_ignore_ascii_case("var"),
+                name.eq_ignore_ascii_case("env"),
+            ),
+            Ok(Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock) => {
+                (false, false)
+            }
+            Ok(t) if t.is_parse_error() => return bad(),
+            Ok(_) => continue,
+        };
+        input.parse_nested_block(|i| -> Res<()> {
+            if is_var || is_env {
+                let name = i.expect_ident_cloned()?;
+                if is_var && !name.starts_with("--") {
+                    return bad();
+                }
+                while is_env && i.try_parse(|i| i.expect_integer()).is_ok() {}
+                if i.is_exhausted() {
+                    return Ok(());
+                }
+                i.expect_comma()?;
+                let start = i.state();
+                while let Ok(t) = i.next() {
+                    if matches!(t, Token::Semicolon | Token::Delim('!')) {
+                        return bad();
+                    }
+                }
+                i.reset(&start);
+            }
+            check(i, depth + 1)
+        })?;
+    }
+}
+
 /// Replaces `var()` and `env()`. `None` if a reference has no value.
 pub(crate) fn substitute(
     text: &str,

@@ -5,8 +5,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use lean_paint::{
-    BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, Orientation, ShapeOptions,
-    ShapedRun,
+    BaseDirection, FontContext, FontFamily, FontFeature, FontRequest, GenericFamily, Orientation,
+    ShapeOptions, ShapedRun,
 };
 use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineHeight, TextStyle};
 use lean_sys::PageVec;
@@ -104,7 +104,8 @@ pub struct TextCache {
     by_text: HashMap<usize, u32>,
     by_info: HashMap<[u32; 10], u32>,
     infos: Vec<FontInfo>,
-    requests: Vec<FontRequest>,
+    /// Fonts, and the features to use of them.
+    requests: Vec<(FontRequest, Box<[FontFeature]>)>,
     /// Two generations: when `young` is full it replaces `old`.
     young: Shelf,
     old: Shelf,
@@ -230,15 +231,21 @@ impl TextCache {
     }
 
     pub fn request(&self, font: &FontInfo) -> &FontRequest {
-        &self.requests[font.request as usize]
+        &self.requests[font.request as usize].0
     }
 
     pub fn letters(&self, info: u32) -> Letters {
         self.infos[info as usize].letters
     }
 
+    /// Whether text looks other than a font has it by itself.
+    pub fn has_features(&self, info: u32) -> bool {
+        let request = self.infos[info as usize].request;
+        !self.requests[request as usize].1.is_empty()
+    }
+
     fn measure(&mut self, t: &TextStyle, fonts: &FontContext) -> FontInfo {
-        let request = request(t);
+        let (request, features) = (request(t), crate::looks::features(t));
         let size = if t.font_size.is_finite() {
             t.font_size.clamp(0.0, 10_000.0)
         } else {
@@ -276,15 +283,17 @@ impl TextCache {
                 Letters::Upright => Orientation::Upright,
                 _ => Orientation::Along,
             },
+            features: &features,
             ..Default::default()
         };
         let space = fonts
             .shape_with(" ", &request, size, &options)
             .first()
             .map_or(size / 4.0, |r| r.advance);
-        let known = self.requests.iter().position(|r| *r == request);
+        let same = |r: &(FontRequest, Box<[FontFeature]>)| r.1 == features && r.0 == request;
+        let known = self.requests.iter().position(same);
         let request = known.unwrap_or_else(|| {
-            self.requests.push(request);
+            self.requests.push((request, features));
             self.requests.len() - 1
         }) as u32;
         FontInfo {
@@ -408,6 +417,7 @@ impl TextCache {
         text: &str,
         fonts: &FontContext,
     ) -> Vec<ShapedRun> {
+        let (request, features) = &self.requests[i.request as usize];
         let options = ShapeOptions {
             direction: if rtl {
                 BaseDirection::Rtl
@@ -417,9 +427,10 @@ impl TextCache {
             letter_spacing: i.letter_spacing,
             word_spacing: i.word_spacing,
             orientation: i.letters.orientation(),
+            features,
             ..Default::default()
         };
-        fonts.shape_with(text, &self.requests[i.request as usize], size, &options)
+        fonts.shape_with(text, request, size, &options)
     }
 
     /// Text that was shaped not long ago.
@@ -488,7 +499,7 @@ impl TextCache {
             + self.by_text.capacity() * 16
             + self.by_info.capacity() * 48
             + self.infos.capacity() * size_of::<FontInfo>()
-            + self.requests.capacity() * size_of::<FontRequest>()
+            + self.requests.capacity() * size_of::<(FontRequest, Box<[FontFeature]>)>()
             + (self.young.capacity() + self.old.capacity()) * 8
             + self.young_bytes
             + self.old_bytes
@@ -547,5 +558,6 @@ fn request(t: &TextStyle) -> FontRequest {
         style: t.font_synthesis_style == FontSynthesis::Auto,
     };
     request.lang = t.lang.as_deref().filter(|l| shows(l)).cloned();
+    crate::looks::vary(t, &mut request);
     request
 }

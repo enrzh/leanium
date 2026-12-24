@@ -1,6 +1,8 @@
 //! Backgrounds, borders, shadows, pictures and form controls.
 
-use lean_paint::{Border, BorderSide, BoxShadow, Color, CornerRadii, LineStyle, Point, Rect};
+use lean_paint::{
+    BlendMode, Border, BorderSide, BoxShadow, Color, CornerRadii, LineStyle, Point, Rect,
+};
 use lean_style::{
     Appearance, BackgroundBox, BorderStyle, ClipPath, ComputedStyle, LengthPercentage, ObjectFit,
     Position2D, Rgba, ShapeRadius,
@@ -118,7 +120,8 @@ fn untouched(st: &ComputedStyle) -> bool {
 pub fn inner_radii(r: CornerRadii, by: [f32; 4]) -> CornerRadii {
     let f = |c: (f32, f32), x: f32, y: f32| {
         let v = ((c.0 - x).max(0.0), (c.1 - y).max(0.0));
-        if v.0 > 0.0 && v.1 > 0.0 {
+        // Sharp corners stay sharp when they are moved out.
+        if v.0 > 0.0 && v.1 > 0.0 && c.0 > 0.0 && c.1 > 0.0 {
             v
         } else {
             (0.0, 0.0)
@@ -220,6 +223,12 @@ impl Painter<'_> {
             };
             let c = color(v.background_color, st);
             let last = clip(n.saturating_sub(1));
+            // The layers are mixed with each other only.
+            let mix = crate::background::mix(st);
+            if mix.is_some() {
+                self.list.push_clip_rect(r);
+                self.list.push_blend(BlendMode::Normal);
+            }
             if c.a > 0 && last != BackgroundBox::Text {
                 let (area, corner) = clip_area(r, corners, &e, last);
                 if corner.is_zero() {
@@ -243,8 +252,19 @@ impl Painter<'_> {
             for i in (0..n).rev() {
                 if clip(i) != BackgroundBox::Text {
                     let (area, corner) = clip_area(r, corners, &e, clip(i));
+                    let mode = mix.as_ref().map_or(BlendMode::Normal, |m| m(i));
+                    if mode != BlendMode::Normal {
+                        self.list.push_blend(mode);
+                    }
                     self.background_layer(st, i, all, &edges, area, corner);
+                    if mode != BlendMode::Normal {
+                        self.list.pop_layer();
+                    }
                 }
+            }
+            if mix.is_some() {
+                self.list.pop_layer();
+                self.list.pop_clip();
             }
         }
         if st.rare.box_shadow.iter().any(|s| s.inset) {
@@ -378,16 +398,28 @@ impl Painter<'_> {
         let r = self.r.page_rect(id);
         let r = Rect::new(r.x - self.origin.x, r.y - self.origin.y, r.width, r.height);
         let e = Turn::around(self.st(id)).page_edges(&self.edges(id));
+        let mix = crate::background::mix(st);
         for i in (0..st.visual.background_image.len()).rev() {
+            let mode = mix.as_ref().map_or(BlendMode::Normal, |m| m(i));
+            if mode != BlendMode::Normal {
+                self.list.push_blend(mode);
+            }
             self.page_layer(st, i, r, &e, area, CornerRadii::ZERO);
+            if mode != BlendMode::Normal {
+                self.list.pop_layer();
+            }
         }
     }
 
     fn border(&mut self, id: u32, r: Rect, corners: CornerRadii, e: &Edges) {
+        let b = self.t.b(id);
+        let st = &self.r.styles[b.style as usize];
+        if crate::border_image::has(st) && !b.has(COLLAPSED) && self.border_image(st, r, e) {
+            return;
+        }
         if e.border == [0.0; 4] {
             return;
         }
-        let b = self.t.b(id);
         let mut from = [0u8, 1, 2, 3].map(|i| (b.style, i));
         if b.has(COLLAPSED) {
             if let Some(c) = self.t.collapsed_border(id) {

@@ -16,9 +16,12 @@
 //! * [`tiles`], [`scroll`], [`history`], [`urlbar`] and [`ui`] are
 //!   the parts, testable without a window.
 //! * Tabs in the background give up what they hold in steps; see [`TabState`].
+//! * After a crash, `leanium-watch` starts the window again with its tabs; see
+//!   [`recover`].
 //! * [`script`] drives a browser from a text file, with a window or without.
 //!
-//! The `leanium-window` binary adds the window (`winit`, `softbuffer`).
+//! The `leanium-window` binary adds the window (`winit`, `softbuffer`); it looks
+//! for `leanium-watch` next to itself.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -30,11 +33,14 @@ mod fixed;
 pub mod gpu;
 pub mod history;
 pub mod input;
+mod keep;
 mod lifecycle;
 pub mod offscreen;
+pub mod moving;
 pub mod page;
 pub mod pages;
 pub mod raster;
+pub mod recover;
 pub mod scene;
 pub mod script;
 pub mod sealed;
@@ -46,4 +52,5 @@ pub mod ui;
 pub mod urlbar;
 
 pub use browser::{Browser, Chooser, Options};
+pub use keep::Recovery;
 pub use lifecycle::{Return, TabState};

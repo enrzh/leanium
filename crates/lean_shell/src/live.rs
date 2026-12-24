@@ -144,6 +144,19 @@ impl Live {
         self.d.enter_for(LEAVE, |js| js.eval(source, "leanium:session").map(drop));
     }
 
+    /// `document.fonts.ready` waits for the fonts that the document needs, also
+    /// if it has come so fast that nobody has looked for these yet.
+    fn expect_fonts(&mut self) {
+        let some = {
+            let services = self.d.services.borrow();
+            !self.d.guest && !services.fonts_told && self.d.opts.load_fonts && self.d.js.with_document(|d| services.names_fonts(d))
+        };
+        if some {
+            self.d.services.borrow_mut().fonts_told = true;
+            self.run(|js| js.set_fonts_loading(true));
+        }
+    }
+
     /// Gets ready to run the scripts of the document.
     pub fn begin_document(&mut self) {
         self.renew();
@@ -289,6 +302,7 @@ impl Live {
         }
         if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
+            self.expect_fonts();
             self.run(|js| js.fire_load());
             self.d.security.end_load();
             let keeps = !self.d.guest && self.d.services.borrow().code.is_some();
