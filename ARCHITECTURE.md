@@ -213,6 +213,7 @@ GPU raster. `MILESTONES.md` lists the evidence for each.
 
 ## Engineering rules
 
+- A thread that is started for a page runs its work in `lean_sys::same_job`, so that a crash in it names the right tab.
 - Each change keeps `cargo test -p <crate>` green and adds tests for new behaviour.
 - No `unsafe` outside `lean_sys` and the `lean_js` FFI (`ffi.rs`).
 - No panics on untrusted input: parse errors become values.

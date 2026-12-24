@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "leanium-window"
 path = "src/main.rs"
 
+[[bin]]
+name = "leanium-watch"
+path = "src/bin/leanium-watch.rs"
+
 [features]
 # `--compositor gpu`: an experiment that puts tiles together on the GPU.
 gpu = ["dep:wgpu", "dep:pollster"]

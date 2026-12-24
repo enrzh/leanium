@@ -36,6 +36,8 @@
 //! | `stats FILE` | writes statistics as JSON (`-` for the standard output) |
 //! | `expect-url TEXT`, `expect-title TEXT`, `expect-address TEXT` | fail unless it contains TEXT |
 //! | `expect-scroll MIN MAX`, `expect-pointer link\|plain`, `expect-tabs N` | fail unless true |
+//! | `tabs FILE` | adds a line to FILE: the state of each tab and its address, the one in front marked by `*` |
+//! | `crash TEXT` | ends the process by a crash in the first page whose address contains TEXT |
 //! | `quit` | ends the script |
 
 use std::path::Path;
@@ -100,6 +102,8 @@ pub enum Command {
     ExpectScroll(f32, f32),
     ExpectPointer(bool),
     ExpectTabs(usize),
+    Tabs(String),
+    Crash(String),
     Quit,
 }
 
@@ -185,6 +189,8 @@ fn parse_line(line: &str) -> Option<Command> {
             _ => return None,
         }),
         "expect-tabs" => Command::ExpectTabs(rest.parse().ok()?),
+        "tabs" => Command::Tabs(text()?),
+        "crash" => Command::Crash(text()?),
         "quit" => Command::Quit,
         _ => return None,
     })
@@ -336,6 +342,14 @@ impl Runner {
                 let is = tabs.get(n - 1).map_or("missing", |t| t.state.name());
                 expect(is == state, format!("tab {n} is {is}"))?;
             }
+            Command::Tabs(file) => {
+                use std::io::Write;
+                let mut line = b.tabs_line();
+                line.push('\n');
+                let open = std::fs::File::options().create(true).append(true).open(file);
+                open.and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| format!("cannot write {file}: {e}"))?;
+            }
+            Command::Crash(text) => expect(b.crash(text), "there is no such page".into())?,
             Command::Drag([x, y, ..]) => {
                 b.pointer_moved(*x, *y);
                 b.pointer_pressed(Mods::default(), now);
