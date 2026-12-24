@@ -469,7 +469,7 @@ fn the_largest_size() {
         b.number(8, 1);
         // Without coefficients, each block the cheapest way: 4 zeros of `B_DC`
         // would cost more than one whole vertical prediction.
-        let columns = 1024 * if blocks { 740 } else { 1 };
+        let columns = 1024 * if blocks { 1024 } else { 1 };
         for _ in 0..columns {
             b.bit(1, true);
             b.bit(145, true);

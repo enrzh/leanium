@@ -183,6 +183,8 @@ fn main() -> ExitCode {
         }
     };
     let started = Instant::now();
+    // It takes a moment, which nothing has to wait for this way.
+    lean_paint::find_fonts();
     let loader = match loader(&args) {
         Ok(l) => l,
         Err(e) => {

@@ -1,9 +1,11 @@
-//! Smooth scrolling that a script has asked for.
+//! Scrolling that takes time or has an end: smooth scrolling, places to snap
+//! to, and `scrollend`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use lean_dom::NodeId;
+use lean_dom::{Document, NodeId};
+use lean_js::ScrollBehavior;
 use lean_paint::Point;
 
 use super::view::View;
@@ -14,6 +16,12 @@ const LEAST: f32 = 0.2;
 const MOST: f32 = 0.6;
 /// Offsets of the page that the browser may still tell of.
 const STEPS: usize = 60;
+/// When nothing has moved for this long, the user is done with scrolling.
+pub(super) const REST: Duration = Duration::from_millis(100);
+/// Scrolling that has not ended; more than that is no user.
+const ENDS: usize = 1000;
+/// Places to snap to in both directions may each lead away from the other.
+const SENT: u8 = 2;
 
 /// Something that is scrolled bit by bit; the page for `None`.
 struct Glide {
@@ -22,6 +30,18 @@ struct Glide {
     to: Point,
     since: Instant,
     takes: Duration,
+    /// How often it was sent on already, as it could not stay where it was.
+    sent: u8,
+}
+
+/// Something that was scrolled, and is about to have been.
+struct End {
+    node: Option<NodeId>,
+    /// Where it was before.
+    from: Point,
+    due: Instant,
+    /// See [`Glide::sent`].
+    sent: u8,
 }
 
 #[derive(Default)]
@@ -30,6 +50,7 @@ pub(super) struct Glides {
     pub allowed: bool,
     all: Vec<Glide>,
     steps: VecDeque<(f32, f32)>,
+    ends: Vec<End>,
 }
 
 impl Glides {
@@ -39,6 +60,31 @@ impl Glides {
 
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
+    }
+
+    /// When scrolling has ended by itself, if there is any.
+    pub fn due(&self) -> Option<Instant> {
+        self.ends.iter().map(|e| e.due).min().filter(|_| self.allowed)
+    }
+
+    /// An element is gone.
+    pub fn forget(&mut self, node: NodeId) {
+        self.stop(Some(node));
+        self.ends.retain(|e| e.node != Some(node));
+    }
+
+    fn moves(&self, node: Option<NodeId>) -> bool {
+        self.all.iter().any(|g| g.node == node) || self.ends.iter().any(|e| e.node == node)
+    }
+
+    /// Something has moved, and has arrived at `due` if it does not move again.
+    pub fn moved(&mut self, node: Option<NodeId>, from: Point, due: Instant) {
+        let room = self.ends.len() < ENDS;
+        match self.ends.iter_mut().find(|e| e.node == node) {
+            Some(e) => (e.due, e.sent) = (due, 0),
+            None if room => self.ends.push(End { node, from, due, sent: 0 }),
+            None => {}
+        }
     }
 
     fn stop(&mut self, node: Option<NodeId>) {
@@ -67,48 +113,113 @@ impl View {
         }
     }
 
-    /// Lets `f` scroll. If it is to be `smooth`, everything goes back to where
-    /// it was, and from there to the new place with the next frames.
-    pub(super) fn scroll_how(&mut self, smooth: bool, f: impl FnOnce(&mut View)) {
-        let smooth = smooth && self.glides.allowed;
-        if !smooth && self.glides.is_empty() {
-            return f(self);
+    /// Whether an element, or the page, scrolls smoothly unless told otherwise.
+    fn is_smooth(&self, doc: &Document, node: Option<NodeId>) -> bool {
+        let style = node.or_else(|| doc.document_element()).and_then(|n| self.styles.as_ref()?.get(n));
+        style.is_some_and(|s| s.scroll().scroll_behavior == lean_style::ScrollBehavior::Smooth)
+    }
+
+    /// Where something ends up that scrolls to a place, see `scroll-snap-type`.
+    fn snapped(&self, node: Option<NodeId>, from: Point, to: Point) -> Point {
+        self.layout.as_ref().map_or(to, |l| l.snap(node, from, to))
+    }
+
+    fn put(&mut self, node: Option<NodeId>, to: Point) {
+        match node {
+            Some(node) => self.scroll_element(node, to),
+            None => self.scroll_page((to.x, to.y)),
         }
-        let before = (self.scroll, self.scrolls.clone(), self.scrolled.clone(), self.page_moved);
+    }
+
+    fn start(&mut self, node: Option<NodeId>, from: Point, to: Point, sent: u8) {
+        let way = (to.x - from.x).hypot(to.y - from.y);
+        let takes = Duration::from_secs_f32((way / 3000.0).clamp(LEAST, MOST));
+        self.glides.all.push(Glide { node, from, to, since: Instant::now(), takes, sent });
+    }
+
+    /// Lets `f` scroll. What is to move smoothly goes back to where it was, and
+    /// from there to the new place with the next frames.
+    pub(super) fn scroll_how(&mut self, doc: &Document, how: ScrollBehavior, f: impl FnOnce(&mut View)) {
+        let page_moved = self.page_moved;
+        self.journal = Some(Vec::new());
         f(self);
-        let mut moved: Vec<Option<NodeId>> = Vec::new();
-        moved.extend(self.scrolls.keys().chain(before.1.keys()).copied().map(Some));
-        moved.sort_unstable();
-        moved.dedup();
-        moved.push(None);
-        for node in moved {
-            let from = match node {
-                Some(node) => before.1.get(&node).copied().unwrap_or_default(),
-                None => Point::new(before.0 .0, before.0 .1),
-            };
-            let to = self.offset(node);
-            if to == from {
+        let mut moved = self.journal.take().unwrap_or_default();
+        // The page comes last.
+        moved.sort_unstable_by_key(|m| (m.0.is_none(), m.0));
+        for (node, from, told) in moved {
+            let at = self.offset(node);
+            if at == from {
                 continue;
             }
             self.glides.stop(node);
-            if smooth {
-                match node {
-                    Some(node) => drop(self.scroll_box(node, from)),
-                    None => self.scroll = before.0,
+            let to = self.snapped(node, from, at);
+            let smooth = match how {
+                ScrollBehavior::Instant => false,
+                ScrollBehavior::Smooth => true,
+                ScrollBehavior::Auto => self.is_smooth(doc, node),
+            };
+            if !(smooth && self.glides.allowed) && to != from {
+                if to != at {
+                    self.put(node, to);
                 }
-                let way = (to.x - from.x).hypot(to.y - from.y);
-                let takes = Duration::from_secs_f32((way / 3000.0).clamp(LEAST, MOST));
-                self.glides.all.push(Glide { node, from, to, since: Instant::now(), takes });
+                self.glides.moved(node, from, Instant::now());
+                continue;
+            }
+            // As if nothing had happened.
+            match node {
+                Some(node) => drop(self.scroll_box(node, from)),
+                None => (self.scroll, self.page_moved) = ((from.x, from.y), page_moved),
+            }
+            if !told {
+                self.scrolled.retain(|n| *n != node);
+            }
+            if to != from {
+                self.start(node, from, to, 0);
             }
         }
-        if smooth {
-            (self.scrolled, self.page_moved) = (before.2, before.3);
+    }
+
+    /// What has a place to be at stays there in a new layout, or gets there.
+    pub(super) fn snap_again(&mut self) {
+        let Some(layout) = &self.layout else { return };
+        let all: Vec<_> = layout.scroll_boxes().iter().map(|b| Some(b.node)).chain([None]).collect();
+        for node in all {
+            let at = self.offset(node);
+            let to = self.snapped(node, at, at);
+            if to != at && !self.glides.moves(node) {
+                self.put(node, to);
+                self.glides.moved(node, at, Instant::now());
+            }
         }
+    }
+
+    /// What has come to rest since. Where the user has left it is not always a
+    /// place where it may stay, so some of it moves on.
+    pub(super) fn ended(&mut self, now: Instant) -> Vec<Option<NodeId>> {
+        let mut out = Vec::new();
+        for e in std::mem::take(&mut self.glides.ends) {
+            if self.glides.all.iter().any(|g| g.node == e.node) {
+                // It ends when that ends.
+                continue;
+            }
+            if now < e.due {
+                self.glides.ends.push(e);
+                continue;
+            }
+            let at = self.offset(e.node);
+            let to = self.snapped(e.node, e.from, at);
+            if e.sent < SENT && (to.x - at.x).abs().max((to.y - at.y).abs()) > 0.5 {
+                self.start(e.node, at, to, e.sent + 1);
+            } else {
+                out.push(e.node);
+            }
+        }
+        out
     }
 
     /// Whether there is something to do or to tell with the next frame.
     pub(super) fn scrolls_on(&self) -> bool {
-        !self.scrolled.is_empty() || !self.glides.is_empty()
+        !self.scrolled.is_empty() || !self.glides.is_empty() || self.glides.due().is_some_and(|t| t <= Instant::now())
     }
 
     /// The next step of all.
@@ -131,6 +242,11 @@ impl View {
             }
             if t < 1.0 {
                 self.glides.all.push(g);
+            } else {
+                self.glides.moved(g.node, g.from, now);
+                if let Some(e) = self.glides.ends.iter_mut().find(|e| e.node == g.node) {
+                    e.sent = g.sent;
+                }
             }
         }
     }

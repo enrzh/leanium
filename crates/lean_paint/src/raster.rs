@@ -115,7 +115,7 @@ pub(crate) fn paint(
         b: region.y.saturating_add_unsigned(region.height),
     };
     let ts = Affine::scale(scale, scale);
-    let whole = with_backdrops(list, ts, rect, 0);
+    let whole = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
@@ -133,6 +133,7 @@ pub(crate) fn paint(
         alpha: 1.0,
         scanner: scratch::scanner(),
         needs: image_needs(list, images, ts),
+        beyond: beyond(list, &ts),
         blurred: None,
         depth: 0,
     };
@@ -231,21 +232,64 @@ struct Painter<'a> {
     /// Largest size each raster image is drawn at anywhere in the list, and
     /// what of it can be seen.
     needs: HashMap<ImageId, Need, QuickState>,
+    /// See [`beyond`].
+    beyond: i32,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
     /// How many lists this one is nested in.
     depth: usize,
 }
 
+/// How much more than its visible part a group is painted with. What can be
+/// seen of a clip depends on the tile, and a backdrop in the group must not:
+/// it repeats the edges of the surface.
+fn beyond(list: &DisplayList, ts: &Affine) -> i32 {
+    match list.has_backdrops() && ts.is_finite() {
+        true => (list.filter_reach() * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32,
+        false => 0,
+    }
+}
+
 /// The region with what gets into it through blurred backdrops: boxes that
 /// go on outside of it need the pixels there.
-fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usize) -> IRect {
-    let mut out = region;
+fn with_backdrops(list: &DisplayList, ts: Affine, region: IRect) -> IRect {
+    if !list.has_backdrops() {
+        return region;
+    }
+    let mut boxes = Vec::new();
+    backdrop_boxes(list, ts, 0, 0, &mut boxes);
+    // From the last one, as each may take pixels from those before it. One
+    // by one, or boxes that only are close to each other would add up.
+    let mut wanted = vec![region];
+    for b in boxes.iter().rev() {
+        let parts = wanted.iter().map(|w| w.inflate(b.spread).intersect(&b.place));
+        let hit = parts.filter(|p| !p.is_empty()).fold(IRect::EMPTY, |a, p| if a.is_empty() { p } else { a.union(&p) });
+        if !hit.is_empty() {
+            let more = hit.inflate(b.reach).intersect(&b.place);
+            match wanted.len() < 32 {
+                true => wanted.push(more),
+                false => wanted[31] = wanted[31].union(&more),
+            }
+        }
+    }
+    wanted.iter().fold(region, |all, w| all.union(w))
+}
+
+/// A box that blurs what is below it.
+struct BackdropBox {
+    place: IRect,
+    reach: i32,
+    /// How far the filters of the groups around it carry its pixels.
+    spread: i32,
+}
+
+/// Those of a list and of the lists in it, in the order of painting.
+fn backdrop_boxes(list: &DisplayList, mut ts: Affine, mut spread: i32, depth: usize, out: &mut Vec<BackdropBox>) {
     if !list.has_backdrops() || depth > MAX_NESTED {
-        return out;
+        return;
     }
     let nested = !list.nested_lists().is_empty();
-    let mut stack = Vec::new();
+    let (mut stack, mut groups, outer) = (Vec::new(), Vec::new(), spread);
     let mut commands = Skipping::new(list, list.packed());
     while let Some(command) = commands.next(|c| !(nested && c.images)) {
         match command {
@@ -259,7 +303,7 @@ fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usiz
             Command::List(n) => {
                 if let Some(n) = list.nested_lists().get(n as usize) {
                     let ts = ts.concat(&Affine::translate(n.origin.x, n.origin.y));
-                    out = out.union(&with_backdrops(&n.list, ts, region, depth + 1));
+                    backdrop_boxes(&n.list, ts, spread, depth + 1, out);
                 }
             }
             Command::Backdrop(n) => {
@@ -267,18 +311,22 @@ fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usiz
                     continue;
                 };
                 let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
-                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil();
-                if reach > 0.0 && ts.is_finite() {
-                    let r = ts.map_rect(&b.shape.rect).round_out();
-                    if !r.intersect(&region).is_empty() {
-                        out = out.union(&r.intersect(&region.inflate(reach as i32)));
-                    }
+                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32;
+                if reach > 0 && ts.is_finite() {
+                    let place = ts.map_rect(&b.shape.rect).round_out();
+                    out.push(BackdropBox { place, reach, spread });
                 }
             }
+            Command::PushFilter(n) => {
+                groups.push(spread);
+                let steps = list.filters(n).iter();
+                spread += steps.map(|f| filter_reach(f, ts.max_scale())).sum::<i32>();
+            }
+            Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => groups.push(spread),
+            Command::PopLayer => spread = groups.pop().unwrap_or(outer),
             _ => {}
         }
     }
-    out
 }
 
 /// Finds the decoding size for each image. Going by the whole list, and not
@@ -307,7 +355,7 @@ fn image_needs(
                 let need = images.natural(d.image).and_then(|size| {
                     let place = Placement::new(ts, d, size)?;
                     let across = place.across(size.0, seen);
-                    Some(Need { size: place.need(size, d.sampling), across })
+                    Some(Need { size: d.need(ts, size), across })
                 });
                 (d.image, need)
             }
@@ -317,13 +365,7 @@ fn image_needs(
                 };
                 let tile = d.tiling.tile;
                 let need = match d.sampling {
-                    Sampling::Smooth => Some(
-                        (
-                            tile.width * ts.a.hypot(ts.b),
-                            tile.height * ts.c.hypot(ts.d),
-                        )
-                            .into(),
-                    ),
+                    Sampling::Smooth => Some(ts.stretch((tile.width, tile.height)).into()),
                     Sampling::Pixelated => {
                         images.natural(d.image).map(|(w, h)| (w as f32, h as f32).into())
                     }
@@ -435,16 +477,9 @@ impl Placement {
         (from / width as f32, to / width as f32)
     }
 
-    /// Device pixels that the whole image covers.
-    fn need(&self, (w, h): (u32, u32), sampling: Sampling) -> (f32, f32) {
-        let (w, h) = (w as f32, h as f32);
-        match sampling {
-            Sampling::Pixelated => (w, h),
-            Sampling::Smooth => (
-                w * self.scale.0 * self.ts.a.hypot(self.ts.b),
-                h * self.scale.1 * self.ts.c.hypot(self.ts.d),
-            ),
-        }
+    /// Device pixels that the whole of a drawing covers.
+    fn covers(&self, (w, h): (u32, u32)) -> (f32, f32) {
+        self.ts.stretch((w as f32 * self.scale.0, h as f32 * self.scale.1))
     }
 }
 
@@ -460,14 +495,14 @@ fn device_box(ts: &Affine, rect: Rect, radii: CornerRadii) -> (Rect, CornerRadii
 }
 
 /// The commands of a list without the chunks that a test picks.
-struct Skipping<'a> {
+pub(crate) struct Skipping<'a> {
     list: &'a DisplayList,
     commands: Commands<'a>,
     chunks: &'a [Chunk],
 }
 
 impl<'a> Skipping<'a> {
-    fn new(list: &'a DisplayList, commands: Commands<'a>) -> Self {
+    pub(crate) fn new(list: &'a DisplayList, commands: Commands<'a>) -> Self {
         let chunks = list.chunks_from(commands.place());
         Self {
             list,
@@ -481,7 +516,7 @@ impl<'a> Skipping<'a> {
     }
 
     #[inline]
-    fn next(&mut self, mut skip: impl FnMut(&Chunk) -> bool) -> Option<Command> {
+    pub(crate) fn next(&mut self, mut skip: impl FnMut(&Chunk) -> bool) -> Option<Command> {
         while let Some((chunk, rest)) = self.chunks.split_first() {
             if chunk.start != self.commands.place() {
                 break;
@@ -675,6 +710,7 @@ impl Painter<'_> {
                     alpha: self.alpha,
                     scanner: std::mem::take(&mut self.scanner),
                     needs: image_needs(&n.list, images, ts),
+                    beyond: beyond(&n.list, &ts),
                     blurred: self.blurred.take(),
                     depth: self.depth + 1,
                 };
@@ -763,10 +799,10 @@ impl Painter<'_> {
             return fold(self);
         }
         let (end, bounds, draws) = self.measure_group(start);
-        let area = bounds.intersect(&self.clip.rect);
-        if opacity == 0.0 || area.is_empty() {
+        if opacity == 0.0 || bounds.intersect(&self.clip.rect).is_empty() {
             return end;
         }
+        let area = bounds.intersect(&self.clip.rect.inflate(self.beyond));
         // A single command cannot overlap itself visibly, so it needs no surface.
         if draws <= 1 {
             return fold(self);
@@ -787,8 +823,10 @@ impl Painter<'_> {
                 covered = covered.union(&self.ts.map_rect(&b).round_out().inflate(1));
             }
         }
-        let area = bounds.intersect(&covered).intersect(&self.clip.rect);
-        let skip = area.is_empty() || !self.ts.is_finite() || self.layers.len() >= MAX_LAYERS;
+        let area = bounds.intersect(&covered);
+        let hidden = area.intersect(&self.clip.rect).is_empty();
+        let area = area.intersect(&self.clip.rect.inflate(self.beyond));
+        let skip = hidden || !self.ts.is_finite() || self.layers.len() >= MAX_LAYERS;
         if skip || !self.begin_group(area, Effect::Mask(mask, self.ts)) {
             return end;
         }
@@ -811,7 +849,7 @@ impl Painter<'_> {
         if bounds.is_empty() || all.intersect(&self.clip.rect).is_empty() || !self.ts.is_finite() {
             return end;
         }
-        let area = all.intersect(&self.clip.rect.inflate(reach));
+        let area = all.intersect(&self.clip.rect.inflate(reach + self.beyond));
         if self.layers.len() >= MAX_LAYERS
             || !self.begin_group(area, Effect::Filter(filters, self.ts))
         {
@@ -823,10 +861,10 @@ impl Painter<'_> {
     /// Like [`push_opacity`](Self::push_opacity), for blending.
     fn push_blend(&mut self, start: u32, mode: BlendMode) -> u32 {
         let (end, bounds, _) = self.measure_group(start);
-        let area = bounds.intersect(&self.clip.rect);
-        if area.is_empty() {
+        if bounds.intersect(&self.clip.rect).is_empty() {
             return end;
         }
+        let area = bounds.intersect(&self.clip.rect.inflate(self.beyond));
         if self.layers.len() >= MAX_LAYERS || !self.begin_group(area, Effect::Blend(mode)) {
             return self.push_opacity(start, 1.0);
         }
@@ -1152,15 +1190,14 @@ impl Painter<'_> {
             if place.ts == Affine::IDENTITY {
                 return self.drawing(d.image, &place, size);
             }
-            let need = place.need(size, Sampling::Smooth);
+            let need = place.covers(size);
             let request = Self::bounded_drawing(images, need);
             if let Some(p) = images.drawing(d.image, request) {
                 self.placed(&p, &place, size, Sampling::Smooth);
             }
             return;
         }
-        let own = place.need(size, d.sampling);
-        let need = self.needs.get(&d.image).copied().unwrap_or(own.into());
+        let need = self.needs.get(&d.image).copied().unwrap_or_else(|| d.need(&self.ts, size).into());
         if let Some(p) = images.pixels(d.image, need) {
             self.placed(&p, &place, size, d.sampling);
         }
@@ -1388,16 +1425,23 @@ impl Painter<'_> {
         ts: &Affine,
         blur: f32,
     ) -> Option<Rc<Blurred>> {
-        let boxes = blur_boxes((blur.max(0.0) / 2.0 * self.ts.mean_scale()).min(MAX_SIGMA));
-        let reach: i32 = boxes.iter().map(|b| b.0.max(b.1) as i32).sum();
+        let spreads = self.ts.spreads();
+        let boxes = [spreads.0, spreads.1].map(|k| blur_boxes((blur.max(0.0) / 2.0 * k).min(MAX_SIGMA)));
+        let reach = boxes.map(|b| b.iter().map(|b| b.0.max(b.1) as i32).sum::<i32>());
+        let grown = |r: &IRect| IRect {
+            l: r.l.saturating_sub(reach[0]),
+            t: r.t.saturating_sub(reach[1]),
+            r: r.r.saturating_add(reach[0]),
+            b: r.b.saturating_add(reach[1]),
+        };
         if rect.is_empty() {
             return None;
         }
         let bounds = ts.map_rect(rect).round_out();
         if *ts != Affine::IDENTITY {
             // Pixels outside the clip still blur into it, up to `reach` away.
-            let seen = self.clip.rect.intersect(&self.surface.rect).inflate(reach);
-            let area = bounds.inflate(reach).intersect(&seen);
+            let seen = grown(&self.clip.rect.intersect(&self.surface.rect));
+            let area = grown(&bounds).intersect(&seen);
             let data = blurred_box(&mut self.scanner, &area, rect, radii, ts, &boxes)?;
             return Some(Rc::new(Blurred {
                 data,
@@ -1410,7 +1454,7 @@ impl Painter<'_> {
         let radii = radii.fit(rect);
         let corners = radii.corners();
         let most = |a: f32, b: f32| a.max(b).ceil() as i32;
-        let split = |size: u32, start: i32, end: i32| {
+        let split = |size: u32, start: i32, end: i32, reach: i32| {
             let keep = i64::from(start) + i64::from(end) + 2 * i64::from(reach) + 1;
             (start + reach, (i64::from(size) - keep).max(0) as i32)
         };
@@ -1418,11 +1462,13 @@ impl Painter<'_> {
             bounds.width(),
             most(corners[0].0, corners[3].0),
             most(corners[1].0, corners[2].0),
+            reach[0],
         );
         let (middle_y, extra_y) = split(
             bounds.height(),
             most(corners[0].1, corners[1].1),
             most(corners[3].1, corners[2].1),
+            reach[1],
         );
         let (w, h) = (
             bounds.width() as i32 - extra_x,
@@ -1440,7 +1486,7 @@ impl Painter<'_> {
             r: w,
             b: h,
         };
-        let area = small.inflate(reach);
+        let area = grown(&small);
         let data = match known {
             Some((_, b)) => b.data.clone(),
             None => blurred_box(
@@ -2059,7 +2105,8 @@ fn grow_radii(radii: &CornerRadii, d: f32) -> CornerRadii {
 struct BlurKey {
     size: (i32, i32),
     radii: CornerRadii,
-    boxes: [(usize, usize); 3],
+    /// Across and down.
+    boxes: [[(usize, usize); 3]; 2],
 }
 
 /// The coverage of a blurred box.
@@ -2147,7 +2194,7 @@ fn blurred_box(
     rect: &Rect,
     radii: &CornerRadii,
     ts: &Affine,
-    boxes: &[(usize, usize); 3],
+    boxes: &[[(usize, usize); 3]; 2],
 ) -> Option<Rc<[u8]>> {
     if area.is_empty() || u64::from(area.width()) * u64::from(area.height()) > MAX_AREA {
         return None;
@@ -2160,7 +2207,7 @@ fn blurred_box(
         let row = (y - area.t) as usize * w;
         data[row + (l - area.l) as usize..row + (r - area.l) as usize].fill(cover);
     });
-    blur(&mut data, w, h, boxes);
+    blur_unevenly(&mut data, w, h, boxes);
     let blurred = data.as_slice().into();
     scratch::put(data);
     Some(blurred)
@@ -2334,12 +2381,18 @@ fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usiz
 const LANES: usize = 16;
 
 pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
-    if boxes.iter().all(|b| *b == (0, 0)) || width == 0 {
+    blur_unevenly(data, width, height, &[*boxes; 2]);
+}
+
+/// With other boxes across than down.
+fn blur_unevenly(data: &mut [u8], width: usize, height: usize, [across, down]: &[[(usize, usize); 3]; 2]) {
+    let nothing = |boxes: &[(usize, usize); 3]| boxes.iter().all(|b| *b == (0, 0));
+    if (nothing(across) && nothing(down)) || width == 0 {
         return;
     }
     let mut lines = scratch::zeros(2 * LANES * width.max(height));
-    blur_lines(data, (height, width), (width, 1), boxes, &mut lines);
-    blur_lines(data, (width, height), (1, width), boxes, &mut lines);
+    blur_lines(data, (height, width), (width, 1), across, &mut lines);
+    blur_lines(data, (width, height), (1, width), down, &mut lines);
     scratch::put(lines);
 }
 

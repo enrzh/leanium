@@ -192,6 +192,8 @@ struct Loading {
     target: (f32, f32),
     /// It is the answer to a form that was posted.
     posted: bool,
+    /// The user wants it, and not only the page that was there before.
+    wanted: Wanted,
     live: Live,
     /// History entries that scripts have made already: URL, number, and
     /// whether it is a new one.
@@ -241,6 +243,10 @@ impl Shown {
 
 #[derive(Default)]
 struct Tab {
+    /// Where a page wants to go by itself as soon as someone has seen it.
+    later: Option<Navigation>,
+    /// Since when it has done so without being on screen.
+    unseen: Option<Instant>,
     history: History,
     /// The `sessionStorage` of its pages.
     storage: TabStorage,
@@ -261,6 +267,17 @@ struct Tab {
 }
 
 impl Tab {
+    /// Whether the user is on the way elsewhere, so that the page that is still
+    /// shown does not lead the tab any more; `touched` is when the user has done
+    /// something in it, if that was why.
+    fn is_leaving(&self, touched: Option<Instant>) -> bool {
+        self.loading.as_ref().is_some_and(|l| match l.wanted {
+            Wanted::No => false,
+            Wanted::Click => touched.is_none(),
+            Wanted::Typed => touched.is_none_or(|t| t <= l.started),
+        })
+    }
+
     /// The address: of the page being loaded, else of the current one.
     fn url(&self) -> &str {
         match (&self.loading, &self.shown) {
@@ -460,6 +477,17 @@ fn again(url: String, space: Option<AddressSpace>, led: Option<&Initiator>, cach
     let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https") || sandbox.is_some());
     let initiator = target.zip(space).map(|(u, s)| Initiator { sandbox, ..Initiator::again(u, s) });
     Navigation { url, initiator, cache_mode, ..Navigation::default() }
+}
+
+/// Who wants a page that is on its way.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    /// A page, by itself.
+    No,
+    /// The user has clicked in a page.
+    Click,
+    /// The user, whatever pages say.
+    Typed,
 }
 
 /// What a frame shows of the page.
@@ -1052,6 +1080,7 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(self.active) {
             self.entered = t.used.map(|_| Entered { from: t.state(), at: now, first: None });
             t.frozen = false;
+            t.unseen = None;
             if let Some(s) = &mut t.shown {
                 s.page.set_visible(true);
                 if s.asked != viewport {
@@ -1067,6 +1096,10 @@ impl Browser {
                 let to = Navigation { url: r.url.clone(), initiator, cache_mode: CacheMode::ForceCache, ..Navigation::default() };
                 self.load(self.active, to, Kind::Reload, now);
             }
+        }
+        let later = self.tabs.get_mut(self.active).filter(|t| t.loading.is_none()).and_then(|t| t.later.take());
+        if let Some(to) = later {
+            self.load(self.active, to, Kind::Replace, now);
         }
         self.prefetch = true;
         self.sync_address();
@@ -1126,10 +1159,16 @@ impl Browser {
         // A page that was discarded gets back what the user has entered.
         let back = kind == Kind::Reload && to.cache_mode == CacheMode::ForceCache;
         let forms = t.rest.as_ref().filter(|r| back && r.url == to.url).map(|r| r.forms.clone());
+        t.later = None;
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
             url: to.url.clone(),
             posted: to.post.is_some(),
+            wanted: match &to.initiator {
+                Some(_) if to.touched.is_none() => Wanted::No,
+                Some(_) => Wanted::Click,
+                None => Wanted::Typed,
+            },
             target: scroll,
             initiator: to.initiator.clone(),
             page: PageHandle::load(&self.shared, to, t.storage.clone(), viewport, visible, forms.unwrap_or_default(), &self.inbox, &self.waker),
@@ -1151,6 +1190,11 @@ impl Browser {
 
     /// Goes back (-1) or forward (1).
     pub fn traverse(&mut self, delta: isize, now: Instant) {
+        self.travel(delta, now);
+        self.want();
+    }
+
+    fn travel(&mut self, delta: isize, now: Instant) {
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -1188,6 +1232,27 @@ impl Browser {
         }
     }
 
+    /// The user does not want to be led elsewhere by the page he is leaving.
+    fn want(&mut self) {
+        let active = self.active;
+        if let Some(l) = self.tabs.get_mut(active).and_then(|t| t.loading.as_mut()) {
+            l.wanted = Wanted::Typed;
+        }
+    }
+
+    /// A page leads elsewhere by itself. What is on its way is shown first, and
+    /// where nobody looks that comes to an end.
+    fn refresh(&mut self, index: usize, to: Navigation, from_loading: bool, now: Instant) {
+        let patience = self.options.freeze_after;
+        let Some(t) = self.tabs.get_mut(index) else { return };
+        let unseen = index != self.active && now.saturating_duration_since(*t.unseen.get_or_insert(now)) >= patience;
+        if from_loading || unseen {
+            t.later = Some(to);
+        } else {
+            self.load(index, to, Kind::Replace, now);
+        }
+    }
+
     /// Loads the current page again. The server is asked whether the document
     /// is still the same; `hard` goes past the cache for everything.
     pub fn reload(&mut self, hard: bool, now: Instant) {
@@ -1201,6 +1266,7 @@ impl Browser {
         let to = again(url, initiator.map(|i| i.space), initiator, mode);
         if !to.url.is_empty() {
             self.load(self.active, to, Kind::Reload, now);
+            self.want();
         }
     }
 
@@ -1646,6 +1712,8 @@ impl Browser {
                     self.load(at, to, Kind::New, now);
                 }
             }
+            Update::Navigate { to, .. } if !from_loading && t.is_leaving(to.touched) => {}
+            Update::Navigate { to, .. } if to.refreshes > 0 => self.refresh(index, to, from_loading, now),
             Update::Navigate { to, replace, .. } => {
                 let kind = match &t.loading {
                     Some(l) if from_loading => l.kind,
@@ -1654,6 +1722,7 @@ impl Browser {
                 };
                 self.load(index, to, kind, now);
             }
+            Update::Reload(_) | Update::Travel(_) if !from_loading && t.is_leaving(None) => {}
             Update::Reload(space) => {
                 if let Some(s) = t.shown.as_ref().filter(|_| !from_loading) {
                     let led = t.history.current().and_then(|e| e.initiator.as_ref());
@@ -1661,7 +1730,7 @@ impl Browser {
                     self.load(index, to, Kind::Reload, now);
                 }
             }
-            Update::Travel(delta) if active && !from_loading => self.traverse(delta as isize, now),
+            Update::Travel(delta) if active && !from_loading => self.travel(delta as isize, now),
             Update::SameDocument { url, state, push } => match (&mut t.loading, &mut t.shown) {
                 (Some(l), _) if from_loading => {
                     if l.moves.len() < 100 {
@@ -1870,6 +1939,9 @@ impl Browser {
             self.bars.clear();
             self.sync_address();
             self.after_move(now);
+        }
+        if let Some(to) = self.tabs.get_mut(index).and_then(|t| t.later.take()) {
+            self.refresh(index, to, false, now);
         }
         self.toolbar_dirty = true;
     }
@@ -2557,8 +2629,13 @@ impl Browser {
             }
             return;
         }
+        if key.is_modifier() && !s.live.listens.keys {
+            return;
+        }
         // Scrolling does not wait for a page that has no use for keys.
-        if !s.live.listens.keys && s.heard >= s.acting && *key != Key::Tab {
+        // Whether it has a use for those of `accesskey` only it knows.
+        let named = mods.ctrl && mods.alt && matches!(key, Key::Text(_));
+        if !s.live.listens.keys && s.heard >= s.acting && *key != Key::Tab && !named {
             return self.scroll_key(key, mods, now);
         }
         let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
@@ -2566,6 +2643,7 @@ impl Browser {
         s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
         match key {
             Key::Escape => self.act(now),
+            _ if key.is_modifier() => {}
             _ => self.touch(now),
         }
     }

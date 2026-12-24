@@ -1093,3 +1093,229 @@ fn the_top_layer_comes_first() {
         assert_eq!(p.eval("n"), "2");
     });
 }
+
+#[test]
+fn the_focus_shows_when_the_keyboard_is_used() {
+    let page = "<style>:focus{color:red}:focus-visible{color:green}</style>\
+        <button id=a>a</button><div id=b tabindex=0>b</div><input id=t><p id=none>none</p><script>0</script>";
+    with(&format!("{LOG}{page}"), |p| {
+        p.eval("for(const e of [a,b,t])e.onfocus=()=>note(e.id,getComputedStyle(e).color);log.length=0");
+        p.click_on("#a");
+        // Script that hears of the focus sees the new style already.
+        assert_eq!(p.eval("log.join()"), "a:rgb(255, 0, 0)");
+        p.eval("log.length=0;b.focus()");
+        assert_eq!(p.eval("log.join()"), "b:rgb(255, 0, 0)", "as what had it before");
+        p.key_with(Key::Shift, Mods { shift: true, ..Mods::default() });
+        assert_eq!(p.eval("getComputedStyle(b).color"), "rgb(255, 0, 0)", "a modifier does nothing");
+        p.key(Key::F(8));
+        assert_eq!(p.eval("getComputedStyle(b).color"), "rgb(0, 128, 0)");
+        p.eval("log.length=0;a.focus()");
+        assert_eq!(p.eval("log.join()"), "a:rgb(0, 128, 0)");
+        p.eval("log.length=0");
+        p.click_on("#t");
+        assert_eq!(p.eval("log.join()"), "t:rgb(0, 128, 0)", "text fields always do");
+        p.eval("log.length=0;a.focus()");
+        assert_eq!(p.eval("log.join()"), "a:rgb(255, 0, 0)");
+        p.click_on("#none");
+        p.eval("log.length=0;b.focus()");
+        assert_eq!(p.eval("log.join()"), "b:rgb(0, 128, 0)");
+    });
+}
+
+#[test]
+fn modifiers_are_keys_but_no_will() {
+    with(&format!("{LOG}<script>onkeydown=onkeyup=e=>note(e.type,e.key,e.code,e.shiftKey)</script>"), |p| {
+        let shift = Mods { shift: true, ..Mods::default() };
+        p.send(Command::Key { key: Key::Shift, mods: Mods::default(), down: true, paste: None });
+        p.send(Command::Key { key: Key::Shift, mods: shift, down: false, paste: None });
+        assert_eq!(p.eval("log.join()"), "keydown:Shift:ShiftLeft:true,keyup:Shift:ShiftLeft:false");
+        p.updates.clear();
+        p.eval("open('https://a.test/')");
+        assert!(p.navigations().is_empty(), "no window opens for that");
+    });
+}
+
+#[test]
+fn a_modal_dialog_is_above_the_page() {
+    let page = "<style>dialog{position:fixed;inset:0;margin:0;width:100px;height:100px;padding:0;border:0;opacity:1}\
+        #over{position:fixed;inset:0;z-index:9999;background:red}dialog:modal{height:50px}</style>\
+        <dialog id=d>x</dialog><div id=over></div>";
+    with(&format!("{LOG}{page}"), |p| {
+        p.eval("over.onclick=()=>note('over');d.onclick=()=>note('d');d.showModal()");
+        assert_eq!(p.eval("getComputedStyle(d).height"), "50px");
+        p.click(20.0, 20.0);
+        assert_eq!(p.eval("log.join()"), "d");
+        p.eval("d.close()");
+        p.click(20.0, 20.0);
+        assert_eq!(p.eval("log.join()"), "d,over");
+    });
+}
+
+#[test]
+fn the_pointer_and_the_keyboard_in_shadow_trees() {
+    let page = "<div id=h><b id=light>light</b><template shadowrootmode=open shadowrootdelegatesfocus>\
+        <p id=text>text</p><input type=button id=one><input type=button id=two><slot></slot></template></div>\
+        <button id=after>after</button><p id=none>none</p><script>0</script>";
+    with(page, |p| {
+        p.eval("globalThis.focused=()=>{let e=document.activeElement;while(e.shadowRoot?.activeElement)e=e.shadowRoot.activeElement;return e.id}");
+        p.click_on("#light");
+        assert_eq!(p.eval("focused()"), "one", "the host gives the focus away");
+        p.eval("h.shadowRoot.getElementById('two').focus()");
+        p.click_on("#light");
+        assert_eq!(p.eval("focused()"), "two", "but not if it is in there");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("focused()"), "after");
+        p.key_with(Key::Tab, Mods { shift: true, ..Mods::default() });
+        assert_eq!(p.eval("focused()"), "two");
+    });
+}
+
+/// Scrolling tells of its end once: at once if a script did it, after a rest if
+/// the user did, and after the last step if it was smooth. It ends where the
+/// boxes that want to be snapped to are, and stays in what keeps it.
+#[test]
+fn scrolling_has_an_end() {
+    let html = format!(
+        "{LOG}<style>body{{margin:0}}.box{{width:200px;height:100px;overflow:auto}}#s{{scroll-snap-type:y mandatory;overscroll-behavior:contain}}
+        #s p{{margin:0;height:100px;scroll-snap-align:start}}#m{{scroll-behavior:smooth}}</style>
+        <div id=s class=box><p></p><p></p><p></p></div><div id=m class=box tabindex=0><div style='height:900px'><p id=t style='margin:0;height:500px;scroll-margin-top:30px'></p>x</div></div>
+        <div style='height:3000px'></div><script>for (const [n,e] of [['s',s],['m',m],['page',document]]) e.addEventListener('scrollend',()=>note(n,(e.scrollingElement??e).scrollTop))</script>"
+    );
+    with(&html, |p| {
+        let rest = |p: &mut Page, ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                p.settle();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        rest(p, 50);
+        assert_eq!(p.eval("log.join()"), "", "nothing has moved");
+        // A script: at once, but not before the script is done.
+        assert_eq!(p.eval("scrollTo(0,10);scrollTo(0,40);log.length"), "0");
+        rest(p, 50);
+        assert_eq!(p.eval("log.splice(0).join()"), "page:40");
+        p.send(Command::Scroll(0.0, 0.0));
+        rest(p, 200);
+        assert_eq!(p.eval("log.splice(0).join()"), "page:0");
+        // The nearest place, and the nearest for the user after a rest.
+        assert_eq!(p.eval("s.scrollTop=130;s.scrollTop"), "100");
+        rest(p, 50);
+        assert_eq!(p.eval("log.splice(0).join()"), "s:100");
+        p.mouse(MouseKind::Move, 20.0, 20.0);
+        let wheel = |p: &mut Page, dy| {
+            p.updates.clear();
+            p.send(Command::Wheel { point: (20.0, 20.0), delta: (0.0, dy), mods: Mods::default(), notched: true });
+            p.updates.iter().any(|u| matches!(u, Update::WheelDefault { .. }))
+        };
+        assert!(!wheel(p, 70.0));
+        assert_eq!(p.eval("s.scrollTop"), "170");
+        rest(p, 700);
+        assert_eq!(p.eval("s.scrollTop+' '+log.splice(0).join()"), "200 s:200");
+        assert!(!wheel(p, 70.0), "the page does not go on with it");
+        rest(p, 200);
+        assert_eq!(p.eval("log.join()"), "", "nothing has moved");
+        // As the style of what scrolls says.
+        assert_eq!(p.eval("m.scrollTop=300;m.scrollTop"), "0");
+        rest(p, 700);
+        assert_eq!(p.eval("m.scrollTop+' '+log.splice(0).join()"), "300 m:300");
+        assert_eq!(p.eval("m.scrollTo({top:310,behavior:'instant'});m.scrollTop"), "310");
+        p.eval("m.focus({preventScroll:true})");
+        p.key(Key::PageDown);
+        assert_eq!(p.eval("m.scrollTop"), "397.5");
+        rest(p, 200);
+        assert_eq!(p.eval("log.splice(0).at(-1)"), "m:397.5");
+        p.eval("m.style.scrollBehavior='auto';m.scrollTop=100;t.scrollIntoView()");
+        assert_eq!(p.eval("m.scrollTop"), "0", "with its margin it would be above the start");
+        rest(p, 50);
+        p.eval("log.length=0;m.scrollTop=400");
+        rest(p, 50);
+        // A shorter content moves it.
+        p.eval("log.length=0;t.remove();m.firstChild.style.height='300px'");
+        rest(p, 50);
+        assert_eq!(p.eval("m.scrollTop+' '+log.splice(0).join()"), "200 m:200");
+        p.eval("m.scrollTop=10;m.remove()");
+        rest(p, 50);
+        assert_eq!(p.eval("log.join()"), "", "what is gone is not told");
+    });
+}
+
+/// Animated pictures move where they are in sight, and nowhere else; then they
+/// do not even wake anybody.
+#[test]
+fn pictures_move_in_sight() {
+    // Two pictures of one pixel, 50 ms each, for ever.
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\xff!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00".to_vec();
+    for code in [b"\x44", b"\x4c"] {
+        gif.extend(b"!\xf9\x04\x00\x05\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02");
+        gif.extend(code);
+        gif.extend(b"\x01\x00");
+    }
+    gif.push(b';');
+    let coded: String = gif.iter().map(|b| format!("%{b:02x}")).collect();
+    let html = format!("<div style='height:900px'></div><img id=i width=40 height=40 src='data:image/gif,{coded}'><div style='height:900px'></div><script>0</script>");
+    with(&html, |p| {
+        let moves = |p: &mut Page| {
+            let (end, mut n) = (Instant::now() + Duration::from_millis(400), 0);
+            while Instant::now() < end {
+                p.settle();
+                n += p.s.take_canvas_damage().len();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            n
+        };
+        assert_eq!(p.eval("i.naturalWidth"), "1");
+        assert_eq!(moves(p), 0, "it is further down");
+        let soon = |p: &Page| p.s.wake_at(Instant::now()).is_some_and(|t| t < Instant::now() + Duration::from_secs(1));
+        assert!(!soon(p));
+        p.send(Command::Scroll(0.0, 700.0));
+        let n = moves(p);
+        assert!((3..=9).contains(&n), "{n}");
+        assert!(soon(p));
+        let layouts = p.s.rebuilt();
+        moves(p);
+        assert_eq!(p.s.rebuilt(), layouts);
+        p.s.command(Command::Visible(false), Instant::now());
+        assert_eq!(moves(p), 0);
+        assert!(!soon(p));
+        p.s.command(Command::Visible(true), Instant::now());
+        assert!(moves(p) > 2, "it goes on");
+        p.send(Command::Scroll(0.0, 0.0));
+        moves(p);
+        assert_eq!(moves(p), 0);
+    });
+}
+
+#[test]
+fn access_keys() {
+    let html = "<button accesskey='s' onclick='log += 1'>a</button><button accesskey='x S' onclick='log += 2'>b</button>
+        <input id=t accesskey=t><button accesskey=h style='display:none' onclick='log += 3'>c</button><a accesskey=l href='#x'>l</a>
+        <script>log = ''</script>";
+    with(html, |p| {
+        let both = Mods { ctrl: true, alt: true, ..Mods::default() };
+        for k in ["s", "x", "h", "l"] {
+            p.key_with(Key::Text(k.into()), both);
+        }
+        p.key(Key::Text("s".into()));
+        assert_eq!(p.eval("log + location.hash"), "12#x");
+        p.key_with(Key::Text("T".into()), both);
+        assert_eq!(p.eval("document.activeElement.id + '|' + t.value"), "t|");
+        // The page may keep the key to itself.
+        p.eval("addEventListener('keydown', e => e.preventDefault()); log = ''; 0");
+        p.key_with(Key::Text("s".into()), both);
+        assert_eq!(p.eval("log"), "");
+    });
+}
+
+#[test]
+fn inert_parts_are_not_there_for_the_user() {
+    let html = "<div id=o style='padding:10px'><div inert><button id=a style='display:block;width:100px;height:40px'>a</button></div></div>
+        <button id=b>b</button><dialog id=d inert><button id=c>c</button></dialog>
+        <script>log = []; for (const e of document.querySelectorAll('[id]')) e.onclick = x => { if (x.target == e) log.push(e.id) }</script>";
+    with(html, |p| {
+        p.click(30.0, 30.0);
+        assert_eq!(p.eval("log.join()"), "o");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("document.activeElement.id"), "b");
+    });
+}

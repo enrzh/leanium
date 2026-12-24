@@ -26,7 +26,7 @@ const RESTLESS: Duration = Duration::from_millis(1500);
 /// Timers this close may change what is seen.
 const SOON: Duration = Duration::from_millis(100);
 /// What an arrow key moves.
-const LINE: f32 = 40.0;
+pub(crate) const LINE: f32 = 40.0;
 
 /// What a frame is made from.
 pub(super) struct Birth {
@@ -423,6 +423,7 @@ impl Page {
             self.session.run(now);
         }
         let paints = state.visible && self.shown;
+        self.session.set_playing(paints);
         if paints && now >= self.frame_at && (self.session.wants_animation() || self.session.is_dirty()) {
             self.frame_at = now + FRAME;
             self.session.animate();
@@ -472,6 +473,7 @@ impl Page {
             scroll: self.session.scroll(),
             most: self.session.limits(),
             wheel: listens.blocking_wheel,
+            laid: self.session.is_laid(),
             editing: listens.editing,
             held: self.held,
             ..self.status
