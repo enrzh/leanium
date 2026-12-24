@@ -727,12 +727,12 @@ longhands! {
         /// The room above and below the text that is taken away.
         "text-box-trim" text_box_trim: TextBoxTrim = TextBoxTrim::None, TextBoxTrim, p::text_box_trim;
         /// Lines shown before clamping.
-        "max-lines" line_clamp: Option<u32> = None, LineClamp, p::max_lines;
+        "max-lines" line_clamp: MaxLines = MaxLines::Auto, LineClamp, p::max_lines;
         /// What stands after the last line that shows.
         "block-ellipsis" block_ellipsis: Option<ThinStr> = None, BlockEllipsis, p::block_ellipsis;
         /// Whether content after a number of lines, or after those that fit,
         /// is left out.
-        "continue" continue_: Continue = Continue::Auto, Continue, p::continue_;
+        "continue" continue_: Continue = Continue::Normal, Continue, p::continue_;
         /// Only of interest for `-webkit-line-clamp`.
         "-webkit-box-orient" box_orient: BoxOrient = BoxOrient::Horizontal, BoxOrient, p::box_orient;
         /// An image in place of the border.

@@ -29,7 +29,7 @@ macro_rules! hash_fields {
         fn feed<H: Hasher>(&self, h: &mut H) { self.hash(h) }
     })*};
 }
-hash_fields!(bool, u8, u16, u32, i32);
+hash_fields!(bool, u8, u16, u32, i32, MaxLines);
 
 macro_rules! summary_fields {
     ($($t:ty),* $(,)?) => {$(impl Field for $t {
@@ -377,7 +377,7 @@ keywords! {
     /// `Legacy` is `-webkit-legacy`, which only does something in a box with
     /// `-webkit-box-orient: vertical`.
     Continue {
-        Auto = "auto", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
+        Normal = "normal", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
     }
     /// `-webkit-box-orient`.
     BoxOrient { Horizontal = "horizontal" | "inline-axis", Vertical = "vertical" | "block-axis", }
@@ -873,6 +873,29 @@ pub enum LineHeight {
     Number(f32),
     /// Absolute.
     Px(f32),
+}
+
+/// `max-lines`: after how many lines the rest is left out, if `continue` asks
+/// for that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaxLines {
+    /// `auto`: after those that fit into the height.
+    #[default]
+    Auto,
+    /// After this many, however high the box is.
+    Count(u32),
+    /// Whichever comes first.
+    CountOrAuto(u32),
+}
+
+impl MaxLines {
+    /// The number, if there is one.
+    pub fn count(self) -> Option<u32> {
+        match self {
+            MaxLines::Auto => None,
+            MaxLines::Count(n) | MaxLines::CountOrAuto(n) => Some(n),
+        }
+    }
 }
 
 impl LineHeight {

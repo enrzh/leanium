@@ -261,6 +261,38 @@ fn monospace_follows_keyword_sizes_only() {
     assert_eq!(p.style("c").text.font_size, 20.0);
 }
 
+/// `line-clamp` tells a number of lines from those that fit.
+#[test]
+fn limits_of_lines() {
+    let of = |v: &str| {
+        let s = inline(&format!("line-clamp: 9; line-clamp: {v}"));
+        let x = s.extra();
+        (
+            x.line_clamp,
+            x.block_ellipsis.as_deref().map(str::to_owned),
+            x.continue_,
+        )
+    };
+    let dots = || Some("\u{2026}".to_owned());
+    use {Continue::*, MaxLines::*};
+    assert_eq!(of("4"), (Count(4), dots(), Collapse));
+    assert_eq!(of("auto"), (MaxLines::Auto, dots(), Collapse));
+    assert_eq!(of("auto ellipsis 3"), (CountOrAuto(3), dots(), Collapse));
+    assert_eq!(of("'x'"), (MaxLines::Auto, Some("x".into()), Collapse));
+    assert_eq!(of("no-ellipsis 2 -webkit-legacy"), (Count(2), None, Legacy));
+    assert_eq!(of("none"), (MaxLines::Auto, None, Normal));
+    for wrong in [
+        "0",
+        "none 2",
+        "3 4",
+        "auto auto",
+        "-webkit-legacy",
+        "3 none",
+    ] {
+        assert_eq!(of(wrong).0, Count(9), "{wrong}");
+    }
+}
+
 /// `lh` is a line of the element itself, wherever its height is declared, but
 /// for the font and the line height it is one of the parent.
 #[test]
@@ -1692,7 +1724,7 @@ fn effects_and_misc() {
     assert_eq!(s.text.white_space, WhiteSpace::PreWrap);
     assert_eq!(
         (r.object_fit, s.extra().line_clamp),
-        (ObjectFit::Cover, Some(3))
+        (ObjectFit::Cover, MaxLines::Count(3))
     );
     assert_eq!(r.clip.as_ref().unwrap().top, px(1.0));
 }
