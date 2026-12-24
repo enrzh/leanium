@@ -721,4 +721,32 @@ mod tests {
         assert_eq!(size_of::<Frag>(), 32);
         assert_eq!(size_of::<Ifc>(), 16);
     }
+
+    /// However far the cells are from each other.
+    #[test]
+    fn borders_are_found_by_their_box() {
+        let border = |id: &u32| CollapsedBorder {
+            id: *id,
+            width: [0.0; 4],
+            from: [(*id, 0); 4],
+        };
+        let lists: [Vec<u32>; 8] = [
+            vec![],
+            vec![7],
+            vec![0, u32::MAX],
+            vec![3, 4, 5],
+            (0..500).map(|i| 9 + i * 3).collect(),
+            (0..60).map(|i| i * i * i).collect(),
+            (0..60).map(|i| 300_000 - (60 - i) * (60 - i)).collect(),
+            (0..40).chain(5000..5003).chain(90_000..90_100).collect(),
+        ];
+        for ids in lists {
+            let all: Vec<_> = ids.iter().map(border).collect();
+            let around = |id: &u32| [id.saturating_sub(1), *id, id.saturating_add(1)];
+            for id in ids.iter().flat_map(around).chain([0, 1, u32::MAX]) {
+                let found = near(&all, id).map(|c| c.id);
+                assert_eq!(found, ids.contains(&id).then_some(id), "{id} in {ids:?}");
+            }
+        }
+    }
 }
