@@ -430,11 +430,8 @@ const AWAITED: &[&str] = &[
     "mask-border",
     "offset",
     "shape-image-threshold",
-    "shape-margin",
-    "shape-outside",
     "text-emphasis",
     "view-transition-name",
-    "zoom",
 ];
 
 /// Whether a property, or the shorthand that it belongs to, is one of these.

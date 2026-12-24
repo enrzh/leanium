@@ -675,6 +675,23 @@ fn why_sticky_boxes_stay() {
         of(&format!("<div style='height:300px'>{bar}</div>{far}")),
         []
     );
+    // Letters below, whose outlines or lines come up to it.
+    for (style, why) in [
+        ("", None),
+        ("-webkit-text-stroke:100px red", Some(Stays::Covered)),
+        (
+            "text-decoration:underline;text-underline-offset:-65px",
+            Some(Stays::Covered),
+        ),
+        (
+            "text-decoration:underline 90px;text-underline-offset:-20px",
+            Some(Stays::Covered),
+        ),
+    ] {
+        let low = format!("<p style='position:relative;margin:40px 0;{style}'>x</p>");
+        let got = of(&format!("<div style='height:300px'>{bar}</div>{low}"));
+        assert_eq!(got, Vec::from_iter(why), "{style}");
+    }
     for (style, why) in [
         ("opacity:.5", Stays::Effect),
         ("filter:blur(2px)", Stays::Effect),

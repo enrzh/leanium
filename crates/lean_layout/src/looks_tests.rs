@@ -14,7 +14,10 @@ fn width(style: &str, text: &str) -> f32 {
 
 fn glyphs(p: &Page) -> Vec<Vec<PositionedGlyph>> {
     let list = p.paint();
-    list.text_runs().iter().map(|r| list.glyphs(r).to_vec()).collect()
+    list.text_runs()
+        .iter()
+        .map(|r| list.glyphs(r).to_vec())
+        .collect()
 }
 
 #[test]
@@ -29,7 +32,10 @@ fn features_change_what_is_measured_and_painted() {
         let g = glyphs(&page(&html));
         assert_ne!(g[0], g[1], "{off}");
     }
-    let on = width(&format!("{font}font-kerning:none;font-feature-settings:\"kern\""), "AVAVA To.");
+    let on = width(
+        &format!("{font}font-kerning:none;font-feature-settings:\"kern\""),
+        "AVAVA To.",
+    );
     assert_eq!(on, plain);
 }
 
@@ -42,8 +48,14 @@ fn ligatures_come_and_go() {
     assert_eq!(count(""), 4);
     assert_eq!(count("font-variant-ligatures:none"), 5);
     assert_eq!(count("font-variant-ligatures:no-common-ligatures"), 5);
-    assert_eq!(count("letter-spacing:1px;font-variant-ligatures:common-ligatures"), 5);
-    assert_eq!(count("font-variant-ligatures:none;font-feature-settings:\"liga\""), 4);
+    assert_eq!(
+        count("letter-spacing:1px;font-variant-ligatures:common-ligatures"),
+        5
+    );
+    assert_eq!(
+        count("font-variant-ligatures:none;font-feature-settings:\"liga\""),
+        4
+    );
 }
 
 #[test]
@@ -79,8 +91,14 @@ fn axes_make_other_instances() {
     assert!(set("\"wght\" 1e30") > bold);
     // Small letters are wider in fonts that have an axis for the size.
     let small = width(&format!("{font}font-size:12px"), "Hamburg");
-    let same = width(&format!("{font}font-size:12px;font-optical-sizing:none"), "Hamburg");
-    let set = width(&format!("{font}font-size:12px;font-variation-settings:\"opsz\" 12"), "Hamburg");
+    let same = width(
+        &format!("{font}font-size:12px;font-optical-sizing:none"),
+        "Hamburg",
+    );
+    let set = width(
+        &format!("{font}font-size:12px;font-variation-settings:\"opsz\" 12"),
+        "Hamburg",
+    );
     assert_ne!(small, same);
     assert_ne!(set, same);
 }
@@ -101,7 +119,12 @@ fn thousands_of_settings_cost_little() {
     ));
     // One instance of a font for each.
     let html: String = (0..6000)
-        .map(|i| format!("<i style='font:20px system-ui;font-variation-settings:\"wght\" {}.5'>a</i>", i / 8))
+        .map(|i| {
+            format!(
+                "<i style='font:20px system-ui;font-variation-settings:\"wght\" {}.5'>a</i>",
+                i / 8
+            )
+        })
         .collect();
     let q = page(&html);
     assert!(!p.paint().is_empty() && !q.paint().is_empty());
@@ -117,7 +140,10 @@ fn text_without_them_is_as_before() {
     let runs: Vec<_> = list.text_runs().iter().map(|r| (r.font, r.size)).collect();
     let half = runs.len() / 2;
     assert_eq!(runs[..half], runs[half..]);
-    assert!(list.commands().iter().all(|c| matches!(c, Command::TextRun(_) | Command::FillRect(..))));
+    assert!(list
+        .commands()
+        .iter()
+        .all(|c| matches!(c, Command::TextRun(_) | Command::FillRect(..))));
 }
 
 /// The offset and `skip_ink` of all lines, in the order they are painted.
@@ -129,16 +155,26 @@ fn underlines(html: &str) -> Vec<(Option<f32>, bool)> {
 
 #[test]
 fn underlines_are_moved() {
-    let u = |css: &str| underlines(&format!("<p style='font-size:20px;text-decoration:underline;{css}'>x"))[0];
+    let u = |css: &str| {
+        underlines(&format!(
+            "<p style='font-size:20px;text-decoration:underline;{css}'>x"
+        ))[0]
+    };
     assert_eq!(u(""), (None, true));
     assert_eq!(u("text-decoration-skip-ink:none"), (None, false));
     assert_eq!(u("text-underline-offset:3px"), (Some(3.0), true));
     assert_eq!(u("text-underline-offset:25%"), (Some(5.0), true));
     assert_eq!(u("text-underline-offset:-0.1em"), (Some(-2.0), true));
     assert_eq!(u("text-underline-offset:1e30px").0, Some(10_000.0));
-    let (below, more) = (u("text-underline-position:under"), u("text-underline-position:under;text-underline-offset:4px"));
+    let (below, more) = (
+        u("text-underline-position:under"),
+        u("text-underline-position:under;text-underline-offset:4px"),
+    );
     assert_eq!(more.0, below.0.map(|b| b + 4.0));
-    let (font, more) = (u("text-underline-offset:0"), u("text-underline-position:from-font;text-underline-offset:0"));
+    let (font, more) = (
+        u("text-underline-offset:0"),
+        u("text-underline-position:from-font;text-underline-offset:0"),
+    );
     assert!(more.0 > font.0);
     // It is the element with the line that says where that is.
     let html = "<p style='text-decoration:underline;text-underline-offset:9px'><b style='text-underline-offset:1px'>x</b>";
@@ -149,29 +185,50 @@ fn underlines_are_moved() {
 fn letters_have_colours_of_their_own() {
     let runs = |css: &str| -> Vec<(Color, f32)> {
         let list = page(&format!("<p style='color:rgb(1,2,3);{css}'>x")).paint();
-        list.text_runs().iter().map(|r| (r.color, r.stroke)).collect()
+        list.text_runs()
+            .iter()
+            .map(|r| (r.color, r.stroke))
+            .collect()
     };
     let (own, red) = (Color::rgb(1, 2, 3), Color::rgb(255, 0, 0));
     assert_eq!(runs(""), [(own, 0.0)]);
     assert_eq!(runs("-webkit-text-fill-color:red"), [(red, 0.0)]);
-    assert_eq!(runs("-webkit-text-stroke:2px red"), [(own, 0.0), (red, 2.0)]);
+    assert_eq!(
+        runs("-webkit-text-stroke:2px red"),
+        [(own, 0.0), (red, 2.0)]
+    );
     assert_eq!(runs("-webkit-text-stroke:2px"), [(own, 0.0), (own, 2.0)]);
     assert_eq!(runs("-webkit-text-stroke:2px transparent"), [(own, 0.0)]);
     // Lines have the colour of the text.
-    let list = page("<p style='color:rgb(1,2,3);-webkit-text-fill-color:red;text-decoration:underline'>x").paint();
-    let line = list.text_runs().iter().find_map(|r| list.decoration(r)).unwrap();
+    let list =
+        page("<p style='color:rgb(1,2,3);-webkit-text-fill-color:red;text-decoration:underline'>x")
+            .paint();
+    let line = list
+        .text_runs()
+        .iter()
+        .find_map(|r| list.decoration(r))
+        .unwrap();
     assert_eq!(line.color, own);
 }
 
 #[test]
 fn what_is_far_from_its_text_is_painted() {
     for (css, down) in [
-        ("text-decoration:underline;text-underline-offset:900px", 910.0),
+        (
+            "text-decoration:underline;text-underline-offset:900px",
+            910.0,
+        ),
         ("-webkit-text-stroke:900px red", 300.0),
     ] {
-        for inside in ["x", "<div><i>x</i></div>", "<span style='text-underline-offset:auto'>x</span>"] {
+        for inside in [
+            "x",
+            "<div><i>x</i></div>",
+            "<span style='text-underline-offset:auto'>x</span>",
+        ] {
             let p = page(&format!("<div style='height:20px'><div style='{css}'>{inside}</div></div><p style='height:3000px'>"));
-            let all = p.out.display_list(&crate::tests::fonts(), Rect::new(0.0, down, 100.0, 20.0));
+            let all = p
+                .out
+                .display_list(&crate::tests::fonts(), Rect::new(0.0, down, 100.0, 20.0));
             assert!(!all.text_runs().is_empty(), "{css} {inside}");
         }
     }
@@ -183,8 +240,17 @@ fn a_repaint_finds_out_what_is_far_away() {
     let far = "text-decoration:underline;text-underline-offset:900px";
     let mut live = Live::new(html);
     let root = live.doc.document_element().unwrap();
-    let a = live.doc.descendants(root).find(|n| live.doc.id(*n).is_some()).unwrap();
-    for (css, seen) in [("text-decoration:underline", false), (far, true), ("color:red", false), (far, true)] {
+    let a = live
+        .doc
+        .descendants(root)
+        .find(|n| live.doc.id(*n).is_some())
+        .unwrap();
+    for (css, seen) in [
+        ("text-decoration:underline", false),
+        (far, true),
+        ("color:red", false),
+        (far, true),
+    ] {
         live.change(|doc| {
             let change = StyleChange::attribute(doc, a, "style");
             doc.set_attr(a, "style", css).unwrap();
@@ -200,7 +266,10 @@ fn a_repaint_finds_out_what_is_far_away() {
 /// The fragments of `#a`: x, width and the text of its line.
 fn pieces(p: &Page) -> Vec<(f32, f32)> {
     let t = &p.out.tree;
-    let all = t.frags.iter().filter(|f| f.kind == crate::boxes::FragKind::Box);
+    let all = t
+        .frags
+        .iter()
+        .filter(|f| f.kind == crate::boxes::FragKind::Box);
     all.map(|f| (f.x, f.w)).collect()
 }
 
@@ -215,19 +284,47 @@ fn each_line_has_all_edges_of_a_cloned_box() {
     let text = "some words that need a few lines to fit in here";
     let (cut, all) = (pieces(&html("", text)), pieces(&html(clone, text)));
     assert!(all.len() > cut.len(), "{cut:?} {all:?}");
-    assert!(all.iter().all(|f| f.0 == 5.0 && f.1 > 60.0 && f.1 <= 190.0), "{all:?}");
+    assert!(
+        all.iter().all(|f| f.0 == 5.0 && f.1 > 60.0 && f.1 <= 190.0),
+        "{all:?}"
+    );
     // The text starts after the padding, on the lines after a break too.
     let p = html(clone, "one<br>two");
-    let xs: Vec<f32> = p.out.tree.frags.iter().filter(|f| f.kind == crate::boxes::FragKind::Text).map(|f| f.x).collect();
+    let xs: Vec<f32> = p
+        .out
+        .tree
+        .frags
+        .iter()
+        .filter(|f| f.kind == crate::boxes::FragKind::Text)
+        .map(|f| f.x)
+        .collect();
     assert_eq!(xs, [35.0, 35.0]);
     assert_eq!(pieces(&p).len(), 2);
     // One line is the same.
     assert_eq!(pieces(&html(clone, "one")), pieces(&html("", "one")));
     // The narrowest and the widest it can be.
-    for (words, how) in [("wwwwwww wwwwwww", "min-content"), ("wwwwww<br>wwwwww", "max-content")] {
-        let of = |css: &str| page(&format!("<div id=a style='width:{how}'><b style='padding:0 30px;{css}'>{words}</b></div>")).rect("a").width;
-        let word = page(&format!("<b id=a>{}</b>", &words[..words.find([' ', '<']).unwrap()])).rect("a").width;
-        assert!((of(clone) - word - 60.0).abs() < 0.1, "{how}: {} {word}", of(clone));
+    for (words, how) in [
+        ("wwwwwww wwwwwww", "min-content"),
+        ("wwwwww<br>wwwwww", "max-content"),
+    ] {
+        let of = |css: &str| {
+            page(&format!(
+                "<div id=a style='width:{how}'><b style='padding:0 30px;{css}'>{words}</b></div>"
+            ))
+            .rect("a")
+            .width
+        };
+        let word = page(&format!(
+            "<b id=a>{}</b>",
+            &words[..words.find([' ', '<']).unwrap()]
+        ))
+        .rect("a")
+        .width;
+        assert!(
+            (of(clone) - word - 60.0).abs() < 0.1,
+            "{how}: {} {word}",
+            of(clone)
+        );
         assert!((of("") - word - 30.0).abs() < 0.1, "{how}: {}", of(""));
     }
     // From right to left, inside of each other and without room for any of it.
@@ -248,7 +345,10 @@ fn each_line_has_all_edges_of_a_cloned_box() {
 
 /// The commands of a box with a style, as text.
 fn commands(css: &str) -> Vec<String> {
-    let list = page(&format!("<div id=a style='width:100px;height:60px;{css}'></div>")).paint();
+    let list = page(&format!(
+        "<div id=a style='width:100px;height:60px;{css}'></div>"
+    ))
+    .paint();
     let all = list.commands().iter().map(|c| format!("{c:?}"));
     all.collect()
 }
@@ -256,33 +356,81 @@ fn commands(css: &str) -> Vec<String> {
 #[test]
 fn layers_of_a_background_are_mixed() {
     let two = "background:linear-gradient(red,blue),linear-gradient(blue,red),lime;";
-    let count = |css: &str, what: &str| commands(css).iter().filter(|c| c.starts_with(what)).count();
+    let count =
+        |css: &str, what: &str| commands(css).iter().filter(|c| c.starts_with(what)).count();
     assert_eq!(count(two, "PushBlend"), 0);
-    assert_eq!(count(&format!("{two}background-blend-mode:normal"), "PushBlend"), 0);
+    assert_eq!(
+        count(&format!("{two}background-blend-mode:normal"), "PushBlend"),
+        0
+    );
     // One around all of them, and one for each that is mixed.
-    assert_eq!(count(&format!("{two}background-blend-mode:multiply"), "PushBlend"), 3);
-    assert_eq!(count(&format!("{two}background-blend-mode:normal,screen"), "PushBlend"), 2);
-    assert_eq!(count(&format!("{two}background-blend-mode:normal,screen"), "PopLayer"), 2);
-    assert_eq!(count("background:red;background-blend-mode:multiply", "PushBlend"), 0);
+    assert_eq!(
+        count(&format!("{two}background-blend-mode:multiply"), "PushBlend"),
+        3
+    );
+    assert_eq!(
+        count(
+            &format!("{two}background-blend-mode:normal,screen"),
+            "PushBlend"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &format!("{two}background-blend-mode:normal,screen"),
+            "PopLayer"
+        ),
+        2
+    );
+    assert_eq!(
+        count("background:red;background-blend-mode:multiply", "PushBlend"),
+        0
+    );
     // Thousands of layers do not get thousands of surfaces.
     let many = vec!["linear-gradient(red,blue)"; 3000].join(",");
-    assert!(count(&format!("background:{many};background-blend-mode:screen"), "PushBlend") < 70);
+    assert!(
+        count(
+            &format!("background:{many};background-blend-mode:screen"),
+            "PushBlend"
+        ) < 70
+    );
 }
 
 #[test]
 fn borders_are_cut_out_of_pictures() {
-    let picture = "border:10px solid red;border-image-source:url(a-30x30.png);border-image-slice:10;";
-    let list = |css: &str| page(&format!("<div style='width:100px;height:60px;{picture}{css}'></div>")).paint();
+    let picture =
+        "border:10px solid red;border-image-source:url(a-30x30.png);border-image-slice:10;";
+    let list = |css: &str| {
+        page(&format!(
+            "<div style='width:100px;height:60px;{picture}{css}'></div>"
+        ))
+        .paint()
+    };
     let of = |css: &str| -> Vec<(Rect, Option<Rect>)> {
         let list = list(css);
-        assert!(!list.commands().iter().any(|c| matches!(c, Command::Border(_))));
+        assert!(!list
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::Border(_))));
         let tiled = list.tiled_images().iter().map(|t| (t.tiling.tile, t.src));
-        list.images().iter().map(|i| (i.dest, i.src)).chain(tiled).collect()
+        list.images()
+            .iter()
+            .map(|i| (i.dest, i.src))
+            .chain(tiled)
+            .collect()
     };
     let r = |x, y, w, h| Rect::new(x, y, w, h);
     let has = |all: &[(Rect, Option<Rect>)], dest, src| {
-        let near = |a: Rect, b: Rect| [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height].iter().all(|d| d.abs() < 0.01);
-        assert!(all.iter().any(|(d, s)| near(*d, dest) && near(s.unwrap(), src)), "{dest:?} {src:?} in {all:?}");
+        let near = |a: Rect, b: Rect| {
+            [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                .iter()
+                .all(|d| d.abs() < 0.01)
+        };
+        assert!(
+            all.iter()
+                .any(|(d, s)| near(*d, dest) && near(s.unwrap(), src)),
+            "{dest:?} {src:?} in {all:?}"
+        );
     };
     let all = of("");
     assert_eq!(all.len(), 8);
@@ -304,20 +452,37 @@ fn borders_are_cut_out_of_pictures() {
     let all = of("border-image-width:80px");
     has(&all, r(0.0, 0.0, 40.0, 40.0), r(0.0, 0.0, 10.0, 10.0));
     // Tiles: 100 px have room for ten.
-    has(&of("border-image-repeat:round;border-width:7px"), r(7.0, 0.0, 100.0 / 14.0, 7.0), r(10.0, 0.0, 10.0, 10.0));
-    has(&of("border-image-repeat:repeat"), r(55.0, 0.0, 10.0, 10.0), r(10.0, 0.0, 10.0, 10.0));
+    has(
+        &of("border-image-repeat:round;border-width:7px"),
+        r(7.0, 0.0, 100.0 / 14.0, 7.0),
+        r(10.0, 0.0, 10.0, 10.0),
+    );
+    has(
+        &of("border-image-repeat:repeat"),
+        r(55.0, 0.0, 10.0, 10.0),
+        r(10.0, 0.0, 10.0, 10.0),
+    );
     let gap = 2.0 / 15.0;
-    has(&of("border-image-repeat:space;border-width:7px"), r(7.0 + gap, 0.0, 7.0, 7.0), r(10.0, 0.0, 10.0, 10.0));
+    has(
+        &of("border-image-repeat:space;border-width:7px"),
+        r(7.0 + gap, 0.0, 7.0, 7.0),
+        r(10.0, 0.0, 10.0, 10.0),
+    );
     // Without the picture there are the usual lines.
     let missing = list("border-image-source:url(none)");
-    assert!(missing.commands().iter().any(|c| matches!(c, Command::Border(_))));
+    assert!(missing
+        .commands()
+        .iter()
+        .any(|c| matches!(c, Command::Border(_))));
 }
 
 #[test]
 fn pictures_of_borders_are_painted_where_they_stick_out() {
     let html = "<div style='height:20px'><div style='height:9px;width:9px;border:1px solid;border-image:linear-gradient(red,blue) 1/9px/900px'></div></div><p style='height:3000px'>";
     let p = page(html);
-    let list = p.out.display_list(&crate::tests::fonts(), Rect::new(0.0, 890.0, 100.0, 30.0));
+    let list = p
+        .out
+        .display_list(&crate::tests::fonts(), Rect::new(0.0, 890.0, 100.0, 30.0));
     assert!(!list.any_gradients().is_empty() || !list.gradients().is_empty());
     // On a line, and a million times.
     let p = page("<span style='border-image:url(a-30x30.png) 1/9px/3px repeat'>x</span><div style='height:1px;width:1000000px;border:1px solid;border-image:url(a-3000x3000.png) 1000/1px repeat'>");
@@ -339,20 +504,39 @@ fn clipped_boxes_may_show_more_around_them() {
     };
     let r = |x, y, w, h| Some(Rect::new(x, y, w, h));
     assert_eq!(clip("overflow:clip"), r(5.0, 5.0, 120.0, 80.0));
-    assert_eq!(clip("overflow:clip;overflow-clip-margin:20px"), r(-15.0, -15.0, 160.0, 120.0));
-    assert_eq!(clip("overflow:clip;overflow-clip-margin:content-box"), r(15.0, 15.0, 100.0, 60.0));
-    assert_eq!(clip("overflow:clip;overflow-clip-margin:border-box 3px"), r(-3.0, -3.0, 136.0, 96.0));
-    assert_eq!(clip("contain:paint;overflow-clip-margin:20px"), r(-15.0, -15.0, 160.0, 120.0));
+    assert_eq!(
+        clip("overflow:clip;overflow-clip-margin:20px"),
+        r(-15.0, -15.0, 160.0, 120.0)
+    );
+    assert_eq!(
+        clip("overflow:clip;overflow-clip-margin:content-box"),
+        r(15.0, 15.0, 100.0, 60.0)
+    );
+    assert_eq!(
+        clip("overflow:clip;overflow-clip-margin:border-box 3px"),
+        r(-3.0, -3.0, 136.0, 96.0)
+    );
+    assert_eq!(
+        clip("contain:paint;overflow-clip-margin:20px"),
+        r(-15.0, -15.0, 160.0, 120.0)
+    );
     // Not where something can be scrolled.
-    assert_eq!(clip("overflow:hidden;overflow-clip-margin:20px"), r(5.0, 5.0, 120.0, 80.0));
+    assert_eq!(
+        clip("overflow:hidden;overflow-clip-margin:20px"),
+        r(5.0, 5.0, 120.0, 80.0)
+    );
 }
 
 #[test]
 fn what_a_clip_margin_shows_is_painted_from_afar() {
-    let html = |css: &str| format!("<div style='width:50px;height:20px;overflow:clip;overflow-clip-margin:{css}'><p style='height:5000px;margin:0;background:red'></p></div><p style='height:3000px'>");
+    let html = |css: &str| {
+        format!("<div style='width:50px;height:20px;overflow:clip;overflow-clip-margin:{css}'><p style='height:5000px;margin:0;background:red'></p></div><p style='height:3000px'>")
+    };
     let seen = |css: &str, y: f32| {
         let p = page(&html(css));
-        let list = p.out.display_list(&crate::tests::fonts(), Rect::new(0.0, y, 100.0, 30.0));
+        let list = p
+            .out
+            .display_list(&crate::tests::fonts(), Rect::new(0.0, y, 100.0, 30.0));
         list.commands().len() > 2
     };
     assert!(seen("400px", 380.0));

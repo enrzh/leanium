@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use lean_paint::{Color, FontFeature, FontRequest, FontVariation};
 use lean_style::{
-    BackgroundBox, ClipMargin, Overflow, ComputedStyle, FineStyle, FontKerning, FontVariantPosition, OpticalSizing, TextStyle,
+    BackgroundBox, ClipMargin, ComputedStyle, FineStyle, FontKerning, FontVariantPosition,
+    OpticalSizing, Overflow, TextStyle,
 };
 
 use crate::boxes::{BoxRec, Tree};

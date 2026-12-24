@@ -5,8 +5,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use lean_paint::{
-    BaseDirection, FontContext, FontFamily, FontFeature, FontRequest, GenericFamily, Orientation, ShapeOptions,
-    ShapedRun,
+    BaseDirection, FontContext, FontFamily, FontFeature, FontRequest, GenericFamily, Orientation,
+    ShapeOptions, ShapedRun,
 };
 use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineHeight, TextStyle};
 use lean_sys::PageVec;
