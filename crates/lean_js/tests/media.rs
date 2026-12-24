@@ -58,7 +58,7 @@ impl JsHost for Host {
         told.images.push(request);
         !told.refuses
     }
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+    fn image_state(&mut self, _: &DomView, node: NodeId) -> Option<ImageState> {
         let told = self.0.borrow();
         told.states.iter().find(|s| s.0 == node).map(|s| s.1)
     }

@@ -14,8 +14,8 @@
     const BROKEN = 3;
     // 0 if nobody knows.
     const pictureState = (image) => {
-      const own = pictures.get(image)?.state;
-      return own === LOADING ? own : rare(8).player(0, image) || own || 0;
+      // One that is at hand counts as loaded before its event has come.
+      return rare(8).player(0, image) || pictures.get(image)?.state || 0;
     };
     const awaitPicture = (image) => {
       for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());

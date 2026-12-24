@@ -316,9 +316,9 @@
   // 1 if it loads, 0 if nobody knows, see `ImageState`.
   const pictureState = (image) => mediaParts?.pictureState(image) ?? rare(8).player(0, image);
   const requestImage = (image) => {
-    if (pictureState(image) === 1) return;
-    // The host does not say when it has the picture. Script that waits for one
-    // goes on as if it had arrived.
+    if (pictureState(image) !== 0) return;
+    // The host loads no pictures. Script that waits for one goes on as if it
+    // had arrived.
     later(() => { if (ownAttr(image, 'src')) dispatch(image, new Event('load'), true); });
   };
 
@@ -440,7 +440,7 @@
           putAttr(this, 'src', v);
           requestImage(this);
         },
-        get currentSrc() { return this.src; },
+        get currentSrc() { return rare(8).imageSource(this) ?? this.src; },
         get complete() { return pictureState(this) !== 1; },
         get naturalWidth() { return natural(this, 0); },
         get naturalHeight() { return natural(this, 1); },
