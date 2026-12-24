@@ -712,8 +712,10 @@ pub(crate) fn number(input: &mut Parser, cx: &Cx) -> Res<f32> {
 }
 
 pub(crate) fn positive_number(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    let calculated = matches!(peek(input), Some(Token::Function(_)));
     match number(input, cx)? {
         n if n >= 0.0 => Ok(n),
+        _ if calculated => Ok(0.0),
         _ => err(),
     }
 }

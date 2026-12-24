@@ -73,7 +73,7 @@ pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
 pub use declarations::{supports_property, PAINT_PROPERTIES};
-pub use declared::{check_declaration, DeclarationCheck};
+pub use declared::{check_declaration, condition_text, DeclarationCheck};
 pub use dropped::DroppedCss;
 pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};

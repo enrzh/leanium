@@ -3169,3 +3169,199 @@ fn colours_of_wide_spaces() {
         assert_eq!(color(value), want, "{value}");
     }
 }
+
+#[test]
+fn conditions_as_text() {
+    let media = |t: &str| condition_text("media", t);
+    for (from, to) in [
+        ("", ""),
+        ("  all ", "all"),
+        ("all and (color)", "(color)"),
+        ("NOT all AND (Color)", "not all and (color)"),
+        ("only screen", "screen"),
+        (" ( color   ", "(color)"),
+        ("  color ), ( color", "not all, (color)"),
+        (" foo,", "foo, not all"),
+        ("screen,print", "screen, print"),
+        ("not and", "not all"),
+        ("(min-width:0px)", "(min-width: 0px)"),
+        ("(aspect-ratio:1/3)", "(aspect-ratio: 1 / 3)"),
+        ("(100px<=WIDTH<20em)", "(100px <= width < 20em)"),
+        ("(resolution: calc(6x / 2))", "(resolution: calc(3dppx))"),
+        ("(resolution: 2x)", "(resolution: 2x)"),
+        (
+            "(color)  and  ((hover)or (not (grid)))",
+            "(color) and ((hover) or (not (grid)))",
+        ),
+        (
+            "\\{screen and (--\\(FOO: bar)",
+            "\\{screen and (--\\(FOO: bar)",
+        ),
+        ("(orientation) and (color) or (grid)", "not all"),
+    ] {
+        assert_eq!(media(from), to, "{from}");
+    }
+    let container = |t: &str| condition_text("container", t);
+    for (from, to) in [
+        (
+            "\\!-name (inline-size > 200px    )",
+            "\\!-name (inline-size > 200px)",
+        ),
+        ("(calc(1em + 1px) >= width)", "(calc(1em + 1px) >= width)"),
+        ("(width),(height) ,--foo", "(width), (height), --foo"),
+        ("STyle(--foo:    )", "style(--foo: )"),
+        (
+            "style(((--FOO: BAR)) and (--bar: foo))",
+            "style(((--FOO: BAR)) and (--bar: foo))",
+        ),
+        (
+            "style(  ( --FOO: BAR) OR ( prop: val  ) )",
+            "style((--FOO: BAR) or ( prop: val  ))",
+        ),
+        (
+            "style(100px  > --\\{foo >10px)",
+            "style(100px > --\\{foo > 10px)",
+        ),
+    ] {
+        assert_eq!(container(from), to, "{from}");
+    }
+    assert_eq!(
+        condition_text("supports", " at-rule( @supports) and (color:red) "),
+        "at-rule(@supports) and (color:red)"
+    );
+    // Nothing to fall over.
+    media(&"(".repeat(5000));
+    container(&"style(".repeat(5000));
+}
+
+#[test]
+fn media_features_and_their_values() {
+    let mut cx = StyleContext::new(1000.0, 500.0);
+    cx.device_pixel_ratio = 2.0;
+    let is = |q: &str| MediaQueryList::parse(q).matches(&cx);
+    // A feature is known if it or its opposite is true.
+    let known = |f: &str| is(&format!("({f}), not all and ({f})"));
+    for f in [
+        "width >= -1px",
+        "min-width: -100px",
+        "0px < width <= 1000px",
+        "color",
+        "min-color: 8",
+        "color > 1",
+        "monochrome: 0",
+        "aspect-ratio: calc(-1)/2",
+        "resolution: calc(1x + 96dpi)",
+        "resolution < infinite",
+        "scripting: enabled",
+        "grid: 0",
+        "-webkit-transform-3d",
+    ] {
+        assert!(known(f), "{f}");
+    }
+    for f in [
+        "min-width",
+        "0px < width > 5px",
+        "width > = 0px",
+        "0px = width = 0px",
+        "dynamic-range: 0",
+        "color-gamut: dci-p3",
+        "prefers-contrast: high",
+        "min-grid: 0",
+        "min-orientation: portrait",
+        "resolution: 2",
+        "aspect-ratio: 1/-1",
+        "display-mode: random",
+        "color: 1.5",
+    ] {
+        assert!(!known(f), "{f}");
+    }
+    assert!(is(
+        "(resolution: calc(1x + 96dpi)) and (-webkit-min-device-pixel-ratio: 1.5)"
+    ));
+    assert!(is("screen and not (min-width: 2000px)"));
+    assert!(is("(max-aspect-ratio: 0/0)") && !is("(min-aspect-ratio: 0/0)"));
+    assert!(is("(resolution > calc(-1dppx * sign(17px - 1rem)))"));
+    assert!(!is("(scripting: none)"));
+}
+
+#[test]
+fn supports_what_is_known() {
+    for (text, want) in [
+        ("at-rule(@supports)", true),
+        ("at-rule(@support\\73)", true),
+        ("at-rule(@swash)", false),
+        ("at-rule(@media screen)", false),
+        ("font-format(TrueType)", true),
+        ("not font-format(\"woff\")", true),
+        ("not font-tech(features-opentype, variations)", true),
+        ("not (@page)", true),
+        ("not ({ something @with [ balanced ] parens })", true),
+        ("selector(&)", true),
+        ("selector(> a)", false),
+        ("selector(a, b)", false),
+        ("selector(:is(.a))", true),
+        ("selector(:is(:foo, .a))", false),
+        ("selector(::-webkit-unknown-pseudo)", false),
+        ("selector(x|a)", false),
+        ("color: red", true),
+    ] {
+        assert_eq!(supports_condition(text), want, "{text}");
+    }
+    let p = sheet(
+        "@namespace n 'http://a'; @supports selector(n|a) { #x { top: 1px } }\
+         @supports selector(m|a) { #x { left: 1px } }",
+    );
+    let l = &p.style("x").layout;
+    assert_eq!((&l.top, &l.left), (&px(1.0), &LengthOrAuto::Auto));
+}
+
+#[test]
+fn references_that_are_not_well_formed() {
+    for bad in [
+        "var(--b,!)",
+        "var(--b,;)",
+        "var(--b,!important)",
+        "var(b)",
+        "var()",
+        "var(--b x)",
+    ] {
+        let p = sheet(&format!(
+            "#x {{ color: red; color: {bad}; --a: 1px; --a: {bad}; top: var(--a) }}"
+        ));
+        let s = p.style("x");
+        assert_eq!((s.text.color, &s.layout.top), (RED, &px(1.0)), "{bad}");
+    }
+    let p = sheet("#x { color: red; color: var(--a, \"\n) }");
+    assert_eq!(p.style("x").text.color, RED);
+    let s = inline("--a: var(--b,); --c: {!;}; color: var(--b, red)");
+    assert_eq!(s.text.color, RED);
+}
+
+#[test]
+fn attributes_in_namespaces() {
+    let mut doc = parse_html(
+        b"<!doctype html><style>@namespace a url(http://a); @namespace b url(http://b);\
+          b|q { left: 1px } #x[a|t=v] { top: 1px } #x[|t] { right: 1px } #x[*|t] { bottom: 1px }\
+          </style><div id=x></div><div id=y></div>",
+        Some("utf-8"),
+    );
+    let find = |doc: &Document, id: &str| {
+        doc.descendants(doc.root())
+            .find(|&n| doc.attr_by_name(n, "id") == Some(id))
+            .unwrap()
+    };
+    let (x, y) = (find(&doc, "x"), find(&doc, "y"));
+    doc.set_attr_qualified(x, "http://a", "a:t", "v").unwrap();
+    let q = doc.create_element_qualified("http://b", "b:q");
+    let other = doc.create_element_qualified("http://a", "b:q");
+    doc.append_child(y, q).unwrap();
+    doc.append_child(y, other).unwrap();
+    let map = compute_styles(&doc, &StyleContext::new(1000.0, 500.0));
+    let l = &map.get(x).unwrap().layout;
+    assert_eq!(
+        (&l.top, &l.right, &l.bottom),
+        (&px(1.0), &LengthOrAuto::Auto, &px(1.0))
+    );
+    let left = |n| map.get(n).unwrap().layout.left.clone();
+    assert_eq!((left(q), left(other)), (px(1.0), LengthOrAuto::Auto));
+}

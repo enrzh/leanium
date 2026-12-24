@@ -1088,6 +1088,12 @@ impl<'a> Invalidator<'a> {
         }
         self.marks.mark(doc, node);
         self.renamed(node, name, old, new);
+        // Selectors have the name without the prefix.
+        if let Some((_, local)) = name.split_once(':') {
+            if let Some(d) = self.deps.attrs.get(local) {
+                self.apply(Changed::One(node), d);
+            }
+        }
     }
 
     /// It is known by now, and `:defined`.
