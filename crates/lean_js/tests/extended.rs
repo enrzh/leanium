@@ -42,6 +42,32 @@ fn what_an_element_is_made_as_stays() {
     );
 }
 
+/// The attribute counts wherever the element is, the last one set.
+#[test]
+fn handler_attributes_of_any_body() {
+    let (mut js, _) = page("<body onload='window.ran = 1' onfocus='window.ran = 2'>");
+    let one = |name: &str| format!(
+        "e = document.createElement('{name}'); e.setAttribute('onblur', 'return'); const a = typeof e.onblur; e.removeAttribute('onblur'); const b = window.onblur; \
+         window.onblur = null; e = document.createElement('{name}'); e.setAttribute('onblur', 'return'); const c = typeof window.onblur, d = window.onblur === e.onblur; \
+         nop = () => 0; e.onblur = nop; const g = window.onblur === nop; window.onblur = null; [a, b, c, d, g, e.onblur].join()"
+    );
+    let in_block = |name: &str| format!("var e, nop; (() => {{ {} }})()", one(name).replace("[a, b", "return [a, b"));
+    check(
+        &mut js,
+        &[
+            (&in_block("body"), "function,,function,true,true,"),
+            (&in_block("frameset"), "function,,function,true,true,"),
+            // Those of the parser stay, and it fires.
+            ("window.dispatchEvent(new Event('focus')); ran", "2"),
+            ("e = document.createElement('body'); e.setAttribute('onload', 'window.ran = 3'); window.dispatchEvent(new Event('load')); ran", "3"),
+            ("document.body.setAttribute('onload', 'window.ran = 4'); window.dispatchEvent(new Event('load')); ran", "4"),
+            ("e.removeAttribute('onload'); ran = 0; window.dispatchEvent(new Event('load')); ran", "0"),
+            // Neither other elements nor other events, nor a document without a window.
+            ("e.setAttribute('onclick', '1'); document.createElement('p').setAttribute('onload', '1'); new DOMParser().parseFromString('<body>', 'text/html').body.setAttribute('onload', '1'); [window.onclick, window.onload].join()", ","),
+        ],
+    );
+}
+
 #[test]
 fn handlers_of_the_window_on_body() {
     let (mut js, _) = page("<body>");

@@ -744,6 +744,7 @@ pub(crate) enum Call {
     TrustedCode = 22,
     PolicyViolation = 23,
     Fragment = 24,
+    BodyHandler = 25,
     TrustedSink = 26,
     TrustedAttribute = 27,
 }

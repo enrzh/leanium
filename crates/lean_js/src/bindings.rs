@@ -2199,7 +2199,7 @@ fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(value) = to_js_string(scope, value) else {
         return;
     };
-    let mut source = None;
+    let (mut source, mut handler) = (None, None);
     let valid = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let State { doc, strings, .. } = state;
@@ -2242,6 +2242,7 @@ fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
                 }
             });
             let same = state.strings.same_attribute;
+            handler = body_handler(&state.doc, node, name);
             if crate::media::is_source(state.doc.tag(node), name) {
                 source = Some(name);
             }
@@ -2249,7 +2250,7 @@ fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
                 if let Some(old) = state.doc.attr(node, name) {
                     state.strings.keep(scope, old, value);
                 }
-                if source.is_none() {
+                if source.is_none() && handler.is_none() {
                     return;
                 }
             }
@@ -2267,6 +2268,24 @@ fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     if let Some(name) = source {
         crate::media::source_set(scope, node, name);
     }
+    body_handler_set(scope, node, handler);
+}
+
+/// The type of the event if this is a handler of `<body>` or `<frameset>`,
+/// which may be one of the window.
+#[inline]
+fn body_handler(doc: &lean_dom::Document, node: NodeId, name: lean_dom::Atom) -> Option<String> {
+    let is_body = matches!(doc.tag(node), Some(atoms::BODY | atoms::FRAMESET));
+    let name = is_body.then(|| doc.atom_str(name))?;
+    name.strip_prefix("on").map(str::to_owned)
+}
+
+/// Such an attribute was set or taken away, wherever the element is.
+fn body_handler_set(scope: &mut v8::PinScope, node: NodeId, kind: Option<String>) {
+    use crate::events::{call_prelude, Arg, Call};
+    if let Some(kind) = kind {
+        call_prelude(scope, Call::BodyHandler, &[Arg::Node(node), Arg::Text(&kind)]);
+    }
 }
 
 fn valid_attribute_name(name: &str) -> bool {
@@ -2278,16 +2297,19 @@ fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
+    let mut handler = None;
     {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let State { doc, strings, .. } = state;
         let lower = doc.is_html_element(node);
         if let Some(name) = strings.atom(scope, doc, name, lower, false) {
+            handler = doc.attr(node, name).and_then(|_| body_handler(doc, node, name));
             // Cannot fail: the receiver is a live element.
             let _ = state.remove_attribute(node, name);
         }
     }
     settle(scope);
+    body_handler_set(scope, node, handler);
 }
 
 fn has_attributes(scope: Scope, args: Args, mut rv: Ret) {

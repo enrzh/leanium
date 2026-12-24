@@ -434,12 +434,27 @@
   const attributeOf = Element.prototype.getAttribute;
   const handlerSource = (target, type) => {
     if (target === window) {
+      if (!windowEvents.has(type)) return null;
+      const told = onName.told[type];
+      if (told !== undefined) return told;
       const { body } = document;
-      return windowEvents.has(type) && body ? apply(attributeOf, body, [onName(type)]) : null;
+      return body ? apply(attributeOf, body, [onName(type)]) : null;
     }
     if (!(target instanceof Element)) return null;
     const source = apply(attributeOf, target, [onName(type)]);
     return source !== null && onName.standsFor(target, type) > 0 ? null : source;
+  };
+  // The last that script has set such an attribute of a `<body>` to, be it in
+  // the document or not, by type; null if it was taken away.
+  onName.told = create(null);
+  onName.tell = (element, type) => {
+    if (onName.standsFor(element, type) !== 1) return;
+    const source = onName.told[type] = apply(attributeOf, element, [onName(type)]);
+    const h = handlerOf(window, type);
+    if (h === undefined) return;
+    if (source === null) setHandler(window, type, null, null);
+    // To be compiled again, also if it is the same.
+    else h.source = null;
   };
   // Compiles an `onclick="..."` attribute that is new or has changed.
   const syncHandler = (target, type) => {
