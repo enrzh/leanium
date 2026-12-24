@@ -1844,7 +1844,8 @@ fn history_go(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(shared.host.borrow_mut().history_go(delta));
 }
 
-/// `historyPush(url, replace, state)`: tells the host of a new entry.
+/// `historyPush(url, replace, state, fragment)`: tells the host of a new entry,
+/// which for a fragment is a place to scroll to.
 fn history_push(scope: Scope, args: Args, _rv: Ret) {
     let Some(url) = to_text(scope, args.get(0)) else {
         return;
@@ -1854,7 +1855,12 @@ fn history_push(scope: Scope, args: Args, _rv: Ret) {
     };
     let replace = args.get(1).is_true();
     let shared = ffi::shared(scope);
-    shared.host.borrow_mut().push_history(&url, replace, &state);
+    let mut host = shared.host.borrow_mut();
+    if args.get(3).is_true() {
+        host.push_fragment(&url, replace, &state);
+    } else {
+        host.push_history(&url, replace, &state);
+    }
 }
 
 /// `historyLength()`: `undefined` if the host does not know.

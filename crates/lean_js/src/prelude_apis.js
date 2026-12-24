@@ -290,8 +290,8 @@
       // once its caller has changed the URL and calls `entered`.
       ask(type, url, options = {}) {
         if (!ask(type, url, options)) return false;
-        if (options.same) return true;
         if (ongoing.handlers === null) {
+          if (options.same) return true;
           // The document will go, so nobody hears more of it.
           ongoing = null;
           return true;

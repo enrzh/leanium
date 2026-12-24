@@ -1403,6 +1403,13 @@ pub trait JsHost {
         let _ = (url, replace, state);
     }
 
+    /// Like [`push_history`](JsHost::push_history), for a place in this
+    /// document: a script or the user went to another fragment. The view scrolls
+    /// there once the script is over, and `:target` is another element.
+    fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.push_history(url, replace, state);
+    }
+
     /// `history.length`. With `None`, the runtime counts for itself.
     fn history_length(&mut self) -> Option<u32> {
         None
