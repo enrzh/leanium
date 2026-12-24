@@ -641,6 +641,22 @@ pub trait JsHost {
         let _ = (sink, text);
     }
 
+    /// Like [`trusted_types`](JsHost::trusted_types), for the script a worker
+    /// starts with; `url` is that after redirects. With `None`, one made from a
+    /// blob or a `data:` URL goes by the page, and others are free. The answer
+    /// may be `Reported` for what the policy of the page or the worker reports.
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        let _ = (worker, url);
+        None
+    }
+
+    /// Like [`trusted_types_violated`](JsHost::trusted_types_violated), in a
+    /// worker, whose policy counts. `text` is the start of it.
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        let _ = worker;
+        self.trusted_types_violated(sink, text);
+    }
+
     /// Tells the nonce of an element that is about to be named in a
     /// [`ResourceRequest`](crate::ResourceRequest). With a content policy, the
     /// document no longer has it: nonces are hidden from style sheets. An

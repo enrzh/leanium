@@ -40,7 +40,7 @@
           } else {
             const seen = new Map();
             for (const k of Reflect.ownKeys(init)) {
-              if (Object.getOwnPropertyDescriptor(init, k)?.enumerable) seen.set(text(k), text(init[k]));
+              if (getOwnPropertyDescriptor(init, k)?.enumerable) seen.set(text(k), text(init[k]));
             }
             this.#list = [...seen];
           }
@@ -239,7 +239,7 @@
         return { read, written: bytes.length };
       }
     }
-    const typeOf = Object.getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+    const typeOf = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
     tag(TextEncoder);
     class TextDecoder {
       // `part` is the number of the decoder that waits for more, or 0.
@@ -344,6 +344,7 @@
       for (const c of chunks) out.push(internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
       return out;
     };
+    let fillBlob;
     class Blob {
       // Either the bytes, or `[id, start, size]` of a file that the user has
       // chosen, which is read each time.
@@ -368,11 +369,18 @@
         this.#type = type;
       }
       static {
+        // For a `File`, whose parent the page may have replaced.
+        fillBlob = (b, { bytes, file, type }) => {
+          b.#bytes = bytes;
+          b.#file = file;
+          b.#type = type;
+        };
         internals.ownBytes = (b) => b.#all();
         internals.ownBlob = (b) => #bytes in b;
       }
       #part(from, size) {
-        const [id, start] = this.#file;
+        const id = this.#file[0];
+        const start = this.#file[1];
         const bytes = new Uint8Array(size);
         if (!rare(6).readFile(id, start + from, bytes)) throw new DOMException('the file cannot be read', 'NotReadableError');
         return bytes;
@@ -388,7 +396,8 @@
         const to = Math.max(at(end), from);
         type = typeOf(type);
         if (!this.#file) return new Blob(only, { bytes: this.#bytes.slice(from, to), type });
-        const [id, first] = this.#file;
+        const id = this.#file[0];
+        const first = this.#file[1];
         return new Blob(only, { file: [id, first + from, to - from], type });
       }
       async text() { return native.decode(this.#all(), 0, false).replace(/^\ufeff/, ''); }
@@ -412,8 +421,11 @@
           name = `${name}`.toWellFormed();
           read = optionsOf(options, true);
         }
-        super(read ? ready : only, read ? [chunks, read] : options);
-        if (!read) this.#id = options.file?.[0];
+        super(ready, read ? [chunks, read] : [[], optionsOf(undefined, true)]);
+        if (!read) {
+          fillBlob(this, options);
+          this.#id = options.file?.[0];
+        }
         this.#name = `${name}`;
         this.#modified = (read ? read.time : options.lastModified) ?? Math.floor(Date.now());
       }
@@ -697,7 +709,7 @@
     };
     class Body {
       #body; #used = false;
-      constructor(key, body) { guard(key); this.#body = body; }
+      constructor(key, body) { guardHeir(key); this.#body = body; }
       static {
         internals.bodyOf = (b) => b.#body;
         internals.cloneBody = (b) => {
@@ -763,7 +775,7 @@
         const from = typeof input === 'object' && input !== null && #url in input ? input : null;
         const hasBody = init.body !== undefined && init.body !== null;
         const body = !hasBody && from ? internals.cloneBody(from) : makeBody(init.body);
-        super(only, body);
+        super(heir, body);
         const url = from ? from.#url : native.resolve(`${input}`);
         if (url === null) throw new TypeError(`Failed to parse URL from ${input}`);
         const [, , user, password] = native.url(url);
@@ -841,7 +853,7 @@
       // `made` is for the engine: a finished body, headers and the rest.
       constructor(body, init, key, made) {
         if (key === only) {
-          super(only, body);
+          super(heir, body);
           this.#status = made.status;
           this.#statusText = made.statusText ?? '';
           this.#url = made.url;
@@ -852,7 +864,7 @@
         }
         init = init ?? {};
         const content = makeBody(body);
-        super(only, content);
+        super(heir, content);
         const status = init.status === undefined ? 200 : Math.trunc(Number(init.status)) & 65535;
         if (status < 200 || status > 599) throw new RangeError('the status is out of range');
         if (body !== undefined && body !== null && noBody.includes(status)) {

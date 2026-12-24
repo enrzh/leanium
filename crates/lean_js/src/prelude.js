@@ -12,7 +12,7 @@
 (function (native, window) {
   'use strict';
   const { apply, ownKeys } = Reflect;
-  const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
+  const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor } = Object;
   const objectPrototype = Object.prototype;
   // For V8, an object that has been a prototype has one shape of its own, and
   // not one more for each of its properties, all of which stay.
@@ -25,7 +25,7 @@
   // decision that it must not change, may go through them: not through a method
   // of an array, a string or a regular expression, and neither through `...` or
   // a pattern like `[a, b]`, which ask the array for its iterator.
-  const { startsWith, includes, indexOf, slice: cut } = String.prototype;
+  const { startsWith, includes, indexOf, toLowerCase, slice: cut } = String.prototype;
   const { slice } = Array.prototype;
   const { stringify } = JSON;
   const asText = String;
@@ -39,7 +39,7 @@
   const keepOwn = (Base) => {
     const Own = class extends Base {};
     for (const key of ownKeys(Base.prototype)) {
-      if (key !== 'constructor') defineProperty(Own.prototype, key, Object.getOwnPropertyDescriptor(Base.prototype, key));
+      if (key !== 'constructor') defineProperty(Own.prototype, key, getOwnPropertyDescriptor(Base.prototype, key));
     }
     setPrototypeOf(Own.prototype, null);
     return Own;
@@ -85,7 +85,7 @@
   const copied = (text) => ownKeys({ [text]: 0 })[0];
   const define = (target, members) => {
     for (const key of ownKeys(members)) {
-      const d = Object.getOwnPropertyDescriptor(members, key);
+      const d = getOwnPropertyDescriptor(members, key);
       d.enumerable = typeof key === 'string';
       defineProperty(target, key, d);
     }
@@ -107,7 +107,7 @@
       for (let i = 0; i < names.length; i++) {
         const key = names[i];
         if (key === 'constructor' || key === 'prototype' || key === 'length' && target === cls || key === 'name' && target === cls) continue;
-        const d = Object.getOwnPropertyDescriptor(target, key);
+        const d = getOwnPropertyDescriptor(target, key);
         if (d.enumerable || !d.configurable) continue;
         defineProperty(target, key, { enumerable: true });
       }
@@ -433,12 +433,14 @@
     }
   };
   // The attribute behind a handler, or null.
+  const attributeOf = Element.prototype.getAttribute;
   const handlerSource = (target, type) => {
     if (target === window) {
-      return windowEvents.has(type) ? document.body?.getAttribute(onName(type)) ?? null : null;
+      const { body } = document;
+      return windowEvents.has(type) && body ? apply(attributeOf, body, [onName(type)]) : null;
     }
     if (!(target instanceof Element)) return null;
-    const source = target.getAttribute(onName(type));
+    const source = apply(attributeOf, target, [onName(type)]);
     return source !== null && onName.standsFor(target, type) > 0 ? null : source;
   };
   // Compiles an `onclick="..."` attribute that is new or has changed.
@@ -774,6 +776,14 @@
   const guard = (key) => {
     if (key !== only) throw new TypeError('Illegal constructor');
   };
+  // What the constructor of a parent gets instead. A page can put a function of
+  // its own in the place of a parent, so `only` never goes through `super()`,
+  // nor to a class without a constructor. Whoever knows `heir` can make empty
+  // objects of parents, and nothing else may depend on it.
+  const heir = {};
+  const guardHeir = (key) => {
+    if (key !== heir) guard(key);
+  };
 
   const A = Array.prototype;
   define(NodeList.prototype, {
@@ -842,7 +852,7 @@
     };
     class DOMTokenList {
       #element;
-      constructor(...[key, element]) { guard(key); this.#element = element; }
+      constructor(key = undefined, element = undefined) { guard(key); this.#element = element; }
       get value() { return this.#element.getAttribute('class') ?? ''; }
       set value(v) { this.#element.setAttribute('class', v); }
       supports(token) { need(arguments, 1); throw new TypeError('no tokens are known to be supported'); }
@@ -1390,7 +1400,7 @@
       ownKeys: (target) => [...new Set([...areas.get(target).items.keys(), ...ownKeys(target)])],
       getOwnPropertyDescriptor: (target, key) => (isItem(target, key)
         ? { value: areas.get(target).items.get(key), writable: true, enumerable: true, configurable: true }
-        : Reflect.getOwnPropertyDescriptor(target, key)),
+        : getOwnPropertyDescriptor(target, key)),
       defineProperty(target, key, d) {
         if (typeof key === 'symbol' || key in target || !('value' in d)) return Reflect.defineProperty(target, key, d);
         areas.get(target).storage.setItem(key, d.value);

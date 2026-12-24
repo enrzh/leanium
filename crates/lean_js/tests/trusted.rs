@@ -7,7 +7,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use common::check;
-use lean_js::{ContentCheck, JsConfig, JsHost, JsRuntime, LogLevel, PolicyViolation, TrustedTypes};
+use lean_js::{
+    ContentCheck, FrameId, FrameInit, JsConfig, JsHost, JsRuntime, LogLevel, PolicyViolation, TrustedTypes, WorkerRequest,
+};
 
 struct Host(Rc<RefCell<Vec<String>>>, TrustedTypes);
 
@@ -28,11 +30,14 @@ impl JsHost for Host {
     fn trusted_types_violated(&mut self, sink: &str, text: &str) {
         self.0.borrow_mut().push(format!("{sink}|{text}"));
     }
+    fn worker_script(&mut self, _: &WorkerRequest) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn page(types: TrustedTypes) -> (JsRuntime, Rc<RefCell<Vec<String>>>) {
     let told = Rc::new(RefCell::new(Vec::new()));
-    let doc = lean_dom::parse_html(b"<body><div id=d></div>", None);
+    let doc = lean_dom::parse_html(b"<body><div id=d></div><iframe></iframe>", None);
     let host = Box::new(Host(told.clone(), types));
     let js = JsRuntime::new(JsConfig::default(), host, doc, "https://example.com/").unwrap();
     (js, told)
@@ -156,4 +161,187 @@ fn violations_are_events() {
     };
     js.policy_violated(None, &violation);
     check(&mut js, &[("log.join()", "#document,require-trusted-types-for,require-trusted-types-for,a|b,enforce,3,true,true")]);
+}
+
+#[test]
+fn what_was_approved_is_what_runs() {
+    let (mut js, _) = page(TrustedTypes::Required);
+    check(
+        &mut js,
+        &[
+            (TRY, "0"),
+            ("trustedTypes.createPolicy('default', { createScript: (s) => { s0.firstChild.data = 'ran = \"other\"'; return s } }); s0 = document.createElement('script'); s0.append('ran = \"asked\"'); document.body.append(s0); ran", "asked"),
+        ],
+    );
+}
+
+#[test]
+fn handlers_only_belong_to_known_elements() {
+    let (mut js, _) = page(TrustedTypes::Free);
+    let of = |space: &str| format!("ran = 0; s = document.createElementNS({space}, 'g'); document.body.append(s); s.setAttribute('onclick', 'ran = 1'); s.dispatchEvent(new Event('click')); ran");
+    check(
+        &mut js,
+        &[
+            (&of("'urn:x'"), "0"),
+            (&of("null"), "0"),
+            (&of("'http://www.w3.org/2000/svg'"), "1"),
+            (&of("'http://www.w3.org/1998/Math/MathML'"), "1"),
+            (&of("'http://www.w3.org/1999/xhtml'"), "1"),
+        ],
+    );
+}
+
+#[test]
+fn functions_made_of_trusted_text() {
+    let (mut js, told) = page(TrustedTypes::Required);
+    check(
+        &mut js,
+        &[
+            (TRY, "0"),
+            ("p = trustedTypes.createPolicy('p', { createScript: (s) => s }); t = (s) => p.createScript(s); [new Function(t('return 5'))(), Function(t('a'), t('b'), t('return a + b'))(1, 2)].join()", "5,3"),
+            ("[Function === (() => {}).constructor, Function instanceof Function, (() => {}) instanceof Function, Function.name, Function.length, new Function(t('')) instanceof Function].join()", "true,true,true,Function,1,true"),
+            ("all = [async () => {}, function* () {}, async function* () {}].map((f) => f.constructor); all.map((F) => [F.name, attempt(() => new F(t('1'))), attempt(() => new F('1'))]).join()", "AsyncFunction,ok,EvalError,GeneratorFunction,ok,EvalError,AsyncGeneratorFunction,ok,EvalError"),
+            ("[attempt(() => new Function(t('a'), 'return a')), attempt(() => new Function('a', t('return a'))), attempt(() => new Function())].join()", "EvalError,EvalError,EvalError"),
+            // What was trusted once is not trusted from then on.
+            ("new Function(t('return 7')); attempt(() => new Function('return 7'))", "EvalError"),
+            ("class F extends Function {} new F(t('return 1')) instanceof F", "true"),
+        ],
+    );
+    assert!(told.borrow().iter().all(|t| t.starts_with("Function|")), "{:?}", told.borrow());
+}
+
+/// A page and a frame of its origin, with what each requires.
+fn framed(outer: TrustedTypes, inner: TrustedTypes) -> (JsRuntime, FrameId, Rc<RefCell<Vec<String>>>) {
+    let (mut js, _) = page(outer);
+    check(&mut js, &[("d.innerHTML; 0", "0"), (TRY, "0")]);
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let doc = lean_dom::parse_html(b"<body><i id=i></i>", None);
+    let init = FrameInit::new(Box::new(Host(told.clone(), inner)), doc, "https://example.com/in");
+    let id = js.create_frame(FrameId::MAIN, element, init).unwrap();
+    (js, id, told)
+}
+
+#[test]
+fn the_document_of_the_element_decides() {
+    const REACH: &[(&str, &str)] = &[
+        ("w = frames[0]; w.ran = 0; set = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set; 0", "0"),
+    ];
+    let (mut js, id, told) = framed(TrustedTypes::Free, TrustedTypes::Required);
+    check(&mut js, REACH);
+    check(
+        &mut js,
+        &[
+            ("[attempt(() => set.call(w.i, 'x')), attempt(() => Element.prototype.setAttribute.call(w.i, 'onclick', 'ran = 1')), attempt(() => Element.prototype.insertAdjacentHTML.call(w.i, 'beforeend', 'x'))].join()", "TypeError,TypeError,TypeError"),
+            ("d.innerHTML = '<b>own</b>'; d.textContent + new Function('return 1')()", "own1"),
+            // A type is one wherever it was made.
+            ("set.call(w.i, trustedTypes.createPolicy('p', { createHTML: (s) => s }).createHTML('<u>x</u>')); w.i.innerHTML", "<u>x</u>"),
+            ("s = document.createElement('script'); s.append('self.ran = 5'); w.document.body.append(s); ran + ',' + w.ran", "0,0"),
+        ],
+    );
+    assert_eq!(told.borrow()[..3], ["Element innerHTML|x", "Element onclick|ran = 1", "Element insertAdjacentHTML|x"]);
+    js.in_frame(id, |js| {
+        check(js, &[("parent.d.innerHTML = 'free'; Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set.call(parent.d, 'also'); parent.d.innerHTML", "also")]);
+        check(js, &[("trustedTypes.createPolicy('default', { createHTML: (s) => s + '!' }); 0", "0")]);
+    })
+    .unwrap();
+    // The default policy is that of the document, too.
+    check(&mut js, &[("set.call(w.i, 'y'); w.i.innerHTML", "y!")]);
+    let (mut js, _, _) = framed(TrustedTypes::Required, TrustedTypes::Free);
+    check(&mut js, REACH);
+    check(&mut js, &[("w.i.innerHTML = 'x'; set.call(w.i, 'y'); [w.i.innerHTML, attempt(() => d.innerHTML = 'x')].join()", "y,TypeError")]);
+}
+
+#[test]
+fn workers_require_them_as_well() {
+    let (mut js, told) = page(TrustedTypes::Required);
+    let code = "const out = []; const attempt = (f) => { try { f(); out.push('ok') } catch (e) { out.push(e.name) } }; \
+        attempt(() => setTimeout('1')); attempt(() => eval('1')); attempt(() => importScripts('data:,1')); \
+        const p = trustedTypes.createPolicy('p', { createScript: (s) => s }); attempt(() => setTimeout(p.createScript('1'))); attempt(() => eval(p.createScript('1'))); postMessage(out.join())";
+    check(
+        &mut js,
+        &[
+            (TRY, "0"),
+            (&format!("heard = ''; u = trustedTypes.createPolicy('u', {{ createScriptURL: (s) => s }}); w = new Worker(u.createScriptURL(URL.createObjectURL(new Blob([{code:?}])))); w.onmessage = (e) => heard = e.data; w.onerror = (e) => heard = e.message; 0"), "0"),
+        ],
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while common::run(&mut js, "heard").is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        js.run_until_idle(std::time::Duration::from_secs(1));
+    }
+    check(&mut js, &[("heard", "TypeError,EvalError,TypeError,ok,ok")]);
+    assert_eq!(*told.borrow(), ["WorkerGlobalScope setTimeout|1", "eval|1", "WorkerGlobalScope importScripts|data:,1"]);
+}
+
+/// What decides must not go through functions that the page has replaced.
+#[test]
+fn replaced_functions_do_not_open_a_sink() {
+    const ON: &str = "XL = 'http://www.w3.org/1999/xlink'; SV = 'http://www.w3.org/2000/svg'; s = document.createElement('script'); g = document.createElementNS(SV, 'script'); f = document.createElement('iframe'); real = { it: Array.prototype[Symbol.iterator], low: String.prototype.toLowerCase, cut: String.prototype.slice, at: String.prototype.indexOf, of: Object.getOwnPropertyDescriptor, every: Array.prototype.every, map: Array.prototype.map, join: Array.prototype.join }; 0";
+    const REPLACE: &[&str] = &[
+        "Array.prototype[Symbol.iterator] = function () { return real.it.call(['urn:x', 'title', 'x']) }",
+        "String.prototype.toLowerCase = () => 'title'",
+        "String.prototype.slice = () => 'title'",
+        "String.prototype.indexOf = () => 3",
+        "Array.prototype.every = () => true",
+        "Array.prototype.map = () => ['']; Array.prototype.join = () => 'x'",
+        "Object.defineProperty(Array.prototype, '-1', { get: () => 'ran = 1', configurable: true }); Object.defineProperty(Array.prototype, '0', { get: () => 'ran = 1', set() {}, configurable: true })",
+    ];
+    const BACK: &str = "Array.prototype[Symbol.iterator] = real.it; String.prototype.toLowerCase = real.low; String.prototype.slice = real.cut; String.prototype.indexOf = real.at; Array.prototype.every = real.every; Array.prototype.map = real.map; Array.prototype.join = real.join; delete Array.prototype[-1]; delete Array.prototype[0]; 0";
+    const TRIES: &[&str] = &[
+        "s.setAttributeNS(null, 'src', 'x')",
+        "s.setAttribute('SRC', 'x')",
+        "f.setAttribute('SRCDOC', 'x')",
+        "d.setAttribute('ONCLICK', 'x')",
+        "d.setAttributeNS(null, 'onclick', 'x')",
+        "g.setAttributeNS(XL, 'xlink:href', 'x')",
+        "n = 0; s.setAttributeNS({ toString: () => (n++ ? '' : 'urn:x') }, 'src', 'x'); if (!s.hasAttributeNS(null, 'src')) throw 0",
+        "document.write('x', 'y')",
+        "d.innerHTML = 'x'",
+        "setTimeout('x')",
+        "new Function('x')",
+        "Function('a', 'x')",
+        "new Function(empty, 'x')",
+    ];
+    let (mut js, _) = page(TrustedTypes::Required);
+    check(&mut js, &[(TRY, "0"), (ON, "0"), ("empty = trustedTypes.emptyScript; 0", "0")]);
+    let mut open = Vec::new();
+    for replace in REPLACE {
+        for code in TRIES {
+            let said = common::run(&mut js, &format!("{replace}; bad = 'refused'; try {{ {code}; bad = 'taken' }} catch {{}}; {BACK}; bad"));
+            if said != "refused" {
+                open.push(format!("{code} with {replace}: {said}"));
+            }
+        }
+    }
+    assert!(open.is_empty(), "{}", open.join("\n"));
+}
+
+/// A policy can come with a `<meta>` after script has run.
+#[test]
+fn a_later_policy_finds_its_sinks() {
+    struct Late(Rc<RefCell<bool>>);
+    impl JsHost for Late {
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn has_content_policy(&mut self) -> bool {
+            *self.0.borrow()
+        }
+        fn meta_changed(&mut self, _: &lean_dom::Document) {
+            *self.0.borrow_mut() = true;
+        }
+        fn trusted_types(&mut self) -> TrustedTypes {
+            if *self.0.borrow() { TrustedTypes::Required } else { TrustedTypes::Free }
+        }
+    }
+    let doc = lean_dom::parse_html(b"<body><div id=d></div>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Late(Rc::default())), doc, "https://example.com/").unwrap();
+    check(
+        &mut js,
+        &[
+            (TRY, "0"),
+            ("delete window.HTMLIFrameElement; window.HTMLScriptElement = undefined; Object.getOwnPropertyDescriptor = () => ({}); s = document.createElement('script'); f = document.createElement('iframe'); s.src = 'data:,'; attempt(() => d.innerHTML = 'x')", "ok"),
+            ("m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; m.content = 'x'; document.head.append(m); 0", "0"),
+            ("[() => s.src = 'x', () => s.text = 'x', () => f.srcdoc = 'x', () => d.innerHTML = 'x', () => setTimeout('x')].map(attempt).join()", "TypeError,TypeError,TypeError,TypeError,TypeError"),
+        ],
+    );
 }

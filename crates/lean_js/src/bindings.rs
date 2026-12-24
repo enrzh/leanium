@@ -841,7 +841,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated trustScript adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated trustScript trustSource adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -955,6 +955,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "allowsTypes", policy::allows_types);
     add(s, natives, "typesViolated", policy::types_violated);
     add(s, natives, "trustScript", policy::trust_script);
+    add(s, natives, "trustSource", policy::trust_source);
     add(s, natives, "isOf", is_of);
     add(s, natives, "nameIs", name_is);
     add(s, natives, "setStyle", set_style);
@@ -3251,8 +3252,15 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
     // the document.
     let mut chain = vec![document];
     let form = v8::Local::<v8::Object>::try_from(args.get(3)).ok();
-    let target =
-        node_arg(scope, args.get(0)).and(v8::Local::<v8::Object>::try_from(args.get(0)).ok());
+    let node = node_arg(scope, args.get(0));
+    if let Some(node) = node {
+        // Elements of other languages have no such attributes.
+        let space = shared.state.borrow().doc.namespace(node);
+        if !matches!(space, Some(Namespace::Html | Namespace::Svg | Namespace::MathMl)) {
+            return;
+        }
+    }
+    let target = node.and(v8::Local::<v8::Object>::try_from(args.get(0)).ok());
     if let Some(target) = target {
         chain.extend(form);
         chain.push(target);

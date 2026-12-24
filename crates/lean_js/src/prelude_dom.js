@@ -4,8 +4,8 @@
   expose('event', undefined);
   const later = (f) => { setTimeout(f, 0); };
   const illegal = (name, parent) => {
-    const cls = parent ? { [name]: class extends parent { constructor(...[key]) { guard(key); super(); } } }[name]
-      : { [name]: class { constructor(...[key]) { guard(key); } } }[name];
+    const cls = parent ? { [name]: class extends parent { constructor(key = undefined) { guard(key); super(); } } }[name]
+      : { [name]: class { constructor(key = undefined) { guardHeir(key); } } }[name];
     tag(cls, name);
     return cls;
   };
@@ -118,7 +118,7 @@
     if (CSSStyleDeclaration) return CSSStyleDeclaration;
     CSSStyleDeclaration = class CSSStyleDeclaration {
       #source; #text = null; #map; #computed;
-      constructor(...[key, source, computed = false]) {
+      constructor(key = undefined, source = undefined, computed = false) {
         guard(key);
         this.#source = source;
         this.#computed = computed;
@@ -330,7 +330,7 @@
         let own = '';
         let loose = '';
         const flush = () => {
-          if (loose !== '') list.push(new classes.CSSNestedDeclarations(only, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
+          if (loose !== '') list.push(new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
           loose = '';
         };
         for (const [text, block] of splitRules(s.body, true)) {
@@ -363,8 +363,8 @@
     const plainBlock = (header, style) => `${header} { ${style && `${style} `}}`;
     class CSSRule {
       #s;
-      constructor(...[key, s, parent, sheet]) {
-        guard(key);
+      constructor(key = undefined, s = undefined, parent = undefined, sheet = undefined) {
+        guardHeir(key);
         this.#s = s;
         s.rule = this;
         s.parent = parent;
@@ -424,7 +424,7 @@
       let made = null;
       if (parts.length === 1 && typeof parts[0] === 'string') made = parse(parts[0], parent, sheet, nests);
       else if (nests && parts.length > 0 && parts.every((p) => typeof p !== 'string' && !p[1]) && parseDeclarations(clean).size > 0) {
-        made = new classes.CSSNestedDeclarations(only, { kind: 'nested', prelude: '', body: clean }, parent, sheet);
+        made = new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: clean }, parent, sheet);
       }
       if (made === null) throw new DOMException('the rule cannot be parsed', 'SyntaxError');
       const kindAt = (i) => (rules[i] ? of(rules[i]).kind : '');
@@ -583,7 +583,7 @@
       const body = hasBlock ? text.slice(brace + 1, closed ? text.lastIndexOf('}') : undefined) : '';
       const at = /^@([a-z-]+)/i.exec(head);
       const source = closed ? text : null;
-      const make = (name, s) => new classes[name](only, { prelude: '', body, nests: nested, source, ...s }, parent, sheet);
+      const make = (name, s) => new classes[name](heir, { prelude: '', body, nests: nested, source, ...s }, parent, sheet);
       if (parent && of(parent).kind === 'keyframes') {
         const key = hasBlock ? keyframe(head) : null;
         return key === null ? null : make('CSSKeyframeRule', { kind: 'keyframe', prelude: key });
@@ -687,7 +687,7 @@
       #owner; #text = ''; #rules = null; #seen = null; #media;
       disabled = false;
       constructor(key = undefined, ...[owner]) {
-        super(only);
+        super(heir);
         this.#owner = key === only ? owner : null;
         if (key !== only && key !== undefined) {
           this.#media = mediaList(typeof key.media === 'string' ? key.media : key.media?.mediaText, () => {});
@@ -1951,7 +1951,7 @@
   lazy('ValidityState', () => {
     class ValidityState {
       #flags;
-      constructor(...[key, flags]) { guard(key); this.#flags = flags; }
+      constructor(key = undefined, flags = undefined) { guard(key); this.#flags = flags; }
       static { internals.validityFlag = (v, name) => !!v.#flags()[name]; }
       get valid() {
         const now = this.#flags();
@@ -2774,13 +2774,13 @@
   // the tree changes; see `ranges.rs`.
   section('AbstractRange StaticRange Range Selection', () => {
     class AbstractRange {
-      constructor(key) { guard(key); }
+      constructor(key = undefined) { guardHeir(key); }
     }
     tag(AbstractRange);
     class StaticRange extends AbstractRange {
       #init;
       constructor(init) {
-        super(only);
+        super(heir);
         const { startContainer, startOffset, endContainer, endOffset } = init;
         for (const node of [startContainer, endContainer]) {
           if (!isNode(node) && !isA('Attr', node)) throw new TypeError('a container is not a node');
@@ -2808,7 +2808,7 @@
     class Range extends AbstractRange {
       #id;
       constructor(key, id) {
-        super(only);
+        super(heir);
         this.#id = rare(7).rangeNew(this, key === only ? id : undefined);
       }
       #set(how, node, offset) { if (rare(7).rangeSet(this.#id, how, node, offset)) selected(); }
@@ -3007,7 +3007,7 @@
     else root.appendChild(body);
   };
   defineProperty(Document.prototype, 'body', {
-    ...Object.getOwnPropertyDescriptor(Document.prototype, 'body'), set: setBody,
+    ...getOwnPropertyDescriptor(Document.prototype, 'body'), set: setBody,
   });
   // `url` is `about:blank` if script made it from nothing.
   const dressInert = (doc, type, url = document.URL) => {

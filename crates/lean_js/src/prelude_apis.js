@@ -502,9 +502,19 @@
     const rules = { TrustedHTML: 'createHTML', TrustedScript: 'createScript', TrustedScriptURL: 'createScriptURL' };
     // The text of a value of this kind; of others, what the default policy
     // makes of it.
-    const compliant = internals.compliant = (kind, value, sink) => {
-      if (isOf[kind](value)) return textOf[kind](value);
+    internals.trustedText = (kind, v) => (isOf[kind](v) ? textOf[kind](v) : undefined);
+    const kinOf = (v) => (typeof v === 'object' && v !== null || typeof v === 'function' ? native.kinOf?.(0, v)?.internals : undefined);
+    const textIn = (kind, v) => internals.trustedText(kind, v) ?? kinOf(v)?.trustedText?.(kind, v);
+    // `it` is what the text is for. If it belongs to another document, what
+    // that one requires counts, whose function ever was called.
+    const compliant = internals.compliant = (kind, value, sink, it = undefined) => {
+      const known = textIn(kind, value);
+      if (known !== undefined) return known;
       value = `${value}`;
+      const other = kinOf(it);
+      return other === undefined ? admitted(kind, value, sink) : other.admitted === undefined ? value : other.admitted(kind, value, sink);
+    };
+    const admitted = internals.admitted = (kind, value, sink) => {
       if (level === 0) return value;
       const rule = defaultPolicy === null ? undefined : ruleOf(defaultPolicy, rules[kind]);
       const text = rule === undefined ? null : apply(rule, undefined, [value, kind, sink]) ?? null;
@@ -513,12 +523,18 @@
       if (level === 2) throw new TypeError(`this document requires ${kind} for '${sink}'`);
       return value;
     };
+    const { construct } = Reflect;
     const SVG = 'http://www.w3.org/2000/svg';
     const MATHML = 'http://www.w3.org/1998/Math/MathML';
     const XLINK = 'http://www.w3.org/1999/xlink';
     // What an attribute takes and what it is called in reports, or undefined.
+    // Not by a property, which the element may have for a control in it.
+    const said = (name) => getOwnPropertyDescriptor(Element.prototype, name).get;
+    const localOf = said('localName');
+    const spaceOf = said('namespaceURI');
     const kindOf = (element, ns, name) => {
-      const { localName, namespaceURI } = element;
+      const localName = apply(localOf, element, []);
+      const namespaceURI = apply(spaceOf, element, []);
       if (ns === null && begins(name, 'on')) {
         const known = namespaceURI === XHTML || namespaceURI === SVG || namespaceURI === MATHML;
         return known && (name in window || name in HTMLElement.prototype || name in SVGElement.prototype) ? ['TrustedScript', `Element ${name}`] : undefined;
@@ -541,19 +557,24 @@
           return apply(old, this, args);
         } }[name];
         defineProperty(made, 'length', { value: old.length, configurable: true });
-        const now = Object.getOwnPropertyDescriptor(target, name);
+        const now = getOwnPropertyDescriptor(target, name);
         if (now === undefined || now.configurable) defineProperty(target, name, { value: made, writable: true, enumerable: true, configurable: true });
       };
       const setter = (proto, name, set, from = proto) => {
-        const old = Object.getOwnPropertyDescriptor(from, name);
+        const old = getOwnPropertyDescriptor(from, name);
         if (old?.set === undefined) return;
         const it = { set [name](v) { set(this, v, old.set); } };
-        defineProperty(proto, name, { get: old.get, set: Object.getOwnPropertyDescriptor(it, name).set, enumerable: true, configurable: true });
+        defineProperty(proto, name, { get: old.get, set: getOwnPropertyDescriptor(it, name).set, enumerable: true, configurable: true });
       };
       const orEmpty = (v) => (v === null ? '' : v);
       const plain = (proto, name, kind, sink, empty = false) => setter(proto, name,
-        (it, v, set) => apply(set, it, [compliant(kind, empty ? orEmpty(v) : v, sink)]));
-      const first = (at, kind, sink) => (args) => { if (args.length > at) args[at] = compliant(kind, args[at], sink); };
+        (it, v, set) => apply(set, it, [compliant(kind, empty ? orEmpty(v) : v, sink, it)]));
+      const first = (at, kind, sink) => (args, it) => { if (args.length > at) args[at] = compliant(kind, args[at], sink, it); };
+      const scope = inWorker ? 'WorkerGlobalScope' : 'Window';
+      for (const name of ['setTimeout', 'setInterval']) {
+        method(window, name, (args) => { if (args.length > 0 && typeof args[0] !== 'function') args[0] = compliant('TrustedScript', args[0], `${scope} ${name}`); });
+      }
+      if (inWorker) return;
       const E = Element.prototype;
       plain(E, 'innerHTML', 'TrustedHTML', 'Element innerHTML', true);
       plain(E, 'outerHTML', 'TrustedHTML', 'Element outerHTML', true);
@@ -568,50 +589,86 @@
       for (const name of ['write', 'writeln']) {
         method(Document.prototype, name, () => {});
         defineProperty(Document.prototype, name, { value: { [name](...parts) {
-          const trusted = parts.every(isOf.TrustedHTML);
-          const text = parts.map((p) => (isOf.TrustedHTML(p) ? textOf.TrustedHTML(p) : `${p}`)).join('');
-          apply(write, this, [(trusted ? text : compliant('TrustedHTML', text, `Document ${name}`)) + (name === 'write' ? '' : '\n')]);
+          let trusted = true;
+          let text = '';
+          for (let i = 0; i < parts.length; i++) {
+            const known = textIn('TrustedHTML', parts[i]);
+            if (known === undefined) trusted = false;
+            text += known ?? `${parts[i]}`;
+          }
+          apply(write, this, [(trusted ? text : compliant('TrustedHTML', text, `Document ${name}`, this)) + (name === 'write' ? '' : '\n')]);
         } }[name], writable: true, enumerable: true, configurable: true });
       }
       const attribute = (element, ns, name, value) => {
         const found = kindOf(element, ns, name);
-        return found === undefined ? value : compliant(found[0], value, found[1]);
+        return found === undefined ? value : compliant(found[0], value, found[1], element);
       };
       method(E, 'setAttribute', (args, it) => {
         if (args.length < 2) return;
         args[0] = `${args[0]}`;
-        args[1] = attribute(it, null, it.namespaceURI === XHTML ? args[0].toLowerCase() : args[0], args[1]);
+        args[1] = attribute(it, null, apply(spaceOf, it, []) === XHTML ? apply(toLowerCase, args[0], []) : args[0], args[1]);
       });
       method(E, 'setAttributeNS', (args, it) => {
         if (args.length < 3) return;
-        const [ns] = args;
+        // Made text once, as it could be another the next time.
+        const ns = args[0] = args[0] === null || args[0] === undefined ? null : `${args[0]}`;
         const name = args[1] = `${args[1]}`;
-        args[2] = attribute(it, ns === null || ns === undefined || ns === '' ? null : `${ns}`, name.slice(name.indexOf(':') + 1), args[2]);
+        args[2] = attribute(it, ns === '' ? null : ns, apply(cut, name, [apply(indexOf, name, [':']) + 1]), args[2]);
       });
-      plain(window.HTMLIFrameElement.prototype, 'srcdoc', 'TrustedHTML', 'HTMLIFrameElement srcdoc');
-      const script = window.HTMLScriptElement.prototype;
+      const protoOf = (tag) => getPrototypeOf(apply(nativeCreate, document, [tag]));
+      plain(protoOf('iframe'), 'srcdoc', 'TrustedHTML', 'HTMLIFrameElement srcdoc');
+      const script = protoOf('script');
       plain(script, 'src', 'TrustedScriptURL', 'HTMLScriptElement src');
-      const content = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set;
+      const content = getOwnPropertyDescriptor(Node.prototype, 'textContent').set;
       const text = (name, from) => setter(script, name, (it, v) => {
-        v = compliant('TrustedScript', orEmpty(v), `HTMLScriptElement ${name}`);
+        v = compliant('TrustedScript', orEmpty(v), `HTMLScriptElement ${name}`, it);
         apply(content, it, [v]);
         rare(8).trustScript(it, v);
       }, from);
       text('text', script);
       text('textContent', Node.prototype);
       text('innerText', HTMLElement.prototype);
-      const scope = inWorker ? 'WorkerGlobalScope' : 'Window';
-      for (const name of ['setTimeout', 'setInterval']) {
-        method(window, name, (args) => { if (args.length > 0 && typeof args[0] !== 'function') args[0] = compliant('TrustedScript', args[0], `${scope} ${name}`); });
-      }
     };
     internals.requireTypes = (now) => {
       const before = level;
       level = now;
-      if (before === 0 && now > 0 && !internals.typed) {
+      if (!internals.typed) {
         internals.typed = compliant;
         guardSinks();
       }
+      if (before === 0 && now > 0) guardFunctions();
+    };
+    // `Function` of nothing but trusted types makes trusted code, which V8 does
+    // not tell: it only shows the whole text.
+    const makers = [];
+    const guardFunctions = () => {
+      if (makers.length > 0) return;
+      const kinds = [[Function, 'function'], [async function () {}, 'async function'], [function* () {}, 'function*'], [async function* () {}, 'async function*']];
+      for (let k = 0; k < 4; k++) {
+        const real = k === 0 ? Function : getPrototypeOf(kinds[k][0]).constructor;
+        const word = kinds[k][1];
+        const { name, prototype } = real;
+        const made = { [name]: function () {
+          const texts = [];
+          let last = '';
+          let params = '';
+          let trusted = arguments.length > 0;
+          for (let i = 0; i < arguments.length; i++) {
+            const text = textIn('TrustedScript', arguments[i]);
+            if (text === undefined) trusted = false;
+            defineProperty(texts, i, { __proto__: null, value: last = text ?? arguments[i], writable: true, enumerable: true, configurable: true });
+            if (trusted && i < arguments.length - 1) params += (i > 0 ? ',' : '') + text;
+          }
+          if (trusted) rare(8).trustSource(`(${word} anonymous(${params}\n) {\n${last}\n})`);
+          return construct(real, texts, new.target === undefined || new.target === made ? real : new.target);
+        } }[name];
+        defineProperty(made, 'prototype', { value: prototype, writable: false });
+        defineProperty(made, 'length', { value: 1, configurable: true });
+        if (k > 0) setPrototypeOf(made, makers[0]);
+        defineProperty(prototype, 'constructor', { value: made });
+        makers[k] = made;
+      }
+      expose('Function', makers[0]);
     };
     return { ...kinds, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes: new TrustedTypePolicyFactory(only) };
   });

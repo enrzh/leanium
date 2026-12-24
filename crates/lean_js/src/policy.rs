@@ -32,6 +32,8 @@ pub(crate) struct Policy {
     /// The text of scripts as a trusted type has given it. Only with
     /// `require-trusted-types-for`.
     texts: FastMap<NodeId, Box<str>>,
+    /// What `Function` is about to compile, made of nothing but trusted types.
+    source: Option<Box<str>>,
 }
 
 impl Policy {
@@ -132,9 +134,21 @@ pub(crate) fn meta_changed(scope: &mut v8::PinScope) {
 /// Has the prelude check what becomes script, if the document asks for it.
 pub(crate) fn tell_types(scope: &mut v8::PinScope) {
     let level = ffi::shared(scope).trusted.get();
-    if level != TrustedTypes::Free {
-        call_prelude(scope, Call::TrustedTypes, &[Arg::Number(f64::from(level as u8))]);
+    let others = crate::frames::kin_with(scope, |s| level != TrustedTypes::Free || s.trusted.get() != TrustedTypes::Free);
+    if level != TrustedTypes::Free || !others.is_empty() {
+        tell_level(scope);
     }
+    if level != TrustedTypes::Free {
+        // They can reach into this document, with functions of their own.
+        for other in others {
+            crate::frames::enter(scope, &other, |scope| tell_level(scope));
+        }
+    }
+}
+
+fn tell_level(scope: &mut v8::PinScope) {
+    let level = ffi::shared(scope).trusted.get();
+    call_prelude(scope, Call::TrustedTypes, &[Arg::Number(f64::from(level as u8))]);
 }
 
 /// What the default policy makes of source text without a trusted type; `None`
@@ -155,7 +169,8 @@ pub(crate) fn admit_url_source(scope: &mut v8::PinScope, source: String) -> Opti
 }
 
 /// Looks at an inline script that script has put into the document. `Err` if
-/// it must not run, else the text to run instead of its own, if any.
+/// it must not run, else the text to run instead of its own, if anyone was
+/// asked for it.
 pub(crate) fn admit_text(scope: &mut v8::PinScope, node: NodeId) -> Result<Option<String>, ()> {
     let shared = ffi::shared(scope);
     if shared.trusted.get() == TrustedTypes::Free {
@@ -180,7 +195,7 @@ pub(crate) fn admit_text(scope: &mut v8::PinScope, node: NodeId) -> Result<Optio
         return Ok(None);
     }
     match trusted_code(scope, &text, "HTMLScriptElement text") {
-        Some(new) => Ok((new != text).then_some(new)),
+        Some(new) => Ok(Some(new)),
         None => Err(()),
     }
 }
@@ -208,6 +223,13 @@ pub(crate) fn trust_script(scope: Scope, args: Args, _rv: Ret) {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         state.policy.texts.insert(node, text.into());
     }
+}
+
+/// `trustSource(text)`: `Function` was called with trusted types only, which
+/// make this text.
+pub(crate) fn trust_source(scope: Scope, args: Args, _rv: Ret) {
+    let text = to_text(scope, args.get(0));
+    ffi::shared(scope).state.borrow_mut().policy.source = text.map(Into::into);
 }
 
 /// Asks the host.
@@ -273,7 +295,9 @@ pub(crate) fn may_generate<'s>(
                 return false;
             }
             let text = s.to_rust_string_lossy(scope);
-            if modified_source.is_none() && ffi::shared(scope).trusted.get() != TrustedTypes::Free {
+            let known = ffi::shared(scope).state.borrow_mut().policy.source.take();
+            let known = modified_source.is_some() || known.is_some_and(|t| *t == *text);
+            if !known && ffi::shared(scope).trusted.get() != TrustedTypes::Free {
                 let head: String = text.chars().take(40).collect();
                 let sink = if head.starts_with('(') && head.contains("anonymous(") { "Function" } else { "eval" };
                 // What the default policy gives has to be the same text.

@@ -197,6 +197,7 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         }
         let kind = script_kind(&state.doc, node);
         let src = state.doc.attr(node, atoms::SRC).map(str::to_owned);
+        // Not what is there now: whoever was asked may have changed it.
         let text = approved.unwrap_or_else(|| state.doc.text_content(node));
         if src.is_none() && text.is_empty() {
             // Not started: it may get a source later.

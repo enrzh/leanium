@@ -1546,6 +1546,16 @@ fn kin(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// The other documents of this origin that `wanted` picks.
+pub(crate) fn kin_with(scope: &v8::PinScope, wanted: impl Fn(&Shared) -> bool) -> Vec<Rc<Shared>> {
+    let Some((frames, home)) = here(scope).filter(|(frames, _)| frames.len() > 1) else {
+        return Vec::new();
+    };
+    let mut all = frames.list(true);
+    all.retain(|s| !Rc::ptr_eq(s, &home) && s.same_origin(&home) && wanted(s));
+    all
+}
+
 /// `kinOf(0, object)`: that of the document an object was made in, if it is
 /// another one of this origin.
 fn kin_of_object(scope: Scope, args: Args, mut rv: Ret) {

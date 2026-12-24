@@ -174,6 +174,9 @@ pub struct AnimationInfo {
     pub current: Option<f64>,
     /// `playbackRate`
     pub rate: f64,
+    /// Whether it waits for the next frame to begin. Then `start` is `None`
+    /// and `current` where it will begin.
+    pub pending: bool,
     /// `effect.getTiming()`
     pub timing: AnimationTiming,
 }
@@ -616,7 +619,7 @@ fn info(scope: Scope, args: Args, mut rv: Ret) {
         Some(position(&DIRECTIONS, &t.direction)),
         Some(position(&FILLS, &t.fill)),
     ];
-    let mut out: Vec<v8::Local<v8::Value>> = Vec::with_capacity(12);
+    let mut out: Vec<v8::Local<v8::Value>> = Vec::with_capacity(13);
     for n in numbers {
         out.push(match n {
             Some(n) => v8::Number::new(scope, n).into(),
@@ -624,6 +627,7 @@ fn info(scope: Scope, args: Args, mut rv: Ret) {
         });
     }
     out.push(js_str(scope, &t.easing).into());
+    out.push(v8::Boolean::new(scope, info.pending).into());
     rv.set(v8::Array::new_with_elements(scope, &out).into());
 }
 

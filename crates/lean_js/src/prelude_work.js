@@ -7,7 +7,7 @@
     // What native.kind() returns.
     const [PLAIN, ARRAY, DATE, REGEXP, MAP, SET, BUFFER, VIEW, ERROR, BOXED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     const cloneError = (why) => new DOMException(why, 'DataCloneError');
-    const viewName = Object.getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+    const viewName = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
     const viewTypes = { DataView };
     for (const name of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
       'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']) {
@@ -90,7 +90,7 @@
             const c = keep(v, new (errorTypes[v.name] ?? Error)());
             delete c.message;
             for (const key of ['message', 'stack', 'cause']) {
-              const own = Object.getOwnPropertyDescriptor(v, key);
+              const own = getOwnPropertyDescriptor(v, key);
               if (own === undefined && (key !== 'stack' || v.stack === undefined)) continue;
               const value = key === 'cause' ? copy(v.cause) : copy(`${v[key]}`);
               defineProperty(c, key, { value, writable: true, enumerable: false, configurable: true });
@@ -302,7 +302,7 @@
       close() { closePipe(this.#pipe); }
     }
     defineHandlers([MessagePort.prototype], ['message', 'messageerror', 'close']);
-    const onmessage = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
+    const onmessage = getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
     defineProperty(MessagePort.prototype, 'onmessage', {
       ...onmessage,
       set(value) {
@@ -539,10 +539,13 @@
         get navigator() { return navigator; },
         importScripts(...urls) {
           if (rare(6).isModule()) throw new TypeError('a module worker has no importScripts()');
-          if (internals.typed) urls = urls.map((url) => internals.typed('TrustedScriptURL', url, 'WorkerGlobalScope importScripts'));
-          const all = urls.map((url) => native.resolve(`${url}`)
-            ?? (() => { throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError'); })());
-          for (const url of all) {
+          for (let i = 0; i < urls.length; i++) {
+            const url = internals.typed ? internals.typed('TrustedScriptURL', urls[i], 'WorkerGlobalScope importScripts') : `${urls[i]}`;
+            urls[i] = native.resolve(url);
+            if (urls[i] === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
+          }
+          for (let i = 0; i < urls.length; i++) {
+            const url = urls[i];
             const blob = objectUrls.get(withoutFragment(url));
             rare(6).import(url, blob && native.decode(internals.blobBytes(blob), 0, false));
           }

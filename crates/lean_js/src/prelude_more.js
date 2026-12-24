@@ -479,7 +479,7 @@
       delete ofFragments[Symbol.toStringTag];
     }
     for (const key of ownKeys(ofFragments)) {
-      if (Object.getOwnPropertyDescriptor(doc, key) === undefined) defineProperty(doc, key, ofFragments[key]);
+      if (getOwnPropertyDescriptor(doc, key) === undefined) defineProperty(doc, key, ofFragments[key]);
     }
     setPrototypeOf(doc, prototype);
   };

@@ -317,7 +317,7 @@
   // Handlers that an element has on behalf of the window, with its accessors.
   const forWindow = (p) => {
     for (const type of windowEvents) {
-      if (!('on' + type in p)) defineProperty(p, 'on' + type, Object.getOwnPropertyDescriptor(window, 'on' + type));
+      if (!('on' + type in p)) defineProperty(p, 'on' + type, getOwnPropertyDescriptor(window, 'on' + type));
     }
   };
 

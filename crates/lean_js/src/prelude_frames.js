@@ -171,7 +171,7 @@
         getOwnPropertyDescriptor(_, key) {
           const peer = native.peer(id);
           if (!peer) return crossOrRefuse(key, peer);
-          const d = Reflect.getOwnPropertyDescriptor(peer, key);
+          const d = getOwnPropertyDescriptor(peer, key);
           if (d === undefined) return undefined;
           // A proxy may only say so about its target.
           const copy = { ...d, configurable: true };
