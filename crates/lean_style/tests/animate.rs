@@ -1,0 +1,832 @@
+//! Animations and transitions over time.
+
+use lean_dom::{Document, NodeId};
+use lean_style::*;
+
+struct Page {
+    doc: Document,
+    cx: StyleContext<'static>,
+    sheets: SheetSet,
+    map: StyleMap,
+    tick: Tick,
+    /// Asked for by [`Page::tick`].
+    seen: bool,
+}
+
+impl Page {
+    fn new(html: &str) -> Page {
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let cx = StyleContext::new(1000.0, 600.0).with_now(0.0);
+        let sheets = collect_sheets(&doc, &cx);
+        let map = compute_styles_with(&doc, &cx, &sheets);
+        Page {
+            doc,
+            cx,
+            sheets,
+            map,
+            tick: Tick::default(),
+            seen: true,
+        }
+    }
+
+    fn id(&self, id: &str) -> NodeId {
+        let mut all = self.doc.descendants(self.doc.root());
+        all.find(|n| self.doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    }
+
+    fn style(&self, id: &str) -> &ComputedStyle {
+        self.map.get(self.id(id)).unwrap()
+    }
+
+    fn get(&self, id: &str, property: &str) -> String {
+        property_value(self.style(id), property).unwrap()
+    }
+
+    /// Sets an attribute and styles again.
+    fn set(&mut self, id: &str, name: &str, value: &str) -> RestyleResult {
+        let n = self.id(id);
+        let change = StyleChange::attribute(&self.doc, n, name);
+        self.doc.set_attr(n, name, value).unwrap();
+        self.restyle(&[change])
+    }
+
+    fn restyle(&mut self, changes: &[StyleChange]) -> RestyleResult {
+        self.map.restyle(&self.doc, &self.cx, &self.sheets, changes)
+    }
+
+    /// Moves on; returns the events.
+    fn tick(&mut self, now: f64) -> Vec<String> {
+        self.cx.now = Some(now);
+        let seen = self.seen;
+        let (map, tick) = (&mut self.map, &mut self.tick);
+        map.tick(&self.doc, &self.cx, &self.sheets, &[], &|_, _| seen, tick);
+        let text = |e: &AnimationEvent| {
+            let id = self.doc.attr_by_name(e.node, "id").unwrap_or("");
+            format!(
+                "{} {id}{} {} {}",
+                e.kind.as_str(),
+                e.part.as_str(),
+                e.name,
+                e.elapsed
+            )
+        };
+        self.tick.events.iter().map(text).collect()
+    }
+
+    fn next(&self) -> Option<f64> {
+        self.map.next_tick(&self.cx, &|_, _| self.seen)
+    }
+}
+
+/// Up to the little that is added so that something has really happened.
+fn about(a: Option<f64>, b: f64) {
+    let a = a.unwrap_or(f64::NAN);
+    assert!((a - b).abs() < 0.01, "{a} {b}");
+}
+
+#[test]
+fn a_transition_from_start_to_end() {
+    let mut p = Page::new(
+        "<style>#a { opacity: 0; transition: opacity 1s linear 100ms } .on { opacity: 1 !important }</style>\
+         <p id=a>x",
+    );
+    assert_eq!(p.next(), None);
+    let r = p.set("a", "class", "on");
+    assert!(r.damage() <= Some(Damage::Repaint), "{r:?}");
+    assert_eq!(p.style("a").rare.opacity, 0.0);
+    assert!(p.style("a").is_isolated());
+    about(p.next(), 0.0);
+    assert_eq!(p.tick(0.0), ["transitionrun a opacity 0"]);
+    about(p.next(), 100.0);
+    assert!(p.tick(50.0).is_empty());
+    assert_eq!(p.tick(100.5), ["transitionstart a opacity 0"]);
+    about(p.next(), 100.5);
+    assert!(p.tick(600.0).is_empty());
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    assert!(p.tick.changed.is_empty());
+    let c = &p.tick.composited[0];
+    assert_eq!((c.opacity, c.transform.is_some()), (Some(0.5), false));
+    assert_eq!(p.tick(2000.0), ["transitionend a opacity 1"]);
+    assert_eq!(p.tick.changed, [(p.id("a"), Damage::Repaint)]);
+    assert_eq!(p.style("a").rare.opacity, 1.0);
+    assert_eq!(p.next(), None);
+    assert!(!p.map.has_animations());
+}
+
+#[test]
+fn turning_around_is_shorter() {
+    let mut p = Page::new(
+        "<style>#a { width: 0px; transition: width 1s linear } .on { width: 100px !important }</style>\
+         <p id=a>x",
+    );
+    p.set("a", "class", "on");
+    p.tick(0.0);
+    p.tick(250.0);
+    assert_eq!(p.get("a", "width"), "25px");
+    assert_eq!(p.tick.changed, [(p.id("a"), Damage::Relayout)]);
+    p.set("a", "class", "");
+    assert_eq!(p.get("a", "width"), "25px");
+    assert_eq!(
+        p.tick(250.0),
+        [
+            "transitioncancel a width 0.25",
+            "transitionrun a width 0",
+            "transitionstart a width 0"
+        ]
+    );
+    p.tick(375.0);
+    assert_eq!(p.get("a", "width"), "12.5px");
+    assert_eq!(p.tick(501.0), ["transitionend a width 0.25"]);
+    assert_eq!(p.get("a", "width"), "0px");
+}
+
+#[test]
+fn restyling_does_not_start_from_animated_values() {
+    let mut p = Page::new(
+        "<style>#a { width: 0px; transition: width 1s linear } .on { width: 100px !important }\
+         #b { animation: k 1s linear infinite; transition: height 1s; height: 1px }\
+         @keyframes k { to { height: 101px } }</style><p id=a>x<p id=b>y",
+    );
+    p.set("a", "class", "on");
+    p.tick(0.0);
+    p.tick(500.0);
+    assert_eq!(p.get("b", "height"), "51px");
+    // For another reason.
+    for id in ["a", "b"] {
+        p.set(id, "style", "color: red");
+    }
+    assert!(p.tick(500.0).is_empty());
+    p.tick(600.0);
+    assert_eq!(p.get("a", "width"), "60px");
+    assert_eq!(p.get("b", "height"), "61px");
+}
+
+#[test]
+fn inherited_values_reach_the_children() {
+    let mut p = Page::new(
+        "<style>#a { color: rgb(0,0,0); transition: color 1s linear } .on { color: rgb(200,0,0) !important }\
+         #c { transition: color 1s linear }</style>\
+         <div id=a><p id=b>x</p><p id=c>y</p></div>",
+    );
+    p.set("a", "class", "on");
+    p.tick(0.0);
+    p.tick(500.0);
+    assert_eq!(p.get("a", "color"), "rgb(100, 0, 0)");
+    assert_eq!(p.get("b", "color"), "rgb(100, 0, 0)");
+    // It has one of its own, up to the same end.
+    assert_eq!(p.get("c", "color"), "rgb(100, 0, 0)");
+    p.set("b", "style", "margin: 0");
+    p.set("c", "style", "margin: 0");
+    let mut events = p.tick(1001.0);
+    events.sort();
+    assert_eq!(
+        events,
+        ["transitionend a color 1", "transitionend c color 1"]
+    );
+    for id in ["a", "b", "c"] {
+        assert_eq!(p.get(id, "color"), "rgb(200, 0, 0)");
+    }
+    assert_eq!(p.next(), None);
+}
+
+#[test]
+fn events_of_an_animation() {
+    let mut p = Page::new(
+        "<style>#a { animation: k 100ms linear 50ms 3 both } @keyframes k { from { left: 0 } to { left: 10px } }\
+         </style><p id=a>x",
+    );
+    about(p.next(), 50.0);
+    assert!(p.tick(0.0).is_empty());
+    assert_eq!(p.get("a", "left"), "0px");
+    about(p.next(), 50.0);
+    assert_eq!(p.tick(60.0), ["animationstart a k 0"]);
+    assert_eq!(p.get("a", "left"), "1px");
+    assert!(p.tick(170.0).is_empty());
+    p.map.set_iteration_events(true);
+    assert_eq!(p.tick(260.0), ["animationiteration a k 0.2"]);
+    assert_eq!(p.tick(400.0), ["animationend a k 0.3"]);
+    assert_eq!(p.get("a", "left"), "10px");
+    assert_eq!(p.next(), None);
+    // The end of it all.
+    assert!(p.tick(9000.0).is_empty());
+    p.set("a", "style", "animation: none");
+    assert_eq!(p.get("a", "left"), "auto");
+    assert!(p.tick(9000.0).is_empty());
+}
+
+#[test]
+fn all_at_once() {
+    let mut p = Page::new(
+        "<style>#a { animation: k 100ms } #b { animation: k 50ms } @keyframes k { from { top: 0 } }\
+         </style><p id=a>x<p id=b>x",
+    );
+    assert_eq!(
+        p.tick(1000.0),
+        [
+            "animationstart a k 0",
+            "animationstart b k 0",
+            "animationend b k 0.05",
+            "animationend a k 0.1"
+        ]
+    );
+}
+
+#[test]
+fn hidden_ones_sleep_but_end_in_time() {
+    let mut p = Page::new(
+        "<style>.k { animation: k 1s linear 2 } .s { animation: k 1s steps(4) infinite }\
+         .i { animation: k 1s linear infinite } @keyframes k { from { opacity: 0 } }</style>\
+         <p id=a class=k>x<p id=b class=i>x",
+    );
+    p.tick(0.0);
+    about(p.next(), 0.0);
+    p.seen = false;
+    about(p.next(), 2000.0);
+    p.tick(500.0);
+    assert!(p.tick.composited.is_empty());
+    assert_eq!(p.tick(2001.0), ["animationend a k 2"]);
+    assert_eq!(p.next(), None);
+    // It comes into view.
+    p.seen = true;
+    p.tick(2500.0);
+    assert_eq!(p.style("b").rare.opacity, 0.5);
+    p.set("b", "class", "s");
+    p.tick(2500.0);
+    about(p.next(), 2750.0);
+}
+
+#[test]
+fn steps_say_when_the_next_one_is() {
+    let mut p = Page::new(
+        "<style>#a { animation: k 1s steps(4) infinite alternate } @keyframes k { to { width: 100px } }\
+         </style><p id=a style='width:0'>x",
+    );
+    p.tick(0.0);
+    let mut now = 0.0;
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        now = p.tick.next.unwrap();
+        p.tick(now);
+        seen.push((now.round() as i32, p.get("a", "width")));
+    }
+    let seen: Vec<(i32, &str)> = seen.iter().map(|(t, w)| (*t, &**w)).collect();
+    assert_eq!(
+        seen[..4],
+        [(250, "25px"), (500, "50px"), (750, "75px"), (1000, "75px")]
+    );
+    assert!(seen.iter().any(|s| s.1 == "0px"), "{seen:?} {now}");
+}
+
+#[test]
+fn nothing_moves_where_nothing_is_displayed() {
+    let mut p = Page::new(
+        "<style>.k, .k::before { animation: k 1s infinite; content: '' } @keyframes k { from { opacity: 0 } }</style>\
+         <div id=o><p id=a class=k>x</p></div>",
+    );
+    assert_eq!(
+        p.tick(0.0),
+        ["animationstart a k 0", "animationstart a::before k 0"]
+    );
+    p.tick(100.0);
+    p.set("o", "style", "display: none");
+    assert_eq!(
+        p.tick(200.0),
+        ["animationcancel a k 0.1", "animationcancel a::before k 0.1"]
+    );
+    assert_eq!(p.next(), None);
+    assert!(!p.map.has_animations());
+    p.set("o", "style", "");
+    assert_eq!(p.tick(300.0).len(), 2);
+    about(p.next(), 300.0);
+}
+
+#[test]
+fn starting_style_and_leaving() {
+    let mut p = Page::new(
+        "<style>#a { opacity: 1; transition: opacity 1s linear, display 1s allow-discrete }\
+         @starting-style { #a { opacity: 0 } } .off { display: none; opacity: 0 !important }</style>\
+         <p id=a class=off>x",
+    );
+    assert!(p.tick(0.0).is_empty());
+    p.set("a", "class", "");
+    assert_eq!(p.style("a").rare.opacity, 0.0);
+    p.tick(500.0);
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    p.tick(1500.0);
+    p.set("a", "class", "off");
+    assert_eq!(p.get("a", "display"), "block");
+    p.tick(2501.0);
+    assert_eq!(p.get("a", "display"), "none");
+}
+
+#[test]
+fn leaving_waits_for_display() {
+    let mut p = Page::new(
+        "<style>#a { display: block; opacity: 1; transition: opacity 1s linear, display 1s allow-discrete }\
+         #a.off { display: none; opacity: 0 }</style><p id=a>x",
+    );
+    p.tick(0.0);
+    p.set("a", "class", "off");
+    p.tick(500.0);
+    assert_eq!(p.get("a", "display"), "block");
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    let events = p.tick(1100.0);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(p.get("a", "display"), "none");
+    assert_eq!(p.next(), None);
+}
+
+#[test]
+fn important_rules_beat_animations_but_not_transitions() {
+    let mut p = Page::new(
+        "<style>#a { width: 5px !important; height: 5px; animation: k 1s linear }\
+         @keyframes k { from, to { width: 50px; height: 50px !important; left: 3px } }</style><p id=a>x",
+    );
+    p.tick(500.0);
+    assert_eq!(p.get("a", "width"), "5px");
+    assert_eq!(p.get("a", "height"), "5px");
+    assert_eq!(p.get("a", "left"), "3px");
+}
+
+#[test]
+fn custom_properties_and_font_sizes() {
+    let mut p = Page::new(
+        "<style>@property --x { syntax: '<length>'; inherits: true; initial-value: 0px }\
+         #a { animation: k 1s linear; width: var(--x); height: 2em; font-size: 10px }\
+         @keyframes k { from { --x: 0px; --y: a } to { --x: 100px; --y: b; font-size: 20px } }</style>\
+         <div id=a><p id=b style='width: var(--x)'>x</div>",
+    );
+    p.tick(250.0);
+    assert_eq!(p.get("a", "width"), "25px");
+    assert_eq!(p.get("b", "width"), "25px");
+    assert_eq!(p.get("a", "height"), "25px");
+    p.tick(1100.0);
+    assert_eq!(p.get("b", "width"), "0px");
+}
+
+#[test]
+fn a_custom_property_changes_slowly() {
+    let mut p = Page::new(
+        "<style>@property --x { syntax: '<color>'; inherits: false; initial-value: red }\
+         #a { transition: --x 1s linear; --x: rgb(0,0,0); color: var(--x) } #a.on { --x: rgb(100,0,0) }</style>\
+         <p id=a>x",
+    );
+    p.set("a", "class", "on");
+    assert_eq!(p.tick(0.0).len(), 2);
+    p.tick(500.0);
+    assert_eq!(p.get("a", "color"), "rgb(50, 0, 0)");
+}
+
+#[test]
+fn a_sheet_changes_the_keyframes() {
+    let mut p = Page::new("<style>#a { animation: k 1s linear infinite; }</style><p id=a>x");
+    assert_eq!(p.next(), None);
+    let text = p
+        .doc
+        .create_text("@keyframes k { from { left: 0 } to { left: 10px } }");
+    let style = p.doc.create_element("style");
+    p.doc.append_child(style, text).unwrap();
+    let body = p.doc.parent(p.id("a")).unwrap();
+    p.doc.append_child(body, style).unwrap();
+    p.sheets = collect_sheets(&p.doc, &p.cx);
+    p.restyle(&[StyleChange::inserted(style)]);
+    p.tick(500.0);
+    assert_eq!(p.get("a", "left"), "5px");
+}
+
+#[test]
+fn scripts_drive_animations() {
+    let mut p = Page::new("<p id=a style='opacity: .5'>x");
+    let frame = |css: &str| AnimationFrame {
+        css: css.into(),
+        ..Default::default()
+    };
+    let timing = EffectTiming {
+        duration: 1000.0,
+        fill: AnimationFill::Both,
+        ..Default::default()
+    };
+    let node = p.id("a");
+    let id = p
+        .map
+        .animate(
+            &p.cx,
+            node,
+            AnimatedPart::Element,
+            &[
+                frame("opacity: 0; left: 0"),
+                frame("opacity: 1; left: 10px"),
+            ],
+            timing.clone(),
+            Composite::Replace,
+        )
+        .unwrap();
+    about(p.next(), 0.0);
+    p.tick(250.0);
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    p.map.pause_animation(&p.cx, id).unwrap();
+    p.tick(700.0);
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    assert_eq!(p.next(), None);
+    p.map.seek_animation(&p.cx, id, 500.0).unwrap();
+    p.tick(700.0);
+    assert_eq!(p.get("a", "left"), "5px");
+    p.map.set_animation_rate(&p.cx, id, -1.0).unwrap();
+    p.map.play_animation(&p.cx, id).unwrap();
+    p.tick(900.0);
+    assert_eq!(p.get("a", "left"), "3px");
+    let info = p.map.animation(&p.cx, id).unwrap();
+    assert_eq!(
+        (info.state, info.current_time),
+        (PlayState::Running, Some(300.0))
+    );
+    assert_eq!(p.tick(1300.0), ["finish a  0"]);
+    p.map.set_animation_rate(&p.cx, id, 1.0).unwrap();
+    p.map.play_animation(&p.cx, id).unwrap();
+    p.tick(1400.0);
+    p.map.finish_animation(&p.cx, id).unwrap();
+    assert_eq!(p.tick(1400.0), ["finish a  1000"]);
+    let all = p.map.animations(&p.doc, &p.cx, Some(node), false);
+    assert_eq!(all, [id]);
+    let mut css: Vec<String> = p
+        .map
+        .commit_styles(id)
+        .unwrap()
+        .iter()
+        .map(|(n, v)| format!("{n}:{v}"))
+        .collect();
+    css.sort();
+    assert_eq!(css, ["left:10px", "opacity:1"]);
+    p.map.cancel_animation(&p.cx, id).unwrap();
+    assert_eq!(p.tick(1500.0), ["cancel a  1000"]);
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    p.map.forget_animation(&p.cx, id);
+    assert!(p.map.animation(&p.cx, id).is_none());
+    let bad = [
+        AnimationFrame {
+            offset: Some(0.7),
+            ..Default::default()
+        },
+        AnimationFrame {
+            offset: Some(0.2),
+            ..Default::default()
+        },
+    ];
+    let r = p.map.animate(
+        &p.cx,
+        node,
+        AnimatedPart::Element,
+        &bad,
+        timing,
+        Composite::Add,
+    );
+    assert_eq!(r, Err(AnimationError::Frames));
+}
+
+#[test]
+fn values_on_top_of_others() {
+    let mut p = Page::new("<p id=a style='width: 10px; transform: translate(1px)'>x");
+    let node = p.id("a");
+    for composite in [Composite::Add, Composite::Accumulate] {
+        let f = AnimationFrame {
+            css: "width: 5px; transform: translate(2px)".into(),
+            ..Default::default()
+        };
+        let timing = EffectTiming {
+            duration: 1e3,
+            ..Default::default()
+        };
+        p.map
+            .animate(
+                &p.cx,
+                node,
+                AnimatedPart::Element,
+                &[f.clone(), f],
+                timing,
+                composite,
+            )
+            .unwrap();
+    }
+    p.tick(10.0);
+    assert_eq!(p.get("a", "width"), "20px");
+    assert_eq!(p.get("a", "transform"), "translate(3px) translate(2px)");
+}
+
+#[test]
+fn removed_elements_end_their_animations() {
+    let mut p = Page::new(
+        "<style>p { animation: k 1s infinite } @keyframes k { from { opacity: 0 } }</style><div id=o><p id=a>x</div>",
+    );
+    p.tick(0.0);
+    let n = p.id("a");
+    let change = StyleChange::removed(&p.doc, n).unwrap();
+    p.doc.remove(n).unwrap();
+    p.restyle(&[change]);
+    assert_eq!(p.tick(10.0).len(), 1);
+    assert!(!p.map.has_animations());
+    assert_eq!(p.next(), None);
+}
+
+#[test]
+fn no_clock_no_animations() {
+    let mut p = Page::new("<style>p { animation: k 1s infinite; transition: all 1s } @keyframes k { from { opacity: 0 } }</style><p id=a>");
+    p.cx.now = None;
+    p.map = compute_styles_with(&p.doc, &p.cx, &p.sheets);
+    p.set("a", "style", "width: 1px");
+    assert_eq!(p.get("a", "width"), "1px");
+    assert_eq!((p.next(), p.map.has_animations()), (None, false));
+}
+
+#[test]
+fn many_frames_keep_the_memory() {
+    let mut p = Page::new(
+        "<style>#a { animation: k 1s linear infinite } #b { animation: c 1s linear infinite }\
+         @keyframes k { to { transform: rotate(360deg) } } @keyframes c { to { color: red } }</style>\
+         <p id=a>x<div id=b><i>1</i><b id=c>2</b></div>",
+    );
+    for i in 0..3000 {
+        p.tick(f64::from(i) * 16.0);
+        assert_eq!(p.get("b", "color"), p.get("c", "color"));
+    }
+    let n = p.map.styles().len();
+    assert!(n < 1000, "{n}");
+}
+
+#[test]
+fn hostile_numbers() {
+    let mut p = Page::new(
+        "<style>p { animation: k 1e30s cubic-bezier(1,1e38,0,-1e38) -1e30s 1e38, k 0s infinite, k calc(1s * NaN) calc(infinity) reverse both, k 1s linear(0,1e38,-1e38 5% 1%) infinite;\
+         transition: all 1e-30s -1e-30s } @keyframes k { from { transform: scale(1e38) rotate(1e38deg); width: 1e38px } 50% { transform: matrix(0,0,0,0,0,0) } }</style><p id=a>",
+    );
+    for t in [0.0, 1.0, 1e15, -5.0, 1e300, f64::NAN, f64::INFINITY, 3.0] {
+        p.tick(t);
+        if let Some(n) = p.tick.next {
+            assert!(!n.is_nan());
+        }
+    }
+    p.set("a", "style", "width: 3px");
+    p.tick(4.0);
+}
+
+#[test]
+fn keyframes_can_be_read() {
+    let mut p = Page::new(
+        "<style>#a { width: 2em; font-size: 10px; animation: k 1s ease-in }\
+         @keyframes k { 20% { width: 5em; animation-timing-function: steps(2) } to { left: 1px; width: 10px } }\
+         </style><p id=a>x",
+    );
+    p.tick(0.0);
+    let node = p.id("a");
+    let id = p.map.animations(&p.doc, &p.cx, Some(node), false)[0];
+    let frames = p.map.animation_frames(id).unwrap();
+    let show = |f: &AnimationFrame| {
+        let easing = f.easing.as_ref().unwrap().to_string();
+        format!("{} {easing} {}", f.offset.unwrap(), f.css)
+    };
+    let mut all: Vec<String> = frames.iter().map(show).collect();
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "0 ease-in width: 20px; left: auto;",
+            "0.2 steps(2) width: 50px;",
+            "1 ease-in width: 10px; left: 1px;"
+        ]
+    );
+    assert_eq!(Easing::parse(" ease-in"), Some(Easing::EaseIn));
+    assert_eq!(Easing::parse("ease-in x"), None);
+}
+
+/// Scripts hold new animations at their start until the next frame.
+#[test]
+fn held_animations_are_quiet() {
+    let mut p = Page::new("<p id=a>x");
+    let node = p.id("a");
+    let frame = AnimationFrame {
+        css: "opacity: 0".into(),
+        ..Default::default()
+    };
+    let timing = EffectTiming {
+        duration: 100.0,
+        ..Default::default()
+    };
+    let part = AnimatedPart::Element;
+    let id = p
+        .map
+        .animate(&p.cx, node, part, &[frame], timing, Composite::Replace);
+    let id = id.unwrap();
+    p.map.pause_animation(&p.cx, id).unwrap();
+    p.map.seek_animation(&p.cx, id, 0.0).unwrap();
+    about(p.next(), 0.0);
+    assert!(p.tick(5.0).is_empty());
+    assert_eq!(p.next(), None);
+    p.map.set_animation_start(&p.cx, id, Some(5.0)).unwrap();
+    about(p.next(), 5.0);
+    assert!(p.tick(55.0).is_empty());
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    assert_eq!(p.tick(110.0), ["finish a  100"]);
+}
+
+#[test]
+fn declarations_as_scripts_see_them() {
+    for (name, value, want) in [
+        ("margin", "0 AUTO", "0px auto"),
+        ("margin", "1px 2px 1px 2px", "1px 2px"),
+        ("border", "RED solid 1px", "1px solid red"),
+        ("border", "none", "none"),
+        ("color", "#F00", "rgb(255, 0, 0)"),
+        (
+            "transform",
+            "translateX(0) rotate(0)",
+            "translateX(0px) rotate(0deg)",
+        ),
+        ("line-height", "0", "0"),
+        ("width", "calc(1px + 2px)", "calc(3px)"),
+        ("width", "calc(1em + 2px)", "calc(1em + 2px)"),
+        ("width", "var( --x,1PX)", "var( --x,1PX)"),
+        ("--x", " A  b ", "A  b"),
+        ("flex", "1", "1 1 0%"),
+        ("font-family", "'A b', Arial", "\"A b\", Arial"),
+        ("opacity", ".50", "0.5"),
+        ("width", "INHERIT", "inherit"),
+    ] {
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(check_declaration(name, value), want, "{name}: {value}");
+    }
+    for (name, value) in [
+        ("width", "1"),
+        ("width", ""),
+        ("width", "1px !important"),
+        ("color", "1px; x"),
+    ] {
+        assert_eq!(check_declaration(name, value), DeclarationCheck::Invalid);
+    }
+    assert_eq!(
+        check_declaration("nothing", "1"),
+        DeclarationCheck::Unchecked
+    );
+    check_declaration("width", &"calc(".repeat(100));
+}
+
+/// Whatever happens in between, when all is over the styles are those of a page
+/// where nothing has ever moved.
+#[test]
+fn all_ends_well() {
+    let css = "\
+        .a { color: rgb(9,9,9); transition: all 300ms } .b { color: red; font-size: 20px }\
+        .c { transition: color 100ms, width 2s 100ms; width: 5em } .d { width: 10px; opacity: .5 }\
+        .e { animation: k 200ms 2 alternate } .f { animation: m 400ms, k 100ms; transition: color 1s }\
+        .g { display: none } .h { display: flex; transform: scale(2); --x: 1em }\
+        .i { transition: display 200ms allow-discrete, opacity 200ms; font-size: 1.5em }\
+        .i::before { content: 'x'; width: var(--x); animation: m 300ms }\
+        .j > * { margin-left: inherit; color: blue } .j { margin-left: 3px; transition: margin 150ms }\
+        @starting-style { .i { opacity: 0 } .d { width: 0 } }\
+        @property --x { syntax: '<length>'; inherits: true; initial-value: 0px }\
+        @keyframes k { from { color: lime; transform: none } 50% { width: 1em !important } }\
+        @keyframes m { to { font-size: 40px; --x: 9px; opacity: 0; visibility: hidden } }";
+    let mut seed = 7u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..40 {
+        let mut html = format!("<style>{css}</style>");
+        for i in 0..12 {
+            html += &format!("<div id=n{i}>");
+            if i % 3 == 2 {
+                html += "</div></div>";
+            }
+        }
+        let mut p = Page::new(&html);
+        let mut now = 0.0;
+        for step in 0..60 {
+            let mut changes = Vec::new();
+            for _ in 0..random(4) {
+                let n = p.id(&format!("n{}", random(12)));
+                let letters = "abcdefghij".as_bytes();
+                let class: Vec<String> = (0..random(4))
+                    .map(|_| char::from(letters[random(10)]).to_string())
+                    .collect();
+                changes.push(StyleChange::attribute(&p.doc, n, "class"));
+                p.doc.set_attr(n, "class", &class.join(" ")).unwrap();
+            }
+            if step % 7 == 3 {
+                // Changes can come with the tick.
+                p.cx.now = Some(now);
+                let (map, tick) = (&mut p.map, &mut p.tick);
+                map.tick(&p.doc, &p.cx, &p.sheets, &changes, &|_, _| true, tick);
+            } else {
+                p.restyle(&changes);
+            }
+            now += random(150) as f64;
+            p.seen = random(3) > 0;
+            p.tick(now);
+        }
+        p.seen = true;
+        // Transitions of children can start when those of parents end.
+        for _ in 0..12 {
+            now += 5000.0;
+            p.tick(now);
+        }
+        assert_eq!(p.next(), None);
+        let still = StyleContext::new(1000.0, 600.0);
+        let fresh = compute_styles_with(&p.doc, &still, &p.sheets);
+        for n in p.doc.descendants(p.doc.root()) {
+            let (a, b) = (p.map.get(n), fresh.get(n));
+            assert_eq!(a.map(|s| &**s), b.map(|s| &**s), "round {round}, {n:?}");
+            assert_eq!(p.map.before(n).map(|s| &**s), fresh.before(n).map(|s| &**s));
+        }
+    }
+}
+
+/// Pages that ask for far too much get less of it, in reasonable time.
+#[test]
+fn too_many_animations() {
+    let names = vec!["k"; 500].join(",");
+    let mut css = String::from("@keyframes k {");
+    for i in 0..3000 {
+        css += &format!("{}% {{ width: {i}px; --a{i}: 1 }}", i as f32 / 30.0);
+    }
+    let mut html =
+        format!("<style>{css}}} p {{ animation: {names}; animation-duration: 1s }}</style>");
+    for _ in 0..300 {
+        html += "<p>x";
+    }
+    let mut p = Page::new(&html);
+    p.tick(0.0);
+    assert!(p.tick.events.len() > 100, "{}", p.tick.events.len());
+    p.tick(100.0);
+    p.tick(2000.0);
+}
+
+#[test]
+fn hidden_animations_are_replaced() {
+    let mut p = Page::new("<p id=a>x");
+    let node = p.id("a");
+    let part = AnimatedPart::Element;
+    let add = |p: &mut Page, css: &str| {
+        let timing = EffectTiming {
+            duration: 10.0,
+            fill: AnimationFill::Forwards,
+            ..Default::default()
+        };
+        let frame = AnimationFrame {
+            css: css.into(),
+            ..Default::default()
+        };
+        let all = [frame];
+        let id = p
+            .map
+            .animate(&p.cx, node, part, &all, timing, Composite::Replace);
+        id.unwrap()
+    };
+    let a = add(&mut p, "left: 1px");
+    let b = add(&mut p, "left: 2px; top: 2px");
+    p.map.persist_animation(&p.cx, b).unwrap();
+    p.tick(20.0);
+    assert_eq!(p.map.animations(&p.doc, &p.cx, None, false), [b]);
+    assert_eq!(
+        p.map.animation(&p.cx, a).unwrap().replace,
+        ReplaceState::Removed
+    );
+    let c = add(&mut p, "left: 3px; top: 3px");
+    let d = add(&mut p, "left: 4px");
+    let events = p.tick(40.0);
+    assert_eq!(events, ["finish a  10", "finish a  10"]);
+    p.map.cancel_animation(&p.cx, c).unwrap();
+    p.map.cancel_animation(&p.cx, d).unwrap();
+    p.tick(50.0);
+    assert_eq!(p.get("a", "left"), "2px");
+    p.map.persist_animation(&p.cx, a).unwrap();
+    p.map.cancel_animation(&p.cx, b).unwrap();
+    p.tick(60.0);
+    assert_eq!(p.get("a", "left"), "1px");
+    assert_eq!(p.map.animations(&p.doc, &p.cx, None, false), [a]);
+    for i in 0..5000 {
+        let id = add(&mut p, "top: 1px");
+        p.tick(100.0 + f64::from(i) * 20.0);
+        p.map.forget_animation(&p.cx, id);
+    }
+    assert!(p.map.animations(&p.doc, &p.cx, None, false).len() < 5);
+}
+
+#[test]
+fn the_host_can_ask_for_less_motion() {
+    let doc = lean_dom::parse_html(
+        b"<style>@media (prefers-reduced-motion: reduce) { p { width: 1px } }\
+          @media (prefers-reduced-motion: no-preference) { p { width: 2px } }</style><p>x",
+        None,
+    );
+    let mut all = doc.descendants(doc.root());
+    let node = all.find(|n| doc.tag_name(*n) == Some("p")).unwrap();
+    for (reduced, want) in [(true, "1px"), (false, "2px")] {
+        let mut cx = StyleContext::new(1000.0, 600.0);
+        cx.reduced_motion = reduced;
+        let map = compute_styles(&doc, &cx);
+        let width = property_value(map.get(node).unwrap(), "width");
+        assert_eq!(width.as_deref(), Some(want));
+    }
+}

@@ -6,6 +6,11 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::easing::Easing;
+use crate::motion::{
+    self as m, AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite,
+    Time, TransitionBehavior, TransitionProperty,
+};
 use crate::parse::{self as p, Cx, Res};
 use crate::values::*;
 use crate::vars::CustomProperties;
@@ -17,36 +22,38 @@ macro_rules! longhands {
             $( $(#[$fm:meta])* $css:literal $field:ident: $ty:ty = $init:expr, $Id:ident, $parse:expr; )*
         }
     )*
-        // A group that is only a pointer in another one until it is used.
-        ; $(#[$nm:meta])*
+        // Groups that are only a pointer in another one until they are used.
+        $(; $(#[$nm:meta])*
         $nested:ident: $Nested:ident in $outer:ident {
             $( $(#[$nfm:meta])* $ncss:literal $nfield:ident: $nty:ty = $ninit:expr, $NId:ident, $nparse:expr; )*
-        }
+        })*
     ) => {
-        $(#[$nm])*
-        #[derive(Clone, Debug, PartialEq)]
-        pub struct $Nested { $( $(#[$nfm])* #[doc = concat!("\n\nCSS: `", $ncss, "`.")] pub $nfield: $nty, )* }
+        $(
+            $(#[$nm])*
+            #[derive(Clone, Debug, PartialEq)]
+            pub struct $Nested { $( $(#[$nfm])* #[doc = concat!("\n\nCSS: `", $ncss, "`.")] pub $nfield: $nty, )* }
 
-        impl $Nested {
-            /// The initial values.
-            const INITIAL: &'static $Nested = &$Nested { $($nfield: $ninit,)* };
-        }
-
-        impl Default for $Nested {
-            fn default() -> Self { $Nested::INITIAL.clone() }
-        }
-
-        impl Field for Rc<$Nested> {
-            fn feed<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
-            fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
-        }
-
-        impl ComputedStyle {
-            #[doc = concat!("The values of [`", stringify!($Nested), "`].")]
-            pub fn $nested(&self) -> &$Nested {
-                self.$outer.$nested.as_deref().unwrap_or($Nested::INITIAL)
+            impl $Nested {
+                /// The initial values.
+                const INITIAL: &'static $Nested = &$Nested { $($nfield: $ninit,)* };
             }
-        }
+
+            impl Default for $Nested {
+                fn default() -> Self { $Nested::INITIAL.clone() }
+            }
+
+            impl Field for Rc<$Nested> {
+                fn feed<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
+                fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
+            }
+
+            impl ComputedStyle {
+                #[doc = concat!("The values of [`", stringify!($Nested), "`].")]
+                pub fn $nested(&self) -> &$Nested {
+                    self.$outer.$nested.as_deref().unwrap_or($Nested::INITIAL)
+                }
+            }
+        )*
 
         $(
             $(#[$gm])*
@@ -67,37 +74,37 @@ macro_rules! longhands {
         #[allow(missing_docs)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
-        pub enum PropertyId { $($($Id,)*)* $($NId,)* }
+        pub enum PropertyId { $($($Id,)*)* $($($NId,)*)* }
 
         impl PropertyId {
             /// Every longhand.
-            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $(PropertyId::$NId,)*];
+            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $($(PropertyId::$NId,)*)*];
 
             /// The CSS name.
             pub fn name(self) -> &'static str {
-                match self { $($(PropertyId::$Id => $css,)*)* $(PropertyId::$NId => $ncss,)* }
+                match self { $($(PropertyId::$Id => $css,)*)* $($(PropertyId::$NId => $ncss,)*)* }
             }
 
             /// Whether the property inherits by default.
             pub fn inherited(self) -> bool {
-                match self { $($(PropertyId::$Id => $inherited,)*)* $(PropertyId::$NId => false,)* }
+                match self { $($(PropertyId::$Id => $inherited,)*)* $($(PropertyId::$NId => false,)*)* }
             }
         }
 
         /// A computed value of one longhand.
         #[derive(Clone, Debug, PartialEq)]
-        pub(crate) enum Value { $($($Id($ty),)*)* $($NId($nty),)* }
+        pub(crate) enum Value { $($($Id($ty),)*)* $($($NId($nty),)*)* }
 
         impl Value {
             pub fn id(&self) -> PropertyId {
-                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $(Value::$NId(_) => PropertyId::$NId,)* }
+                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* }
             }
         }
 
         pub(crate) fn parse_longhand(id: PropertyId, input: &mut Parser, cx: &Cx) -> Res<Value> {
             match id {
                 $($(PropertyId::$Id => $parse(input, cx).map(Value::$Id),)*)*
-                $(PropertyId::$NId => $nparse(input, cx).map(Value::$NId),)*
+                $($(PropertyId::$NId => $nparse(input, cx).map(Value::$NId),)*)*
             }
         }
 
@@ -107,10 +114,10 @@ macro_rules! longhands {
                 $(if !Rc::ptr_eq(&self.$group, &other.$group) {
                     $(if self.$group.$field != other.$group.$field { f(PropertyId::$Id) })*
                 })*
-                if self.$outer.$nested != other.$outer.$nested {
+                $(if self.$outer.$nested != other.$outer.$nested {
                     let (a, b) = (self.$nested(), other.$nested());
                     $(if a.$nfield != b.$nfield { f(PropertyId::$NId) })*
-                }
+                })*
             }
 
             /// Sets a longhand; leaves a group shared if nothing changes.
@@ -119,12 +126,20 @@ macro_rules! longhands {
                     $($(Value::$Id(v) => {
                         if self.$group.$field != *v { Rc::make_mut(&mut self.$group).$field = v.clone(); }
                     })*)*
-                    $(Value::$NId(v) => {
+                    $($(Value::$NId(v) => {
                         if self.$nested().$nfield != *v {
                             let own = Rc::make_mut(&mut self.$outer).$nested.get_or_insert_default();
                             Rc::make_mut(own).$nfield = v.clone();
                         }
-                    })*
+                    })*)*
+                }
+            }
+
+            /// The value of a longhand.
+            pub(crate) fn value(&self, id: PropertyId) -> Value {
+                match id {
+                    $($(PropertyId::$Id => Value::$Id(self.$group.$field.clone()),)*)*
+                    $($(PropertyId::$NId => Value::$NId(self.$nested().$nfield.clone()),)*)*
                 }
             }
 
@@ -136,7 +151,7 @@ macro_rules! longhands {
                             Rc::make_mut(&mut self.$group).$field = from.$group.$field.clone();
                         }
                     })*)*
-                    $(PropertyId::$NId => self.set(&Value::$NId(from.$nested().$nfield.clone())),)*
+                    $($(PropertyId::$NId => self.set(&Value::$NId(from.$nested().$nfield.clone())),)*)*
                 }
             }
         }
@@ -580,6 +595,14 @@ longhands! {
         "appearance" appearance: Appearance = Appearance::None, Appearance, p::appearance;
         /// What [`ComputedStyle::scroll`] gives, if any of it was set.
         "-lean-scroll" scroll: Option<Rc<ScrollStyle>> = None, Scroll, internal;
+        /// What [`ComputedStyle::motion`] gives, if any of it was set.
+        "-lean-motion" motion: Option<Rc<MotionStyle>> = None, Motion, internal;
+        /// Set while animations of transforms or `opacity` run, so that the
+        /// layers stay the same: 1 is a stacking context, 2 holds fixed boxes.
+        "-lean-moving" moving: u8 = 0, Moving, internal;
+        /// Which colours were written in a way that makes them change through
+        /// Oklab, one bit per property.
+        "-lean-modern-colors" modern_colors: u16 = 0, ModernColors, internal;
     }
 
     ;
@@ -620,6 +643,41 @@ longhands! {
         /// Whether there is room for a scrollbar that is not needed.
         "scrollbar-gutter" scrollbar_gutter: ScrollbarGutter = ScrollbarGutter::Auto, ScrollbarGutter, p::scrollbar_gutter;
     }
+
+    ;
+    /// Animations and transitions. See [`ComputedStyle::motion`]. The lists
+    /// repeat to match the names or properties; empty ones have the initial
+    /// value.
+    motion: MotionStyle in rare {
+        /// Empty is `none`.
+        "animation-name" animation_name: List<AnimationName> = List::EMPTY, AnimationName, m::animation_name;
+        /// `auto` is 0.
+        "animation-duration" animation_duration: List<Time> = List::EMPTY, AnimationDuration, m::animation_duration;
+        /// Initially `ease`.
+        "animation-timing-function" animation_timing_function: List<Easing> = List::EMPTY, AnimationTimingFunction, m::easings;
+        /// Initially 1; may be infinite.
+        "animation-iteration-count" animation_iteration_count: List<f32> = List::EMPTY, AnimationIterationCount, m::counts;
+        /// Initially `normal`.
+        "animation-direction" animation_direction: List<AnimationDirection> = List::EMPTY, AnimationDirection, m::directions;
+        /// Initially `running`.
+        "animation-play-state" animation_play_state: List<AnimationPlayState> = List::EMPTY, AnimationPlayState, m::play_states;
+        /// Initially 0.
+        "animation-delay" animation_delay: List<Time> = List::EMPTY, AnimationDelay, m::delays;
+        /// Initially `none`.
+        "animation-fill-mode" animation_fill_mode: List<AnimationFill> = List::EMPTY, AnimationFillMode, m::fills;
+        /// Initially `replace`.
+        "animation-composition" animation_composition: List<Composite> = List::EMPTY, AnimationComposition, m::composites;
+        /// Empty is `all`.
+        "transition-property" transition_property: List<TransitionProperty> = List::EMPTY, TransitionProperty, m::transition_property;
+        /// Initially 0.
+        "transition-duration" transition_duration: List<Time> = List::EMPTY, TransitionDuration, m::durations;
+        /// Initially `ease`.
+        "transition-timing-function" transition_timing_function: List<Easing> = List::EMPTY, TransitionTimingFunction, m::easings;
+        /// Initially 0.
+        "transition-delay" transition_delay: List<Time> = List::EMPTY, TransitionDelay, m::delays;
+        /// Initially `normal`.
+        "transition-behavior" transition_behavior: List<TransitionBehavior> = List::EMPTY, TransitionBehavior, m::behaviors;
+    }
 }
 
 const SQUARE: CornerRadius = CornerRadius {
@@ -630,6 +688,25 @@ const CENTER: Position2D = Position2D {
     x: LengthPercentage::Percent(0.5),
     y: LengthPercentage::Percent(0.5),
 };
+
+/// A set of longhands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdSet([u64; 4]);
+
+impl IdSet {
+    pub fn add(&mut self, id: PropertyId) {
+        self.0[id as usize / 64] |= 1 << (id as usize % 64);
+    }
+    pub fn has(&self, id: PropertyId) -> bool {
+        self.0[id as usize / 64] >> (id as usize % 64) & 1 != 0
+    }
+    pub fn add_all(&mut self, other: &IdSet) {
+        self.0.iter_mut().zip(other.0).for_each(|(a, b)| *a |= b);
+    }
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// The computed values of an element, in four shared groups.
 ///
@@ -771,6 +848,7 @@ impl ComputedStyle {
             || r.contain.0 & 3 != 0
             || r.content_visibility != ContentVisibility::Visible
             || r.will_change == Effect::Contains
+            || r.moving & 2 != 0
             || !(r.filter.is_empty() && r.backdrop_filter.is_empty())
     }
 
@@ -783,6 +861,7 @@ impl ComputedStyle {
         r.opacity < 1.0
             || self.holds_fixed()
             || effects != [Effect::None; 2]
+            || r.moving != 0
             || r.mix_blend_mode != BlendMode::Normal
             || r.clip_path.is_some()
             || !r.mask_image.is_empty()

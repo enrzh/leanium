@@ -116,6 +116,13 @@ shorthands! {
     ];
     ColumnRule "column-rule" | "-webkit-column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
     Mask "mask" | "-webkit-mask" => [MaskImage, MaskRepeat, MaskPosition, MaskSize, MaskOrigin, MaskClip, MaskComposite];
+    Animation "animation" | "-webkit-animation" => [
+        AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount,
+        AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition,
+    ];
+    Transition "transition" | "-webkit-transition" => [
+        TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior,
+    ];
     Columns "columns" | "-webkit-columns" => [ColumnWidth, ColumnCount];
 }
 
@@ -418,6 +425,18 @@ const PREFIXED: &[PropertyId] = &[
     P::BackdropFilter,
     P::ClipPath,
     P::TextOrientation,
+    P::AnimationName,
+    P::AnimationDuration,
+    P::AnimationTimingFunction,
+    P::AnimationIterationCount,
+    P::AnimationDirection,
+    P::AnimationPlayState,
+    P::AnimationDelay,
+    P::AnimationFillMode,
+    P::TransitionProperty,
+    P::TransitionDuration,
+    P::TransitionTimingFunction,
+    P::TransitionDelay,
 ];
 
 impl Property {
@@ -747,6 +766,8 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             }
             Ok(())
         }
+        S::Animation => crate::motion::animation(i, cx, out),
+        S::Transition => crate::motion::transition(i, cx, out),
         S::BorderRadius => border_radius(i, cx, out),
         S::Background => background(i, cx, out),
         S::Mask => mask(i, cx, out),
