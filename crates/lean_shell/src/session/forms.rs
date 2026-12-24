@@ -415,6 +415,17 @@ pub(super) fn known_type(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The script that a form has for its address, and its target.
+pub(crate) fn code(doc: &Document, form: NodeId, submitter: Option<NodeId>, base: &Url) -> Option<(Url, String)> {
+    let of = |name: &str| {
+        let own = submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
+        own.or_else(|| doc.attr_by_name(form, name)).map(str::trim)
+    };
+    let url = super::code_in(base, of("action")?)?;
+    let is_dialog = of("method").is_some_and(|m| m.eq_ignore_ascii_case("dialog"));
+    (!is_dialog).then(|| (url, of("target").unwrap_or("").to_owned()))
+}
+
 /// Where a form goes and what it sends there. `None` if it stays, as with
 /// `method=dialog` or an address that forms must not use. `encoding` is that of
 /// the document.

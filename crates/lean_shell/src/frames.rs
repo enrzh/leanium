@@ -176,6 +176,8 @@ pub(crate) struct Frames {
     told: Vec<NodeId>,
     /// The task after which the empty documents were looked at.
     looked: Option<u64>,
+    /// Frames whose address is a script that has not run yet.
+    code: Vec<(u32, Url)>,
 }
 
 impl Drop for Frames {
@@ -191,6 +193,12 @@ impl Drop for Frames {
 
 fn is_frame(doc: &Document, node: NodeId) -> bool {
     doc.tag(node) == Some(a::IFRAME) && doc.is_html_element(node)
+}
+
+/// The script that a frame has for its address.
+fn code_of(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
+    let src = doc.attr(node, a::SRC).filter(|_| doc.attr_by_name(node, "srcdoc").is_none())?;
+    crate::session::code_in(base, src)
 }
 
 fn source_of(doc: &Document, node: NodeId) -> u64 {
@@ -321,6 +329,16 @@ impl Frames {
         }
         for node in wanted {
             let Some(index) = self.list.iter().position(|f| f.node == node) else { continue };
+            if let Some(code) = code_of(doc, node, base) {
+                let f = &mut self.list[index];
+                self.code.retain(|c| c.0 != f.id);
+                self.code.push((f.id, code));
+                f.waiting = None;
+                // It runs in what is there.
+                if f.mail.is_some() {
+                    continue;
+                }
+            }
             match self.wish_of(doc, node, base, page) {
                 Some(wish) if self.list[index].lazy && self.list[index].mail.is_none() => self.list[index].waiting = Some(wish),
                 Some(wish) => {
@@ -345,6 +363,15 @@ impl Frames {
             }
         }
         changed
+    }
+
+    pub fn has_code(&self) -> bool {
+        !self.code.is_empty()
+    }
+
+    /// Takes the scripts that frames have for their addresses.
+    pub fn take_code(&mut self) -> Vec<(u32, Url)> {
+        std::mem::take(&mut self.code)
     }
 
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {

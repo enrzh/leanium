@@ -1150,6 +1150,34 @@ impl Driver {
             follow_frames(&self.js, &self.services);
         }
         self.sync_windows();
+        self.run_frame_code();
+    }
+
+    /// Runs the script of a `javascript:` URL that this document has, in a
+    /// document of the page or in this one. Whether this one may lead that one
+    /// elsewhere is for the caller to ask.
+    pub fn run_code(&mut self, id: Option<u32>, code: &Url) {
+        let from = self.js.frame();
+        let target = match id {
+            Some(id) => self.js.page(|js| self.js.windows().borrow().document(js, id)),
+            None => Some(from),
+        };
+        let Some(target) = target else {
+            return self.security.warn("a javascript: URL was refused, as it leads to a document of another origin".into());
+        };
+        self.prime();
+        self.enter(|js| {
+            js.in_frame(target, |js| js.run_javascript_url(from, code.as_str()));
+            Ok(())
+        });
+    }
+
+    /// Runs the scripts that new frames have for their addresses.
+    pub fn run_frame_code(&mut self) {
+        let all = self.services.borrow_mut().frames.take_code();
+        for (id, code) in all {
+            self.run_code(Some(id), &code);
+        }
     }
 
     /// Makes the engine know the other documents of the page.

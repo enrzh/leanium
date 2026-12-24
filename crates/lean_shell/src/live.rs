@@ -105,6 +105,20 @@ impl Live {
         self.d.sync_windows();
     }
 
+    /// See [`Driver::run_code`].
+    pub fn run_code(&mut self, id: Option<u32>, code: &Url) {
+        self.renew();
+        self.d.run_code(id, code);
+    }
+
+    /// See [`Driver::run_frame_code`].
+    pub fn run_frame_code(&mut self) {
+        if self.d.services.borrow().frames.has_code() {
+            self.renew();
+            self.d.run_frame_code();
+        }
+    }
+
     pub fn has_other_windows(&self) -> bool {
         self.d.js.windows().borrow().is_stale()
     }

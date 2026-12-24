@@ -887,6 +887,14 @@ pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'st
     }
 }
 
+/// The script in the address of a link, a form or a frame, if that is what it is.
+/// Such an address is never a [`Navigation`], so nobody can take it for one:
+/// [`resolve_link`] does not know it. It runs in a document, under the policies of
+/// that and of the one that has the address, or not at all.
+pub(crate) fn code_in(base: &Url, address: &str) -> Option<Url> {
+    base.join(address.trim()).ok().filter(|u| u.scheme() == "javascript")
+}
+
 /// Takes what is for the browser alone out of a fragment, so that script does not
 /// see it.
 fn cut_directive(url: &mut Url) -> Vec<find::Passage> {

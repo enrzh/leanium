@@ -17,7 +17,7 @@ use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
-use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
+use super::{code_in, connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
 use crate::frames::{Goal, Order};
@@ -765,7 +765,7 @@ impl PageSession<'_> {
     }
 
     fn follow(&mut self, link: NodeId, new_tab: bool) {
-        let (url, name, referrer) = self.engine.doc(|d| {
+        let (url, code, name, referrer) = self.engine.doc(|d| {
             let rel = d.attr(link, a::REL).unwrap_or("");
             let referrer = if rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
                 Some(ReferrerPolicy::NoReferrer)
@@ -774,10 +774,15 @@ impl PageSession<'_> {
             };
             let encoding = self.services.borrow().encoding;
             let url = d.attr(link, a::HREF).and_then(|h| resolve_link_in(&self.page_url, &self.base, h, encoding));
-            (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
+            let code = d.attr(link, a::HREF).and_then(|h| code_in(&self.base, h));
+            (url, code, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
         if self.save_link(link, new_tab) {
             return;
+        }
+        if let Some(code) = code {
+            let goal = if new_tab { Goal::NewTab } else { self.goal(&name) };
+            return self.run_code(&code, goal);
         }
         let Some(url) = url else { return };
         let bare = |u: &Url| {
@@ -895,6 +900,13 @@ impl PageSession<'_> {
 
     pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
         if self.sandboxed("allow-forms") {
+            return;
+        }
+        let code = self.engine.doc(|d| connected(d, form).then(|| forms::code(d, form, by, &self.base)).flatten());
+        if let Some((code, name)) = code {
+            if self.security.allows_form_action(&code) {
+                self.run_code(&code, self.goal(&name));
+            }
             return;
         }
         let to = self.engine.doc(|d| {

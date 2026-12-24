@@ -419,6 +419,24 @@ impl Windows {
         Ok(frame)
     }
 
+    /// The document of a frame if it is in this engine itself, with its own
+    /// policies. There may be a stand-in for others, of which only the origin is
+    /// known.
+    pub fn document(&self, js: &mut JsRuntime, id: u32) -> Option<FrameId> {
+        if id == self.me {
+            return self.home();
+        }
+        if self.is_real(id) {
+            return self.known.get(&id).map(|k| k.frame);
+        }
+        let around = self.group.around(id).filter(|a| *a != id && self.is_real(*a))?;
+        let parent = if around == self.me { self.home() } else { self.known.get(&around).map(|k| k.frame) }?;
+        let element = self.own.get(&around)?.iter().find(|o| o.1 == id)?.0;
+        // An empty one that has the policies of the one around it.
+        self.desk.borrow().find_blank(around, id, element)?.legacy.upgrade()?;
+        js.frame_of(parent, element)
+    }
+
     /// The policies of the empty document in an element of the document `me`, if
     /// script has put something into it.
     pub fn filled(&self, js: &mut JsRuntime, parent: FrameId, me: u32, id: u32, element: NodeId) -> Option<Arc<PageSecurity>> {

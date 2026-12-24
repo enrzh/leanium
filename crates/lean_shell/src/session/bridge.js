@@ -9,8 +9,8 @@
 // A page can replace every method and every constructor, also for the other
 // documents of its origin. So what is used after the start is taken here, and
 // what decides something does without methods of arrays, strings and regular
-// expressions, and without `[a, b] = list`. `begins`, `href`, `navigate`,
-// `internals`, `rare` and `native` are those of the prelude, and so are `Map` and
+// expressions, and without `[a, b] = list`. `href`, `navigate`,
+// `internals` and `native` are those of the prelude, and so are `Map` and
 // `WeakMap`, which have methods of their own.
 (function (name, probe) {
   'use strict';
@@ -103,19 +103,13 @@
 
   // ----- navigation -----
 
-  // The prelude does all of it, and the browser keeps the entries. Only code is
-  // not for it.
+  // The prelude does all of it, and the browser keeps the entries.
   const place = internals.placeOf(location);
   const go = (to, kind = 0) => {
     const text = `${to}`;
     // A reference is relative to the document that calls.
     const url = native.resolveFor(text);
     if (url === null) throw new DOMException(`'${text}' is not a valid URL`, 'SyntaxError');
-    if (begins(url, 'javascript:')) {
-      // The browser refuses it, whatever the policies say.
-      rare(8).maySteer();
-      return void tellHost('go', url);
-    }
     navigate(url, kind);
   };
   place.navigate = go;
