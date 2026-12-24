@@ -84,6 +84,10 @@ pub struct Overlay {
     pub ink: [u8; 3],
     /// Selected text.
     pub selection: Vec<Rect>,
+    /// Text that the user looks for. Always relative to the page.
+    pub found: Vec<Rect>,
+    /// The match that the user has gone to.
+    pub found_now: Vec<Rect>,
     /// Lines under text that an input method is still working on.
     pub composed: Vec<Rect>,
     /// Around the focused element.
@@ -1608,7 +1612,9 @@ impl PageSession<'_> {
             return Overlay::default();
         }
         let bars = self.bars(Instant::now());
-        Overlay { bars, ..self.marks() }
+        self.follow_search(Instant::now());
+        let (found, found_now) = self.found_marks();
+        Overlay { bars, found, found_now, ..self.marks() }
     }
 
     fn marks(&mut self) -> Overlay {

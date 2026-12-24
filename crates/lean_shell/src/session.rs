@@ -26,6 +26,7 @@
 mod again;
 mod driver;
 mod edit;
+mod find;
 pub(crate) mod files;
 pub(crate) mod forms;
 mod frames;
@@ -68,6 +69,7 @@ pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
+pub use find::Found;
 pub use screen::{FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
 
@@ -323,6 +325,15 @@ pub enum Command {
     Fragment(String),
     /// Runs a script and answers with [`Update::Evaluated`].
     Eval(String),
+    /// The user looks for a text: [`Update::Found`]. With an empty one the
+    /// search ends. The page learns nothing of it.
+    Find(String),
+    /// Goes to the next match, or the one before: opens what it is in, after a
+    /// `beforematch`, and scrolls there.
+    FindNext {
+        /// The one before.
+        back: bool,
+    },
     /// Asks whether the visible text contains this: [`Update::Contains`].
     Contains(String),
 }
@@ -399,6 +410,8 @@ pub enum Update {
     Console(String),
     /// The answer to [`Command::Eval`]: the value, or the error.
     Evaluated(Result<String, String>),
+    /// How the search of the user stands, also when the page has changed.
+    Found(Found),
     /// The answer to [`Command::Contains`].
     Contains(bool),
 }
@@ -988,6 +1001,8 @@ pub struct PageSession<'a> {
     last_entry: u32,
     /// What the fragment of the URL is for has been looked for.
     met: bool,
+    /// The user looks for text.
+    search: Option<find::Search>,
     /// What script has written into the entries, by their number.
     states: States,
     title: String,
@@ -1173,6 +1188,7 @@ impl<'a> PageSession<'a> {
             entry: 0,
             last_entry: 0,
             met: false,
+            search: None,
             states: States::default(),
             title: String::new(),
             bridge: None,
@@ -1289,13 +1305,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, search, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, search, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
         }
@@ -1802,6 +1818,7 @@ impl<'a> PageSession<'a> {
         }
         add(self.plays_at());
         add(self.again_at(now));
+        add(self.search_at().filter(|_| self.visible));
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -2041,6 +2058,8 @@ impl<'a> PageSession<'a> {
                 self.after_script();
                 self.updates.push(Update::Evaluated(result));
             }
+            Command::Find(what) => self.find(&what),
+            Command::FindNext { back } => self.find_next(back),
             Command::Contains(text) => {
                 self.refresh_now();
                 let all = self.text();

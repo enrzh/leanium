@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -564,6 +564,15 @@ fn again(url: String, space: Option<AddressSpace>, led: Option<&Initiator>, cach
     Navigation { url, initiator, cache_mode, ..Navigation::default() }
 }
 
+/// The search in a page.
+struct Find {
+    page: PageId,
+    edit: LineEdit,
+    /// The keyboard is there.
+    focused: bool,
+    found: Found,
+}
+
 /// Who wants a page that is on its way.
 #[derive(Clone, Copy, PartialEq)]
 enum Wanted {
@@ -626,6 +635,10 @@ pub struct Browser {
     dirty: bool,
     edit: LineEdit,
     focused: bool,
+    /// The search in the page, while it is open.
+    find: Option<Find>,
+    /// What was looked for last.
+    sought: String,
     hover: Option<Zone>,
     pointer: (f32, f32),
     /// The button that went down in the page, and with which modifiers.
@@ -762,6 +775,8 @@ impl Browser {
             choosing: None,
             full: None,
             escaped: false,
+            find: None,
+            sought: String::new(),
             in_front: true,
             in_front_since: Instant::now(),
             downloads,
@@ -1528,6 +1543,88 @@ impl Browser {
         self.full.as_ref().filter(|f| f.0 == page).map(|f| &f.1)
     }
 
+    /// How the search in the page stands, if it is open.
+    pub fn found(&self) -> Option<Found> {
+        self.find.as_ref().map(|f| f.found)
+    }
+
+    /// Opens the search in the page, or goes back to its field.
+    fn start_find(&mut self) {
+        let Some(page) = self.shown().map(|s| s.page.id) else { return };
+        if self.focused {
+            self.focused = false;
+            self.sync_address();
+        }
+        self.composing = None;
+        self.choose(None);
+        self.toolbar_dirty = true;
+        if let Some(f) = self.find.as_mut().filter(|f| f.page == page) {
+            f.focused = true;
+            f.edit.select_all();
+            return;
+        }
+        let mut edit = LineEdit::default();
+        edit.set(&self.sought);
+        edit.select_all();
+        self.find = Some(Find { page, edit, focused: true, found: Found::default() });
+        self.look_for();
+    }
+
+    /// The marks go, and what was typed is kept for the next time.
+    fn end_find(&mut self) {
+        let Some(f) = self.find.take() else { return };
+        self.composing = None;
+        self.sought = f.edit.text().to_owned();
+        self.toolbar_dirty = true;
+        if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == f.page) {
+            s.page.send(Command::Find(String::new()));
+        }
+    }
+
+    /// Has the page look for what is in the field.
+    fn look_for(&mut self) {
+        let Some(f) = &self.find else { return };
+        if let Some(s) = self.shown().filter(|s| s.page.id == f.page) {
+            s.page.send(Command::Find(f.edit.text().to_owned()));
+        }
+        self.toolbar_dirty = true;
+    }
+
+    fn find_next(&mut self, back: bool, now: Instant) {
+        if self.find.is_none() {
+            return self.start_find();
+        }
+        self.act(now);
+        if let Some(s) = self.shown_mut() {
+            s.target = None;
+            s.page.send(Command::FindNext { back });
+        }
+    }
+
+    fn finds(&self) -> bool {
+        self.find.as_ref().is_some_and(|f| f.focused)
+    }
+
+    /// Whether the keyboard is in a field of the browser.
+    fn in_field(&self) -> bool {
+        self.focused || self.finds()
+    }
+
+    fn find_key(&mut self, key: &Key, mods: Mods, now: Instant) {
+        match key {
+            Key::Enter => return self.find_next(mods.shift, now),
+            Key::Escape => return self.end_find(),
+            _ => {}
+        }
+        let Some(f) = &mut self.find else { return };
+        let before = f.edit.text().to_owned();
+        type_into(&mut f.edit, key, mods);
+        self.toolbar_dirty = true;
+        if f.edit.text() != before {
+            self.look_for();
+        }
+    }
+
     /// The window got the keyboard, or lost it. Without it, no page can begin
     /// to fill the screen.
     pub fn set_in_front(&mut self, on: bool) {
@@ -1553,7 +1650,7 @@ impl Browser {
     /// in the page it was in.
     fn ask_fullscreen(&mut self, index: usize, from_loading: bool, ask: FullscreenAsk, now: Instant) {
         let chooses = self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1);
-        let free = index == self.active && self.in_front && !self.focused && !chooses;
+        let free = index == self.active && self.in_front && !self.in_field() && !chooses;
         let Some(t) = self.tabs.get_mut(index) else { return };
         let quiet = t.loading.is_none();
         if from_loading {
@@ -1674,6 +1771,10 @@ impl Browser {
         if self.full.is_some() && self.fullscreen().is_none() {
             // Its page is gone.
             self.leave_fullscreen();
+        }
+        if self.find.as_ref().is_some_and(|f| self.shown().is_none_or(|s| s.page.id != f.page)) {
+            // Its page is not in front any more.
+            self.end_find();
         }
         // Before the inbox, so that all events of these commands are in it.
         let done = self.shown().map(|s| (s.page.id, s.page.done()));
@@ -2105,6 +2206,13 @@ impl Browser {
                 }
             }
             Update::Evaluated(result) => self.evaluated = Some(result),
+            Update::Found(found) => {
+                let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
+                if let Some(f) = self.find.as_mut().filter(|f| Some(f.page) == page) {
+                    f.found = found;
+                    self.toolbar_dirty = true;
+                }
+            }
             Update::Contains(yes) => self.contains = Some(yes),
             _ => {}
         }
@@ -2564,6 +2672,11 @@ impl Browser {
             return true;
         }
         let zone = self.zone_at(x, y);
+        if zone != Some(Zone::UrlBar) {
+            if let Some(f) = &mut self.find {
+                self.toolbar_dirty |= std::mem::take(&mut f.focused);
+            }
+        }
         if zone != Some(Zone::UrlBar) && self.focused {
             self.focused = false;
             self.sync_address();
@@ -2590,6 +2703,17 @@ impl Browser {
             Some(Zone::Forward) => self.traverse(1, now),
             Some(Zone::Reload) if self.loading() => self.stop(),
             Some(Zone::Reload) => self.reload(mods.shift, now),
+            Some(Zone::UrlBar) if self.find.is_some() => {
+                let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+                if ui::on_end_of_find(width, x, y) {
+                    self.end_find();
+                } else if let Some(f) = &mut self.find {
+                    let at = self.toolbar.offset_at(&f.edit, x);
+                    f.edit.place(at, mods.shift && f.focused);
+                    f.focused = true;
+                    self.toolbar_dirty = true;
+                }
+            }
             Some(Zone::UrlBar) if self.focused => {
                 let at = self.toolbar.offset_at(&self.edit, x);
                 self.edit.place(at, mods.shift);
@@ -2751,6 +2875,7 @@ impl Browser {
 
     fn focus_address(&mut self) {
         self.leave_fullscreen();
+        self.end_find();
         self.composing = None;
         self.choose(None);
         self.focused = true;
@@ -2771,7 +2896,9 @@ impl Browser {
             self.leave_fullscreen();
             return open;
         }
-        if self.focused {
+        if self.finds() {
+            self.find_key(key, mods, now);
+        } else if self.focused {
             self.edit_key(key, mods, now);
         } else {
             self.page_key(key, mods, now);
@@ -2807,20 +2934,20 @@ impl Browser {
             // An input method has kept the press for itself.
             return self.escape();
         }
-        if let Some(s) = self.shown().filter(|s| !self.focused && (s.live.listens.keys || s.heard < s.acting)) {
+        if let Some(s) = self.shown().filter(|s| !self.in_field() && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
         }
     }
 
     /// Whether typed text goes into a field, so that an input method is of use.
     pub fn takes_text(&self) -> bool {
-        self.focused || self.shown().is_some_and(|s| s.live.listens.editing)
+        self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
     /// method. It is the pointer if nobody knows.
     pub fn caret(&self) -> Rect {
-        let over = self.shown().filter(|_| !self.focused).map(|s| (&s.live.overlay, s.scroll.offset()));
+        let over = self.shown().filter(|_| !self.in_field()).map(|s| (&s.live.overlay, s.scroll.offset()));
         match over.and_then(|(o, scroll)| Some((o.caret?, if o.fixed { (0.0, 0.0) } else { scroll }))) {
             Some((r, (dx, dy))) => Rect::new(r.x - dx, r.y - dy + ui::HEIGHT, r.width, r.height),
             None => Rect::new(self.pointer.0.max(0.0), self.pointer.1.max(0.0), 1.0, 20.0),
@@ -2855,11 +2982,15 @@ impl Browser {
         if !done {
             self.preedit.push_str(text);
         }
-        if self.focused {
-            let old = self.composing.take().flatten().unwrap_or_else(|| self.edit.selection());
-            let new = self.edit.replace(old, text, caret);
+        if self.in_field() {
+            let edit = self.find.as_mut().filter(|f| f.focused).map_or(&mut self.edit, |f| &mut f.edit);
+            let old = self.composing.take().flatten().unwrap_or_else(|| edit.selection());
+            let new = edit.replace(old, text, caret);
             self.composing = (!done).then_some(Some(new));
             self.toolbar_dirty = true;
+            if self.finds() {
+                self.look_for();
+            }
             return;
         }
         self.composing = (!done).then_some(None);
@@ -2875,7 +3006,7 @@ impl Browser {
     fn shortcut(&mut self, key: &Key, mods: Mods, now: Instant) -> Option<bool> {
         let count = self.tabs.len().max(1);
         // In a text field these move by words.
-        let editing = self.focused || self.shown().is_some_and(|s| s.live.listens.editing);
+        let editing = self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing);
         match key {
             Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
             Key::F(12) => {
@@ -2896,6 +3027,8 @@ impl Browser {
             Key::Right if mods.alt && !editing => self.traverse(1, now),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
+                "f" => self.start_find(),
+                "g" => self.find_next(mods.shift, now),
                 "t" => self.open_tab("about:newtab", false, now),
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
@@ -2916,34 +3049,13 @@ impl Browser {
     }
 
     fn edit_key(&mut self, key: &Key, mods: Mods, now: Instant) {
-        let word = mods.word();
-        let line = cfg!(target_os = "macos") && mods.meta;
-        let left = if line {
-            Motion::Start
-        } else if word {
-            Motion::WordLeft
-        } else {
-            Motion::Left
-        };
-        let right = if line {
-            Motion::End
-        } else if word {
-            Motion::WordRight
-        } else {
-            Motion::Right
-        };
         match key {
-            Key::Text(t) if mods.primary() => match t.to_lowercase().as_str() {
-                "a" => self.edit.select_all(),
-                "c" => clipboard::write(self.copied()),
-                "x" => {
-                    clipboard::write(self.copied());
+            Key::Text(t) if mods.primary() && matches!(t.to_lowercase().as_str(), "c" | "x") => {
+                clipboard::write(self.copied());
+                if t.eq_ignore_ascii_case("x") {
                     self.edit.insert("");
                 }
-                "v" => self.edit.insert(&clipboard::read()),
-                _ => {}
-            },
-            Key::Text(t) if !mods.ctrl => self.edit.insert(t),
+            }
             Key::Enter => {
                 if let Some(url) = interpret(self.meant(), &self.options.search_url) {
                     self.navigate(&url, now);
@@ -2953,13 +3065,7 @@ impl Browser {
                 self.focused = false;
                 self.sync_address();
             }
-            Key::Backspace => self.edit.delete(left),
-            Key::Delete => self.edit.delete(right),
-            Key::Left => self.edit.move_caret(left, mods.shift),
-            Key::Right => self.edit.move_caret(right, mods.shift),
-            Key::Home | Key::Up => self.edit.move_caret(Motion::Start, mods.shift),
-            Key::End | Key::Down => self.edit.move_caret(Motion::End, mods.shift),
-            _ => {}
+            _ => type_into(&mut self.edit, key, mods),
         }
         self.toolbar_dirty = true;
     }
@@ -3098,6 +3204,7 @@ impl Browser {
                 loading: self.loading(),
                 edit: &self.edit,
                 focused: self.focused,
+                find: self.find.as_ref().map(|f| ui::FindState { edit: &f.edit, focused: f.focused, found: f.found }),
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
@@ -3426,6 +3533,35 @@ fn discard(t: &mut Tab, now: Instant) {
     }
 }
 
+/// What a key does in a field of the browser, besides Enter and Escape.
+fn type_into(edit: &mut LineEdit, key: &Key, mods: Mods) {
+    let word = mods.word();
+    let line = cfg!(target_os = "macos") && mods.meta;
+    let motion = |line_to, word_to, one| if line { line_to } else if word { word_to } else { one };
+    let left = motion(Motion::Start, Motion::WordLeft, Motion::Left);
+    let right = motion(Motion::End, Motion::WordRight, Motion::Right);
+    match key {
+        Key::Text(t) if mods.primary() => match t.to_lowercase().as_str() {
+            "a" => edit.select_all(),
+            "c" => clipboard::write(edit.selected()),
+            "x" => {
+                clipboard::write(edit.selected());
+                edit.insert("");
+            }
+            "v" => edit.insert(&clipboard::read()),
+            _ => {}
+        },
+        Key::Text(t) if !mods.ctrl => edit.insert(t),
+        Key::Backspace => edit.delete(left),
+        Key::Delete => edit.delete(right),
+        Key::Left => edit.move_caret(left, mods.shift),
+        Key::Right => edit.move_caret(right, mods.shift),
+        Key::Home | Key::Up => edit.move_caret(Motion::Start, mods.shift),
+        Key::End | Key::Down => edit.move_caret(Motion::End, mods.shift),
+        _ => {}
+    }
+}
+
 /// Draws selection, caret and focus ring of a page scrolled by `scroll`
 /// device pixels.
 fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32) {
@@ -3440,6 +3576,13 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut 
         let (x, y) = (edge(r.x), edge(r.y));
         PxRect::new(area.x + x - dx, area.y + y - dy, edge(r.right()) - x, edge(r.bottom()) - y)
     };
+    for (rects, color) in [(&o.found, 0x7066_5200), (&o.found_now, 0x9090_4400)] {
+        for r in rects {
+            // They do not follow a box that stays where it is.
+            let moved = if o.fixed { Rect::new(r.x - scroll.0 as f32 / scale, r.y - scroll.1 as f32 / scale, r.width, r.height) } else { *r };
+            rect(px(&moved), color);
+        }
+    }
     for r in &o.selection {
         rect(px(r), 0x5a09_2951);
     }

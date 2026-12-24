@@ -8,7 +8,7 @@ use lean_paint::{
     render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
     ImageStore, Point, Rect,
 };
-use lean_shell::session::FullscreenName;
+use lean_shell::session::{Found, FullscreenName};
 
 use crate::downloads::{Act, Row};
 use crate::tiles::to_argb;
@@ -82,9 +82,40 @@ pub struct State<'a> {
     pub hover: Option<Zone>,
     /// There are downloads to list.
     pub downloads: bool,
+    /// The user looks for text in the page: this is in place of the address.
+    pub find: Option<FindState<'a>>,
     /// The host of the document that fills the screen. That is all there is
     /// to see then, and the way out.
     pub full: Option<&'a FullscreenName>,
+}
+
+/// The search in the page.
+#[derive(Clone, Copy)]
+pub struct FindState<'a> {
+    /// What the user looks for.
+    pub edit: &'a LineEdit,
+    /// The keyboard is there.
+    pub focused: bool,
+    /// How it stands.
+    pub found: Found,
+}
+
+/// What there is to say about a search.
+fn standing(f: &FindState) -> String {
+    let more = if f.found.more { "+" } else { "" };
+    match (f.found.at, f.found.count) {
+        _ if f.edit.text().is_empty() => String::new(),
+        (_, 0) => "Not found".into(),
+        (Some(at), n) => format!("{} of {n}{more}", at + 1),
+        (None, 1) => "1 match".into(),
+        (None, n) => format!("{n}{more} matches"),
+    }
+}
+
+/// Whether the button that ends the search is at a point. `width` is without
+/// what is right of the field.
+pub(crate) fn on_end_of_find(width: f32, x: f32, y: f32) -> bool {
+    (TABS..HEIGHT).contains(&y) && (width - 8.0 - 28.0..width - 8.0).contains(&x)
 }
 
 fn tab_width(width: f32, count: usize) -> f32 {
@@ -330,7 +361,8 @@ impl Toolbar {
             self.centered(&mut l, "↓", 18.0, r, INK);
         }
         let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
-        if s.focused {
+        let (edit, focused) = s.find.map_or((s.edit, s.focused), |f| (f.edit, f.focused));
+        if focused {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
             let inner = Rect::new(
                 field.x + 2.0,
@@ -342,18 +374,26 @@ impl Toolbar {
         } else {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), FIELD);
         }
-        let text = s.edit.text();
-        let room = (field.width - 28.0).max(0.0);
-        let caret = self.width_of(&text[..s.edit.caret()]);
-        self.shift = if s.focused {
+        let text = edit.text();
+        let mut room = (field.width - 28.0).max(0.0);
+        if let Some(f) = &s.find {
+            let end = Rect::new(field.right() - 28.0, field.y, 28.0, field.height);
+            self.centered(&mut l, "×", 15.0, end, INK);
+            let says = standing(f);
+            let wide = self.width_of(&says);
+            self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, FAINT);
+            room = (room - wide - 28.0).max(0.0);
+        }
+        let caret = self.width_of(&text[..edit.caret()]);
+        self.shift = if focused {
             self.shift.clamp(caret - room, caret).max(0.0)
         } else {
             0.0
         };
         let x = field.x + 14.0 - self.shift;
         l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room + 2.0, field.height));
-        if s.focused && !s.edit.selection().is_empty() {
-            let sel = s.edit.selection();
+        if focused && !edit.selection().is_empty() {
+            let sel = edit.selection();
             let (from, to) = (
                 self.width_of(&text[..sel.start]),
                 self.width_of(&text[..sel.end]),
@@ -366,7 +406,7 @@ impl Toolbar {
         if text.is_empty() {
             self.text(
                 &mut l,
-                "Search or type an address",
+                if s.find.is_some() { "Find in page" } else { "Search or type an address" },
                 TEXT,
                 x,
                 field.y + 15.0,
@@ -375,7 +415,7 @@ impl Toolbar {
         } else {
             self.text(&mut l, text, TEXT, x, field.y + 15.0, INK);
         }
-        if s.focused {
+        if focused {
             l.fill_rect(Rect::new(x + caret, field.y + 6.0, 1.0, 18.0), INK);
         }
         l.pop_clip();
@@ -581,6 +621,7 @@ mod tests {
             focused: true,
             hover: None,
             downloads: true,
+            find: None,
             full: None,
         };
         t.draw(&state, 1600, 2.0);
