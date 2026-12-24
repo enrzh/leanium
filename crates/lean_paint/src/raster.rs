@@ -34,6 +34,9 @@ use std::rc::Rc;
 use std::sync::Arc as Shared;
 use tiny_skia::{LineCap, Path, PathBuilder, Pixmap, PixmapRef, Stroke, StrokeDash};
 
+#[path = "lines.rs"]
+mod lines;
+
 /// Why nothing could be rendered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RenderError {
@@ -1810,15 +1813,17 @@ impl Painter<'_> {
         let list = self.list;
         let decoration = list.decoration(run);
         if let Some(d) = decoration {
-            self.decorate(run, d, DecorationLines::UNDERLINE);
-            self.decorate(run, d, DecorationLines::OVERLINE);
+            self.decorate(run, d, DecorationLines::UNDERLINE, &glyphs);
+            self.decorate(run, d, DecorationLines::OVERLINE, &glyphs);
         }
         let color = run.color.fade(self.alpha);
-        if color.a > 0 {
+        if run.stroke > 0.0 {
+            self.outlines(run, &glyphs, color);
+        } else if color.a > 0 {
             let ts = self.ts;
             let upright = ts.is_scale_translate() && ts.a == ts.d;
             let ppem = run.size * ts.a;
-            for g in glyphs {
+            for g in glyphs.clone() {
                 let at = Point::new(run.origin.x + g.x, run.origin.y + g.y);
                 if !(at.x.is_finite() && at.y.is_finite()) {
                     continue;
@@ -1831,15 +1836,25 @@ impl Painter<'_> {
             }
         }
         if let Some(d) = decoration {
-            self.decorate(run, d, DecorationLines::LINE_THROUGH);
+            self.decorate(run, d, DecorationLines::LINE_THROUGH, &glyphs);
         }
     }
 
     fn cached_glyph(&mut self, run: &TextRun, glyph: u16, at: Point, ppem: f32, color: Color) {
-        let reach = ppem * 4.0;
+        if let Some((key, x, y)) = self.key(run, glyph, at, ppem, 0.0) {
+            let fonts = self.fonts;
+            fonts.glyph(key, &mut |image| self.blit_glyph(image, x, y, color));
+        }
+    }
+
+    /// The image of a glyph and the pixel that it belongs to, unless that is
+    /// too far from what can be seen, more than `room` out of reach.
+    #[inline]
+    fn key(&self, run: &TextRun, glyph: u16, at: Point, ppem: f32, room: f32) -> Option<(GlyphKey, i32, i32)> {
+        let reach = ppem * 4.0 + room;
         let c = self.clip.rect;
         if at.x + reach < c.l as f32 || at.x - reach > c.r as f32 {
-            return;
+            return None;
         }
         // Quarter-pixel steps across; the baseline sits on whole pixels.
         let steps = f32::from(SUBPIXELS);
@@ -1851,10 +1866,7 @@ impl Painter<'_> {
             subpixel: x.rem_euclid(i64::from(SUBPIXELS)) as u8,
         };
         let x = x.div_euclid(i64::from(SUBPIXELS)) as i32;
-        let fonts = self.fonts;
-        fonts.glyph(key, &mut |image| {
-            self.blit_glyph(image, x, at.y.round() as i32, color);
-        });
+        Some((key, x, at.y.round() as i32))
     }
 
     fn blit_glyph(&mut self, image: &GlyphImage, x: i32, y: i32, color: Color) {
@@ -1928,74 +1940,6 @@ impl Painter<'_> {
         let alpha = std::mem::replace(&mut self.alpha, f32::from(color.a) / 255.0);
         self.sampled(pixels, axis(image.width), axis(image.height), &area, &map);
         self.alpha = alpha;
-    }
-
-    fn decorate(&mut self, run: &TextRun, d: &Decoration, line: DecorationLines) {
-        if !d.lines.contains(line) || !(run.width > 0.0 && run.width.is_finite()) {
-            return;
-        }
-        let color = d.color.fade(self.alpha);
-        let m = self.fonts.font_metrics(run.font, run.size);
-        let pixel = 1.0 / self.ts.mean_scale().max(1e-3);
-        let (center, natural) = if line == DecorationLines::UNDERLINE {
-            (m.underline_offset, m.underline_thickness)
-        } else if line == DecorationLines::OVERLINE {
-            (-m.ascent, m.underline_thickness)
-        } else {
-            (m.strikeout_offset, m.strikeout_thickness)
-        };
-        let thickness = d
-            .thickness
-            .filter(|t| t.is_finite() && *t >= 0.0)
-            .unwrap_or(natural)
-            .max(pixel);
-        // Whole device pixels keep the line equally strong along the page.
-        let thickness = (thickness / pixel).round() * pixel;
-        let (x, w) = (run.origin.x, run.width);
-        let top = run.origin.y + center - thickness / 2.0;
-        match d.style {
-            LineStyle::Solid => {
-                self.fill_box(Rect::new(x, top, w, thickness), CornerRadii::ZERO, color);
-            }
-            LineStyle::Double => {
-                for y in [top, top + 2.0 * thickness] {
-                    self.fill_box(Rect::new(x, y, w, thickness), CornerRadii::ZERO, color);
-                }
-            }
-            LineStyle::Dashed | LineStyle::Dotted => {
-                let side = BorderSide::new(thickness, color, d.style);
-                let y = ((top / pixel).round() * pixel) + thickness / 2.0;
-                let ts = self.ts;
-                self.dashed_line((x, y), (x + w, y), &side, &ts);
-            }
-            LineStyle::Wavy => self.wave(x, top + thickness, w, thickness, color),
-        }
-    }
-
-    fn wave(&mut self, x: f32, y: f32, width: f32, thickness: f32, color: Color) {
-        let half = (thickness * 2.0).max(1.0);
-        // Bounds the work for absurdly long runs.
-        let steps = (width / half).ceil().min(20_000.0) as u32;
-        let mut path = PathBuilder::new();
-        path.move_to(x, y);
-        for i in 0..steps {
-            let from = x + i as f32 * half;
-            let bend = if i % 2 == 0 { -half } else { half };
-            path.quad_to(from + half / 2.0, y + bend, from + half, y);
-        }
-        let stroke = Stroke {
-            width: thickness,
-            ..Stroke::default()
-        };
-        if let Some(path) = path.finish() {
-            let ts = self.ts;
-            self.push_clip(
-                Rect::new(x, y - 2.0 * half, width, 4.0 * half),
-                CornerRadii::ZERO,
-            );
-            self.stroke(&path, &stroke, color, &ts);
-            self.pop_clip();
-        }
     }
 }
 

@@ -395,6 +395,9 @@ pub struct Tree {
     pub body: u32,
     /// How far a pixel can matter to others through any `backdrop-filter`.
     pub backdrop: f32,
+    /// How far lines and outlines of any text are from it at most, beyond
+    /// what is usual.
+    pub spread: f32,
     /// Whether any box has a `mix-blend-mode`.
     pub blends: bool,
     /// There is a box with `position: sticky`.

@@ -1,7 +1,15 @@
 //! What few pages set about the look of text, in terms of `lean_paint`.
 
-use lean_paint::{FontFeature, FontRequest, FontVariation};
-use lean_style::{FineStyle, FontKerning, FontVariantPosition, OpticalSizing, TextStyle};
+use std::rc::Rc;
+
+use lean_paint::{Color, FontFeature, FontRequest, FontVariation};
+use lean_style::{
+    ComputedStyle, FineStyle, FontKerning, FontVariantPosition, OpticalSizing, TextStyle,
+};
+
+use crate::boxes::{BoxRec, Tree};
+use crate::engine::finite;
+use crate::paint_box::color;
 
 /// More features than fonts have. Longer lists are cut off, as each piece of
 /// text costs time for all of them.
@@ -112,4 +120,52 @@ pub fn vary(t: &TextStyle, request: &mut FontRequest) {
     let own = fine.font_variation_settings.iter().take(AXES);
     request.variations = own.map(|s| FontVariation::new(s.tag, s.value)).collect();
     request.optical_sizing = fine.font_optical_sizing == OpticalSizing::Auto;
+}
+
+/// The colour of the letters, which may be another one than that of the lines.
+pub fn ink(st: &ComputedStyle) -> Color {
+    let fill = st.text.fine.as_deref().map(|f| f.text_fill_color);
+    color(fill.unwrap_or(lean_style::Color::Current), st)
+}
+
+/// Width and colour of the outline of the letters, if it can be seen.
+pub fn stroke(st: &ComputedStyle) -> Option<(f32, Color)> {
+    let fine = st.text.fine.as_deref()?;
+    let c = color(fine.text_stroke_color, st);
+    (fine.text_stroke_width > 0.0 && c.a > 0).then_some((fine.text_stroke_width, c))
+}
+
+/// How far the underline is moved from its usual place.
+pub fn underline_offset(st: &ComputedStyle) -> Option<f32> {
+    let offset = st.text.fine.as_deref()?.text_underline_offset.as_ref()?;
+    Some(finite(offset.resolve(st.text.font_size)).clamp(-FAR, FAR))
+}
+
+/// Lines and outlines do not get further from their text, in px.
+const FAR: f32 = 10_000.0;
+
+/// How far lines and outlines may be from the text of a style, beyond what is
+/// usual; mostly nothing.
+pub fn spread(st: &ComputedStyle) -> f32 {
+    let Some(fine) = st.text.fine.as_deref() else {
+        return 0.0;
+    };
+    let line = underline_offset(st).unwrap_or(0.0).abs();
+    // Corners reach out by the miter limit of 4 at most.
+    line.max(finite(fine.text_stroke_width) * 2.0).min(FAR)
+}
+
+/// The same for the text of a box, whose lines may be those of boxes around.
+pub fn reach(t: &Tree, styles: &[Rc<ComputedStyle>], text: &BoxRec) -> f32 {
+    let mut far = spread(&styles[text.style as usize]);
+    let mut next = text.deco();
+    // As many as are painted.
+    for _ in 0..17 {
+        let Some(d) = t.decos.get(next as usize) else {
+            break;
+        };
+        far = far.max(spread(&styles[d.style as usize]));
+        next = d.parent;
+    }
+    far
 }

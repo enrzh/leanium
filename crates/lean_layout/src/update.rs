@@ -2979,7 +2979,8 @@ impl<'a> Update<'a> {
             || x.transform_origin != y.transform_origin
             || x.box_shadow != y.box_shadow
             || x.outline_width != y.outline_width
-            || x.outline_offset != y.outline_offset;
+            || x.outline_offset != y.outline_offset
+            || crate::looks::spread(&old) != crate::looks::spread(&st);
         if damage > Damage::Invisible {
             self.out = self.out.max(Updated::Repainted);
         }

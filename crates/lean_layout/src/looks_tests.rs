@@ -1,7 +1,9 @@
 //! What few pages set about the look of text; see `looks.rs`.
 
-use lean_paint::{Command, FontFeature, PositionedGlyph};
+use lean_paint::{Color, Command, FontFeature, PositionedGlyph, Rect};
+use lean_style::StyleChange;
 
+use crate::random::Live;
 use crate::tests::{page, Page};
 
 /// The width of a text with some style.
@@ -116,4 +118,81 @@ fn text_without_them_is_as_before() {
     let half = runs.len() / 2;
     assert_eq!(runs[..half], runs[half..]);
     assert!(list.commands().iter().all(|c| matches!(c, Command::TextRun(_) | Command::FillRect(..))));
+}
+
+/// The offset and `skip_ink` of all lines, in the order they are painted.
+fn underlines(html: &str) -> Vec<(Option<f32>, bool)> {
+    let list = page(html).paint();
+    let all = list.text_runs().iter().filter_map(|r| list.decoration(r));
+    all.map(|d| (d.offset, d.skip_ink)).collect()
+}
+
+#[test]
+fn underlines_are_moved() {
+    let u = |css: &str| underlines(&format!("<p style='font-size:20px;text-decoration:underline;{css}'>x"))[0];
+    assert_eq!(u(""), (None, true));
+    assert_eq!(u("text-decoration-skip-ink:none"), (None, false));
+    assert_eq!(u("text-underline-offset:3px"), (Some(3.0), true));
+    assert_eq!(u("text-underline-offset:25%"), (Some(5.0), true));
+    assert_eq!(u("text-underline-offset:-0.1em"), (Some(-2.0), true));
+    assert_eq!(u("text-underline-offset:1e30px").0, Some(10_000.0));
+    let (below, more) = (u("text-underline-position:under"), u("text-underline-position:under;text-underline-offset:4px"));
+    assert_eq!(more.0, below.0.map(|b| b + 4.0));
+    let (font, more) = (u("text-underline-offset:0"), u("text-underline-position:from-font;text-underline-offset:0"));
+    assert!(more.0 > font.0);
+    // It is the element with the line that says where that is.
+    let html = "<p style='text-decoration:underline;text-underline-offset:9px'><b style='text-underline-offset:1px'>x</b>";
+    assert_eq!(underlines(html), [(Some(9.0), true)]);
+}
+
+#[test]
+fn letters_have_colours_of_their_own() {
+    let runs = |css: &str| -> Vec<(Color, f32)> {
+        let list = page(&format!("<p style='color:rgb(1,2,3);{css}'>x")).paint();
+        list.text_runs().iter().map(|r| (r.color, r.stroke)).collect()
+    };
+    let (own, red) = (Color::rgb(1, 2, 3), Color::rgb(255, 0, 0));
+    assert_eq!(runs(""), [(own, 0.0)]);
+    assert_eq!(runs("-webkit-text-fill-color:red"), [(red, 0.0)]);
+    assert_eq!(runs("-webkit-text-stroke:2px red"), [(own, 0.0), (red, 2.0)]);
+    assert_eq!(runs("-webkit-text-stroke:2px"), [(own, 0.0), (own, 2.0)]);
+    assert_eq!(runs("-webkit-text-stroke:2px transparent"), [(own, 0.0)]);
+    // Lines have the colour of the text.
+    let list = page("<p style='color:rgb(1,2,3);-webkit-text-fill-color:red;text-decoration:underline'>x").paint();
+    let line = list.text_runs().iter().find_map(|r| list.decoration(r)).unwrap();
+    assert_eq!(line.color, own);
+}
+
+#[test]
+fn what_is_far_from_its_text_is_painted() {
+    for (css, down) in [
+        ("text-decoration:underline;text-underline-offset:900px", 910.0),
+        ("-webkit-text-stroke:900px red", 300.0),
+    ] {
+        for inside in ["x", "<div><i>x</i></div>", "<span style='text-underline-offset:auto'>x</span>"] {
+            let p = page(&format!("<div style='height:20px'><div style='{css}'>{inside}</div></div><p style='height:3000px'>"));
+            let all = p.out.display_list(&crate::tests::fonts(), Rect::new(0.0, down, 100.0, 20.0));
+            assert!(!all.text_runs().is_empty(), "{css} {inside}");
+        }
+    }
+}
+
+#[test]
+fn a_repaint_finds_out_what_is_far_away() {
+    let html = "<!DOCTYPE html><style>*{margin:0}</style><div style='height:20px'><div id=a>x</div></div><p style='height:3000px'>";
+    let far = "text-decoration:underline;text-underline-offset:900px";
+    let mut live = Live::new(html);
+    let root = live.doc.document_element().unwrap();
+    let a = live.doc.descendants(root).find(|n| live.doc.id(*n).is_some()).unwrap();
+    for (css, seen) in [("text-decoration:underline", false), (far, true), ("color:red", false), (far, true)] {
+        live.change(|doc| {
+            let change = StyleChange::attribute(doc, a, "style");
+            doc.set_attr(a, "style", css).unwrap();
+            vec![change]
+        });
+        let view = Rect::new(0.0, 900.0, 100.0, 30.0);
+        let list = live.page.display_list(&crate::tests::fonts(), view);
+        assert_eq!(!list.text_runs().is_empty(), seen, "{css}");
+        assert_eq!(live.difference(), None);
+    }
 }

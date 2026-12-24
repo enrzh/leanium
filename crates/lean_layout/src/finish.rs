@@ -173,6 +173,8 @@ struct Open {
     chunk: (f32, f32),
     /// Where the finished chunks start.
     chunks: usize,
+    /// See `Tree::spread`.
+    spread: f32,
 }
 
 /// Children in a chunk.
@@ -311,6 +313,7 @@ fn clear(t: &mut Tree) {
     t.indexes.clear();
     t.scrollers.clear();
     (t.backdrop, t.blends, t.sticky) = (0.0, false, false);
+    t.spread = 0.0;
 }
 
 /// Visits everything in a box and returns the reach of what is painted with
@@ -396,6 +399,7 @@ impl Walk {
                 continue;
             }
             let done = stack.pop()?;
+            t.spread = t.spread.max(done.spread);
             if record && done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
                 let start = t.chunks.len() as u32;
                 t.chunks.extend_from_slice(&chunks[done.chunks..]);
@@ -692,14 +696,19 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
         true => Reach::NONE,
         false => own_reach(b, st, false),
     };
+    let mut spread = 0.0f32;
     if b.has(INLINE_KIDS) {
         for l in t.lines_of(id) {
             for f in t.frags_of(l) {
-                let size = styles[t.b(f.id).style as usize].text.font_size;
+                let k = t.b(f.id);
+                let size = styles[k.style as usize].text.font_size;
                 match f.kind {
                     FragKind::Text => {
                         let below = if t.turns { size } else { size * 0.4 };
-                        ink.add(f.x, f.y - size, f.x + f.w, f.y + below);
+                        let more = crate::looks::reach(t, styles, k);
+                        spread = spread.max(more);
+                        let (left, right) = (f.x - more, f.x + f.w + more);
+                        ink.add(left, f.y - size - more, right, f.y + below + more);
                         scroll.add(f.x, l.y, f.x + f.w, l.y + l.h);
                     }
                     FragKind::Box => ink.add(f.x, f.y, f.x + f.w, f.y + f.h),
@@ -722,6 +731,7 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
         first: NONE,
         chunk: (f32::INFINITY, f32::NEG_INFINITY),
         chunks: 0,
+        spread,
     }
 }
 
