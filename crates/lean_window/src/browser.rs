@@ -409,8 +409,10 @@ fn sight_of(info: &LayoutInfo, view: PxRect) -> Sight {
 /// The parts that move, and where they are when the page shows `view`. What
 /// depends on how far it is scrolled is found out here.
 fn moving_in(info: &LayoutInfo, view: PxRect) -> Vec<MovingLayer> {
-    let _ = view;
-    info.scene.moving()
+    let scale = info.viewport.device_pixel_ratio;
+    let px = |v: i32| v as f32 / scale;
+    let window = Rect::new(px(view.x), px(view.y), px(view.w), px(view.h));
+    info.scene.moving().into_iter().map(|l| l.seen_from(window, scale)).collect()
 }
 
 /// Where a scroll offset is in a new layout: at the same fraction of the page
@@ -1019,6 +1021,12 @@ impl Browser {
     /// Title of the current page.
     pub fn title(&self) -> &str {
         self.shown().map_or("", |s| &s.info.title)
+    }
+
+    /// Names the layout that is shown: another one means that the page was laid
+    /// out or painted anew.
+    pub fn layout_id(&self) -> u64 {
+        self.shown().map_or(0, |s| s.info.layout)
     }
 
     /// Whether the current page is an error page.
@@ -1653,7 +1661,9 @@ impl Browser {
         }
         // All of them have to be asked, as asking resets them.
         if self.scenes().filter(|s| s.take_news()).count() > 0 {
-            self.dirty |= self.gaps != Gaps::default();
+            // Parts that move by themselves are in other places now.
+            let moves = self.shown().is_some_and(|s| !s.info.scene.moving().is_empty());
+            self.dirty |= moves || self.gaps != Gaps::default();
             self.refresh_tiles();
         }
         self.collect_tiles(now);

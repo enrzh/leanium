@@ -248,6 +248,9 @@ pub struct AnimationInfo {
     pub current_time: Option<f64>,
     /// `startTime`, on the clock of [`StyleContext::now`].
     pub start_time: Option<f64>,
+    /// Whether it waits for the next frame to start, see
+    /// [`StyleContext::between_frames`]. Then `startTime` is null for scripts.
+    pub pending: bool,
     /// `playbackRate`.
     pub rate: f64,
     /// `effect.getTiming()`.
@@ -370,6 +373,8 @@ struct Animation {
     rate: f64,
     start: Option<f64>,
     hold: Option<f64>,
+    /// Stays at `start` until the next frame.
+    waits: bool,
     /// For keyframes that do not say.
     easing: Easing,
     composite: Composite,
@@ -392,7 +397,9 @@ impl Animation {
         if self.hold.is_some() {
             return self.hold;
         }
-        let time = (now - self.start?) * self.rate;
+        let start = self.start?;
+        let now = if self.waits { start } else { now };
+        let time = (now - start) * self.rate;
         Some(match () {
             _ if self.rate > 0.0 => time.min(self.timing.end_time()),
             _ if self.rate < 0.0 => time.max(0.0),
@@ -811,6 +818,22 @@ struct Target {
     tag: Option<Atom>,
 }
 
+impl Target {
+    fn new(key: Key) -> Target {
+        Target {
+            key,
+            animations: Vec::new(),
+            base: NONE,
+            slot: NONE,
+            stacks: Vec::new(),
+            cost: Cost::Restyle,
+            inherits: false,
+            made_for: None,
+            tag: None,
+        }
+    }
+}
+
 /// Keyframes with the values that they have for some style: many elements and
 /// many animations of one share them.
 #[derive(Default)]
@@ -865,6 +888,8 @@ pub(crate) struct Animations {
     /// Look again whether they have animations that are hidden.
     recheck: Vec<Key>,
     iteration_events: bool,
+    /// Some wait for the next frame.
+    waiting: bool,
 }
 
 /// The styles before a full run.
@@ -924,17 +949,7 @@ impl Animations {
         if index as usize == self.all.len() {
             self.all.push(None);
         }
-        let target = self.targets.entry(key).or_insert_with(|| Target {
-            key,
-            animations: Vec::new(),
-            base: NONE,
-            slot: NONE,
-            stacks: Vec::new(),
-            cost: Cost::Restyle,
-            inherits: false,
-            made_for: None,
-            tag: None,
-        });
+        let target = self.targets.entry(key).or_insert_with(|| Target::new(key));
         if target.animations.len() >= MAX_PER_ELEMENT {
             self.free.push(index);
             return None;
@@ -949,9 +964,9 @@ impl Animations {
     fn attach(&mut self, index: u32) {
         let of = |i: &u32| self.all.get(*i as usize).and_then(Option::as_ref);
         let Some(new) = of(&index) else { return };
-        let Some(target) = self.targets.get_mut(&new.key) else {
-            return;
-        };
+        // It may be gone if nothing else moves there.
+        let target = self.targets.entry(new.key);
+        let target = target.or_insert_with(|| Target::new(new.key));
         let before = |i: &u32| of(i).is_none_or(|o| o.order <= new.order);
         let place = target.animations.partition_point(before);
         target.animations.insert(place, index);
@@ -1604,6 +1619,22 @@ impl Styler {
         if differ.is_empty() {
             return;
         }
+        // What animations set now is theirs. The values of new ones from
+        // scripts are not computed yet.
+        let mut theirs: Vec<Rc<Vec<Track>>> = Vec::new();
+        for i in all.targets.get(&place).iter().flat_map(|t| &t.animations) {
+            let Some(a) = all.at(*i) else { continue };
+            let sets = match a.kind {
+                Kind::Transition { .. } => false,
+                Kind::Css { .. } => true,
+                Kind::Script => a.replace != ReplaceState::Removed && a.at(now).progress.is_some(),
+            };
+            match &a.tracks {
+                _ if !sets => {}
+                Some(t) => theirs.push(t.clone()),
+                None => theirs.push(Rc::new(self.tracks(a, key, list))),
+            }
+        }
         let serial = all.serial;
         for (n, prop) in differ.into_iter().enumerate() {
             let is = |i: &&u32| {
@@ -1646,10 +1677,7 @@ impl Styler {
                     .is_some();
             let allowed = smooth || behavior == TransitionBehavior::AllowDiscrete;
             // The rules of animations hold above those of transitions.
-            let taken = all.targets.get(&place).is_some_and(|t| {
-                let mut list = t.animations.iter().filter_map(|i| all.at(*i));
-                list.any(|a| matches!(a.kind, Kind::Css { .. }) && a.affects(&prop))
-            });
+            let taken = theirs.iter().any(|t| t.iter().any(|t| t.prop == prop));
             if start == end || !allowed || taken || duration.max(0.0) + delay <= 0.0 {
                 stop(all);
                 continue;
@@ -1688,6 +1716,7 @@ impl Styler {
                 modern,
                 word,
             };
+            all.waiting |= self.between_frames;
             let track = Track {
                 prop: prop.clone(),
                 frames: vec![frame(0.0, start), frame(1.0, end.clone())],
@@ -1712,6 +1741,7 @@ impl Styler {
                 rate: 1.0,
                 start: Some(now),
                 hold: None,
+                waits: self.between_frames,
                 easing: Easing::Linear,
                 composite: Composite::Replace,
                 rule: None,
@@ -1848,7 +1878,7 @@ impl Styler {
                     match state {
                         AnimationPlayState::Paused if a.start.is_some() => {
                             a.hold = a.time(now);
-                            a.start = None;
+                            (a.start, a.waits) = (None, false);
                         }
                         AnimationPlayState::Running if a.start.is_none() => {
                             let at = a.hold.take().unwrap_or(0.0);
@@ -1860,6 +1890,8 @@ impl Styler {
                 continue;
             }
             let paused = state == AnimationPlayState::Paused;
+            let waits = self.between_frames && !paused;
+            all.waiting |= waits;
             all.add(|id| Animation {
                 id,
                 key: place,
@@ -1872,6 +1904,7 @@ impl Styler {
                 rate: 1.0,
                 start: (!paused).then_some(now),
                 hold: paused.then_some(0.0),
+                waits,
                 easing,
                 composite,
                 rule: Some(rule),
@@ -2132,6 +2165,19 @@ impl Styler {
 // ----- the clock -----
 
 impl StyleMap {
+    /// A frame begins, at this time on the clock of [`StyleContext::now`]: all
+    /// that waited for it since the last one starts now, see
+    /// [`StyleContext::between_frames`]. Call this before the scripts of the
+    /// frame. It costs nothing if nothing waits.
+    pub fn begin_frame(&mut self, now: f64) {
+        let Some(all) = &mut self.animations else {
+            return;
+        };
+        if now.is_finite() && take(&mut all.waiting) {
+            all.all.iter_mut().flatten().for_each(|a| a.begin(now));
+        }
+    }
+
     /// Moves on to the time in [`StyleContext::now`]: brings the styles of
     /// everything that is animated up to date, and tells what happened.
     ///
@@ -2161,6 +2207,9 @@ impl StyleMap {
         out.full = false;
         out.next = None;
         let Some(now) = cx.now else { return };
+        if !cx.between_frames {
+            self.begin_frame(now);
+        }
         if let Some(mut all) = self.animations.take() {
             self.move_targets(doc, cx, &mut all, now, is_seen, out);
             self.animations = Some(all);
@@ -2449,7 +2498,7 @@ impl StyleMap {
     ) -> Option<f64> {
         let now = cx.now?;
         let all = self.animations.as_deref()?;
-        if !all.events.is_empty() || !all.dirty.is_empty() {
+        if all.waiting || !all.events.is_empty() || !all.dirty.is_empty() {
             return Some(now);
         }
         let mut next: Option<f64> = None;
@@ -2647,6 +2696,7 @@ impl StyleMap {
         let Some(mut all) = self.animations.take() else {
             return;
         };
+        let has_clock = now.is_some_and(f64::is_finite);
         let now = now.unwrap_or(0.0);
         let mut gone: Vec<Key> = Vec::new();
         let mut look = |key: &Key, t: &Target| {
@@ -2696,6 +2746,12 @@ impl StyleMap {
                 all.targets.remove(&key);
             }
         }
+        // Whoever was to be styled again has been, or has no style now. Then
+        // it gets one with all that animates it when it is displayed. Nothing
+        // may stay, or there would be a next frame for ever.
+        if has_clock {
+            all.dirty.clear();
+        }
         self.animations = Some(all);
     }
 }
@@ -2732,6 +2788,7 @@ impl StyleMap {
             rate: 1.0,
             start: Some(now),
             hold: None,
+            waits: false,
             easing: Easing::Linear,
             composite,
             rule: Some(rule),
@@ -2762,6 +2819,7 @@ impl StyleMap {
             state: a.state(now),
             current_time: a.time(now),
             start_time: a.start,
+            pending: a.waits,
             rate: a.rate,
             timing: a.timing.clone(),
             moment: a.at(now),
@@ -2818,6 +2876,7 @@ impl StyleMap {
         let all = self.animations.as_mut().ok_or(AnimationError::Gone)?;
         let a = all.get_mut(id)?;
         a.watched = true;
+        a.begin(now);
         let out = f(a, now);
         let key = a.key;
         all.dirty.insert(key);
@@ -2895,6 +2954,7 @@ impl StyleMap {
         if let Some(mut a) = all.all.get_mut(id.index as usize).and_then(Option::take) {
             all.cancelled(&a, now);
             (a.start, a.hold, a.moment, a.finished) = (None, None, Moment::IDLE, false);
+            a.waits = false;
             all.all[id.index as usize] = Some(a);
         }
         all.dirty.insert(key);
@@ -3146,6 +3206,13 @@ impl StyleMap {
 }
 
 impl Animation {
+    /// Ends the time of waiting for a frame.
+    fn begin(&mut self, now: f64) {
+        if take(&mut self.waits) {
+            self.start = Some(now);
+        }
+    }
+
     /// Runs from this time on.
     fn release(&mut self, now: f64, at: f64) {
         if self.rate == 0.0 {

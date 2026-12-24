@@ -15,7 +15,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lean_dom::NodeId;
+use lean_layout::StickAxis;
 use lean_paint::{Affine, Color, DeviceRect, DisplayList, FontContext, ImageId, ImageStore, RasterAssets, Rect};
+use lean_style::AnimatedPart;
 
 use crate::raster::Job;
 use crate::tiles::{tile_size, PxRect, TileKey, TILE};
@@ -83,11 +86,14 @@ pub struct MovingLayer {
     pub id: u64,
     /// What it looks like.
     pub band: Arc<Band>,
-    /// The place of the band before `matrix`, in CSS px of the page, or of the
-    /// window if it is `fixed`.
+    /// All that the band shows, in its own coordinates: before `matrix`, in CSS
+    /// px of the page, or of the window if it is `fixed`.
     pub area: Rect,
     /// Where it is now.
     pub matrix: Affine,
+    /// It sticks to the window, which moves it by this, across and down, after
+    /// `matrix`.
+    pub stick: Option<[StickAxis; 2]>,
     /// How much of it is seen, up to 1.
     pub opacity: f32,
     /// What is seen of it at most. The matrix does not move this.
@@ -128,6 +134,31 @@ pub struct Scene {
     news: AtomicBool,
     /// Pictures have changed since the window last showed all of it.
     behind: AtomicBool,
+}
+
+/// A part of a band in CSS px, with a pixel more on each side for smooth edges.
+fn css(r: PxRect, scale: f32) -> Rect {
+    let px = |v: i32| (f64::from(v) / f64::from(scale)) as f32;
+    Rect::new(px(r.x - 1), px(r.y - 1), px(r.w + 2), px(r.h + 2))
+}
+
+impl MovingLayer {
+    /// Its name for a part of an element.
+    pub fn id_of(node: NodeId, part: AnimatedPart) -> u64 {
+        (node.index() as u64) << 3 | part as u64
+    }
+
+    /// The same where it is in a window that shows this part of the page. It
+    /// goes by whole pixels, of which there are `scale` to a CSS px, so that it
+    /// looks as sharp everywhere.
+    pub fn seen_from(mut self, window: Rect, scale: f32) -> MovingLayer {
+        if let Some([x, y]) = self.stick {
+            let by = (x.offset((window.x, window.right())), y.offset((window.y, window.bottom())));
+            let whole = |v: f32| (v * scale).round() / scale;
+            self.matrix = Affine::translate(whole(by.0), whole(by.1)).concat(&self.matrix);
+        }
+        self
+    }
 }
 
 impl Scene {
@@ -188,22 +219,18 @@ impl Scene {
         let columns = geometry.content.0.div_ceil(TILE) as usize;
         let known = self.lock().rows.get(&row).map(|r| r.band.clone());
         // Compared without the lock. Nobody else puts rows in.
-        let changed = known.map(|k| band.list.changed_area(&k.list));
+        let part = |i: usize| {
+            let (width, height) = tile_size(geometry.content, i as u32, row);
+            css(PxRect::new((i as u32 * TILE) as i32 + geometry.shift, 0, width as i32, height as i32), geometry.scale)
+        };
+        let changed = known.map(|k| band.list.changed_parts(&k.list, &(0..columns).map(part).collect::<Vec<_>>()));
         let mut c = self.lock();
         let old = c.rows.remove(&row);
         let row_now = match (changed, old) {
-            (Some(None), Some(old)) => Row { stale: false, ..old },
-            (Some(Some(area)), Some(old)) => {
+            (Some(changed), Some(old)) if !changed.contains(&true) => Row { stale: false, ..old },
+            (Some(changed), Some(old)) => {
                 let mut stamps = old.stamps.clone();
-                // A pixel more on each side for smooth edges.
-                let edge = |v: f32| f64::from(v) * f64::from(geometry.scale) - f64::from(geometry.shift);
-                let (left, right) = (edge(area.x) - 1.0, edge(area.right()) + 1.0);
-                for (i, s) in stamps.iter_mut().enumerate() {
-                    let start = i as f64 * f64::from(TILE);
-                    if left < start + f64::from(TILE) && right > start {
-                        *s = stamp();
-                    }
-                }
+                stamps.iter_mut().zip(changed).filter(|(_, c)| *c).for_each(|(s, _)| *s = stamp());
                 Row { band: Arc::new(band), stamps, before: old.stamps, stale: false }
             }
             _ => Row {
@@ -224,26 +251,23 @@ impl Scene {
             c.layers = Some(Vec::new());
             return;
         };
-        let changed = old.first().map(|l| band.list.changed_area(&l.band.list));
+        let changed = old.first().map(|l| {
+            let places: Vec<Rect> = parts.iter().map(|r| css(*r, band.scale)).collect();
+            band.list.changed_parts(&l.band.list, &places)
+        });
         let band = Arc::new(band);
-        let same = |rect: &PxRect| {
+        let same = |(i, rect): (usize, &PxRect)| {
             let l = old.iter().find(|l| l.rect == *rect && l.band.scale == band.scale)?;
-            let touched = changed.as_ref()?.is_some_and(|a| {
-                let edge = |v: f32| f64::from(v) * f64::from(band.scale);
-                edge(a.x) - 1.0 < f64::from(rect.x + rect.w)
-                    && edge(a.right()) + 1.0 > f64::from(rect.x)
-                    && edge(a.y) - 1.0 < f64::from(rect.y + rect.h)
-                    && edge(a.bottom()) + 1.0 > f64::from(rect.y)
-            });
+            let touched = changed.as_ref()?.get(i).copied()?;
             (!touched).then_some(l.key)
         };
-        let layer = |rect: &PxRect| Layer {
+        let layer = |(i, rect): (usize, &PxRect)| Layer {
             rect: *rect,
-            key: same(rect).unwrap_or_else(|| TileKey::layer(stamp())),
+            key: same((i, rect)).unwrap_or_else(|| TileKey::layer(stamp())),
             before: None,
             band: band.clone(),
         };
-        c.layers = Some(parts.iter().map(layer).collect());
+        c.layers = Some(parts.iter().enumerate().map(layer).collect());
     }
 
     /// Puts in the parts that move, in the order of painting, in place of all
@@ -348,7 +372,7 @@ impl Scene {
             *row
         });
         let rows = rows.collect();
-        let layers = c.layers.iter().flatten().next().is_some_and(|l| has(&l.band.list));
+        let layers = c.layers.iter().flatten().next().is_some_and(|l| has(&l.band.list)) || c.moving.iter().any(|l| has(&l.band.list));
         (rows, layers)
     }
 
@@ -553,6 +577,7 @@ mod tests {
             band: Arc::new(band(&[0.0])),
             area: Rect::new(0.0, 0.0, 10.0, 10.0),
             matrix: Affine::IDENTITY,
+            stick: None,
             opacity: 1.0,
             clip: None,
             fixed: false,
@@ -587,5 +612,24 @@ mod tests {
         assert_eq!(s.layer_jobs(|_| true).len(), 2);
         s.put_layers(&[], None);
         assert!(s.layers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_part_sticks_to_the_window() {
+        let axis = |start| StickAxis { at: 300.0, size: 50.0, start, end: None, hold: (300.0, 1000.0) };
+        let layer = MovingLayer {
+            id: 1,
+            band: Arc::new(band(&[0.0])),
+            area: Rect::new(300.0, 300.0, 50.0, 50.0),
+            matrix: Affine::scale(2.0, 2.0),
+            stick: Some([axis(None), axis(Some(10.0))]),
+            opacity: 1.0,
+            clip: None,
+            fixed: false,
+        };
+        let at = |y: f32| layer.clone().seen_from(Rect::new(0.0, y, 800.0, 600.0), 2.0).matrix;
+        for (y, by) in [(0.0, 0.0), (290.0, 0.0), (400.0, 110.0), (400.6, 110.5), (5000.0, 650.0)] {
+            assert_eq!(at(y), Affine::translate(0.0, by).concat(&Affine::scale(2.0, 2.0)), "at {y}");
+        }
     }
 }

@@ -13,7 +13,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -31,7 +31,7 @@ use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{raised, too_deep, Services, ShellHost};
+use crate::script_host::{raised, too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
 use crate::web_moves::css_value;
@@ -645,6 +645,11 @@ impl JsHost for LiveHost {
 
     fn waker(&mut self) -> Option<Waker> {
         self.shell.waker()
+    }
+
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        // While the page is brought up to date, nobody needs to know.
+        self.view.try_borrow().map(|v| user_state(v.states.get(node))).unwrap_or_default()
     }
 
     fn broadcast_group(&mut self) -> Option<BroadcastGroup> {

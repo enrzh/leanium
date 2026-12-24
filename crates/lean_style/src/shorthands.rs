@@ -968,7 +968,11 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::BorderLeft
         | S::ColumnRule
         | S::Outline => {
-            let (width, style, color) = line(i, cx)?;
+            let read = match s {
+                S::Outline => p::outline_style,
+                _ => p::border_style,
+            };
+            let (width, style, color) = line(i, cx, read)?;
             for id in ids {
                 out.push(line_value(*id, width, style, color));
             }
@@ -1177,13 +1181,18 @@ fn implied_line(start: &GridLine) -> GridLine {
     }
 }
 
-/// `<width> || <style> || <color>`, for borders and outlines.
-fn line(i: &mut Parser, cx: &Cx) -> Res<(f32, BorderStyle, Color)> {
+/// `<width> || <style> || <color>`, for borders and outlines, which have
+/// different styles.
+fn line(
+    i: &mut Parser,
+    cx: &Cx,
+    read: fn(&mut Parser, &Cx) -> Res<BorderStyle>,
+) -> Res<(f32, BorderStyle, Color)> {
     let (mut width, mut style, mut color) = (None, None, None);
     let mut any = false;
     while !i.is_exhausted() {
         if set(&mut width, i, |i| p::line_width(i, cx))
-            || set(&mut style, i, |i| p::outline_style(i, cx))
+            || set(&mut style, i, |i| read(i, cx))
             || set(&mut color, i, |i| p::color(i, cx))
         {
             any = true;
