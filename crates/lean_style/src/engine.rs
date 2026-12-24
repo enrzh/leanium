@@ -1602,19 +1602,11 @@ impl Styler {
                     true => n.to_ascii_lowercase().into(),
                     false => n.clone(),
                 };
-                let atom = doc.atom(&name);
-                let other = |a| doc.attr_namespace_uri(id, Namespace::None, a).is_some();
-                let value = atom.filter(|a| !other(*a)).and_then(|a| doc.attr(id, a));
-                let value = value.map(Rc::from);
+                let value = doc.attr_by_name(id, &name).map(Rc::from);
                 (name, value)
             })),
             Asks::Any => {
-                let own = doc.attrs(id).filter(|a| {
-                    a.namespace == Namespace::None
-                        && doc
-                            .attr_namespace_uri(id, Namespace::None, a.name)
-                            .is_none()
-                });
+                let own = doc.attrs(id).filter(|a| a.namespace == Namespace::None);
                 values.extend(own.map(|a| (doc.atom_str(a.name).into(), Some(a.value.into()))));
             }
         }

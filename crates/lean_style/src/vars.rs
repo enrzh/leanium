@@ -891,6 +891,9 @@ impl<'a> Resolver<'a, '_, '_> {
         // What does not fit is as `unset`.
         let value = text.and_then(|t| match attr::is_marked(&t) {
             true => {
+                if !attr::allows(attr::marked(&t)) {
+                    return None;
+                }
                 let new = self.compute(rule, attr::plain(&t))?;
                 Some(attr::seal(&attr::mark(&new)).into())
             }

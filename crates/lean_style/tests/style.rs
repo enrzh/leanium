@@ -4087,6 +4087,7 @@ fn attributes_do_not_get_into_urls() {
         ("image-set(var(--typed))", url, false),
         ("var(attr(data-a type(*)))", "--image", false),
         ("var(attr(data-a), url(x.png))", "--image", false),
+        ("var(--url)", "--image", false),
         ("var(--any)", "url(x.png)", false),
         ("attr(data-a type(*))", "url(x.png)", false),
         ("attr(data-a type(*))", "url(\"x.png\")", false),
@@ -4132,8 +4133,10 @@ fn attributes_do_not_get_into_urls() {
             "<!doctype html><style>
              @property --typed {{ syntax: '<string>'; inherits: true; initial-value: 'x' }}
              @property --n {{ syntax: '<number>'; inherits: true; initial-value: 0 }}
+             @property --url {{ syntax: '<url> | none'; inherits: false; initial-value: none }}
              div {{ --s: attr(data-a); --typed: attr(data-a); --any: attr(data-a type(*));
                    --n: attr(data-a number); --what: 3; --image: url(x.png) }}
+             #x {{ --url: var(attr(data-a type(*))) }}
              p {{ background-image: {value} }}</style>
              <div data-a='{a}'><p id=x data-a='{a}'>x"
         ));
