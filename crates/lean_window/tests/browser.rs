@@ -283,6 +283,44 @@ fn fixed_boxes_stay_while_scrolling() {
 }
 
 #[test]
+fn sticky_boxes_follow_while_the_page_is_busy() {
+    // One that moves in the window, one below something else, which cannot.
+    let body = "<div style='height:100px'></div><div style='height:2000px;width:100px;float:left'>\
+        <div style='position:sticky;top:10px;height:50px;background:#ff0000'></div></div>\
+        <div style='height:2000px;width:100px;float:left;margin-left:20px;position:relative'>\
+        <div style='position:sticky;top:10px;height:50px;background:#0000ff'></div>\
+        <div style='position:absolute;top:300px;height:50px;width:100px;background:#00ff00'></div></div>\
+        <button id=b onclick='let t=Date.now();while(Date.now()-t<1500);document.title=\"done\"'\
+        style='position:absolute;left:400px;top:0;width:100px;height:300px'>x</button>";
+    let site = Site::new("busy", &[("one.html", body)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    t.click(450.0, HEIGHT + 100.0);
+    // The page has the click by then.
+    std::thread::sleep(Duration::from_millis(300));
+    for y in [40, 95, 140, 180] {
+        t.b.scroll_to(y as f32, Instant::now());
+        t.frame();
+        let top = 100u32.saturating_sub(y).max(10) as f32;
+        for (at, red) in [(top - 2.0, false), (top + 1.0, true), (top + 48.0, true), (top + 52.0, false)] {
+            assert_eq!(t.color(50.0, at, 1.0) == 0xff0000, red, "{at} at {y}");
+        }
+        assert_ne!(t.b.title(), "done", "the page was busy all the time");
+    }
+    t.until("the page goes on", |b| b.title() == "done");
+    // The other one is right as well when the page has had its say, below what covers it.
+    for y in [180, 420, 380, 700] {
+        t.b.scroll_to(y as f32, Instant::now());
+        t.settle();
+        let green = 400.0 - y as f32;
+        for at in [12.0f32, 30.0, 58.0] {
+            let want = if at >= green && at < green + 50.0 { 0x00ff00 } else { 0x0000ff };
+            assert_eq!(t.color(170.0, at, 1.0), want, "{at} at {y}");
+        }
+    }
+}
+
+#[test]
 fn sticky_boxes_are_there_once_while_scrolling() {
     // A side box in a tall column, over several rows of tiles, and heads.
     let sections: String = (0..20)

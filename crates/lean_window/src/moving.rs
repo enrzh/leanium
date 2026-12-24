@@ -31,13 +31,19 @@ pub struct Sight {
 
 /// Bytes of the picture of a part that is as large as `area`.
 pub fn cost(area: Rect, scale: f32) -> usize {
-    let (w, h) = size(area, scale);
-    w as usize * h as usize * 4
+    let r = region(area, scale);
+    r.width as usize * r.height as usize * 4
 }
 
-fn size(area: Rect, scale: f32) -> (u32, u32) {
-    let one = |v: f32| (v * scale - 0.01).ceil().clamp(1.0, 32_768.0) as u32;
-    (one(area.width), one(area.height))
+/// The whole pixels around `area`, as those of its band.
+fn region(area: Rect, scale: f32) -> DeviceRect {
+    // Less than a hundredth of a pixel comes from rounding.
+    let one = |from: f32, to: f32| {
+        let start = (from * scale + 0.01).floor().clamp(-1e8, 1e8);
+        (start as i32, ((to * scale - 0.01).ceil() - start).clamp(1.0, 32_768.0) as u32)
+    };
+    let ((x, width), (y, height)) = (one(area.x, area.right()), one(area.y, area.bottom()));
+    DeviceRect { x, y, width, height }
 }
 
 /// The picture of a part.
@@ -128,9 +134,11 @@ impl Sight {
         let base = self.base(l.fixed);
         // What does not move is as sharp as the page around it: its corner is on
         // a whole pixel.
-        let at = base.apply(Point::new(l.area.x, l.area.y));
+        let r = region(l.area, scale);
+        let (x, y) = (r.x as f32 / scale, r.y as f32 / scale);
+        let at = base.apply(Point::new(x, y));
         let snap = Affine::translate(at.x.round() - at.x, at.y.round() - at.y);
-        let into = Affine::translate(l.area.x, l.area.y).concat(&Affine::scale(1.0 / scale, 1.0 / scale));
+        let into = Affine::translate(x, y).concat(&Affine::scale(1.0 / scale, 1.0 / scale));
         snap.concat(&base).concat(&l.matrix).concat(&into)
     }
 
@@ -177,13 +185,12 @@ impl Moving {
             if jobs.iter().any(|j| j.key == key) {
                 continue;
             }
-            let (width, height) = size(l.area, scale);
             let band = if scale == l.band.scale {
                 l.band.clone()
             } else {
                 Arc::new(Band { list: l.band.list.clone(), assets: l.band.assets.clone(), scale, page: l.band.page })
             };
-            jobs.push(Job { key, band, region: DeviceRect { x: 0, y: 0, width, height }, background: Color::TRANSPARENT, pack: false });
+            jobs.push(Job { key, band, region: region(l.area, scale), background: Color::TRANSPARENT, pack: false });
         }
     }
 
@@ -276,14 +283,14 @@ mod tests {
 
     fn band(color: Color) -> Arc<Band> {
         let mut list = DisplayList::new();
-        list.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), color);
+        list.fill_rect(Rect::new(5.0, 5.0, 10.0, 10.0), color);
         let assets = RasterAssets::new(&list, &FontContext::new(), &ImageStore::new(0));
         Arc::new(Band { list: Arc::new(list), assets, scale: 1.0, page: 0 })
     }
 
     fn layer(id: u64, matrix: Affine) -> MovingLayer {
         let area = Rect::new(5.0, 5.0, 10.0, 10.0);
-        MovingLayer { id, band: band(Color::BLACK), area, matrix, opacity: 1.0, clip: None, fixed: false }
+        MovingLayer { id, band: band(Color::BLACK), area, matrix, stick: None, opacity: 1.0, clip: None, fixed: false }
     }
 
     /// Red on the left, blue on the right.
