@@ -3,10 +3,55 @@
 use crate::canvas2d::{add_path, path_bounds, CanvasPath, CanvasVerb};
 use crate::geometry::{Affine, CornerRadii, IRect, Point, Rect};
 use crate::scan::{add_box, Outline, Rule, Scanner, SpanMask};
-use svgtypes::{SimplePathSegment, SimplifyingPathParser};
+use svgtypes::{PathParser, PathSegment, SimplePathSegment, SimplifyingPathParser};
 
 /// Points of one path.
 const MAX_POINTS: usize = 1 << 20;
+
+/// The largest radius of an arc in a path.
+const MAX_RADIUS: f64 = 1e12;
+
+/// Whether the arcs of a path become few curves. `svgtypes` makes more of them
+/// the larger an arc is, without an end, and takes them from the front of a
+/// list: one arc to 1e39 never finishes.
+pub(crate) fn has_small_arcs(data: &str) -> bool {
+    use PathSegment::*;
+    if !data.contains(['a', 'A']) {
+        return true;
+    }
+    let (mut at, mut start) = ([0.0f64; 2], [0.0; 2]);
+    // Up to an error, as it is drawn.
+    for segment in PathParser::from(data).map_while(Result::ok) {
+        let from = if segment.is_abs() { [0.0; 2] } else { at };
+        let to = |x: f64, y: f64| [from[0] + x, from[1] + y];
+        let next = match segment {
+            MoveTo { x, y, .. }
+            | LineTo { x, y, .. }
+            | CurveTo { x, y, .. }
+            | SmoothCurveTo { x, y, .. }
+            | Quadratic { x, y, .. }
+            | SmoothQuadratic { x, y, .. }
+            | EllipticalArc { x, y, .. } => to(x, y),
+            HorizontalLineTo { x, .. } => [from[0] + x, at[1]],
+            VerticalLineTo { y, .. } => [at[0], from[1] + y],
+            ClosePath { .. } => start,
+        };
+        if let EllipticalArc { rx, ry, .. } = segment {
+            let (long, short) = (rx.abs().max(ry.abs()), rx.abs().min(ry.abs()));
+            // One that does not reach the end grows until it does.
+            let grown = (next[0] - at[0]).hypot(next[1] - at[1]) / (2.0 * short);
+            // Without a radius it is a line. Not a number is too large as well.
+            if short > 0.0 && !(long * grown.max(1.0) <= MAX_RADIUS) {
+                return false;
+            }
+        }
+        if let MoveTo { .. } = segment {
+            start = next;
+        }
+        at = next;
+    }
+    true
+}
 
 /// What stays visible of an element: all that any of the parts covers.
 ///
@@ -58,9 +103,12 @@ impl Outline for CanvasPath {
 impl CanvasPath {
     /// Reads the data of an SVG path. An error ends the path there, as SVG
     /// wants it; the flag tells whether there was one. CSS `path()` is invalid
-    /// then.
+    /// then. With an arc of astronomical size there is no path.
     pub fn from_svg(data: &str) -> (Self, bool) {
         let mut out = Self::default();
+        if !has_small_arcs(data) {
+            return (out, true);
+        }
         for segment in SimplifyingPathParser::from(data) {
             let Ok(segment) = segment else {
                 return (out, true);
@@ -215,6 +263,40 @@ fn usable(part: &ClipPart, ts: &Affine) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_arcs_end_at_once() {
+        for data in [
+            "M0 0a1 1 0 0 1 1e39 0",
+            "M0 0a1e300 5 0 1 1 9 0",
+            "M1e200 0A1 1 0 0 1 0 0",
+            "M0 0a1e9 1 0 1 1 1e9 1e9",
+            "M5 5h1e30z m1 1 A1 1 0 0 1 1e13 0",
+        ] {
+            assert_eq!(CanvasPath::from_svg(data), (CanvasPath::default(), true));
+            assert!(ClipPath::svg_path(data, Point::default(), false).is_none());
+            for name in ["d", "s:d"] {
+                let ns = "http://www.w3.org/2000/svg";
+                let svg = format!("<svg xmlns='{ns}' xmlns:s='{ns}'><path {name}='{data}'/></svg>");
+                assert!(crate::ImageStore::default().add(svg.into_bytes()).is_err());
+            }
+        }
+        // The largest that there may be, and large numbers without arcs.
+        for data in [
+            "M0 0a1e12 1e12 0 1 1 1e9 1e9",
+            "M1e30 0zM0 0a1 .01 9 0 1 100 5",
+            "M0 0a0 5 0 0 1 1e39 0",
+            "M1e30 0h1zl0 1M3 3a1 1 0 0 1 9 9",
+        ] {
+            let (path, error) = CanvasPath::from_svg(data);
+            assert!(
+                !error && path.verbs.len() < 200,
+                "{data}: {}",
+                path.verbs.len()
+            );
+        }
+        assert!(!CanvasPath::from_svg("M0 0L1e39 5").1);
+    }
 
     #[test]
     fn path_data() {

@@ -4,6 +4,7 @@
 //! other files are never followed. Text needs the fonts that
 //! [`SvgFonts`] has found for it.
 
+use crate::clip_path::has_small_arcs;
 use crate::geometry::Color;
 use crate::images::Pixels;
 use crate::svg_depth::is_shallow;
@@ -165,10 +166,18 @@ pub(crate) fn parse(text: &str) -> Option<Document<'_>> {
     (doc.root_element().tag_name().name() == "svg").then_some(doc)
 }
 
+/// Whether `usvg` gets through a document, with its stack and in time.
+fn is_harmless(doc: &Document) -> bool {
+    // By their local names: `usvg` takes them with a prefix as well.
+    let all = doc.descendants().flat_map(|n| n.attributes());
+    let mut paths = all.filter(|a| a.name() == "d");
+    is_shallow(doc) && paths.all(|a| has_small_arcs(a.value()))
+}
+
 /// Reads the declared size. Gives `None` for documents that cannot be drawn.
 pub(crate) fn intrinsic_size(data: &[u8]) -> Option<IntrinsicSize> {
     let doc = parse(std::str::from_utf8(data).ok()?)?;
-    if !is_shallow(&doc) {
+    if !is_harmless(&doc) {
         return None;
     }
     let root = doc.root_element();
@@ -238,7 +247,7 @@ fn embedded_images() -> ImageHrefResolver<'static> {
         resolve_data: Box::new(move |mime, data, options, resolvers| {
             if let Ok(text) = std::str::from_utf8(&data) {
                 // A drawing, which may embed further ones.
-                if depth.load(Relaxed) >= MAX_EMBEDDED || !is_shallow(&parse(text)?) {
+                if depth.load(Relaxed) >= MAX_EMBEDDED || !is_harmless(&parse(text)?) {
                     return None;
                 }
                 depth.fetch_add(1, Relaxed);
