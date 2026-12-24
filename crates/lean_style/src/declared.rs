@@ -15,7 +15,6 @@ use crate::media;
 use crate::parse::{self, Cx, Env};
 use crate::serialize;
 use crate::shorthands::Property;
-use crate::values::Color;
 
 /// What [`check_declaration`] says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,7 +458,7 @@ impl Writer<'_> {
                     };
                     let own = || format!("{shown}({})", join(&inner));
                     match &*name {
-                        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
+                        name if crate::color::is_function(name) => {
                             self.color(start, end).unwrap_or_else(own)
                         }
                         "calc-size" => {
@@ -476,7 +475,7 @@ impl Writer<'_> {
                             let text = self.text.get(start..end).unwrap_or("");
                             let mut again = Parser::new(text);
                             let shown = match again.next().is_ok() {
-                                true => calc::text(name, &mut again),
+                                true => calc::text(name, &mut again, self.name == "opacity"),
                                 false => None,
                             };
                             shown.unwrap_or_else(own)
@@ -514,13 +513,7 @@ impl Writer<'_> {
     }
 
     fn color(&self, start: usize, end: usize) -> Option<String> {
-        let text = self.text.get(start..end)?;
-        let (env, style) = (Env::default(), Default::default());
-        let cx = Cx::probe(&env, &style);
-        match parse::color(&mut Parser::new(text), &cx).ok()? {
-            Color::Rgba(c) if !cx.dependent.get() => Some(serialize::color(c)),
-            _ => None,
-        }
+        crate::color::specified(self.text.get(start..end)?)
     }
 
     /// A zero gets a unit where it stands for a length or an angle.

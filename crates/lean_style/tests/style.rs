@@ -4698,3 +4698,53 @@ fn exact_colours_are_only_those_of_the_property() {
     assert_eq!(get("back", "color"), "rgb(0, 0, 0)");
     assert_eq!(get("back", "background-color"), "lab(50 0 0)");
 }
+
+#[test]
+fn colours_in_declarations_as_scripts_see_them() {
+    for (css, want) in [
+        ("lab(50% 0 0 / 1)", "lab(50 0 0)"),
+        ("lch(50 10 -40deg / 150%)", "lch(50 10 320)"),
+        ("lab(calc(50 * 3) 20% 0 / 1)", "lab(calc(150) 25 0)"),
+        ("color(XYZ 10% 0 0)", "color(xyz-d65 0.1 0 0)"),
+        (
+            "RGBA(from Red R calc(g * .5) 10% / alpha)",
+            "rgb(from red r calc(0.5 * g) 10% / alpha)",
+        ),
+        (
+            "hsl(from hsl(120 20% 50% / .5) 0deg s l)",
+            "hsl(from rgba(102, 153, 102, 0.5) 0deg s l)",
+        ),
+        ("color-mix(in oklab, 50% red, blue)", "color-mix(red, blue)"),
+        (
+            "color-mix(in hsl longer hue, red, 25% blue)",
+            "color-mix(in hsl longer hue, red 75%, blue 25%)",
+        ),
+        (
+            "color-mix(in lch shorter hue, red 20%, blue 20%)",
+            "color-mix(in lch, red 20%, blue 20%)",
+        ),
+        (
+            "color-mix(in srgb, red calc(50%), blue)",
+            "color-mix(in srgb, red calc(50%), blue)",
+        ),
+        (
+            "color-mix(in srgb, #f00, min(20%, 30%) currentColor)",
+            "color-mix(in srgb, rgb(255, 0, 0), currentcolor calc(20%))",
+        ),
+        (
+            "light-dark(#FFF, lab(50% 0 0))",
+            "light-dark(rgb(255, 255, 255), lab(50 0 0))",
+        ),
+        (
+            "alpha(from lab(50% 0 0) / 0.5)",
+            "alpha(from lab(50 0 0) / 0.5)",
+        ),
+    ] {
+        let got = lean_style::check_declaration("color", css);
+        assert_eq!(
+            got,
+            lean_style::DeclarationCheck::Valid(want.into()),
+            "{css}"
+        );
+    }
+}

@@ -7,7 +7,8 @@ use std::hash::{Hash, Hasher};
 use cssparser::color::{parse_hash_color, parse_named_color};
 use cssparser::{ParseError, Parser, Token};
 
-use crate::parse::{angle, err, finite, ident, number, try_ident, try_word, Cx, Res};
+use crate::calc;
+use crate::parse::{angle, err, finite, ident, number, try_ident, try_word, Cx, Env, Res};
 use crate::properties::{ComputedStyle, PropertyId, Value};
 use crate::serialize;
 use crate::values::{Color, Field, List, Rgba};
@@ -740,7 +741,7 @@ fn named_color(name: &str) -> Option<Color> {
     if let Ok((r, g, b)) = parse_named_color(name) {
         return Some(Color::Rgba(Rgba::rgb(r, g, b)));
     }
-    const SYSTEM: [(&str, u32); 18] = [
+    const SYSTEM: [(&str, u32); 20] = [
         ("-webkit-focus-ring-color", 0x005fcc),
         ("canvas", 0xffffff),
         ("canvastext", 0x000000),
@@ -756,6 +757,8 @@ fn named_color(name: &str) -> Option<Color> {
         ("highlighttext", 0x000000),
         ("selecteditem", 0x0066cc),
         ("selecteditemtext", 0xffffff),
+        ("accentcolor", 0x0066cc),
+        ("accentcolortext", 0xffffff),
         ("mark", 0xffff00),
         ("marktext", 0x000000),
         ("graytext", 0x808080),
@@ -1105,6 +1108,229 @@ fn fix_hue(a: f64, b: f64, way: &str) -> f64 {
         _ if up > 180.0 => up - 360.0,
         _ => up,
     }
+}
+
+// ----- the text of declarations -----
+
+/// Whether it is one of the functions here, in lower case.
+pub(crate) fn is_function(name: &str) -> bool {
+    let others = [
+        "color",
+        "color-mix",
+        "alpha",
+        "contrast-color",
+        "light-dark",
+    ];
+    others.contains(&name) || Space::of_function(name).is_some()
+}
+
+/// The text of a valid colour as CSSOM shows it in a declaration, or `None`
+/// if it is nothing but its parts.
+pub(crate) fn specified(text: &str) -> Option<String> {
+    let (env, style) = (Env::default(), Default::default());
+    specified_text(&mut Parser::new(text), &Cx::probe(&env, &style), 0).ok()
+}
+
+/// The text of a colour without anything that it depends on.
+fn fixed_text(input: &mut Parser, cx: &Cx, depth: u32) -> Res<String> {
+    let before = cx.dependent.replace(false);
+    let c = exact(input, cx, depth)?;
+    match c.filter(|_| !cx.dependent.replace(before)) {
+        Some(c) => Ok(c.text()),
+        None => err(),
+    }
+}
+
+fn specified_text(input: &mut Parser, cx: &Cx, depth: u32) -> Res<String> {
+    if depth > MAX_DEPTH {
+        return err();
+    }
+    let start = input.state();
+    let name = match input.next()?.clone() {
+        Token::Ident(name) => return Ok(name.to_ascii_lowercase()),
+        Token::Function(name) => name.to_ascii_lowercase(),
+        _ => {
+            input.reset(&start);
+            return fixed_text(input, cx, depth);
+        }
+    };
+    let depth = depth + 1;
+    let text = input.try_parse(|i| {
+        i.parse_nested_block(|i| -> Res<String> {
+            Ok(match &*name {
+                "light-dark" => {
+                    let light = specified_text(i, cx, depth)?;
+                    i.expect_comma()?;
+                    format!("light-dark({light}, {})", specified_text(i, cx, depth)?)
+                }
+                "contrast-color" => format!("{name}({})", specified_text(i, cx, depth)?),
+                "color-mix" => mix_text(i, cx, depth)?,
+                _ => channels_text(&name, i, cx, depth)?,
+            })
+        })
+    });
+    text.or_else(|_| {
+        input.reset(&start);
+        fixed_text(input, cx, depth)
+    })
+}
+
+/// A calculation, if there is one.
+fn math_text(i: &mut Parser) -> Option<String> {
+    i.try_parse(|i| match i.next()?.clone() {
+        Token::Function(name) => calc::text(&name, i, true).map_or_else(err, Ok),
+        _ => err(),
+    })
+    .ok()
+}
+
+/// Relative colours, and those of today with calculations. The others have
+/// the text of their value.
+fn channels_text(name: &str, i: &mut Parser, cx: &Cx, depth: u32) -> Res<String> {
+    let from = match try_word(i, "from") {
+        true => Some(specified_text(i, cx, depth)?),
+        false => None,
+    };
+    let kind = Space::of_function(name);
+    let mut out = match (name, kind) {
+        ("alpha" | "color", _) => name,
+        (_, Some(Space::Rgb)) => "rgb",
+        (_, Some(space)) => space.name(),
+        _ => return err(),
+    }
+    .to_owned();
+    out.push('(');
+    if let Some(from) = &from {
+        out.push_str("from ");
+        out.push_str(from);
+    }
+    if name == "color" {
+        if from.is_some() {
+            out.push(' ');
+        }
+        out.push_str(ident(i, Space::of_color)?.name());
+    }
+    let full = match kind {
+        Some(Space::Lab) => [100.0, 125.0, 125.0],
+        Some(Space::Lch) => [100.0, 150.0, 1.0],
+        Some(Space::Oklab | Space::Oklch) => [1.0, 0.4, 0.4],
+        _ => [1.0; 3],
+    };
+    let mut calculated = false;
+    for full in full.iter().take(if name == "alpha" { 0 } else { 3 }) {
+        if !out.ends_with('(') {
+            out.push(' ');
+        }
+        let part = part_text(i, *full, from.is_some())?;
+        calculated |= part.contains('(');
+        out.push_str(&part);
+    }
+    if !i.is_exhausted() {
+        i.expect_delim('/')?;
+        let part = part_text(i, 1.0, from.is_some())?;
+        calculated |= part.contains('(');
+        let part = match part.parse::<f64>() {
+            Ok(v) if from.is_none() => decimal(v.clamp(0.0, 1.0)),
+            _ => part,
+        };
+        if from.is_some() || part != "1" {
+            out.push_str(" / ");
+            out.push_str(&part);
+        }
+        i.expect_exhausted()?;
+    }
+    let is_old = kind.is_some_and(Space::is_rgb);
+    if from.is_none() && (is_old || !calculated) {
+        return err();
+    }
+    out.push(')');
+    Ok(out)
+}
+
+/// A channel. Of relative colours percentages and angles stay.
+fn part_text(i: &mut Parser, full: f64, relative: bool) -> Res<String> {
+    if let Some(text) = math_text(i) {
+        return Ok(text);
+    }
+    Ok(match i.next()? {
+        Token::Ident(name) => name.to_ascii_lowercase(),
+        Token::Number { value, .. } => decimal((*value).into()),
+        Token::Percentage { unit_value, .. } => match relative {
+            true => decimal(f64::from(*unit_value) * 100.0) + "%",
+            false => decimal(f64::from(*unit_value) * full),
+        },
+        Token::Dimension { value, unit, .. } => match relative {
+            true => decimal((*value).into()) + &unit.to_ascii_lowercase(),
+            false => {
+                let turn = crate::parse::degrees((*value).into(), unit);
+                decimal(
+                    turn.ok_or_else(|| ParseError::custom(()))?
+                        .rem_euclid(360.0),
+                )
+            }
+        },
+        _ => return err(),
+    })
+}
+
+fn mix_text(i: &mut Parser, cx: &Cx, depth: u32) -> Res<String> {
+    let mut out = String::from("color-mix(");
+    if try_word(i, "in") {
+        let space = ident(i, Space::of_mix)?;
+        let way = try_ident(i, |s| Some(s.to_ascii_lowercase()));
+        if way.is_some() {
+            i.expect_ident_matching("hue")?;
+        }
+        i.expect_comma()?;
+        let way = way.filter(|w| w != "shorter");
+        if space != Space::Oklab {
+            out = out + "in " + space.name();
+            if let Some(way) = way {
+                out = out + " " + &way + " hue";
+            }
+            out.push_str(", ");
+        }
+    }
+    let mut calculated = false;
+    let mut share = |i: &mut Parser| -> Option<(f64, String)> {
+        if let Ok(p) = i.try_parse(|i| i.expect_percentage()) {
+            let p = f64::from(p) * 100.0;
+            return Some((p, decimal(p) + "%"));
+        }
+        let text = i.try_parse(|i| math_text(i).ok_or(())).ok()?;
+        calculated = true;
+        Some((0.0, text))
+    };
+    let mut all = i.parse_comma_separated(|i| -> Res<(String, Option<(f64, String)>)> {
+        let before = share(i);
+        let c = specified_text(i, cx, depth)?;
+        Ok((c, before.or_else(|| share(i))))
+    })?;
+    if !calculated && all.iter().any(|c| c.1.is_some()) {
+        let given: f64 = all.iter().flat_map(|c| &c.1).map(|p| p.0).sum();
+        let open = all.iter().filter(|c| c.1.is_none()).count();
+        let rest = (100.0 - given).max(0.0) / open as f64;
+        for c in &mut all {
+            c.1.get_or_insert_with(|| (rest, decimal(rest) + "%"));
+        }
+        let of = |i: usize| all.get(i).and_then(|c| c.1.as_ref()).map_or(0.0, |p| p.0);
+        let even = (1..all.len()).all(|i| of(i) == of(0));
+        if even && of(0) * all.len() as f64 >= 100.0 {
+            all.iter_mut().for_each(|c| c.1 = None);
+        }
+    }
+    for (n, (color, share)) in all.iter().enumerate() {
+        if n > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(color);
+        if let Some((_, share)) = share {
+            out.push(' ');
+            out.push_str(share);
+        }
+    }
+    out.push(')');
+    Ok(out)
 }
 
 // ----- what a style keeps -----

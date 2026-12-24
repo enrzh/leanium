@@ -484,6 +484,14 @@ impl Calc {
         }
     }
 
+    /// What percentages with nothing else come to.
+    pub fn share(&self) -> Option<f64> {
+        match &self.val {
+            Val::Node(n) if self.kind == Kind::LENGTH && n.is_relative() => Some(n.of(1.0)),
+            _ => None,
+        }
+    }
+
     pub fn into_node(self) -> CalcNode {
         match self.val {
             Val::Plain(v) => linear(settle(v), 0.0),
@@ -765,25 +773,45 @@ enum Tree {
     Function(Func, Vec<Tree>),
     /// See [`Algebra::sibling`].
     Sibling(bool),
+    /// A channel of a colour.
+    Channel(&'static str),
 }
 
-/// `true` inside of a `calc-size()`.
-struct Texts(bool);
+struct Texts {
+    /// Inside of a `calc-size()`.
+    sized: bool,
+    /// Percentages are of 1, so that they can be compared.
+    shares: bool,
+}
+
+/// What relative colours call their channels.
+const CHANNELS: [&str; 13] = [
+    "r", "g", "b", "h", "s", "l", "w", "a", "c", "x", "y", "z", "alpha",
+];
 
 /// The basis of a `calc-size()`, which is a unit in a [`Tree`].
 const SIZE: &str = "size";
 
 /// The text of a calculation in a `calc-size()`.
 pub(crate) fn bare_text(input: &mut Parser) -> Option<String> {
-    let tree = sum(&Texts(true), input, 0).ok()?;
+    let tree = sum(
+        &Texts {
+            sized: true,
+            shares: false,
+        },
+        input,
+        0,
+    )
+    .ok()?;
     let mut out = String::new();
     tree.write(&mut out, true);
     Some(out)
 }
 
 /// The text of a calculation, given with its function.
-pub(crate) fn text(name: &str, input: &mut Parser) -> Option<String> {
-    let tree = function(&Texts(false), name, input, 0).ok()?;
+pub(crate) fn text(name: &str, input: &mut Parser, shares: bool) -> Option<String> {
+    let sized = false;
+    let tree = function(&Texts { sized, shares }, name, input, 0).ok()?;
     let mut out = String::new();
     match &tree {
         Tree::Function(..) | Tree::Sibling(_) => tree.write(&mut out, false),
@@ -808,9 +836,11 @@ impl Tree {
         }
     }
 
-    /// The value if it can be compared with others of the same unit.
-    fn known(&self) -> Option<(f64, &str)> {
+    /// The value if it can be compared with others of the same unit; whether
+    /// percentages can depends on what they are of.
+    fn known(&self, shares: bool) -> Option<(f64, &str)> {
         match self {
+            Tree::Leaf(v, unit) if shares && &**unit == "%" => Some((*v, "%")),
             Tree::Leaf(v, unit) if matches!(&**unit, "" | "px" | "deg" | "s" | "hz" | "dppx") => {
                 Some((*v, &**unit))
             }
@@ -935,6 +965,7 @@ impl Tree {
                 out.push_str("1 / ");
                 t.write(out, false);
             }
+            Tree::Channel(name) => out.push_str(name),
             Tree::Sibling(count) => {
                 out.push_str(SIBLINGS[usize::from(*count)]);
                 out.push_str("()");
@@ -979,10 +1010,14 @@ impl Algebra for Texts {
     }
 
     fn name(&self, name: &str) -> Res<Tree> {
-        match self.0 && name.eq_ignore_ascii_case(SIZE) {
-            true => Ok(Tree::Leaf(1.0, SIZE.into())),
-            false => err(),
+        if self.sized {
+            return match name.eq_ignore_ascii_case(SIZE) {
+                true => Ok(Tree::Leaf(1.0, SIZE.into())),
+                false => err(),
+            };
         }
+        let known = CHANNELS.iter().find(|c| name.eq_ignore_ascii_case(c));
+        known.map_or_else(err, |c| Ok(Tree::Channel(c)))
     }
 
     fn add(&self, a: Tree, b: Tree) -> Res<Tree> {
@@ -1077,10 +1112,10 @@ impl Algebra for Texts {
             // Those that can be compared become one.
             let mut out: Vec<Tree> = Vec::new();
             for t in args {
-                let same = t.known().and_then(|(v, unit)| {
+                let same = t.known(self.shares).and_then(|(v, unit)| {
                     let i = out
                         .iter()
-                        .position(|o| o.known().is_some_and(|k| k.1 == unit))?;
+                        .position(|o| o.known(self.shares).is_some_and(|k| k.1 == unit))?;
                     Some((i, v))
                 });
                 match same {
@@ -1097,11 +1132,11 @@ impl Algebra for Texts {
                 _ => Tree::Function(f, out),
             });
         }
-        let first = args[0].known().map(|k| k.1.to_owned());
+        let first = args[0].known(self.shares).map(|k| k.1.to_owned());
         let known: Option<Vec<f64>> = args
             .iter()
             .map(|a| {
-                a.known()
+                a.known(self.shares)
                     .filter(|k| Some(k.1) == first.as_deref())
                     .map(|k| k.0)
             })

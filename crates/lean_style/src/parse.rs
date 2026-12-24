@@ -525,10 +525,7 @@ fn fraction(input: &mut Parser, cx: &Cx) -> Res<f32> {
     }
     input
         .try_parse(|i| number(i, cx))
-        .or_else(|_| match length_percentage(input, cx)? {
-            LengthPercentage::Percent(v) => Ok(v),
-            _ => err(),
-        })
+        .or_else(|_| percentage(input, cx))
 }
 
 pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
@@ -537,12 +534,11 @@ pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
 
 /// A percentage as a fraction.
 pub(crate) fn percentage(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    match peek(input) {
-        Some(Token::Percentage { .. }) => Ok(finite(input.expect_percentage()?)),
-        Some(Token::Function(_)) => match length_percentage(input, cx)? {
-            LengthPercentage::Percent(v) => Ok(v),
-            LengthPercentage::Px(0.0) => Ok(0.0),
-            _ => err(),
+    match input.next()?.clone() {
+        Token::Percentage { unit_value, .. } => Ok(finite(unit_value)),
+        Token::Function(name) => match calc::eval(&name, input, cx)?.share() {
+            Some(v) => Ok(calc::settle(v)),
+            None => err(),
         },
         _ => err(),
     }
