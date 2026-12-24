@@ -259,8 +259,6 @@ longhands! {
         "image-rendering" image_rendering: ImageRendering = ImageRendering::Auto, ImageRendering, p::image_rendering;
         /// Colour of checked and filled form controls; `None` is `auto`.
         "accent-color" accent_color: Option<Color> = None, AccentColor, p::auto_color;
-        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
-        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Where underlines go.
         "text-underline-position" text_underline_position: UnderlinePosition = UnderlinePosition::Auto, TextUnderlinePosition, p::underline_position;
         /// Whether the element can be hit by the pointer.
@@ -621,6 +619,8 @@ longhands! {
     /// Text and fonts in detail, and other inherited properties that few
     /// pages set. See [`ComputedStyle::fine`].
     fine: FineStyle in text, inherited = true {
+        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
+        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Light, dark or both; form controls, scrollbars and `light-dark()` go by it.
         "color-scheme" color_scheme: ColorSchemes = ColorSchemes::NORMAL, ColorScheme, x::color_scheme;
         /// The bar where text is typed; `None` is `auto`, the text colour.

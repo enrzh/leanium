@@ -83,7 +83,7 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 208,
+        std::mem::size_of::<TextStyle>() <= 200,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
@@ -189,7 +189,7 @@ fn scrollbar_colors_and_underlines_inherit() {
         .descendants(doc.root())
         .find(|n| doc.tag_name(*n) == Some("p"));
     let s = map.get(p.unwrap()).unwrap();
-    let colors = s.text.scrollbar_color.as_deref();
+    let colors = s.fine().scrollbar_color.as_deref();
     assert_eq!(colors, Some(&[Color::Rgba(RED), Color::Current]));
     assert_eq!(s.text.text_underline_position, UnderlinePosition::UnderLeft);
     for (css, want) in [
@@ -204,7 +204,7 @@ fn scrollbar_colors_and_underlines_inherit() {
         let s = inline(&format!("text-underline-position: {css}"));
         assert_eq!(s.text.text_underline_position, want, "{css}");
     }
-    assert_eq!(inline("scrollbar-color: red").text.scrollbar_color, None);
+    assert_eq!(inline("scrollbar-color: red").fine().scrollbar_color, None);
 }
 
 // ----- user-agent defaults -----
