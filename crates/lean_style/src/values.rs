@@ -696,6 +696,20 @@ impl CalcNode {
         }
     }
 
+    /// The bytes of all of it.
+    fn bytes(&self) -> usize {
+        size_of::<CalcNode>()
+            + match self {
+                CalcNode::Linear { .. } => 0,
+                CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+                    v.iter().map(CalcNode::bytes).sum()
+                }
+                CalcNode::Scale(_, n) => n.bytes(),
+                CalcNode::Math(m) => m.parts().into_iter().map(CalcNode::bytes).sum(),
+                CalcNode::Within(_, l) => l.heap(),
+            }
+    }
+
     /// Whether there are percentages only, and no lengths.
     pub(crate) fn is_relative(&self) -> bool {
         match self {
@@ -876,7 +890,7 @@ impl Field for LengthPercentage {
     }
     fn heap(&self) -> usize {
         match self {
-            LengthPercentage::Calc(_) => 16 + size_of::<CalcNode>(),
+            LengthPercentage::Calc(n) => 16 + n.bytes(),
             _ => 0,
         }
     }
