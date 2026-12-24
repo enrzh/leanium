@@ -469,7 +469,6 @@ const AWAITED: &[&str] = &[
     "font-palette",
     "font-size-adjust",
     "hanging-punctuation",
-    "interpolate-size",
     "mask-border",
     "offset",
     "shape-image-threshold",

@@ -113,6 +113,7 @@ impl Way {
             op: Op::Mix(t),
             current: Rgba::BLACK,
             oklab: false,
+            keywords: false,
         };
         let mut out = Vec::new();
         for i in 0..a.len().max(b.len()) {

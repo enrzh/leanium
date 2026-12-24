@@ -462,6 +462,15 @@ impl Writer<'_> {
                         "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
                             self.color(start, end).unwrap_or_else(own)
                         }
+                        "calc-size" => {
+                            let text = self.text.get(start..end).unwrap_or("");
+                            let mut again = Parser::new(text);
+                            let shown = match again.next().is_ok() {
+                                true => calc_size(&mut again),
+                                false => None,
+                            };
+                            shown.unwrap_or_else(own)
+                        }
                         name if calc::is_math(name) => {
                             // From the function on: its token has been read.
                             let text = self.text.get(start..end).unwrap_or("");
@@ -700,4 +709,27 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
         return format!("{grow} {shrink} {basis}");
     }
     join(&parts)
+}
+
+/// The text of a `calc-size()` whose token was consumed. It is valid, so it is
+/// not too deep.
+fn calc_size(input: &mut Parser) -> Option<String> {
+    let inside = |i: &mut Parser| -> Result<String, cssparser::ParseError<()>> {
+        let bad = || cssparser::ParseError::custom(());
+        let own = |i: &mut Parser| {
+            i.expect_function_matching("calc-size")?;
+            calc_size(i).ok_or(cssparser::ParseError::<()>::custom(()))
+        };
+        let basis = if let Ok(s) = i.try_parse(own) {
+            s
+        } else if let Ok(word) = i.try_parse(|i| i.expect_ident_cloned()) {
+            word.to_ascii_lowercase()
+        } else {
+            calc::bare_text(i).ok_or_else(bad)?
+        };
+        i.expect_comma()?;
+        let value = calc::bare_text(i).ok_or_else(bad)?;
+        Ok(format!("calc-size({basis}, {value})"))
+    };
+    input.parse_nested_block(inside).ok()
 }

@@ -338,7 +338,12 @@ pub(crate) fn combine(
     if n != m || x.len() != y.len() {
         return None;
     }
-    let by = |oklab| Blend { op, current, oklab };
+    let by = |oklab| Blend {
+        op,
+        current,
+        oklab,
+        keywords: false,
+    };
     let plain = by(false);
     let one = |(a, b): (&Item, &Item)| {
         Some(match (a, b) {

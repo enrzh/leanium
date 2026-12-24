@@ -1362,3 +1362,91 @@ fn times_far_from_zero_are_exact() {
     let time = p.map.animation(&p.cx, id).unwrap().current_time;
     assert_eq!(time, Some(6.4));
 }
+
+#[test]
+fn sizes_of_the_content_change() {
+    // For a size of the content of 100px and percentages of 200px, or a text.
+    let at_a_quarter = |keywords: bool, a: &str, b: &str| {
+        let word = if keywords {
+            "allow-keywords"
+        } else {
+            "numeric-only"
+        };
+        let page = Page::new(&format!(
+            "<style>@keyframes k {{ from {{ width: {a} }} to {{ width: {b} }} }}
+             #x {{ interpolate-size: {word}; animation: k 100s -25s linear paused }}
+             </style><p id=x>x"
+        ));
+        let size = page.style("x").layout.width.clone();
+        match size.calc_size() {
+            Some(c) => format!("{}", (c.resolve(100.0, 200.0) * 1e3).round() / 1e3),
+            None => page.get("x", "width"),
+        }
+    };
+    for (keywords, a, b, want) in [
+        (
+            false,
+            "calc-size(auto, size)",
+            "calc-size(auto, size * 2)",
+            "125",
+        ),
+        (false, "auto", "calc-size(any, 0px)", "75"),
+        (false, "0px", "calc-size(auto, size)", "25"),
+        (
+            false,
+            "calc-size(20px, size)",
+            "calc-size(60px, size)",
+            "30",
+        ),
+        (false, "calc-size(50%, size)", "calc-size(60px, size)", "90"),
+        (
+            false,
+            "calc-size(calc-size(min-content, size + 20px), size)",
+            "min-content",
+            "115",
+        ),
+        (false, "auto", "calc-size(min-content, size)", "auto"),
+        (false, "auto", "0px", "auto"),
+        (true, "auto", "0px", "75"),
+        (true, "20%", "max-content", "55"),
+        (true, "auto", "min-content", "auto"),
+        (true, "10px", "50px", "20px"),
+        (true, "fit-content(10px)", "50px", "fit-content(10px)"),
+        (
+            false,
+            "calc-size(auto, size)",
+            "calc-size(50%, size)",
+            "100",
+        ),
+        (false, "calc-size(auto, size)", "50%", "100"),
+        (false, "calc-size(20%, size)", "calc-size(60%, size)", "60"),
+    ] {
+        assert_eq!(at_a_quarter(keywords, a, b), want, "{a} to {b}");
+    }
+    // A percentage of something that is not definite is `auto`.
+    let page = Page::new(
+        "<style>@keyframes k { from { height: calc-size(20px, size) } }
+         #x { height: calc-size(60%, size); animation: k 100s -25s linear paused }</style><p id=x>x",
+    );
+    let size = page.style("x").layout.height.clone();
+    let size = size.calc_size().unwrap();
+    assert_eq!(
+        (size.resolve(30.0, 200.0), size.resolve_open(30.0)),
+        (45.0, 30.0)
+    );
+    // Every step doubles it.
+    let mut deep = "auto".to_owned();
+    for _ in 0..30 {
+        deep = format!("calc-size({deep}, max(size, size + 1px))");
+    }
+    assert_eq!(at_a_quarter(false, &deep, "calc-size(auto, 0px)"), "130");
+    // It is the style after the change that allows it.
+    let mut page = Page::new(
+        "<style>#x { height: 10px; transition: height 100s linear }
+         #x[a] { height: auto; interpolate-size: allow-keywords }</style><p id=x>x",
+    );
+    page.set("x", "a", "");
+    page.tick(50_000.0);
+    let size = page.style("x").layout.height.clone();
+    assert_eq!(size.calc_size().unwrap().resolve(100.0, 0.0), 55.0);
+}

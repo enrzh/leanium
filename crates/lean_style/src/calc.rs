@@ -487,6 +487,15 @@ pub(crate) fn linear(px: f32, percent: f32) -> CalcNode {
 
 struct Values<'a, 'c>(&'a Cx<'c>);
 
+/// Reads a calculation without a function around it, in which `size` is the
+/// basis of a `calc-size()` if `sized`.
+pub(crate) fn bare(input: &mut Parser, cx: &Cx, sized: bool) -> Res<Calc> {
+    let before = cx.sized.replace(sized);
+    let out = sum(&Values(cx), input, 0);
+    cx.sized.set(before);
+    out
+}
+
 /// Calculates a function whose token was consumed.
 pub(crate) fn eval(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
     function(&Values(cx), name, input, 0)
@@ -537,6 +546,10 @@ impl Algebra for Values<'_, '_> {
     }
 
     fn name(&self, name: &str) -> Res<Calc> {
+        if self.0.sized.get() && name.eq_ignore_ascii_case(SIZE) {
+            let (kind, val) = (Kind::LENGTH, Val::Node(CalcNode::Basis));
+            return Ok(Calc { kind, val });
+        }
         match self.0.channel(name) {
             Some(v) => Ok(self.number(v.into())),
             None => err(),
@@ -727,11 +740,23 @@ enum Tree {
     Function(Func, Vec<Tree>),
 }
 
-struct Texts;
+/// `true` inside of a `calc-size()`.
+struct Texts(bool);
+
+/// The basis of a `calc-size()`, which is a unit in a [`Tree`].
+const SIZE: &str = "size";
+
+/// The text of a calculation in a `calc-size()`.
+pub(crate) fn bare_text(input: &mut Parser) -> Option<String> {
+    let tree = sum(&Texts(true), input, 0).ok()?;
+    let mut out = String::new();
+    tree.write(&mut out, true);
+    Some(out)
+}
 
 /// The text of a calculation, given with its function.
 pub(crate) fn text(name: &str, input: &mut Parser) -> Option<String> {
-    let tree = function(&Texts, name, input, 0).ok()?;
+    let tree = function(&Texts(false), name, input, 0).ok()?;
     let mut out = String::new();
     match &tree {
         Tree::Function(..) => tree.write(&mut out, false),
@@ -811,6 +836,17 @@ impl Tree {
     /// `bare` is for what is in parentheses already.
     fn write(&self, out: &mut String, bare: bool) {
         match self {
+            Tree::Leaf(v, unit) if &**unit == SIZE && *v == 1.0 => out.push_str(SIZE),
+            Tree::Leaf(v, unit) if &**unit == SIZE && !bare => {
+                out.push('(');
+                self.write(out, true);
+                out.push(')');
+            }
+            Tree::Leaf(v, unit) if &**unit == SIZE => {
+                number_tree(*v).write(out, true);
+                out.push_str(" * ");
+                out.push_str(SIZE);
+            }
             Tree::Leaf(v, unit) if v.is_finite() => out.push_str(&with_unit(*v as f32, unit)),
             Tree::Leaf(v, unit) => {
                 out.push_str(match () {
@@ -911,8 +947,11 @@ impl Algebra for Texts {
         Tree::Leaf(v * 100.0, "%".into())
     }
 
-    fn name(&self, _: &str) -> Res<Tree> {
-        err()
+    fn name(&self, name: &str) -> Res<Tree> {
+        match self.0 && name.eq_ignore_ascii_case(SIZE) {
+            true => Ok(Tree::Leaf(1.0, SIZE.into())),
+            false => err(),
+        }
     }
 
     fn add(&self, a: Tree, b: Tree) -> Res<Tree> {

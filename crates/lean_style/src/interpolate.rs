@@ -37,13 +37,16 @@ pub(crate) struct Blend {
     pub current: Rgba,
     /// Go through Oklab instead of sRGB.
     pub oklab: bool,
+    /// Sizes of the content change to lengths and back
+    /// (`interpolate-size: allow-keywords`).
+    pub keywords: bool,
 }
 
 /// Items of lists that have to be repeated up to a common length.
 const MAX_REPEATED: usize = 256;
 /// Terms of a calculation, which grow when values between others are the start
 /// of the next change.
-const MAX_TERMS: usize = 64;
+pub(crate) const MAX_TERMS: usize = 64;
 
 impl Blend {
     pub fn num(self, a: f32, b: f32) -> f32 {
@@ -170,10 +173,76 @@ impl Blend {
             let node = CalcNode::Within(f, inner);
             return Some(Size::Length(LengthPercentage::Calc(Rc::new(node))));
         }
+        let is_calc = a.calc_size().is_some() || b.calc_size().is_some();
         match (a, b) {
-            (Size::Length(a), Size::Length(b)) => self.length_up(a, b).map(Size::Length),
-            _ => None,
+            (Size::Length(a), Size::Length(b)) if !is_calc => {
+                self.length_up(a, b).map(Size::Length)
+            }
+            _ => self.calc_sizes(basis_of(a)?, basis_of(b)?),
         }
+    }
+
+    /// Between two sizes of which one is not a plain length.
+    fn calc_sizes(self, a: SizeBasis, b: SizeBasis) -> Option<Size> {
+        let calc = |s: &SizeBasis| matches!(s, SizeBasis::Size(s) if s.calc_size().is_some());
+        let is_length = |s: &SizeBasis| matches!(s, SizeBasis::Size(Size::Length(_)));
+        // Percentages may stand for `auto`, so a keyword does not go with them.
+        let is_part = |s: &SizeBasis| match s {
+            SizeBasis::Size(s) => s.calc_size().is_some_and(CalcSize::is_part),
+            _ => false,
+        };
+        let parts = is_part(&a) || is_part(&b);
+        // Two keywords have nothing in between.
+        if !(calc(&a) || calc(&b)) && !(self.keywords && is_length(&a) != is_length(&b)) {
+            return None;
+        }
+        // The percentage stays the basis, since `auto` may take its place.
+        let plain = |s: &SizeBasis| match s {
+            SizeBasis::Size(s) => match s.calc_size()?.parts() {
+                (SizeBasis::Size(Size::Length(l)), CalcNode::Basis) => Some(l.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (true, Some(a), Some(b)) = (parts, plain(&a), plain(&b)) {
+            if a.sized().is_none() && b.sized().is_none() {
+                let basis = SizeBasis::Size(Size::Length(self.length(&a, &b)?));
+                let node = CalcNode::Sized(Box::new(CalcSize::new(basis, CalcNode::Basis)));
+                return Some(Size::Length(LengthPercentage::Calc(Rc::new(node))));
+            }
+        }
+        let flat = |s| CalcSize::new(s, CalcNode::Basis).flat();
+        let (a, b) = (flat(a)?, flat(b)?);
+        let ((of, a), (other, b)) = (a.parts(), b.parts());
+        let basis = match (of, other) {
+            (SizeBasis::Any, SizeBasis::Any) => of,
+            (SizeBasis::Any, _) if !parts => other,
+            (_, SizeBasis::Any) if !parts => of,
+            _ if of == other => of,
+            _ => return None,
+        };
+        let lp = |n: &CalcNode| LengthPercentage::Calc(Rc::new(n.clone()));
+        let value = self.length(&lp(a), &lp(b))?.node();
+        let node = CalcNode::Sized(Box::new(CalcSize::new(basis.clone(), value)));
+        Some(Size::Length(LengthPercentage::Calc(Rc::new(node))))
+    }
+
+    /// The same for `flex-basis`.
+    fn flex_basis(self, a: &FlexBasis, b: &FlexBasis) -> Option<FlexBasis> {
+        let basis = |b: &FlexBasis| match b {
+            FlexBasis::Auto => Some(SizeBasis::Size(Size::Auto)),
+            FlexBasis::Content => Some(SizeBasis::Content),
+            FlexBasis::Length(l) => Some(SizeBasis::Size(Size::Length(l.clone()))),
+            FlexBasis::Size(s) => basis_of(s),
+        };
+        let size = match (a, b) {
+            (FlexBasis::Length(a), FlexBasis::Length(b)) => {
+                return self.length_up(a, b).map(FlexBasis::Length)
+            }
+            (FlexBasis::Size(a), FlexBasis::Size(b)) => self.size(a, b)?,
+            _ => self.calc_sizes(basis(a)?, basis(b)?)?,
+        };
+        Some(FlexBasis::Size(Rc::new(size)))
     }
 
     pub fn rgba(self, a: Rgba, b: Rgba) -> Rgba {
@@ -872,14 +941,7 @@ impl Blend {
                 let all = a.iter().zip(b.iter()).map(|(a, b)| self.track(a, b));
                 all.collect::<Option<Vec<_>>>().map(Into::into)
             } => GridAutoColumns | GridAutoRows;
-            |a: &crate::values::FlexBasis, b: &crate::values::FlexBasis| {
-                use crate::values::FlexBasis as F;
-                match (a, b) {
-                    (F::Length(a), F::Length(b)) => self.length_up(a, b).map(F::Length),
-                    (F::Size(a), F::Size(b)) => self.size(a, b).map(|s| F::Size(Rc::new(s))),
-                    _ => None,
-                }
-            } => FlexBasis;
+            |a: &FlexBasis, b: &FlexBasis| self.flex_basis(a, b) => FlexBasis;
             |a: &crate::values::FitTolerance, b: &crate::values::FitTolerance| {
                 use crate::values::FitTolerance as F;
                 match (a, b) {
@@ -1017,7 +1079,8 @@ pub(crate) fn is_fixed(id: P) -> bool {
         | P::TransitionDuration
         | P::TransitionTimingFunction
         | P::TransitionDelay
-        | P::TransitionBehavior => true,
+        | P::TransitionBehavior
+        | P::InterpolateSize => true,
         id => id.name().starts_with("-lean-"),
     }
 }
@@ -1035,18 +1098,28 @@ fn all<T, const N: usize>(v: [Option<T>; N]) -> Option<[T; N]> {
     v.try_into().ok()
 }
 
-fn terms(l: &LengthPercentage) -> usize {
-    fn count(n: &CalcNode) -> usize {
-        match n {
-            CalcNode::Linear { .. } => 1,
-            CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
-                1 + v.iter().map(count).sum::<usize>()
-            }
-            CalcNode::Scale(_, n) => 1 + count(n),
-            CalcNode::Within(_, l) => 1 + terms(l),
-            CalcNode::Math(m) => 1 + m.parts().into_iter().map(count).sum::<usize>(),
+/// A size as the basis of a `calc-size()`, if it can be one.
+fn basis_of(s: &Size) -> Option<SizeBasis> {
+    let fits = *s != Size::None && s.within().is_none();
+    fits.then(|| SizeBasis::Size(s.clone()))
+}
+
+pub(crate) fn count(n: &CalcNode) -> usize {
+    match n {
+        CalcNode::Linear { .. } => 1,
+        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+            1 + v.iter().map(count).sum::<usize>()
         }
+        CalcNode::Scale(_, n) => 1 + count(n),
+        CalcNode::Within(_, l) => 1 + terms(l),
+        CalcNode::Basis => 1,
+        // Only those within another size, which are not put together.
+        CalcNode::Sized(_) => MAX_TERMS,
+        CalcNode::Math(m) => 1 + m.parts().into_iter().map(count).sum::<usize>(),
     }
+}
+
+fn terms(l: &LengthPercentage) -> usize {
     match l {
         LengthPercentage::Calc(n) => count(n),
         _ => 1,
@@ -1404,6 +1477,7 @@ mod tests {
             op,
             current: Rgba::BLACK,
             oklab: false,
+            keywords: false,
         }
     }
 

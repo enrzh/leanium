@@ -61,6 +61,8 @@ pub(crate) struct Cx<'a> {
     pub size_relative: Cell<bool>,
     /// A length refers to `line`.
     pub uses_line: Cell<bool>,
+    /// In the calculation of a `calc-size()`, where `size` is a length.
+    pub sized: Cell<bool>,
     /// A length refers to the font size of the root.
     pub uses_rem: Cell<bool>,
     /// What the names in a relative colour stand for.
@@ -138,6 +140,7 @@ impl<'a> Cx<'a> {
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
             uses_line: Cell::new(false),
+            sized: Cell::new(false),
             uses_rem: Cell::new(false),
             channels: Cell::new(None),
             modern: Cell::new(false),
@@ -591,8 +594,58 @@ fn intrinsic(s: &str) -> Option<Size> {
     })
 }
 
-/// A length, or `fit-content()` or `stretch()` with one.
-fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
+/// Which keyword a size may have besides those that all have.
+#[derive(Clone, Copy, PartialEq)]
+enum SizeKind {
+    Plain,
+    Max,
+    Flex,
+}
+
+/// The inside of a `calc-size()` whose token was consumed.
+fn calc_size(input: &mut Parser, cx: &Cx, kind: SizeKind, depth: usize) -> Res<Size> {
+    /// How many can be inside of each other.
+    const MAX_NESTED: usize = 32;
+    if depth > MAX_NESTED {
+        return err();
+    }
+    input.parse_nested_block(|i| {
+        let word = |s: &str| match () {
+            _ if s.eq_ignore_ascii_case("any") => Some(SizeBasis::Any),
+            _ if s.eq_ignore_ascii_case("content") && kind == SizeKind::Flex => {
+                Some(SizeBasis::Content)
+            }
+            _ if s.eq_ignore_ascii_case("auto") && kind != SizeKind::Max => {
+                Some(SizeBasis::Size(Size::Auto))
+            }
+            _ => intrinsic(s).map(SizeBasis::Size),
+        };
+        let length = |i: &mut Parser, sized: bool| -> Res<CalcNode> {
+            let c = calc::bare(i, cx, sized)?;
+            match c.kind == Kind::LENGTH {
+                true => Ok(c.into_node()),
+                false => err(),
+            }
+        };
+        let basis = if let Some(b) = try_ident(i, word) {
+            b
+        } else if i
+            .try_parse(|i| i.expect_function_matching("calc-size"))
+            .is_ok()
+        {
+            SizeBasis::Size(calc_size(i, cx, kind, depth + 1)?)
+        } else {
+            SizeBasis::Size(Size::Length(to_lp(length(i, false)?)))
+        };
+        i.expect_comma()?;
+        let value = length(i, basis != SizeBasis::Any)?;
+        let node = CalcNode::Sized(Box::new(CalcSize::new(basis, value)));
+        Ok(Size::Length(LengthPercentage::Calc(Rc::new(node))))
+    })
+}
+
+/// A length, or `fit-content()`, `stretch()` or `calc-size()`.
+fn length_size(input: &mut Parser, cx: &Cx, kind: SizeKind) -> Res<Size> {
     let function = |i: &mut Parser| -> Res<Within> {
         let name = i.expect_function()?;
         match () {
@@ -601,6 +654,12 @@ fn length_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
             _ => err(),
         }
     };
+    if input
+        .try_parse(|i| i.expect_function_matching("calc-size"))
+        .is_ok()
+    {
+        return calc_size(input, cx, kind, 0);
+    }
     if let Ok(f) = input.try_parse(function) {
         let l = input.parse_nested_block(|i| positive(i, cx))?;
         return Ok(Size::Length(LengthPercentage::Calc(Rc::new(
@@ -620,7 +679,7 @@ pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx)
+    length_size(input, cx, SizeKind::Plain)
 }
 
 pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
@@ -633,7 +692,7 @@ pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx)
+    length_size(input, cx, SizeKind::Max)
 }
 
 pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
@@ -644,8 +703,8 @@ pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
     }) {
         return Ok(b);
     }
-    Ok(match length_size(input, cx)? {
-        s if s.within().is_some() => FlexBasis::Size(Rc::new(s)),
+    Ok(match length_size(input, cx, SizeKind::Flex)? {
+        s if s.within().is_some() || s.calc_size().is_some() => FlexBasis::Size(Rc::new(s)),
         Size::Length(l) => FlexBasis::Length(l),
         s => FlexBasis::Size(Rc::new(s)),
     })

@@ -540,6 +540,8 @@ struct Mixer<'a> {
     current: Rgba,
     registry: Option<&'a Registry>,
     em: f32,
+    /// See [`Blend::keywords`].
+    keywords: bool,
 }
 
 impl Mixer<'_> {
@@ -550,6 +552,7 @@ impl Mixer<'_> {
                     op,
                     current: self.current,
                     oklab,
+                    keywords: self.keywords,
                 };
                 by.value(a, b).map(Val::Long)
             }
@@ -608,6 +611,23 @@ impl Prop {
             }
         }
     }
+}
+
+fn is_size(id: P) -> bool {
+    matches!(
+        id,
+        P::Width
+            | P::Height
+            | P::MinWidth
+            | P::MinHeight
+            | P::MaxWidth
+            | P::MaxHeight
+            | P::FlexBasis
+    )
+}
+
+fn allows_keywords(style: &ComputedStyle) -> bool {
+    style.fine().interpolate_size == InterpolateSize::AllowKeywords
 }
 
 /// Whether a value counts as a keyword although it is a number.
@@ -759,6 +779,8 @@ impl Track {
             Prop::Long(id) => is_padded(id),
             Prop::Custom(_) => true,
         };
+        // One that is a keyword becomes a `calc-size()` there, too.
+        let whole = padded || by.keywords && matches!(self.prop, Prop::Long(id) if is_size(id));
         if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
             let own = on_top(x);
             // Sums may be out of range.
@@ -773,8 +795,8 @@ impl Track {
             false => 1.0,
         };
         match t {
-            0.0 if !padded => on_top(x),
-            1.0 if !padded => on_top(y),
+            0.0 if !whole => on_top(x),
+            1.0 if !whole => on_top(y),
             t => by.mix((&on_top(x), x), (&on_top(y), y), t, &self.prop),
         }
     }
@@ -1811,6 +1833,7 @@ impl Styler {
             current: style.text.color,
             registry: Some(&self.registry),
             em: style.text.font_size,
+            keywords: allows_keywords(style),
         }
     }
 
@@ -2465,6 +2488,7 @@ impl StyleMap {
                 current: style.text.color,
                 registry: None,
                 em: 0.0,
+                keywords: allows_keywords(&base),
             };
             let mut differs = false;
             for s in &t.stacks {
@@ -3229,6 +3253,7 @@ impl StyleMap {
             current: style.text.color,
             registry,
             em: style.text.font_size,
+            keywords: allows_keywords(base),
         };
         let last = t.animations.iter().position(|i| *i == id.index);
         let mut out: Vec<(Rc<str>, String)> = Vec::new();

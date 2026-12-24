@@ -49,6 +49,19 @@ fn calc(node: &CalcNode) -> String {
             format!("{}% {sign} {}px", number(percent * 100.0), number(px.abs()))
         }
         CalcNode::Sum(v) => all(v, " + ", |n| format!("({})", calc(n))),
+        CalcNode::Basis => "size".into(),
+        CalcNode::Sized(c) => {
+            use crate::values::{Size, SizeBasis};
+            let (basis, value) = c.parts();
+            let basis = match basis {
+                SizeBasis::Any => "any".into(),
+                SizeBasis::Content => "content".into(),
+                SizeBasis::Size(Size::Length(l)) => length(l),
+                SizeBasis::Size(s) => size(s),
+            };
+            format!("calc-size({basis}, {})", calc(value))
+        }
+        CalcNode::Scale(f, n) if **n == CalcNode::Basis => format!("{} * size", number(*f)),
         CalcNode::Scale(f, n) => format!("{} * ({})", number(*f), calc(n)),
         CalcNode::Min(v) => format!("min({})", all(v, ", ", calc)),
         CalcNode::Max(v) => format!("max({})", all(v, ", ", calc)),
@@ -63,7 +76,10 @@ pub(crate) fn length(l: &LengthPercentage) -> String {
         LengthPercentage::Px(v) => format!("{}px", number(*v)),
         LengthPercentage::Percent(f) => format!("{}%", number(f * 100.0)),
         LengthPercentage::Calc(n) => match &**n {
-            n @ (CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Within(..)) => calc(n),
+            n @ (CalcNode::Min(_)
+            | CalcNode::Max(_)
+            | CalcNode::Within(..)
+            | CalcNode::Sized(_)) => calc(n),
             n @ CalcNode::Math(m) if m.is_function() => calc(n),
             // A percentage of nothing is only kept between two values.
             CalcNode::Linear { px, percent: 0.0 } => {
@@ -72,6 +88,18 @@ pub(crate) fn length(l: &LengthPercentage) -> String {
             }
             n => format!("calc({})", calc(n)),
         },
+    }
+}
+
+fn size(s: &Size) -> String {
+    match s {
+        Size::Auto => "auto".into(),
+        Size::None => "none".into(),
+        Size::MinContent => "min-content".into(),
+        Size::MaxContent => "max-content".into(),
+        Size::Length(l) => length(l),
+        Size::FitContent => "fit-content".into(),
+        Size::Stretch => "stretch".into(),
     }
 }
 
@@ -709,15 +737,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | TextIndent(v) => length(&v);
         RowGap(v) => if style.rare.row_gap_normal { "normal".into() } else { length(&v) };
         ColumnGap(v) => if style.rare.column_gap_normal { "normal".into() } else { length(&v) };
-        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight(v) => match v {
-            Size::Auto => "auto".into(),
-            Size::None => "none".into(),
-            Size::MinContent => "min-content".into(),
-            Size::MaxContent => "max-content".into(),
-            Size::Length(l) => length(&l),
-            Size::FitContent => "fit-content".into(),
-            Size::Stretch => "stretch".into(),
-        };
+        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight(v) => size(&v);
         FlexBasis(v) => match v {
             crate::values::FlexBasis::Auto => "auto".into(),
             crate::values::FlexBasis::Content => "content".into(),

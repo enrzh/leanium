@@ -557,6 +557,39 @@ fn is_3d(property: &str, v: &str) -> bool {
 }
 
 impl Runner {
+    /// The width or height that layout finds in the pages about sizes, which
+    /// have a parent with a size and an element in the target; everything else
+    /// as it is.
+    fn laid_out(&self, st: &ComputedStyle, p: &str) -> String {
+        let l = &st.layout;
+        let (size, side) = match p {
+            "width" | "inline-size" => (&l.width, "width:"),
+            "height" | "block-size" => (&l.height, "height:"),
+            _ => return show(st, p),
+        };
+        let css = self.css.replace("html.no-parent-height .parent", "");
+        let px = |rule: &str| -> Option<f32> {
+            let block = css.split_once(&format!("{rule} {{"))?.1.split_once('}')?.0;
+            let mut all = block.split(';').map(str::trim);
+            let value = all.find_map(|d| d.strip_prefix(side))?;
+            value.trim().strip_suffix("px")?.parse().ok()
+        };
+        let around = px(".parent");
+        let content = px(".target::before").unwrap_or(0.0);
+        let known = |s: &Size| match s {
+            Size::Stretch => around.unwrap_or(content),
+            Size::Auto if side == "width:" => around.unwrap_or(content),
+            Size::Length(l) => l.resolve(around.unwrap_or(0.0)).max(0.0),
+            _ => content,
+        };
+        let out = match size.calc_size().map(|c| (c, c.basis())) {
+            Some((c, SizeBasis::Size(s))) => c.resolve(known(s), around.unwrap_or(0.0)),
+            Some((c, _)) => c.resolve(0.0, around.unwrap_or(0.0)),
+            None => known(size),
+        };
+        format!("{out:.3}")
+    }
+
     fn run(&mut self, call: &Call) {
         let (kind, options, expectations, _) = call;
         let property = options.get("property").map(Js::text).unwrap_or_default();
@@ -666,8 +699,7 @@ impl Runner {
                 || crate::parse::is_css_wide(v) && Property::look_up(p).is_some()
                 || takes(p, v)
         };
-        let sizes = self.css.contains("interpolate-size") || self.name.contains("interpolate-size");
-        if sizes || !used.iter().all(fits) {
+        if !used.iter().all(fits) {
             self.score.unknown += n;
             if let Some((p, v)) = used.iter().find(|u| !fits(u)) {
                 let new = Property::look_up(p).is_none();
@@ -817,7 +849,10 @@ impl Runner {
             let own = map.get(targets[i * 2]).unwrap();
             let want = map.get(targets[i * 2 + 1]).unwrap();
             for (p, v) in all_values(expect) {
-                let (a, b) = (show(own, &p), show(want, &p));
+                let (a, b) = match self.name.contains("calc-size/") {
+                    true => (self.laid_out(own, &p), self.laid_out(want, &p)),
+                    false => (show(own, &p), show(want, &p)),
+                };
                 if same(&a, &b) {
                     self.score.right += 1;
                     continue;

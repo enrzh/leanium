@@ -4325,3 +4325,117 @@ fn keywords_that_are_left_after_replacing() {
     );
     assert!(get("--d").is_some());
 }
+
+#[test]
+fn sizes_made_of_others() {
+    for (property, value, want) in [
+        ("width", "calc-size(auto, size)", "calc-size(auto, size)"),
+        (
+            "max-width",
+            "calc-size(max-content, size / 2)",
+            "calc-size(max-content, 0.5 * size)",
+        ),
+        (
+            "max-height",
+            "calc-size(fit-content, 30px + size / 2)",
+            "calc-size(fit-content, 30px + (0.5 * size))",
+        ),
+        (
+            "width",
+            "calc-size(any, 50px + 30%)",
+            "calc-size(any, 30% + 50px)",
+        ),
+        (
+            "width",
+            "calc-size(10px, sign(size) * size)",
+            "calc-size(10px, sign(size) * size)",
+        ),
+        (
+            "width",
+            "calc-size(calc-size(2in, 30px), 25em)",
+            "calc-size(calc-size(192px, 30px), 25em)",
+        ),
+        (
+            "flex-basis",
+            "calc-size(content, size)",
+            "calc-size(content, size)",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Valid(want.into()),
+            "{property}: {value}"
+        );
+    }
+    let deep = format!("{}any{}", "calc-size(".repeat(3000), ", 1px)".repeat(3000));
+    for (property, value) in [
+        ("max-height", "calc-size(auto, size)"),
+        ("width", "calc-size(none, size)"),
+        ("width", "calc-size(content, size)"),
+        ("width", "calc-size(any, size)"),
+        ("width", "calc-size(any, fit-content)"),
+        ("width", "size"),
+        ("width", "calc(50px * sign(size))"),
+        ("width", "calc-size(any, calc-size(any, 10px))"),
+        ("width", "calc(calc-size(auto, size))"),
+        ("width", "min(calc-size(auto, 0px), 1px)"),
+        ("width", "calc-size(30px)"),
+        ("width", "calc-size(0, 0px)"),
+        ("width", "calc-size(0px, 0)"),
+        ("width", "calc-size(auto, size * size)"),
+        ("margin-left", "calc-size(any, 1px)"),
+        ("width", &deep),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Invalid,
+            "{property}: {}",
+            &value[..value.len().min(60)]
+        );
+    }
+    // For a size of 100px and percentages of 200px.
+    let size = |v: &str| {
+        let s = inline(&format!("font-size: 20px; width: {v}"))
+            .layout
+            .width
+            .clone();
+        let c = s.calc_size().unwrap().clone();
+        (c.basis().clone(), c.resolve(100.0, 200.0))
+    };
+    let auto = SizeBasis::Size(Size::Auto);
+    assert_eq!(
+        size("calc-size(auto, size * 2 + 10%)"),
+        (auto.clone(), 220.0)
+    );
+    assert_eq!(size("calc-size(auto, 10px - size)"), (auto.clone(), 0.0));
+    assert_eq!(
+        size("calc-size(auto, min(size, 2em))"),
+        (auto.clone(), 40.0)
+    );
+    assert_eq!(
+        size("calc-size(auto, round(up, size, 70px))"),
+        (auto.clone(), 140.0)
+    );
+    assert_eq!(
+        size("calc-size(calc-size(auto, size + 1px), size * 2)"),
+        (auto, 202.0)
+    );
+    assert_eq!(size("calc-size(any, 1em + 5px)"), (SizeBasis::Any, 25.0));
+    assert_eq!(size("calc-size(50%, size / 4)").1, 25.0);
+    let s = inline("height: calc-size(calc-size(50%, size + 5px), size * 2 + 10%)");
+    let c = s.layout.height.calc_size().unwrap().clone();
+    assert_eq!(
+        (c.resolve(30.0, 100.0), c.resolve_open(30.0)),
+        (120.0, 70.0)
+    );
+    // Zoomed, it is as much larger as the size that goes into it.
+    let page = sheet("#x { zoom: 2; width: calc-size(auto, round(up, size, 70px) + 1px) }");
+    let map = page.map.zoomed(&page.doc).unwrap();
+    let x = page.doc.descendants(page.doc.root());
+    let x = { x }.find(|n| page.doc.attr_by_name(*n, "id") == Some("x"));
+    let width = map.get(x.unwrap()).unwrap().layout.width.clone();
+    let s = width.calc_size().unwrap().resolve(200.0, 0.0);
+    assert_eq!(s, 282.0);
+}
