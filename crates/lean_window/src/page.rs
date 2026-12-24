@@ -525,8 +525,7 @@ impl Laid {
         let (w, h) = self.scene.geometry().content;
         let scale = self.scene.geometry().scale;
         let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
-        for b in &self.sticky {
-            let r = swept(b);
+        for r in self.sticky.iter().map(swept).chain(self.apart.iter().map(|a| a.reach).filter(|r| r.height > 0.0)) {
             (top, bottom) = (top.min(r.y), bottom.max(r.bottom()));
         }
         let (top, bottom) = (top.max(0.0), bottom.min(h as f32 / scale));
@@ -540,13 +539,15 @@ impl Laid {
         let stuck: Vec<Rect> = self.stuck(&self.sticky).filter(|b| b.axes.is_none_or(|a| a.iter().any(|a| a.range() != (0.0, 0.0)))).map(swept).collect();
         let place = |l: &MovingLayer| self.sticky.iter().find(|b| b.part.is_some_and(|(n, p)| MovingLayer::id_of(n, p) == l.id)).map(swept);
         let free = |l: &&MovingLayer| place(l).is_none_or(|r| !stuck.iter().any(|s| s.y < r.bottom() && r.y < s.bottom() && s.x < r.right() && r.x < s.right()));
+        let mut can: Vec<&MovingLayer> = layers.iter().filter(free).collect();
+        can.sort_by_key(|l| l.stick.is_none());
         let mut room = PICTURES;
-        let mut fits = |l: &&MovingLayer| {
-            let cost = moving::cost(l.area, self.viewport.device_pixel_ratio);
-            room = room.saturating_sub(cost);
-            room > 0
-        };
-        layers.iter().filter(free).filter(|l| fits(l)).map(|l| l.id).collect()
+        can.retain(|l| {
+            let left = room.checked_sub(moving::cost(l.area, self.viewport.device_pixel_ratio));
+            room = left.unwrap_or(room);
+            left.is_some()
+        });
+        can.iter().map(|l| l.id).collect()
     }
 }
 
@@ -1169,10 +1170,8 @@ impl Worker<'_, '_> {
     /// Finds out which parts of the page can move on top of it, and records
     /// them. Rows are recorded without those from then on, so this comes first.
     fn record_moving(&mut self) {
-        let sticky = self.laid.sticky.iter().filter_map(Apart::sticky);
-        self.laid.apart = sticky.collect();
-        let v = self.laid.viewport;
-        let scale = v.device_pixel_ratio;
+        self.laid.apart = self.laid.sticky.iter().filter_map(Apart::sticky).collect();
+        let scale = self.laid.viewport.device_pixel_ratio;
         let mut layers = Vec::new();
         while !self.laid.apart.is_empty() {
             let laid = &self.laid;

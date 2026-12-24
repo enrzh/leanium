@@ -287,7 +287,7 @@ fn sticky_boxes_follow_while_the_page_is_busy() {
     // One that moves in the window, one below something else, which cannot.
     let body = "<div style='height:100px'></div><div style='height:2000px;width:100px;float:left'>\
         <div style='position:sticky;top:10px;height:50px;background:#ff0000'></div></div>\
-        <div style='height:2000px;width:100px;float:left;position:relative'>\
+        <div style='height:2000px;width:100px;float:left;margin-left:20px;position:relative'>\
         <div style='position:sticky;top:10px;height:50px;background:#0000ff'></div>\
         <div style='position:absolute;top:300px;height:50px;width:100px;background:#00ff00'></div></div>\
         <button id=b onclick='let t=Date.now();while(Date.now()-t<1500);document.title=\"done\"'\
@@ -315,7 +315,7 @@ fn sticky_boxes_follow_while_the_page_is_busy() {
         let green = 400.0 - y as f32;
         for at in [12.0f32, 30.0, 58.0] {
             let want = if at >= green && at < green + 50.0 { 0x00ff00 } else { 0x0000ff };
-            assert_eq!(t.color(150.0, at, 1.0), want, "{at} at {y}");
+            assert_eq!(t.color(170.0, at, 1.0), want, "{at} at {y}");
         }
     }
 }
