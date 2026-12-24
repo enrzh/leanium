@@ -116,3 +116,14 @@ fn response_xml() {
     js.run_until_idle(std::time::Duration::from_secs(2));
     assert_eq!(run(&mut js, "out.sort().join()"), ":a,:undefined,:undefined,document:HTML,document:q");
 }
+
+#[test]
+fn copies_of_documents() {
+    let (mut js, _) = page("<!DOCTYPE html><body><p id=p>x</p>");
+    check(&mut js, &[
+        ("c = document.cloneNode(true); [c !== document, c instanceof Document, c.getElementById('p').textContent, c.getElementById('p').ownerDocument === c, c.defaultView].join()", "true,true,x,true,"),
+        ("document.cloneNode().childNodes.length", "0"),
+        ("d = new DOMParser().parseFromString('<a b=\"c\"><d/></a>', 'text/xml'); c = d.cloneNode(true); c.contentType + new XMLSerializer().serializeToString(c)", "text/xml<a b=\"c\"><d/></a>"),
+        ("e = document.createElement('i'); e.setAttributeNS('http://www.w3.org/2000/svg', 'title', 'y'); e.getAttribute('title') + e.title", "y"),
+    ]);
+}

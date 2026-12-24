@@ -773,6 +773,7 @@
     };
     // Set while `clone()` runs: only that leaves the body of the original alone.
     let cloning = false;
+    whenStopped.push(() => { cloning = false; });
     class Request extends Body {
       #url; #method; #headers; #options;
       constructor(input, init) {

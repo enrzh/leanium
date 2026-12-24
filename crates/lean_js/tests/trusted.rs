@@ -7,7 +7,7 @@ mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use common::check;
+use common::{check, run};
 use lean_js::{
     ContentCheck, FrameId, FrameInit, JsConfig, JsHost, JsRuntime, LogLevel, PolicyViolation, TrustedTypes, WorkerRequest,
 };
@@ -20,6 +20,9 @@ impl JsHost for Host {
     }
     fn worker_types_violated(&mut self, _: u32, sink: &str, text: &str) {
         self.trusted_types_violated(sink, text);
+    }
+    fn worker_allows_policy(&mut self, _: u32, name: &str, again: bool) -> bool {
+        name != "bad" && !again
     }
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn has_content_policy(&mut self) -> bool {
@@ -977,4 +980,95 @@ mod ways {
         let said = run(&mut js, "f = document.implementation; o = f.createHTMLDocument('</title><b>&amp;'); [o.title, o.head.childNodes.length, o.body.childNodes.length, f.createHTMLDocument('').head.firstChild.childNodes.length, f.createHTMLDocument().head.childNodes.length].join()");
         assert_eq!(said, "</title><b>&amp;,1,0,1,0");
     }
+}
+
+/// What checks a text and what is written are the same document, whose
+/// function ever is called.
+#[test]
+fn writing_changes_the_document_that_was_asked() {
+    const SCRIPT: &str = "'<b id=evil></b><script>top.ran = 1; here = 1</script>'";
+    for (on, ends) in [
+        ("frames[0].document", "ok"),
+        ("frames[0].document.implementation.createHTMLDocument('')", "ok"),
+        ("document.implementation.createHTMLDocument('')", "TypeError"),
+        ("document", "TypeError"),
+        ("{ contentType: 'text/html' }", "TypeError"),
+        ("frames[0]", "TypeError"),
+        ("null", "TypeError"),
+        ("Object.assign(frames[0].document.createElement('b'), { contentType: 'text/html' })", "TypeError"),
+        ("new Proxy(frames[0].document, {})", "TypeError"),
+    ] {
+        for call in ["document.write", "document.writeln", "frames[0].document.write"] {
+            let mut js = framed(TrustedTypes::Required, TrustedTypes::Free).0;
+    run(&mut js, TRY);
+            let said = run(&mut js, &format!("attempt(() => {call}.call({on}, {SCRIPT})) + (document.getElementById('evil') !== null)"));
+            assert_eq!(said, format!("{ends}false"), "{call} on {on}");
+            check(&mut js, &[("typeof here", "undefined")]);
+        }
+    }
+    // The other way around the strict one is asked as well.
+    let mut js = framed(TrustedTypes::Free, TrustedTypes::Required).0;
+    run(&mut js, TRY);
+    for f in ["document.write", "frames[0].document.write"] {
+        check(&mut js, &[(&format!("attempt(() => {f}.call(frames[0].document, 'x')) + frames[0].document.body.textContent"), "TypeError")]);
+    }
+    // `open` and `close` are about the receiver, too.
+    check(&mut js, &[("document.open.call(frames[0].document); document.close.call(frames[0].document); [document.body !== null, frames[0].document.getElementById('i')].join()", "true,")]);
+}
+
+/// A text is given to the document of the range, not to that of a node which
+/// is the text.
+#[test]
+fn a_node_as_the_text_leads_nowhere() {
+    let mut js = framed(TrustedTypes::Required, TrustedTypes::Free).0;
+    run(&mut js, TRY);
+    js.eval("e = frames[0].document.createElement('i'); e.toString = () => 'top.ran = 1'; r = document.createRange(); r.selectNodeContents(d)", "t.js").unwrap();
+    check(&mut js, &[("attempt(() => r.createContextualFragment(e)) + attempt(() => setTimeout(e))", "TypeErrorTypeError")]);
+    js.run_until_idle(std::time::Duration::from_millis(50));
+    check(&mut js, &[("ran", "0")]);
+}
+
+/// What `import` names comes to the embedder, which asks the policy: nothing
+/// runs by itself, and a refusal is one.
+#[test]
+fn modules_made_of_text_wait_for_the_embedder() {
+    let mut js = page(TrustedTypes::Required).0;
+    js.eval("ran = 0; out = []; u = URL.createObjectURL(new Blob(['ran = 2'])); for (const x of ['data:text/javascript,ran=1', u]) import(x).then(() => out.push('ran'), (e) => out.push(e.name))", "t.js").unwrap();
+    js.run_until_idle(std::time::Duration::from_millis(50));
+    let asked = js.take_module_requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    check(&mut js, &[("ran + out.join()", "0")]);
+    for url in asked {
+        js.complete_module(&url, Err("refused by the policy".to_owned()));
+    }
+    js.run_until_idle(std::time::Duration::from_millis(50));
+    check(&mut js, &[("ran + out.join()", "0TypeError,TypeError")]);
+}
+
+#[test]
+fn workers_ask_for_the_names_of_policies() {
+    let mut js = page(TrustedTypes::Required).0;
+    let inner = "const t = (n) => { try { trustedTypes.createPolicy(n, {}); return 'ok' } catch (e) { return e.name } }; postMessage([t('good'), t('bad'), t('good')].join())";
+    js.eval(&format!("said = ''; p = trustedTypes.createPolicy('p', {{ createScriptURL: (s) => s }}); w = new Worker(p.createScriptURL(URL.createObjectURL(new Blob([{inner:?}])))); w.onmessage = (e) => said = e.data"), "t.js").unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while run(&mut js, "said").is_empty() && std::time::Instant::now() < end {
+        js.wait_for_messages(std::time::Duration::from_millis(50));
+        js.run_until_idle(std::time::Duration::from_millis(100));
+    }
+    check(&mut js, &[("said", "ok,TypeError,TypeError")]);
+}
+
+/// Ids of nodes that go while a function is at work are used again after it:
+/// tasks that make many nodes need no more room than one of them.
+#[test]
+fn ids_are_used_again() {
+    let mut js = framed(TrustedTypes::Free, TrustedTypes::Free).0;
+    run(&mut js, "d = document.body; go = () => { d.title = { toString() { for (let i = 0; i < 20000; i++) document.createElement('i'); return '' } } }; 0");
+    let mut sizes = Vec::new();
+    for _ in 0..12 {
+        run(&mut js, "go(); 0");
+        js.collect_garbage();
+        sizes.push(js.with_document(|d| d.node_capacity()));
+    }
+    assert!(sizes[11] < sizes[1] * 2, "{sizes:?}");
 }

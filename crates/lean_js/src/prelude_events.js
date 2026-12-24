@@ -144,7 +144,8 @@
       if (kind === MODAL || (open && element.localName === 'dialog' && element.open)) throw new DOMException('the element is an open dialog', 'InvalidStateError');
       return true;
     };
-    const hiding = new WeakSet();
+    const hiding = new Set();
+    whenStopped.push(() => hiding.clear());
     const hidePopover = (element, focus, events = true) => {
       if (kindOf(element) <= MODAL) return;
       // Those that it has opened go first.

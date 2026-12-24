@@ -28,7 +28,8 @@ pub struct JsLimits {
     pub fetches: usize,
     /// DOM nodes that one task may make.
     pub nodes_per_task: usize,
-    /// DOM nodes in existence, in the document or not.
+    /// DOM nodes in existence, in the document or not, and those that are gone
+    /// but whose place cannot be used again yet.
     pub nodes: usize,
     /// Length of one string that script hands to the engine, in UTF-16 units. Those
     /// up to 1024 always pass.
@@ -105,7 +106,7 @@ impl State {
     pub fn may_create(&mut self, nodes: usize) -> bool {
         let made = self.created.saturating_add(nodes);
         let ok = made <= self.limits.nodes_per_task
-            && self.doc.node_count().saturating_add(nodes) <= self.limits.nodes;
+            && (self.doc.node_count() + self.doc.held_count()).saturating_add(nodes) <= self.limits.nodes;
         if ok {
             self.created = made;
         }

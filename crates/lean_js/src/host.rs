@@ -621,7 +621,7 @@ pub trait JsHost {
     /// [`has_content_policy`](JsHost::has_content_policy), if there is one, and
     /// after [`meta_changed`](JsHost::meta_changed).
     ///
-    /// This and the four below have no default: a host that wraps another and
+    /// This and the five below have no default: a host that wraps another and
     /// forgets them would free the page.
     fn trusted_types(&mut self) -> TrustedTypes;
 
@@ -646,6 +646,10 @@ pub trait JsHost {
     /// Like [`trusted_types_violated`](JsHost::trusted_types_violated), in a
     /// worker, whose policy counts. `text` is the start of it.
     fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str);
+
+    /// Like [`allows_trusted_policy`](JsHost::allows_trusted_policy), in a
+    /// worker, whose policy counts. The worker waits for the answer.
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool;
 
     /// Tells the nonce of an element that is about to be named in a
     /// [`ResourceRequest`](crate::ResourceRequest). With a content policy, the
@@ -1507,6 +1511,9 @@ impl JsHost for ConsoleHost {
         None
     }
     fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+    fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool {
+        true
+    }
     fn log(&mut self, level: LogLevel, message: &str) {
         eprintln!("[{level:?}] {message}");
     }

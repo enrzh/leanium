@@ -544,6 +544,9 @@
     else delete lists[type];
   };
 
+  // What to forget when script was stopped, as no `finally` runs then.
+  const whenStopped = [];
+
   // A function of the page that is called later, in the name of the document
   // that has asked for it if that is not evident: see `asker`. What is asked
   // about may be the object that has the function.
@@ -715,7 +718,8 @@
     defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
     defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
   }
-  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'fullscreenchange']);
+  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange']);
+  defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror']);
 
   section('AbortSignal AbortController', () => {
     const signalKey = {};

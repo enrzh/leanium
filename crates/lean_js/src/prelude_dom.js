@@ -1997,7 +1997,8 @@
       if (old !== to) fire('fullscreenchange', to ?? old);
       const all = waiting;
       waiting = [];
-      for (const [element, resolve, reject] of all) if (element === to) resolve(); else refuse(element, reject);
+      // Whoever leaves has what was wanted also if there is one below.
+      for (const [element, resolve, reject] of all) if (element === to || element === null && old !== to) resolve(); else refuse(element, reject);
     };
     return {
       enter: (element, options) => new Promise((resolve, reject) => {
@@ -2117,6 +2118,25 @@
     keyword(proto, 'popover', 'auto manual hint =auto', null, 'manual');
     keyword(proto, 'writingSuggestions', 'true false =true', 'true', 'true');
   }
+  // Elements whose `click` runs. A listener that calls it again has no effect.
+  const clicking = new Set();
+  whenStopped.push(() => { clicking.clear(); constructing.length = 0; });
+  const clickOn = function () {
+    const type = this.localName === 'input' ? this.type : '';
+    const old = this.checked;
+    if (type === 'checkbox') this.checked = !old;
+    if (type === 'radio') this.checked = true;
+    const event = new (the('PointerEvent'))('click', { bubbles: true, cancelable: true, composed: true });
+    const kept = dispatch(this, event, false);
+    if (type === 'checkbox' || type === 'radio') {
+      if (!kept) this.checked = old;
+      else if (this.checked !== old) {
+        dispatch(this, new Event('input', { bubbles: true, composed: true }), true);
+        dispatch(this, new Event('change', { bubbles: true }), true);
+      }
+    }
+    if (kept && /^(?:color|date|datetime-local|file|month|time|week)$/.test(type)) rare(8).activation(2, this);
+  };
   define(HTMLElement.prototype, {
     get hidden() {
       const v = ownAttr(this, 'hidden');
@@ -2156,21 +2176,13 @@
     get offsetLeft() { return native.offset(this, false); },
     get offsetParent() { return native.offsetParent(this); },
     click() {
-      if (this.disabled) return;
-      const type = this.localName === 'input' ? this.type : '';
-      const old = this.checked;
-      if (type === 'checkbox') this.checked = !old;
-      if (type === 'radio') this.checked = true;
-      const event = new (the('PointerEvent'))('click', { bubbles: true, cancelable: true, composed: true });
-      const kept = dispatch(this, event, false);
-      if (type === 'checkbox' || type === 'radio') {
-        if (!kept) this.checked = old;
-        else if (this.checked !== old) {
-          dispatch(this, new Event('input', { bubbles: true, composed: true }), true);
-          dispatch(this, new Event('change', { bubbles: true }), true);
-        }
+      if (this.disabled || clicking.has(this)) return;
+      clicking.add(this);
+      try {
+        apply(clickOn, this, []);
+      } finally {
+        clicking.delete(this);
       }
-      if (kept && /^(?:color|date|datetime-local|file|month|time|week)$/.test(type)) rare(8).activation(2, this);
     },
     attachInternals() {
       const definition = definitions.get(this.localName);
@@ -2674,7 +2686,7 @@
   const definitions = new Map();
   const byConstructor = new Map();
   const upgraded = new WeakMap(); // element -> definition, or null if it failed
-  const constructing = []; // elements being upgraded
+  const constructing = []; // { definition, element } of elements being upgraded; no element once its class has it
   const defined = new Map(); // whenDefined promises
   const nativeCreate = Document.prototype.createElement;
   // `on`: whether there are definitions that extend an element of HTML.
@@ -2707,9 +2719,9 @@
   const upgrade = (element, definition) => {
     upgraded.set(element, null);
     setPrototypeOf(element, definition.prototype);
-    constructing.push(element);
+    constructing.push({ definition, element });
     try {
-      new definition.constructor();
+      if (new definition.constructor() !== element) throw new TypeError('the constructor returned another element');
     } catch (e) {
       native.report(e);
       return;
@@ -2775,10 +2787,17 @@
   };
   // `new.target` of an HTMLElement constructor call -> the element.
   const { createTextNode, createComment, createDocumentFragment } = Document.prototype;
+  const copyNode = Node.prototype.cloneNode;
   // `kind`: 1 for a text, 2 a comment, 3 a fragment, 4 a document, 0 an
   // element, for which `newTarget` has to be known and `data` is the prototype
   // of the interface that was called, if it is not HTMLElement.
   const construct = (newTarget, kind = 0, data = undefined) => {
+    if (kind === 5) {
+      // A copy of the document `data`; `newTarget` is whether with all in it.
+      const copy = dressInert(native.documentOf(newTarget ? data.doctype : null, native.contentType(data)), getPrototypeOf(data));
+      if (newTarget) for (const child of [...data.childNodes]) if (child.nodeType !== 10) copy.appendChild(apply(copyNode, child, [true]));
+      return copy;
+    }
     if (kind > 0) {
       const node = kind === 1 ? apply(createTextNode, document, [data === undefined ? '' : `${data}`])
         : kind === 2 ? apply(createComment, document, [data === undefined ? '' : `${data}`])
@@ -2789,14 +2808,17 @@
       return node;
     }
     const definition = byConstructor.get(newTarget);
-    if (definition === undefined) throw new TypeError('Illegal constructor');
+    if (definition === undefined || newTarget === HTMLElement) throw new TypeError('Illegal constructor');
     const extending = definition.localName !== definition.name;
     // Of elements without an interface of their own, it is HTMLElement.
     if ((definition.base ?? HTMLElement.prototype) !== (data ?? HTMLElement.prototype)) throw new TypeError('Illegal constructor');
-    const waiting = constructing[constructing.length - 1];
-    if (waiting !== undefined && definitionOf(waiting) === definition) {
-      constructing[constructing.length - 1] = undefined;
-      return waiting;
+    for (let i = constructing.length - 1; i >= 0; i--) {
+      const waiting = constructing[i];
+      if (waiting.definition !== definition) continue;
+      const { element } = waiting;
+      if (element === null) throw new TypeError('the element is constructed already');
+      waiting.element = null;
+      return element;
     }
     const element = apply(nativeCreate, document, [definition.localName]);
     const { prototype } = newTarget;
@@ -3127,8 +3149,7 @@
       insertNode(node) { rare(7).rangeInsert(this.#id, node, false); }
       surroundContents(parent) { rare(7).rangeInsert(this.#id, parent, true); }
       createContextualFragment(html) {
-        const node = this.startContainer;
-        return native.fragment(html, node instanceof Element ? node : node.parentElement ?? document);
+        return native.fragment(this.startContainer, html);
       }
       #boxes() {
         const all = rare(7).rangeRects(this.#id);
@@ -3296,16 +3317,26 @@
     if (getPrototypeOf(doc) !== prototype) setPrototypeOf(doc, prototype);
     return defineProperty(doc, 'location', noLocation);
   };
+  // What this document shares with the others of its origin to do with a
+  // document what only its own prelude can: the check of a text and what comes
+  // of it are one document's. Undefined for a document of this one.
+  const ownDocument = internals.ownDocument = (doc) => doc === document || inert.has(doc);
+  const elsewhere = (doc) => {
+    if (ownDocument(doc)) return undefined;
+    const kin = native.kinOf?.(0, doc)?.internals;
+    if (kin === undefined || !kin.ownDocument(doc)) throw new TypeError('Illegal invocation');
+    return kin;
+  };
   // `document.open`, `write` and `close`.
   const canWrite = (doc) => {
     if (doc.contentType !== 'text/html') throw new DOMException('script cannot write XML documents', 'InvalidStateError');
   };
   const openDocument = () => {
-    const url = rare(8).mayOpen();
+    const url = rare(8).mayOpen(document);
     if (url === null) return;
     // Those of the engine are attached to other objects.
     for (const target of [...native.heardNodes(), document, window]) forgetListeners(target);
-    rare(5).openDocument(url);
+    rare(5).openDocument(document, url);
     if (url !== href) {
       href = url;
       splitUrl();
@@ -3342,6 +3373,8 @@
         if (ns === undefined || ns === '') ns = null;
         if (doctype !== null && !(doctype instanceof DocumentType)) throw new TypeError('the parameter is not a DocumentType');
         const type = ns === XHTML ? 'application/xhtml+xml' : ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml';
+        // Anew, as it may be of another document.
+        if (doctype !== null) doctype = rare(5).doctype(doctype.nodeName, rare(5).doctypePart(doctype, 0), rare(5).doctypePart(doctype, 1));
         const root = name === null || name === '' ? null : document.createElementNS(ns, name);
         const doc = native.documentOf(doctype, type);
         if (root) doc.appendChild(root);
@@ -3474,17 +3507,35 @@
   const localNameOf = getOwnPropertyDescriptor(Element.prototype, 'localName').get;
   // `document.write`. The text is put together only here, so that what was
   // checked is what is written.
-  const writeParts = (doc, parts, end) => {
+  const writeParts = internals.writeParts = (doc, parts, end) => {
+    const other = elsewhere(doc);
+    if (other !== undefined) return other.writeParts(doc, parts, end);
     let text = '';
     if (internals.typed !== undefined) text = internals.typedParts(parts, end === '' ? 'Document write' : 'Document writeln', doc);
     else for (let i = 0; i < parts.length; i++) text += `${parts[i]}`;
     text += end;
     canWrite(doc);
     if (inert.has(doc)) return writeInert(doc, text);
-    const kind = rare(5).writeKind();
+    const kind = rare(5).writeKind(document);
     if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
     if (kind === 1) openDocument();
-    if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
+    if (!rare(5).write(document, text)) native.log(3, 'document.write puts its markup behind the running script');
+  };
+  internals.openWindow = (...args) => window.open(...args);
+  internals.openHere = (doc) => {
+    canWrite(doc);
+    if (inert.has(doc)) {
+      writtenInert.set(doc, { text: '', parsed: 0 });
+      doc.replaceChildren();
+    } else openDocument();
+  };
+  internals.closeHere = (doc) => {
+    canWrite(doc);
+    if (!inert.has(doc)) rare(5).closeDocument(document);
+    else if (writtenInert.has(doc)) {
+      parseInert(doc, writtenInert.get(doc));
+      writtenInert.delete(doc);
+    }
   };
   define(Document.prototype, {
     // If the embedder has no cookies, they are kept for the lifetime of the
@@ -3590,6 +3641,7 @@
       return copy;
     },
     adoptNode(node) {
+      if (inert.has(node) || node?.nodeType === 9) throw new DOMException('a document belongs to no other', 'NotSupportedError');
       if (node instanceof ShadowRoot) throw new DOMException('a shadow root stays with its host', 'HierarchyRequestError');
       if (native.adopt(this, node)) return node;
       const from = node.ownerDocument;
@@ -3652,22 +3704,11 @@
     write(...text) { writeParts(this, text, ''); },
     writeln(...text) { writeParts(this, text, '\n'); },
     open(...args) {
-      if (args.length > 2) return window.open(...args);
-      canWrite(this);
-      if (inert.has(this)) {
-        writtenInert.set(this, { text: '', parsed: 0 });
-        this.replaceChildren();
-      } else openDocument();
+      if (args.length > 2) return (elsewhere(this) ?? internals).openWindow(...args);
+      (elsewhere(this) ?? internals).openHere(this);
       return this;
     },
-    close() {
-      canWrite(this);
-      if (!inert.has(this)) rare(5).closeDocument();
-      else if (writtenInert.has(this)) {
-        parseInert(this, writtenInert.get(this));
-        writtenInert.delete(this);
-      }
-    },
+    close() { (elsewhere(this) ?? internals).closeHere(this); },
     clear() {},
   });
 

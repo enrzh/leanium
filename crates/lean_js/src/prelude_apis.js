@@ -19,6 +19,7 @@
     const queues = levels.flatMap(() => [new Set(), new Set()]);
     const queueOf = (task) => queues[(task.level ?? priorities.get(task.signal) ?? 1) * 2 + (task.isNew ? 1 : 0)];
     let current = null;
+    whenStopped.push(() => { current = null; });
     const next = () => {
       for (const queue of queues) {
         for (const task of queue) {
