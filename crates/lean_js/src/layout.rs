@@ -703,7 +703,8 @@ fn scroll_box(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn body_of(doc: &lean_dom::Document) -> Option<NodeId> {
-    crate::bindings::section(doc, &[lean_dom::atoms::BODY, lean_dom::atoms::FRAMESET])
+    let html = doc.document_element().filter(|&e| doc.tag(e) == Some(lean_dom::atoms::HTML))?;
+    crate::bindings::child_with(doc, html, &[lean_dom::atoms::BODY, lean_dom::atoms::FRAMESET])
 }
 
 /// The element that `offsetLeft` and `offsetTop` of `el` count from; `None` for

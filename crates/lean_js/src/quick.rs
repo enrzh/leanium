@@ -56,8 +56,27 @@ nodes! {
     last_element_child = |doc, n| doc.last_element_child(n);
     next_element_sibling = |doc, n| doc.next_element_sibling(n);
     previous_element_sibling = |doc, n| doc.prev_element_sibling(n);
-    document_element = |doc, _n| doc.document_element();
-    body = |doc, _n| crate::bindings::section(doc, &[atoms::BODY, atoms::FRAMESET]);
+}
+
+/// Of the document of the window, as long as there are no others.
+#[inline(always)]
+fn of_document(q: Quick, find: impl Fn(&State) -> Option<NodeId>) -> Answer {
+    q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    if !state.inert.is_empty() {
+        return None;
+    }
+    node_answer(q, state, find(state))
+}
+
+#[inline(always)]
+pub(crate) fn document_element(q: Quick) -> Answer {
+    of_document(q, |s| s.doc.document_element())
+}
+
+#[inline(always)]
+pub(crate) fn body(q: Quick) -> Answer {
+    of_document(q, |s| crate::bindings::section(s, s.doc.root(), &[atoms::BODY, atoms::FRAMESET]))
 }
 
 #[inline(always)]
@@ -75,6 +94,9 @@ pub(crate) fn owner_document(q: Quick) -> Answer {
 pub(crate) fn node_type(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
+    if !state.inert.is_empty() && state.inert.contains_key(&node) {
+        return None;
+    }
     q.set_int(state.doc.node_type(node) as i32);
     Some(())
 }
@@ -83,7 +105,7 @@ pub(crate) fn node_type(q: Quick) -> Answer {
 pub(crate) fn node_name(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
-    if !state.doc.is_html_element(node) || state.doc.prefix(node).is_some() {
+    if !state.doc.is_html_element(node) || state.doc.prefix(node).is_some() || state.keeps_case(node) {
         return None;
     }
     q.set(state.strings.known_tag(state.doc.tag(node)?)?);

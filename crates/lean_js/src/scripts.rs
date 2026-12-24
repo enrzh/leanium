@@ -464,6 +464,18 @@ fn react(scope: &mut v8::PinScope, reaction: Reaction) {
             Reaction::Disconnected(_) => args.push(kind(1)),
             Reaction::Copied(_) => args.push(kind(3)),
             Reaction::Moved(_) => args.push(kind(4)),
+            Reaction::Adopted(_, from, to) => {
+                args.push(kind(5));
+                for document in [from, to] {
+                    if !state.doc.is_alive(document) {
+                        return;
+                    }
+                    args.push(match crate::bindings::wrap(scope, state, document) {
+                        Some(document) => document.into(),
+                        None => return,
+                    });
+                }
+            }
             Reaction::Attribute(_, name, old) => {
                 args.push(kind(2));
                 args.push(js_str(scope, state.doc.atom_str(name)).into());

@@ -1623,6 +1623,10 @@ pub(crate) fn window_of(
         return;
     };
     let is_document = node == target.state.borrow().doc.root();
+    if !is_document && target.state.borrow().is_document(node) {
+        // One without a window.
+        return;
+    }
     let id = if is_document {
         Some(target.place.id)
     } else {
@@ -1650,6 +1654,9 @@ fn node_kind(scope: Scope, args: Args, mut rv: Ret) {
     use lean_dom::NodeKind;
     let node = node_arg(scope, args.get(0));
     let state = ffi::shared(scope).state.borrow();
+    if node.is_some_and(|n| state.is_document(n)) {
+        return rv.set_uint32(9);
+    }
     rv.set_uint32(match node.and_then(|n| state.doc.kind(n)) {
         Some(NodeKind::Element) => 1,
         Some(NodeKind::Text) => 3,

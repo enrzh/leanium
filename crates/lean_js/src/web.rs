@@ -168,8 +168,8 @@ fn xml_limits(state: &State) -> ParseLimits {
     }
 }
 
-/// `parseDocument(text, type)`: a fragment with what is in a document, for
-/// `DOMParser`; `undefined` if there is no such type.
+/// `parseDocument(text, type, url)`: a fragment with what is in a document, for
+/// `DOMParser`, with the URL of this one if there is no `url`; `undefined` if there is no such type.
 fn parse_document(scope: Scope, args: Args, mut rv: Ret) {
     let Some(text) = to_text(scope, args.get(0)) else {
         return;
@@ -177,6 +177,7 @@ fn parse_document(scope: Scope, args: Args, mut rv: Ret) {
     let Some(mime) = to_text(scope, args.get(1)) else {
         return;
     };
+    let url = args.get(2).is_string().then(|| args.get(2).to_rust_string_lossy(scope));
     let shared = ffi::shared(scope);
     {
         let state = &mut *shared.state.borrow_mut();
@@ -190,17 +191,19 @@ fn parse_document(scope: Scope, args: Args, mut rv: Ret) {
             let fragment = state.doc.import_node(&parsed, parsed.root(), true);
             state.never_run(&[fragment]);
             policy::strip_styles(shared, state, &[fragment]);
-            state.inert.insert(fragment, !parsed.is_html_document());
+            let url = url.unwrap_or_else(|| state.url.to_string());
+            state.inert.insert(fragment, crate::state::Inert::new(&mime, &url));
             return return_node(scope, &mut rv, state, Some(fragment));
         }
     }
     throw_too_many_nodes(scope);
 }
 
-/// `documentOf(doctype)`: a fragment that counts as an XML document, with a
-/// copy of a doctype if there is one.
+/// `documentOf(doctype, type)`: a fragment that counts as an XML document, with
+/// a copy of a doctype if there is one.
 fn document_of(scope: Scope, args: Args, mut rv: Ret) {
     let doctype = node_arg(scope, args.get(0));
+    let mime = args.get(1).to_rust_string_lossy(scope);
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     // Only documents may have a doctype, so it comes in as part of one.
     let mut made = lean_dom::Document::new();
@@ -209,7 +212,7 @@ fn document_of(scope: Scope, args: Args, mut rv: Ret) {
         let _ = made.append_child(made.root(), doctype);
     }
     let fragment = state.doc.import_node(&made, made.root(), true);
-    state.inert.insert(fragment, true);
+    state.inert.insert(fragment, crate::state::Inert::new(&mime, "about:blank"));
     return_node(scope, &mut rv, state, Some(fragment));
 }
 
@@ -1190,10 +1193,11 @@ fn define_element(scope: Scope, args: Args, _rv: Ret) {
 }
 
 /// `document.currentScript`
-pub(crate) fn current_script(scope: Scope, _args: Args, mut rv: Ret) {
+pub(crate) fn current_script(scope: Scope, args: Args, mut rv: Ret) {
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let script = state
         .current_script
+        .filter(|_| this(&args) == Some(state.doc.root()))
         .filter(|&s| state.doc.kind(s) == Some(NodeKind::Element));
     return_node(scope, &mut rv, state, script);
 }

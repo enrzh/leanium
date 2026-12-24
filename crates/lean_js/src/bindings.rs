@@ -951,6 +951,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "runUrl", run_javascript_url);
     add(s, natives, "nonce", element_nonce);
     add(s, natives, "encoding", encoding);
+    add(s, natives, "contentType", content_type);
     add(s, natives, "codeLike", policy::code_like);
     add(s, natives, "allowsTypes", policy::allows_types);
     add(s, natives, "typesViolated", policy::types_violated);
@@ -1063,6 +1064,7 @@ fn new_wrapper<'s>(
         NodeKind::Comment => &t.comment,
         NodeKind::Document => &t.document,
         NodeKind::DocumentFragment if state.doc.is_shadow_root(node) => &t.shadow_root,
+        NodeKind::DocumentFragment if state.is_document(node) => &t.document,
         NodeKind::DocumentFragment => &t.fragment,
         NodeKind::Doctype => &t.doctype,
     };
@@ -1255,19 +1257,25 @@ node_getters! {
         Some((document, _)) => Some(document).filter(|&d| d != n),
         None => Some(s.doc.root()).filter(|&d| d != n),
     };
-    document_element = |s, _n| s.doc.document_element();
-    head = |s, _n| section(&s.doc, &[atoms::HEAD]);
-    body = |s, _n| section(&s.doc, &[atoms::BODY, atoms::FRAMESET]);
+    document_element = |s, n| s.root_element(n);
+    head = |s, n| section(s, n, &[atoms::HEAD]);
+    body = |s, n| section(s, n, &[atoms::BODY, atoms::FRAMESET]);
 }
 
 /// The first child of the root element with one of these tags.
-pub(crate) fn section(doc: &lean_dom::Document, tags: &[lean_dom::Atom]) -> Option<NodeId> {
-    let html = doc
-        .document_element()
-        .filter(|&e| doc.tag(e) == Some(atoms::HTML))?;
+pub(crate) fn section(state: &State, document: NodeId, tags: &[lean_dom::Atom]) -> Option<NodeId> {
+    let doc = &state.doc;
+    let html = state
+        .root_element(document)
+        .filter(|&e| doc.tag(e) == Some(atoms::HTML) && doc.is_html_element(e))?;
+    child_with(doc, html, tags)
+}
+
+/// The first child in HTML with one of these tags.
+pub(crate) fn child_with(doc: &lean_dom::Document, parent: NodeId, tags: &[lean_dom::Atom]) -> Option<NodeId> {
     let found = doc
-        .children(html)
-        .find(|&c| doc.tag(c).is_some_and(|t| tags.contains(&t)));
+        .children(parent)
+        .find(|&c| doc.tag(c).is_some_and(|t| tags.contains(&t)) && doc.is_html_element(c));
     found
 }
 
@@ -1276,16 +1284,21 @@ pub(crate) fn section(doc: &lean_dom::Document, tags: &[lean_dom::Atom]) -> Opti
 fn node_type(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let state = ffi::shared(scope).state.borrow();
-    rv.set_int32(state.doc.node_type(node) as i32);
+    let document = state.is_document(node);
+    rv.set_int32(if document { 9 } else { state.doc.node_type(node) as i32 });
 }
 
 fn node_name(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
-    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let kept = state.keeps_case(node);
+    let document = state.is_document(node);
+    let State { doc, strings, .. } = state;
     let name = match doc.kind(node) {
-        Some(NodeKind::Element) if doc.prefix(node).is_some() => {
+        _ if document => js_name(scope, "#document"),
+        Some(NodeKind::Element) if kept || doc.prefix(node).is_some() => {
             let name = qualified_name(doc, node);
-            js_str(scope, &match doc.is_html_element(node) {
+            js_str(scope, &match doc.is_html_element(node) && !kept {
                 true => name.to_ascii_uppercase(),
                 false => name,
             })
@@ -1604,17 +1617,18 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
 
 // ----- Document -----
 
-fn title_element(state: &State) -> Option<NodeId> {
+fn title_element(state: &State, document: NodeId) -> Option<NodeId> {
     let doc = &state.doc;
     let found = doc
-        .descendants(doc.root())
+        .descendants(document)
         .find(|&n| doc.tag(n) == Some(atoms::TITLE) && doc.is_html_element(n));
     found
 }
 
-fn title(scope: Scope, _args: Args, mut rv: Ret) {
+fn title(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(document) = this(&args) else { return };
     let state = ffi::shared(scope).state.borrow();
-    let text = title_element(&state).map_or(String::new(), |t| state.doc.text_content(t));
+    let text = title_element(&state, document).map_or(String::new(), |t| state.doc.text_content(t));
     let words: Vec<&str> = text.split_ascii_whitespace().collect();
     rv.set(js_str(scope, &words.join(" ")).into());
 }
@@ -1623,9 +1637,10 @@ fn set_title(scope: Scope, args: Args, _rv: Ret) {
     let Some(text) = to_js_string(scope, args.get(0)) else {
         return;
     };
+    let Some(document) = this(&args) else { return };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let element = title_element(state).or_else(|| {
-        let head = section(&state.doc, &[atoms::HEAD])?;
+    let element = title_element(state, document).or_else(|| {
+        let head = section(state, document, &[atoms::HEAD])?;
         let title = state.doc.create_element("title");
         state.insert(head, title, None).ok()?;
         Some(title)
@@ -1650,20 +1665,29 @@ fn may_make_node(scope: &mut v8::PinScope) -> bool {
     reserve_nodes(scope, 1)
 }
 
-fn ready_state(scope: Scope, _args: Args, mut rv: Ret) {
+fn ready_state(scope: Scope, args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
-    rv.set(js_name(scope, state.ready_state).into());
+    let inert = this(&args).is_some_and(|n| state.inert.contains_key(&n));
+    rv.set(js_name(scope, if inert { "complete" } else { state.ready_state }).into());
 }
 
-fn compat_mode(scope: Scope, _args: Args, mut rv: Ret) {
+fn compat_mode(scope: Scope, args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
-    let quirks = state.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
+    let inert = this(&args).filter(|n| state.inert.contains_key(n));
+    let quirks = match inert {
+        Some(document) => {
+            let first = state.doc.first_child(document).and_then(|n| state.doc.kind(n));
+            state.content_type(document) == crate::state::HTML && first != Some(NodeKind::Doctype)
+        }
+        None => state.doc.quirks_mode() == lean_dom::QuirksMode::Quirks,
+    };
     rv.set(js_name(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
 }
 
-fn document_url(scope: Scope, _args: Args, mut rv: Ret) {
+fn document_url(scope: Scope, args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
-    rv.set(js_str(scope, &state.url).into());
+    let inert = this(&args).and_then(|n| state.inert.get(&n));
+    rv.set(js_str(scope, inert.map_or(&*state.url, |d| &d.url)).into());
 }
 
 /// Whether a string can be an element name: a letter, then anything that
@@ -1693,13 +1717,20 @@ fn create_element(scope: Scope, args: Args, mut rv: Ret) {
     };
     let created = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let document = this(&args).unwrap_or(state.doc.root());
+        let kept = state.keeps_case(document);
+        let space = match kept && state.content_type(document) != "application/xhtml+xml" {
+            true => Namespace::None,
+            false => Namespace::Html,
+        };
         let State { doc, strings, .. } = state;
         // The cache may hold names from other calls, so the check comes after
         // the lookup.
-        let tag = strings.atom(scope, doc, name, true, true);
+        let tag = strings.atom(scope, doc, name, !kept, true);
         let tag = tag.filter(|&t| valid_name(doc.atom_str(t)));
         if let Some(tag) = tag {
-            let node = doc.create_element_ns(Namespace::Html, tag);
+            let node = doc.create_element_ns(space, tag);
+            state.made_in(document, node);
             return_node(scope, &mut rv, state, Some(node));
         }
         tag.is_some()
@@ -1739,6 +1770,7 @@ fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
         });
         match node {
             Ok(node) => {
+                this(&args).inspect(|&d| state.made_in(d, node));
                 return_node(scope, &mut rv, state, Some(node));
                 None
             }
@@ -1994,6 +2026,7 @@ fn create_text_node(scope: Scope, args: Args, mut rv: Ret) {
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let node = with_str(scope, text, |text| state.doc.create_text(text));
+    this(&args).inspect(|&d| state.made_in(d, node));
     return_node(scope, &mut rv, state, Some(node));
 }
 
@@ -2006,15 +2039,17 @@ fn create_comment(scope: Scope, args: Args, mut rv: Ret) {
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let node = with_str(scope, text, |text| state.doc.create_comment(text));
+    this(&args).inspect(|&d| state.made_in(d, node));
     return_node(scope, &mut rv, state, Some(node));
 }
 
-fn create_document_fragment(scope: Scope, _args: Args, mut rv: Ret) {
+fn create_document_fragment(scope: Scope, args: Args, mut rv: Ret) {
     if !may_make_node(scope) {
         return;
     }
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let node = state.doc.create_fragment();
+    this(&args).inspect(|&d| state.made_in(d, node));
     return_node(scope, &mut rv, state, Some(node));
 }
 
@@ -3414,9 +3449,20 @@ fn run_javascript_url(scope: Scope, args: Args, _rv: Ret) {
 /// `nonce(element, value)`: the `nonce` property, which stays readable when
 /// the attribute is hidden. Sets it if there is a value.
 /// `encoding(0)`: `characterSet` of the document.
-fn encoding(scope: Scope, _args: Args, mut rv: Ret) {
-    let name = ffi::shared(scope).state.borrow().encoding;
+fn encoding(scope: Scope, args: Args, mut rv: Ret) {
+    let document = node_arg(scope, args.get(0));
+    let state = ffi::shared(scope).state.borrow();
+    let inert = document.is_some_and(|n| state.inert.contains_key(&n));
+    let name = if inert { "UTF-8" } else { state.encoding };
     rv.set(js_str(scope, name).into());
+}
+
+/// `contentType(document)`
+fn content_type(scope: Scope, args: Args, mut rv: Ret) {
+    let document = node_arg(scope, args.get(0));
+    let state = ffi::shared(scope).state.borrow();
+    let name = state.content_type(document.unwrap_or(state.doc.root()));
+    rv.set(js_name(scope, name).into());
 }
 
 fn element_nonce(scope: Scope, args: Args, mut rv: Ret) {

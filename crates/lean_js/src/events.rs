@@ -1717,7 +1717,7 @@ fn is_named(
 /// Whether the document has a property for an element with the name.
 fn in_document(
     scope: &mut v8::PinScope,
-    _document: v8::Local<v8::Object>,
+    document: v8::Local<v8::Object>,
     name: v8::Local<v8::Name>,
 ) -> bool {
     use lean_dom::atoms::{EMBED, FORM, ID, IFRAME, IMG, NAME, OBJECT};
@@ -1726,6 +1726,9 @@ fn in_document(
     };
     let name = name.to_rust_string_lossy(scope);
     let state = ffi::shared(scope).state.borrow();
+    if ffi::wrapper_node(document) != Some(state.doc.root()) {
+        return false;
+    }
     let versions = (state.index.tree_version, state.name_version);
     let mut names = state.names.borrow_mut();
     if names.as_ref().is_none_or(|n| n.0 != versions) {

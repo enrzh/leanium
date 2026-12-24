@@ -468,21 +468,6 @@
     get publicId() { return rare(5).doctypePart(this, 0); },
     get systemId() { return rare(5).doctypePart(this, 1); },
   });
-  // Documents without a window are fragments (see `inertDocument`). They keep
-  // the functions of one, which look at what they are called on, but are
-  // instances of `Document`.
-  let ofFragments;
-  const dressAs = (prototype, doc) => {
-    if (!ofFragments) {
-      ofFragments = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
-      delete ofFragments.constructor;
-      delete ofFragments[Symbol.toStringTag];
-    }
-    for (const key of ownKeys(ofFragments)) {
-      if (getOwnPropertyDescriptor(doc, key) === undefined) defineProperty(doc, key, ofFragments[key]);
-    }
-    setPrototypeOf(doc, prototype);
-  };
   const { HTMLDocument } = window;
   values.HTMLDocument = HTMLDocument;
   tag(HTMLDocument);

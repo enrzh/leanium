@@ -49,6 +49,8 @@ pub(crate) enum Reaction {
     Copied(NodeId),
     /// Moved by `moveBefore`.
     Moved(NodeId),
+    /// Came from the first document into the second.
+    Adopted(NodeId, NodeId, NodeId),
 }
 
 impl Reaction {
@@ -58,9 +60,19 @@ impl Reaction {
             | Reaction::Disconnected(n)
             | Reaction::Copied(n)
             | Reaction::Moved(n)
+            | Reaction::Adopted(n, ..)
             | Reaction::Attribute(n, ..) => *n,
         }
     }
+}
+
+/// See [`State::documents_between`].
+#[derive(Clone, Copy)]
+struct Between {
+    from: NodeId,
+    to: NodeId,
+    was: bool,
+    is: bool,
 }
 
 /// Why a node cannot be cloned.
@@ -488,6 +500,7 @@ impl State {
 
     /// Bookkeeping after `child` moved from `old` to `parent`.
     fn inserted(&mut self, old: Option<NodeId>, parent: NodeId, child: NodeId) {
+        let between = (!self.inert.is_empty()).then(|| self.documents_between(old, parent, child));
         if !self.made.is_empty() {
             self.made.remove(&child);
         }
@@ -496,8 +509,19 @@ impl State {
             self.record(MutationRecord::ChildRemoved { parent: old, child });
         }
         self.record(MutationRecord::ChildInserted { parent, child });
+        let between = between.filter(|_| !self.index.custom.is_empty());
+        if let Some(Between { from, to, was: true, .. }) = between {
+            // Of trees that the index does not know.
+            self.react_in(child, Reaction::Disconnected);
+            if from != to {
+                self.react_in(child, |n| Reaction::Adopted(n, from, to));
+            }
+        }
         match (self.index.bit(child), self.index.bit(parent)) {
             (false, true) => {
+                if let Some(Between { from, to, was: false, .. }) = between.filter(|b| b.from != b.to) {
+                    self.react_in(child, |n| Reaction::Adopted(n, from, to));
+                }
                 let policed = self.policy.on;
                 self.index
                     .connect(&self.doc, &mut self.wrappers, child, true, policed);
@@ -513,9 +537,41 @@ impl State {
             }
             _ => {}
         }
+        if let Some(Between { from, to, was, is }) = between.filter(|_| !self.index.bit(parent)) {
+            if from != to && !was {
+                self.react_in(child, |n| Reaction::Adopted(n, from, to));
+            }
+            if is {
+                self.react_in(child, Reaction::Connected);
+            }
+        }
         if self.policy.on {
             policy::text_changed(self, parent);
         }
+    }
+
+    /// Which documents a node goes from and to, and whether it was and is in
+    /// one without a window.
+    fn documents_between(&self, old: Option<NodeId>, parent: NodeId, child: NodeId) -> Between {
+        let root = self.doc.root();
+        let made = |n: NodeId| self.made.get(&n).copied();
+        let from = match old {
+            // A fragment tells for what was in it.
+            Some(old) => self.document_of(old),
+            None => made(child).unwrap_or(root),
+        };
+        let inert = |n| self.inert.contains_key(&self.doc.composed_root_node(n));
+        Between { from, to: self.document_of(parent), was: old.is_some_and(inert), is: inert(parent) }
+    }
+
+    /// Queues a reaction for each custom element in a tree.
+    fn react_in(&mut self, root: NodeId, reaction: impl Fn(NodeId) -> Reaction) {
+        let State { doc, index, .. } = self;
+        each(doc, root, false, |n, _| {
+            if index.is_custom(doc, n) {
+                index.reactions.push_back(reaction(n));
+            }
+        });
     }
 
     /// Whether `child` may become a child of `parent`, a document, before
@@ -1068,7 +1124,51 @@ impl State {
             true => root,
             false => *self.made.get(&root)?,
         };
-        self.inert.get(&document).map(|&xml| (document, xml))
+        self.inert.get(&document).map(|d| (document, d.mime != crate::state::HTML))
+    }
+
+    /// The document a node belongs to.
+    pub fn document_of(&self, node: NodeId) -> NodeId {
+        self.inert_document(node).map_or(self.doc.root(), |d| d.0)
+    }
+
+    /// The content type of a document.
+    pub fn content_type(&self, document: NodeId) -> &'static str {
+        if let Some(inert) = self.inert.get(&document) {
+            return inert.mime;
+        }
+        if self.doc.is_html_document() {
+            return crate::state::HTML;
+        }
+        match self.root_element(document).and_then(|e| self.doc.namespace(e)) {
+            Some(Namespace::Html) => "application/xhtml+xml",
+            Some(Namespace::Svg) => "image/svg+xml",
+            _ => "application/xml",
+        }
+    }
+
+    /// The root element of this document.
+    pub fn root_element(&self, document: NodeId) -> Option<NodeId> {
+        match self.inert.is_empty() || document == self.doc.root() {
+            true => self.doc.document_element(),
+            false => self.doc.first_element_child(document),
+        }
+    }
+
+    /// Whether names of elements and attributes keep their case here.
+    pub fn keeps_case(&self, node: NodeId) -> bool {
+        match self.inert_document(node) {
+            Some((_, xml)) => xml,
+            None => !self.doc.is_html_document(),
+        }
+    }
+
+    /// Notes which document a new node is for.
+    #[inline]
+    pub fn made_in(&mut self, document: NodeId, node: NodeId) {
+        if !self.inert.is_empty() && self.inert.contains_key(&document) {
+            self.made.insert(node, document);
+        }
     }
 
     /// Whether the markup of a node is XML.

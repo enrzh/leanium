@@ -127,3 +127,82 @@ fn customized_elements_without_an_interface() {
         ],
     );
 }
+
+#[test]
+fn documents_without_a_window_are_documents() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("d = document.implementation.createHTMLDocument('t'); x = document.implementation.createDocument(null, 'X'); h = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); 0", "0"),
+            ("[d, x, h].map((d) => [d.URL, d.contentType, d.readyState, d.compatMode, d.nodeType, d.nodeName, d.defaultView, d.location, d.characterSet, d.currentScript, d.activeElement].join()).join(' ')",
+             "about:blank,text/html,complete,CSS1Compat,9,#document,,,UTF-8,, about:blank,application/xml,complete,CSS1Compat,9,#document,,,UTF-8,, about:blank,application/xhtml+xml,complete,CSS1Compat,9,#document,,,UTF-8,,"),
+            ("[d.hasOwnProperty('nodeType'), d.hasOwnProperty('createElement'), d instanceof DocumentFragment, d.implementation === d.implementation, d.implementation === document.implementation, document.nodeType, document.nodeName].join()", "false,false,false,true,false,9,#document"),
+            // Functions work on every document.
+            ("e = document.createElement.call(d, 'I'); [e.localName, e.tagName, e.ownerDocument === d, e.isConnected, d.createTextNode('').ownerDocument === d, d.createComment('').ownerDocument === d, d.createDocumentFragment().ownerDocument === d, document.createElement('i').ownerDocument === document].join()", "i,I,true,false,true,true,true,true"),
+            ("[x, h].map((x) => { const e = x.createElement('Ab'); return [e.localName, e.tagName, e.namespaceURI, e.ownerDocument === x].join() }).join(' ')", "Ab,Ab,,true Ab,Ab,http://www.w3.org/1999/xhtml,true"),
+            ("[x.documentElement.nodeName, h.head, d.head.localName, d.body.localName, d.title, d.getElementsByTagName('title').length, d.querySelector('title').ownerDocument === d].join()", "X,,head,body,t,1,true"),
+            ("d.title = ' a  b '; [d.title, document.title, d.createRange().startContainer === d, d.getSelection(), d.createProcessingInstruction('a', 'b').ownerDocument === d].join()", "a b,,true,,true"),
+            ("d.head.nope = 1; [d.nope, d.cookie, (d.cookie = 'a=b', document.cookie), d.hasFocus(), d.hidden].join()", ",,,false,true"),
+        ],
+    );
+}
+
+#[test]
+fn custom_elements_between_documents() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("log = []; which = (d) => (d === document ? 'main' : d === o ? 'other' : '?'); \
+              class E extends HTMLElement { connectedCallback() { log.push('in') } disconnectedCallback() { log.push('out') } adoptedCallback(a, b) { log.push(which(a) + '>' + which(b)) } } \
+              customElements.define('x-e', E); o = document.implementation.createHTMLDocument(''); take = () => log.splice(0).join(); 0", "0"),
+            ("e = document.createElement('x-e'); o.body.append(e); take()", "main>other,in"),
+            ("o.head.append(e); take()", "out,in"),
+            ("e.remove(); take()", "out"),
+            ("document.body.append(e); take()", "other>main,in"),
+            ("o.body.append(e); take()", "out,main>other,in"),
+            ("document.body.append(e); take()", "out,other>main,in"),
+            ("f = document.createDocumentFragment(); f.append(e); take(); o.body.append(f); take()", "main>other,in"),
+            ("o.createElement('p').append(e); take()", "out"),
+            // Not made by the class there.
+            ("[o.createElement('x-e') instanceof E, o.createElementNS('http://www.w3.org/1999/xhtml', 'x-e') instanceof E].join()", "false,false"),
+            ("o.body.innerHTML = '<x-e></x-e>'; [o.body.firstChild instanceof E, take()].join()", "false,"),
+        ],
+    );
+}
+
+#[test]
+fn names_and_classes_of_custom_elements() {
+    let (mut js, _) = page("<body><p>");
+    check(
+        &mut js,
+        &[
+            ("attempt = (f) => { try { return f() ?? 'ok' } catch (e) { return e.name } }; def = (n) => attempt(() => { const F = function () {}; F.prototype = HTMLElement; customElements.define(n, F) }); 0", "0"),
+            ("[def('a-\\x0b'), def('a-\\u00a0'), def('a-\\0'), def('a- '), def('a-A'), def('a-/'), def('font-face')].join()", "ok,ok,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"),
+            ("seen = []; onerror = (m, u, l, c, e) => { seen.push(e.name); return true }; make = (n, C) => { customElements.define(n, C); const e = document.createElement(n); return [e.localName, e instanceof C, e instanceof HTMLUnknownElement].join() }; 0", "0"),
+            ("make('b-a', class extends HTMLElement { constructor() { super(); this.id = 'x' } })", "b-a,false,true"),
+            ("make('b-b', class extends HTMLElement { constructor() { return new Text('x') } })", "b-b,false,true"),
+            ("make('b-c', class extends HTMLElement { constructor() { return { a: 1 } } })", "b-c,false,true"),
+            ("make('b-d', class extends HTMLElement { constructor() { super(); this.append('x') } })", "b-d,false,true"),
+            ("make('b-e', class extends HTMLElement { constructor() { super(); this.id = 'x'; this.removeAttribute('id') } })", "b-e,true,false"),
+            ("make('b-f', class extends HTMLElement { constructor() { super(); throw new RangeError } })", "b-f,false,true"),
+            ("seen.join()", "NotSupportedError,TypeError,TypeError,NotSupportedError,RangeError"),
+        ],
+    );
+}
+
+#[test]
+fn ranges_records_and_filters_have_getters() {
+    let (mut js, _) = page("<p id=p>text</p>");
+    check(
+        &mut js,
+        &[
+            ("[Object.getPrototypeOf(Range) === NodeRange, Object.getPrototypeOf(NodeRange) === AbstractRange, 'startOffset' in AbstractRange.prototype, Range.length].join()", "true,true,true,0"),
+            ("r = new Range(); r.setStart(p.firstChild, 1); r.setEnd(p.firstChild, 3); s = new StaticRange(r); [r, s].map((r) => [r.startContainer.data, r.startOffset, r.endContainer.data, r.endOffset, r.collapsed].join()).join(' ')", "text,1,text,3,false text,1,text,3,false"),
+            ("[() => r.setStart(p), () => new NodeRange(), () => AbstractRange.prototype.startOffset].map((f) => { try { f(); return 'ok' } catch (e) { return e.name } }).join()", "TypeError,TypeError,TypeError"),
+            ("o = new MutationObserver(() => {}); o.observe(p, { attributes: true, childList: true }); p.title = 'x'; p.append('y'); [m, n] = o.takeRecords(); [m.type, m.target === p, m.attributeName, m.oldValue, n.addedNodes.length, n.removedNodes.length, m.hasOwnProperty('type')].join()", "attributes,true,title,,1,0,false"),
+            ("NodeFilter.SHOW_ALL = 1; NodeFilter.SHOW_ALL", "4294967295"),
+        ],
+    );
+}

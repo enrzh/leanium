@@ -202,7 +202,8 @@ pub(crate) struct State {
     pub names: RefCell<Option<((u64, u64), std::collections::HashSet<String>)>>,
     /// Counts changes of names and ids.
     pub name_version: u64,
-    pub inert: crate::fastmap::FastMap<NodeId, bool>,
+    /// Documents without a window: fragments that look like documents.
+    pub inert: crate::fastmap::FastMap<NodeId, Inert>,
     /// Which of those the roots of detached trees belong to.
     pub made: crate::fastmap::FastMap<NodeId, NodeId>,
     /// Functions the prelude hands back to native code.
@@ -228,6 +229,25 @@ pub(crate) struct State {
     pub source_bytes: usize,
     /// An empty list, kept for its memory.
     pub scratch: Vec<NodeId>,
+}
+
+/// A document without a window.
+pub(crate) struct Inert {
+    /// Its content type, one that `DOMParser` takes.
+    pub mime: &'static str,
+    pub url: Box<str>,
+}
+
+pub(crate) const HTML: &str = "text/html";
+
+impl Inert {
+    pub fn new(mime: &str, url: &str) -> Inert {
+        let known = [HTML, "text/xml", "application/xhtml+xml", "image/svg+xml"];
+        Inert {
+            mime: known.into_iter().find(|&k| k == mime).unwrap_or("application/xml"),
+            url: url.into(),
+        }
+    }
 }
 
 /// Detached wrappers tolerated before a collection pass is considered. A pass
