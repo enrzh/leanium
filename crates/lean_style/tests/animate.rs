@@ -1146,3 +1146,171 @@ fn what_is_new_starts_with_the_next_frame() {
     assert_eq!(p.get("a", "top"), "75px");
     assert_eq!(p.get("b", "left"), "75px");
 }
+
+/// Starts an animation of 100 ms from a script.
+fn short(
+    p: &mut Page,
+    id: &str,
+    part: AnimatedPart,
+    css: &str,
+    fill: AnimationFill,
+) -> AnimationId {
+    let node = p.id(id);
+    let frame = AnimationFrame {
+        css: css.into(),
+        ..Default::default()
+    };
+    let timing = EffectTiming {
+        duration: 100.0,
+        fill,
+        ..Default::default()
+    };
+    let frames = [frame.clone(), frame];
+    p.map
+        .animate(&p.cx, node, part, &frames, timing, Composite::Replace)
+        .unwrap()
+}
+
+#[test]
+fn nothing_asks_for_frames_for_ever() {
+    use AnimatedPart::{Before, Element};
+    let quiet = |p: &mut Page, now: f64, why: &str| {
+        p.tick(now);
+        p.tick(now + 1.0);
+        assert_eq!(p.next(), None, "{why}");
+    };
+    let html = "<style>.b::before { content: 'x' }</style>
+                <div id=o><p id=a class=b style='opacity: .5'>x</div>";
+    for css in ["opacity: 1", "font-size: 40px", "--x: 1"] {
+        // It ends, its target goes, and later nobody has it any more.
+        let mut p = Page::new(html);
+        let id = short(&mut p, "a", Element, css, AnimationFill::None);
+        p.tick(0.0);
+        p.tick(200.0);
+        p.tick(300.0);
+        p.map.forget_animation(&p.cx, id);
+        quiet(&mut p, 400.0, "forgotten");
+        assert_eq!(p.style("a").rare.opacity, 0.5);
+
+        // Forgotten before the frame that would show the end of it.
+        let id = short(&mut p, "a", Element, css, AnimationFill::None);
+        p.tick(420.0);
+        p.cx.now = Some(600.0);
+        p.map.forget_animation(&p.cx, id);
+        quiet(&mut p, 600.0, "forgotten early");
+        assert_eq!(p.style("a").rare.opacity, 0.5);
+        assert_eq!(p.style("a").text.font_size, 16.0);
+
+        // Cancelled, and only then forgotten.
+        let id = short(&mut p, "a", Element, css, AnimationFill::Both);
+        p.tick(650.0);
+        p.map.cancel_animation(&p.cx, id).unwrap();
+        quiet(&mut p, 700.0, "cancelled");
+        assert_eq!(p.style("a").rare.opacity, 0.5);
+        p.map.forget_animation(&p.cx, id);
+        quiet(&mut p, 710.0, "cancelled and forgotten");
+
+        // Hidden by a later one.
+        let first = short(&mut p, "a", Element, css, AnimationFill::Both);
+        let second = short(&mut p, "a", Element, css, AnimationFill::Both);
+        p.tick(720.0);
+        quiet(&mut p, 900.0, "replaced");
+        p.map.forget_animation(&p.cx, first);
+        quiet(&mut p, 910.0, "replaced and forgotten");
+        p.map.cancel_animation(&p.cx, second).unwrap();
+        p.map.forget_animation(&p.cx, second);
+        quiet(&mut p, 920.0, "all gone");
+
+        // On a pseudo-element that goes, and on one that never was.
+        let one = short(&mut p, "a", Before, css, AnimationFill::Both);
+        p.tick(930.0);
+        p.set("a", "class", "");
+        quiet(&mut p, 1100.0, "no pseudo-element");
+        p.map.forget_animation(&p.cx, one);
+        quiet(&mut p, 1110.0, "no pseudo-element, forgotten");
+        let one = short(&mut p, "a", Before, css, AnimationFill::None);
+        quiet(&mut p, 1300.0, "never a pseudo-element");
+        p.map.forget_animation(&p.cx, one);
+        quiet(&mut p, 1310.0, "never a pseudo-element, forgotten");
+
+        // Waiting for a frame when it goes.
+        let one = short(&mut p, "a", Element, css, AnimationFill::None);
+        p.cx.between_frames = true;
+        p.set("o", "style", "transition: opacity 1s; opacity: 0");
+        p.set("o", "style", "opacity: 0");
+        p.map.cancel_animation(&p.cx, one).unwrap();
+        p.map.forget_animation(&p.cx, one);
+        p.cx.between_frames = false;
+        p.tick(1400.0);
+        quiet(&mut p, 2500.0, "waited");
+
+        // The element goes, with its animation before or after it.
+        let one = short(&mut p, "a", Element, css, AnimationFill::Both);
+        p.tick(2510.0);
+        let n = p.id("a");
+        let change = StyleChange::removed(&p.doc, n).unwrap();
+        p.doc.remove(n).unwrap();
+        p.restyle(&[change]);
+        quiet(&mut p, 2700.0, "removed");
+        p.map.forget_animation(&p.cx, one);
+        quiet(&mut p, 2710.0, "removed and forgotten");
+    }
+}
+
+#[test]
+fn what_is_not_displayed_asks_for_no_frames() {
+    let mut p = Page::new("<div id=o style='display: none'><p id=a>x</div>");
+    for skip in [false, true] {
+        p.cx.skip_hidden = skip;
+        p.map = compute_styles_with(&p.doc, &p.cx, &p.sheets);
+        let start = p.cx.now.unwrap();
+        let one = short(
+            &mut p,
+            "a",
+            AnimatedPart::Element,
+            "opacity: 0",
+            AnimationFill::Both,
+        );
+        p.tick(start + 1.0);
+        p.tick(start + 200.0);
+        p.tick(start + 201.0);
+        assert_eq!(p.next(), None);
+        // It is there once it is displayed.
+        p.set("o", "style", "");
+        assert_eq!(p.style("a").rare.opacity, 0.0);
+        p.map.cancel_animation(&p.cx, one).unwrap();
+        p.tick(start + 210.0);
+        assert_eq!(p.style("a").rare.opacity, 1.0);
+        p.set("o", "style", "display: none");
+        p.map.forget_animation(&p.cx, one);
+        p.tick(start + 220.0);
+        p.tick(start + 221.0);
+        assert_eq!(p.next(), None);
+    }
+}
+
+#[test]
+fn a_replaced_animation_comes_back_to_an_element_at_rest() {
+    let mut p = Page::new("<p id=a style='transition: opacity 1s'>x");
+    let part = AnimatedPart::Element;
+    let [first, second] =
+        [0; 2].map(|_| short(&mut p, "a", part, "opacity: .25", AnimationFill::Both));
+    p.tick(0.0);
+    p.tick(200.0);
+    p.map.cancel_animation(&p.cx, second).unwrap();
+    p.map.forget_animation(&p.cx, second);
+    p.tick(210.0);
+    p.tick(220.0);
+    let is = p.map.animation(&p.cx, first).unwrap().replace;
+    assert_eq!(is, ReplaceState::Removed);
+    p.map.persist_animation(&p.cx, first).unwrap();
+    // It sets the property again, so there is no transition.
+    p.set("a", "style", "transition: opacity 1s; opacity: .5");
+    let events = p.tick(230.0);
+    assert!(
+        events.iter().all(|e| !e.starts_with("transition")),
+        "{events:?}"
+    );
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    assert_eq!(p.next(), None);
+}

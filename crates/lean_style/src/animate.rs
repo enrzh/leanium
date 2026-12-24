@@ -818,6 +818,22 @@ struct Target {
     tag: Option<Atom>,
 }
 
+impl Target {
+    fn new(key: Key) -> Target {
+        Target {
+            key,
+            animations: Vec::new(),
+            base: NONE,
+            slot: NONE,
+            stacks: Vec::new(),
+            cost: Cost::Restyle,
+            inherits: false,
+            made_for: None,
+            tag: None,
+        }
+    }
+}
+
 /// Keyframes with the values that they have for some style: many elements and
 /// many animations of one share them.
 #[derive(Default)]
@@ -933,17 +949,7 @@ impl Animations {
         if index as usize == self.all.len() {
             self.all.push(None);
         }
-        let target = self.targets.entry(key).or_insert_with(|| Target {
-            key,
-            animations: Vec::new(),
-            base: NONE,
-            slot: NONE,
-            stacks: Vec::new(),
-            cost: Cost::Restyle,
-            inherits: false,
-            made_for: None,
-            tag: None,
-        });
+        let target = self.targets.entry(key).or_insert_with(|| Target::new(key));
         if target.animations.len() >= MAX_PER_ELEMENT {
             self.free.push(index);
             return None;
@@ -958,9 +964,9 @@ impl Animations {
     fn attach(&mut self, index: u32) {
         let of = |i: &u32| self.all.get(*i as usize).and_then(Option::as_ref);
         let Some(new) = of(&index) else { return };
-        let Some(target) = self.targets.get_mut(&new.key) else {
-            return;
-        };
+        // It may be gone if nothing else moves there.
+        let target = self.targets.entry(new.key);
+        let target = target.or_insert_with(|| Target::new(new.key));
         let before = |i: &u32| of(i).is_none_or(|o| o.order <= new.order);
         let place = target.animations.partition_point(before);
         target.animations.insert(place, index);
@@ -2690,6 +2696,7 @@ impl StyleMap {
         let Some(mut all) = self.animations.take() else {
             return;
         };
+        let has_clock = now.is_some_and(f64::is_finite);
         let now = now.unwrap_or(0.0);
         let mut gone: Vec<Key> = Vec::new();
         let mut look = |key: &Key, t: &Target| {
@@ -2738,6 +2745,12 @@ impl StyleMap {
             if t.animations.is_empty() {
                 all.targets.remove(&key);
             }
+        }
+        // Whoever was to be styled again has been, or has no style now. Then
+        // it gets one with all that animates it when it is displayed. Nothing
+        // may stay, or there would be a next frame for ever.
+        if has_clock {
+            all.dirty.clear();
         }
         self.animations = Some(all);
     }
