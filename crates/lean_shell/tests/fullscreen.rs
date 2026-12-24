@@ -548,7 +548,7 @@ fn a_page_with_many_elements() {
         p.answer(FullscreenAnswer::Left);
         println!("left in {:?}", t.elapsed());
         // Many changes of the top layer, with and without an element below them.
-        let mut raise = |p: &mut Page| {
+        let raise = |p: &mut Page| {
             let t = Instant::now();
             p.eval("window.all ??= [...document.querySelectorAll('p')].slice(0, 1000); for (const e of all) { e.popover = 'manual'; e.showPopover() } 1");
             let took = t.elapsed();

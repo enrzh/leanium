@@ -2111,3 +2111,30 @@ fn hosts_of_pictures_behind_a_script() {
         assert_eq!((*reached.lock().unwrap() > 0, *private.lock().unwrap()), (own, 0), "{policy}");
     }
 }
+
+/// No server has sent a `data:` document, so it has the policies of the document
+/// around it. A frame cannot lead itself there.
+#[test]
+fn data_frames_have_the_policies_of_the_page() {
+    let probe = |name: &str| format!("data:text/html,<body onload=\"parent.postMessage('{name} ran', '*')\"><script>parent.postMessage('{name} ran', '*')</script><img src=http://c.test/{name}.png>");
+    let strict = "content-security-policy: script-src 'nonce-n'; img-src 'none'; frame-src data: b.test";
+    let page = format!("<script nonce=n>const heard = []; onmessage = (e) => heard.push(e.data);</script><iframe id=f src=\"{}\"></iframe>", probe("own").replace('"', "&quot;"));
+    let plain = format!("<script>const heard = []; onmessage = (e) => heard.push(e.data);</script><iframe id=f src=\"{}\"></iframe>", probe("free").replace('"', "&quot;"));
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("strict") => html(strict, &page),
+        Some("plain") => html("", &plain),
+        _ => (200, "content-type: image/png".into(), String::new()),
+    });
+    for (at, name, runs) in [("strict", "own", false), ("plain", "free", true)] {
+        visit(&w.client, &Navigation::to(format!("http://a.test/{at}")), |p| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(20));
+                p.settle();
+            }
+            let want = if runs { format!("{name} ran,{name} ran") } else { String::new() };
+            assert_eq!(p.eval("heard.join()"), want, "{at}");
+            let png = w.outside.urls().iter().any(|u| u.contains(&format!("{name}.png")));
+            assert_eq!(png, runs, "{at}");
+        });
+    }
+}

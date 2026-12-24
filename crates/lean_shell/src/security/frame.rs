@@ -210,8 +210,14 @@ impl Embedding {
 
     /// The document at `url` as the frame has it.
     pub fn document(&self, url: &Url, headers: &[(String, String)], space: Option<AddressSpace>) -> PageSecurity {
-        let space = if url.scheme() == "data" { Some(self.framing.space) } else { space };
-        self.enclose(PageSecurity::new(url, headers, space))
+        if url.scheme() != "data" {
+            return self.enclose(PageSecurity::new(url, headers, space));
+        }
+        // No server has sent it, so it has the policies of the page. Nobody else
+        // can lead a frame there.
+        let mut page = PageSecurity::new(url, headers, Some(self.framing.space));
+        page.confine(&self.by.policies);
+        self.enclose(page)
     }
 
     /// A document that is in the page: it is of the same origin and under the
@@ -287,7 +293,7 @@ impl PageSecurity {
         self.partition().map_or_else(|| self.origin.site(), |p| p.key)
     }
 
-    /// Puts the document into sandboxes.
+    /// Puts the document into sandboxes, or under other policies.
     fn confine(&mut self, sandboxes: &[Policy]) {
         for s in sandboxes {
             if !self.policies.contains(s) {
