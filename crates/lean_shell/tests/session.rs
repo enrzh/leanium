@@ -1468,3 +1468,61 @@ fn documents_know_their_encoding() {
         assert_eq!(p.eval("frames[0].document.characterSet"), "UTF-8");
     }
 }
+
+/// What the user has filled in or tried to send shows whether it is valid, for
+/// style sheets and for script, and nothing before that.
+#[test]
+fn controls_say_whether_they_are_valid() {
+    let html = "<style>:user-invalid{color:rgb(255,0,0)}:user-valid{color:rgb(0,0,255)}</style>
+        <form action='data:text/html,sent'><input id=a required><input id=b type=email value=x><input id=c disabled required>
+        <button id=s>send</button><button id=r type=reset>reset</button></form><p id=o>
+        <script>let heard='';document.addEventListener('invalid',e=>heard+=e.target.id,true);
+        const state=()=>[...document.querySelectorAll('input')].map(e=>(e.matches(':user-invalid')?'-':'')+(e.matches(':user-valid')?'+':'')+
+            {'rgb(255, 0, 0)':'r','rgb(0, 0, 255)':'b'}[getComputedStyle(e).color]).join()</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        p.click_on("#a");
+        assert_eq!(p.eval("a.matches(':focus-visible')+' '+s.matches(':focus-visible')"), "true false");
+        p.type_text("hey");
+        assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        p.click_on("#b");
+        assert_eq!(p.eval("state()"), "+b,undefined,undefined");
+        // While it is changed again, it follows.
+        p.click_on("#a");
+        for _ in 0..3 {
+            p.key(Key::Backspace);
+        }
+        assert_eq!(p.eval("state()"), "-r,undefined,undefined");
+        p.type_text("x");
+        assert_eq!(p.eval("state()"), "+b,undefined,undefined");
+        p.click_on("#s");
+        assert_eq!(p.eval("heard+' '+state()"), "b +b,-r,undefined");
+        assert!(p.navigations().is_empty());
+        p.click_on("#r");
+        assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        // Whoever gets the id of one that is gone is not judged.
+        p.click_on("#s");
+        assert_eq!(p.eval("state()"), "-r,-r,undefined");
+        for _ in 0..3 {
+            p.eval("for (const e of document.querySelectorAll('input')) e.remove()");
+            p.settle();
+            p.eval("for (let i=0;i<3;i++) document.forms[0].prepend(Object.assign(document.createElement('input'),{required:true}))");
+            assert_eq!(p.eval("state()"), "undefined,undefined,undefined");
+        }
+    });
+}
+
+#[test]
+fn many_controls_are_judged_in_time() {
+    let html = "<form action='data:text/html,sent'><button id=s>send</button><input id=a required><div id=all></div></form>
+        <script>all.innerHTML='<input required>'.repeat(5000)</script>";
+    with(html, |p| {
+        let start = Instant::now();
+        p.click_on("#s");
+        assert_eq!(p.eval("document.querySelectorAll(':user-invalid').length"), "5001");
+        p.click_on("#a");
+        p.type_text("hello");
+        assert_eq!(p.eval("document.querySelectorAll(':user-invalid').length"), "5000");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    });
+}

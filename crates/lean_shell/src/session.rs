@@ -2326,6 +2326,7 @@ impl<'a> PageSession<'a> {
         }
         if m.overflowed {
             self.look_again(&m);
+            self.acquit_all();
             self.pending.all = true;
             self.pending.more_freed = true;
             self.pending.layout = true;
