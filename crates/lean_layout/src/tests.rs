@@ -1704,6 +1704,54 @@ fn everything_in_an_element_is_larger() {
 }
 
 #[test]
+fn lines_follow_the_shape_of_a_float() {
+    let html = |style: &str| {
+        let lines: String = (0..6)
+            .map(|i| {
+                format!("<b id=l{i} style='display:inline-block;vertical-align:top;width:5px;height:20px'></b><br>")
+            })
+            .collect();
+        format!(
+            "<body style='margin:0;width:300px;font-size:0;line-height:20px'>
+             <div style='float:left;width:100px;height:100px;{style}'></div>{lines}"
+        )
+    };
+    let xs = |style: &str| -> Vec<f32> {
+        let p = page(&html(style));
+        (0..6).map(|i| p.rect(&format!("l{i}")).x.round()).collect()
+    };
+    assert_eq!(xs(""), [100.0, 100.0, 100.0, 100.0, 100.0, 0.0]);
+    // The widest place in each line: 50 + sqrt(50² - 30²) is at 20 from the top.
+    assert_eq!(
+        xs("shape-outside:circle(50%)"),
+        [90.0, 99.0, 100.0, 99.0, 90.0, 0.0]
+    );
+    assert_eq!(
+        xs("border-radius:50%;shape-outside:border-box"),
+        [90.0, 99.0, 100.0, 99.0, 90.0, 0.0]
+    );
+    // Half a circle has nothing in the last lines.
+    assert_eq!(
+        xs("shape-outside:inset(0 40% 60% 0)"),
+        [60.0, 60.0, 0.0, 0.0, 0.0, 0.0]
+    );
+    let slope = "shape-outside:polygon(0 0,100px 0,0 100px)";
+    assert_eq!(xs(slope), [100.0, 80.0, 60.0, 40.0, 20.0, 0.0]);
+    // A margin goes around the shape, but not out of the float.
+    let more = xs("shape-outside:inset(20px 50px 40px 0);shape-margin:10px");
+    assert_eq!(more, [60.0, 60.0, 60.0, 60.0, 0.0, 0.0]);
+    assert_eq!(xs("shape-outside:inset(0);shape-margin:10px")[0], 100.0);
+    // Boxes with their own floats stay away from all of it, and floats, too.
+    for own in ["overflow:hidden", "float:left"] {
+        let p = page(&format!(
+            "<body style='margin:0;width:300px'><div style='float:left;width:100px;height:100px;{slope}'></div>
+             <div id=o style='{own};width:50px;height:50px;margin:0'></div>"
+        ));
+        assert_eq!(p.rect("o").x, 100.0, "{own}");
+    }
+}
+
+#[test]
 fn which_line_a_block_stands_on() {
     let y = |style: &str| {
         let p = page(&format!(

@@ -4,12 +4,12 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    Affine, BlendMode, BorderSide, Color, CornerRadii, Decoration, DecorationLines, DisplayList,
-    Filter, FontContext, LineStyle, Point, PositionedGlyph, Rect, Sampling,
+    Affine, BlendMode, BorderSide, Color, Decoration, DecorationLines, DisplayList, Filter,
+    FontContext, LineStyle, Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
     BackgroundBox, ClipPath, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage,
-    Position, ShapeRadius, TextDecorationStyle, Visibility,
+    Position, TextDecorationStyle, Visibility,
 };
 
 use crate::apart::{Around, Parting, Stays};
@@ -18,7 +18,7 @@ use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
 use crate::finish::{is_item, page_transform, stacks, transform};
 use crate::hit::Probe;
-use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
+use crate::paint_box::{color, inner_radii, intersect, radii, rounded, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
 use crate::words::{gaps, until_gap};
@@ -395,49 +395,6 @@ impl<'a> Painter<'a> {
 
     fn enter_shape(&mut self, shape: &ClipPath, r: Rect) -> bool {
         let (area, round) = match shape {
-            ClipPath::Inset(by, corners) => {
-                let across = |i: usize| finite(by[i].resolve(r.width));
-                let down = |i: usize| finite(by[i].resolve(r.height));
-                let area = Rect::new(
-                    r.x + across(3),
-                    r.y + down(0),
-                    (r.width - across(1) - across(3)).max(0.0),
-                    (r.height - down(0) - down(2)).max(0.0),
-                );
-                (area, crate::paint_box::fitting(corners.each_ref(), r, area))
-            }
-            ClipPath::Circle(radius, at) => {
-                let (x, y) = (
-                    finite(at.x.resolve(r.width)),
-                    finite(at.y.resolve(r.height)),
-                );
-                let sides = [x.abs(), (r.width - x).abs(), y.abs(), (r.height - y).abs()];
-                let radius = match radius {
-                    ShapeRadius::ClosestSide => sides.into_iter().fold(f32::INFINITY, f32::min),
-                    ShapeRadius::FarthestSide => sides.into_iter().fold(0.0, f32::max),
-                    ShapeRadius::Length(l) => l.resolve(r.width.hypot(r.height) / 2f32.sqrt()),
-                };
-                oval(r, (x, y), (radius, radius))
-            }
-            ClipPath::Ellipse(radii, at) => {
-                let radius = |radius: &ShapeRadius, at: f32, size: f32| match radius {
-                    ShapeRadius::ClosestSide => at.abs().min((size - at).abs()),
-                    ShapeRadius::FarthestSide => at.abs().max((size - at).abs()),
-                    ShapeRadius::Length(l) => l.resolve(size),
-                };
-                let (x, y) = (
-                    finite(at.x.resolve(r.width)),
-                    finite(at.y.resolve(r.height)),
-                );
-                oval(
-                    r,
-                    (x, y),
-                    (
-                        radius(&radii[0], x, r.width),
-                        radius(&radii[1], y, r.height),
-                    ),
-                )
-            }
             ClipPath::Polygon(points, even_odd) => {
                 let place = |(x, y): &(LengthPercentage, LengthPercentage)| {
                     Point::new(
@@ -453,7 +410,10 @@ impl<'a> Painter<'a> {
                 let path = lean_paint::ClipPath::svg_path(data, origin, *even_odd);
                 return path.is_some_and(|p| self.enter_path(p));
             }
-            ClipPath::Other => return false,
+            _ => match rounded(shape, r) {
+                Some(v) => v,
+                None => return false,
+            },
         };
         match &mut self.probe {
             Some(p) => p.enter(area),
@@ -1966,22 +1926,4 @@ fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
         }
     }
     (before, after)
-}
-
-/// A box around an ellipse in `r`, and the corners that make it one.
-fn oval(r: Rect, at: (f32, f32), radii: (f32, f32)) -> (Rect, CornerRadii) {
-    let radii = (finite(radii.0).max(0.0), finite(radii.1).max(0.0));
-    let area = Rect::new(
-        r.x + at.0 - radii.0,
-        r.y + at.1 - radii.1,
-        2.0 * radii.0,
-        2.0 * radii.1,
-    );
-    let round = CornerRadii {
-        top_left: radii,
-        top_right: radii,
-        bottom_right: radii,
-        bottom_left: radii,
-    };
-    (area, round)
 }

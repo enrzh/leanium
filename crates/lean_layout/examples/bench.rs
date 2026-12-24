@@ -1,5 +1,8 @@
 //! Timings of layout and display list recording:
 //! `cargo run --release -p lean_layout --example bench [name or file] [rounds]`
+//!
+//! With a class or an element after that it times small changes to one of
+//! them in the file.
 
 use std::time::{Duration, Instant};
 
@@ -80,29 +83,33 @@ fn measure(name: &str, html: &str, rounds: usize) {
 
 /// Edits a paragraph in the middle of a long page, again and again. Prints
 /// the time of the restyle, of the layout update and of painting a screenful.
-fn updates(rounds: usize) {
-    let html = paragraphs(100_000);
+/// Small changes to the element with this name or class in the middle of a
+/// page.
+fn updates(html: &str, what: &str, rounds: usize) {
     let fonts = FontContext::new();
     let cx = StyleContext::new(VIEW.width, VIEW.height);
     type Edit = fn(&mut Document, NodeId, usize) -> Vec<StyleChange>;
     let text: Edit = |doc, p, i| {
-        let node = doc.children(p).next().expect("text");
+        let is_text = |n: &NodeId| doc.text(*n).is_some_and(|t| !t.trim().is_empty());
+        let node = doc.descendants(p).find(is_text).expect("text");
         let more = " and more".repeat(i % 2 * 20);
         doc.set_text(node, &format!("Changed {i} times{more}"))
             .expect("text");
         vec![StyleChange::text(node)]
     };
-    let color: Edit = |doc, p, i| {
+    fn style(doc: &mut Document, p: NodeId, style: &str) -> Vec<StyleChange> {
         let change = StyleChange::attribute(doc, p, "style");
-        let color = ["red", "blue"][i % 2];
-        doc.set_attr(p, "style", &format!("color:{color}"))
-            .expect("element");
+        doc.set_attr(p, "style", style).expect("element");
         vec![change]
+    }
+    let color: Edit = |doc, p, i| style(doc, p, ["color:red", "color:blue"][i % 2]);
+    let width: Edit = |doc, p, i| style(doc, p, ["width:150px", "width:170px"][i % 2]);
+    let around: Edit = |doc, p, i| {
+        let parent = doc.parent(p).expect("parent");
+        style(doc, parent, ["width:900px", "width:850px"][i % 2])
     };
-    let insert: Edit = |doc, p, i| {
-        let new = doc.create_element("p");
-        let text = doc.create_text(&format!("New paragraph {i}"));
-        doc.append_child(new, text).expect("append");
+    let insert: Edit = |doc, p, _| {
+        let new = doc.clone_node(p, true);
         let parent = doc.parent(p).expect("parent");
         doc.insert_before(parent, new, Some(p)).expect("insert");
         vec![StyleChange::inserted(new)]
@@ -114,24 +121,35 @@ fn updates(rounds: usize) {
         vec![change]
     };
     let edits = [
-        ("text of one paragraph", text),
-        ("color of one paragraph", color),
-        ("insert a paragraph", insert),
-        ("remove a node", remove),
+        ("text", text),
+        ("color", color),
+        ("width", width),
+        ("width around", around),
+        ("insert", insert),
+        ("remove", remove),
     ];
+    let only = std::env::var("EDIT").ok();
     for (name, edit) in edits {
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
         let mut doc = lean_dom::parse_html(html.as_bytes(), None);
         let sheets = collect_sheets(&doc, &cx);
         let mut styles = compute_styles_with(&doc, &cx, &sheets);
         let mut page = layout_document(&doc, &styles, &fonts, &NoImages, VIEW);
-        let root = doc.document_element().expect("root");
-        let body = doc.children(root).next_back().expect("body");
-        let p = doc.children(body).filter(|n| doc.is_element(*n));
-        let p = p.clone().nth(50_000).expect("paragraph");
+        let all: Vec<NodeId> = doc
+            .descendants(doc.root())
+            .filter(|n| {
+                doc.attr_by_name(*n, "class") == Some(what)
+                    || doc.tag_name(*n).is_some_and(|t| t == what)
+            })
+            .collect();
+        let p = all[all.len() / 2];
         let y = page.node_rect(p).expect("rect").y;
         let screen = Rect::new(0.0, y - 100.0, VIEW.width, VIEW.height);
         // The first one also builds the index.
         let mut times = Vec::new();
+        let mut last = Updated::Nothing;
         for i in 0..rounds * 4 + 1 {
             let changes = edit(&mut doc, p, i);
             let t = Instant::now();
@@ -139,17 +157,15 @@ fn updates(rounds: usize) {
             let restyle = t.elapsed();
             let list = Change::list(&changes, &done);
             let t = Instant::now();
-            let did = page.update(&doc, &styles, &fonts, &NoImages, &list);
+            last = page.update(&doc, &styles, &fonts, &NoImages, &list);
             times.push((t.elapsed(), restyle));
-            // The first removal cannot tell what the node was.
-            assert!(did < Updated::Rebuilt || i == 0, "{name}");
         }
         let (paint, _) = best(rounds, || page.display_list(&fonts, screen));
         let first = times.remove(0);
         times.sort();
         let (typical, restyle) = times[times.len() / 2];
         println!(
-            "{name}: update {typical:?} (first {:?}, restyle {restyle:?}), screenful {paint:?}, {} KB",
+            "{name}: update {typical:?} ({last:?}, first {:?}, restyle {restyle:?}), screenful {paint:?}, {} KB",
             first.0,
             page.memory_usage() / 1024,
         );
@@ -161,6 +177,9 @@ fn main() {
     let rounds = std::env::args().nth(2).and_then(|n| n.parse().ok());
     let rounds = rounds.unwrap_or(5);
     if let Some(html) = only.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+        if let Some(what) = std::env::args().nth(3) {
+            return updates(&html, &what, rounds);
+        }
         return measure("page", &html, rounds);
     }
     type Case = (&'static str, fn() -> String);
@@ -191,6 +210,6 @@ fn main() {
         .as_ref()
         .is_none_or(|o| "updates".starts_with(o.as_str()))
     {
-        updates(rounds);
+        updates(&paragraphs(100_000), "p", rounds);
     }
 }

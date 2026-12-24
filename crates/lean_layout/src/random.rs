@@ -102,6 +102,8 @@ pub const PROPS: &[&str] = &[
     "field-sizing:content",
     "orphans:3;widows:4",
     "zoom:1.5",
+    "float:left;width:60px;height:50px;shape-outside:circle();shape-margin:5px",
+    "float:right;width:60px;height:50px;shape-outside:polygon(0 50%,100% 0,100% 100%)",
     "baseline-source:first",
     "baseline-source:last",
     "text-indent:40px",

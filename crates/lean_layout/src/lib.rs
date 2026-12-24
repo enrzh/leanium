@@ -60,6 +60,7 @@ mod random;
 mod scroll;
 #[cfg(test)]
 mod scroll_tests;
+mod shape;
 mod skip;
 mod slices;
 mod subgrid;

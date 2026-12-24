@@ -1082,7 +1082,7 @@ impl Engine<'_> {
             let same = |l: &&Lined| {
                 l.fits(cw)
                     && (l.left, l.ch) == (cx - px, ch)
-                    && fl.floats.shape(cx, fl.here(), l.h) == l.floats
+                    && fl.floats.for_lines().shape(cx, fl.here(), l.h) == l.floats
             };
             if let Some(l) = self.memory.lines(id).filter(same).copied() {
                 fl.settle();
@@ -1143,7 +1143,7 @@ impl Engine<'_> {
                 return;
             }
             if alone && full && fl.floats.count() == count {
-                let floats = fl.floats.shape(cx, y, fl.y - y);
+                let floats = fl.floats.for_lines().shape(cx, y, fl.y - y);
                 let lines = Lined {
                     w: cw,
                     left: cx - px,
@@ -1301,7 +1301,7 @@ impl Engine<'_> {
         let mut strut = font.line_height().max(1.0);
         let mut indent = finite(st.text.text_indent.resolve(cw));
         let space = |fl: &Flow, strut: f32| {
-            let (l, r) = fl.floats.space(fl.y, strut);
+            let (l, r) = fl.floats.for_lines().space(fl.y, strut);
             (cx.max(l), (cx + cw).min(r))
         };
         let rtl = st.text.direction == Direction::Rtl;
@@ -1454,7 +1454,7 @@ impl Engine<'_> {
                 }
                 // Nothing on the line yet.
                 if l > cx || r < cx + cw {
-                    if let Some(y) = fl.floats.below(fl.y) {
+                    if let Some(y) = fl.floats.for_lines().below(fl.y) {
                         fl.y = y;
                         (l, r) = space(fl, strut);
                         continue;
