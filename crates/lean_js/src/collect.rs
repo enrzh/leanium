@@ -66,6 +66,7 @@ fn finish(scope: &mut v8::PinScope, shared: &Shared, candidates: Vec<Candidate>)
     crate::canvas::sweep(shared);
     crate::media::sweep(shared);
     let state = &mut *shared.state.borrow_mut();
+    state.decoders.sweep();
     let freed = state.collections.sweep();
     scope.adjust_amount_of_external_allocated_memory(-freed);
     v8::scope!(let scope, scope);
