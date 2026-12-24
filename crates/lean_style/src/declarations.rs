@@ -421,8 +421,6 @@ const AWAITED: &[&str] = &[
     "offset",
     "overflow-clip-margin",
     "shape-image-threshold",
-    "shape-margin",
-    "shape-outside",
     "text-emphasis",
     "view-transition-name",
 ];
