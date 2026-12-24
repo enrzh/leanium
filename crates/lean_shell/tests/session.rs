@@ -1541,7 +1541,22 @@ fn elements_from_a_point_are_those_on_top() {
         assert_eq!(p.eval("document.elementFromPoint(210,20).id"), "f");
         // Cut off, so nobody can click there.
         assert_eq!(p.eval("document.elementFromPoint(210,120).tagName"), "HTML");
+        assert_eq!(p.eval("all(210,120)"), "HTML");
         assert_eq!(p.eval("b.style.zIndex=4;document.elementFromPoint(50,50).id"), "b");
+        // The place is one in the window.
+        assert_eq!(p.eval("e.style.top='1000px';document.body.style.height='3000px';scrollTo(0,990);all(210,20)"), "f,e,BODY,HTML");
+        assert_eq!(p.eval("scrollTo(0,0);all(210,20)"), "BODY,HTML");
+    });
+}
+
+#[test]
+fn many_elements_at_a_point_are_found_in_time() {
+    let html = "<div id=o></div><script>o.innerHTML='<p>a<b>b</b></p>'.repeat(5000)</script>";
+    with(html, |p| {
+        p.eval("document.elementFromPoint(20,20).tagName");
+        let start = Instant::now();
+        assert_eq!(p.eval("let n=0;for(let i=0;i<20;i++)n+=document.elementsFromPoint(20,20).length>0;n"), "20");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     });
 }
 
