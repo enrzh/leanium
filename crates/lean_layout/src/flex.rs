@@ -581,9 +581,25 @@ fn plain(s: &Dim) -> Dim {
 }
 
 /// Tracks that refer to a size that is not known behave as `auto`, which
-/// `taffy` only half does.
-fn open_tracks(list: &mut [GridTemplateComponent<Name>], auto: &mut [TrackSizingFunction]) {
-    let open = |t: &mut TrackSizingFunction| {
+/// `taffy` only half does. Those that are repeated as often as there is room
+/// for refer to the least size, if there is one, which decides how often;
+/// without any limit it is once.
+fn open_tracks(
+    list: &mut [GridTemplateComponent<Name>],
+    auto: &mut [TrackSizingFunction],
+    least: f32,
+    limited: bool,
+) {
+    let part = |p: f32| p * least;
+    let open = |t: &mut TrackSizingFunction, repeated: bool| {
+        if repeated && least > 0.0 {
+            if t.min.uses_percentage() {
+                t.min = MinTrackSizingFunction::length(part(t.min.into_raw().value()));
+            }
+            if t.max.uses_percentage() && !t.max.is_intrinsic() {
+                t.max = MaxTrackSizingFunction::length(part(t.max.into_raw().value()));
+            }
+        }
         if t.min.uses_percentage() {
             t.min = MinTrackSizingFunction::auto();
         }
@@ -594,13 +610,25 @@ fn open_tracks(list: &mut [GridTemplateComponent<Name>], auto: &mut [TrackSizing
             };
         }
     };
+    let relative = |t: &GridTemplateComponent<Name>| match t {
+        GridTemplateComponent::Single(t) => t.min.uses_percentage() || t.max.uses_percentage(),
+        GridTemplateComponent::Repeat(_) => false,
+    };
+    let once = !limited && least <= 0.0 && list.iter().any(relative);
     for t in list {
         match t {
-            GridTemplateComponent::Single(t) => open(t),
-            GridTemplateComponent::Repeat(r) => r.tracks.iter_mut().for_each(open),
+            GridTemplateComponent::Single(t) => open(t, false),
+            GridTemplateComponent::Repeat(r) => {
+                let fills = !matches!(r.count, RepetitionCount::Count(_));
+                r.tracks.iter_mut().for_each(|t| open(t, fills));
+                if fills && once {
+                    // `taffy` has no use for it next to tracks without a size.
+                    r.count = RepetitionCount::Count(1);
+                }
+            }
         }
     }
-    auto.iter_mut().for_each(open);
+    auto.iter_mut().for_each(|t| open(t, false));
 }
 
 /// Whether rows of a grid or the gaps between them refer to its height.
@@ -1228,7 +1256,8 @@ impl<'a> Engine<'a> {
         basis: f32,
         full: bool,
     ) -> Laid {
-        if h.is_none() && self.t.b(id).kind == Kind::Grid && parts_of_height(self.st(id)) {
+        let sized = h.is_some() || self.loose || self.t.b(id).kind != Kind::Grid;
+        if !sized && parts_of_height(self.st(id)) {
             // Such rows are as high as their content first, and then refer to
             // the height that comes from that.
             self.open = true;
@@ -1297,7 +1326,13 @@ impl<'a> Engine<'a> {
         let vague = h.is_some() && limits.0 < 0.0;
         let mut style = self.container_style(id, Some(cw), ch, &e);
         if std::mem::take(&mut self.open) {
-            open_tracks(&mut style.grid_template_rows, &mut style.grid_auto_rows);
+            let least = limits.0 - e.y();
+            open_tracks(
+                &mut style.grid_template_rows,
+                &mut style.grid_auto_rows,
+                least,
+                limits.1.is_finite(),
+            );
         }
         if h.is_none() {
             style.min_size.height = Lpa::length(limits.0);
@@ -1417,6 +1452,8 @@ impl<'a> Engine<'a> {
         }
         if let Some((c, distance)) = lead {
             first = Some(self.t.b(c).y + distance);
+        } else if grid && crate::subgrid::is_lanes(self.st(id)) {
+            first = self.first_in_lanes(&list, basis).or(first);
         }
         let [mx, my] = mirrored(self.st(id));
         if full {
@@ -1596,10 +1633,13 @@ impl<'a> Engine<'a> {
             }
             self.tried += 1;
             let mut style = self.container_style(id, None, None, &e);
-            let high = self.count_repeats(id, &mut style, &e);
+            let (high, least) = self.count_repeats(id, &mut style, &e);
+            let limited = !style.max_size.width.is_auto();
             open_tracks(
                 &mut style.grid_template_columns,
                 &mut style.grid_auto_columns,
+                least - e.x(),
+                limited,
             );
             let mut items = Items::default();
             let mut odd = false;
@@ -1708,9 +1748,10 @@ impl<'a> Engine<'a> {
     }
 
     /// Limits of the size decide how often tracks of a grid are repeated.
-    /// Gives the height if that matters and is known.
-    fn count_repeats(&mut self, id: u32, style: &mut Style, e: &Edges) -> Option<f32> {
+    /// Gives the height if that matters and is known, and the least width.
+    fn count_repeats(&mut self, id: u32, style: &mut Style, e: &Edges) -> (Option<f32>, f32) {
         let st = self.st(id);
+        let mut least = 0.0;
         if repeats(&st.rare.grid_template_columns) {
             let basis = self.repeat_basis;
             let l = &st.layout;
@@ -1723,6 +1764,7 @@ impl<'a> Engine<'a> {
                 }
             }
             if let Some(v) = min {
+                least = v;
                 style.min_size.width = Lpa::length(v);
             }
             if let Some(v) = max {
@@ -1730,14 +1772,14 @@ impl<'a> Engine<'a> {
             }
         }
         if !repeats(&st.rare.grid_template_rows) {
-            return None;
+            return (None, least);
         }
         let (h, min, max) = self.known_heights(id, e);
         style.min_size.height = Lpa::length(min);
         if max.is_finite() {
             style.max_size.height = Lpa::length(max);
         }
-        h
+        (h, least)
     }
 
     /// The width of a container whose items fill columns of a known height.
@@ -1756,8 +1798,17 @@ impl<'a> Engine<'a> {
             style.max_size.height = Lpa::length(most);
         }
         let mut items = Items::default();
+        let part = |s: &Dim| matches!(s, Dim::Length(l) if l.has_percent());
         for &c in list {
-            let s = self.item_style(c, false, None, inner);
+            let mut s = self.item_style(c, false, None, inner);
+            if s.aspect_ratio.is_some() && s.size.height.is_auto() && part(&self.st(c).layout.width)
+            {
+                // Its basis is as high as the width that it has for now says.
+                let e = self.edges(c, 0.0).x();
+                let w = self.content_sizes(c).1;
+                let content = s.box_sizing == taffy::BoxSizing::ContentBox;
+                s.size.width = Dimension::length(if content { w - e } else { w });
+            }
             items.push(c, s);
         }
         let input = LayoutInput {

@@ -1668,7 +1668,10 @@ fn effects_and_misc() {
         VerticalAlign::Length(LengthPercentage::Percent(0.25))
     );
     assert_eq!(s.text.white_space, WhiteSpace::PreWrap);
-    assert_eq!((r.object_fit, r.line_clamp), (ObjectFit::Cover, Some(3)));
+    assert_eq!(
+        (r.object_fit, s.extra().line_clamp),
+        (ObjectFit::Cover, Some(3))
+    );
     assert_eq!(r.clip.as_ref().unwrap().top, px(1.0));
 }
 
@@ -2695,7 +2698,7 @@ fn safe_alignment() {
     };
     assert_eq!(of("safe end"), Align::SafeEnd);
     assert_eq!(of("safe end").safety(), (Align::End, true));
-    assert_eq!(of("unsafe end"), Align::End);
+    assert_eq!(of("unsafe end"), Align::UnsafeEnd);
     assert_eq!(of("safe end").as_str(), "safe end");
     // Nonsense.
     assert_eq!(of("safe baseline"), Align::Center);
@@ -2885,7 +2888,7 @@ fn colours_go_by_the_colour_scheme() {
 
 #[test]
 fn what_nobody_paints_is_not_supported() {
-    assert!(!supports_property("text-box", "trim-both cap alphabetic"));
+    assert!(supports_property("text-box", "trim-both cap alphabetic"));
     assert!(!supports_property("offset-path", "none"));
     assert!(supports_property("touch-action", "none"));
 }

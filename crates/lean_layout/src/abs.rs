@@ -65,7 +65,73 @@ fn share(a: Align, start: f32, flex: f32, own: f32, across: bool) -> Share {
     Share { part, spill }
 }
 
+/// Where a box goes along one axis without insets.
+#[derive(Clone, Copy)]
+struct Static {
+    share: Share,
+    /// The room it is aligned in begins this far from the static position.
+    from: f32,
+    size: f32,
+}
+
+impl Static {
+    /// The room for a box that may be as large as the containing block allows,
+    /// if the static position is at `at` in one of the size `w`.
+    fn room(&self, at: f32, w: f32) -> f32 {
+        let edge = at + self.from + self.share.part * self.size;
+        match self.share.part {
+            0.0 => w - edge,
+            1.0 => edge,
+            _ => 2.0 * edge.min(w - edge),
+        }
+    }
+}
+
+/// Moves a box of the size `size` at `at`, which does not fit into the room
+/// `lo..hi` between its insets, as far into that and the containing block of
+/// the size `all` together as it gets. If it does not fit there either, it
+/// begins where that begins, `back` at the other end.
+fn keep_within(at: f32, size: f32, (lo, hi): (f32, f32), all: f32, back: bool) -> f32 {
+    if size <= hi - lo {
+        return at;
+    }
+    let (lo, hi) = (lo.min(0.0), hi.max(all));
+    match back {
+        false => at.min(hi - size).max(lo),
+        true => at.max(lo).min(hi - size),
+    }
+}
+
+/// Whether an alignment moves boxes instead of making them larger.
+fn given(a: Align) -> bool {
+    !matches!(a, Align::Auto | Align::Normal | Align::Stretch)
+}
+
 impl Engine<'_> {
+    /// The side a block goes to in the room its container has for it, if
+    /// `justify-self` says so. Then it is only as wide as its content.
+    pub fn block_side(&self, id: u32) -> Option<Align> {
+        let b = self.t.b(id);
+        let own = self.st(id).rare.justify_self;
+        if b.parent == NONE || b.node == 0 || b.has(ABS | FLOAT | ATOMIC) {
+            return None;
+        }
+        let a = match own {
+            Align::Auto => self.st(b.parent).rare.justify_items,
+            a => a,
+        };
+        let p = self.t.b(b.parent);
+        let moves = given(a) && !p.has(INLINE_KIDS) && matches!(p.kind, Kind::Block | Kind::Cell);
+        moves.then_some(a)
+    }
+
+    /// How far a block moves to the right for that, with so much room left.
+    pub fn block_shift(&self, id: u32, a: Align, slack: f32, rtl: bool) -> f32 {
+        let start = f32::from(rtl);
+        let own = f32::from(!self.starts_first(id, 0));
+        share(a, start, start, own, true).of(slack)
+    }
+
     /// Places all absolutely positioned boxes. Ancestors come first, so the
     /// containing blocks and static positions are known by then. The first
     /// `from` boxes are left out. Returns how many are placed then, which are
@@ -76,7 +142,7 @@ impl Engine<'_> {
             let b = *self.t.b(id);
             self.t.abs[i] = Abs { id, x: b.x, y: b.y };
             let parent = b.parent;
-            if parent == NONE {
+            if parent == NONE || self.is_hidden(id) {
                 continue;
             }
             let mut area = self.containing_area(id);
@@ -322,14 +388,16 @@ impl Engine<'_> {
         let own_x = f32::from(!self.starts_first(id, 0));
         let own_y = f32::from(!self.starts_first(id, 1));
         let from = f32::from(area.rtl);
-        let given = |a: Align| !matches!(a, Align::Auto | Align::Normal | Align::Stretch);
         let (jself, aself) = (st.rare.justify_self, st.rare.align_self);
         let between_x = given(jself).then(|| share(jself, from, from, own_x, true));
         let between_y = given(aself).then(|| share(aself, 0.0, 0.0, own_y, false));
+        let fills_x = between_x.is_none() && (!own_size || jself == Align::Stretch);
+        let fills_y = between_y.is_none() && (!own_size || aself == Align::Stretch);
+        let (jx, jy) = self.static_alignment(id, area, overlay);
 
         let auto_h = st.layout.height == Dim::Auto;
         let mut fixed = match (t, bottom) {
-            (Some(t), Some(q)) if auto_h && !own_size && between_y.is_none() => {
+            (Some(t), Some(q)) if auto_h && fills_y => {
                 let h = (area.h - t - q - m[0] - m[2]).max(0.0);
                 let (_, min, max) = self.heights(id, Some(area.h), &e);
                 Some(h.min(max).max(min))
@@ -350,18 +418,19 @@ impl Engine<'_> {
 
         let w = match (l, r) {
             _ if by_ratio.is_some() => by_ratio.unwrap_or(0.0),
-            (Some(l), Some(r))
-                if st.layout.width == Dim::Auto && !own_size && between_x.is_none() =>
-            {
-                let w = area.w - l - r - m[1] - m[3];
+            (Some(l), Some(r)) if st.layout.width == Dim::Auto && fills_x => {
+                let mut w = area.w - l - r - m[1] - m[3];
+                if b.kind == Kind::Table {
+                    w = w.max(self.content_sizes_in(id, &e).0);
+                }
                 self.clamp_width(id, w.max(0.0), Some(area.w), w, &e)
             }
             _ => {
-                let used = match (l, r) {
-                    (None, None) => static_x,
-                    (l, r) => l.unwrap_or(0.0) + r.unwrap_or(0.0),
+                let room = match (l, r) {
+                    (None, None) => jx.map_or(area.w - static_x, |j| j.room(static_x, area.w)),
+                    (l, r) => area.w - l.unwrap_or(0.0) - r.unwrap_or(0.0),
                 };
-                let avail = (area.w - used - m[1] - m[3]).max(0.0);
+                let avail = (room - m[1] - m[3]).max(0.0);
                 if b.kind == Kind::Replaced {
                     self.replaced_size(id, Some(area.w), Some(area.h), avail).0
                 } else {
@@ -387,66 +456,146 @@ impl Engine<'_> {
         };
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
         let h = self.layout_root(id, w, fixed, cb, true).h;
-
-        let (jx, jy) = match overlay {
-            true => (None, None),
-            false => self.static_alignment(id, area),
-        };
         let g = st.margin();
         let x = match (l, r) {
             (Some(l), Some(r)) => {
-                let slack = area.w - l - r - w - m[1] - m[3];
-                l + m[3]
-                    + match (auto(g.left), auto(g.right)) {
-                        (true, true) if slack < 0.0 => slack * from,
-                        (true, true) => slack / 2.0,
-                        (true, false) => slack,
-                        (false, true) => 0.0,
-                        _ => between_x.map_or(slack * from, |s| s.of(slack)),
+                let size = w + m[1] + m[3];
+                let slack = area.w - l - r - size;
+                let moved = match (auto(g.left), auto(g.right)) {
+                    (true, true) if slack < 0.0 => slack * from,
+                    (true, true) => slack / 2.0,
+                    (true, false) => slack,
+                    (false, true) => 0.0,
+                    _ => between_x.map_or(slack * from, |s| s.of(slack)),
+                };
+                let at = match between_x {
+                    Some(_) if !jself.is_unsafe() => {
+                        let room = (l, area.w - r);
+                        keep_within(l + moved, size, room, area.w, area.rtl)
                     }
+                    _ => l + moved,
+                };
+                at + m[3]
             }
             (Some(l), None) => l + m[3],
             (None, Some(r)) => area.w - r - m[1] - w,
-            (None, None) => static_x + m[3] + jx.map_or(0.0, |(k, s)| k.of(s - w - m[1] - m[3])),
+            (None, None) => {
+                static_x + m[3] + jx.map_or(0.0, |j| j.from + j.share.of(j.size - w - m[1] - m[3]))
+            }
         };
         let y = match (t, bottom) {
             (Some(t), Some(q)) => {
-                let slack = area.h - t - q - h - m[0] - m[2];
-                t + m[0]
-                    + match (auto(g.top), auto(g.bottom)) {
-                        (true, true) => slack / 2.0,
-                        (true, false) => slack,
-                        (false, true) => 0.0,
-                        _ => between_y.map_or(0.0, |s| s.of(slack)),
+                let size = h + m[0] + m[2];
+                let slack = area.h - t - q - size;
+                let moved = match (auto(g.top), auto(g.bottom)) {
+                    (true, true) => slack / 2.0,
+                    (true, false) => slack,
+                    (false, true) => 0.0,
+                    _ => between_y.map_or(0.0, |s| s.of(slack)),
+                };
+                let at = match between_y {
+                    Some(_) if !aself.is_unsafe() => {
+                        keep_within(t + moved, size, (t, area.h - q), area.h, false)
                     }
+                    _ => t + moved,
+                };
+                at + m[0]
             }
             (Some(t), None) => t + m[0],
             (None, Some(q)) => area.h - q - m[2] - h,
-            (None, None) => static_y + m[0] + jy.map_or(0.0, |(k, s)| k.of(s - h - m[0] - m[2])),
+            (None, None) => {
+                static_y + m[0] + jy.map_or(0.0, |j| j.from + j.share.of(j.size - h - m[0] - m[2]))
+            }
         };
         let k = self.t.m(id);
         (k.x, k.y) = (area.x + x, area.y + y);
     }
 
+    /// The line of a block container that goes through `y`.
+    fn line_at(&self, id: u32, y: f32) -> Option<Line> {
+        let ifc = self.t.ifcs.get(self.t.b(id).aux as usize)?;
+        let lines = self
+            .t
+            .lines
+            .get(ifc.line_start as usize..ifc.line_end as usize)?;
+        let at = lines.partition_point(|l| l.y <= y + 0.01).checked_sub(1)?;
+        lines.get(at).copied().filter(|l| y + 0.01 < l.y + l.h)
+    }
+
     /// In a flex or grid container the static position follows the alignment
-    /// properties, as if the box were the only item: a factor for the free
-    /// space, and the size of the area.
-    #[allow(clippy::type_complexity)]
+    /// properties, as if the box were the only item. In others the room for it
+    /// is as wide as the content of the parent, or nothing in a line, and has no
+    /// height.
     fn static_alignment(
         &self,
         id: u32,
         area: &Area,
-    ) -> (Option<(Share, f32)>, Option<(Share, f32)>) {
+        overlay: bool,
+    ) -> (Option<Static>, Option<Static>) {
+        let whole = |(share, size)| Static {
+            share,
+            from: 0.0,
+            size,
+        };
+        let whole = |x, y| (Some(whole(x)), Some(whole(y)));
+        let own = &self.st(id).rare;
         let p = self.t.frame_of(id);
+        if overlay || p == NONE {
+            let start = f32::from(area.rtl);
+            let own_start = f32::from(!self.starts_first(id, 0));
+            let x = given(own.justify_self).then(|| Static {
+                share: share(own.justify_self, start, start, own_start, true),
+                from: 0.0,
+                size: area.w,
+            });
+            return (x, None);
+        }
         let b = self.t.b(p);
         let start = f32::from(self.st(p).text.direction == Direction::Rtl);
         if !matches!(b.kind, Kind::Flex | Kind::Grid) {
-            // It ends there where lines begin on the right.
-            let end = Share {
-                part: 1.0,
-                spill: 1.0,
+            let line = b.has(INLINE_KIDS);
+            let side = match own.justify_self {
+                Align::Auto => self.st(p).rare.justify_items,
+                a => a,
             };
-            return ((start > 0.0).then_some((end, 0.0)), None);
+            let x = match given(side) {
+                true => {
+                    let own_start = f32::from(!self.starts_first(id, 0));
+                    let size = if line {
+                        0.0
+                    } else {
+                        b.w - self.edges(p, 0.0).x()
+                    };
+                    Some(Static {
+                        share: share(side, start, start, own_start, true),
+                        from: -size * start,
+                        size,
+                    })
+                }
+                // It ends there where lines begin on the right.
+                false => (start > 0.0).then_some(Static {
+                    share: Share {
+                        part: 1.0,
+                        spill: 1.0,
+                    },
+                    from: 0.0,
+                    size: 0.0,
+                }),
+            };
+            let y = given(own.align_self).then(|| {
+                let own_top = f32::from(!self.starts_first(id, 1));
+                let line = if line {
+                    self.line_at(p, self.t.b(id).y)
+                } else {
+                    None
+                };
+                Static {
+                    share: share(own.align_self, 0.0, 0.0, own_top, false),
+                    from: line.map_or(0.0, |l| l.y - self.t.b(id).y),
+                    size: line.map_or(0.0, |l| l.h),
+                }
+            });
+            return (x, y);
         }
         let e = self.edges(p, 0.0);
         let (w, h) = match area.child {
@@ -455,16 +604,16 @@ impl Engine<'_> {
         };
         let own_start = f32::from(!self.starts_first(id, 0));
         let own_top = f32::from(!self.starts_first(id, 1));
-        let (c, own) = (&self.st(p).rare, &self.st(id).rare);
+        let c = &self.st(p).rare;
         let or = |a: Align, b: Align| if a == Align::Auto { b } else { a };
         let cross = or(own.align_self, c.align_items);
         if b.kind == Kind::Grid {
             let main = or(own.justify_self, c.justify_items);
             let [mx, my] = crate::subgrid::mirrored(self.st(p));
             let from = if mx { 1.0 - start } else { start };
-            return (
-                Some((share(main, start, from, own_start, true), w)),
-                Some((share(cross, 0.0, f32::from(my), own_top, false), h)),
+            return whole(
+                (share(main, start, from, own_start, true), w),
+                (share(cross, 0.0, f32::from(my), own_top, false), h),
             );
         }
         let main = c.justify_content;
@@ -474,15 +623,15 @@ impl Engine<'_> {
             FlexWrap::WrapReverse | FlexWrap::BalanceReverse
         );
         let row = |reverse| {
-            (
-                Some((share(main, start, turn(start, reverse), start, true), w)),
-                Some((share(cross, 0.0, turn(0.0, back), own_top, false), h)),
+            whole(
+                (share(main, start, turn(start, reverse), start, true), w),
+                (share(cross, 0.0, turn(0.0, back), own_top, false), h),
             )
         };
         let column = |reverse| {
-            (
-                Some((share(cross, start, turn(start, back), own_start, true), w)),
-                Some((share(main, 0.0, turn(0.0, reverse), 0.0, false), h)),
+            whole(
+                (share(cross, start, turn(start, back), own_start, true), w),
+                (share(main, 0.0, turn(0.0, reverse), 0.0, false), h),
             )
         };
         match c.flex_direction {

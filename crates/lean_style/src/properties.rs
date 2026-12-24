@@ -209,14 +209,14 @@ longhands! {
         "letter-spacing" letter_spacing: f32 = 0.0, LetterSpacing, p::spacing;
         /// Extra px at each space.
         "word-spacing" word_spacing: f32 = 0.0, WordSpacing, p::spacing;
-        /// Tab stops, in spaces.
+        /// Tab stops, in spaces; less than zero is a distance in px.
         "tab-size" tab_size: f32 = 8.0, TabSize, p::tab_size;
         /// Marker style.
         "list-style-type" list_style_type: ListStyleType = ListStyleType::Disc, ListStyleType, p::list_style_type;
         /// Marker position.
         "list-style-position" list_style_position: ListStylePosition = ListStylePosition::Outside, ListStylePosition, p::list_style_position;
         /// Marker image URL.
-        "list-style-image" list_style_image: Option<Rc<str>> = None, ListStyleImage, p::url_or_none;
+        "list-style-image" list_style_image: Option<ThinStr> = None, ListStyleImage, p::list_image;
         /// Table border model.
         "border-collapse" border_collapse: BorderCollapse = BorderCollapse::Separate, BorderCollapse, p::border_collapse;
         /// Gaps between table cells in the separate model.
@@ -416,8 +416,6 @@ longhands! {
         "text-decoration-thickness" text_decoration_thickness: Option<f32> = None, TextDecorationThickness, p::thickness;
         /// Overflowing line ends.
         "text-overflow" text_overflow: TextOverflow = TextOverflow::Clip, TextOverflow, p::text_overflow;
-        /// Lines shown before clamping.
-        "-webkit-line-clamp" line_clamp: Option<u32> = None, LineClamp, p::optional_count;
         /// Main axis.
         "flex-direction" flex_direction: FlexDirection = FlexDirection::Row, FlexDirection, p::flex_direction;
         /// Wrapping.
@@ -703,6 +701,15 @@ longhands! {
         "background-blend-mode" background_blend_mode: List<BlendMode> = List::EMPTY, BackgroundBlendMode, blend_modes;
         /// The room above and below the text that is taken away.
         "text-box-trim" text_box_trim: TextBoxTrim = TextBoxTrim::None, TextBoxTrim, p::text_box_trim;
+        /// Lines shown before clamping.
+        "max-lines" line_clamp: Option<u32> = None, LineClamp, p::max_lines;
+        /// What stands after the last line that shows.
+        "block-ellipsis" block_ellipsis: Option<ThinStr> = None, BlockEllipsis, p::block_ellipsis;
+        /// Whether content after a number of lines, or after those that fit,
+        /// is left out.
+        "continue" continue_: Continue = Continue::Auto, Continue, p::continue_;
+        /// Only of interest for `-webkit-line-clamp`.
+        "-webkit-box-orient" box_orient: BoxOrient = BoxOrient::Horizontal, BoxOrient, p::box_orient;
         /// An image in place of the border.
         "border-image-source" border_image_source: BackgroundImage = BackgroundImage::None, BorderImageSource, x::image_source;
         /// Where it is cut.

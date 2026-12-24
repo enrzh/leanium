@@ -252,6 +252,44 @@ fn sticky_boxes_follow_a_scroll_position_of_their_own() {
 }
 
 #[test]
+fn the_place_of_sticky_boxes_follows_from_the_scroll_position() {
+    let p = page(
+        "<style>body{margin:0}h2{position:sticky;margin:0;height:50px}</style>
+         <div style='height:300px'></div>
+         <div style='height:2000px;padding:7px 0 9px'>
+           <h2 style='top:10px;margin:5px 0 6px'></h2>
+           <div style='height:900px'></div>
+           <h2 style='bottom:20px'></h2>
+           <h2 style='top:5%'><div style='position:sticky;top:9px;height:9px'></div></h2>
+         </div><div style='height:3000px'></div>",
+    );
+    let at = |scroll: f32, height: f32| {
+        let port = Rect::new(0.0, scroll, 800.0, height);
+        p.out.sticky_boxes(&fonts(), port)
+    };
+    let first = at(0.0, 600.0);
+    assert_eq!(first.len(), 4);
+    assert!(first[2].axes.is_some() && first[3].axes.is_none());
+    assert!(at(0.0, 500.0)[0].axes.is_some() && at(0.0, 500.0)[2].axes.is_none());
+    let y = first[0].axes.unwrap()[1];
+    assert_eq!(
+        (y.at, y.size, y.start, y.end),
+        (312.0, 50.0, Some(10.0), None)
+    );
+    assert_eq!((y.hold, y.range()), ((312.0, 2301.0), (0.0, 1939.0)));
+    for scroll in (0..5000).step_by(37) {
+        let scroll = scroll as f32;
+        for (a, b) in first.iter().zip(at(scroll, 600.0)) {
+            assert_eq!(a.axes, b.axes);
+            let Some([x, y]) = a.axes else { continue };
+            let by = y.offset((scroll, scroll + 600.0));
+            assert_eq!((x.at, y.at + by), (b.rect.x, b.rect.y));
+            assert!(y.range().0 <= by && by <= y.range().1);
+        }
+    }
+}
+
+#[test]
 fn a_picture_of_the_page_shows_sticky_boxes_unscrolled() {
     let p = page(
         "<style>body{margin:0}</style>

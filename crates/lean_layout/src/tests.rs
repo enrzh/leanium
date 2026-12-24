@@ -348,6 +348,89 @@ fn long_words() {
     assert_eq!(style("word-break:break-all").lines()[0], "mmm");
 }
 
+/// Where `word-break`, `line-break` and `overflow-wrap` allow breaks.
+#[test]
+fn breaks_between_letters() {
+    let lines = |style: &str, text: &str| {
+        page(&format!(
+            "<div style='width:min-content;{style}'>{text}</div>"
+        ))
+        .lines()
+    };
+    let one = |style: &str, text: &str| lines(&format!("width:1px;{style}"), text).join("|");
+    assert_eq!(
+        one("word-break:break-all", "ab(c, d\u{A0}e"),
+        "a|b|(c,|d\u{A0}e"
+    );
+    assert_eq!(one("line-break:anywhere", "a(b"), "a|(|b");
+    assert_eq!(one("word-break:keep-all", "東京へ、行く"), "東京へ、|行く");
+    assert_eq!(one("line-break:strict", "東ョ京"), "東ョ|京");
+    assert_eq!(one("line-break:normal", "東ョ京"), "東|ョ|京");
+    assert_eq!(one("line-break:loose", "東々京"), "東|々|京");
+    assert_eq!(one("line-break:normal", "東々京"), "東々|京");
+    // Only the element inside can be broken, and it makes the minimum smaller.
+    let some = "aaaa<span style='overflow-wrap:anywhere'>bb</span>";
+    assert_eq!(lines("", some), ["aaaab", "b"]);
+}
+
+/// Spaces at the end of lines, and those from line ends in the source.
+#[test]
+fn spaces_that_hang_or_vanish() {
+    let w = width("ab");
+    let right = |text: &str| {
+        let p = page(&format!(
+            "<div style='width:{}px;text-align:right;white-space:pre-wrap'>{text}</div>",
+            w * 2.0
+        ));
+        p.out.tree.frags[0].x
+    };
+    // They count at the end of a paragraph but not where a line is broken.
+    assert!((right("ab   abab") - w).abs() < 0.1);
+    assert!((right("ab abab") - w).abs() < 0.1);
+    assert!((right("ab ") - (w - (width("a b") - width("ab")))).abs() < 0.2);
+    let p = page("<div id=a style='width:max-content'>東京\n京都 a\nb 東\nb\u{3000}</div>");
+    assert_eq!(p.lines(), ["東京京都 a b 東 b\u{3000}"]);
+    assert!((p.rect("a").width - width("東京京都 a b 東 b")).abs() < 0.1);
+}
+
+/// Tabs end at stops from the edge of the block, wherever they begin.
+#[test]
+fn tab_stops() {
+    let at = |style: &str, text: &str| {
+        let html = format!("<pre style='margin:0;{style}'>{text}<b id=a>x</b></pre>");
+        page(&html).rect("a").x
+    };
+    assert_eq!(at("tab-size:30px", "\t"), 30.0);
+    assert_eq!(at("tab-size:30px;text-indent:10px", "\t"), 30.0);
+    assert_eq!(at("tab-size:30px;letter-spacing:3px", "\t\t"), 60.0);
+    // Too close to the next one.
+    assert_eq!(at("tab-size:30px;text-indent:29px", "\t"), 60.0);
+}
+
+/// `text-box-trim` on a block, through blocks inside, and on inline boxes.
+#[test]
+fn lines_that_end_at_their_letters() {
+    let sheet = "<style>div{font:20px/60px sans-serif}</style>";
+    let plain = page(&format!("{sheet}<div><span id=a>x</span></div>")).rect("a");
+    let p = page(&format!(
+        "{sheet}<div id=o style='text-box:text'><div id=i><span id=a>x</span></div></div><p id=n>"
+    ));
+    let h = plain.height;
+    for id in ["o", "i", "a"] {
+        assert_eq!([p.rect(id).y, p.rect(id).height], [0.0, h], "{id}");
+    }
+    let p = page(&format!(
+        "{sheet}<div id=o style='text-box:trim-end cap alphabetic'>x<br><span id=a>x</span></div>"
+    ));
+    let end = p.rect("a").bottom();
+    assert!(p.rect("o").height < end && p.rect("o").height > end - h / 2.0);
+    let p = page(&format!(
+        "{sheet}<div><span id=a style='text-box:ex alphabetic'>x</span></div>"
+    ));
+    let r = p.rect("a");
+    assert!(r.y > plain.y && r.height < h * 0.6 && r.bottom() < plain.bottom());
+}
+
 #[test]
 fn text_alignment() {
     let p = page(
@@ -359,6 +442,20 @@ fn text_alignment() {
         [p.rect("a").x, p.rect("b").x, p.rect("c").x],
         [100.0, 200.0, 50.0]
     );
+    // The last line by itself, and lines from right to left.
+    let last = |style: &str| {
+        let html = format!("<div style='width:300px;{style}'><i id=a>aa</i> <i id=b>bb</i></div>");
+        let p = page(&html);
+        [p.rect("a").x, p.rect("b").right()]
+    };
+    assert_eq!(last("text-align-last:justify"), [0.0, 300.0]);
+    assert_eq!(last("text-align:justify-all"), [0.0, 300.0]);
+    assert_eq!(last("text-align-last:end;text-align:center")[1], 300.0);
+    let p = page(&format!(
+        "<div style='direction:rtl;text-align:justify;width:{}px'>\u{5D0}\u{5D1} \u{5D0} \u{5D1}</div>",
+        width("\u{5D0}\u{5D1} \u{5D0}") + 9.0
+    ));
+    assert!(p.out.tree.frags[0].h > 8.0 && p.out.tree.frags[0].x.abs() < 0.1);
     // Justified lines reach the edge, the last one does not.
     let w = width("aa bb") + 13.0;
     let p = page(&format!(
@@ -478,9 +575,51 @@ fn ellipsis_and_clamp() {
     let p = page("<div style='width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>a long line of text</div>");
     let f = p.out.tree.frags[0];
     assert!(f.ellipsis && f.w < 60.0);
-    let p = page("<div id=a style='width:60px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2'>one two three four five six seven</div>");
+    let p = page("<div id=a style='width:60px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>one two three four five six seven</div>");
     p.at("a", [0.0, 0.0, 60.0, 40.0]);
     assert_eq!(p.lines().len(), 2);
+}
+
+/// `line-clamp` counts lines in all blocks of a flow, and what comes later is
+/// nowhere.
+#[test]
+fn blocks_with_some_of_their_lines() {
+    let sheet = "<style>p{margin:0 0 10px}div{line-height:20px}</style>";
+    let clamp = |style: &str, inside: &str| {
+        page(&format!("{sheet}<div id=a style='{style}'>{inside}</div>"))
+    };
+    let some = "<p id=p>one<br>two</p><p id=q>three<br>four</p><p id=r>five</p>";
+    let p = clamp("line-clamp:3", some);
+    p.at("a", [0.0, 0.0, 800.0, 80.0]);
+    assert_eq!(p.lines(), ["one", "two", "three"]);
+    assert!(p.out.tree.frags.iter().filter(|f| f.ellipsis).count() == 1);
+    assert_eq!(p.rect("r").height, 0.0);
+    // Enough for all.
+    let p = clamp("line-clamp:5", some);
+    assert_eq!(p.lines().len(), 5);
+    assert!(!p.out.tree.frags.iter().any(|f| f.ellipsis));
+    // As many as fit, with the edges below.
+    let p = clamp("max-height:75px;padding-bottom:5px;line-clamp:auto", some);
+    assert_eq!(p.lines(), ["one", "two"]);
+    // Not in blocks that keep their content together.
+    let inner = "<section style='overflow:hidden'>x<br>y</section>one<br>two<br>three";
+    let p = clamp("line-clamp:2", inner);
+    assert_eq!(p.lines(), ["x", "y", "one", "two"]);
+    // The text on the last line ends where a line can.
+    let w = width("aaa bbb") + width("\u{2026}") + 1.0;
+    let p = clamp(&format!("width:{w}px;line-clamp:1"), "aaa bbb ccc");
+    assert_eq!(p.lines(), ["aaa bbb"]);
+    let p = clamp(
+        &format!("width:{w}px;line-clamp:1 &quot;\u{2026}\u{2026}&quot;"),
+        "aaa bbb ccc",
+    );
+    assert!(p.lines()[0].starts_with("aaa") && !p.lines()[0].contains("bbb"));
+    // Positioned boxes after it do not show.
+    let p = clamp(
+        "line-clamp:1",
+        "one<br><i id=i style='position:absolute;width:9px;height:9px'></i>two",
+    );
+    assert_eq!(p.rect("i").width, 0.0);
 }
 
 #[test]
@@ -2509,4 +2648,85 @@ fn sides_in_columns_of_vertical_text() {
             .at("x", [x, 0.0, 50.0, 50.0]);
         }
     }
+}
+
+/// `justify-self` also moves blocks, which are only as wide as their content
+/// then.
+#[test]
+fn blocks_at_a_side_of_their_container() {
+    let at = |around: &str, own: &str| {
+        let r = page(&format!(
+            "<style>body{{margin:0}}</style><div style='width:100px;{around}'>\
+             <div id=x style='{own}'><div style='width:20px;height:10px'></div></div></div>"
+        ))
+        .rect("x");
+        [r.x, r.width]
+    };
+    assert_eq!(at("", "justify-self:end"), [80.0, 20.0]);
+    assert_eq!(at("direction:rtl", "justify-self:end"), [0.0, 20.0]);
+    assert_eq!(at("", "justify-self:center;margin-left:20px"), [50.0, 20.0]);
+    assert_eq!(at("", "justify-self:right;margin:auto"), [40.0, 20.0]);
+    assert_eq!(at("justify-items:center", ""), [40.0, 20.0]);
+    assert_eq!(
+        at("justify-items:center", "justify-self:normal"),
+        [0.0, 100.0]
+    );
+    let wide = |a: &str| at("", &format!("width:120px;justify-self:{a}"))[0];
+    assert_eq!([wide("end"), wide("safe end")], [-20.0, 0.0]);
+    let crossing = |a: &str| at("", &format!("writing-mode:vertical-rl;{a}"))[1];
+    assert_eq!(
+        [crossing(""), crossing("justify-self:stretch")],
+        [20.0, 100.0]
+    );
+}
+
+/// Positioned boxes that do not fit between their insets stay in the
+/// containing block if they can, and without insets they are aligned in the
+/// box around them.
+#[test]
+fn positioned_boxes_stay_in_reach() {
+    let at = |around: &str, own: &str| {
+        let r = page(&format!(
+            "<style>body{{margin:0}}</style><div style='width:100px;height:100px;position:relative'>\
+             <div style='margin-left:20px;{around}'>\
+             <div id=x style='position:absolute;{own}'></div></div></div>"
+        ))
+        .rect("x");
+        [r.x, r.y]
+    };
+    let high = |h: i32, a: &str| {
+        at(
+            "",
+            &format!("inset:20px 0 10px;height:{h}px;align-self:{a}"),
+        )[1]
+    };
+    assert_eq!(
+        [high(80, "center"), high(95, "center"), high(120, "center")],
+        [15.0, 5.0, 0.0]
+    );
+    assert_eq!(high(120, "unsafe center"), -5.0);
+    let size = "width:40px;height:40px;";
+    assert_eq!(
+        at("", &format!("{size}justify-self:end;align-self:end")),
+        [60.0, -40.0]
+    );
+    assert_eq!(
+        at("direction:rtl", &format!("{size}justify-self:end")),
+        [20.0, 0.0]
+    );
+    assert_eq!(
+        at("direction:rtl", &format!("{size}justify-self:center")),
+        [40.0, 0.0]
+    );
+}
+
+/// A height in percent that is known counts for the width by a ratio.
+#[test]
+fn ratio_of_a_height_from_insets() {
+    let p = page(
+        "<style>body{margin:0}</style><div style='position:relative;width:200px;height:100px'>\
+         <div id=x style='position:absolute;top:0;bottom:0'>\
+         <div style='height:100%;width:100%;aspect-ratio:1/2'></div></div></div>",
+    );
+    p.at("x", [0.0, 0.0, 50.0, 100.0]);
 }

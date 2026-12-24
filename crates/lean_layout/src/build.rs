@@ -22,6 +22,7 @@ use lean_sys::PageVec;
 use crate::boxes::*;
 use crate::leads::{find_leads, Head};
 use crate::letter::first_letter;
+use crate::letters;
 use crate::nodes::Nodes;
 use crate::turn::{inner_style, is_inner, map_style, Turn};
 use crate::{ImageResolver, ResolvedImage};
@@ -542,6 +543,7 @@ pub fn build(
         b.tree.tops.push(Top { node, id, behind });
     }
     link_tops(&mut b.tree);
+    crate::trims::find_trims(&mut b.tree, &b.styles);
     find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.shown.odd_quotes |= !b.quotes.is_empty();
     let mut images = HashMap::new();
@@ -1675,8 +1677,18 @@ impl<'a> Builder<'a> {
         let text = match st.text_transform {
             TextTransform::None => text,
             t => {
-                changed = transform(text, t, before.or(buf.text.chars().next_back()));
+                let before = before.or(buf.text.chars().next_back());
+                let lang = st.lang.as_ref().map_or("", |l| l);
+                changed = letters::transform(text, t, before, lang, !collapses(ws));
                 &changed
+            }
+        };
+        let shown;
+        let text = match letters::may_have_controls(text) {
+            false => text,
+            true => {
+                shown = letters::show_controls(text);
+                &shown
             }
         };
         append(buf, text, ws);
@@ -2204,7 +2216,9 @@ impl<'a> Builder<'a> {
         let mut boxes = 0;
         if boxed {
             let st = self.st(style);
-            self.open(box_kind(&st), class_of(&st), style, None, 0);
+            // See `NO_START` for what these mean.
+            let which = if which == 0 { NO_START } else { NO_END };
+            self.open(box_kind(&st), class_of(&st), style, None, which);
             if st.layout.display == Display::ListItem {
                 self.marker(node, None, style, deco);
             }
@@ -2759,6 +2773,7 @@ pub fn keeps_inside(kind: Kind, st: &ComputedStyle) -> bool {
         || (kind == Kind::Block && content_shift(st).is_some())
         || st.contains().has(Contain::PAINT)
         || st.rare.container_type != ContainerType::Normal
+        || (kind == Kind::Block && crate::clamp::clamps(st))
 }
 
 /// The flags of a box that come from its own style.
@@ -2808,6 +2823,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && decorates(a) == decorates(b)
         && s.white_space == t.white_space
         && s.text_transform == t.text_transform
+        && (s.lang == t.lang || s.text_transform == TextTransform::None)
         && s.quotes == t.quotes
         && s.writing_mode == t.writing_mode
         && s.border_collapse == t.border_collapse
@@ -2853,6 +2869,8 @@ fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
                 }
                 out.extend(std::iter::repeat_n('\n', lines));
                 buf.space = true;
+            } else if lines > 0 && !buf.space && vanishes(out, &text[i..]) {
+                // Nothing separates these characters.
             } else if !buf.space {
                 out.push(' ');
                 buf.space = true;
@@ -2869,26 +2887,19 @@ fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
     }
 }
 
-fn transform(text: &str, t: TextTransform, before: Option<char>) -> String {
-    match t {
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase => text.to_lowercase(),
-        TextTransform::Capitalize => {
-            let mut inside = before.is_some_and(|c| c.is_alphanumeric());
-            let mut out = String::with_capacity(text.len());
-            for c in text.chars() {
-                let word = c.is_alphanumeric() || (inside && (c == '\'' || c == '\u{2019}'));
-                if word && !inside {
-                    out.extend(c.to_uppercase());
-                } else {
-                    out.push(c);
-                }
-                inside = word;
-            }
-            out
-        }
-        TextTransform::None => text.to_owned(),
+/// Whether the end of a line in the source between two texts is not a space.
+#[inline]
+fn vanishes(before: &str, after: &str) -> bool {
+    #[cold]
+    fn look(before: &str, after: &str) -> bool {
+        let (a, b) = (before.chars().next_back(), after.chars().next());
+        let (Some(a), Some(b)) = (a, b) else {
+            return false;
+        };
+        a == '\u{200B}' || b == '\u{200B}' || letters::is_asian(a) && letters::is_asian(b)
     }
+    let high = |b: Option<&u8>| b.is_some_and(|b| *b >= 0x80);
+    (high(before.as_bytes().last()) || high(after.as_bytes().first())) && look(before, after)
 }
 
 /// The `@counter-style` rule of this name.
