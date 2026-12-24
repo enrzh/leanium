@@ -13,6 +13,15 @@ lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "s
 mimalloc = { version = "0.1", optional = true, default-features = false }
 libmimalloc-sys = { version = "0.1", optional = true, default-features = false, features = ["extended"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Bindings to what the system has for `WindowSurface` (Zlib OR Apache-2.0 OR MIT; the last one
+# MIT OR Apache-2.0 OR Zlib). `softbuffer` and `winit` bring the same ones.
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "libc", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
+raw-window-handle = "0.6"
+
 [features]
 default = []
 # Provides `lean_sys::MiMalloc` for use as `#[global_allocator]` and makes
