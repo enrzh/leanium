@@ -276,9 +276,17 @@ impl Toolbar {
     }
 
     /// Who fills the screen: always the page, which may cover its frames, and
-    /// the frame that has asked. Both keep their ends if there is little room.
+    /// the outermost frame of somebody else, which may cover those in it. Both
+    /// keep their ends if there is little room. The one that has asked is named
+    /// too if there is enough.
     fn who(&self, name: &FullscreenName, room: f32) -> String {
         let Some(frame) = &name.frame else { return self.end_of(&name.page, room) };
+        if name.asker != name.page && name.asker != *frame {
+            let all = format!("{}, with frames of {frame} and {}", name.page, name.asker);
+            if self.width_of(&all) <= room {
+                return all;
+            }
+        }
         let of = |page: &str, frame: &str| format!("{page}, with a frame of {frame}");
         let all = of(&name.page, frame);
         if self.width_of(&all) <= room {
@@ -591,9 +599,12 @@ mod tests {
     #[test]
     fn the_page_is_named_before_its_frame() {
         let t = Toolbar::new();
-        let of = |page: &str, frame: &str| FullscreenName { page: page.into(), frame: Some(frame.into()) };
-        assert_eq!(t.who(&FullscreenName { page: "a.test".into(), frame: None }, 400.0), "a.test");
+        let of = |page: &str, frame: &str| FullscreenName { page: page.into(), frame: Some(frame.into()), asker: frame.into() };
+        assert_eq!(t.who(&FullscreenName { page: "a.test".into(), frame: None, asker: "a.test".into() }, 400.0), "a.test");
         assert_eq!(t.who(&of("a.test", "b.test"), 400.0), "a.test, with a frame of b.test");
+        let three = FullscreenName { asker: "c.test".into(), ..of("a.test", "b.test") };
+        assert_eq!(t.who(&three, 500.0), "a.test, with frames of b.test and c.test");
+        assert_eq!(t.who(&three, t.width_of("a.test, with frames of b.test and c.test") - 1.0), "a.test, with a frame of b.test");
         let long = |end: &str| format!("bank.test.{}.{end}", "x".repeat(200));
         for (name, page, frame) in [
             (of(&long("evil.example"), "bank.test"), ".evil.example", "bank.test"),

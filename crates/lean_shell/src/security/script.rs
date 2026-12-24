@@ -176,7 +176,7 @@ impl PageSecurity {
                 nonce: check.nonce,
                 integrity: check.integrity,
                 parser_inserted: check.parser_inserted,
-                redirected_from: None,
+                ..CspSubject::default()
             };
             let result = self.check_url(CspUse::Script, &url, subject);
             if let Err(why) = &result {
@@ -282,7 +282,7 @@ impl PageSecurity {
             nonce: &request.nonce,
             integrity: "",
             parser_inserted: request.parser_inserted,
-            redirected_from: None,
+            ..CspSubject::default()
         };
         self.check_url(CspUse::Script, &request.url, subject)?;
         let blob = blob().ok_or("there is no such blob")?;

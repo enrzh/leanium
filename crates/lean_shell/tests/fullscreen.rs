@@ -184,7 +184,12 @@ impl Page<'_> {
 
 /// The page, and a frame of somebody else in it.
 fn said(name: &FullscreenName) -> String {
-    name.frame.as_ref().map_or(name.page.clone(), |f| format!("{}+{f}", name.page))
+    let mut all = vec![name.page.as_str()];
+    all.extend(name.frame.as_deref());
+    if !all.contains(&name.asker.as_str()) {
+        all.push(&name.asker);
+    }
+    all.join("+")
 }
 
 const NOW: &str = "(document.fullscreenElement?.id ?? '-') + ' ' + [...document.querySelectorAll(':fullscreen')].map(e => e.id).join()";
@@ -383,7 +388,7 @@ fn which_frames_may() {
         (format!("{data} allow=\"fullscreen *\""), "", "", Some("a.test")),
         // The same origin again, but below another one.
         ("src=http://b.test/mid".into(), "", "", None),
-        ("src=http://b.test/mid allow=fullscreen".into(), "", "", Some("a.test")),
+        ("src=http://b.test/mid allow=fullscreen".into(), "", "", Some("a.test+b.test")),
     ];
     for (attrs, outer, inner, name) in cases {
         let attrs: &str = &attrs;
@@ -596,7 +601,7 @@ fn an_emptied_frame_is_over() {
         let (inner, frame) = (INNER.to_owned(), format!("{HEAR}<iframe id=f src={src} allow=fullscreen style='width:600px;height:400px;display:block'></iframe>"));
         serve(vec![("a.test/", "", frame), ("a.test/in", "", inner.clone()), ("b.test/in", "", inner.clone()), ("c.test/in", "", inner), ("b.test/mid", "", deep.into()), ("b.test/plain", "", "x".into())])
     };
-    for (src, name) in [("http://b.test/in", "a.test+b.test"), ("http://a.test/in", "a.test"), ("http://b.test/mid", "a.test+c.test")] {
+    for (src, name) in [("http://b.test/in", "a.test+b.test"), ("http://a.test/in", "a.test"), ("http://b.test/mid", "a.test+b.test+c.test")] {
         let ways = ["f.src = 'about:blank'", "f.removeAttribute('src')", "f.srcdoc = '<p>x'", "f.src = 'http://b.test/plain'", "f.remove()", "f.src = 'about:blank'; f.src = 'http://b.test/plain'", "f.contentWindow.postMessage(1, '*')"];
         for how in ways.into_iter().take(if src.ends_with("mid") { 7 } else { 6 }) {
             visit(&client(src), |p| {

@@ -122,11 +122,14 @@ pub struct SubresourceRequest {
     pub referrer_policy: Option<ReferrerPolicy>,
     /// The `Accept` header, unless script sets one.
     pub accept: &'static str,
+    /// A style sheet wants it, which may be one that the page cannot read.
+    pub of_sheet: bool,
 }
 
 impl SubresourceRequest {
     /// A `GET` with the mode and credentials that elements without a
-    /// `crossorigin` attribute, or `fetch()` without options, use.
+    /// `crossorigin` attribute, or `fetch()` without options, use. Images, fonts and
+    /// style sheets count as those of a style sheet.
     pub fn new(url: Url, destination: Destination) -> SubresourceRequest {
         let cors = matches!(destination, Destination::Module | Destination::Font | Destination::Connect);
         SubresourceRequest {
@@ -142,6 +145,7 @@ impl SubresourceRequest {
             parser_inserted: true,
             referrer_policy: None,
             accept: "*/*",
+            of_sheet: matches!(destination, Destination::Style | Destination::Image | Destination::Font),
         }
     }
 
@@ -150,7 +154,7 @@ impl SubresourceRequest {
     /// [`with_nonce`](Self::with_nonce) too, as the document no longer shows
     /// its nonces; without it, the request has none.
     pub(crate) fn of_element(url: Url, destination: Destination, doc: &Document, node: NodeId) -> SubresourceRequest {
-        let mut request = SubresourceRequest::new(url, destination);
+        let mut request = SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(url, destination) };
         if let Some(value) = doc.attr(node, a::CROSSORIGIN) {
             request.mode = RequestMode::Cors;
             request.credentials = if value.trim().eq_ignore_ascii_case("use-credentials") {
@@ -172,7 +176,7 @@ impl SubresourceRequest {
 
     /// Whether both ask the network for the same and accept the same.
     pub(crate) fn is_like(&self, other: &SubresourceRequest) -> bool {
-        let what = |r: &SubresourceRequest| (r.destination, r.mode, r.credentials, r.referrer_policy, r.parser_inserted);
+        let what = |r: &SubresourceRequest| (r.destination, r.mode, r.credentials, r.referrer_policy, r.parser_inserted, r.of_sheet);
         self.url == other.url
             && what(self) == what(other)
             && self.nonce == other.nonce
@@ -419,6 +423,7 @@ fn run(
             integrity: request.integrity.first().map_or("", String::as_str),
             parser_inserted: request.parser_inserted,
             redirected_from: (redirects > 0).then_some(&asked),
+            of_sheet: request.of_sheet,
         };
         page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
 

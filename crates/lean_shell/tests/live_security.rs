@@ -2313,3 +2313,74 @@ fn where_others_lead_a_frame_is_not_told() {
         });
     }
 }
+
+/// A document of others in a frame writes its URL itself. The history of the frame
+/// leads there again, and the page around it does not hear of that; of a URL that a
+/// document of its own has written it does.
+#[test]
+fn urls_that_others_have_written_are_not_told() {
+    for (frame, sandbox, want) in [
+        ("http://b.test/f", "", ""),
+        ("http://a.test/f", "sandbox=allow-scripts", ""),
+        ("http://a.test/f", "", "frame-src http://a.test/secret?token enforce"),
+    ] {
+        let page = format!("{VIOLATIONS}<body><iframe id=f {sandbox} src={frame}></iframe>");
+        let policy = format!("content-security-policy: script-src 'nonce-n' 'unsafe-inline'; frame-src {frame} http://a.test/empty");
+        let w = world(move |r| match r.url.as_str() {
+            "http://a.test/" => html(&policy, &page),
+            url if url.ends_with("/f") => html("", "<script>try { history.replaceState(1, '', '/secret?token') } catch { location.hash = 'secret' }</script>"),
+            _ => html("", "<script>onmessage = () => history.back()</script>"),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            let wait = |p: &mut Page| {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    p.settle();
+                }
+            };
+            wait(p);
+            p.eval("f.src = '/empty'; 1");
+            wait(p);
+            p.eval("f.contentWindow.postMessage(1, '*'); 1");
+            wait(p);
+            assert_eq!(p.eval("heard.join()"), want, "{frame} {sandbox}");
+        });
+    }
+}
+
+/// What a style sheet asks for may be secret; what an element asks for is not.
+#[test]
+fn urls_in_style_sheets_are_told_by_origin() {
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html(
+            "content-security-policy: script-src 'nonce-n'; img-src 'none'; font-src 'none'; style-src http://b.test/x.css",
+            &format!("{VIOLATIONS}<link rel=stylesheet href=http://b.test/x.css><body><p>x</p><img src=http://c.test/mine?x>"),
+        ),
+        "http://b.test/x.css" => open_to_all("text/css", "@import 'http://b.test/secret.css'; @font-face { font-family: s; src: url(http://c.test/secret) } p { font-family: s; background: url(http://b.test/secret?user=7) }"),
+        _ => html("", ""),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        let got = p.eval("heard.sort().join()");
+        assert!(!got.contains("secret") && got.contains("http://c.test/mine?x"), "{got}");
+        assert!(got.contains("img-src http://b.test enforce"), "{got}");
+    });
+}
+
+/// All are told, however long the policy is, but not all at once.
+#[test]
+fn many_violations_come_a_few_at_a_time() {
+    let policy = format!("content-security-policy: script-src 'nonce-n'; connect-src 'none'; x {}", "y".repeat(5_000));
+    let w = world(move |_| html(&policy, "<body><script nonce=n>let n = 0; document.addEventListener('securitypolicyviolation', () => n++)</script>"));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.eval("for (let i = 0; i < 300; i++) fetch('/' + i).catch(() => 0); 1");
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while p.eval("n") != "300" {
+            assert!(std::time::Instant::now() < end, "{}", p.eval("n"));
+            p.settle();
+        }
+    });
+}

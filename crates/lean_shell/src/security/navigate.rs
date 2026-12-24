@@ -37,6 +37,10 @@ pub struct Initiator {
     /// Whether what it leads to may be saved as a file: not out of a sandbox
     /// without `allow-downloads`.
     pub may_save: bool,
+    /// It has not led to this URL: a document of another origin that was there
+    /// has written it, with `pushState` for instance. The page around that
+    /// does not hear of it.
+    pub rewritten: bool,
 }
 
 /// The sandbox of a tab that a sandboxed document has opened without
@@ -69,7 +73,7 @@ impl Initiator {
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
-        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true }
+        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false }
     }
 }
 
@@ -119,7 +123,7 @@ pub(crate) fn fetch_document(
         return Err(format!("a web page may not open {}: URLs", url.scheme()));
     }
     // Where others lead the frame is not for the page around it to know.
-    let quiet = frame.filter(|f| !initiator.is_some_and(|i| f.is_led_by(&i.origin))).map(Embedding::silent);
+    let quiet = frame.filter(|f| !initiator.is_some_and(|i| !i.rewritten && f.is_led_by(&i.origin))).map(Embedding::silent);
     let frame = quiet.as_ref().or(frame);
     let mut policy = initiator.map(|i| i.referrer_policy).unwrap_or_default();
     let mut current = url.clone();

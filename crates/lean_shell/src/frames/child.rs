@@ -572,7 +572,10 @@ impl Page {
                     }
                     Update::SameDocument { url, state: number, push } => {
                         let Some(now) = state.past.get(state.at) else { continue };
-                        let to = Navigation { url, ..now.to.clone() };
+                        let mut to = Navigation { url, ..now.to.clone() };
+                        if let Some(by) = &mut to.initiator {
+                            by.rewritten |= by.origin != *self.session.security().origin();
+                        }
                         state.note(Entry { to, inline: now.inline.clone(), document: state.next, state: number }, !push);
                     }
                     Update::Travel(by) => {

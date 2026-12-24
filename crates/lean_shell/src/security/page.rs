@@ -346,7 +346,7 @@ impl PageSecurity {
         let mut blocked = Ok(());
         for policy in &self.policies {
             if let Err(directive) = policy.allows_url(kind, url, &self.origin, subject) {
-                self.violated_by_url(policy, kind, subject.redirected_from.unwrap_or(url));
+                self.violated_by_url(policy, kind, subject.redirected_from.unwrap_or(url), subject.of_sheet);
                 if policy.report_only {
                     self.warn(format!("{}: would be refused by the report-only policy ({directive})", short(url.as_str())));
                 } else if blocked.is_ok() {
@@ -364,6 +364,7 @@ impl PageSecurity {
             integrity: "",
             parser_inserted: request.parser_inserted,
             redirected_from: None,
+            of_sheet: request.of_sheet,
         };
         self.check_url(CspUse::Style, &request.url, subject)
     }
@@ -499,7 +500,7 @@ impl PageSecurity {
 
     /// For a load that a link or script of this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator { url: self.url.clone(), origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads") }
+        Initiator { url: self.url.clone(), origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads"), rewritten: false }
     }
 
     /// For a load that a form of this page starts. The policies of the page

@@ -156,7 +156,7 @@ pub(crate) fn asset_fetcher(
 /// The request of an `<img>` that is not at hand; `cors` says whether it has a
 /// `crossorigin` attribute, and whether that wants cookies.
 pub(crate) fn script_request(url: &str, cors: Option<bool>) -> Option<SubresourceRequest> {
-    let mut request = SubresourceRequest::new(Url::parse(url).ok()?, Destination::Image);
+    let mut request = SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(Url::parse(url).ok()?, Destination::Image) };
     if let Some(cookies) = cors {
         request.mode = RequestMode::Cors;
         request.credentials = if cookies { Credentials::Include } else { Credentials::SameOrigin };
@@ -209,7 +209,7 @@ fn external_use(doc: &Document, node: NodeId, base: &Url) -> Option<Use> {
     let url = resolve_url(Some(base), link).filter(|u| !matches!(u.scheme(), "data" | "blob"))?;
     let svg = around(doc, node).filter(|n| doc.tag(*n) == Some(a::SVG)).last()?;
     // Other origins may not be used, whatever they say.
-    let mut request = SubresourceRequest::new(url, Destination::Image);
+    let mut request = SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(url, Destination::Image) };
     request.mode = RequestMode::SameOrigin;
     request.credentials = Credentials::SameOrigin;
     Some(Use { svg, link: link.to_owned(), request })
