@@ -5,10 +5,13 @@
 //! search is open; nothing but their places is kept.
 //!
 //! The page learns nothing of what is typed: neither events nor scrolling nor
-//! any change of the document. Only when the user goes to a match, what it is in
+//! any change of the document. It cannot tell by its pauses either: when the page
+//! has changed, matches are looked for on another thread, a few times a minute at
+//! most, and marking them always takes the same time. Only when the user goes to a match, what it is in
 //! is opened, with a `beforematch`, and the page scrolls there, as after a click
 //! on a link to that place. The same holds for the passages of `#:~:text=`.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
@@ -24,9 +27,15 @@ const MOST: usize = 10_000;
 /// So many are marked, and it may take this long.
 const MARKS: usize = 300;
 const MARK_TIME: Duration = Duration::from_millis(8);
-/// A page that changes all the time is searched again after this time at the
-/// earliest, and spends no more than a tenth of its time on that.
-const AGAIN: Duration = Duration::from_millis(200);
+/// It takes exactly this long if the page may have caused it.
+const MARK_SLICE: Duration = Duration::from_millis(4);
+/// A page that has changed is searched again when it was quiet for this long, or
+/// when it was not for so long.
+const QUIET: Duration = Duration::from_millis(400);
+const RESTLESS: Duration = Duration::from_secs(20);
+/// It may be searched so many times in a row, and one more time after each while.
+const SPARE: u32 = 3;
+const REFILL: Duration = Duration::from_secs(15);
 
 /// What was found, for [`Update::Found`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,8 +51,12 @@ pub struct Found {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Match {
     pub from: TextPosition,
-    pub to: TextPosition,
+    /// Where the last character begins.
+    pub last: TextPosition,
 }
+
+/// Matches, and whether there are more.
+type Matches = (Vec<Match>, bool);
 
 /// An open search.
 pub(super) struct Search {
@@ -53,11 +66,52 @@ pub(super) struct Search {
     at: Option<usize>,
     /// The layout that these are of.
     generation: u64,
-    /// When it may be done again.
-    next: Instant,
+    /// Those of a later one come from another thread.
+    coming: Option<(u64, Arc<Mutex<Option<Matches>>>)>,
+    pace: Pace,
     told: Option<Found>,
+    /// The user has asked for what is to be marked.
+    asked: bool,
     /// The marks, and what they were made for.
-    marks: Option<((u64, (f32, f32), Option<usize>), Vec<Rect>, Vec<Rect>)>,
+    marks: Option<(((f32, f32), Option<usize>), Vec<Rect>, Vec<Rect>)>,
+}
+
+/// How often a page that changes is searched again. It goes on when the user types
+/// something else.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// The last layout that was seen, and since when it is there.
+    seen: u64,
+    since: Instant,
+    /// Since when it is another one than what was searched.
+    outdated: Option<Instant>,
+    spare: u32,
+    refilled: Instant,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Pace {
+        Pace { seen: 0, since: now, outdated: None, spare: SPARE, refilled: now }
+    }
+
+    fn see(&mut self, generation: u64, now: Instant) {
+        if self.seen != generation {
+            (self.seen, self.since) = (generation, now);
+            self.outdated.get_or_insert(now);
+        }
+        while self.spare < SPARE && now.saturating_duration_since(self.refilled) >= REFILL {
+            self.spare += 1;
+            self.refilled += REFILL;
+        }
+        if self.spare == SPARE {
+            self.refilled = now;
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let at = (self.since + QUIET).min(self.outdated? + RESTLESS);
+        Some(if self.spare == 0 { at.max(self.refilled + REFILL) } else { at })
+    }
 }
 
 /// The text of a document as it is compared: in lower case, with one space for
@@ -65,8 +119,9 @@ pub(super) struct Search {
 #[derive(Default)]
 pub(super) struct Folded {
     text: String,
-    /// From where on `text` is that of a node, byte by byte.
-    runs: Vec<(usize, TextPosition)>,
+    /// From where on `text` is that of a node: byte by byte, or all of it for one
+    /// character.
+    runs: Vec<(usize, TextPosition, bool)>,
 }
 
 impl Folded {
@@ -77,38 +132,35 @@ impl Folded {
     }
 
     fn add(&mut self, node: NodeId, text: &str) {
-        let mut exact = false;
+        let mut goes_on = false;
         for (offset, c) in text.char_indices() {
             let before = self.text.len();
-            if !exact {
-                // One that has left nothing gives way.
-                self.runs.pop_if(|r| r.0 == before);
-                self.runs.push((before, TextPosition { node, offset }));
-            }
             fold(&mut self.text, c);
-            exact = self.text.len() - before == c.len_utf8();
+            let exact = self.text.len() - before == c.len_utf8();
+            if !(goes_on && exact) && self.text.len() > before {
+                self.runs.push((before, TextPosition { node, offset }, exact));
+            }
+            goes_on = exact;
         }
     }
 
     /// Where the character at `at` is in the document.
-    fn place(&self, doc: &Document, at: usize) -> Option<TextPosition> {
+    fn place(&self, at: usize) -> Option<TextPosition> {
         let i = self.runs.partition_point(|r| r.0 <= at).checked_sub(1)?;
-        let (start, from) = self.runs[i];
-        let text = doc.text(from.node)?;
-        let mut offset = (from.offset + at - start).min(text.len());
-        while !text.is_char_boundary(offset) {
-            offset -= 1;
-        }
-        Some(TextPosition { offset, ..from })
+        let (start, from, exact) = self.runs[i];
+        Some(TextPosition { offset: from.offset + if exact { at - start } else { 0 }, ..from })
     }
 
     /// The part of the document that a part of the text stands for.
-    pub fn part(&self, doc: &Document, from: usize, to: usize) -> Option<Match> {
-        let start = self.place(doc, from)?;
+    pub fn part(&self, from: usize, to: usize) -> Option<Match> {
         let last = self.text.get(from..to)?.char_indices().next_back()?.0;
-        let mut end = self.place(doc, from + last)?;
-        end.offset += doc.text(end.node)?.get(end.offset..)?.chars().next()?.len_utf8();
-        Some(Match { from: start, to: end })
+        Some(Match { from: self.place(from)?, last: self.place(from + last)? })
+    }
+
+    fn matches(&self, what: &str) -> Matches {
+        let mut found = self.text.match_indices(what);
+        let all = found.by_ref().take(MOST).filter_map(|(i, t)| self.part(i, i + t.len())).collect();
+        (all, found.next().is_some())
     }
 }
 
@@ -264,7 +316,9 @@ pub(super) fn fold_document(doc: &Document, styles: &StyleMap) -> Folded {
             let own = styles.get(node).filter(|_| !closed);
             let parent = doc.parent(node).filter(|&p| doc.tag(p) == Some(a::DETAILS) && doc.attr_by_name(p, "open").is_none());
             if own.is_none_or(|s| s.layout.display == Display::None) {
-                if !closed && parent.is_none() {
+                // What is skipped as it is far away has no styles yet.
+                let skipped = own.is_none() && doc.flat_parent_element(node).and_then(|p| styles.get(p)).is_some_and(|s| s.rare.content_visibility != ContentVisibility::Visible);
+                if !closed && parent.is_none() && !skipped {
                     continue;
                 }
                 closed = true;
@@ -304,10 +358,21 @@ impl PageSession<'_> {
             self.updates.push(Update::Found(Found::default()));
             return;
         }
-        let before = self.search.take().and_then(|s| Some(s.all.get(s.at?)?.from));
-        let now = Instant::now();
-        self.search =
-            Some(Search { what, all: Vec::new(), more: false, at: None, generation: 0, next: now, told: None, marks: None });
+        let old = self.search.take();
+        let pace = old.as_ref().map(|s| s.pace);
+        let before = old.and_then(|s| Some(s.all.get(s.at?)?.from));
+        self.search = Some(Search {
+            what,
+            all: Vec::new(),
+            more: false,
+            at: None,
+            generation: 0,
+            coming: None,
+            pace: pace.unwrap_or_else(|| Pace::new(Instant::now())),
+            told: None,
+            asked: true,
+            marks: None,
+        });
         self.search_again();
         // Typing on stays at a match that still is one.
         if let Some(s) = &mut self.search {
@@ -316,33 +381,23 @@ impl PageSession<'_> {
         self.tell_found();
     }
 
-    /// Looks for all matches in the document as it is.
-    fn search_again(&mut self) {
+    /// The text of the document as it is, and of which layout that is.
+    fn read_page(&mut self) -> Option<(u64, Folded)> {
         self.thaw();
         self.refresh_now();
-        let generation = self.generation();
-        let Some(s) = &mut self.search else { return };
-        let start = Instant::now();
-        let here = s.at.and_then(|i| s.all.get(i)).copied();
-        s.all.clear();
-        s.more = false;
         let v = self.view.borrow();
-        if let Some(styles) = &v.styles {
-            let (what, all) = (&s.what, &mut s.all);
-            s.more = self.engine.doc(|doc| {
-                let page = fold_document(doc, styles);
-                let mut found = page.text.match_indices(what.as_str());
-                all.extend(found.by_ref().take(MOST).filter_map(|(i, t)| page.part(doc, i, i + t.len())));
-                found.next().is_some()
-            });
-        }
-        s.at = match here {
-            Some(h) => s.all.iter().position(|m| m.from == h.from).or(s.at.filter(|i| *i < s.all.len())),
-            None => None,
-        };
-        s.generation = generation;
-        s.marks = None;
-        s.next = Instant::now() + AGAIN.max(start.elapsed() * 10);
+        let styles = v.styles.as_ref()?;
+        Some((self.generation(), self.engine.doc(|doc| fold_document(doc, styles))))
+    }
+
+    /// The user wants all matches in the document as it is.
+    fn search_again(&mut self) {
+        let Some((generation, page)) = self.read_page() else { return };
+        let Some(s) = &mut self.search else { return };
+        s.coming = None;
+        s.asked = true;
+        let found = page.matches(&s.what);
+        s.take(generation, found);
     }
 
     fn tell_found(&mut self) {
@@ -353,16 +408,53 @@ impl PageSession<'_> {
         }
     }
 
-    /// When a page that has changed is to be searched again.
-    pub(super) fn search_at(&self) -> Option<Instant> {
-        self.search.as_ref().filter(|s| s.generation != self.generation()).map(|s| s.next)
+    /// When a page that has changed is to be searched again, or that was done.
+    pub(super) fn search_at(&self, now: Instant) -> Option<Instant> {
+        let s = self.search.as_ref()?;
+        if let Some((_, slot)) = &s.coming {
+            return slot.lock().unwrap_or_else(PoisonError::into_inner).is_some().then_some(now);
+        }
+        if s.pace.seen != self.generation() {
+            return Some(now);
+        }
+        s.pace.due()
     }
 
-    /// The page has changed meanwhile.
+    /// The page has changed meanwhile, or matches have come.
     pub(super) fn follow_search(&mut self, now: Instant) {
-        if self.search_at().is_some_and(|at| at <= now) {
-            self.search_again();
-            self.tell_found();
+        let generation = self.generation();
+        let Some(s) = &mut self.search else { return };
+        s.pace.see(generation, now);
+        if s.generation == generation {
+            s.pace.outdated = None;
+        }
+        if let Some((of, slot)) = s.coming.take() {
+            let found = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            match found {
+                Some(found) => {
+                    s.take(of, found);
+                    s.pace.outdated = (of != generation).then_some(now);
+                    self.tell_found();
+                }
+                None => s.coming = Some((of, slot)),
+            }
+            return;
+        }
+        if s.pace.due().is_none_or(|at| at > now) {
+            return;
+        }
+        s.pace.spare = s.pace.spare.saturating_sub(1);
+        let what = s.what.clone();
+        let Some((of, page)) = self.read_page() else { return };
+        let slot = Arc::new(Mutex::new(None));
+        let (theirs, bell) = (slot.clone(), self.services.borrow().bell.clone());
+        std::thread::spawn(lean_sys::same_job(move || {
+            let found = page.matches(&what);
+            *theirs.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+            bell.ring();
+        }));
+        if let Some(s) = &mut self.search {
+            s.coming = Some((of, slot));
         }
     }
 
@@ -389,11 +481,11 @@ impl PageSession<'_> {
         };
         let goal = s.all[to];
         if let Some(s) = &mut self.search {
-            (s.at, s.marks) = (Some(to), None);
+            (s.at, s.marks, s.asked) = (Some(to), None, true);
         }
         self.show_match(goal);
         // The page may have changed everything.
-        if self.search_at().is_some() {
+        if self.search.as_ref().is_some_and(|s| s.generation != self.generation()) {
             self.search_again();
         }
         self.tell_found();
@@ -421,7 +513,7 @@ impl PageSession<'_> {
             self.engine.doc(|doc| {
                 let page = fold_document(doc, styles);
                 let (from, to) = wanted.iter().find_map(|p| p.find(&page.text))?;
-                page.part(doc, from, to)
+                page.part(from, to)
             })
         };
         self.passage = found;
@@ -432,7 +524,7 @@ impl PageSession<'_> {
 
     /// Opens what a match is in, and scrolls there.
     pub(super) fn show_match(&mut self, goal: Match) {
-        for node in [goal.from.node, goal.to.node] {
+        for node in [goal.from.node, goal.last.node] {
             if self.engine.doc(|d| d.is_alive(node) && d.is_connected(node)) {
                 self.uncover(node);
             }
@@ -464,7 +556,7 @@ impl PageSession<'_> {
         let v = &mut *self.view.borrow_mut();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
         let Some(layout) = &v.layout else { return Vec::new() };
-        self.engine.doc(|doc| if is_whole(doc, m) { layout.selection_rects(doc, fonts, m.from, m.to) } else { Vec::new() })
+        self.engine.doc(|doc| end_of(doc, m).map(|to| layout.selection_rects(doc, fonts, m.from, to)).unwrap_or_default())
     }
 
     /// The box that a text node is in, with the element it is of.
@@ -493,26 +585,39 @@ impl PageSession<'_> {
         };
         // Those that come into sight are there before.
         let near = |old: (f32, f32)| (old.1 - at.1).abs() < height / 2.0 && old.0 == at.0;
-        let generation = self.generation();
         if let Some((key, all, now)) = &s.marks {
-            if key.0 == generation && key.2 == s.at && near(key.1) {
+            // Until a page that has changed was searched again, they stay.
+            if key.1 == s.at && (near(key.0) || s.generation != self.generation()) {
                 return (all.clone(), now.clone());
             }
         }
+        let start = Instant::now();
+        let time = if s.asked { MARK_TIME } else { MARK_SLICE };
         let (top, bottom) = (at.1 - height, at.1 + 2.0 * height);
         let seen = |r: &Rect| r.bottom() > top && r.y < bottom;
         let now = s.at.and_then(|i| s.all.get(i)).map(|m| self.rects_of(m)).unwrap_or_default();
-        let mut spent = Duration::ZERO;
-        let mut all = Vec::new();
-        let mut i = 0;
-        while let Some(m) = s.all.get(i) {
-            let Some((parent, around)) = self.text_rect(m.from.node) else {
+        let mut all: Vec<Rect> = Vec::new();
+        // Most pages go from top to bottom.
+        let begin = s.all.partition_point(|m| self.text_rect(m.from.node).is_some_and(|(_, r)| r.bottom() <= top));
+        // One is marked however long it takes.
+        let full = |all: &Vec<Rect>| all.len() >= MARKS || !all.is_empty() && start.elapsed() > time;
+        let mut i = begin;
+        let mut wrapped = false;
+        let most = if s.asked { time * 2 } else { time };
+        while !full(&all) && start.elapsed() < most {
+            if i >= s.all.len() && !wrapped {
+                (i, wrapped) = (0, true);
+            }
+            if i >= if wrapped { begin } else { s.all.len() } {
+                break;
+            }
+            let Some((parent, around)) = self.text_rect(s.all[i].from.node) else {
                 i += 1;
                 continue;
             };
             // All that are in the same element, one below the other.
             let inside = |m: &Match| self.text_rect(m.from.node).is_some_and(|r| r.0 == parent);
-            let count = s.all[i..].iter().take_while(|m| inside(m)).count();
+            let count = s.all[i..].iter().take_while(|m| start.elapsed() < most && inside(m)).count().max(1);
             let group = &s.all[i..i + count];
             i += count;
             if !seen(&around) {
@@ -521,9 +626,6 @@ impl PageSession<'_> {
             // From what is in sight downwards, then upwards.
             let above = |m: &Match| self.rects_of(m).first().is_some_and(|r| r.bottom() <= at.1);
             let from = if count > 8 && around.y < at.1 { group.partition_point(above) } else { 0 };
-            let start = Instant::now();
-            // One is marked however long it takes.
-            let full = |all: &Vec<Rect>| all.len() >= MARKS || !all.is_empty() && spent + start.elapsed() > MARK_TIME;
             for part in [&mut group[from..].iter() as &mut dyn Iterator<Item = &Match>, &mut group[..from].iter().rev()] {
                 for m in part {
                     let rects = self.rects_of(m);
@@ -535,28 +637,74 @@ impl PageSession<'_> {
                     }
                 }
             }
-            spent += start.elapsed();
-            if all.len() >= MARKS || spent > MARK_TIME {
-                break;
-            }
         }
+        let asked = s.asked;
         if let Some(s) = &mut self.search {
-            s.marks = Some(((generation, at, s.at), all.clone(), now.clone()));
+            s.marks = Some(((at, s.at), all.clone(), now.clone()));
+            s.asked = false;
+        }
+        if !asked {
+            // The page may look how long it had to wait.
+            std::thread::sleep(MARK_SLICE.saturating_sub(start.elapsed()));
         }
         (all, now)
     }
 }
 
-/// Whether a match is still where it was.
-fn is_whole(doc: &Document, m: &Match) -> bool {
-    [m.from, m.to].iter().all(|p| {
-        doc.is_alive(p.node) && doc.is_connected(p.node) && doc.text(p.node).is_some_and(|t| t.is_char_boundary(p.offset))
-    })
+impl Search {
+    /// These are the matches now.
+    fn take(&mut self, generation: u64, (all, more): Matches) {
+        let here = self.at.and_then(|i| self.all.get(i)).copied();
+        (self.all, self.more) = (all, more);
+        self.at = here.and_then(|h| self.all.iter().position(|m| m.from == h.from).or(self.at.filter(|i| *i < self.all.len())));
+        (self.generation, self.marks) = (generation, None);
+        self.pace.outdated = None;
+    }
+}
+
+/// Where a match ends, if it is still where it was.
+fn end_of(doc: &Document, m: &Match) -> Option<TextPosition> {
+    let rest = |p: TextPosition| if doc.is_alive(p.node) && doc.is_connected(p.node) { doc.text(p.node)?.get(p.offset..) } else { None };
+    rest(m.from)?;
+    let last = rest(m.last)?.chars().next()?;
+    Some(TextPosition { offset: m.last.offset + last.len_utf8(), ..m.last })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{folded, passages, split_directive};
+    use std::time::{Duration, Instant};
+
+    use super::{folded, passages, split_directive, Pace, QUIET, RESTLESS};
+
+    /// How often a page is searched that changes every `step` for `time`.
+    fn searches(step: Duration, time: Duration) -> Vec<Duration> {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let mut all = Vec::new();
+        let tick = Duration::from_millis(50);
+        for i in 0..time.as_millis() / tick.as_millis() {
+            let at = tick * i as u32;
+            pace.see((at.as_millis() / step.as_millis()) as u64 + 1, start + at);
+            if pace.due().is_some_and(|d| d <= start + at) {
+                pace.spare = pace.spare.checked_sub(1).unwrap();
+                pace.outdated = None;
+                all.push(at);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn pages_that_change_are_searched_a_few_times_a_minute() {
+        let minutes = Duration::from_secs(600);
+        // Once.
+        let once = searches(minutes * 2, minutes);
+        assert!(once.len() == 1 && (QUIET..QUIET * 2).contains(&once[0]), "{once:?}");
+        // With pauses that are long enough, and with none.
+        assert!((30..=44).contains(&searches(Duration::from_secs(1), minutes).len()));
+        let never = searches(Duration::from_millis(100), minutes);
+        assert!((25..=31).contains(&never.len()) && never[0] >= RESTLESS, "{never:?}");
+    }
 
     #[test]
     fn passages_of_links() {

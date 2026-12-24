@@ -1872,7 +1872,7 @@ impl<'a> PageSession<'a> {
         }
         add(self.plays_at());
         add(self.again_at(now));
-        add(self.search_at().filter(|_| self.visible));
+        add(self.search_at(now).filter(|_| self.visible));
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -2172,6 +2172,9 @@ impl<'a> PageSession<'a> {
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
+        if self.visible {
+            self.follow_search(Instant::now());
+        }
     }
 
     /// Runs the callbacks of `requestAnimationFrame` and of observers, and says

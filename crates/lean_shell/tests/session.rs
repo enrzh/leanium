@@ -1752,7 +1752,7 @@ fn text_is_found_across_elements() {
     let html = "<title>needle</title><style>.n { display: none } .v { visibility: hidden } .c { content-visibility: hidden }</style>
         <p>One ne<b>ed</b>le,  <i>two</i>
           Needles</p><div>nee</div><div>dle</div><p class=n>needle</p><p class=v>needle</p><p class=c>needle</p>
-        <p>Stra\u{df}e \u{130}x nee\u{ad}dle don\u{2019}t</p><textarea>needle</textarea><div id=h></div>
+        <p style='content-visibility:auto;margin-top:5000px'>far <b>aw</b>ay</p><p>Stra\u{df}e \u{130}x nee\u{ad}dle don\u{2019}t</p><textarea>needle</textarea><div id=h></div>
         <script>h.attachShadow({ mode: 'open' }).innerHTML = '<p>in the nee<u>dle</u> tree</p>'</script>";
     with(html, |p| {
         for (what, count) in [
@@ -1763,6 +1763,7 @@ fn text_is_found_across_elements() {
             ("stra\u{df}e", 1),
             ("x needle", 1),
             ("don't", 1),
+            ("far away", 1),
             ("the needle tree", 1),
             ("nothing", 0),
         ] {
@@ -1797,10 +1798,14 @@ fn matches_are_marked_and_gone_to() {
         assert_eq!(p.next(false).2, Some(0));
         assert_eq!(p.next(true).2, Some(2));
         // The page changes.
+        p.updates.clear();
         p.eval("document.querySelector('p').remove(); 1");
-        std::thread::sleep(Duration::from_millis(300));
-        p.s.overlay();
-        p.settle();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !p.updates.iter().any(|u| matches!(u, Update::Found(f) if f.count == 2)) {
+            assert!(Instant::now() < end, "it is not searched again");
+            std::thread::sleep(Duration::from_millis(20));
+            p.settle();
+        }
         assert_eq!(p.next(true), (2, false, Some(0)));
         p.eval("document.body.textContent = ''; 1");
         assert_eq!(p.next(false), (0, false, None));
