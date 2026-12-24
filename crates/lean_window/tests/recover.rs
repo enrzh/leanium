@@ -212,6 +212,35 @@ fn nothing_is_left_of_a_window_that_ends() {
     }
 }
 
+/// Somebody kills the watcher of a window in which nothing happens: no zombie
+/// stays behind, and the window goes on.
+#[test]
+fn a_killed_watcher_is_gone_at_once() {
+    let dir = Dir::new("zombie");
+    std::fs::write(dir.at("script"), "open data:text/html,x\nwait-loaded\nwait 30000").unwrap();
+    let mut w = Command::new(WINDOW)
+        .args(["--offscreen", "--recover", dir.at("never").to_str().unwrap(), "--script", dir.at("script").to_str().unwrap()])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let parent = w.id().to_string();
+    // Its children, zombies as well.
+    let children = || {
+        let all = Command::new("ps").args(["-axo", "ppid=,pid="]).output().unwrap().stdout;
+        let all = String::from_utf8_lossy(&all).into_owned();
+        let mine = all.lines().filter_map(|l| l.trim().split_once(' ')).filter(|l| l.0 == parent);
+        mine.map(|l| l.1.trim().to_owned()).collect::<Vec<_>>()
+    };
+    until("the watcher", 20, || children().len() == 1);
+    // Until the last list was sent.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(Command::new("kill").args(["-9", &children()[0]]).status().unwrap().success());
+    until("its end", 5, || children().is_empty());
+    assert!(w.try_wait().unwrap().is_none(), "the window still runs");
+    w.kill().unwrap();
+    w.wait().unwrap();
+}
+
 /// A window without a watcher is as good as any.
 #[test]
 fn it_works_without_a_watcher() {
