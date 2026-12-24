@@ -82,14 +82,14 @@ pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
 pub use media::{supports_condition, MediaQueryList};
 pub use more::{
-    ClipMargin, ColorSchemes, EastAsianSet, EmphasisPosition, EmphasisStyle, FloatShape,
-    FontPalette, FontSetting, FontSizeAdjust, HangingSet, HyphenLimits, ImageRepeat, ImageSide,
-    ImageSides, ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition, OffsetRotate,
-    TextBoxEdge, TextSizeAdjust, TouchAction,
+    ClipMargin, ColorSchemes, DecorationInset, EastAsianSet, EmphasisPosition, EmphasisStyle,
+    FloatShape, FontPalette, FontSetting, FontSizeAdjust, HangingSet, HyphenLimits, ImageRepeat,
+    ImageSide, ImageSides, ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition,
+    OffsetRotate, TextBoxEdge, TextSizeAdjust, TouchAction,
 };
 pub use motion::{
-    AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, Time,
-    TransitionBehavior, TransitionProperty,
+    AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, RangeEdge,
+    RangeName, Time, TransitionBehavior, TransitionProperty,
 };
 pub use properties::{
     BoxStyle, ComputedStyle, ExtraStyle, FineStyle, MotionStyle, PropertyId, RareStyle,

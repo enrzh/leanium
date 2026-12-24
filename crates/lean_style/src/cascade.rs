@@ -221,7 +221,7 @@ impl Styler {
         for &id in &cascade.touched {
             match id {
                 P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
-                P::BackgroundPositionX | P::BackgroundPositionY => parts = true,
+                P::BackgroundPositionX | P::BackgroundPositionY | P::BaselineShift => parts = true,
                 // The `font` shorthand is relative to the parent as a whole.
                 _ if cascade.is_font_shorthand(id) => font.apply(id, &mut style),
                 _ => rest.apply(id, &mut style),
@@ -231,6 +231,7 @@ impl Styler {
             // They change what the whole has set.
             rest.apply(P::BackgroundPositionX, &mut style);
             rest.apply(P::BackgroundPositionY, &mut style);
+            rest.apply(P::BaselineShift, &mut style);
         }
         cascade.fix_line_widths(&mut style);
         adjust(&mut style, is_root, parent_style);
@@ -368,9 +369,10 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
-                    if matches!(id, P::FontRest | P::BackgroundPosition) {
+                    if matches!(id, P::FontRest | P::BackgroundPosition | P::VerticalAlign) {
                         let covered: &[P] = match id {
                             P::FontRest => Shorthand::font_rest(),
+                            P::VerticalAlign => &[P::BaselineShift],
                             _ => &[P::BackgroundPositionX, P::BackgroundPositionY],
                         };
                         // Those that were set before lose; the others follow
@@ -609,7 +611,10 @@ impl<'c, 's> Resolver<'c, 's> {
         }
         // Next to all of them; no copy is needed for these.
         if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
-            if !matches!(v, Value::FontRest(_) | Value::BackgroundPosition(_)) {
+            if !matches!(
+                v,
+                Value::FontRest(_) | Value::BackgroundPosition(_) | Value::VerticalAlign(_)
+            ) {
                 self.modern = false;
                 return style.set(v);
             }
@@ -621,9 +626,9 @@ impl<'c, 's> Resolver<'c, 's> {
                 style.copy(id, &self.cascade.styler.initial)
             }
             // It is a part of this.
-            Some(Settled::Value(Value::BackgroundPosition(v))) if id.whole().is_some() => {
+            Some(Settled::Value(v)) if id.whole() == Some(v.id()) => {
                 let mut from = ComputedStyle::default();
-                from.set(&Value::BackgroundPosition(v));
+                from.set(&v);
                 style.copy(id, &from);
             }
             Some(Settled::Value(v)) => {

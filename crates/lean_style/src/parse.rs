@@ -657,6 +657,13 @@ pub(crate) fn vertical_align(input: &mut Parser, cx: &Cx) -> Res<VerticalAlign> 
     length_percentage(input, cx).map(VerticalAlign::Length)
 }
 
+pub(crate) fn baseline_shift(input: &mut Parser, cx: &Cx) -> Res<VerticalAlign> {
+    match vertical_align(input, cx)? {
+        v if v.is_shift() => Ok(v),
+        _ => err(),
+    }
+}
+
 /// `thin`, `medium`, `thick` or a length.
 pub(crate) fn line_width(input: &mut Parser, cx: &Cx) -> Res<f32> {
     if let Some(w) = try_ident(input, |s| match () {

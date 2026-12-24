@@ -3567,3 +3567,99 @@ fn functions_with_percentages_under_zoom() {
     assert_eq!(l.padding_right.resolve(100.0), 150.0);
     assert_eq!(l.padding_top.resolve(100.0), 30.0);
 }
+
+#[test]
+fn ranges_insets_and_shifts() {
+    for (css, property, want) in [
+        ("", "animation-range-start", Some("normal")),
+        (
+            "animation-range: entry",
+            "animation-range-end",
+            Some("entry"),
+        ),
+        ("animation-range: entry", "animation-range", Some("entry")),
+        (
+            "animation-range: entry 10% exit",
+            "animation-range",
+            Some("entry 10% exit"),
+        ),
+        ("animation-range: 10px", "animation-range", Some("10px")),
+        (
+            "animation-range: 1em 50%, normal",
+            "animation-range-start",
+            Some("16px, normal"),
+        ),
+        (
+            "animation-range: normal 50%",
+            "animation-range",
+            Some("normal 50%"),
+        ),
+        (
+            "animation-range-start: cover 0%",
+            "animation-range-start",
+            Some("cover"),
+        ),
+        (
+            "animation-range-start: cover 100%",
+            "animation-range-start",
+            Some("cover 100%"),
+        ),
+        (
+            "animation-range-start: 5% cover",
+            "animation-range-start",
+            Some("normal"),
+        ),
+        (
+            "animation-range: entry; animation: a 1s",
+            "animation-range",
+            Some("normal"),
+        ),
+        ("animation: a 1s; animation-range: entry", "animation", None),
+        (
+            "text-decoration-inset: -.5em",
+            "text-decoration-inset",
+            Some("-8px"),
+        ),
+        (
+            "text-decoration-inset: 0 20%",
+            "text-decoration-inset",
+            Some("0px 20%"),
+        ),
+        (
+            "text-decoration-inset: auto 1px",
+            "text-decoration-inset",
+            Some("0px"),
+        ),
+        ("", "baseline-shift", Some("0px")),
+        ("baseline-shift: super", "vertical-align", Some("super")),
+        ("baseline-shift: middle", "vertical-align", Some("baseline")),
+        ("vertical-align: 2px", "baseline-shift", Some("2px")),
+        ("vertical-align: middle", "baseline-shift", Some("0px")),
+        (
+            "vertical-align: 2px; baseline-shift: 3px",
+            "vertical-align",
+            Some("3px"),
+        ),
+        (
+            "baseline-shift: 3px; vertical-align: 2px",
+            "vertical-align",
+            Some("2px"),
+        ),
+        (
+            "baseline-shift: 3px !important; vertical-align: 2px",
+            "vertical-align",
+            Some("3px"),
+        ),
+        (
+            "vertical-align: middle; baseline-shift: 0",
+            "vertical-align",
+            Some("middle"),
+        ),
+    ] {
+        assert_eq!(
+            property_value(&inline(css), property).as_deref(),
+            want,
+            "{css}"
+        );
+    }
+}

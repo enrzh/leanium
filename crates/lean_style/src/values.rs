@@ -984,6 +984,22 @@ pub enum VerticalAlign {
     Length(LengthPercentage),
 }
 
+impl VerticalAlign {
+    /// Whether this is a value of `baseline-shift`.
+    pub(crate) fn is_shift(&self) -> bool {
+        use VerticalAlign::*;
+        matches!(self, Sub | Super | Top | Bottom | Length(_))
+    }
+
+    /// The part that is `baseline-shift`.
+    pub(crate) fn shift(&self) -> VerticalAlign {
+        match self.is_shift() {
+            true => self.clone(),
+            false => VerticalAlign::Length(LengthPercentage::ZERO),
+        }
+    }
+}
+
 /// `line-height`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineHeight {

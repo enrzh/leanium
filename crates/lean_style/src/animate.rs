@@ -1379,6 +1379,7 @@ fn cost_of(id: P, base: &ComputedStyle) -> Cost {
         | P::Float
         | P::Clear
         | P::VerticalAlign
+        | P::BaselineShift
         | P::OverflowX
         | P::OverflowY
         | P::WhiteSpace
@@ -1594,6 +1595,13 @@ impl Styler {
                 let parts = [P::BackgroundPositionX, P::BackgroundPositionY];
                 let is = |id: &P| rest.value(*id) != new.value(*id);
                 parts.into_iter().filter(is).for_each(add);
+            } else if id == P::VerticalAlign {
+                // It is made of others; as of now, of this one.
+                let shift = |s: &ComputedStyle| s.layout.vertical_align.shift();
+                match shift(&rest) == shift(new) {
+                    true => add(id),
+                    false => add(P::BaselineShift),
+                }
             } else {
                 add(id);
             }
@@ -1677,7 +1685,13 @@ impl Styler {
                     .is_some();
             let allowed = smooth || behavior == TransitionBehavior::AllowDiscrete;
             // The rules of animations hold above those of transitions.
-            let taken = theirs.iter().any(|t| t.iter().any(|t| t.prop == prop));
+            let whole = match prop {
+                Prop::Long(id) => Prop::Long(id.whole().unwrap_or(id)),
+                Prop::Custom(_) => prop.clone(),
+            };
+            let taken = theirs
+                .iter()
+                .any(|t| t.iter().any(|t| t.prop == prop || t.prop == whole));
             if start == end || !allowed || taken || duration.max(0.0) + delay <= 0.0 {
                 stop(all);
                 continue;

@@ -760,7 +760,7 @@ impl Blend {
                     _ => None,
                 };
                 self.length(&length(a)?, &length(b)?).map(V::Length)
-            } => VerticalAlign;
+            } => VerticalAlign | BaselineShift;
             |a: &crate::values::BorderSpacing, b: &crate::values::BorderSpacing| {
                 Some(crate::values::BorderSpacing {
                     x: self.positive(a.x, b.x),
@@ -790,6 +790,12 @@ impl Blend {
             |a: &Option<Position2D>, b: &Option<Position2D>| {
                 self.position(a.as_ref()?, b.as_ref()?).map(Some)
             } => OffsetAnchor;
+            |a: &more::DecorationInset, b: &more::DecorationInset| match (a, b) {
+                (more::DecorationInset::By(a, b), more::DecorationInset::By(c, d)) => {
+                    Some(more::DecorationInset::By(self.length(a, c)?, self.length(b, d)?))
+                }
+                _ => None,
+            } => TextDecorationInset;
             |a: &more::OffsetPosition, b: &more::OffsetPosition| match (a, b) {
                 (more::OffsetPosition::At(a), more::OffsetPosition::At(b)) => {
                     self.position(a, b).map(more::OffsetPosition::At)
@@ -980,6 +986,7 @@ pub(crate) fn is_padded(id: P) -> bool {
             | P::MaskPosition
             | P::MaskSize
             | P::VerticalAlign
+            | P::BaselineShift
     )
 }
 
@@ -1004,6 +1011,8 @@ pub(crate) fn is_fixed(id: P) -> bool {
         | P::AnimationDelay
         | P::AnimationFillMode
         | P::AnimationComposition
+        | P::AnimationRangeStart
+        | P::AnimationRangeEnd
         | P::TransitionProperty
         | P::TransitionDuration
         | P::TransitionTimingFunction

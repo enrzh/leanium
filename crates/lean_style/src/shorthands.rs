@@ -139,7 +139,9 @@ shorthands! {
     Animation "animation" | "-webkit-animation" => [
         AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount,
         AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition,
+        AnimationRangeStart, AnimationRangeEnd,
     ];
+    AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
     Transition "transition" | "-webkit-transition" => [
         TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior,
     ];
@@ -979,6 +981,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             Ok(())
         }
         S::Animation => crate::motion::animation(i, cx, out),
+        S::AnimationRange => crate::motion::animation_range(i, cx, out),
         S::Transition => crate::motion::transition(i, cx, out),
         S::BorderRadius => border_radius(i, cx, out),
         S::Background => background(i, cx, out),

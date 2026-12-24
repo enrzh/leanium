@@ -249,6 +249,8 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::AnimationDelay
         | P::AnimationFillMode
         | P::AnimationComposition
+        | P::AnimationRangeStart
+        | P::AnimationRangeEnd
         | P::TransitionProperty
         | P::TransitionDuration
         | P::TransitionTimingFunction
@@ -272,6 +274,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         P::Color
         | P::CaretColor
         | P::TextUnderlineOffset
+        | P::TextDecorationInset
         | P::TextDecorationSkipInk
         | P::TextEmphasisColor
         | P::TextFillColor

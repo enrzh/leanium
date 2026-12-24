@@ -26,6 +26,20 @@ pub(crate) fn all<T>(list: &[T], sep: &str, f: impl Fn(&T) -> String) -> String 
     list.iter().map(f).collect::<Vec<_>>().join(sep)
 }
 
+/// `animation-range-start` or `-end`; a name alone stands for the place `whole`.
+fn range_edges(list: &[crate::motion::RangeEdge], whole: f32) -> String {
+    use crate::motion::RangeEdge as E;
+    match list {
+        [] => "normal".into(),
+        v => all(v, ", ", |e| match e {
+            E::Normal => "normal".into(),
+            E::At(None, at) => length(at),
+            E::At(Some(n), at) if *at == LengthPercentage::Percent(whole) => n.as_str().into(),
+            E::At(Some(n), at) => format!("{} {}", n.as_str(), length(at)),
+        }),
+    }
+}
+
 fn calc(node: &CalcNode) -> String {
     match node {
         CalcNode::Linear { px, percent: 0.0 } => format!("{}px", number(*px)),
@@ -550,7 +564,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         };
         Continue(v) => v.as_str().into();
         TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
-        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
+        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | TextDecorationInset | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
         PerspectiveOrigin(v) => position(&v);
         CaretColor(v) => v.map_or("auto".into(), color);
         TextUnderlineOffset(v) => v.map_or("auto".into(), |v| length(&v));
@@ -710,7 +724,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
             crate::values::LineHeight::Number(v) => number(v),
             crate::values::LineHeight::Px(v) => px(v),
         };
-        VerticalAlign(v) => match v {
+        VerticalAlign | BaselineShift(v) => match v {
             crate::values::VerticalAlign::Length(l) => length(&l),
             crate::values::VerticalAlign::Baseline => "baseline".into(),
             crate::values::VerticalAlign::Sub => "sub".into(),
@@ -797,6 +811,8 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         AnimationFillMode(v) => keywords!(v, "none");
         AnimationPlayState(v) => keywords!(v, "running");
         AnimationComposition(v) => keywords!(v, "replace");
+        AnimationRangeStart(v) => range_edges(&v, 0.0);
+        AnimationRangeEnd(v) => range_edges(&v, 1.0);
         TransitionBehavior(v) => keywords!(v, "normal");
         TransitionProperty(v) => match &*v {
             [] => "all".into(),
