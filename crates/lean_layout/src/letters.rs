@@ -10,6 +10,7 @@ const LARGE: &str = "あいうえおかけつやゆよわこゐゑをアイウ�
 
 /// Applies `text-transform`. `before` is the character in front of the text
 /// and `spaces` tells whether white space stays as it is.
+#[inline(never)]
 pub fn transform(
     text: &str,
     t: TextTransform,
@@ -203,9 +204,9 @@ pub fn trailing_space(text: &[u8]) -> u32 {
 pub fn may_have_controls(text: &str) -> bool {
     let odd = |b: u8| {
         let space = (b == b'\t') | (b == b'\n') | (b == b'\r');
-        u8::from((b < 0x20) & !space | (b == 0x7F) | (b == 0xC2))
+        (b < 0x20) & !space | (b == 0x7F) | (b == 0xC2)
     };
-    let exact = |part: &[u8]| part.iter().fold(0, |any, b| any | odd(*b)) != 0;
+    let exact = |part: &[u8]| part.iter().any(|b| odd(*b));
     let bytes = text.as_bytes();
     let Some(last) = bytes.last_chunk::<16>() else {
         return exact(bytes);

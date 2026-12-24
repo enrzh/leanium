@@ -2429,7 +2429,7 @@ impl Engine<'_> {
 
     /// Adds the text `a..z` of an item, split at tabs.
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     fn place_text(
         &self,
         s: &mut Scratch,
