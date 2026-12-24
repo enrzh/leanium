@@ -5,7 +5,7 @@
 //! place for heights. In the calculation it is the size of the box that
 //! `box-sizing` names.
 
-use lean_style::{ComputedStyle, Size as Dim, SizeBasis};
+use lean_style::{ComputedStyle, LengthPercentage, Size as Dim, SizeBasis};
 
 use crate::boxes::Kind;
 use crate::engine::{finite, Edges, Engine};
@@ -23,8 +23,16 @@ pub enum Waits {
 
 /// What a `calc-size()` waits for if percentages are of something `definite`
 /// or not; `None` for all other sizes and those that are known.
-#[inline]
+#[inline(always)]
 pub fn waits(s: &Dim, definite: bool) -> Option<Waits> {
+    match s {
+        Dim::Length(LengthPercentage::Calc(_)) => waits_for(s, definite),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn waits_for(s: &Dim, definite: bool) -> Option<Waits> {
     match s.calc_size()?.basis() {
         SizeBasis::Any => None,
         SizeBasis::Content => Some(Waits::Content),
@@ -48,11 +56,14 @@ pub fn is_auto(s: &Dim) -> bool {
 }
 
 /// Whether the style has a height that comes from that of the content.
+#[inline(always)]
 pub fn has_height(st: &ComputedStyle) -> bool {
     let l = &st.layout;
-    [&l.height, &l.min_height, &l.max_height]
-        .iter()
-        .any(|s| s.calc_size().is_some())
+    let is = |s: &Dim| match s {
+        Dim::Length(LengthPercentage::Calc(_)) => s.calc_size().is_some(),
+        _ => false,
+    };
+    is(&l.height) || is(&l.min_height) || is(&l.max_height)
 }
 
 impl Engine<'_> {
@@ -225,7 +236,7 @@ impl Engine<'_> {
                 lean_style::BoxSizing::ContentBox => outer - edges + bars,
                 lean_style::BoxSizing::BorderBox => outer,
             };
-            *s = Dim::Length(lean_style::LengthPercentage::Px(v.max(0.0)));
+            *s = Dim::Length(LengthPercentage::Px(v.max(0.0)));
         }
     }
 }

@@ -1532,9 +1532,10 @@ impl<'a> Engine<'a> {
                 laid
             }
         };
+        let by_content = fixed.is_none() && !natural && crate::build::content_limits(self.st(id));
         let h = match def {
             // Tables grow with their content, and captions come on top.
-            _ if fixed.is_none() && !natural && crate::build::content_limits(self.st(id)) => {
+            _ if by_content => {
                 let limits = (min, max);
                 let h = self.height_by_content(id, def, laid.h, limits, cb.h, &e);
                 match b.kind {
@@ -1547,19 +1548,7 @@ impl<'a> Engine<'a> {
             Some(h) => h,
             None => laid.h.min(max).max(min),
         };
-        let looks_other = matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Control)
-            || b.has(BUTTON)
-            || crate::build::content_shift(self.st(id)).is_some();
-        // Lines are broken as if the height was not known.
-        let wraps = b.kind == Kind::Flex
-            && self.st(id).rare.flex_wrap != lean_style::FlexWrap::Nowrap
-            && !self.lies(id);
-        if looks_other
-            && !wraps
-            && fixed.is_none()
-            && crate::sized::has_height(self.st(id))
-            && (h - def.unwrap_or(laid.h)).abs() > 0.01
-        {
+        if by_content && (h - def.unwrap_or(laid.h)).abs() > 0.01 && self.looks_other(id) {
             return self.layout_root(id, w, Some(h), cb, full);
         }
         self.set_size(id, w, h);
@@ -1568,6 +1557,22 @@ impl<'a> Engine<'a> {
             content: laid.h,
             ..laid
         }
+    }
+
+    /// Whether a box with a height that `calc-size()` makes of that of its
+    /// content looks different inside if it is that high.
+    #[cold]
+    fn looks_other(&self, id: u32) -> bool {
+        let (b, st) = (self.t.b(id), self.st(id));
+        // Lines are broken as if the height was not known.
+        let wraps = b.kind == Kind::Flex
+            && st.rare.flex_wrap != lean_style::FlexWrap::Nowrap
+            && !self.lies(id);
+        crate::sized::has_height(st)
+            && !wraps
+            && (matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Control)
+                || b.has(BUTTON)
+                || crate::build::content_shift(st).is_some())
     }
 
     /// Puts a legend onto the upper border of its fieldset and returns how
