@@ -2690,6 +2690,7 @@ impl StyleMap {
         let Some(mut all) = self.animations.take() else {
             return;
         };
+        let has_clock = now.is_some_and(f64::is_finite);
         let now = now.unwrap_or(0.0);
         let mut gone: Vec<Key> = Vec::new();
         let mut look = |key: &Key, t: &Target| {
@@ -2738,6 +2739,12 @@ impl StyleMap {
             if t.animations.is_empty() {
                 all.targets.remove(&key);
             }
+        }
+        // Whoever was to be styled again has been, or has no style now. Then
+        // it gets one with all that animates it when it is displayed. Nothing
+        // may stay, or there would be a next frame for ever.
+        if has_clock {
+            all.dirty.clear();
         }
         self.animations = Some(all);
     }
