@@ -54,6 +54,9 @@ pub struct StyleMap {
     pub(crate) engine: Option<Box<Engine>>,
     /// Hidden elements styled on request, by node index.
     pub(crate) revealed: Vec<u32>,
+    /// Nodes that lost their style, or that of a pseudo-element, since the
+    /// last restyle, whose animations end with it. By index.
+    pub(crate) lost: Vec<u32>,
     pub(crate) dropped: Counter,
     /// The shadow roots and their scopes, if the flat tree was styled.
     pub(crate) roots: Option<Roots>,
@@ -383,12 +386,22 @@ impl StyleMap {
             cache_bytes: self.engine.as_ref().map_or(0, |e| e.bytes()),
             ..Default::default()
         };
+        let mut shared = 0;
         for s in &self.styles {
+            // Many texts have the same one.
+            if let Some(fine) = &s.text.fine {
+                if !seen.insert(Rc::as_ptr(fine) as usize)
+                    && !seen.contains(&(Rc::as_ptr(&s.text) as usize))
+                {
+                    shared += fine.heap();
+                }
+            }
             m.group_bytes += group(&mut seen, &s.text)
                 + group(&mut seen, &s.layout)
                 + group(&mut seen, &s.visual)
                 + group(&mut seen, &s.rare);
         }
+        m.group_bytes -= shared;
         m.distinct_groups = seen.len();
         for s in &self.styles {
             let mut set = s.custom.as_ref();

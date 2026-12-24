@@ -840,6 +840,7 @@ impl<T: Field + PartialEq> Pool<T> {
 #[derive(Default)]
 struct Pools {
     text: Pool<TextStyle>,
+    fine: Pool<FineStyle>,
     layout: Pool<BoxStyle>,
     visual: Pool<VisualStyle>,
     rare: Pool<RareStyle>,
@@ -856,9 +857,20 @@ fn hash_groups(groups: &[usize; 5]) -> u64 {
 }
 
 impl Pools {
+    fn intern_text(&mut self, mut text: Rc<TextStyle>) -> Rc<TextStyle> {
+        // Texts that differ often have the same rare properties.
+        if let Some(own) = &text.fine {
+            let one = self.fine.intern(own.clone());
+            if !Rc::ptr_eq(&one, own) {
+                Rc::make_mut(&mut text).fine = Some(one);
+            }
+        }
+        self.text.intern(text)
+    }
+
     fn intern(&mut self, s: ComputedStyle) -> (ComputedStyle, [usize; 5]) {
         let s = ComputedStyle {
-            text: self.text.intern(s.text),
+            text: self.intern_text(s.text),
             layout: self.layout.intern(s.layout),
             visual: self.visual.intern(s.visual),
             rare: self.rare.intern(s.rare),
@@ -871,7 +883,7 @@ impl Pools {
     /// Like `intern` for one whose other groups are in the pools already.
     fn intern_inherited(&mut self, s: ComputedStyle) -> (ComputedStyle, [usize; 5]) {
         let s = ComputedStyle {
-            text: self.text.intern(s.text),
+            text: self.intern_text(s.text),
             custom: s.custom.map(|c| self.custom.intern(c)),
             ..s
         };
@@ -1613,6 +1625,7 @@ impl Styler {
             + self.pools.visual.bytes()
             + self.pools.rare.bytes()
             + self.pools.custom.bytes()
+            + self.pools.fine.bytes()
             + self.pools.styles.bytes()
     }
 }

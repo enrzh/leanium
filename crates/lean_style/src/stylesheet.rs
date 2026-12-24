@@ -623,7 +623,7 @@ impl SheetParser<'_> {
             return Ok(AtRule::Scope(self.scope_condition(input)?));
         }
         if is("supports") {
-            return Ok(AtRule::Supports(supports_prelude(input)?));
+            return Ok(AtRule::Supports(supports_prelude(input, &self.namespaces)?));
         }
         if is("layer") {
             if input.is_exhausted() {
@@ -694,7 +694,7 @@ impl SheetParser<'_> {
             };
             let supported = match input.try_parse(|i| i.expect_function_matching("supports")) {
                 Ok(()) => input.parse_nested_block(|i| -> Res<bool> {
-                    if let Ok(b) = i.try_parse(supports_prelude) {
+                    if let Ok(b) = i.try_parse(|i| supports_prelude(i, &self.namespaces)) {
                         return Ok(b);
                     }
                     let start = i.position();

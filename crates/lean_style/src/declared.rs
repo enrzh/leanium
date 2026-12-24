@@ -9,6 +9,7 @@ use std::rc::Rc;
 use cssparser::{Parser, Token};
 
 use crate::declarations::BlockBuilder;
+use crate::media;
 use crate::parse::{self, Cx, Env};
 use crate::serialize;
 use crate::shorthands::Property;
@@ -67,6 +68,278 @@ pub fn check_declaration(name: &str, value: &str) -> DeclarationCheck {
         return DeclarationCheck::Valid(value.into());
     }
     DeclarationCheck::Valid(shorten(lead, parts))
+}
+
+/// What follows `@media`, `@container` or `@supports` (`rule` without the
+/// `@`) as CSSOM shows it, in `conditionText`, `mediaText` and the `media` of
+/// `matchMedia()`. Media queries that cannot be parsed become `not all`.
+pub fn condition_text(rule: &str, text: &str) -> String {
+    let mut input = Parser::new(text);
+    let is = |r: &str| rule.eq_ignore_ascii_case(r);
+    if is("supports") {
+        return supports_text(&mut input, text);
+    }
+    if !is("media") {
+        let mut out = String::new();
+        return match condition(&mut input, 0, Asked::Container, &mut out) {
+            Some(()) => out,
+            None => text.trim().into(),
+        };
+    }
+    if input.is_exhausted() {
+        return String::new();
+    }
+    let one = |i: &mut Parser| -> parse::Res<String> {
+        let start = i.state();
+        let is_fine = media::is_media_query(i);
+        while i.next().is_ok() {}
+        let whole = i.slice_from(start.position()).trim().to_owned();
+        i.reset(&start);
+        let mut out = String::new();
+        let shown = match is_fine {
+            true => condition(i, 0, Asked::Media, &mut out).map_or(whole, |()| out),
+            false => "not all".into(),
+        };
+        while i.next().is_ok() {}
+        Ok(match shown.strip_prefix("all and ") {
+            Some(rest) => rest.into(),
+            None => shown,
+        })
+    };
+    let all = input.parse_comma_separated(one);
+    all.map_or_else(|_| "not all".into(), |all| all.join(", "))
+}
+
+/// Only the space in `at-rule()` is not kept.
+fn supports_text(input: &mut Parser, text: &str) -> String {
+    let mut out = String::new();
+    let mut copied = input.position();
+    loop {
+        let start = input.position();
+        match input.next_including_whitespace_and_comments() {
+            Err(_) => break,
+            Ok(Token::Function(f)) if f.eq_ignore_ascii_case("at-rule") => {}
+            Ok(_) => continue,
+        }
+        let rule = input.parse_nested_block(|i| -> parse::Res<String> {
+            let name = match i.next()? {
+                Token::AtKeyword(name) => serialize::ident(name),
+                _ => return parse::err(),
+            };
+            i.expect_exhausted()?;
+            Ok(name)
+        });
+        if let Ok(rule) = rule {
+            out.push_str(input.slice(copied..start));
+            out.push_str(&format!("at-rule(@{rule})"));
+            copied = input.position();
+        }
+    }
+    let rest = text.len() - input.slice_from(copied).len();
+    out.push_str(&text[rest..]);
+    out.trim().into()
+}
+
+/// What features are about.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Media,
+    Container,
+    /// `style()`: declarations.
+    Style,
+}
+
+/// Writes a condition, that is, everything around the features. `None` if it
+/// is something else.
+fn condition(input: &mut Parser, depth: usize, asked: Asked, out: &mut String) -> Option<()> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    // Two blocks have a word between them.
+    let mut ready = true;
+    loop {
+        let (is_function, name) = match input.next() {
+            Err(_) => return Some(()),
+            Ok(Token::Comma) => {
+                out.push(',');
+                ready = true;
+                continue;
+            }
+            Ok(Token::Ident(word)) => {
+                let is_word = ["and", "or", "not", "only"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w));
+                let word = match is_word || asked == Asked::Media && !word.starts_with("--") {
+                    true => serialize::ident(&word.to_ascii_lowercase()),
+                    false => serialize::ident(word),
+                };
+                if !out.is_empty() && !out.ends_with('(') {
+                    out.push(' ');
+                }
+                // It says nothing; only old browsers needed it.
+                match word == "only" {
+                    true => out.truncate(out.trim_end().len()),
+                    false => out.push_str(&word),
+                }
+                ready = true;
+                continue;
+            }
+            Ok(Token::ParenthesisBlock) => (false, String::new()),
+            Ok(Token::Function(name)) => (true, serialize::ident(&name.to_ascii_lowercase())),
+            Ok(_) => return None,
+        };
+        if !std::mem::take(&mut ready) {
+            return None;
+        }
+        if !out.is_empty() && !out.ends_with('(') {
+            out.push(' ');
+        }
+        let asked = match is_function && name == "style" {
+            true => Asked::Style,
+            false => asked,
+        };
+        let known = !is_function || matches!(&*name, "style" | "scroll-state");
+        let inner = input.parse_nested_block(|i| -> parse::Res<String> {
+            let state = i.state();
+            let mut inner = String::new();
+            if known && !i.is_exhausted() && condition_like(i) {
+                i.reset(&state);
+                if condition(i, depth + 1, asked, &mut inner).is_some() {
+                    return Ok(inner);
+                }
+            }
+            i.reset(&state);
+            if known {
+                if let Some(f) = feature(i, asked == Asked::Style) {
+                    return Ok(f);
+                }
+            }
+            i.reset(&state);
+            while i.next().is_ok() {}
+            Ok(i.slice_from(state.position()).into())
+        });
+        out.push_str(&format!("{name}({})", inner.ok()?));
+    }
+}
+
+/// Whether there is no feature right here, only in parentheses.
+fn condition_like(input: &mut Parser) -> bool {
+    let mut blocks = 0;
+    loop {
+        match input.next() {
+            Err(_) => return blocks > 0,
+            Ok(Token::ParenthesisBlock | Token::Function(_)) => blocks += 1,
+            Ok(Token::Ident(w))
+                if ["and", "or", "not"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k)) => {}
+            Ok(_) => return false,
+        }
+    }
+}
+
+/// Writes a feature: `(name)`, `(name: value)` or `(value < name)`.
+fn feature(input: &mut Parser, is_style: bool) -> Option<String> {
+    let start = input.state();
+    // Which is the name decides how to read the values.
+    let mut names = Vec::new();
+    while let Ok(t) = input.next() {
+        if let Token::Ident(n) = t {
+            names.push(n.to_string());
+        }
+    }
+    input.reset(&start);
+    let first = names.first()?;
+    let leads = input.next().is_ok_and(|t| matches!(t, Token::Ident(_)));
+    if leads && input.is_exhausted() && first.starts_with("--") {
+        return Some(serialize::ident(first));
+    }
+    if leads && input.try_parse(|i| i.expect_colon()).is_ok() {
+        let value = input.position();
+        while input.next().is_ok() {}
+        let value = input.slice_from(value).trim();
+        if first.starts_with("--") {
+            return Some(format!("{}: {value}", serialize::ident(first)));
+        }
+        if is_style {
+            return match check_declaration(first, value) {
+                DeclarationCheck::Valid(v) => Some(format!("{}: {v}", first.to_ascii_lowercase())),
+                _ => None,
+            };
+        }
+    }
+    input.reset(&start);
+    let name = names
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .find(|n| media::is_range(n))
+        .unwrap_or_else(|| match first.starts_with("--") {
+            true => first.clone(),
+            false => first.to_ascii_lowercase(),
+        });
+    let mut out = String::new();
+    loop {
+        // One side, up to an operator.
+        let from = input.position();
+        let (op, to) = loop {
+            // What comes before this token includes the whole of a function.
+            let state = input.state();
+            let token = input.next_including_whitespace().cloned();
+            let to = input.position();
+            let op = match token {
+                Err(_) => break (None, to),
+                Ok(Token::Colon) => ": ",
+                Ok(Token::Delim('=')) => " = ",
+                Ok(Token::Delim('<')) => " < ",
+                Ok(Token::Delim('>')) => " > ",
+                Ok(_) => continue,
+            };
+            break (Some(op), state.position());
+        };
+        let side = input.slice(from..to).trim();
+        if side.eq_ignore_ascii_case(&name) {
+            out.push_str(&serialize::ident(&name));
+        } else {
+            out.push_str(&feature_value(&name, side)?);
+        }
+        let Some(mut op) = op else {
+            return Some(out);
+        };
+        let or_equal = matches!(op, " < " | " > ")
+            && input
+                .try_parse(|i| match i.next_including_whitespace() {
+                    Ok(Token::Delim('=')) => Ok(()),
+                    _ => Err(()),
+                })
+                .is_ok();
+        if or_equal {
+            op = if op == " < " { " <= " } else { " >= " };
+        }
+        out.push_str(op);
+    }
+}
+
+fn feature_value(name: &str, value: &str) -> Option<String> {
+    let mut input = Parser::new(value);
+    if name.ends_with("resolution") && value.contains('(') {
+        let (env, style) = (Env::default(), Default::default());
+        let sum = media::resolution(&mut input, &Cx::probe(&env, &style)).ok()?;
+        return Some(format!("calc({})", serialize::with_unit(sum, "dppx")));
+    }
+    let bare = name.trim_start_matches("min-").trim_start_matches("max-");
+    let is_length = ["width", "height", "inline-size", "block-size"]
+        .iter()
+        .any(|n| bare.trim_start_matches("device-") == *n);
+    let mut writer = Writer {
+        name: if is_length { "width" } else { "" },
+        text: value,
+        keep_case: false,
+        zeros: 0,
+        scale: 0,
+    };
+    let mut parts = Vec::new();
+    let fine = writer.parts(&mut input, 0, &mut parts) && !parts.is_empty();
+    fine.then(|| join(&parts))
 }
 
 /// Whether identifiers in the value can be names that authors make up.
