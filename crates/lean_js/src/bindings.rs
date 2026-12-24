@@ -3585,7 +3585,7 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
 /// `runUrl(url)`: queues the script of a `javascript:` URL.
 fn run_javascript_url(scope: Scope, args: Args, _rv: Ret) {
     if let Some(url) = to_text(scope, args.get(0)) {
-        crate::scripts::queue_javascript_url(scope, &url);
+        crate::frames::steer_to_script(scope, &url);
     }
 }
 

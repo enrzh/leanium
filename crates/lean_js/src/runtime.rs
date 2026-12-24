@@ -854,14 +854,21 @@ impl JsRuntime {
         std::mem::take(&mut self.shared.state.borrow_mut().requests)
     }
 
-    /// Runs the script of a `javascript:` URL, such as that of a link the user
-    /// clicked, as a task of its own. Returns whether the content security
-    /// policy allows it; its result is dropped.
-    pub fn run_javascript_url(&mut self, url: &str) -> bool {
-        if !self.shared.place.allows_scripts() {
+    /// Runs the script of a `javascript:` URL in this document, such as that of
+    /// a link the user clicked, as a task of its own; its result is dropped.
+    /// `from` is the document that navigates: the one with the link or the form,
+    /// or for the `src` of an `<iframe>` the one that has the element. Returns
+    /// whether the content security policies of both allow it. They have to be
+    /// of one origin.
+    pub fn run_javascript_url(&mut self, from: FrameId, url: &str) -> bool {
+        let Some(from) = self.in_frame(from, |js| js.shared.clone()) else {
+            return false;
+        };
+        let target = self.shared.clone();
+        if !target.place.allows_scripts() {
             return false;
         }
-        self.with_scope(|scope| scripts::queue_javascript_url(scope, url))
+        self.with_scope(|scope| scripts::run_javascript_url(scope, &from, &target, url))
     }
 
     /// Reports the end of a resource: fires `load`, or `error` if it

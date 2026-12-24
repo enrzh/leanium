@@ -520,7 +520,7 @@ fn a_sandbox_without_scripts() {
         let script = elements(js, "script")[0];
         assert!(js.run_script(script, "1", HOME).is_err());
         assert!(js.eval("1", "x").is_err());
-        assert!(!js.run_javascript_url("javascript:1"));
+        assert!(!js.run_javascript_url(FrameId::MAIN, "javascript:1"));
         js.fire_load();
         assert!(!js.has_context());
     });

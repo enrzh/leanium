@@ -911,6 +911,30 @@ mod ways {
         }
         assert!(out.is_empty(), "{out:?}");
     }
+    /// The document that navigates is asked, and the one it is done to.
+    #[test]
+    fn urls_for_another_document() {
+        for (outer, inner) in [(Required, Free), (Free, Required)] {
+            for way in ["frames[0].location.href = U", "frames[0].location = U", "frames[0].location.replace(U)", "open(U, 'q')", "frames[0].navigation.navigate(U)"] {
+                let (mut js, _) = framed(outer, inner);
+                run(&mut js, &format!("frames[0].name = 'q'; U = 'javascript:void(parent.ran = 1)'; attempt(() => {{ {way} }})"));
+                js.run_until_idle(std::time::Duration::from_millis(200));
+                assert_eq!(run(&mut js, "ran"), "0", "{way}");
+            }
+        }
+        // Each default policy has a say, that of the target last.
+        let (mut js, id) = framed(Required, Required);
+        run(&mut js, "trustedTypes.createPolicy('default', { createScript: (x) => x + '; parent.ran += 2' })");
+        js.in_frame(id, |js| run(js, "trustedTypes.createPolicy('default', { createScript: (x) => x + '; parent.ran *= 3' })"));
+        run(&mut js, "frames[0].location = 'javascript:void(parent.ran = 1)'");
+        js.run_until_idle(std::time::Duration::from_millis(200));
+        assert_eq!(run(&mut js, "ran"), "9");
+        // One that takes the frame away in the meantime.
+        let (mut js, _) = framed(Required, Free);
+        run(&mut js, "trustedTypes.createPolicy('default', { createScript(x) { document.querySelector('iframe').remove(); return x } }); w = frames[0]; w.location = 'javascript:void(parent.ran = 1)'");
+        js.run_until_idle(std::time::Duration::from_millis(200));
+        assert_eq!(run(&mut js, "ran"), "0");
+    }
     #[test]
     fn dead_setters_have_no_effect() {
         let (mut js, id) = framed(Required, Required);

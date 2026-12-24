@@ -10,7 +10,7 @@ use common::{check, page, run};
 use lean_dom::NodeId;
 use lean_js::{
     ContentCheck, ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions,
-    FetchRedirect, FetchRequest, FetchResponse, JsConfig, JsError, JsHost, JsRuntime, LogLevel,
+    FetchRedirect, FetchRequest, FetchResponse, FrameId, FrameInit, JsConfig, JsError, JsHost, JsRuntime, LogLevel,
     ResourceKind, ResponseInfo, ResponseKind,
 };
 
@@ -501,9 +501,9 @@ fn javascript_urls_run_as_checked_tasks() {
         "a",
     )
     .unwrap();
-    assert!(js.run_javascript_url("javascript:window.c = 1"));
-    assert!(!js.run_javascript_url("javascript:'bad'"));
-    assert!(!js.run_javascript_url("https://example.com/"));
+    assert!(js.run_javascript_url(FrameId::MAIN, "javascript:window.c = 1"));
+    assert!(!js.run_javascript_url(FrameId::MAIN, "javascript:'bad'"));
+    assert!(!js.run_javascript_url(FrameId::MAIN, "https://example.com/"));
     js.run_until_idle(LONG);
     check(
         &mut js,
@@ -513,6 +513,35 @@ fn javascript_urls_run_as_checked_tasks() {
         ],
     );
     assert_eq!(host.0.borrow().seen[0].0, ContentKind::JavascriptUrl);
+}
+
+/// The one that navigates could not run it itself either, and the one that is
+/// navigated does not want it.
+#[test]
+fn two_documents_decide_about_javascript_urls() {
+    const WAYS: &[&str] = &[
+        "frames[0].location.href = U", "frames[0].location = U", "frames[0].location.replace(U)", "frames[0].location.assign(U)",
+        "open(U, 'inner')", "frames[0].location.assign.call(frames[0].location, U)",
+        "Location.prototype.assign.call(frames[0].location, U)", "frames[0].open(U, '_self')",
+    ];
+    for (outer, inner) in [(false, false), (true, false), (false, true)] {
+        for way in WAYS {
+            let policy = |on: bool| World { policy: on, refuse: vec!["U="], ..World::default() };
+            let (mut js, _) = world("<iframe name=inner></iframe>", policy(outer));
+            let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+            let host = Host(Rc::new(RefCell::new(policy(inner))));
+            let mut init = FrameInit::new(Box::new(host), lean_dom::parse_html(b"<p>", None), PAGE);
+            init.name = Some("inner".to_owned());
+            let id = js.create_frame(FrameId::MAIN, element, init).unwrap();
+            run(&mut js, &format!("ran = 0; U = 'javascript:/*U=*/void(parent.ran = 1)'; try {{ {way} }} catch {{}}"));
+            js.run_until_idle(LONG);
+            let may = !outer && !inner;
+            assert_eq!(run(&mut js, "ran"), if may { "1" } else { "0" }, "{way}: {outer} {inner}");
+            // What the embedder follows, such as a link.
+            let done = js.in_frame(id, |js| js.run_javascript_url(FrameId::MAIN, "javascript:/*U=*/parent.ran = 2"));
+            assert_eq!(done, Some(may));
+        }
+    }
 }
 
 #[test]
