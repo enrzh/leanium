@@ -97,21 +97,66 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// The page that has crashed is not in the list, as its address is too long.
+/// Addresses are long; one that is too long costs the tab its address only, not
+/// its place nor the blame.
 #[test]
-#[ignore = "review39: `Saved::add` drops the tab, and the first one takes its place and its blame"]
 fn a_long_address_does_not_blame_another_tab() {
-    let dir = Dir::new("long");
-    dir.page("a", "a");
-    dir.page("b", "b");
-    let long = "x".repeat(2100);
+    for (length, back) in [(2100, true), (40_000, false)] {
+        let dir = Dir::new("long");
+        dir.page("a", "a");
+        dir.page("b", "b");
+        let long = "x".repeat(length);
+        dir.twice(
+            &format!("open DIR/a.html\nwait-loaded\nnew-tab file://DIR/b.html?{long}\nwait-loaded\nwait 900\ncrash b.html\nwait 20000"),
+            "wait 300\ntabs DIR/out\ntab 1\nwait-loaded\ntabs DIR/out",
+            false,
+        );
+        let b = if back { format!("b.html?{long}") } else { String::new() };
+        assert_eq!(dir.read("out"), format!("discarded a.html, *guilty {b}\n*active a.html, guilty {b}\n"));
+    }
+}
+
+/// A tab that a sandbox confines ends the browser: it is named, though it cannot
+/// come back.
+#[test]
+fn a_confined_tab_takes_the_blame_with_it() {
+    let origin = serve(vec![
+        ("/a", "a".into()),
+        ("/confined", "<iframe src=/link sandbox=allow-popups style='border:0;width:300px;height:200px'></iframe>".into()),
+        ("/link", "<a href=/two target=_blank style='display:block;height:100px'>open</a>".into()),
+        ("/two", "two".into()),
+    ]);
+    let dir = Dir::new("confined");
     dir.twice(
-        &format!("open DIR/a.html\nwait-loaded\nnew-tab file://DIR/b.html?{long}\nwait-loaded\nwait 900\ncrash b.html\nwait 20000"),
+        &format!("open {origin}/a\nwait-loaded\nnew-tab {origin}/confined\nwait-loaded\nwait 300\nclick 20 {}\nwait 900\nexpect-tabs 3\ntab 3\nwait 500\ncrash /two\nwait 20000", HEIGHT + 20.0),
         "wait 300\ntabs DIR/out",
         false,
     );
-    let out = dir.read("out");
-    assert!(!out.contains("guilty a.html"), "it was b.html: {out}");
+    assert_eq!(dir.read("out").trim(), format!("discarded {origin}/a, discarded {origin}/confined, *guilty"));
+}
+
+/// More tabs than there was room for once. The last one is in front and ends
+/// the browser.
+#[test]
+fn the_last_of_many_tabs_is_the_one_that_did_it() {
+    let origin = serve(vec![("/a", "a".into()), ("/b", "b".into())]);
+    let mut t = Bench::with(Options::default());
+    t.open(&format!("{origin}/a"));
+    let mut saved = t.b.saved();
+    let one = saved.tabs[0].clone();
+    saved.tabs.resize(250, one);
+    saved.active = 249;
+    // Those that nobody has looked at yet are saved again as they are.
+    let mut t = Bench::with(Options { saved, ..Options::default() });
+    t.settle();
+    t.b.open_tab(&format!("{origin}/b"), false, Instant::now());
+    t.settle();
+    let saved = t.b.saved();
+    let back = Saved::receive(&saved.to_bytes()[..]);
+    assert_eq!(back, saved);
+    assert_eq!((back.tabs.len(), back.active), (251, 250));
+    assert_eq!(back.tabs[250].url, format!("{origin}/b"));
+    assert_ne!(back.tabs[250].pages[0], 0, "a crash can be told of it");
 }
 
 /// The lock of the profile is free by the time the next window asks for it, or

@@ -332,7 +332,10 @@ mod tests {
     #[test]
     fn tiles_are_painted_for_their_page() {
         let (tell, told) = std::sync::mpsc::channel();
-        let raster = Raster::new(1, 0, Arc::new(move || drop(tell.send(lean_sys::current_job()))));
+        let tell = move || {
+            let _ = tell.send(lean_sys::current_job());
+        };
+        let raster = Raster::new(1, 0, Arc::new(tell));
         for page in [71, 72] {
             let band = Arc::new(Band { list: Arc::new(DisplayList::new()), assets: RasterAssets::default(), scale: 1.0, page });
             let region = DeviceRect { x: 0, y: 0, width: 8, height: 8 };

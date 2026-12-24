@@ -59,6 +59,9 @@ const WHEEL_PATIENCE: Duration = Duration::from_millis(150);
 /// What a tab says that does not load by itself after a crash.
 const ENDED: &str = "This page ended Leanium. Click to load it again.";
 const ASKS: &str = "Click to load this page again.";
+/// The same for one that cannot come back, see [`Tab::save`].
+const ENDED_LOST: &str = "This page ended Leanium. It cannot be opened again.";
+const LOST: &str = "This page cannot be opened again after a crash.";
 /// Scripts can open tabs for this long after a click or key press.
 const ACTIVATION: Duration = Duration::from_secs(5);
 /// Vertical distance of an arrow key press or wheel notch in CSS px.
@@ -320,25 +323,22 @@ impl Tab {
         self.wake != Wake::Shown && self.shown.is_none() && self.loading.is_none() && self.rest.is_some()
     }
 
-    /// What of it comes back after a crash. `None` if it cannot: what a sandbox
-    /// confines must not come back without it.
-    fn save(&self) -> Option<SavedTab> {
+    /// What of it comes back after a crash. Without an address, only its place
+    /// does: what a sandbox confines must not come back without it.
+    fn save(&self) -> SavedTab {
         let entry = self.history.current();
         let (scroll, led, posted) = match (&self.loading, &self.shown) {
             (Some(l), _) => (l.scroll, l.initiator.as_ref(), l.posted),
             (None, Some(s)) => (s.scroll.offset(), entry.and_then(|e| e.initiator.as_ref()), s.posted),
             (None, None) => (entry.map_or((0.0, 0.0), |e| e.scroll), entry.and_then(|e| e.initiator.as_ref()), false),
         };
-        let led = match led {
-            Some(i) if i.sandbox.is_some() => return None,
-            Some(i) => Some(SPACES.iter().position(|s| *s == i.space)? as u8),
-            None => None,
-        };
+        let space = led.map(|i| SPACES.iter().position(|s| *s == i.space && !i.sandbox.is_some()));
+        let url = if space == Some(None) { String::new() } else { self.url().to_owned() };
+        let led = space.flatten().map(|s| s as u8);
         // Nobody sends a form twice without having been asked, or gets
         // something else in its place without a word.
         let wake = if posted { Wake::Asked } else { self.wake };
-        let url = Some(self.url().to_owned()).filter(|u| !u.is_empty())?;
-        Some(SavedTab { url, title: self.title(), scroll, pages: self.pages(), wake, led })
+        SavedTab { url, title: self.title(), scroll, pages: self.pages(), wake, led }
     }
 
     /// A tab that has not loaded its page yet.
@@ -347,7 +347,9 @@ impl Tab {
         let initiator = again(from.url.clone(), space, None, CacheMode::Default).initiator;
         let mut t = Tab { wake: from.wake, ..Tab::default() };
         let (url, title) = (from.url.clone(), from.title.clone());
-        t.history.push(Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator });
+        if !url.is_empty() {
+            t.history.push(Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator });
+        }
         t.rest = Some(Rest { url: from.url, title: from.title, forms: Vec::new() });
         t
     }
@@ -779,19 +781,14 @@ impl Browser {
 
     /// What comes back of the browser after a crash.
     pub fn saved(&self) -> Saved {
-        let mut saved = Saved::default();
-        for (i, t) in self.tabs.iter().enumerate() {
-            if let Some(tab) = t.save() {
-                saved.add(tab, i == self.active);
-            }
-        }
-        saved
+        Saved::of(self.tabs.iter().map(Tab::save), self.active)
     }
 
     /// The state and the address of each tab, for tests.
     pub fn tabs_line(&self) -> String {
         let state = |i: usize, t: &Tab| match (t.wake, t.waits()) {
             (Wake::Guilty, true) => "guilty",
+            (_, true) if t.url().is_empty() => "lost",
             (_, true) => "asks",
             _ if i == self.active => "active",
             _ => t.state().name(),
@@ -1207,7 +1204,7 @@ impl Browser {
     /// Loads the page of the active tab if it has none.
     fn wake(&mut self, now: Instant) {
         let Some(t) = self.tab() else { return };
-        if let (None, None, Some(r)) = (&t.shown, &t.loading, &t.rest) {
+        if let (None, None, Some(r)) = (&t.shown, &t.loading, t.rest.as_ref().filter(|r| !r.url.is_empty())) {
             let initiator = t.history.current().and_then(|e| e.initiator.clone());
             let to = Navigation { url: r.url.clone(), initiator, cache_mode: CacheMode::ForceCache, ..Navigation::default() };
             self.load(self.active, to, Kind::Reload, now);
@@ -2899,7 +2896,12 @@ impl Browser {
                 f.fill(area, bounds, 0xffff_ffff);
                 self.showing = Showing::Nothing;
                 if t.waits() {
-                    let note = if t.wake == Wake::Guilty { ENDED } else { ASKS };
+                    let note = match (t.wake == Wake::Guilty, t.url().is_empty()) {
+                        (true, false) => ENDED,
+                        (false, false) => ASKS,
+                        (true, true) => ENDED_LOST,
+                        (false, true) => LOST,
+                    };
                     let (pixels, size) = self.toolbar.panel(&[note.into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
                     f.blend(area.x + at(area.w, size.0), area.y + at(area.h, size.1), &pixels, size.0, area);

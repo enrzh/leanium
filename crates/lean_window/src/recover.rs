@@ -22,11 +22,13 @@ pub const ARGUMENT: &str = "--recovered";
 const MINUTE: u64 = 60;
 /// After so many of them the window does not come back.
 const ENOUGH: usize = 3;
-const MAX_TABS: usize = 200;
-const MAX_URL: usize = 2048;
+const MAX_TABS: usize = 4096;
+const MAX_URL: usize = 32 << 10;
+/// Bytes of all addresses together.
+const MAX_URLS: usize = 1 << 20;
 const MAX_TITLE: usize = 200;
-/// Bytes of a list.
-const MAX_LIST: usize = 1 << 20;
+/// Bytes of a list: all of the above, and 34 for each tab.
+const MAX_LIST: usize = 2 << 20;
 /// First bytes of a list, with the version.
 const MAGIC: &[u8; 4] = b"LTL1";
 
@@ -45,7 +47,8 @@ pub enum Wake {
 /// A tab, as far as it comes back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedTab {
-    /// Its address.
+    /// Its address. Empty if the tab cannot come back: it keeps its place, and
+    /// the user learns that.
     pub url: String,
     /// Its title, for display.
     pub title: String,
@@ -80,14 +83,20 @@ fn cut(text: &str, most: usize) -> &str {
 }
 
 impl Saved {
-    /// Adds a tab, unless there are too many or its address is too long.
-    pub fn add(&mut self, tab: SavedTab, active: bool) {
-        if self.tabs.len() < MAX_TABS && tab.url.len() <= MAX_URL {
-            if active {
-                self.active = self.tabs.len();
-            }
-            self.tabs.push(tab);
+    /// The tabs of a window. One whose address is too long loses that, and so do
+    /// the longest ones if there is too much of them; none loses its place.
+    pub fn of(tabs: impl Iterator<Item = SavedTab>, active: usize) -> Saved {
+        let mut tabs: Vec<SavedTab> = tabs.take(MAX_TABS).collect();
+        tabs.iter_mut().filter(|t| t.url.len() > MAX_URL).for_each(|t| t.url.clear());
+        let mut all: usize = tabs.iter().map(|t| t.url.len()).sum();
+        while all > MAX_URLS {
+            let Some(longest) = tabs.iter_mut().max_by_key(|t| t.url.len()) else { break };
+            all -= longest.url.len();
+            longest.url.clear();
         }
+        // There is nothing that could load by itself.
+        tabs.iter_mut().filter(|t| t.url.is_empty()).for_each(|t| t.wake = t.wake.max(Wake::Asked));
+        Saved { active: active.min(tabs.len().saturating_sub(1)), tabs, crashes: Vec::new() }
     }
 
     /// The bytes for the pipe, with their length in front.
@@ -343,16 +352,26 @@ mod tests {
 
     #[test]
     fn limits() {
-        let mut s = Saved::default();
-        s.add(tab(&"x".repeat(MAX_URL + 1), 1), true);
-        assert!(s.tabs.is_empty());
-        for i in 0..MAX_TABS + 5 {
-            s.add(SavedTab { title: "ä".repeat(500), ..tab(&"y".repeat(MAX_URL), 1) }, i == 3);
-        }
-        assert_eq!((s.tabs.len(), s.active), (MAX_TABS, 3));
+        // Only the address goes, not the place nor who did it.
+        let long = |n: usize| tab(&"x".repeat(n), 6);
+        let s = Saved::of([tab("a", 5), long(MAX_URL), long(MAX_URL + 1)].into_iter(), 2);
+        assert_eq!((s.tabs.len(), s.active, s.tabs[1].url.len()), (3, 2, MAX_URL));
+        assert_eq!(s.tabs[2], SavedTab { url: String::new(), wake: Wake::Asked, ..long(MAX_URL + 1) });
+        let s = s.after(&crash(Some(6)), 130).unwrap();
+        assert_eq!(s.tabs[2].wake, Wake::Guilty);
+        assert_eq!(Saved::receive(&s.to_bytes()[..]).tabs.len(), 3);
+
+        // As much as there can be. The long ones lose most.
+        let many = |i: usize| SavedTab { title: "ä".repeat(500), ..tab(&"y".repeat(if i % 9 == 3 { MAX_URL } else { 150 }), 1) };
+        let s = Saved::of((0..MAX_TABS + 5).map(many), MAX_TABS + 1);
+        assert_eq!((s.tabs.len(), s.active), (MAX_TABS, MAX_TABS - 1));
+        assert!(s.tabs.iter().enumerate().all(|(i, t)| i % 9 == 3 || t.url.len() == 150));
+        let urls: usize = s.tabs.iter().map(|t| t.url.len()).sum();
+        assert!((MAX_URLS - MAX_URL..=MAX_URLS).contains(&urls), "{urls}");
         let bytes = s.to_bytes();
-        assert!(bytes.len() < MAX_LIST);
+        assert!(bytes.len() < MAX_LIST, "{}", bytes.len());
         assert_eq!(Saved::receive(&bytes[..]).tabs.len(), MAX_TABS);
+        assert_eq!(Saved::of(std::iter::empty(), 3), Saved::default());
     }
 
     #[test]

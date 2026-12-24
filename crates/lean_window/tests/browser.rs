@@ -1555,7 +1555,7 @@ fn saved_tabs_keep_their_limits() {
         ("/two", LONG),
     ]);
     let mut t = Bench::new(1.0);
-    for (page, tabs) in [("/confined", 1), ("/free", 2)] {
+    for (page, confined) in [("/confined", true), ("/free", false)] {
         t.open(&format!("{origin}{page}"));
         t.click(20.0, HEIGHT + 20.0);
         t.until("a second tab", |b| b.tab_count().0 == 2);
@@ -1565,9 +1565,26 @@ fn saved_tabs_keep_their_limits() {
         t.b.scroll_to(700.0, Instant::now());
         t.settle();
         let saved = t.b.saved();
-        assert_eq!(saved.tabs.len(), tabs, "{page}: without its sandbox the tab must not come back");
-        assert_eq!(saved.tabs[0].led, None);
-        if let Some(two) = saved.tabs.get(1) {
+        assert_eq!((saved.tabs.len(), saved.active, saved.tabs[0].led), (2, 1, None));
+        let two = &saved.tabs[1];
+        if confined {
+            // Without its sandbox the page must not come back, whoever clicks.
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.led, two.wake), ("", "/two", None, Wake::Asked));
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.frame();
+            assert_eq!(again.b.tabs_line(), format!("discarded {origin}/confined, *lost "));
+            let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+            assert!(dark > 1000, "there is a note: {dark}");
+            again.click(300.0, HEIGHT + 100.0);
+            again.b.reload(false, Instant::now());
+            again.b.traverse(-1, Instant::now());
+            assert!(!again.b.loading());
+            let two = again.b.saved().tabs.remove(1);
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.wake), ("", "/two", Wake::Asked), "it stays as it is");
+            // But the tab is as good as any other.
+            again.open(&format!("{origin}/two"));
+            assert_eq!(again.b.saved().tabs[1].url, format!("{origin}/two"));
+        } else {
             assert!(two.led.is_some(), "a page has led to it");
             assert_eq!((saved.active, two.scroll), (1, (0.0, 700.0)));
 
