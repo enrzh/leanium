@@ -592,7 +592,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         };
         BlockEllipsis(v) => match v.as_deref() {
             None => "no-ellipsis".into(),
-            Some("\u{2026}") => "auto".into(),
+            Some("\u{2026}") => "ellipsis".into(),
             Some(s) => string(s),
         };
         Continue(v) => v.as_str().into();
@@ -729,7 +729,11 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
             crate::values::ZIndex::Index(i) => i.to_string(),
         };
         ColumnCount(v) => v.map_or("auto".into(), |v| v.to_string());
-        LineClamp(v) => v.map_or("none".into(), |v| v.to_string());
+        LineClamp(v) => match v {
+            crate::values::MaxLines::Auto => "auto".into(),
+            crate::values::MaxLines::Count(n) => n.to_string(),
+            crate::values::MaxLines::CountOrAuto(n) => format!("{n} auto"),
+        };
         ColumnWidth | TextDecorationThickness(v) => v.map_or("auto".into(), px);
         MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right | Bottom | Left
         | ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom

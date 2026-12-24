@@ -261,6 +261,60 @@ fn monospace_follows_keyword_sizes_only() {
     assert_eq!(p.style("c").text.font_size, 20.0);
 }
 
+/// `line-clamp` tells a number of lines from those that fit.
+#[test]
+fn limits_of_lines() {
+    let of = |v: &str| {
+        let s = inline(&format!("line-clamp: 9; line-clamp: {v}"));
+        let x = s.extra();
+        (
+            x.line_clamp,
+            x.block_ellipsis.as_deref().map(str::to_owned),
+            x.continue_,
+        )
+    };
+    let dots = || Some("\u{2026}".to_owned());
+    use {Continue::*, MaxLines::*};
+    assert_eq!(of("4"), (Count(4), dots(), Collapse));
+    assert_eq!(of("auto"), (MaxLines::Auto, dots(), Collapse));
+    assert_eq!(of("auto ellipsis 3"), (CountOrAuto(3), dots(), Collapse));
+    assert_eq!(of("'x'"), (MaxLines::Auto, Some("x".into()), Collapse));
+    assert_eq!(of("no-ellipsis 2 -webkit-legacy"), (Count(2), None, Legacy));
+    assert_eq!(of("none"), (MaxLines::Auto, None, Normal));
+    for wrong in [
+        "0",
+        "none 2",
+        "3 4",
+        "auto auto",
+        "-webkit-legacy",
+        "3 none",
+    ] {
+        assert_eq!(of(wrong).0, Count(9), "{wrong}");
+    }
+}
+
+/// `lh` is a line of the element itself, wherever its height is declared, but
+/// for the font and the line height it is one of the parent.
+#[test]
+fn heights_of_lines_are_a_unit() {
+    let page = Page::new(
+        "<style>html { font: 20px/30px serif } body { line-height: 2; font-size: 10px }
+         #a { width: 2lh; height: 2rlh; font: 16px / 32px serif }
+         #b { width: 2lh; line-height: 3lh; font-size: 1.5lh }
+         #c { width: calc(1lh + 1px) }</style><p id=a><p id=b><p id=c>",
+    );
+    let width = |id: &str| page.style(id).layout.width.clone();
+    assert_eq!(width("a"), Size::Length(PX(64.0)));
+    assert_eq!(page.style("a").layout.height, Size::Length(PX(60.0)));
+    let b = page.style("b");
+    assert_eq!(
+        (b.text.font_size, b.text.line_height),
+        (30.0, LineHeight::Px(60.0))
+    );
+    assert_eq!(width("b"), Size::Length(PX(120.0)));
+    assert_eq!(width("c"), Size::Length(PX(21.0)));
+}
+
 #[test]
 fn quirks_tables_reset_fonts() {
     let html = "<div style='font-size:30px;font-weight:bold'><table><td id=c>x";
@@ -1670,7 +1724,7 @@ fn effects_and_misc() {
     assert_eq!(s.text.white_space, WhiteSpace::PreWrap);
     assert_eq!(
         (r.object_fit, s.extra().line_clamp),
-        (ObjectFit::Cover, Some(3))
+        (ObjectFit::Cover, MaxLines::Count(3))
     );
     assert_eq!(r.clip.as_ref().unwrap().top, px(1.0));
 }
@@ -3390,6 +3444,26 @@ fn styles_of_borders_and_of_outlines() {
 }
 
 #[test]
+fn text_is_not_cut_while_it_is_edited() {
+    let html = "<style>* { text-overflow: ellipsis }</style><textarea id=t></textarea><p id=p>";
+    let doc = parse_html(html.as_bytes(), None);
+    let node = |id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|&n| doc.attr_by_name(n, "id") == Some(id))
+            .unwrap()
+    };
+    let cut = |id: &str, focused: Option<&str>| {
+        let mut states = ElementStates::new();
+        states.set_focused(&doc, focused.map(node), false);
+        let cx = StyleContext::new(800.0, 600.0).with_states(&states);
+        let map = compute_styles(&doc, &cx);
+        map.get(node(id)).unwrap().rare.text_overflow == lean_style::TextOverflow::Ellipsis
+    };
+    assert!(cut("t", None) && cut("p", Some("p")));
+    assert!(!cut("t", Some("t")));
+}
+
+#[test]
 fn calculations_with_all_types() {
     for (value, want) in [
         ("calc(10px * 6 / 2)", 30.0),
@@ -4543,4 +4617,22 @@ fn goes_back_to_the_rule_before() {
     assert_eq!(x.custom_property("--a").unwrap(), "1");
     let check = check_declaration("color", "Revert-Rule");
     assert_eq!(check, DeclarationCheck::Valid("revert-rule".into()));
+}
+
+#[test]
+fn what_is_hidden_until_it_is_found_has_a_box_without_content() {
+    use lean_style::ContentVisibility::{Hidden, Visible};
+    let page = Page::new(
+        "<div id=a hidden></div><div id=b hidden=hidden></div><div id=c hidden=Until-Found></div>
+         <embed id=d hidden><embed id=e hidden=until-found>",
+    );
+    let of = |id: &str| {
+        let s = page.style(id);
+        (s.layout.display, s.rare.content_visibility)
+    };
+    assert_eq!(of("a"), (Display::None, Visible));
+    assert_eq!(of("b"), (Display::None, Visible));
+    assert_eq!(of("c"), (Display::Block, Hidden));
+    assert_eq!(of("d"), (Display::Inline, Visible));
+    assert_eq!(of("e"), (Display::Inline, Hidden));
 }

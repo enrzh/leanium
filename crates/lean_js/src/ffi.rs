@@ -328,6 +328,11 @@ pub(crate) unsafe extern "C" fn allow_wasm(
     // SAFETY: V8 passes the current context, valid for the whole callback.
     v8::callback_scope!(unsafe scope, context);
     crate::frames::at_home(scope, |scope| {
+        if shared(scope).place.is_dead() {
+            // The document is gone, and nobody can be asked: as if it was
+            // refused, if there was a policy.
+            return context.is_code_generation_from_strings_allowed();
+        }
         crate::policy::allows(shared(scope), crate::ContentKind::Wasm, "")
     })
 }

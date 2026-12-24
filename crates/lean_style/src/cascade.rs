@@ -225,6 +225,8 @@ impl Styler {
         // The family decides which default size keywords refer to, and the
         // size must be known before other relative lengths.
         let mut font = Resolver::new(&cascade, parent_style, &style.custom, is_root);
+        // For the font, a line is one of the parent.
+        font.own_line = true;
         font.explicit = Some(&explicit);
         font.apply(P::FontFamily, &mut style);
         let mono = is_monospace(&style.text.font_family);
@@ -364,6 +366,11 @@ fn is_of_font(id: PropertyId) -> bool {
             | P::FontFeatureSettings
             | P::FontVariationSettings
     )
+}
+
+/// See [`Cx::line`].
+pub(crate) fn line(s: &ComputedStyle) -> f32 {
+    line_of(s.text.line_height, s.text.font_size)
 }
 
 const PROPERTY_COUNT: usize = PropertyId::ALL.len();
@@ -782,12 +789,12 @@ impl<'c, 's> Resolver<'c, 's> {
         let values = Cx {
             em: parent.text.font_size,
             zero: font_units(&parent.text.font_family),
-            line: line_of(parent.text.line_height, parent.text.font_size),
             rem: if is_root {
                 medium
             } else {
                 styler.root_font_size
             },
+            line: (line(parent), (!is_root).then_some(styler.root_line)),
             viewport: styler.viewport,
             container: styler
                 .containers
@@ -824,7 +831,7 @@ impl<'c, 's> Resolver<'c, 's> {
             Some(Settled::Value(Value::LineHeight(v))) => v,
             Some(_) => LineHeight::Normal,
         };
-        self.values.line = line_of(height, self.values.em);
+        self.values.line.0 = line_of(height, self.values.em);
     }
 
     /// What `font` resets, if nothing is declared for it itself.

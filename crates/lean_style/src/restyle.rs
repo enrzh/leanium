@@ -987,7 +987,7 @@ impl StyleMap {
                 }
             }
             if visit || why == Children::Shift || old == NONE {
-                let (body, rem) = (styler.body_color, styler.root_font_size);
+                let (body, rem) = (styler.body_color, (styler.root_font_size, styler.root_line));
                 let now = now.unwrap_or_else(|| {
                     let found = matcher.find(cur);
                     result.restyled += 1;
@@ -1012,7 +1012,7 @@ impl StyleMap {
                         Some(_) => styler.element::<true>(doc, cur, parent, &found, lists, &was),
                     }
                 });
-                if body != styler.body_color || rem != styler.root_font_size {
+                if body != styler.body_color || rem != (styler.root_font_size, styler.root_line) {
                     complete = false;
                     break;
                 }

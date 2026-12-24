@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use lean_style::{ComputedStyle, TextBoxEdge, TextBoxTrim, TextEdge};
+use lean_style::{ComputedStyle, LengthPercentage, TextBoxEdge, TextBoxTrim, TextEdge};
 
 use crate::boxes::*;
 use crate::engine::Engine;
@@ -27,11 +27,20 @@ pub fn any(styles: &[Rc<ComputedStyle>]) -> bool {
 }
 
 /// The block with the first or last line of `id`: only the first or last block
-/// inside counts, whether it has lines or not.
-fn line_at(t: &Tree, id: u32, end: bool) -> Option<u32> {
+/// inside counts, whether it has lines or not, and none with a border or a
+/// padding between them.
+fn line_at(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, end: bool) -> Option<u32> {
     let mut at = id;
     loop {
         let b = t.b(at);
+        let st = &styles[b.style as usize];
+        let (padding, border) = match end {
+            false => (&st.layout.padding_top, st.visual.border_top_width),
+            true => (&st.layout.padding_bottom, st.visual.border_bottom_width),
+        };
+        if at != id && b.node != 0 && (*padding != LengthPercentage::ZERO || border > 0.0) {
+            return None;
+        }
         if b.has(INLINE_KIDS) {
             return Some(at);
         }
@@ -62,7 +71,7 @@ pub fn find_trims(t: &mut Tree, styles: &[Rc<ComputedStyle>]) {
         }
         for end in [false, true] {
             let ok = trim == TextBoxTrim::TrimBoth || (trim == TextBoxTrim::TrimEnd) == end;
-            if let Some(at) = line_at(t, id, end).filter(|_| ok) {
+            if let Some(at) = line_at(t, styles, id, end).filter(|_| ok) {
                 found.push((at, end));
             }
         }

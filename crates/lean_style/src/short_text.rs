@@ -85,14 +85,21 @@ pub(crate) fn shorthand_value(s: &ComputedStyle, short: Shorthand) -> Option<Str
         | S::PlaceItems
         | S::PlaceSelf
         | S::ContainIntrinsicSize => sides(&each()?),
-        S::OldLineClamp => long_value(s, P::LineClamp)?,
+        S::OldLineClamp => match long_value(s, P::LineClamp)? {
+            v if v == "auto" => "none".into(),
+            v => v,
+        },
         S::ShortLineClamp => {
             let all = each()?;
-            if (&*all[0], &*all[2]) == ("none", "auto") {
+            if (&*all[0], &*all[2]) == ("auto", "normal") {
                 return Some("none".into());
             }
             let kind = if all[2] == "collapse" { "" } else { &all[2] };
-            words(&[(&all[0], "none"), (&all[1], "auto"), (kind, "")], "auto")
+            let lines = match (&*all[0], &*all[1]) {
+                ("auto", "no-ellipsis") => "",
+                (v, _) => v,
+            };
+            words(&[(lines, ""), (&all[1], "ellipsis"), (kind, "")], "auto")
         }
         S::Gap => sides(&[long_value(s, P::RowGap)?, long_value(s, P::ColumnGap)?]),
         S::RowGap | S::ColumnGap => long_value(s, ids[0])?,

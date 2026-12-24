@@ -267,7 +267,9 @@ pub(crate) fn may_generate<'s>(
     }
     let codegen_allowed = v8::Local::<v8::String>::try_from(source).map_or(true, |s| {
         crate::frames::at_home(scope, |scope| {
-            if !ffi::shared(scope).place.allows_scripts()
+            // The policy of a document that is gone is gone with it.
+            if ffi::shared(scope).place.is_dead()
+                || !ffi::shared(scope).place.allows_scripts()
                 || s.length() > ffi::shared(scope).limits.string
             {
                 return false;
