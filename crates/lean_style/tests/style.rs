@@ -4430,6 +4430,29 @@ fn sizes_made_of_others() {
         (c.resolve(30.0, 100.0), c.resolve_open(30.0)),
         (120.0, 70.0)
     );
+    let mut large = "auto".to_owned();
+    for _ in 0..30 {
+        large = format!("calc-size({large}, size * 1e30 + size * size / 1px)");
+    }
+    assert!(size(&large).1.is_finite());
+    let large = large.replace(" + size * size / 1px", "");
+    assert!(size(&large).1.is_finite());
+    let large = large.replace("1e30", "infinity");
+    assert!(size(&large).1.is_finite());
+    // What scripts see is a value that means the same.
+    for v in [
+        "calc-size(auto, size)",
+        "calc-size(min-content, 10% - size * 2 + 1em)",
+        "calc-size(calc-size(50%, size / 4), min(size, 2em) + round(up, size, 7px) * 2)",
+        "calc-size(any, 0px)",
+        "calc-size(calc(10px + 5%), -1 * (size + 3px))",
+    ] {
+        let style = inline(&format!("width: {v}"));
+        let text = property_value(&style, "width").unwrap();
+        let again = inline(&format!("width: {text}"));
+        assert_eq!(again.layout.width, style.layout.width, "{v}: {text}");
+        assert!(again.layout.width.calc_size().is_some(), "{v}: {text}");
+    }
     // Zoomed, it is as much larger as the size that goes into it.
     let page = sheet("#x { zoom: 2; width: calc-size(auto, round(up, size, 70px) + 1px) }");
     let map = page.map.zoomed(&page.doc).unwrap();

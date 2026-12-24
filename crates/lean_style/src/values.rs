@@ -667,7 +667,9 @@ impl CalcSize {
             px: size,
             percent: 0.0,
         };
-        self.value.with_basis(&known).resolve(percent_of).max(0.0)
+        // Bounded in every step: they multiply.
+        let new = self.value.with_basis(&known).resolve(percent_of);
+        crate::parse::finite(new).max(0.0)
     }
 
     /// The same as one calculation with a keyword or nothing.
