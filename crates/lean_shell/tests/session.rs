@@ -1661,3 +1661,67 @@ fn many_margins_are_told_in_time() {
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     });
 }
+
+const COVERED: &str = "<style>[hidden=until-found] { content-visibility: hidden; display: block }</style>
+    <div style=height:3000px></div>
+    <details id=d name=n><summary id=s><i id=in>more</i></summary><div id=o hidden=until-found>a<div id=i hidden=Until-Found>b<p id=t>text</p></div></div></details>
+    <details id=e name=n open><summary>x</summary>y</details>";
+
+/// A fragment leads to something that is closed or `hidden=until-found`.
+#[test]
+fn fragments_uncover_what_they_are_for() {
+    let html = format!("{COVERED}{LOG}<script>
+        for (const type of ['beforematch', 'toggle']) document.addEventListener(type, (e) => note(type, e.target.id, e.isTrusted, e.target.hidden), true);</script>");
+    let all = "beforematch:i:true:until-found|beforematch:o:true:until-found|toggle:e:true:false|toggle:d:true:false";
+    with(&html, |p| {
+        assert_eq!(p.eval("d.open + ' ' + log.join('|')"), "false ");
+        p.eval("location.hash = '#t'; 1");
+        assert_eq!(p.eval("log.join('|')"), all);
+        assert_eq!(p.eval("[d.open, e.open, o.hidden, i.hidden, o.hasAttribute('hidden')].join()"), "true,false,false,false,false");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 2600.0)));
+        // What is in the summary is seen already.
+        p.eval("d.open = false; log.length = 0; location.hash = '#in'; 1");
+        assert_eq!(p.eval("d.open + ' ' + log.filter((l) => l.startsWith('before')).join()"), "false ");
+    });
+    // Listeners may do anything.
+    for (js, want) in [
+        ("o.remove()", "- false"),
+        ("i.removeAttribute('hidden')", "o:until-found false,true"),
+        ("i.setAttribute('hidden', '')", "o:until-found true,true"),
+        ("document.body.textContent = ''", "-"),
+    ] {
+        with(&html, |p| {
+            p.eval(&format!("const kept = [o, i, d]; let n = 0; i.addEventListener('beforematch', () => {{ {js}; n++ }}); location.hash = '#t'; 1"));
+            assert_eq!(p.eval("n"), "1", "{js}");
+            let got = p.eval("kept[0].hidden + ',' + kept[1].hidden + ',' + kept[2].open");
+            let want = match want {
+                "- false" => "until-found,until-found,false",
+                "o:until-found false,true" => "false,false,true",
+                "o:until-found true,true" => "false,true,true",
+                _ => "until-found,until-found,false",
+            };
+            assert_eq!(got, want, "{js}");
+        });
+    }
+}
+
+/// The same for a document that is opened with one, with script and without.
+#[test]
+fn documents_open_at_what_is_covered() {
+    for script in ["", "<script>1</script>"] {
+        let client = Arc::new(Client::new(Default::default()));
+        let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }} #t {{ margin-top: 500px }}</style>{COVERED}{script}");
+        let to = Navigation::to(data(&html) + "#t");
+        let mut arrived = Arrived::fetch(&client, &to, options()).unwrap();
+        let s = PageSession::open(&mut arrived, Some("t"), None, true, &Cancel::default()).unwrap();
+        let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+        p.settle();
+        let y = p.s.anchor().unwrap();
+        assert!(y > 3500.0 && y < 3700.0, "{script} {y}");
+        // Only once: the user may close it again.
+        if !script.is_empty() {
+            p.eval("d.open = false; 1");
+            assert_eq!(p.eval("d.open"), "false");
+        }
+    }
+}

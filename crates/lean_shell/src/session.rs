@@ -986,6 +986,8 @@ pub struct PageSession<'a> {
     /// Number of the current history entry, and the last one given out.
     entry: u32,
     last_entry: u32,
+    /// What the fragment of the URL is for has been looked for.
+    met: bool,
     /// What script has written into the entries, by their number.
     states: States,
     title: String,
@@ -1170,6 +1172,7 @@ impl<'a> PageSession<'a> {
             url: current,
             entry: 0,
             last_entry: 0,
+            met: false,
             states: States::default(),
             title: String::new(),
             bridge: None,
@@ -1286,13 +1289,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
         }
@@ -2513,6 +2516,7 @@ impl<'a> PageSession<'a> {
     /// Brings styles and layout up to date. Returns whether there is a new
     /// layout to paint. Does nothing if nothing changed.
     pub fn refresh(&mut self) -> bool {
+        self.meet_fragment();
         let new = !self.is_held(Instant::now()) && self.refresh_now();
         self.view.borrow_mut().end_frame();
         new
@@ -3381,11 +3385,72 @@ impl<'a> PageSession<'a> {
         self.follow_fragment();
     }
 
+    /// Shows what is around the target of a new document, as soon as it is there.
+    fn meet_fragment(&mut self) {
+        if self.met || self.frozen || self.frost.bare || self.frost.packed.is_some() {
+            return;
+        }
+        let Some(fragment) = self.url.fragment().filter(|f| !f.is_empty()) else {
+            self.met = true;
+            return;
+        };
+        let target = self.engine.doc(|d| fragment_target(d, fragment));
+        self.met = target.is_some() || self.is_loaded();
+        if let Some(target) = target {
+            self.uncover(target);
+        }
+    }
+
+    /// The user is led to a node: shows it if it is in something that is
+    /// `hidden=until-found`, after a `beforematch` for it, or in a closed
+    /// `<details>`. Script may take it out of the document meanwhile.
+    fn uncover(&mut self, target: NodeId) {
+        let covers: Vec<(NodeId, bool)> = self.engine.doc(|d| {
+            let mut below = None;
+            let mut all = Vec::new();
+            for n in std::iter::once(target).chain(around(d, target)) {
+                if is_until_found(d, n) {
+                    all.push((n, true));
+                }
+                if d.tag(n) == Some(a::DETAILS) && d.is_html_element(n) && d.attr_by_name(n, "open").is_none() {
+                    let summary = d.children(n).find(|c| d.tag(*c) == Some(a::SUMMARY));
+                    if below.is_some() && below != summary {
+                        all.push((n, false));
+                    }
+                }
+                below = Some(n);
+            }
+            all
+        });
+        for (node, hidden) in covers {
+            let here = |s: &Self| s.engine.doc(|d| d.is_alive(node) && d.is_connected(node));
+            if !here(self) {
+                return;
+            }
+            if !hidden {
+                self.open_details(node, true);
+                continue;
+            }
+            self.fire_plain(node, "beforematch", true);
+            if !here(self) {
+                return;
+            }
+            // Its listener may have made it visible, or hidden for good.
+            if self.engine.doc(|d| is_until_found(d, node)) {
+                self.set_attr(node, "hidden", None);
+            }
+        }
+    }
+
     /// Scrolls to the fragment of the URL and marks its element as `:target`.
     fn follow_fragment(&mut self) {
+        self.met = true;
         self.mark_target();
-        self.refresh_now();
         let fragment = self.url.fragment().unwrap_or("").to_owned();
+        if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
+            self.uncover(target);
+        }
+        self.refresh_now();
         if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
             if self.rect_of(target).is_some() {
                 return self.scroll_into_view(target, ScrollAlign::Start);
@@ -3441,6 +3506,10 @@ impl<'a> PageSession<'a> {
 }
 
 /// The element a URL fragment names: by id, or `<a name>`.
+fn is_until_found(doc: &Document, node: NodeId) -> bool {
+    doc.is_html_element(node) && doc.attr_by_name(node, "hidden").is_some_and(|h| h.eq_ignore_ascii_case("until-found"))
+}
+
 fn fragment_target(doc: &Document, fragment: &str) -> Option<NodeId> {
     if fragment.is_empty() {
         return None;

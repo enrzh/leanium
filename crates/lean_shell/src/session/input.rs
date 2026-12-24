@@ -723,10 +723,25 @@ impl PageSession<'_> {
             }
             Action::Toggle(details) => {
                 let open = self.engine.doc(|d| d.attr_by_name(details, "open").is_some());
-                self.set_attr(details, "open", (!open).then_some(""));
-                let name = |open: bool| if open { "open" } else { "closed" }.to_owned();
-                self.fire(details, "toggle", EventData::Toggle { old_state: name(open), new_state: name(!open) });
+                self.open_details(details, !open);
             }
+        }
+    }
+
+    /// Opens or closes a `<details>`. Of those with the same name only one is
+    /// open.
+    pub(super) fn open_details(&mut self, details: NodeId, on: bool) {
+        let others = self.engine.doc(|d| {
+            let name = d.attr_by_name(details, "name").filter(|n| on && !n.is_empty());
+            let same = |n: &NodeId| *n != details && d.tag(*n) == Some(a::DETAILS) && d.attr_by_name(*n, "name") == name;
+            let root = |n: NodeId| std::iter::successors(Some(n), |n| d.parent(*n)).last().unwrap_or(n);
+            let all = name.map(|_| d.descendants(root(details)).filter(same).filter(|n| d.attr_by_name(*n, "open").is_some()));
+            all.into_iter().flatten().collect::<Vec<_>>()
+        });
+        for (node, on) in others.into_iter().map(|n| (n, false)).chain([(details, on)]) {
+            self.set_attr(node, "open", on.then_some(""));
+            let name = |open: bool| if open { "open" } else { "closed" }.to_owned();
+            self.fire(node, "toggle", EventData::Toggle { old_state: name(!on), new_state: name(on) });
         }
     }
 
