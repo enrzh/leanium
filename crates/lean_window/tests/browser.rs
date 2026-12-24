@@ -1625,3 +1625,35 @@ fn saved_tabs_keep_their_limits() {
     assert_eq!(again.b.title(), "/free");
     assert_eq!(again.b.saved().tabs[0].wake, Wake::Shown);
 }
+
+/// A page may give itself addresses of megabytes, one after another.
+#[test]
+fn long_addresses_do_not_hold_the_window() {
+    let origin = serve(&[("/", "<p>long</p><script>const text='x'.repeat(1900000),more='y'.repeat(20000000);let n=0;
+        const go=()=>{history.replaceState(0,'','?'+(++n)+text);if(n%10===5)try{history.replaceState(0,'','?'+more)}catch{}
+        if(n<40)setTimeout(go,1);else document.body.append('ready')};onclick=go</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.shows("long");
+    t.click_on("p");
+    let (start, mut longest) = (Instant::now(), Duration::ZERO);
+    while !t.b.url().contains("?40x") {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", &t.b.address()[..60]);
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        let now = Instant::now();
+        t.frame();
+        longest = longest.max(now.elapsed());
+    }
+    assert!(longest < Duration::from_millis(500), "{longest:?}");
+    assert_eq!((t.b.address().len(), t.b.url().len() > 1_900_000), (2000, true));
+
+    // What is not shown is not forgotten.
+    let long = format!("{origin}/echo?q={}end", "x".repeat(3000));
+    t.open(&long);
+    assert_eq!(t.b.address(), &long[..2000]);
+    let primary = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    t.b.key(&lean_window::input::Key::Text("l".into()), primary, Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert!(t.b.url() == long, "{} of {}", t.b.url().len(), long.len());
+}

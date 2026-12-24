@@ -789,6 +789,10 @@ fn displayed(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
         .all(|n| styles.get(n).is_some_and(|s| s.layout.display != Display::None))
 }
 
+/// Longer addresses that a script gives its page are not kept, as in other
+/// browsers.
+const MOST_URL: usize = 2 << 20;
+
 /// Whether a document may claim to be at `to` without a load
 /// (`history.pushState`; "can have its URL rewritten" in the HTML standard).
 fn may_become(page: &Url, to: &Url) -> bool {
@@ -2249,7 +2253,11 @@ impl<'a> PageSession<'a> {
             }
             "push" | "replace" => {
                 // The script behind this message runs in the page.
-                let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(&self.page_url, u)) else { return };
+                let text = arg(0);
+                if text.len() > MOST_URL {
+                    return self.security.warn("the address of a script is too long for the history: the one before stays".into());
+                }
+                let Some(url) = Url::parse(&text).ok().filter(|u| may_become(&self.page_url, u)) else { return };
                 let push = m.kind == "push";
                 let entry = if push { self.last_entry + 1 } else { self.entry };
                 self.states.put(self.entry, entry, m.state);

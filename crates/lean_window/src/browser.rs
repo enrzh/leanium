@@ -694,6 +694,18 @@ impl Drop for Browser {
     }
 }
 
+/// So much of an address is shown. A page can give itself one of megabytes.
+const MOST_SHOWN: usize = 2000;
+
+/// The part of an address that the address bar has.
+fn start_of(url: &str) -> &str {
+    let mut end = url.len().min(MOST_SHOWN);
+    while !url.is_char_boundary(end) {
+        end -= 1;
+    }
+    &url[..end]
+}
+
 impl Browser {
     /// A browser without tabs for a window of `size` device pixels. `waker` is
     /// called on other threads when [`update`](Self::update) should run.
@@ -1542,8 +1554,20 @@ impl Browser {
             return;
         }
         let url = self.tab().map_or("", |t| t.url());
-        let url = if url == "about:newtab" { "" } else { url }.to_owned();
+        let url = if url == "about:newtab" { "" } else { start_of(url) }.to_owned();
         self.edit.set(&url);
+    }
+
+    /// What the text in the address bar stands for: of a very long address,
+    /// only the start is there.
+    fn meant(&self) -> &str {
+        let (text, url) = (self.edit.text(), self.tab().map_or("", |t| t.url()));
+        if text.len() < url.len() && text == start_of(url) { url } else { text }
+    }
+
+    /// What the user copies out of the address bar.
+    fn copied(&self) -> &str {
+        if self.edit.selected() == self.edit.text() { self.meant() } else { self.edit.selected() }
     }
 
     // ----- events from pages -----
@@ -1890,7 +1914,9 @@ impl Browser {
             Update::Travel(delta) if active && !from_loading => self.travel(delta as isize, now),
             Update::SameDocument { url, state, push } => match (&mut t.loading, &mut t.shown) {
                 (Some(l), _) if from_loading => {
-                    if l.moves.len() < 100 {
+                    if let Some(last) = l.moves.last_mut().filter(|_| !push) {
+                        (last.0, last.1) = (url, state);
+                    } else if l.moves.len() < 100 {
                         l.moves.push((url, state, push));
                     }
                 }
@@ -2747,9 +2773,9 @@ impl Browser {
         match key {
             Key::Text(t) if mods.primary() => match t.to_lowercase().as_str() {
                 "a" => self.edit.select_all(),
-                "c" => clipboard::write(self.edit.selected()),
+                "c" => clipboard::write(self.copied()),
                 "x" => {
-                    clipboard::write(self.edit.selected());
+                    clipboard::write(self.copied());
                     self.edit.insert("");
                 }
                 "v" => self.edit.insert(&clipboard::read()),
@@ -2757,7 +2783,7 @@ impl Browser {
             },
             Key::Text(t) if !mods.ctrl => self.edit.insert(t),
             Key::Enter => {
-                if let Some(url) = interpret(self.edit.text(), &self.options.search_url) {
+                if let Some(url) = interpret(self.meant(), &self.options.search_url) {
                     self.navigate(&url, now);
                 }
             }
