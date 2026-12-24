@@ -914,11 +914,11 @@ impl JsHost for LiveHost {
             }
         }
         let style = self.view.borrow().styles.as_ref()?.get(node)?.clone();
-        let border_box = is_sized(&style, property).then(|| self.ask(dom, |p| p.size(node))).flatten();
+        let used = is_sized(&style, property).then(|| self.ask(dom, |p| Some(p.used(node)))).flatten().unwrap_or_default();
         let v = self.view.borrow();
         // Sizes of containers may have changed it.
         let style = v.styles.as_ref()?.get(node)?;
-        computed_value(style, property, border_box, v.cx.now.is_some())
+        computed_value(style, property, used, v.cx.now.is_some())
     }
 
     fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {
