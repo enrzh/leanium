@@ -1023,6 +1023,12 @@ impl Browser {
         self.shown().map_or("", |s| &s.info.title)
     }
 
+    /// Names the layout that is shown: another one means that the page was laid
+    /// out or painted anew.
+    pub fn layout_id(&self) -> u64 {
+        self.shown().map_or(0, |s| s.info.layout)
+    }
+
     /// Whether the current page is an error page.
     pub fn failed(&self) -> bool {
         self.shown().is_some_and(|s| s.info.failed)
@@ -1655,7 +1661,9 @@ impl Browser {
         }
         // All of them have to be asked, as asking resets them.
         if self.scenes().filter(|s| s.take_news()).count() > 0 {
-            self.dirty |= self.gaps != Gaps::default();
+            // Parts that move by themselves are in other places now.
+            let moves = self.shown().is_some_and(|s| !s.info.scene.moving().is_empty());
+            self.dirty |= moves || self.gaps != Gaps::default();
             self.refresh_tiles();
         }
         self.collect_tiles(now);
