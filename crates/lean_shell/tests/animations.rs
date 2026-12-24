@@ -550,6 +550,43 @@ fn an_end_that_script_has_seen_is_told() {
     });
 }
 
+/// What begins between two frames begins with the next one, all of it at the
+/// same time, also where nobody sees it. Then the page rests again; hidden, it
+/// is not woken for what waits.
+#[test]
+fn what_waits_for_a_frame_starts_together() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{to{{opacity:0}}}} i{{display:block;width:20px;height:20px;background:red}} .on{{animation:go .15s linear}}
+        #b{{transition:opacity .15s linear}} #b.on{{animation:none;opacity:0}} #c{{margin-top:3000px}}</style><i id=a></i><i id=b></i><i id=c></i><script>
+        for (const t of ['animationend','transitionend']) document.addEventListener(t, e => note(e.target.id));
+        const wait=ms=>{{const t=performance.now();while(performance.now()<t+ms);}};
+        const go=()=>{{for(const e of [a,b,c]){{getComputedStyle(e).opacity;e.className='on';getComputedStyle(e).opacity;wait(8)}}}};
+        const all=()=>document.getAnimations();
+        const starts=()=>new Set(all().map(e=>Math.round(e.startTime*100))).size+' of '+all().length</script>"
+    );
+    with(&html, |p| {
+        for round in 0..2 {
+            assert_eq!(p.eval("go();all().map(e=>e.playState+Math.round(e.currentTime)).join()"), "running0,running0,running0");
+            p.run(30);
+            assert_eq!(p.eval("starts()"), "1 of 3", "{round}");
+            p.until("the end", |p| p.eval("log.length") == "3");
+            assert_eq!(p.eval("log.sort().join()"), "a,b,c");
+            p.rests();
+            p.eval("for(const e of [a,b,c])e.className='';log.length=0");
+            p.until("rest", |p| p.eval("all().length") == "0");
+            p.rests();
+            p.eval("log.length=0");
+        }
+        p.send(Command::Visible(false));
+        p.eval("go()");
+        p.rests();
+        assert_eq!(p.eval("log.length"), "0");
+        p.send(Command::Visible(true));
+        p.until("the end", |p| p.eval("log.length") == "3");
+        p.rests();
+    });
+}
+
 /// What the window has a picture of is moved without a layout and without
 /// painting the page, and comes back to it in the end.
 #[test]
