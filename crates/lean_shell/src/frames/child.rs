@@ -1,7 +1,7 @@
 //! A frame: a page and the browser around it in one, on a thread of its own or
 //! as a guest ([`Near`]) on that of the document around it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -322,7 +322,10 @@ impl Birth {
         };
         let poke = mail.clone();
         session.set_waker(Arc::new(move || poke.poke()));
+        let number = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
+        mail.set_document(number);
         let mut page = Page {
+            number,
             shown: true,
             session,
             mail,
@@ -367,12 +370,17 @@ impl Birth {
     }
 }
 
+/// The numbers of documents.
+static DOCUMENTS: AtomicU64 = AtomicU64::new(1);
+
 pub(super) enum After {
     End,
     Go(Box<Target>),
 }
 
 struct Page {
+    /// See [`Mailbox::document`].
+    number: u64,
     session: PageSession<'static>,
     mail: Arc<Mailbox>,
     painted: Painted,
@@ -395,8 +403,9 @@ impl Page {
     /// Ends the document. Returns what follows it, `None` for nothing.
     fn close(self, after: After) -> Option<Target> {
         if self.session.has_screen() {
-            self.mail.news(News::Fullscreen(None));
+            self.mail.news(News::Fullscreen(self.number, None));
         }
+        self.mail.set_document(0);
         self.session.close();
         match after {
             After::End => None,
@@ -595,7 +604,7 @@ impl Page {
                             p
                         })));
                     }
-                    Update::Fullscreen(ask) => self.mail.news(News::Fullscreen(ask)),
+                    Update::Fullscreen(ask) => self.mail.news(News::Fullscreen(self.number, ask)),
                     Update::FullscreenName(name) => self.mail.news(News::FullscreenName(name)),
                     Update::Files { ask, multiple } => self.mail.news(News::Files(ask, multiple)),
                     Update::Save(what) => self.mail.news(News::Save(what)),

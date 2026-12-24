@@ -747,6 +747,12 @@ impl Frames {
         self.list.iter().find(|f| f.node == node && f.mail.is_some()).map(|f| f.status)
     }
 
+    /// The number of the document in a frame, if there is one.
+    pub fn document(&self, node: NodeId) -> Option<u64> {
+        let mail = self.list.iter().find(|f| f.node == node)?.mail.as_ref()?;
+        Some(mail.document()).filter(|d| *d != 0)
+    }
+
     /// The scrollbars seen in frames.
     pub fn bars(&self) -> Vec<(NodeId, Vec<Bar>)> {
         let of = |f: &Frame| f.mail.as_ref().filter(|_| f.shown).map(|m| (f.node, m.bars()));

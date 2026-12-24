@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, FullscreenAnswer, FullscreenAsk, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -611,7 +611,7 @@ pub struct Browser {
     /// What the user chooses at the moment.
     choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
     /// The page that fills the screen, and the name of the document in it.
-    full: Option<(PageId, String)>,
+    full: Option<(PageId, FullscreenName)>,
     /// Escape has ended that and is still down.
     escaped: bool,
     /// The window has the keyboard.
@@ -640,6 +640,8 @@ pub struct Browser {
     composing: Option<Option<std::ops::Range<usize>>>,
     /// It has taken its text back, and may commit it now.
     uncomposed: bool,
+    /// What the input method has sent last, until it is done.
+    preedit: String,
     /// When the page was moved for a frame that is not drawn yet.
     ticked: Option<Instant>,
     /// How often the page was moved.
@@ -787,6 +789,7 @@ impl Browser {
             bars_at: None,
             composing: None,
             uncomposed: false,
+            preedit: String::new(),
             ticked: None,
             ticks: 0,
             on_bar: false,
@@ -1519,10 +1522,10 @@ impl Browser {
         }
     }
 
-    /// The document that fills the screen, if one does: its host.
-    pub fn fullscreen(&self) -> Option<&str> {
+    /// Who fills the screen, if somebody does.
+    pub fn fullscreen(&self) -> Option<&FullscreenName> {
         let page = self.shown()?.page.id;
-        self.full.as_ref().filter(|f| f.0 == page).map(|f| f.1.as_str())
+        self.full.as_ref().filter(|f| f.0 == page).map(|f| &f.1)
     }
 
     /// The window got the keyboard, or lost it. Without it, no page can begin
@@ -1716,7 +1719,7 @@ impl Browser {
         }
         self.settle_wheel(done, now);
         if std::mem::take(&mut self.uncomposed) {
-            self.send_text("", None, true);
+            self.send_text("", None, true, now);
         }
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
@@ -2761,7 +2764,7 @@ impl Browser {
         // The page does not see this one, so it cannot keep the user in.
         if *key == Key::Escape && (self.escaped || self.fullscreen().is_some()) {
             self.escaped = true;
-            self.leave_fullscreen();
+            self.escape();
             return true;
         }
         if let Some(open) = self.shortcut(key, mods, now) {
@@ -2774,6 +2777,15 @@ impl Browser {
             self.page_key(key, mods, now);
         }
         true
+    }
+
+    /// Out of fullscreen, and of what an input method is at.
+    fn escape(&mut self) {
+        self.leave_fullscreen();
+        if self.composing.is_some() {
+            self.uncomposed = false;
+            self.send_text("", None, true, Instant::now());
+        }
     }
 
     /// A key that is still down comes again. For pages that is no new click.
@@ -2790,6 +2802,10 @@ impl Browser {
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
         if *key == Key::Escape && std::mem::take(&mut self.escaped) {
             return;
+        }
+        if *key == Key::Escape && self.fullscreen().is_some() {
+            // An input method has kept the press for itself.
+            return self.escape();
         }
         if let Some(s) = self.shown().filter(|s| !self.focused && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
@@ -2817,21 +2833,28 @@ impl Browser {
     pub fn compose(&mut self, text: &str, caret: Option<usize>, now: Instant) {
         self.input_at.get_or_insert(now);
         if text.is_empty() {
+            // `preedit` stays, as the same text may follow for good.
             self.uncomposed = self.composing.is_some();
             return;
         }
         self.uncomposed = false;
-        self.send_text(text, caret, false);
+        self.send_text(text, caret, false, now);
     }
 
     /// The input method is done, and this is the text.
     pub fn composed(&mut self, text: &str, now: Instant) {
         self.input_at.get_or_insert(now);
         self.uncomposed = false;
-        self.send_text(text, None, true);
+        self.send_text(text, None, true, now);
     }
 
-    fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool) {
+    fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool, now: Instant) {
+        // The end of it may come by itself, without any key.
+        let acts = !text.is_empty() && text != self.preedit;
+        self.preedit.clear();
+        if !done {
+            self.preedit.push_str(text);
+        }
         if self.focused {
             let old = self.composing.take().flatten().unwrap_or_else(|| self.edit.selection());
             let new = self.edit.replace(old, text, caret);
@@ -2841,8 +2864,10 @@ impl Browser {
         }
         self.composing = (!done).then_some(None);
         if let Some(s) = self.shown_mut() {
-            s.touched = Some(Instant::now());
-            s.acting = s.page.send(Command::Compose { text: text.to_owned(), caret, done });
+            if acts {
+                s.touched = Some(now);
+            }
+            s.acting = s.page.send(Command::Compose { text: text.to_owned(), caret, done, acts });
         }
     }
 
@@ -3064,7 +3089,7 @@ impl Browser {
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
-            let full = self.fullscreen().map(str::to_owned);
+            let full = self.fullscreen().cloned();
             let state = ui::State {
                 tabs: &titles,
                 active: self.active,
@@ -3075,7 +3100,7 @@ impl Browser {
                 focused: self.focused,
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
-                full: full.as_deref(),
+                full: full.as_ref(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }

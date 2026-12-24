@@ -1445,8 +1445,8 @@ impl PageSession<'_> {
     }
 
     /// Text from an input method, which replaces what it has sent before.
-    pub(super) fn compose(&mut self, text: String, caret: Option<usize>, done: bool) {
-        if self.compose_in_frame(&text, caret, done) {
+    pub(super) fn compose(&mut self, text: String, caret: Option<usize>, done: bool, acts: bool) {
+        if self.compose_in_frame(&text, caret, done, acts) {
             return;
         }
         self.sync_edit();

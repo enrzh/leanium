@@ -31,9 +31,30 @@ static ASKS: AtomicU64 = AtomicU64::new(1);
 pub struct FullscreenAsk {
     /// To tell questions apart.
     pub number: u64,
-    /// Who asks: a host in ASCII, or a few words for a document without one. It
-    /// does not come from the page.
-    pub name: String,
+    /// Who asks.
+    pub name: FullscreenName,
+}
+
+/// Who fills the screen. Each is a host in ASCII, or a few words for a document
+/// without one; they do not come from the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullscreenName {
+    /// The page. It can cover any frame in it, so nothing is shown under the name
+    /// of a frame alone.
+    pub page: String,
+    /// The document that has asked, if it is in a frame and of somebody else.
+    pub frame: Option<String>,
+}
+
+impl FullscreenName {
+    fn new(page: String, asker: &str) -> FullscreenName {
+        let frame = (page != asker).then(|| asker.to_owned());
+        FullscreenName { page, frame }
+    }
+
+    fn asker(self) -> String {
+        self.frame.unwrap_or(self.page)
+    }
 }
 
 /// What the browser says to that.
@@ -53,14 +74,17 @@ struct Asked {
     number: u64,
     name: String,
     node: NodeId,
-    /// `node` is a frame, whose document has asked.
-    frame: bool,
+    /// `node` is a frame, and the document in it with this number has asked.
+    frame: Option<u64>,
 }
 
 /// An element that fills the screen, or did before the one above it.
 #[derive(Clone, Debug)]
 struct Filler {
     node: NodeId,
+    /// The document in the frame that has asked, as in [`Asked`]. If another one
+    /// is there, it is over.
+    frame: Option<u64>,
     /// Whose document it is: this one's name, or that of one in the frame.
     name: String,
     /// How many of `Screen::top` lie below it.
@@ -175,9 +199,9 @@ impl PageSession<'_> {
         if self.view.borrow().screen.is_idle() {
             return;
         }
-        let gone = |node| !self.engine.doc(|d| d.is_connected(node));
-        let stack: Vec<NodeId> = self.view.borrow().screen.stack.iter().map(|f| f.node).collect();
-        let lost: Vec<NodeId> = stack.into_iter().filter(|&n| gone(n)).collect();
+        // An element that was taken out and put back since the last look stays.
+        let stack: Vec<(NodeId, Option<u64>)> = self.view.borrow().screen.stack.iter().map(|f| (f.node, f.frame)).collect();
+        let lost: Vec<NodeId> = stack.into_iter().filter(|&(n, frame)| !self.is_there(n, frame)).map(|f| f.0).collect();
         let (leaves, enter) = {
             let s = &mut self.view.borrow_mut().screen;
             (std::mem::take(&mut s.leaves), s.enter.take())
@@ -191,13 +215,20 @@ impl PageSession<'_> {
         if let Some(node) = enter {
             let number = ASKS.fetch_add(1, Ordering::Relaxed);
             let name = self.security.name();
-            self.ask_screen(Asked { number, name, node, frame: false });
+            self.ask_screen(Asked { number, name, node, frame: None });
         }
         self.settle_screen();
     }
 
+    /// Whether an element is in the document, and still shows the document that
+    /// has asked if it is a frame.
+    fn is_there(&self, node: NodeId, frame: Option<u64>) -> bool {
+        let same = frame.is_none() || self.services.borrow().frames.document(node) == frame;
+        same && self.engine.doc(|d| d.is_connected(node))
+    }
+
     fn ask_screen(&mut self, asked: Asked) {
-        let ask = FullscreenAsk { number: asked.number, name: asked.name.clone() };
+        let ask = FullscreenAsk { number: asked.number, name: FullscreenName::new(self.security.name(), &asked.name) };
         let s = &mut self.view.borrow_mut().screen;
         s.asked = Some(asked);
         s.up = true;
@@ -210,7 +241,7 @@ impl PageSession<'_> {
         let s = &mut self.view.borrow_mut().screen;
         if let Some(name) = s.stack.last().map(|f| &f.name).filter(|n| s.told.as_ref() != Some(*n)).cloned() {
             s.told = Some(name.clone());
-            self.updates.push(Update::FullscreenName(name));
+            self.updates.push(Update::FullscreenName(FullscreenName::new(self.security.name(), &name)));
         }
         if s.up && s.stack.is_empty() && s.asked.is_none() && s.enter.is_none() {
             s.up = false;
@@ -274,22 +305,21 @@ impl PageSession<'_> {
         }
         if let Some(Asked { number, name, node, frame }) = asked {
             // Much may have happened since the question.
-            let there = self.engine.doc(|d| d.is_connected(node)) && (!frame || self.frame(node).is_some());
-            let fills = granted && there && self.security.allows_fullscreen();
+            let fills = granted && self.is_there(node, frame) && self.security.allows_fullscreen();
             if fills {
                 {
                     let s = &mut self.view.borrow_mut().screen;
                     s.stack.retain(|f| f.node != node);
                     let below = s.top.len();
-                    s.stack.push(Filler { node, name, below });
+                    s.stack.push(Filler { node, frame, name, below });
                 }
                 self.relayer();
             }
-            if frame {
+            if frame.is_some() {
                 let answer = if fills { answer } else { FullscreenAnswer::Refused(number) };
                 self.order(node, Order::Command(Command::Fullscreen(answer)));
             }
-            if fills || !frame {
+            if fills || frame.is_none() {
                 self.tell_screen();
             }
         }
@@ -297,10 +327,11 @@ impl PageSession<'_> {
     }
 
     /// The document in a frame wants to fill the screen, or does not any more.
-    pub(super) fn frame_screen(&mut self, node: NodeId, ask: Option<FullscreenAsk>) {
+    pub(super) fn frame_screen(&mut self, node: NodeId, document: u64, ask: Option<FullscreenAsk>) {
         let Some(ask) = ask else {
-            self.view.borrow_mut().screen.asked.take_if(|a| a.frame && a.node == node);
-            if self.view.borrow().screen.stack.iter().any(|f| f.node == node) {
+            let of = Some(document);
+            self.view.borrow_mut().screen.asked.take_if(|a| a.frame == of && a.node == node);
+            if self.view.borrow().screen.stack.iter().any(|f| f.node == node && f.frame == of) {
                 self.take_off(|stack| stack.retain(|f| f.node != node), false);
             }
             return self.settle_screen();
@@ -313,13 +344,13 @@ impl PageSession<'_> {
             let no = FullscreenAnswer::Refused(ask.number);
             return self.order(node, Order::Command(Command::Fullscreen(no)));
         }
-        self.ask_screen(Asked { number: ask.number, name: ask.name, node, frame: true });
+        self.ask_screen(Asked { number: ask.number, name: ask.name.asker(), node, frame: Some(document) });
     }
 
     /// Another document in the frame than before fills the screen.
-    pub(super) fn frame_screen_name(&mut self, node: NodeId, name: String) {
+    pub(super) fn frame_screen_name(&mut self, node: NodeId, name: FullscreenName) {
         if let Some(f) = self.view.borrow_mut().screen.stack.iter_mut().find(|f| f.node == node) {
-            f.name = name;
+            f.name = name.asker();
         }
         self.settle_screen();
     }

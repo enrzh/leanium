@@ -490,6 +490,11 @@ impl App {
             (false, Full::Goes(_) | Full::There) => {
                 o.window.set_fullscreen(None);
                 o.full = Full::No;
+                if o.caret.take().is_some() {
+                    // The input method forgets what it was at. It is let in again
+                    // below.
+                    o.window.set_ime_allowed(false);
+                }
             }
             (false, Full::Was) => o.full = Full::No,
             _ => {}

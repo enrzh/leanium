@@ -8,8 +8,9 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lean_shell::session::FullscreenName;
 use lean_window::Chooser;
-use lean_window::input::{parse_key, Mods};
+use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options};
 
@@ -131,6 +132,11 @@ impl Bench {
     }
 }
 
+/// The page, and a frame of somebody else in it.
+fn names(name: Option<&FullscreenName>) -> String {
+    name.map(|n| n.frame.as_ref().map_or(n.page.clone(), |f| format!("{}+{f}", n.page))).unwrap_or_default()
+}
+
 /// Fills the screen at a click, and says how it is in its title.
 const PAGE: &str = "<div id=a style='height:300px;background:#0a0'>a</div><script>
     const keys = [];
@@ -152,7 +158,7 @@ fn the_name_is_shown_and_escape_leaves() {
     // Below the title of the tab, which changes.
     let before = t.pixels[600 * 40..600 * 74].to_vec();
     t.fill();
-    assert_eq!(t.b.fullscreen(), Some(origin.strip_prefix("http://").unwrap()));
+    assert_eq!(names(t.b.fullscreen()), origin.strip_prefix("http://").unwrap());
     t.run(50);
     assert!(t.pixels[600 * 40..600 * 74] != before[..], "the bar says so");
     assert_eq!(t.pixels[600 * 73 + 5] & 0xff_ffff, 0x202124, "nothing else of it can be seen");
@@ -210,7 +216,7 @@ fn it_takes_a_new_click_each_time() {
     t.is_out();
     t.eval("a.requestFullscreen().catch(() => refused++); 1");
     t.run(200);
-    assert_eq!((t.eval("document.fullscreenElement === null").as_str(), t.b.fullscreen()), ("true", None));
+    assert_eq!((t.eval("document.fullscreenElement === null").as_str(), names(t.b.fullscreen()).as_str()), ("true", ""));
 }
 
 #[test]
@@ -245,7 +251,9 @@ fn a_frame_and_its_page_share_a_click() {
     let here = t.b.url().to_owned();
     t.click_page();
     t.until("fullscreen", |b| b.fullscreen().is_some());
-    assert!(!here.contains(t.b.fullscreen().unwrap()), "the name is that of the frame");
+    let name = names(t.b.fullscreen());
+    let (page, frame) = name.split_once('+').unwrap();
+    assert!(here.contains(page) && !here.contains(frame), "{name}");
     t.run(300);
     assert_eq!((t.eval("heard.join()").as_str(), t.b.tab_count().0), ("in", 1));
     assert_eq!(t.eval("document.fullscreenElement.localName"), "iframe");
@@ -267,12 +275,12 @@ fn the_bar_names_who_is_on_top() {
     let mut t = Bench::at(&origin);
     t.click(300.0, HEIGHT + 300.0);
     t.until("the page", |b| b.title() == "body");
-    assert_eq!(t.b.fullscreen(), Some(&*host));
+    assert_eq!(names(t.b.fullscreen()), host);
     t.click_page();
     t.until("the frame", |b| b.title() == "iframe");
-    assert_ne!(t.b.fullscreen(), Some(&*host));
+    assert!(names(t.b.fullscreen()).starts_with(&format!("{host}+")));
     t.click_page();
-    t.until("the page again", |b| b.title() == "body" && b.fullscreen() == Some(&*host));
+    t.until("the page again", |b| b.title() == "body" && names(b.fullscreen()) == host);
 }
 
 /// Keys that repeat while they are held are no clicks, before Escape or after.
@@ -380,7 +388,7 @@ fn a_dialog_of_the_system_ends_it() {
     t.click_page();
     t.until("refused", |b| b.title() == "left");
     t.run(100);
-    assert_eq!((t.eval("refused").as_str(), t.b.fullscreen()), ("1", None));
+    assert_eq!((t.eval("refused").as_str(), names(t.b.fullscreen()).as_str()), ("1", ""));
 
     // The click was for the dialog, so it does not count when that is closed.
     let mut t = Bench::with(Options { chooser: Some(chooser), ..Options::default() });
@@ -389,7 +397,7 @@ fn a_dialog_of_the_system_ends_it() {
     t.eval("onmousedown = null; onclick = (e) => { if (e.target === u) return; u.click(); setTimeout(() => a.requestFullscreen().catch(() => refused++), 800) }; 1");
     t.click_page();
     t.run(1300);
-    assert_eq!((t.eval("refused").as_str(), t.b.fullscreen()), ("1", None));
+    assert_eq!((t.eval("refused").as_str(), names(t.b.fullscreen()).as_str()), ("1", ""));
 }
 
 #[test]
@@ -404,14 +412,14 @@ fn only_the_page_in_front_of_the_user() {
     assert_eq!(t.b.fullscreen(), None);
     t.b.select_tab(0, Instant::now());
     t.run(300);
-    assert_eq!((t.eval("document.fullscreenElement === null").as_str(), t.b.fullscreen()), ("true", None));
+    assert_eq!((t.eval("document.fullscreenElement === null").as_str(), names(t.b.fullscreen()).as_str()), ("true", ""));
     let mut t = Bench::at(&origin);
     t.eval("onmousedown = () => setTimeout(() => a.requestFullscreen().catch(() => refused++), 300); 1");
     t.click_page();
     t.b.set_in_front(false);
     t.b.set_in_front(true);
     t.run(500);
-    assert_eq!((t.eval("refused").as_str(), t.b.fullscreen()), ("1", None));
+    assert_eq!((t.eval("refused").as_str(), names(t.b.fullscreen()).as_str()), ("1", ""));
     // The window is behind others, or the user types an address.
     for typed in [false, true] {
         let mut t = Bench::at(&origin);
@@ -419,6 +427,106 @@ fn only_the_page_in_front_of_the_user() {
         t.click_page();
         if typed { t.key("Primary+l") } else { t.b.set_in_front(false) }
         t.run(500);
-        assert_eq!((t.eval("refused").as_str(), t.b.fullscreen()), ("1", None), "{typed}");
+        assert_eq!((t.eval("refused").as_str(), names(t.b.fullscreen()).as_str()), ("1", ""), "{typed}");
+    }
+}
+
+/// The page puts its own text in the place of the frame that fills the screen.
+#[test]
+fn an_emptied_frame_is_over() {
+    let inner = "<body id=b style='height:100vh'><script>onmousedown = () => b.requestFullscreen()</script>";
+    let outer = "<iframe id=f src=OTHER/in allow=fullscreen style='width:600px;height:200px;display:block'></iframe><script>onload = () => document.title = 'ready'</script>";
+    for how in ["f.src = 'about:blank'", "f.removeAttribute('src')"] {
+        let origin = serve(vec![("/", outer.into()), ("/in", inner.into())]);
+        let here = origin.strip_prefix("http://").unwrap().to_owned();
+        let mut t = Bench::at(&origin);
+        t.click_page();
+        t.until("fullscreen", |b| b.fullscreen().is_some());
+        let name = names(t.b.fullscreen());
+        assert!(name.starts_with(&format!("{here}+")), "{name}");
+        t.eval(&format!("{how}; 1"));
+        t.run(300);
+        t.eval("try { f.contentDocument.body.innerHTML = '<div style=\"height:100vh;background:#f00\">password?</div>' } catch {} 1");
+        t.run(500);
+        assert_eq!(t.b.fullscreen(), None, "{how}: the bar names {name}");
+    }
+}
+
+/// The page covers the frame, which nobody can keep it from.
+#[test]
+fn the_page_is_named_even_if_a_frame_asks() {
+    let inner = "<body id=b style='height:100vh'><script>onmousedown = () => b.requestFullscreen()</script>";
+    let outer = "<iframe id=f src=OTHER/in allow=fullscreen style='width:600px;height:200px;display:block'></iframe><div id=c popover=manual style='position:fixed;inset:0;width:100vw;height:100vh;background:#f00'>password?</div><script>onload = () => document.title = 'ready'</script>";
+    let origin = serve(vec![("/", outer.into()), ("/in", inner.into())]);
+    let here = origin.strip_prefix("http://").unwrap().to_owned();
+    let mut t = Bench::at(&origin);
+    t.click_page();
+    t.until("fullscreen", |b| b.fullscreen().is_some());
+    t.run(200);
+    t.eval("c.showPopover(); 1");
+    t.run(500);
+    let seen = t.pixels[600 * 300 + 300] & 0xff_ffff;
+    assert_eq!(seen, 0xff0000);
+    assert!(names(t.b.fullscreen()).starts_with(&format!("{here}+")));
+}
+
+/// The composing of text is a click only while text is put in.
+#[test]
+fn the_end_of_a_composition_is_no_click() {
+    let field = "document.body.insertAdjacentHTML('beforeend', '<input id=i style=position:absolute;top:0;left:0;width:600px;height:200px>'); onmousedown = null; 1";
+    let ask = "for (const n of ['input', 'compositionend']) i.addEventListener(n, () => a.requestFullscreen().catch(() => refused++)); 1";
+    let ready = || {
+        let mut t = Bench::at(&page());
+        t.eval(field);
+        t.click_page();
+        t.run(100);
+        // The click is used up.
+        t.eval("a.requestFullscreen().then(() => document.exitFullscreen()); 1");
+        t.run(300);
+        assert_eq!(t.b.fullscreen(), None);
+        t
+    };
+    let full = |t: &mut Bench| {
+        t.eval(ask);
+        t.b.compose("n", None, Instant::now());
+        t.until("fullscreen", |b| b.fullscreen().is_some());
+    };
+    // Escape that the input method leaves to us, and what it says later.
+    let mut t = ready();
+    full(&mut t);
+    t.key("Escape");
+    assert_eq!(t.b.fullscreen(), None);
+    t.b.compose("", None, Instant::now());
+    t.run(200);
+    assert_eq!(t.b.fullscreen(), None);
+    // One that it keeps: all that comes is an empty text, and the key going up.
+    let mut t = ready();
+    full(&mut t);
+    t.b.compose("", None, Instant::now());
+    t.run(100);
+    t.b.key_up(&Key::Escape, Mods::default());
+    assert_eq!(t.b.fullscreen(), None);
+    t.run(200);
+    assert_eq!(t.eval("i.value"), "");
+    assert_eq!(t.b.fullscreen(), None);
+    // The end alone, empty or with the text that was there.
+    for end in ["", "n"] {
+        let mut t = ready();
+        t.b.compose("n", None, Instant::now());
+        t.run(100);
+        t.eval("a.requestFullscreen().then(() => document.exitFullscreen()); 1");
+        t.run(300);
+        assert_eq!(t.b.fullscreen(), None);
+        t.eval(ask);
+        t.b.compose("", None, Instant::now());
+        if !end.is_empty() {
+            t.b.composed(end, Instant::now());
+        }
+        t.run(300);
+        assert_eq!(t.b.fullscreen(), None, "{end:?}");
+        assert_ne!(t.eval("refused"), "0");
+        // New text counts.
+        t.b.composed("o", Instant::now());
+        t.until("fullscreen", |b| b.fullscreen().is_some());
     }
 }

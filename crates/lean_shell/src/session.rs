@@ -68,7 +68,7 @@ pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
-pub use screen::{FullscreenAnswer, FullscreenAsk};
+pub use screen::{FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
@@ -177,7 +177,7 @@ impl Command {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
-            Command::Compose { .. } => true,
+            Command::Compose { acts, .. } => *acts,
             _ => false,
         }
     }
@@ -288,6 +288,9 @@ pub enum Command {
         caret: Option<usize>,
         /// That was all.
         done: bool,
+        /// The user has just put in text, as with a key: it is not the end of a
+        /// composition, or its text once more.
+        acts: bool,
     },
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
@@ -378,7 +381,7 @@ pub enum Update {
     Fullscreen(Option<FullscreenAsk>),
     /// Another document of the page than before fills the screen, after the one
     /// on top of it has left: the name to show.
-    FullscreenName(String),
+    FullscreenName(FullscreenName),
     /// The clipboard gets this text.
     Clipboard(String),
     /// The page did nothing with a key, so the browser may scroll.
@@ -2007,8 +2010,8 @@ impl<'a> PageSession<'a> {
             Command::Key { key, mods, down, paste } => {
                 self.key(key, mods, down, paste);
             }
-            Command::Compose { text, caret, done } => {
-                self.compose(text, caret, done);
+            Command::Compose { text, caret, done, acts } => {
+                self.compose(text, caret, done, acts);
             }
             Command::Choose(option) => self.choose(option),
             Command::Files { ask, paths } => self.take_files(ask, paths),

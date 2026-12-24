@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{Client, ClientConfig};
 use lean_shell::session::{
-    Arrived, Cancel, Command, FullscreenAnswer, FullscreenAsk, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update,
+    Arrived, Cancel, Command, FullscreenAnswer, FullscreenAsk, FullscreenName, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update,
 };
 use lean_shell::Viewport;
 
@@ -178,8 +178,13 @@ impl Page<'_> {
     fn grant(&mut self) -> String {
         let ask = self.ask();
         self.answer(FullscreenAnswer::Granted(ask.number));
-        ask.name
+        said(&ask.name)
     }
+}
+
+/// The page, and a frame of somebody else in it.
+fn said(name: &FullscreenName) -> String {
+    name.frame.as_ref().map_or(name.page.clone(), |f| format!("{}+{f}", name.page))
 }
 
 const NOW: &str = "(document.fullscreenElement?.id ?? '-') + ' ' + [...document.querySelectorAll(':fullscreen')].map(e => e.id).join()";
@@ -207,7 +212,7 @@ fn nothing_happens_until_the_browser_agrees() {
         p.eval("log.length = 0");
         p.click(10.0, 10.0);
         let ask = p.ask();
-        assert_eq!(ask.name, "a.test");
+        assert_eq!(said(&ask.name), "a.test");
         assert_eq!(p.eval(NOW), "- ");
         // An answer to somebody else.
         p.answer(FullscreenAnswer::Granted(ask.number + 1000));
@@ -359,8 +364,8 @@ fn which_frames_may() {
     let cases: Vec<(String, &'static str, &'static str, Option<&str>)> = vec![
         (a.into(), "", "", Some("a.test")),
         (b.into(), "", "", None),
-        (format!("{b} allow=fullscreen"), "", "", Some("b.test")),
-        (format!("{b} allowfullscreen"), "", "", Some("b.test")),
+        (format!("{b} allow=fullscreen"), "", "", Some("a.test+b.test")),
+        (format!("{b} allowfullscreen"), "", "", Some("a.test+b.test")),
         (format!("{b} allow=\"fullscreen http://a.test\""), "", "", None),
         // Said, so it holds for the same origin too.
         (format!("{a} allow=\"fullscreen 'none'\""), "", "", None),
@@ -409,7 +414,7 @@ fn a_frame_and_the_page_around_it() {
         let fill = |p: &mut Page| {
             p.eval("heard.length = 0");
             p.click(300.0, 200.0);
-            assert_eq!(p.grant(), "b.test");
+            assert_eq!(p.grant(), "a.test+b.test");
             p.until("heard.join()", "fills,yes");
             p.eval("heard.length = 0");
         };
@@ -452,7 +457,7 @@ fn a_frame_in_a_page_without_script() {
     visit(&client, |p| {
         p.linger();
         p.click(150.0, 75.0);
-        assert_eq!(p.grant(), "b.test");
+        assert_eq!(p.grant(), "a.test+b.test");
         let sized = |p: &mut Page, want: &str| {
             let end = Instant::now() + Duration::from_secs(10);
             while !p.updates.iter().any(|u| matches!(u, Update::Console(t) if t.contains(want))) {
@@ -472,7 +477,7 @@ fn a_frame_in_a_page_without_script() {
 fn the_name_goes_with_the_document() {
     visit(&with_frame("src=http://b.test/in allow=fullscreen", "", ""), |p| {
         let names = |p: &mut Page| -> Vec<String> {
-            p.updates.extract_if(.., |u| matches!(u, Update::FullscreenName(_))).map(|u| match u { Update::FullscreenName(n) => n, _ => unreachable!() }).collect()
+            p.updates.extract_if(.., |u| matches!(u, Update::FullscreenName(_))).map(|u| match u { Update::FullscreenName(n) => said(&n), _ => unreachable!() }).collect()
         };
         p.until("heard.join()", "may");
         // The page itself, with the frame in it.
@@ -481,7 +486,7 @@ fn the_name_goes_with_the_document() {
         p.settle();
         assert_eq!(p.grant(), "a.test");
         p.click(300.0, 200.0);
-        assert_eq!(p.grant(), "b.test");
+        assert_eq!(p.grant(), "a.test+b.test");
         p.until("heard.join()", "fills,yes");
         assert!(names(p).is_empty(), "it is that of the question");
         // The frame leaves.
@@ -580,4 +585,42 @@ fn a_page_with_many_elements() {
         assert_eq!(p.eval("document.fullscreenElement.id"), "a");
         assert!(with < without * 2 + Duration::from_millis(500), "{with:?} and {without:?}");
     });
+}
+
+/// The page empties the frame that fills the screen, and could write its own
+/// text there.
+#[test]
+fn an_emptied_frame_is_over() {
+    let deep = "<iframe id=g allow='fullscreen *' src=http://c.test/in style='width:600px;height:400px;display:block'></iframe><script>onmessage = () => g.removeAttribute('src')</script>";
+    let client = |src: &str| {
+        let (inner, frame) = (INNER.to_owned(), format!("{HEAR}<iframe id=f src={src} allow=fullscreen style='width:600px;height:400px;display:block'></iframe>"));
+        serve(vec![("a.test/", "", frame), ("a.test/in", "", inner.clone()), ("b.test/in", "", inner.clone()), ("c.test/in", "", inner), ("b.test/mid", "", deep.into()), ("b.test/plain", "", "x".into())])
+    };
+    for (src, name) in [("http://b.test/in", "a.test+b.test"), ("http://a.test/in", "a.test"), ("http://b.test/mid", "a.test+c.test")] {
+        let ways = ["f.src = 'about:blank'", "f.removeAttribute('src')", "f.srcdoc = '<p>x'", "f.src = 'http://b.test/plain'", "f.remove()", "f.src = 'about:blank'; f.src = 'http://b.test/plain'", "f.contentWindow.postMessage(1, '*')"];
+        for how in ways.into_iter().take(if src.ends_with("mid") { 7 } else { 6 }) {
+            visit(&client(src), |p| {
+                p.until("heard.join()", "may");
+                p.click(300.0, 200.0);
+                assert_eq!(p.grant(), name);
+                p.until("heard.join()", "may,fills,yes");
+                p.eval(how);
+                p.linger();
+                assert_eq!(p.asks(), [None], "{src} {how}");
+                assert_eq!(p.eval("document.fullscreenElement === null && !document.querySelector(':fullscreen')"), "true", "{src} {how}");
+            });
+            // The same before the browser has answered.
+            visit(&client(src), |p| {
+                p.until("heard.join()", "may");
+                p.click(300.0, 200.0);
+                let ask = p.ask();
+                p.eval(how);
+                p.linger();
+                p.answer(FullscreenAnswer::Granted(ask.number));
+                p.linger();
+                assert_eq!(p.asks().last(), Some(&None), "{src} {how}");
+                assert_eq!(p.eval("document.fullscreenElement === null"), "true", "{src} {how}");
+            });
+        }
+    }
 }

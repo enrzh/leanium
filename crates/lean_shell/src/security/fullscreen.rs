@@ -8,6 +8,11 @@
 //!   Each document answers for the one below it, so all of a chain have to
 //!   agree.
 //!
+//! WPT's `document-fullscreen-enabled-setting-allowfullscreen-timing.sub.html`
+//! wants a frame of the same origin without either to be refused. That is not
+//! what the standard says, whose default is `self`, nor what WPT's own
+//! `document-fullscreen-enabled.html` wants.
+//!
 //! Origins are the real ones, after sandboxes: an opaque one is the same as no
 //! other, and only `*` lets it in. What cannot be understood lets nobody in.
 
