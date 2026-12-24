@@ -217,7 +217,7 @@ impl<'a> Matcher<'a> {
     pub fn find(&mut self, id: NodeId) -> Found {
         let doc = self.tree.doc;
         self.ranks.iter_mut().for_each(Vec::clear);
-        self.attrs = 0;
+        self.attrs = crate::rules::state_bits(self.tree.states_of(id));
         // Cells also have what the table says.
         let mut others = matches!(doc.tag(id), Some(atoms::TD | atoms::TH));
         for a in doc.attrs(id) {

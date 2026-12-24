@@ -256,7 +256,8 @@ impl View {
             r = layout.transformed(outer, r, &mut self.index.borrow_mut());
         }
         if !spot.fixed {
-            (r.x, r.y) = (r.x - self.scroll.0, r.y - self.scroll.1);
+            let (dx, dy) = self.stuck(node);
+            (r.x, r.y) = (r.x + dx - self.scroll.0, r.y + dy - self.scroll.1);
         }
         r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
     }

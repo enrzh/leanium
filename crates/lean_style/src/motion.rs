@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
+use crate::calc::Kind;
 use crate::easing::Easing;
-use crate::parse::{err, finite, ident, number, Cx, Res};
+use crate::parse::{calculated, err, finite, ident, number, Cx, Res};
 use crate::properties::{PropertyId, Value};
 use crate::shorthands::{Flow, Property};
 use crate::values::*;
@@ -106,105 +107,27 @@ fn list<T>(input: &mut Parser, one: impl FnMut(&mut Parser) -> Res<T>) -> Res<Li
     }
 }
 
-/// A number in some unit, also as a calculation. The flag is whether it has
-/// the unit; a plain number has not.
-fn quantity(
-    input: &mut Parser,
-    unit: &dyn Fn(f32, &str) -> Option<f64>,
-    depth: usize,
-) -> Res<(f64, bool)> {
-    match input.next()?.clone() {
-        Token::Number { value, .. } => Ok((f64::from(value), false)),
-        Token::Dimension {
-            value, unit: name, ..
-        } => match unit(value, &name) {
-            Some(v) => Ok((v, true)),
-            None => err(),
-        },
-        Token::Ident(name) if depth > 0 => match () {
-            _ if name.eq_ignore_ascii_case("infinity") => Ok((f64::INFINITY, false)),
-            _ if name.eq_ignore_ascii_case("-infinity") => Ok((f64::NEG_INFINITY, false)),
-            _ if name.eq_ignore_ascii_case("nan") => Ok((f64::NAN, false)),
-            _ if name.eq_ignore_ascii_case("pi") => Ok((std::f64::consts::PI, false)),
-            _ => err(),
-        },
-        Token::Function(name) if depth < 32 => {
-            let is = |s: &str| name.eq_ignore_ascii_case(s);
-            if is("calc") || is("-webkit-calc") {
-                return input.parse_nested_block(|i| sum(i, unit, depth + 1));
-            }
-            if !(is("min") || is("max") || is("clamp")) {
-                return err();
-            }
-            let v = input
-                .parse_nested_block(|i| i.parse_comma_separated(|i| sum(i, unit, depth + 1)))?;
-            if v.iter().any(|x| x.1 != v[0].1) {
-                return err();
-            }
-            let all = v.iter().map(|x| x.0);
-            let out = match () {
-                _ if is("min") => all.fold(f64::INFINITY, f64::min),
-                _ if is("max") => all.fold(f64::NEG_INFINITY, f64::max),
-                _ if v.len() == 3 => v[1].0.min(v[2].0).max(v[0].0),
-                _ => return err(),
-            };
-            Ok((out, v[0].1))
-        }
-        Token::ParenthesisBlock if depth > 0 && depth < 32 => {
-            input.parse_nested_block(|i| sum(i, unit, depth + 1))
-        }
-        _ => err(),
-    }
-}
-
-fn sum(
-    input: &mut Parser,
-    unit: &dyn Fn(f32, &str) -> Option<f64>,
-    depth: usize,
-) -> Res<(f64, bool)> {
-    let op = |i: &mut Parser, a: char, b: char| {
-        i.try_parse(|i| match i.next() {
-            Ok(Token::Delim(c)) if *c == a || *c == b => Ok(*c),
-            _ => Err(()),
-        })
-        .ok()
-    };
-    let product = |i: &mut Parser| -> Res<(f64, bool)> {
-        let mut acc = quantity(i, unit, depth)?;
-        while let Some(c) = op(i, '*', '/') {
-            let v = quantity(i, unit, depth)?;
-            acc = match (acc, v, c) {
-                ((a, x), (b, y), '*') if !(x && y) => (a * b, x || y),
-                ((a, x), (b, false), '/') => (a / b, x),
-                _ => return err(),
-            };
-        }
-        Ok(acc)
-    };
-    let mut acc = product(input)?;
-    while let Some(c) = op(input, '+', '-') {
-        let v = product(input)?;
-        if v.1 != acc.1 {
-            return err();
-        }
-        acc.0 += if c == '+' { v.0 } else { -v.0 };
-    }
-    Ok(acc)
-}
-
 /// A `<time>`, in ms.
 pub(crate) fn time(input: &mut Parser) -> Res<Time> {
-    let unit = |v: f32, name: &str| match () {
-        _ if name.eq_ignore_ascii_case("s") => Some(f64::from(v) * 1000.0),
-        _ if name.eq_ignore_ascii_case("ms") => Some(f64::from(v)),
-        _ => None,
+    let seconds = match input.next()?.clone() {
+        Token::Dimension { value, unit, .. } => match () {
+            _ if unit.eq_ignore_ascii_case("s") => f64::from(value),
+            _ if unit.eq_ignore_ascii_case("ms") => f64::from(value) / 1000.0,
+            _ => return err(),
+        },
+        Token::Function(name) => {
+            // Lengths can only be inside of `sign()` and the like.
+            let (env, style) = Default::default();
+            calculated(&name, Kind::TIME, input, &Cx::probe(&env, &style))?
+        }
+        _ => return err(),
     };
-    match quantity(input, &unit, 0)? {
-        (v, true) if v.is_nan() => Ok(Time(0.0)),
-        // Without the noise of numbers with less precision.
-        (v, true) => Ok(Time(((v * 1e4).round() / 1e4).clamp(-MAX_TIME, MAX_TIME))),
-        _ => err(),
+    if seconds.is_nan() {
+        return Ok(Time(0.0));
     }
+    // Without the noise of numbers with less precision.
+    let ms = (seconds * 1e7).round() / 1e4;
+    Ok(Time(ms.clamp(-MAX_TIME, MAX_TIME)))
 }
 
 fn duration(input: &mut Parser) -> Res<Time> {

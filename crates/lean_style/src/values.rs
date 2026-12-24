@@ -6,6 +6,8 @@ use std::mem::{discriminant, size_of};
 use std::ops::Deref;
 use std::rc::Rc;
 
+use crate::calc::{self, Func};
+
 /// What a style field needs so that equal groups can be shared: a hash that
 /// agrees with `==`, and the heap bytes it holds.
 ///
@@ -559,6 +561,94 @@ pub enum CalcNode {
     /// `fit-content()` or `stretch()` around the only term of a [`Size`]; see
     /// [`Size::within`].
     Within(Within, LengthPercentage),
+    /// Any other function or product of things with percentages.
+    Math(Box<MathNode>),
+}
+
+/// A calculation that is not a sum of parts of the basis; see
+/// [`CalcNode::Math`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MathNode(Math);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Math {
+    Times(CalcNode, CalcNode),
+    Over(CalcNode, CalcNode),
+    Function(Func, Vec<CalcNode>),
+}
+
+impl CalcNode {
+    /// Makes all percentages this many times as large.
+    pub(crate) fn widen(&mut self, by: f32) {
+        match self {
+            CalcNode::Linear { percent, .. } => *percent *= by,
+            CalcNode::Sum(all) | CalcNode::Min(all) | CalcNode::Max(all) => {
+                all.iter_mut().for_each(|n| n.widen(by))
+            }
+            CalcNode::Scale(_, n) => n.widen(by),
+            CalcNode::Within(_, LengthPercentage::Percent(p)) => *p *= by,
+            CalcNode::Within(_, LengthPercentage::Calc(n)) => Rc::make_mut(n).widen(by),
+            CalcNode::Within(..) => {}
+            CalcNode::Math(m) => m.parts_mut().into_iter().for_each(|n| n.widen(by)),
+        }
+    }
+}
+
+impl MathNode {
+    pub(crate) fn times(a: CalcNode, b: CalcNode) -> CalcNode {
+        CalcNode::Math(Box::new(MathNode(Math::Times(a, b))))
+    }
+
+    pub(crate) fn over(a: CalcNode, b: CalcNode) -> CalcNode {
+        CalcNode::Math(Box::new(MathNode(Math::Over(a, b))))
+    }
+
+    pub(crate) fn function(f: Func, args: Vec<CalcNode>) -> CalcNode {
+        CalcNode::Math(Box::new(MathNode(Math::Function(f, args))))
+    }
+
+    fn of(&self, basis: f64) -> f64 {
+        match &self.0 {
+            Math::Times(a, b) => a.of(basis) * b.of(basis),
+            Math::Over(a, b) => a.of(basis) / b.of(basis),
+            Math::Function(f, args) => {
+                let v: Vec<f64> = args.iter().map(|a| a.of(basis)).collect();
+                calc::apply(*f, &v)
+            }
+        }
+    }
+
+    /// Whether the text is that of a function.
+    pub(crate) fn is_function(&self) -> bool {
+        matches!(self.0, Math::Function(..))
+    }
+
+    /// The parts, for walking through all of it.
+    pub(crate) fn parts(&self) -> Vec<&CalcNode> {
+        match &self.0 {
+            Math::Times(a, b) | Math::Over(a, b) => vec![a, b],
+            Math::Function(_, args) => args.iter().collect(),
+        }
+    }
+
+    fn parts_mut(&mut self) -> Vec<&mut CalcNode> {
+        match &mut self.0 {
+            Math::Times(a, b) | Math::Over(a, b) => vec![a, b],
+            Math::Function(_, args) => args.iter_mut().collect(),
+        }
+    }
+
+    /// The text, with that of the parts.
+    pub(crate) fn text(&self, part: &dyn Fn(&CalcNode) -> String) -> String {
+        match &self.0 {
+            Math::Times(a, b) => format!("({}) * ({})", part(a), part(b)),
+            Math::Over(a, b) => format!("({}) / ({})", part(a), part(b)),
+            Math::Function(f, args) => {
+                let args: Vec<String> = args.iter().map(part).collect();
+                calc::function_text(*f, &args.join(", "))
+            }
+        }
+    }
 }
 
 /// The functions among sizes. Both take the room there is supposed to be.
@@ -586,6 +676,36 @@ impl CalcNode {
                 .map(|n| n.resolve(basis))
                 .fold(f32::NEG_INFINITY, f32::max),
             CalcNode::Within(_, l) => l.resolve(basis),
+            CalcNode::Math(m) => calc::settle(m.of(basis.into())),
+        }
+    }
+
+    /// The same without limits, for the inside of functions.
+    pub(crate) fn of(&self, basis: f64) -> f64 {
+        match self {
+            CalcNode::Linear { px, percent } => f64::from(*px) + f64::from(*percent) * basis,
+            CalcNode::Sum(v) => v.iter().map(|n| n.of(basis)).sum(),
+            CalcNode::Scale(f, n) => f64::from(*f) * n.of(basis),
+            CalcNode::Math(m) => m.of(basis),
+            CalcNode::Min(v) | CalcNode::Max(v) => {
+                let v: Vec<f64> = v.iter().map(|n| n.of(basis)).collect();
+                let min = matches!(self, CalcNode::Min(_));
+                calc::apply(if min { Func::Min } else { Func::Max }, &v)
+            }
+            CalcNode::Within(..) => self.resolve(basis as f32).into(),
+        }
+    }
+
+    /// Whether there are percentages only, and no lengths.
+    pub(crate) fn is_relative(&self) -> bool {
+        match self {
+            CalcNode::Linear { px, .. } => *px == 0.0,
+            CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+                v.iter().all(CalcNode::is_relative)
+            }
+            CalcNode::Scale(_, n) => n.is_relative(),
+            CalcNode::Math(m) => m.parts().into_iter().all(CalcNode::is_relative),
+            CalcNode::Within(..) => false,
         }
     }
 }
@@ -677,6 +797,20 @@ impl Align {
             a => a,
         };
         (a, safe)
+    }
+
+    /// The value as scripts see it when it is computed: `flex-start` and
+    /// `flex-end` are old names of `flow-start` and `flow-end`.
+    pub fn computed(self) -> Align {
+        match self {
+            Align::FlexStart => Align::FlowStart,
+            Align::FlexEnd => Align::FlowEnd,
+            Align::SafeFlexStart => Align::SafeFlowStart,
+            Align::SafeFlexEnd => Align::SafeFlowEnd,
+            Align::UnsafeFlexStart => Align::UnsafeFlowStart,
+            Align::UnsafeFlexEnd => Align::UnsafeFlowEnd,
+            a => a,
+        }
     }
 
     /// Whether `unsafe` is in front: it is aligned as asked for, even if parts

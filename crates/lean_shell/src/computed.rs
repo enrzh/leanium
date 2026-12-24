@@ -5,9 +5,19 @@
 
 use lean_paint::Affine;
 use lean_style::{
-    BackgroundImage, Color, ComputedStyle, Display, LengthOrAuto, LengthPercentage, LineHeight,
-    Rgba, Size, TransformOp, ZIndex,
+    ComputedStyle, Display, LengthOrAuto, LengthPercentage, LineHeight, Position, TransformOp,
 };
+
+/// What layout has made of an element, as far as it is known.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Used {
+    /// The size of the border box.
+    pub size: Option<(f32, f32)>,
+    /// Top, right, bottom and left.
+    pub padding: Option<[f32; 4]>,
+    /// The size of what margins and insets in percent refer to.
+    pub around: Option<(f32, f32)>,
+}
 
 fn px(v: f32) -> String {
     // At most a few decimals, as browsers print.
@@ -20,53 +30,54 @@ fn number(v: f32) -> String {
     v.to_string()
 }
 
-fn rgba(c: Rgba) -> String {
-    if c.a == 255 {
-        format!("rgb({}, {}, {})", c.r, c.g, c.b)
-    } else {
-        let alpha = (f64::from(c.a) / 255.0 * 1000.0).round() / 1000.0;
-        format!("rgba({}, {}, {}, {alpha})", c.r, c.g, c.b)
-    }
-}
-
-fn length(l: &LengthPercentage) -> Option<String> {
-    match l {
-        LengthPercentage::Px(v) => Some(px(*v)),
-        LengthPercentage::Percent(f) => Some(format!("{}%", number(f * 100.0))),
-        LengthPercentage::Calc(_) => None,
-    }
-}
-
-fn length_or_auto(l: &LengthOrAuto) -> Option<String> {
-    match l {
-        LengthOrAuto::Auto => Some("auto".into()),
-        LengthOrAuto::Length(l) => length(l),
-    }
-}
-
-fn size(s: &Size) -> Option<String> {
-    Some(match s {
-        Size::Auto => "auto".into(),
-        Size::None => "none".into(),
-        Size::Length(l) => return length(l),
-        Size::MinContent => "min-content".into(),
-        Size::MaxContent => "max-content".into(),
-        Size::FitContent => "fit-content".into(),
-        Size::Stretch => "stretch".into(),
-    })
-}
-
-/// Up to four sides, shortened as in `margin: 1px 2px`.
-fn sides(values: [Option<String>; 4]) -> Option<String> {
-    let [t, r, b, l] = values;
-    let (t, r, b, l) = (t?, r?, b?, l?);
-    Some(if t == r && t == b && t == l {
+/// Four sides, shortened as in `margin: 1px 2px`.
+fn sides([t, r, b, l]: [String; 4]) -> String {
+    if t == r && t == b && t == l {
         t
     } else if t == b && r == l {
         format!("{t} {r}")
+    } else if r == l {
+        format!("{t} {r} {b}")
     } else {
         format!("{t} {r} {b} {l}")
-    })
+    }
+}
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+/// The side in the name of a property such as `margin-left`.
+fn side_of(property: &str, of: &str) -> Option<usize> {
+    let side = property.strip_prefix(of)?;
+    SIDES.iter().position(|s| *s == side)
+}
+
+fn is_relative(l: &LengthPercentage) -> bool {
+    !matches!(l, LengthPercentage::Px(_))
+}
+
+fn paddings(s: &ComputedStyle) -> [&LengthPercentage; 4] {
+    let l = &s.layout;
+    [&l.padding_top, &l.padding_right, &l.padding_bottom, &l.padding_left]
+}
+
+fn margins(s: &ComputedStyle) -> [&LengthOrAuto; 4] {
+    let l = &s.layout;
+    [&l.margin_top, &l.margin_right, &l.margin_bottom, &l.margin_left]
+}
+
+fn insets(s: &ComputedStyle) -> [&LengthOrAuto; 4] {
+    let l = &s.layout;
+    [&l.top, &l.right, &l.bottom, &l.left]
+}
+
+/// Whether the inset of a side is a part of something with a known size. The
+/// height around a box that is not taken out of the flow may depend on it.
+fn has_basis(s: &ComputedStyle, side: usize) -> bool {
+    match s.layout.position {
+        Position::Absolute | Position::Fixed => true,
+        Position::Relative | Position::Sticky => side % 2 == 1,
+        _ => false,
+    }
 }
 
 /// Whether a property has the sizes of the tracks as its value if the element
@@ -79,181 +90,77 @@ pub(crate) fn tracks(property: &str) -> Option<bool> {
     }
 }
 
-/// Whether the value of a property depends on the size of the box.
+/// Whether the value of a property depends on the layout.
 pub(crate) fn is_sized(s: &ComputedStyle, property: &str) -> bool {
-    let relative = |l: &LengthPercentage| !matches!(l, LengthPercentage::Px(_));
+    let depends = |l: &LengthOrAuto| matches!(l, LengthOrAuto::Length(l) if is_relative(l));
     match property {
         "width" | "height" => true,
         "transform" => {
             let mut ops = s.rare.transform.iter();
-            ops.any(|o| matches!(o, TransformOp::Translate(x, y) if relative(x) || relative(y)))
+            ops.any(|o| matches!(o, TransformOp::Translate(x, y) if is_relative(x) || is_relative(y)))
         }
-        _ => false,
+        "padding" => paddings(s).into_iter().any(is_relative),
+        "margin" => margins(s).into_iter().any(depends),
+        _ => {
+            side_of(property, "padding-").is_some_and(|i| is_relative(paddings(s)[i]))
+                || side_of(property, "margin-").is_some_and(|i| depends(margins(s)[i]))
+                || side_of(property, "").is_some_and(|i| has_basis(s, i) && depends(insets(s)[i]))
+        }
     }
 }
 
-/// The value of `property`. `border_box` is the element's size, if layout is
-/// known; it turns `width: auto` into px. `moves` is whether animations and
-/// transitions take place: scripts wait for the end of those that do.
-pub(crate) fn computed_value(
-    s: &ComputedStyle,
-    property: &str,
-    border_box: Option<(f32, f32)>,
-    moves: bool,
-) -> Option<String> {
+/// The value of `property`: what layout has made of it where scripts want to
+/// have that, and otherwise what `lean_style` says. `moves` is whether
+/// animations and transitions take place: scripts wait for the end of those
+/// that do.
+pub(crate) fn computed_value(s: &ComputedStyle, property: &str, used: Used, moves: bool) -> Option<String> {
     if property.starts_with("--") {
         return s.custom_property(property).map(|v| v.trim().to_owned());
     }
-    let (t, l, v, r) = (&*s.text, &*s.layout, &*s.visual, &*s.rare);
-    let color = |c: Color| rgba(c.resolve(t.color));
-    let used_size = |axis: usize| {
-        let (w, h) = border_box?;
-        if matches!(
-            l.display,
-            Display::Inline | Display::None | Display::Contents
-        ) {
-            return None;
+    used_value(s, property, used, moves).or_else(|| lean_style::property_value(s, property))
+}
+
+fn used_value(s: &ComputedStyle, property: &str, used: Used, moves: bool) -> Option<String> {
+    let (l, v, r) = (&*s.layout, &*s.visual, &*s.rare);
+    // Those of a text have no sizes of their own.
+    let is_box = !matches!(l.display, Display::Inline | Display::None | Display::Contents);
+    let used_size = |across: bool| {
+        let (w, h) = used.size.filter(|_| is_box)?;
+        let outer = if across { w } else { h };
+        if l.box_sizing.as_str() == "border-box" {
+            return Some(px(outer));
         }
-        let edge = |p: &LengthPercentage| {
-            if let LengthPercentage::Px(v) = p {
-                *v
-            } else {
-                0.0
-            }
+        let own = |i: usize| used.padding.map_or_else(|| paddings(s)[i].resolve(0.0), |p| p[i]);
+        let edges = match across {
+            true => own(1) + own(3) + v.border_left_width + v.border_right_width,
+            false => own(0) + own(2) + v.border_top_width + v.border_bottom_width,
         };
-        let outer = if axis == 0 { w } else { h };
-        let inset = if l.box_sizing.as_str() == "border-box" {
-            0.0
-        } else if axis == 0 {
-            edge(&l.padding_left)
-                + edge(&l.padding_right)
-                + v.border_left_width
-                + v.border_right_width
-        } else {
-            edge(&l.padding_top)
-                + edge(&l.padding_bottom)
-                + v.border_top_width
-                + v.border_bottom_width
-        };
-        Some(px((outer - inset).max(0.0)))
+        Some(px((outer - edges).max(0.0)))
     };
+    let padding = |i: usize| match paddings(s)[i] {
+        LengthPercentage::Px(v) => Some(px(*v)),
+        _ => used.padding.map(|p| px(p[i])),
+    };
+    // Vertical margins refer to the width as well.
+    let resolved = |l: &LengthOrAuto, basis: fn((f32, f32)) -> f32| match l {
+        LengthOrAuto::Auto => Some("auto".into()),
+        LengthOrAuto::Length(LengthPercentage::Px(v)) => Some(px(*v)),
+        LengthOrAuto::Length(l) => used.around.map(|a| px(l.resolve(basis(a)))),
+    };
+    let margin = |i: usize| resolved(margins(s)[i], |a| a.0);
+    let all = |of: &dyn Fn(usize) -> Option<String>| Some(sides([of(0)?, of(1)?, of(2)?, of(3)?]));
     Some(match property {
-        "display" => l.display.as_str().into(),
-        "visibility" => t.visibility.as_str().into(),
-        "position" => l.position.as_str().into(),
-        "float" => l.float.as_str().into(),
-        "clear" => l.clear.as_str().into(),
-        "box-sizing" => l.box_sizing.as_str().into(),
-        "color" => rgba(t.color),
-        "background-color" => color(v.background_color),
-        "border-top-color" => color(v.border_top_color),
-        "border-right-color" => color(v.border_right_color),
-        "border-bottom-color" => color(v.border_bottom_color),
-        "border-left-color" => color(v.border_left_color),
-        "border-top-width" => px(v.border_top_width),
-        "border-right-width" => px(v.border_right_width),
-        "border-bottom-width" => px(v.border_bottom_width),
-        "border-left-width" => px(v.border_left_width),
-        "border-top-style" => v.border_top_style.as_str().into(),
-        "border-right-style" => v.border_right_style.as_str().into(),
-        "border-bottom-style" => v.border_bottom_style.as_str().into(),
-        "border-left-style" => v.border_left_style.as_str().into(),
-        "font-size" => px(t.font_size),
-        "font-weight" => t.font_weight.to_string(),
-        "font-style" => t.font_style.as_str().into(),
-        "font-family" => {
-            use lean_style::FontFamily as F;
-            let names: Vec<String> = t
-                .font_family
-                .iter()
-                .map(|f| match f {
-                    F::Named(n) if n.contains(|c: char| !(c.is_alphanumeric() || c == '-')) => {
-                        format!("\"{n}\"")
-                    }
-                    F::Named(n) => n.to_string(),
-                    F::Serif => "serif".into(),
-                    F::SansSerif => "sans-serif".into(),
-                    F::Monospace => "monospace".into(),
-                    F::Cursive => "cursive".into(),
-                    F::Fantasy => "fantasy".into(),
-                    F::SystemUi => "system-ui".into(),
-                    F::Emoji => "emoji".into(),
-                    F::Math => "math".into(),
-                })
-                .collect();
-            names.join(", ")
-        }
-        "line-height" => match t.line_height {
-            LineHeight::Normal => "normal".into(),
-            LineHeight::Number(n) => px(n * t.font_size),
-            LineHeight::Px(v) => px(v),
-        },
-        "letter-spacing" if t.letter_spacing == 0.0 => "normal".into(),
-        "letter-spacing" => px(t.letter_spacing),
-        "text-align" => t.text_align.as_str().into(),
-        "text-transform" => t.text_transform.as_str().into(),
-        "white-space" => t.white_space.as_str().into(),
-        "direction" => t.direction.as_str().into(),
-        "cursor" => t.cursor.as_str().into(),
-        "width" => return used_size(0).or_else(|| size(&l.width)),
-        "height" => return used_size(1).or_else(|| size(&l.height)),
-        "min-width" => return size(&l.min_width),
-        "min-height" => return size(&l.min_height),
-        "max-width" => return size(&l.max_width),
-        "max-height" => return size(&l.max_height),
-        "margin-top" => return length_or_auto(&l.margin_top),
-        "margin-right" => return length_or_auto(&l.margin_right),
-        "margin-bottom" => return length_or_auto(&l.margin_bottom),
-        "margin-left" => return length_or_auto(&l.margin_left),
-        "margin" => {
-            return sides(
-                [
-                    &l.margin_top,
-                    &l.margin_right,
-                    &l.margin_bottom,
-                    &l.margin_left,
-                ]
-                .map(length_or_auto),
-            )
-        }
-        "padding-top" => return length(&l.padding_top),
-        "padding-right" => return length(&l.padding_right),
-        "padding-bottom" => return length(&l.padding_bottom),
-        "padding-left" => return length(&l.padding_left),
-        "padding" => {
-            return sides(
-                [
-                    &l.padding_top,
-                    &l.padding_right,
-                    &l.padding_bottom,
-                    &l.padding_left,
-                ]
-                .map(length),
-            )
-        }
-        "top" => return length_or_auto(&l.top),
-        "right" => return length_or_auto(&l.right),
-        "bottom" => return length_or_auto(&l.bottom),
-        "left" => return length_or_auto(&l.left),
-        "overflow-x" => l.overflow_x.as_str().into(),
-        "overflow-y" => l.overflow_y.as_str().into(),
-        "overflow" if l.overflow_x == l.overflow_y => l.overflow_x.as_str().into(),
-        "overflow" => format!("{} {}", l.overflow_x.as_str(), l.overflow_y.as_str()),
-        "z-index" => match l.z_index {
-            ZIndex::Auto => "auto".into(),
-            ZIndex::Index(n) => n.to_string(),
+        "width" => return used_size(true),
+        "height" => return used_size(false),
+        "padding" => return all(&padding),
+        "margin" => return all(&margin),
+        "line-height" => match s.text.line_height {
+            LineHeight::Number(n) => px(n * s.text.font_size),
+            _ => return None,
         },
         "opacity" => number(r.opacity),
-        "background-image" => match v.background_image.iter().next() {
-            None | Some(BackgroundImage::None) => "none".into(),
-            Some(BackgroundImage::Url(u)) => format!("url(\"{u}\")"),
-            Some(_) => return None,
-        },
-        "transform" => {
-            if r.transform.is_empty() {
-                return Some("none".into());
-            }
-            let (w, h) = border_box.unwrap_or_default();
+        "transform" if !r.transform.is_empty() => {
+            let (w, h) = used.size.unwrap_or_default();
             let mut m = Affine::IDENTITY;
             for op in r.transform.iter() {
                 let tan = |d: f32| d.to_radians().tan();
@@ -268,26 +175,19 @@ pub(crate) fn computed_value(
             let all = [m.a, m.b, m.c, m.d, m.e, m.f].map(number);
             format!("matrix({})", all.join(", "))
         }
-        "flex-direction" => r.flex_direction.as_str().into(),
-        "flex-wrap" => r.flex_wrap.as_str().into(),
-        "flex-grow" => number(r.flex_grow),
-        "flex-shrink" => number(r.flex_shrink),
-        "justify-content" => r.justify_content.as_str().into(),
-        "align-items" => r.align_items.as_str().into(),
-        "order" => r.order.to_string(),
-        "row-gap" => return length(&r.row_gap),
-        "column-gap" => return length(&r.column_gap),
-        "object-fit" => r.object_fit.as_str().into(),
-        "appearance" => r.appearance.as_str().into(),
-        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay"
-            if !moves =>
-        {
-            "0s".into()
-        }
+        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" if !moves => "0s".into(),
         "transition-property" if !moves => "all".into(),
         "animation-name" if !moves => "none".into(),
-        "pointer-events" | "user-select" => "auto".into(),
-        _ => return lean_style::property_value(s, property),
+        _ => {
+            if let Some(i) = side_of(property, "padding-") {
+                return padding(i);
+            }
+            if let Some(i) = side_of(property, "margin-") {
+                return margin(i);
+            }
+            let i = side_of(property, "").filter(|i| has_basis(s, *i))?;
+            return resolved(insets(s)[i], if i % 2 == 1 { |a| a.0 } else { |a| a.1 });
+        }
     })
 }
 
@@ -304,7 +204,7 @@ mod tests {
         let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
         let node = doc.descendants(doc.root()).find(|n| doc.attr_by_name(*n, "id").is_some()).unwrap();
         let s = map.get(node).unwrap();
-        let of = |name, moves| computed_value(s, name, Some((100.0, 40.0)), moves).unwrap();
+        let of = |name, moves| computed_value(s, name, Used { size: Some((100.0, 40.0)), ..Used::default() }, moves).unwrap();
         assert_eq!(of("transition-duration", true), "0.3s, 1s");
         assert_eq!(of("transition-delay", true), "0.05s, 0s");
         assert_eq!(of("transition-property", true), "opacity, width");
@@ -340,9 +240,9 @@ mod tests {
             ("transform", "none"),
             ("nonsense", ""),
         ] {
-            let got = computed_value(s, property, Some((100.0, 40.0)), false);
+            let got = computed_value(s, property, Used { size: Some((100.0, 40.0)), ..Used::default() }, false);
             assert_eq!(got.unwrap_or_default(), want, "{property}");
         }
-        assert_eq!(computed_value(s, "width", None, false).as_deref(), Some("50%"));
+        assert_eq!(computed_value(s, "width", Used::default(), false).as_deref(), Some("50%"));
     }
 }

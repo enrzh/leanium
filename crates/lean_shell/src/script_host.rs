@@ -1359,6 +1359,10 @@ impl JsHost for ShellHost {
         self.ask(view, |p| p.clipping_ancestor(node))
     }
 
+    fn elements_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(view, |p| Some(p.elements_at(x, y)))
+    }
+
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         self.ask(view, |p| p.clip_area(node))
     }
@@ -1454,9 +1458,9 @@ impl JsHost for ShellHost {
             }
         }
         let style = self.services.borrow().boxes.styles.as_ref()?.get(node)?.clone();
-        let border_box = is_sized(&style, property).then(|| self.ask(view, |p| p.size(node))).flatten();
+        let used = is_sized(&style, property).then(|| self.ask(view, |p| Some(p.used(node)))).flatten().unwrap_or_default();
         let moves = self.services.borrow().moves.is_on;
-        computed_value(&style, property, border_box, moves)
+        computed_value(&style, property, used, moves)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

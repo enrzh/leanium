@@ -28,6 +28,8 @@ pub(crate) fn all<T>(list: &[T], sep: &str, f: impl Fn(&T) -> String) -> String 
 
 fn calc(node: &CalcNode) -> String {
     match node {
+        CalcNode::Linear { px, percent: 0.0 } => format!("{}px", number(*px)),
+        CalcNode::Linear { px: 0.0, percent } => format!("{}%", number(percent * 100.0)),
         CalcNode::Linear { px, percent } => {
             let sign = if *px < 0.0 { '-' } else { '+' };
             format!("{}% {sign} {}px", number(percent * 100.0), number(px.abs()))
@@ -38,6 +40,7 @@ fn calc(node: &CalcNode) -> String {
         CalcNode::Max(v) => format!("max({})", all(v, ", ", calc)),
         CalcNode::Within(Within::FitContent, l) => format!("fit-content({})", length(l)),
         CalcNode::Within(Within::Stretch, l) => format!("stretch({})", length(l)),
+        CalcNode::Math(m) => m.text(&calc),
     }
 }
 
@@ -47,6 +50,7 @@ pub(crate) fn length(l: &LengthPercentage) -> String {
         LengthPercentage::Percent(f) => format!("{}%", number(f * 100.0)),
         LengthPercentage::Calc(n) => match &**n {
             n @ (CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Within(..)) => calc(n),
+            n @ CalcNode::Math(m) if m.is_function() => calc(n),
             n => format!("calc({})", calc(n)),
         },
     }
@@ -530,7 +534,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         MixBlendMode(v) => v.as_str().into();
         TextTransform(v) => v.as_str().into();
         JustifyContent | JustifyItems | JustifySelf | AlignContent | AlignItems
-        | AlignSelf(v) => v.as_str().into();
+        | AlignSelf(v) => v.computed().as_str().into();
         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle | ColumnRuleStyle
         | OutlineStyle(v) => v.as_str().into();
         BoxOrient(v) => v.as_str().into();

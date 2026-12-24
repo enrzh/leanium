@@ -1099,3 +1099,32 @@ fn replaced_functions_see_nothing_from_inside() {
     check(&mut js, &[(end, "true"), ("found()", "")]);
     }
 }
+
+/// The functions of a frame outlive it: they may no more than before.
+#[test]
+fn a_frame_that_is_gone_compiles_nothing() {
+    struct NoEval;
+    impl JsHost for NoEval {
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn has_content_policy(&mut self) -> bool { true }
+        fn allows(&mut self, c: &ContentCheck) -> bool { !matches!(c.kind, ContentKind::Eval | ContentKind::Wasm) }
+    }
+    let doc = || lean_dom::parse_html(b"<body><iframe></iframe>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(NoEval), doc(), "https://example.com/").unwrap();
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let init = || lean_js::FrameInit::new(Box::new(NoEval), doc(), "https://example.com/in");
+    let id = js.create_frame(lean_js::FrameId::MAIN, element, init()).unwrap();
+    run(&mut js, "ran = 0; attempt = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; take = () => { w = frames[0]; ev = w.eval; F = w.Function; W = w.WebAssembly; T = w.setTimeout }; take(); 0");
+    let ways = "[() => ev('(o) => { o.ran = 1 }')(window), () => F('o', 'o.ran = 2')(window), () => F.prototype.constructor('o', 'o.ran = 3')(window), \
+        () => new W.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))].map(attempt).join() + ran";
+    let refused = "EvalError,EvalError,EvalError,CompileError0";
+    assert_eq!(run(&mut js, ways), refused);
+    js.navigate_frame(id, init()).unwrap();
+    assert_eq!(run(&mut js, ways), refused);
+    run(&mut js, "take()");
+    js.drop_frame(id);
+    assert_eq!(run(&mut js, ways), refused);
+    run(&mut js, "attempt(() => T('parent.ran = 4; ran = 4')); 0");
+    js.run_until_idle(std::time::Duration::from_millis(100));
+    assert_eq!(run(&mut js, "ran"), "0");
+}
