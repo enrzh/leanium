@@ -875,6 +875,18 @@ pub enum LineHeight {
     Px(f32),
 }
 
+impl LineHeight {
+    /// About how high a line is in px, for lengths in `lh`. What fonts ask for
+    /// is not known here, but nearly always close to this.
+    pub(crate) fn px(self, font_size: f32) -> f32 {
+        match self {
+            LineHeight::Normal => font_size * 1.2,
+            LineHeight::Number(n) => font_size * n,
+            LineHeight::Px(px) => px,
+        }
+    }
+}
+
 /// An sRGB colour, 8 bits per channel, not premultiplied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]

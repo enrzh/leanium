@@ -683,6 +683,7 @@ impl Engine {
         engine.styler.live_styles = map.styles.len();
         if let Some(root) = map.root.and_then(|r| map.style_index(r)) {
             engine.styler.root_font_size = map.styles[root as usize].text.font_size;
+            engine.styler.root_line = crate::cascade::line(&map.styles[root as usize]);
         }
         if let Some(root) = map.root.filter(|_| tree.quirks()) {
             let bodies = tree.doc.children(root);
@@ -953,6 +954,8 @@ pub(crate) struct Styler {
     cache_bytes: usize,
     pub initial: ComputedStyle,
     pub root_font_size: f32,
+    /// The height of a line of the root element.
+    pub root_line: f32,
     quirks: bool,
     /// In quirks mode the color of `body`, which tables start with.
     pub body_color: Option<Rgba>,
@@ -1017,6 +1020,7 @@ impl Styler {
             cache_bytes: 0,
             initial,
             root_font_size: size,
+            root_line: size * 1.2,
             quirks: tree.quirks(),
             body_color: None,
             viewport: cx.viewport,
@@ -1365,6 +1369,7 @@ impl Styler {
         if parent == NONE {
             // Its pseudo-elements refer to it, too.
             self.root_font_size = self.styles[element as usize].text.font_size;
+            self.root_line = crate::cascade::line(&self.styles[element as usize]);
         }
         if self.quirks && doc.tag(id) == Some(lean_dom::atoms::BODY) {
             let root = doc.document_element();

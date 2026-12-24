@@ -261,6 +261,28 @@ fn monospace_follows_keyword_sizes_only() {
     assert_eq!(p.style("c").text.font_size, 20.0);
 }
 
+/// `lh` is a line of the element itself, wherever its height is declared, but
+/// for the font and the line height it is one of the parent.
+#[test]
+fn heights_of_lines_are_a_unit() {
+    let page = Page::new(
+        "<style>html { font: 20px/30px serif } body { line-height: 2; font-size: 10px }
+         #a { width: 2lh; height: 2rlh; font: 16px / 32px serif }
+         #b { width: 2lh; line-height: 3lh; font-size: 1.5lh }
+         #c { width: calc(1lh + 1px) }</style><p id=a><p id=b><p id=c>",
+    );
+    let width = |id: &str| page.style(id).layout.width.clone();
+    assert_eq!(width("a"), Size::Length(PX(64.0)));
+    assert_eq!(page.style("a").layout.height, Size::Length(PX(60.0)));
+    let b = page.style("b");
+    assert_eq!(
+        (b.text.font_size, b.text.line_height),
+        (30.0, LineHeight::Px(60.0))
+    );
+    assert_eq!(width("b"), Size::Length(PX(120.0)));
+    assert_eq!(width("c"), Size::Length(PX(21.0)));
+}
+
 #[test]
 fn quirks_tables_reset_fonts() {
     let html = "<div style='font-size:30px;font-weight:bold'><table><td id=c>x";

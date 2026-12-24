@@ -37,6 +37,8 @@ pub(crate) struct Cx<'a> {
     /// Advance of the digit zero and height of an x in em, for `ch` and `ex`.
     pub zero: (f32, f32),
     pub rem: f32,
+    /// The height of a line of the element and of the root element, in px.
+    pub line: (f32, f32),
     pub viewport: (f32, f32),
     /// What `cqw` and `cqh` are a hundredth of.
     pub container: (f32, f32),
@@ -105,6 +107,7 @@ impl<'a> Cx<'a> {
             em: 16.0,
             zero: (0.5, 0.5),
             rem: 16.0,
+            line: (19.2, 19.2),
             viewport: (1280.0, 720.0),
             container: (1280.0, 720.0),
             medium: 16.0,
@@ -130,6 +133,7 @@ impl<'a> Cx<'a> {
             em,
             zero: self.zero,
             rem: self.rem,
+            line: self.line,
             viewport: self.viewport,
             container: self.container,
             medium: self.medium,
@@ -180,11 +184,12 @@ impl<'a> Cx<'a> {
         } else if u("ic") {
             self.em()
         } else if u("lh") {
-            self.em() * 1.2
+            self.size_relative.set(true);
+            dep(self.line.0)
         } else if u("rex") || u("rch") {
             dep(self.rem) * 0.5
         } else if u("rlh") {
-            dep(self.rem) * 1.2
+            dep(self.line.1)
         } else {
             // Viewport units with optional s/l/d prefix, and container units.
             let b = unit.as_bytes();
