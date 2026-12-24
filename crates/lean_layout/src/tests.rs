@@ -1638,6 +1638,40 @@ const COLUMNS: &str =
     "<style>.c{column-count:3;width:300px;column-gap:0}.c *{margin:0}.h{height:30px}</style>";
 
 #[test]
+fn lines_that_stay_together_in_columns() {
+    let first = |style: &str| {
+        let p = page(&format!(
+            "{COLUMNS}<div class=c style='line-height:20px;column-count:2;{style}'>\
+             <div style='height:40px'></div>\
+             <div>a<br>b<br>c<br>d<br><i id=e>e</i><br><i id=f>f</i></div></div>"
+        ));
+        let y = |id| p.rect(id).y;
+        // How many lines are in the second column.
+        ((y("e") / 20.0).round() + 1.0, y("f") - y("e"))
+    };
+    let of = |more: &str| first(&format!("height:120px;column-fill:auto;{more}"));
+    assert_eq!(of(""), (1.0, 20.0));
+    assert_eq!(of("orphans:5"), (5.0, 20.0));
+    assert_eq!(of("orphans:1;widows:5"), (4.0, 20.0));
+}
+
+#[test]
+fn which_line_a_block_stands_on() {
+    let y = |style: &str| {
+        let p = page(&format!(
+            "<div style='line-height:20px;font-size:16px'><i id=i>x</i><div style='display:inline-block;{style}'>\
+             a<br>b<br>c</div></div>"
+        ));
+        p.rect("i").y
+    };
+    let last = y("");
+    assert_eq!(y("baseline-source:last"), last);
+    assert_eq!(y("baseline-source:first"), last - 40.0);
+    assert_eq!(y("baseline-source:last;overflow:hidden"), last);
+    assert!(y("overflow:hidden") > last);
+}
+
+#[test]
 fn columns_break_where_told() {
     let p = page(&format!(
         "{COLUMNS}<div class=c><div class=h>x</div><div class=h id=a style='break-before:column'>x</div>
@@ -2068,6 +2102,43 @@ fn containment_and_sizes() {
     assert_eq!((c.y, c.height), (a.height, 0.0));
     assert_eq!((d.y, d.width), (a.height, 0.0));
     assert!(d.height > 40.0);
+}
+
+#[test]
+fn fields_as_large_as_their_content() {
+    let sizes = |style: &str, tags: &[&str]| -> Vec<(f32, f32)> {
+        let html: String = tags.iter().map(|t| format!("<p>{t}</p>")).collect();
+        let style = format!("<style>input,textarea,select{{{style}}}</style>");
+        let p = page(&(style + &html));
+        let t = &p.out.tree;
+        let all = t
+            .boxes
+            .iter()
+            .filter(|b| b.kind == crate::boxes::Kind::Control);
+        all.map(|b| (b.w, b.h)).collect()
+    };
+    let tags = [
+        "<input>",
+        "<input value=foo>",
+        "<input placeholder='a long text that is wider than the field'>",
+        "<textarea></textarea>",
+        "<textarea>foo</textarea>",
+        "<textarea>foo\nbar\nfoo</textarea>",
+        "<select><option>a<option>something long</select>",
+    ];
+    let (fixed, s) = (sizes("", &tags), sizes("field-sizing:content", &tags));
+    assert!(
+        s[0].0 < s[1].0 && s[1].0 < fixed[1].0 && fixed[2].0 < s[2].0,
+        "{s:?}"
+    );
+    assert!((0..3).all(|i| s[i].1 == fixed[i].1), "{s:?} {fixed:?}");
+    assert!(s[3].0 < s[4].0 && s[3].1 == s[4].1 && s[4].1 < fixed[4].1 && fixed[5].1 < s[5].1);
+    assert!(s[6].0 < fixed[6].0 && s[6].1 == fixed[6].1);
+    let set = "field-sizing:content;width:60px;height:70px";
+    assert_eq!(
+        sizes(set, &tags[..6]),
+        sizes("width:60px;height:70px", &tags[..6])
+    );
 }
 
 #[test]

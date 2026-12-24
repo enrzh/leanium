@@ -31,6 +31,34 @@ fn pixels(list: &DisplayList) -> Pixmap {
     render(list, &images, &fonts(), 400, 300, 1.0, Color::WHITE).unwrap()
 }
 
+/// The page without what moves, recorded in rows that are put together.
+fn rows(live: &Live, v: &View, moving: &[Moving], height: usize) -> DisplayList {
+    let images = ImageStore::new(1024);
+    let gone: Vec<Apart> = moving
+        .iter()
+        .map(|m| Apart {
+            node: m.node,
+            part: m.part,
+            sticky: false,
+            reach: Rect::new(0.0, 0.0, 0.0, 0.0),
+        })
+        .collect();
+    let mut out = DisplayList::new();
+    for y in (0..300).step_by(height) {
+        let clip = Rect::new(v.clip.x, v.clip.y + y as f32, 400.0, height as f32);
+        let list = live
+            .page
+            .display_without(&fonts(), &View { clip, ..*v }, &gone);
+        out.nested_list(NestedList {
+            assets: RasterAssets::new(&list, &fonts(), &images),
+            list: list.into(),
+            clip: Rect::new(0.0, y as f32, 400.0, height as f32),
+            origin: Point::new(0.0, y as f32),
+        });
+    }
+    out
+}
+
 /// Puts the parts together as whoever shows them does.
 fn together(page: DisplayList, moving: Vec<Moving>, view: &View) -> DisplayList {
     let images = ImageStore::new(1024);
@@ -251,6 +279,37 @@ fn generated_content_moves() {
         .is_none());
 }
 
+#[test]
+fn where_generated_content_is() {
+    let live = Live::new(
+        "<!DOCTYPE html><style>body{margin:0} #a{margin:30px 0 0 40px;width:200px;height:90px}
+         #a::before{content:'';position:absolute;margin:5px;width:20px;height:10px;rotate:45deg}
+         #a::after{content:'';display:block;width:7px;height:8px;opacity:.5}
+         #b::before{content:'';display:inline-block;width:9px;height:9px;transform:scale(2)}
+         #c::before{content:'';display:block;height:9px}</style>
+         <div id=a></div><div id=b></div><div id=c></div>",
+    );
+    let of = |id: &str, part| live.page.part_rect(node(&live, id), part);
+    let rect = |x, y, w, h| Some(Rect::new(x, y, w, h));
+    let a = [
+        AnimatedPart::Element,
+        AnimatedPart::Before,
+        AnimatedPart::After,
+    ];
+    assert_eq!(
+        a.map(|p| of("a", p)),
+        [
+            None,
+            rect(45.0, 35.0, 20.0, 10.0),
+            rect(40.0, 30.0, 7.0, 8.0)
+        ]
+    );
+    let b = of("b", AnimatedPart::Before).unwrap();
+    assert_eq!((b.x, b.width, b.height), (0.0, 9.0, 9.0));
+    assert!((120.0..140.0).contains(&b.y), "{b:?}");
+    assert_eq!(of("c", AnimatedPart::Before), None);
+}
+
 /// The elements and parts of a page that could move.
 fn movable(p: &LayoutResult) -> Vec<(NodeId, AnimatedPart)> {
     let t = &p.tree;
@@ -305,7 +364,9 @@ fn part_some(html: &str, seed: u64) -> Result<(usize, usize), String> {
         // Drawn in the same way as the parts, which is not quite the same for
         // the glyphs of some fonts.
         let draw = |v: &View, by: Point| pixels(&whole(live.page.display_view(&fonts(), v), by));
+        let height = [300, 150, 64][seed as usize % 3];
         let wholes = [
+            pixels(&rows(&live, &v, &[], height)),
             draw(&v, Point::new(0.0, 0.0)),
             // An edge in the middle of a pixel may go either way, depending on
             // where coordinates begin.
@@ -317,9 +378,18 @@ fn part_some(html: &str, seed: u64) -> Result<(usize, usize), String> {
                 Point::new(v.clip.x, v.clip.y),
             ),
         ];
-        let n = differ_from_all(&wholes, &pixels(&together(page, moving, &v)));
+        let n = differ_from_all(&wholes, &pixels(&together(page, moving.clone(), &v)));
         if n > 0 {
             return Err(format!("{parts:?}: {n} pixels at {:?}", v.clip));
+        }
+        let mut list = rows(&live, &v, &moving, height);
+        draw_moving(&mut list, moving, &v);
+        let n = differ_from_all(&wholes, &pixels(&list));
+        if n > 0 {
+            return Err(format!(
+                "{parts:?}: {n} pixels in rows of {height} at {:?}",
+                v.clip
+            ));
         }
     }
     Ok((all.len(), parts.len()))
@@ -531,7 +601,13 @@ fn stick_some(html: &str, seed: u64) -> Result<(usize, usize), String> {
         let page = live.page.display_view(&fonts(), w);
         let wanted = pixels(&whole(page, Point::new(0.0, 0.0)));
         let got = pixels(&together(split.page.clone(), split.moving.clone(), w));
-        let n = differ(&wanted, &got);
+        let mut n = differ(&wanted, &got);
+        if n == 0 {
+            let mut list = rows(&live, w, &split.moving, 100);
+            draw_moving(&mut list, split.moving.clone(), w);
+            let wholes = [wanted, pixels(&rows(&live, w, &[], 100))];
+            n = differ_from_all(&wholes, &pixels(&list));
+        }
         if n > 0 {
             return Err(format!(
                 "{n} pixels at {w:?}, {i}, from {v:?}, {:?}",

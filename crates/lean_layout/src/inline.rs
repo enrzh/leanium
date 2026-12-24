@@ -7,9 +7,9 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, LineBreak,
-    OverflowWrap, Position, TextAlign, TextAlignLast, TextBoxTrim, TextJustify, TextOverflow,
-    TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
+    BaselineSource, BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto,
+    LineBreak, OverflowWrap, Position, TextAlign, TextAlignLast, TextBoxTrim, TextJustify,
+    TextOverflow, TextWrapStyle, ThinStr, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
@@ -588,9 +588,11 @@ impl Engine<'_> {
                         let laid = self.layout_root(at, w, None, cb, full);
                         atom.w = w + m[1] + m[3];
                         atom.h = laid.h + m[0] + m[2];
-                        let base = match k.kind {
-                            Kind::Block if k.has(CLIP) => None,
-                            Kind::Block => laid.last,
+                        let base = match (self.st(at).extra().baseline_source, k.kind) {
+                            (BaselineSource::First, _) => laid.first,
+                            (BaselineSource::Last, _) => laid.last,
+                            (_, Kind::Block) if k.has(CLIP) => None,
+                            (_, Kind::Block) => laid.last,
                             _ => laid.first,
                         };
                         let outer = self.st(around);
