@@ -335,7 +335,7 @@ impl PageSecurity {
     }
 
     /// The answer of the policies without a note about it.
-    fn would_allow(&self, kind: CspUse, url: &str) -> bool {
+    pub(crate) fn would_allow(&self, kind: CspUse, url: &str) -> bool {
         let allows = |u: Url| self.enforced().all(|p| p.allows_url(kind, &u, &self.origin, CspSubject::default()).is_ok());
         Url::parse(url).is_ok_and(allows)
     }
