@@ -1002,7 +1002,38 @@ impl<'a> Engine<'a> {
                     .max(0.0),
                 )
             }
+            // What the height says, which only the content can tell.
+            FlexBasis::Auto if !row && !grid && waits(&l.height, h.is_some()).is_some() => {
+                let own = Dim::Auto;
+                let v = self.calculated_basis(id, &own, (w, h), outside, &e);
+                Some(if content_box { v - e.y() } else { v }.max(0.0))
+            }
             _ => None,
+        };
+        let least = match crosses || waits(&l.min_width, w.is_some()) != Some(Waits::Auto) {
+            true => None,
+            false => {
+                let own = match (row || grid) && !b.has(CLIP) {
+                    true => self.least_width(id, w, &e),
+                    false => e.x(),
+                };
+                let v = self.sized(id, &l.min_width, own, w, &e, 0);
+                Some(if content_box { v - e.x() } else { v }.max(0.0))
+            }
+        };
+        let least_h = match waits(&l.min_height, h.is_some()) == Some(Waits::Auto) {
+            false => None,
+            true => {
+                let own = match !row && !grid && !b.has(CLIP) {
+                    true => {
+                        let v = self.natural_height(id, w, h, outside, &e);
+                        self.heights(id, h, &e).0.map_or(v, |own| own.min(v))
+                    }
+                    false => e.y(),
+                };
+                let v = self.sized(id, &l.min_height, own, h, &e, 1);
+                Some(if content_box { v - e.y() } else { v }.max(0.0))
+            }
         };
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
@@ -1011,6 +1042,7 @@ impl<'a> Engine<'a> {
                     let room = w.map_or(max, |w| w - outside[1] - outside[3]);
                     let across = (grid || !row) && self.fills_line(id, grid);
                     let avail = match waits(s, w.is_some()) {
+                        Some(Waits::Auto) if row && !grid => max,
                         Some(Waits::Auto) if !across => max.min(room),
                         _ => room,
                     };
@@ -1074,7 +1106,9 @@ impl<'a> Engine<'a> {
             _ => Lpa::auto(),
         };
         let limits = [&l.min_width, &l.max_width].map(|s| match s {
-            s if waits(s, w.is_some()) == Some(Waits::Auto) => Lpa::auto(),
+            s if waits(s, w.is_some()) == Some(Waits::Auto) => least
+                .filter(|_| std::ptr::eq(s, &l.min_width))
+                .map_or(Lpa::auto(), Lpa::length),
             Dim::Auto | Dim::None | Dim::Stretch => Lpa::auto(),
             s => limit(width(s), s),
         });
@@ -1188,7 +1222,7 @@ impl<'a> Engine<'a> {
             },
             min_size: taffy::Size {
                 width: limits[0],
-                height: limit_h(&l.min_height),
+                height: least_h.map_or_else(|| limit_h(&l.min_height), Lpa::length),
             },
             max_size: taffy::Size {
                 width: limits[1],
@@ -1257,7 +1291,7 @@ impl<'a> Engine<'a> {
             }
         } else {
             s.flex_basis = match &r.flex_basis {
-                FlexBasis::Auto => Dimension::auto(),
+                FlexBasis::Auto => known.map_or(Dimension::auto(), Dimension::length),
                 FlexBasis::Content => Dimension::content(),
                 FlexBasis::Size(s) => match basis {
                     Some(b) if !b.is_auto() => b,
@@ -1273,6 +1307,59 @@ impl<'a> Engine<'a> {
             };
         }
         s
+    }
+
+    /// How high the content makes an item, whatever its own height is.
+    fn natural_height(
+        &mut self,
+        id: u32,
+        w: Option<f32>,
+        h: Option<f32>,
+        outside: [f32; 4],
+        e: &Edges,
+    ) -> f32 {
+        let max = self.content_sizes(id).1;
+        let room = w.map_or(max, |w| (w - outside[1] - outside[3]).max(0.0));
+        self.height_alone(id, true, (w, h), room, e)
+    }
+
+    /// The height of an item in a column, with its own height or without.
+    fn height_alone(
+        &mut self,
+        id: u32,
+        natural: bool,
+        (w, h): (Option<f32>, Option<f32>),
+        room: f32,
+        e: &Edges,
+    ) -> f32 {
+        let own = &self.st(id).layout.width;
+        let wide = match is_auto(own) && self.fills_line(id, false) {
+            true => self.sized(id, own, room, w, e, 0),
+            false => self.outer_sizes(id).1.min(room),
+        };
+        let cb = Cb {
+            w: w.unwrap_or(0.0),
+            h,
+        };
+        self.natural = natural;
+        // What is found is kept, or boxes in boxes would take twice as long
+        // each time.
+        self.probing += 1;
+        let high = self.layout_root(id, wide, None, cb, false).h;
+        self.probing -= 1;
+        self.forget(id);
+        high
+    }
+
+    /// The width that an item does not shrink below by itself.
+    fn least_width(&mut self, id: u32, w: Option<f32>, e: &Edges) -> f32 {
+        let min = self.content_sizes(id).0;
+        match self.length(&self.st(id).layout.width, w).is_some() {
+            true => self
+                .width_value(id, &self.st(id).layout.width, w, 0.0, e)
+                .map_or(min, |own| own.min(min)),
+            false => min,
+        }
     }
 
     /// The border box size that a `calc-size()` as the flex basis is.
@@ -1291,27 +1378,21 @@ impl<'a> Engine<'a> {
         if self.lies(self.t.b(id).parent) {
             // `auto` is what `width` says.
             let of = match waits(s, w.is_some()) {
-                Some(Waits::Auto) => self.width_value(id, own, w, max, e).unwrap_or(max),
+                Some(Waits::Auto) => {
+                    let room = if is_auto(own) { max } else { room };
+                    self.width_value(id, own, w, room, e).unwrap_or(max)
+                }
                 _ => return self.width_value(id, s, w, room, e).unwrap_or(max),
             };
             return self.sized(id, s, of, w, e, 0);
         }
         let of = match waits(s, h.is_some()) {
+            None if *s == Dim::Auto => self.height_alone(id, false, (w, h), room, e),
             None => 0.0,
             Some(Waits::Stretch) => h.map_or(0.0, |h| h - outside[0] - outside[2]),
             Some(_) => {
-                // Only the content tells how high that is.
-                let wide = match is_auto(own) && self.fills_line(id, false) {
-                    true => room,
-                    false => self.outer_sizes(id).1.min(room),
-                };
-                let cb = Cb {
-                    w: w.unwrap_or(0.0),
-                    h,
-                };
-                let high = self.layout_root(id, wide, None, cb, false).h;
-                self.forget(id);
-                high
+                let natural = waits(s, h.is_some()) == Some(Waits::Content);
+                self.height_alone(id, natural, (w, h), room, e)
             }
         };
         self.sized(id, s, of, h, e, 1)
@@ -1934,7 +2015,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Whether the items of a flex container are next to each other.
-    fn lies(&self, id: u32) -> bool {
+    pub fn lies(&self, id: u32) -> bool {
         id != NONE
             && matches!(
                 self.st(id).rare.flex_direction,

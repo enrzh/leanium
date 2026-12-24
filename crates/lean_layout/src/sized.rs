@@ -7,6 +7,7 @@
 
 use lean_style::{ComputedStyle, Size as Dim, SizeBasis};
 
+use crate::boxes::Kind;
 use crate::engine::{finite, Edges, Engine};
 
 /// What such a size needs that is not known from the style.
@@ -106,6 +107,11 @@ impl Engine<'_> {
         let of = s.calc_size()?.basis();
         let outer = match (waits(s, basis.is_some()), of) {
             (None, _) => 0.0,
+            (Some(Waits::Auto | Waits::Content), _) if self.t.b(id).kind == Kind::Replaced => {
+                // Its content sizes are those with the width.
+                self.ignore = 1;
+                self.replaced_size(id, basis, None, avail).0
+            }
             (Some(Waits::Auto), _) => self.auto_width(id, avail, e),
             (_, SizeBasis::Size(of)) => self.width_value(id, of, basis, avail, e)?,
             _ => self.content_sizes_in(id, e).1,
@@ -166,7 +172,12 @@ impl Engine<'_> {
         basis: Option<f32>,
         e: &Edges,
     ) -> f32 {
-        let l = &self.st(id).layout;
+        let st = self.st(id);
+        let l = &st.layout;
+        // With an `aspect-ratio`, the content is what `auto` is at least.
+        let grows = st.rare.aspect_ratio.ratio.is_some()
+            && is_auto(&l.height)
+            && !self.t.b(id).has(crate::boxes::CLIP);
         let of = |s: &Dim| match s {
             Dim::MinContent | Dim::MaxContent | Dim::FitContent => given.map(|_| content),
             _ => (waits(s, basis.is_some()) == Some(Waits::Content))
@@ -179,7 +190,13 @@ impl Engine<'_> {
         let h = h
             .min(limits.1)
             .min(of(&l.max_height).unwrap_or(f32::INFINITY));
-        h.max(limits.0).max(of(&l.min_height).unwrap_or(0.0))
+        let least = match waits(&l.min_height, basis.is_some()) {
+            Some(Waits::Auto) if grows => self.sized(id, &l.min_height, content, basis, e, 1),
+            // As without any.
+            None if grows && l.min_height == Dim::Auto => content,
+            _ => of(&l.min_height).unwrap_or(0.0),
+        };
+        h.max(limits.0).max(least)
     }
 
     /// Gives such sizes of replaced content the length that they stand for if

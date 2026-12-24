@@ -693,7 +693,7 @@ impl Engine<'_> {
             if let Some(h) = Self::ratio_height(st, w, &e) {
                 let size = &st.layout.height;
                 let h = self.sized(id, size, h, ch, &e, 1).min(max).max(min);
-                if b.has(CLIP | PCT_H) || size.calc_size().is_some() {
+                if b.has(CLIP | PCT_H) || crate::sized::has_height(st) {
                     def = Some(h);
                 } else {
                     min = h;

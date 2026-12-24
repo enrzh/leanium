@@ -617,7 +617,19 @@ impl<'a> Engine<'a> {
             v => v.unwrap_or(f32::INFINITY),
         };
         let min = match self.width_value(id, &l.min_width, basis, avail, e) {
-            _ if open(&l.min_width) => self.sized(id, &l.min_width, e.x(), basis, e, 0),
+            _ if open(&l.min_width) => {
+                let st = self.st(id);
+                let by_ratio = st.rare.aspect_ratio.ratio.is_some()
+                    && crate::sized::is_auto(&l.width)
+                    && !self.t.b(id).has(CLIP)
+                    && self.known_heights(id, e).0.is_some();
+                let own = if by_ratio {
+                    self.content_sizes(id).0
+                } else {
+                    e.x()
+                };
+                self.sized(id, &l.min_width, own, basis, e, 0)
+            }
             None if fits(&l.min_width) => self.content_sizes_in(id, e).0,
             v => v.unwrap_or(0.0),
         };
@@ -1278,7 +1290,7 @@ impl<'a> Engine<'a> {
         let e = self.edges(id, 0.0);
         let l = &self.st(id).layout;
         let (mut min, mut max) = match &l.width {
-            s if waits(s, false).is_some() => {
+            s if waits(s, false).is_some() && self.t.b(id).kind != Kind::Replaced => {
                 let own = match self.ratio_content(id, &e) {
                     Some(w) => (w, w),
                     None => self.content_sizes(id),
@@ -1434,7 +1446,7 @@ impl<'a> Engine<'a> {
             if let Some(h) = Self::ratio_height(self.st(id), w, &e) {
                 let size = &self.st(id).layout.height;
                 let h = self.sized(id, size, h, cb.h, &e, 1).min(max).max(min);
-                if b.has(CLIP | PCT_H) || size.calc_size().is_some() {
+                if b.has(CLIP | PCT_H) || crate::sized::has_height(self.st(id)) {
                     own = Some(h);
                 } else {
                     min = h;
@@ -1538,7 +1550,12 @@ impl<'a> Engine<'a> {
         let looks_other = matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Control)
             || b.has(BUTTON)
             || crate::build::content_shift(self.st(id)).is_some();
+        // Lines are broken as if the height was not known.
+        let wraps = b.kind == Kind::Flex
+            && self.st(id).rare.flex_wrap != lean_style::FlexWrap::Nowrap
+            && !self.lies(id);
         if looks_other
+            && !wraps
             && fixed.is_none()
             && crate::sized::has_height(self.st(id))
             && (h - def.unwrap_or(laid.h)).abs() > 0.01
