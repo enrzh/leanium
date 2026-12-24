@@ -1079,3 +1079,70 @@ fn rotations_have_an_axis_of_length_one_on_their_way() {
     let p = Page::new("<p id=a style='rotate: 2 0 2 90deg'>x");
     assert_eq!(p.get("a", "rotate"), "2 0 2 90deg");
 }
+
+#[test]
+fn what_is_new_starts_with_the_next_frame() {
+    let mut p = Page::new(
+        "<style>@keyframes k { to { left: 100px } }
+         p { position: relative; left: 0; top: 0 }
+         .t { transition: top 1s linear -.5s; top: 100px }
+         .k { animation: k 1s linear -.5s }</style>
+         <p id=a>x<p id=b>x<p id=c>x",
+    );
+    let tops = |p: &Page| ["a", "c"].map(|id| p.get(id, "top"));
+    p.tick(0.0);
+    p.cx.between_frames = true;
+    // One after the other, and looked at later, without a frame.
+    p.cx.now = Some(3.0);
+    p.set("a", "class", "t");
+    p.cx.now = Some(7.0);
+    p.set("b", "class", "k");
+    p.cx.now = Some(9.0);
+    p.set("c", "class", "t");
+    p.tick(12.0);
+    p.tick(400.0);
+    assert_eq!(tops(&p), ["50px", "50px"]);
+    assert_eq!(p.get("b", "left"), "50px");
+    assert_eq!(p.next(), Some(400.0));
+    let all = p.map.animations(&p.doc, &p.cx, None, false);
+    assert_eq!(all.len(), 3);
+    for id in &all {
+        let a = p.map.animation(&p.cx, *id).unwrap();
+        assert!(a.pending && a.state == PlayState::Running);
+        assert_eq!(a.current_time, Some(0.0));
+    }
+    // A script that sets a time does not wait.
+    let of_c = all.into_iter().find(|id| {
+        let a = p.map.animation(&p.cx, *id).unwrap();
+        a.node == p.id("c")
+    });
+    p.map.seek_animation(&p.cx, of_c.unwrap(), 100.0).unwrap();
+    p.tick(500.0);
+    assert_eq!(tops(&p), ["50px", "70px"]);
+
+    p.map.begin_frame(1000.0);
+    p.cx.between_frames = false;
+    p.tick(1000.0);
+    assert_eq!(p.get("a", "top"), "50px");
+    assert_eq!(p.get("b", "left"), "50px");
+    p.tick(1250.0);
+    assert_eq!(p.get("a", "top"), "75px");
+    assert_eq!(p.get("b", "left"), "75px");
+    let mut ends = p.tick(1501.0);
+    ends.retain(|e| !e.starts_with("finish"));
+    ends.sort();
+    assert_eq!(ends, ["animationend b k 1", "transitionend a top 1"]);
+    assert_eq!(p.next(), None);
+
+    // A tick in a frame is enough, and what begins in a frame does not wait.
+    p.cx.between_frames = true;
+    p.set("b", "class", "");
+    p.set("b", "class", "k");
+    p.cx.between_frames = false;
+    p.tick(2000.0);
+    p.set("a", "class", "");
+    p.set("a", "class", "t");
+    p.tick(2250.0);
+    assert_eq!(p.get("a", "top"), "75px");
+    assert_eq!(p.get("b", "left"), "75px");
+}
