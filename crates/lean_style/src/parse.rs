@@ -659,19 +659,20 @@ fn calc_size(input: &mut Parser, cx: &Cx, kind: SizeKind, depth: usize) -> Res<S
 
 /// A length, or `fit-content()`, `stretch()` or `calc-size()`.
 fn length_size(input: &mut Parser, cx: &Cx, kind: SizeKind) -> Res<Size> {
-    let function = |i: &mut Parser| -> Res<Within> {
+    // `None` is `calc-size()`.
+    let function = |i: &mut Parser| -> Res<Option<Within>> {
         let name = i.expect_function()?;
         match () {
-            _ if name.eq_ignore_ascii_case("fit-content") => Ok(Within::FitContent),
-            _ if name.eq_ignore_ascii_case("stretch") => Ok(Within::Stretch),
+            _ if name.eq_ignore_ascii_case("fit-content") => Ok(Some(Within::FitContent)),
+            _ if name.eq_ignore_ascii_case("stretch") => Ok(Some(Within::Stretch)),
+            _ if CALC_SIZE && name.eq_ignore_ascii_case("calc-size") => Ok(None),
             _ => err(),
         }
     };
-    let sized = |i: &mut Parser| i.expect_function_matching("calc-size");
-    if CALC_SIZE && input.try_parse(sized).is_ok() {
-        return calc_size(input, cx, kind, 0);
-    }
     if let Ok(f) = input.try_parse(function) {
+        let Some(f) = f else {
+            return calc_size(input, cx, kind, 0);
+        };
         let l = input.parse_nested_block(|i| positive(i, cx))?;
         return Ok(Size::Length(LengthPercentage::Calc(Rc::new(
             CalcNode::Within(f, l),

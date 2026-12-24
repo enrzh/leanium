@@ -774,8 +774,11 @@ struct Resolver<'c, 's> {
     late: Vec<(*const Late, LateResult, Modern)>,
     /// Gets the properties that do not inherit by themselves and do here.
     explicit: Option<&'c Cell<IdSet>>,
-    /// The last value has a colour that changes through Oklab.
+    /// What [`settle`](Self::settle) gave last has a colour that changes
+    /// through Oklab.
     modern: Modern,
+    /// Colours with more than 8 bits are inherited.
+    exact: bool,
     /// `values.line` is the line height of the element and not the parent's.
     own_line: bool,
     /// `line-height` refers to itself.
@@ -819,6 +822,7 @@ impl<'c, 's> Resolver<'c, 's> {
             late: Vec::new(),
             explicit: None,
             modern: None,
+            exact: !parent.fine().exact_text.is_empty(),
             own_line: false,
             no_line: false,
         }
@@ -860,8 +864,9 @@ impl<'c, 's> Resolver<'c, 's> {
         // the one of a whole that this is a part of.
         if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
             if v.id() == id {
-                self.modern = None;
-                crate::color::forget(style, id);
+                if self.exact {
+                    crate::color::forget(style, id);
+                }
                 return style.set(v);
             }
         }
