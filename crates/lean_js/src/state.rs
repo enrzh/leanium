@@ -168,6 +168,9 @@ pub(crate) struct State {
     pub running: Vec<NodeId>,
     /// Script elements that ran or never will ("already started").
     pub started_scripts: HashSet<NodeId>,
+    /// What elements were made with as `is`, where the attribute does not tell:
+    /// because it was changed since, or because script named it.
+    pub made_as: HashMap<NodeId, Option<Box<str>>>,
     /// Resources of inserted elements, for the embedder to load.
     pub requests: Vec<ResourceRequest>,
     /// Nodes the embedder still has a request for; they must not be freed.
@@ -341,6 +344,7 @@ impl State {
             current_script: None,
             running: Vec::new(),
             started_scripts: HashSet::new(),
+            made_as: HashMap::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),
             kept: HashSet::new(),
