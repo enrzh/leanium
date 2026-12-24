@@ -35,6 +35,7 @@ mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod layers;
 mod moves;
 mod order;
 mod play;
@@ -64,6 +65,7 @@ pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
+pub use layers::{Moved, Piece};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};

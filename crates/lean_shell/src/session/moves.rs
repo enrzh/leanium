@@ -14,6 +14,7 @@ use lean_layout::Change;
 use lean_paint::Rect;
 use lean_style::{AnimatedPart, AnimationEvent, Damage, RestyleResult, StyleContext, StyleMap, Tick};
 
+use super::layers::Layers;
 use super::play::room_around;
 use super::view::{bring_up, View};
 use super::{Engine, PageSession, Probe};
@@ -34,10 +35,10 @@ const MAX_EVENTS: usize = 10_000;
 
 /// Where an element was laid out, transforms aside.
 #[derive(Clone, Copy)]
-struct Spot {
+pub(super) struct Spot {
     /// The node whose box it is: the element, or what is around it.
-    node: NodeId,
-    rect: Rect,
+    pub node: NodeId,
+    pub rect: Rect,
     fixed: bool,
     /// The next one around it that is transformed.
     carrier: Option<NodeId>,
@@ -70,6 +71,7 @@ pub(super) struct Moves {
     iterates: bool,
     /// What scripts have to do with it.
     web: Scripted,
+    pub layers: Layers,
 }
 
 type Place = (u64, (f32, f32));
@@ -91,6 +93,7 @@ impl Moves {
             spots: RefCell::default(),
             iterates: false,
             web: Scripted::default(),
+            layers: Layers::default(),
         }
     }
 
@@ -215,14 +218,7 @@ impl View {
     /// Whether an element that moves may be in the window. When in doubt, it is.
     fn sees(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
         let Some(layout) = &self.layout else { return true };
-        let spot = {
-            let spots = &mut *self.moves.spots.borrow_mut();
-            if spots.0 != self.geometry {
-                *spots = (self.geometry, HashMap::new());
-            }
-            *spots.1.entry(node).or_insert_with(|| self.spot(doc, styles, node))
-        };
-        let Some(spot) = spot else { return false };
+        let Some(spot) = self.spot_of(doc, styles, node) else { return false };
         // Those of what is around it have it inside.
         let own = std::iter::once(node).chain(around(doc, node)).filter_map(|n| styles.get(n));
         let filtered: f32 = own.map(|s| room_around(s)).sum();
@@ -256,6 +252,14 @@ impl View {
             (r.x, r.y) = (r.x - self.scroll.0, r.y - self.scroll.1);
         }
         r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
+    }
+
+    pub(super) fn spot_of(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> Option<Spot> {
+        let spots = &mut *self.moves.spots.borrow_mut();
+        if spots.0 != self.geometry {
+            *spots = (self.geometry, HashMap::new());
+        }
+        *spots.1.entry(node).or_insert_with(|| self.spot(doc, styles, node))
     }
 
     fn spot(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> Option<Spot> {
@@ -297,8 +301,17 @@ impl View {
         m.events.truncate(MAX_EVENTS);
         let result = RestyleResult { changed: std::mem::take(&mut m.tick.changed), full: m.tick.full, ..Default::default() };
         let changes = for_layout(doc, styles, &[], &result, &[]);
-        // Until layers can move by themselves, what is painted changes.
-        let moved = m.tick.composited.drain(..).map(|c| (c.node, Damage::Repaint)).collect();
+        let layers = &mut m.layers;
+        result.changed.iter().for_each(|c| layers.leave(c.0));
+        // What the window has no picture of is painted again.
+        let mut layout = self.layout.as_mut();
+        let mut moved = Vec::new();
+        for c in m.tick.composited.drain(..) {
+            if !layers.follow(&c, layout.as_deref_mut(), styles) {
+                moved.push((c.node, Damage::Repaint));
+            }
+        }
+        self.index.get_mut().clear();
         let result = RestyleResult { changed: moved, ..Default::default() };
         let moved = for_layout(doc, styles, &[], &result, &[]);
         changes.zip(moved)

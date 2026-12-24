@@ -531,3 +531,67 @@ fn many_elements_animated_by_script() {
         assert!(made < Duration::from_secs(5), "{made:?}");
     });
 }
+
+/// What the window has a picture of is moved without a layout and without
+/// painting the page, and comes back to it in the end.
+#[test]
+fn a_window_moves_its_pictures_itself() {
+    let html = format!(
+        "{LOG}<style>{SPIN} #a{{position:absolute;left:100px;top:100px}} #b{{position:absolute;left:200px;top:100px;width:20px;height:20px;background:blue}}</style>
+        <div id=a class=spin></div><div id=b></div>"
+    );
+    with(&html, |p| {
+        let offered = |p: &Page| p.s.may_be_apart();
+        p.until("the offer", |p| offered(p).len() == 1);
+        let own = offered(p)[0];
+        // A square of 20 turns within 29.
+        assert!(own.reach.x > 75.0 && own.reach.x < 96.0 && own.reach.right() > 124.0 && own.reach.right() < 145.0, "{:?}", own.reach);
+        let split = |p: &Page| {
+            let apart = p.s.may_be_apart();
+            let view = lean_layout::View { viewport: Rect::new(0.0, 0.0, 400.0, 300.0), clip: Rect::new(0.0, 0.0, 400.0, 300.0), fixed: true };
+            p.s.paint(|layout, fonts, _| layout.split(fonts, &view, &apart)).unwrap()
+        };
+        let first = split(p);
+        assert_eq!((first.moving.len(), first.stay.len()), (1, 0), "{:?}", first.stay);
+        let piece = (first.moving[0].node, first.moving[0].part);
+        p.s.set_apart([piece]);
+        let (generation, mut places) = (p.s.generation(), Vec::new());
+        for _ in 0..10 {
+            p.run(20);
+            places.extend(p.s.take_moved());
+        }
+        assert!(places.len() > 5 && places.iter().all(|m| m.piece == piece && m.opacity == 1.0), "{places:?}");
+        assert!(places.windows(2).any(|w| w[0].matrix != w[1].matrix));
+        assert_eq!(p.s.generation(), generation, "nothing else has changed");
+        // Scripts see the same.
+        let seen = p.eval("getComputedStyle(a).transform !== 'none' && a.getBoundingClientRect().width > 20");
+        assert_eq!(seen, "true");
+        // Another colour is another picture.
+        p.eval("a.style.background = 'lime'; 0");
+        p.until("the change", |p| p.s.generation() != generation);
+        // It ends, and is a part of the page again.
+        p.eval("a.className = ''; a.style.cssText = 'width:20px;height:20px;background:lime'; 0");
+        p.until("the end", |p| offered(p).is_empty());
+        p.until("the page", |p| p.pixel(110, 110) == [0, 255, 0]);
+        p.s.set_apart([]);
+        p.rests();
+    });
+}
+
+/// What a frame shows, what is inside of something transformed and what is not
+/// only moved stays on the page.
+#[test]
+fn some_that_move_stay_on_the_page() {
+    for (body, count) in [
+        ("<div class=spin></div>", 1),
+        ("<div class=spin><iframe srcdoc=x></iframe></div>", 0),
+        ("<div style='transform:scale(2)'><div class=spin></div></div>", 0),
+        ("<style>@keyframes wide{to{width:90px}}</style><div style='height:9px;animation:wide 1s infinite'></div>", 0),
+        ("<style>@keyframes fade{to{opacity:0}}</style><p style='animation:fade 1s infinite'>text</p>", 1),
+    ] {
+        with(&format!("{LOG}<style>{SPIN}</style>{body}"), |p| {
+            p.run(100);
+            assert_eq!(p.s.may_be_apart().len(), count, "{body}");
+        });
+    }
+}
