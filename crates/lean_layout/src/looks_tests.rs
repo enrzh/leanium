@@ -359,3 +359,14 @@ fn what_a_clip_margin_shows_is_painted_from_afar() {
     assert!(!seen("400px", 480.0));
     assert!(!seen("0px", 380.0));
 }
+
+#[test]
+fn empty_parts_of_cloned_boxes_have_no_line() {
+    let high = |inside: &str| {
+        let p = page(&format!("<div id=a><span style='border:9px solid;box-decoration-break:clone'>a<div style='height:50px'></div>{inside}<div style='height:50px'></div>c</span></div>"));
+        p.rect("a").height
+    };
+    let without = high("");
+    assert_eq!(high("<b></b>"), without);
+    assert!(high("<b>x</b>") > without + 5.0);
+}

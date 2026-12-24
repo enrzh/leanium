@@ -1377,21 +1377,16 @@ impl<'a> Painter<'a> {
         // Offsets count from the baseline, unless something else was asked for.
         let zero = match st.text.text_underline_position {
             Under::Under | Under::UnderLeft | Under::UnderRight => Some(font.descent),
-            Under::FromFont | Under::FromFontLeft | Under::FromFontRight
-                if more.iter().chain(&first).any(|d| d.offset.is_some()) =>
-            {
+            // The font says where the upper edge is, however thick the line.
+            Under::FromFont | Under::FromFontLeft | Under::FromFontRight if first.is_some() => {
                 let id = self.fonts.primary_font(self.texts.request(&font), font.size);
-                let m = id.map(|id| self.fonts.metrics(id, font.size));
-                m.map(|m| m.underline_offset - m.underline_thickness / 2.0)
+                id.map(|id| self.fonts.metrics(id, font.size).underline_offset)
             }
             _ => None,
         };
         if let Some(zero) = zero {
-            let below = font.descent == zero;
             for d in more.iter_mut().chain(&mut first) {
-                if d.offset.is_some() || below {
-                    d.offset = Some(zero + d.offset.unwrap_or(0.0));
-                }
+                d.offset = Some(zero + d.offset.unwrap_or(0.0));
             }
         }
         // Under- and overlines go below the text, line-through on top.
@@ -1495,11 +1490,16 @@ impl<'a> Painter<'a> {
         // Where painting puts it by itself.
         let m = self.fonts.metrics(id, font.size);
         let own = [m.underline_offset, -m.ascent, m.strikeout_offset][usual];
-        let at = Point::new(middle.x, middle.y + y + thick / 2.0 - own);
+        let (mut at, mut offset) = (middle, None);
+        if line == DecorationLines::UNDERLINE {
+            offset = Some(y);
+        } else {
+            at.y += y + thick / 2.0 - own;
+        }
         let d = Decoration {
             lines: line,
             thickness: Some(thick),
-            offset: None,
+            offset,
             ..*d
         };
         let none = std::iter::empty::<PositionedGlyph>();

@@ -463,7 +463,7 @@ impl Engine<'_> {
                     break;
                 }
                 let p = *self.t.b(parent);
-                let w = if p.has(NO_END) && !clones(self.st(parent)) {
+                let w = if p.has(NO_END) && !self.clones(parent) {
                     0.0
                 } else {
                     self.edge(parent, basis, self.is_rtl(parent))
@@ -488,7 +488,7 @@ impl Engine<'_> {
                         close: true,
                     });
                 }
-                if clones(self.st(parent)) {
+                if self.clones(parent) {
                     let (start, end) = self.both_edges(parent, basis);
                     s.clone_edge(off, true, (-start, -end));
                 }
@@ -522,7 +522,7 @@ impl Engine<'_> {
                 Kind::Inline => {
                     s.bidi |= self.is_rtl(at);
                     item.is = Is::Open;
-                    item.w = if k.has(NO_START) && !clones(self.st(at)) {
+                    item.w = if k.has(NO_START) && !self.clones(at) {
                         0.0
                     } else {
                         self.edge(at, basis, !self.is_rtl(at))
@@ -536,7 +536,7 @@ impl Engine<'_> {
                             close: false,
                         });
                     }
-                    if clones(self.st(at)) {
+                    if self.clones(at) {
                         let edges = self.both_edges(at, basis);
                         s.clone_edge(off, false, edges);
                     }
@@ -708,6 +708,32 @@ impl Engine<'_> {
         } else {
             m[1] + e.right()
         }
+    }
+
+    /// Whether each line of an inline box has all of its edges. A part of it
+    /// between blocks that has nothing in it has none.
+    fn clones(&self, id: u32) -> bool {
+        let extra = self.st(id).rare.extra.as_deref();
+        extra.is_some_and(|x| x.box_decoration_break == BoxDecorationBreak::Clone)
+            && !(self.t.b(id).has(NO_START | NO_END) && self.is_bare(id))
+    }
+
+    /// Whether there are only empty inline boxes in one.
+    #[cold]
+    fn is_bare(&self, id: u32) -> bool {
+        let mut open = vec![id];
+        // Looking at more than a few is not worth it.
+        for _ in 0..32 {
+            let Some(at) = open.pop() else { return true };
+            for k in self.t.children(at) {
+                let has_edges = || self.edge(k, 0.0, true) != 0.0 || self.edge(k, 0.0, false) != 0.0;
+                if self.t.b(k).kind != Kind::Inline || has_edges() || open.len() > 32 {
+                    return false;
+                }
+                open.push(k);
+            }
+        }
+        false
     }
 
     /// The edges where an inline box starts and where it ends.
@@ -1665,7 +1691,7 @@ impl Engine<'_> {
             let mut o = self.open_inline(id, &parent, &mut s.groups, cb, s.lead);
             o.entry = s.entries.len() as u32;
             s.entries.push(box_entry(&o, pen, false));
-            if !s.clones.is_empty() && clones(self.st(id)) {
+            if !s.clones.is_empty() && self.clones(id) {
                 let w = self.both_edges(id, cx.cw).0;
                 let e = &mut s.entries[o.entry as usize];
                 e.b |= STARTS;
@@ -1801,7 +1827,7 @@ impl Engine<'_> {
         // The innermost ends first.
         for i in (0..s.open.len()).rev() {
             let o = s.open[i];
-            let ends = !s.clones.is_empty() && clones(self.st(o.id));
+            let ends = !s.clones.is_empty() && self.clones(o.id);
             if ends {
                 let level = s.entries.last().map_or(0, |e| e.level);
                 let w = self.both_edges(o.id, cx.cw).1;
@@ -1975,7 +2001,7 @@ impl Engine<'_> {
             false => (NO_START, NO_END),
             true => (NO_END, NO_START),
         };
-        let split = b.has(NO_START | NO_END) && !clones(self.st(e.id));
+        let split = b.has(NO_START | NO_END) && !self.clones(e.id);
         let starts = e.b & STARTS != 0 && !(split && b.has(no_left));
         let ends = e.b & ENDS != 0 && !(split && b.has(no_right));
         let (mut x, mut w) = (x, e.w);
@@ -2181,12 +2207,6 @@ impl Entry {
         dy: 0.0,
         extra: 0.0,
     };
-}
-
-/// Whether each line of an inline box has all of its edges.
-fn clones(st: &ComputedStyle) -> bool {
-    let extra = st.rare.extra.as_deref();
-    extra.is_some_and(|x| x.box_decoration_break == BoxDecorationBreak::Clone)
 }
 
 /// Whether an inline box has nothing to paint itself.
