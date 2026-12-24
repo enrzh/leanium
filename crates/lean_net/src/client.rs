@@ -1108,7 +1108,7 @@ impl Client {
         let body = std::cell::RefCell::new(Vec::new());
         let mut fetched = self.fetch_into(req, &mut Sink::new(
             &mut |_, _, size| {
-                body.borrow_mut().reserve_exact(size);
+                body.borrow_mut().reserve_exact(size.min(MAX_PRESIZE));
                 true
             },
             &mut |d| {
