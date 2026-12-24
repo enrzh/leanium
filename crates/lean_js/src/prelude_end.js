@@ -248,6 +248,11 @@
         init[transition ? 'propertyName' : 'animationName'] = title;
         return dispatch(target, new (the(transition ? 'TransitionEvent' : 'AnimationEvent'))(type, init), true);
       }
+      if (call === 19) {
+        fullscreen();
+        return internals.fullscreenChanged(name);
+      }
+      if (call === 20) return internals.isValid(name);
       return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
     },
   );

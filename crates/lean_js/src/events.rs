@@ -5,14 +5,16 @@
 //! The interfaces are in `prelude_events.js`; one hook, `host`, takes all calls
 //! from here.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 
 use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
 use crate::event_loop;
 use crate::ffi;
+use crate::host::UserState;
 use crate::layout::parent;
 use crate::media::MediaId;
 use crate::mutation::ShadowChange;
@@ -424,6 +426,18 @@ pub(crate) struct Live {
     activated: Cell<Option<f64>>,
     /// Fonts are loading, see [`JsRuntime::set_fonts_loading`].
     pub fonts: Cell<bool>,
+    /// `document.fullscreenElement`.
+    pub fullscreen: Cell<Option<NodeId>>,
+    /// Whom to ask what the user does.
+    pub host: OnceCell<HostLink>,
+}
+
+pub(crate) struct HostLink(pub Rc<crate::state::HostCell>);
+
+impl std::fmt::Debug for HostLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostLink")
+    }
 }
 
 /// How long after the user has done something a page may do what only the user
@@ -471,6 +485,20 @@ impl Live {
         is_within(doc, self.active.get(), element)
     }
 
+    /// What the host says about an element. Nothing while it is busy: then it
+    /// is the one that searches.
+    pub fn user(&self, element: NodeId) -> UserState {
+        let host = self.host.get().and_then(|h| h.0.try_borrow_mut().ok());
+        host.map_or_else(UserState::default, |mut h| h.user_state(element))
+    }
+
+    /// What needed the user has happened: it takes another click for more.
+    pub fn use_activation(&self) {
+        if self.activated.get().is_some() {
+            self.activated.set(Some(f64::NEG_INFINITY));
+        }
+    }
+
     /// The user has done something at this time.
     pub fn activate(&self, now: f64) {
         self.activated.set(Some(now));
@@ -490,6 +518,7 @@ impl Live {
         self.active.set(None);
         self.activated.set(None);
         self.fonts.set(false);
+        self.fullscreen.set(None);
     }
 }
 
@@ -709,6 +738,8 @@ pub(crate) enum Call {
     DocumentNamed = 16,
     Animated = 17,
     AnimationEvent = 18,
+    Fullscreen = 19,
+    Valid = 20,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1101,6 +1132,37 @@ impl JsRuntime {
         self.live().activation(self.now()).1
     }
 
+    /// Uses up what [`is_user_activated`](JsRuntime::is_user_activated) says,
+    /// in all documents of the page, and returns it: for what a page may do
+    /// once for each click, such as opening a window.
+    pub fn use_activation(&mut self) -> bool {
+        let active = self.is_user_activated();
+        if active {
+            crate::frames::use_activation(self.shared());
+        }
+        active
+    }
+
+    /// The element that fills the screen now, or none: after
+    /// [`JsHost::request_fullscreen`](crate::JsHost::request_fullscreen), or
+    /// because the user has left that. Settles the promises and fires
+    /// `fullscreenchange`. The documents around a frame need a call of their
+    /// own, with the element of the frame.
+    pub fn fullscreen_changed(&mut self, element: Option<NodeId>) {
+        let element = element.filter(|&n| self.is_connected(n));
+        self.call_host(Call::Fullscreen, &[Arg::node(element)]);
+    }
+
+    /// Whether a form control, or a custom element that is one, has a value
+    /// that may be submitted: `validity.valid`. `None` for all other elements
+    /// and for controls without validation, such as disabled ones.
+    pub fn is_valid(&mut self, node: NodeId) -> Option<bool> {
+        match self.call_host(Call::Valid, &[Arg::Node(node)]) {
+            Answer::Flag(valid) => Some(valid),
+            _ => None,
+        }
+    }
+
     fn with_pointer<R>(&self, id: i32, f: impl FnOnce(&mut Pointer) -> R) -> R {
         f(self.shared().pointers.borrow_mut().0.entry(id).or_default())
     }
@@ -1476,6 +1538,37 @@ fn activation(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set_int32(i32::from(ever) + i32::from(just));
 }
 
+/// `fullscreen(0)`: the element that fills the screen; `(1)`: whether one may;
+/// `(2, element or null)`: asks the host for it, after an activation has been
+/// used up; `(3, element or null)`: that is how it is now.
+fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let node = node_arg(scope, args.get(1));
+    match args.get(0).uint32_value(scope) {
+        Some(1) => rv.set_bool(shared.host.borrow_mut().allows_fullscreen()),
+        Some(2) => {
+            let now = shared.now();
+            if node.is_some() {
+                if !shared.host.borrow_mut().allows_fullscreen() {
+                    return rv.set_bool(false);
+                }
+                if !shared.state.borrow().live.activation(now).1 {
+                    return rv.set_bool(false);
+                }
+                crate::frames::use_activation(&shared);
+            }
+            let state = &mut *shared.state.borrow_mut();
+            let mut host = shared.host.borrow_mut();
+            rv.set_bool(host.request_fullscreen(&state.view(), node));
+        }
+        Some(3) => shared.state.borrow().live.fullscreen.set(node),
+        _ => {
+            let node = shared.state.borrow().live.fullscreen.get();
+            rv.set(Arg::node(node).make(scope));
+        }
+    }
+}
+
 /// `fontsLoading(0)`
 fn fonts_loading(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set_bool(ffi::shared(scope).state.borrow().live.fonts.get());
@@ -1652,5 +1745,6 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add_native(s, natives, "setTop", set_top);
     add_native(s, natives, "focused", focused);
     add_native(s, natives, "activation", activation);
+    add_native(s, natives, "fullscreen", fullscreen);
     add_native(s, natives, "fontsLoading", fonts_loading);
 }

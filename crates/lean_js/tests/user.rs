@@ -1,0 +1,182 @@
+//! What the user does and what only the user may ask for: states of elements,
+//! validity, the full screen, `inert`.
+
+mod common;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::check;
+use lean_dom::NodeId;
+use lean_js::{DomView, JsConfig, JsError, JsHost, JsRuntime, LogLevel, UserState};
+
+#[derive(Default)]
+struct Seen {
+    asked: Vec<Option<NodeId>>,
+    states: Vec<(NodeId, UserState)>,
+    refuses: bool,
+    opened: usize,
+}
+
+struct Host(Rc<RefCell<Seen>>);
+
+impl JsHost for Host {
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        let seen = self.0.borrow();
+        let state = seen.states.iter().find(|(n, _)| *n == node);
+        state.map(|(_, s)| *s).unwrap_or_default()
+    }
+    fn allows_fullscreen(&mut self) -> bool {
+        !self.0.borrow().refuses
+    }
+    fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
+        self.0.borrow_mut().asked.push(element);
+        true
+    }
+    fn open_window(&mut self, _: &str, _: &str, _: &str) -> bool {
+        self.0.borrow_mut().opened += 1;
+        true
+    }
+    fn uncaught(&mut self, error: &JsError) {
+        panic!("{error:?}");
+    }
+    fn log(&mut self, _: LogLevel, message: &str) {
+        println!("{message}");
+    }
+}
+
+fn page(html: &str) -> (JsRuntime, Rc<RefCell<Seen>>) {
+    let seen = Rc::new(RefCell::new(Seen::default()));
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let host = Box::new(Host(seen.clone()));
+    let js = JsRuntime::new(JsConfig::default(), host, doc, "https://a.test/").unwrap();
+    (js, seen)
+}
+
+fn node(js: &JsRuntime, id: &str) -> NodeId {
+    js.with_document(|d| d.descendants(d.root()).find(|&n| d.attr(n, lean_dom::atoms::ID) == Some(id))).unwrap()
+}
+
+#[test]
+fn selectors_ask_the_host_what_the_user_does() {
+    let (mut js, seen) = page("<div id=a><input id=b><input id=c></div>");
+    let (a, b, c) = (node(&js, "a"), node(&js, "b"), node(&js, "c"));
+    seen.borrow_mut().states = vec![
+        (a, UserState { hover: true, active: true, target: true, fullscreen: true, ..Default::default() }),
+        (b, UserState { hover: true, focus_visible: true, user_valid: true, ..Default::default() }),
+        (c, UserState { user_invalid: true, ..Default::default() }),
+    ];
+    let mut ids = |selector: &str, wanted: &str| {
+        let code = format!("[...document.querySelectorAll('{selector}')].map((e) => e.id).join()");
+        check(&mut js, &[(&code, wanted)]);
+    };
+    ids(":hover", "a,b");
+    ids(":active", "a");
+    ids(":target", "a");
+    ids(":fullscreen", "a");
+    ids(":focus-visible", "b");
+    ids(":user-valid", "b");
+    ids(":user-invalid", "c");
+    ids("#a:target > :not(:user-valid)", "c");
+    // And again when it has changed.
+    seen.borrow_mut().states.clear();
+    let mut ids = |selector: &str| check(&mut js, &[(&format!("document.querySelectorAll('{selector}').length"), "0")]);
+    ids(":hover");
+    ids(":user-invalid");
+}
+
+#[test]
+fn controls_know_whether_they_are_right() {
+    let (mut js, _) = page(
+        "<form id=f><input id=a required><input id=b type=number min=2 max=9 step=2 value=5>\
+         <input id=c type=email value=x><input id=d pattern='a+' value=aab><input id=e required disabled>\
+         <select id=g required><option value=''>-<option value=1>1</select><textarea id=h required></textarea>\
+         <input id=i type=radio name=r required><input id=j type=radio name=r><button id=k>x</button></form><p id=p>",
+    );
+    let valid = |js: &mut JsRuntime, id: &str| {
+        let n = node(js, id);
+        js.is_valid(n)
+    };
+    for id in ["a", "b", "c", "d", "g", "h", "i", "j"] {
+        assert_eq!(valid(&mut js, id), Some(false), "{id}");
+    }
+    assert_eq!(valid(&mut js, "k"), Some(true));
+    assert_eq!((valid(&mut js, "e"), valid(&mut js, "p")), (None, None));
+    check(
+        &mut js,
+        &[
+            ("a.validity.valueMissing + ',' + b.validity.stepMismatch + ',' + c.validity.typeMismatch + ',' + d.validity.patternMismatch", "true,true,true,true"),
+            ("a.validity === a.validity && a.validity instanceof ValidityState", "true"),
+            ("let bad = []; f.addEventListener('invalid', (e) => bad.push(e.target.id), true); f.checkValidity() + bad.join()", "falsea,b,c,d,g,h,i,j"),
+            ("a.value = 'x'; b.value = 4; c.value = 'x@y.z'; d.value = 'aa'; g.value = '1'; h.value = 'x'; j.checked = true; f.checkValidity()", "true"),
+            ("b.value = 1; b.validity.rangeUnderflow + ',' + b.validity.valid", "true,false"),
+            ("b.value = 2; a.setCustomValidity('no'); a.validationMessage + a.validity.customError + a.checkValidity()", "notruefalse"),
+            ("a.setCustomValidity(''); a.checkValidity()", "true"),
+            ("let sent = 0; f.onsubmit = (e) => { sent++; e.preventDefault(); }; b.value = 3; f.requestSubmit(); f.noValidate = true; f.requestSubmit(); sent", "1"),
+        ],
+    );
+    assert_eq!(valid(&mut js, "a"), Some(true));
+}
+
+#[test]
+fn the_full_screen_takes_a_click() {
+    let (mut js, seen) = page("<div id=a><p id=b></p></div>");
+    let a = node(&js, "a");
+    check(
+        &mut js,
+        &[
+            ("log = []; for (const t of ['fullscreenchange', 'fullscreenerror']) document.addEventListener(t, (e) => log.push(t + (e.target.id ?? 'document'))); document.fullscreenEnabled", "true"),
+            ("a.requestFullscreen().then(() => log.push('in'), (e) => log.push(e.name)); 0", "0"),
+        ],
+    );
+    js.run_until_idle(Duration::from_secs(1));
+    check(&mut js, &[("log.splice(0).join()", "TypeError,fullscreenerrora")]);
+    assert!(seen.borrow().asked.is_empty());
+
+    js.user_activated();
+    check(&mut js, &[("a.requestFullscreen().then(() => log.push('in'), (e) => log.push(e.name)); document.fullscreenElement === null && !navigator.userActivation.isActive && navigator.userActivation.hasBeenActive", "true")]);
+    assert_eq!(seen.borrow().asked, [Some(a)]);
+    js.fullscreen_changed(Some(a));
+    check(&mut js, &[("log.splice(0).join() + document.fullscreenElement.id + document.querySelector(':fullscreen').id", "fullscreenchangea,inaa")]);
+    // The activation has been used.
+    check(&mut js, &[("b.requestFullscreen().catch(() => {}); 0", "0")]);
+    assert_eq!(seen.borrow().asked.len(), 1);
+
+    check(&mut js, &[("document.exitFullscreen().then(() => log.push('out')); 0", "0")]);
+    assert_eq!(seen.borrow().asked.last(), Some(&None));
+    js.fullscreen_changed(None);
+    js.run_until_idle(Duration::from_secs(1));
+    check(&mut js, &[("log.filter((x) => !x.includes('error')).join() + document.fullscreenElement", "fullscreenchangea,outnull")]);
+
+    seen.borrow_mut().refuses = true;
+    js.user_activated();
+    check(&mut js, &[("document.fullscreenEnabled", "false"), ("a.requestFullscreen().catch(() => {}); 0", "0")]);
+    assert_eq!(seen.borrow().asked.len(), 2);
+}
+
+#[test]
+fn a_window_uses_up_the_click() {
+    let (mut js, seen) = page("");
+    js.user_activated();
+    assert!(js.is_user_activated());
+    check(&mut js, &[("window.open('https://b.test/'); navigator.userActivation.isActive", "false")]);
+    assert_eq!(seen.borrow().opened, 1);
+    assert!(!js.use_activation());
+    js.user_activated();
+    assert!(js.use_activation() && !js.use_activation());
+}
+
+#[test]
+fn what_is_inert_gets_no_focus() {
+    let (mut js, _) = page("<div id=o inert><button id=a>a</button></div><button id=b>b</button><dialog id=d><button id=c>c</button></dialog>");
+    check(
+        &mut js,
+        &[
+            ("a.focus(); document.activeElement === document.body", "true"),
+            ("o.inert = false; a.focus(); document.activeElement.id", "a"),
+            // All but the dialog is inert while it is modal.
+            ("d.showModal(); b.focus(); document.activeElement.id", "c"),
+            ("d.close(); b.focus(); document.activeElement.id", "b"),
+        ],
+    );
+}

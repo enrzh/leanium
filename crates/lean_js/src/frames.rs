@@ -979,6 +979,14 @@ pub(crate) fn activate(frames: &Frames, shared: &Shared, now: f64) {
     }
 }
 
+/// Uses up the activation in all documents of the page.
+pub(crate) fn use_activation(shared: &Shared) {
+    shared.state.borrow().live.use_activation();
+    for other in shared.place.frames.get().map(|f| f.list(false)).unwrap_or_default() {
+        other.state.borrow().live.use_activation();
+    }
+}
+
 /// The document of this origin that a node of another frame is in.
 pub(crate) fn node_elsewhere(
     scope: &v8::PinScope,
@@ -1789,7 +1797,11 @@ fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     if leads_to_files(&shared, &url) {
         return rv.set_bool(true);
     }
-    rv.set_bool(shared.host.borrow_mut().open_window(&url, &name, &features));
+    let opened = shared.host.borrow_mut().open_window(&url, &name, &features);
+    if opened {
+        use_activation(&shared);
+    }
+    rv.set_bool(opened);
 }
 
 /// `submitForm(form, submitter)`: returns whether the host does it.

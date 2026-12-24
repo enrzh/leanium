@@ -147,6 +147,7 @@ pub use events::{
 };
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use files::{ChosenFile, InputFile};
+pub use host::UserState;
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,
     HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,

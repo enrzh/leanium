@@ -1797,10 +1797,12 @@ pub(crate) fn shared_parts(
     state.language.clone_from(&config.language);
     state.viewport = config.viewport;
     state.device_pixel_ratio = config.device_pixel_ratio;
+    let host = Rc::new(RefCell::new(host));
+    let _ = state.live.host.set(crate::events::HostLink(host.clone()));
     Shared {
         state: RefCell::new(state),
         queues: RefCell::new(Queues::default()),
-        host: RefCell::new(host),
+        host,
         templates: OnceCell::new(),
         interfaces: RefCell::default(),
         modules: RefCell::default(),

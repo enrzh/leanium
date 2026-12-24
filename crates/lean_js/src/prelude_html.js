@@ -31,13 +31,164 @@
       return v ? native.resolve(v) ?? v : document.URL;
     },
     function set(v) { this.setAttribute(name.toLowerCase(), v); });
+  // ----- validation -----
+
+  // What `setCustomValidity()` was told.
+  const complaints = new WeakMap();
+  // Times of the controls as numbers: ms since 1970, or months for months.
+  const DAY = 86400000;
+  const timeOfDay = (text) => {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,3}))?)?$/.exec(text);
+    return m === null ? NaN : ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? '0').padEnd(3, '0');
+  };
+  const dayOf = (text) => {
+    const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(text);
+    if (m === null || +m[1] < 1) return NaN;
+    const date = new Date(0);
+    date.setUTCFullYear(+m[1], m[2] - 1, +m[3]);
+    return date.getUTCMonth() === m[2] - 1 && date.getUTCDate() === +m[3] ? date.getTime() : NaN;
+  };
+  const numbersOf = {
+    __proto__: null,
+    number: (text) => (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? +text : NaN),
+    date: dayOf,
+    time: timeOfDay,
+    month: (text) => {
+      const m = /^(\d{4,})-(0[1-9]|1[0-2])$/.exec(text);
+      return m === null || +m[1] < 1 ? NaN : (m[1] - 1970) * 12 + (m[2] - 1);
+    },
+    week: (text) => {
+      const m = /^(\d{4,})-W(\d\d)$/.exec(text);
+      if (m === null || +m[1] < 1 || +m[2] < 1) return NaN;
+      // The fourth of January is in the first week.
+      const mondayOf = (year) => {
+        const day = dayOf(`${`${year}`.padStart(4, '0')}-01-04`);
+        return day - (new Date(day).getUTCDay() + 6) % 7 * DAY;
+      };
+      const at = mondayOf(+m[1]) + (m[2] - 1) * 7 * DAY;
+      return at < mondayOf(+m[1] + 1) ? at : NaN;
+    },
+    'datetime-local': (text) => {
+      const [day, time, ...more] = text.split(/[T ]/);
+      return more.length > 0 ? NaN : dayOf(day) + timeOfDay(time ?? '');
+    },
+  };
+  numbersOf.range = numbersOf.number;
+  // The step, what it is multiplied with, and where steps begin.
+  const stepsOf = { __proto__: null, number: [1, 1, 0], range: [1, 1, 0], date: [1, DAY, 0], time: [60, 1000, 0], month: [1, 1, 0], week: [1, 7 * DAY, -259200000], 'datetime-local': [60, 1000, 0] };
+  const EMAIL = /^[\w.!#$%&'*+/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i;
+  const noEmptiness = /^(?:hidden|range|color|submit|image|reset|button)$/;
+  const isDisabled = (e) => matches.call(e, ':disabled');
+  // Whether a control takes part.
+  const isCandidate = (e) => {
+    const { localName } = e;
+    if (!/^(?:input|select|textarea|button)$/.test(localName) || isDisabled(e) || e.closest('datalist') !== null) return false;
+    if (localName === 'button') return e.type === 'submit';
+    if (localName === 'select') return true;
+    return !(localName === 'input' && /^(?:hidden|reset|button)$/.test(e.type)) && !(e.hasAttribute('readonly') && (localName === 'textarea' || !/^(?:checkbox|radio|file|submit|image|range|color)$/.test(e.type)));
+  };
+  const missing = (e, type, value) => {
+    if (type === 'radio') {
+      const name = e.getAttribute('name');
+      if (!name) return e.hasAttribute('required') && !e.checked;
+      const { form } = e;
+      const group = [...(form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]')].filter((x) => x.getAttribute('name') === name && x.form === form);
+      if (!group.includes(e)) group.push(e);
+      return group.some((x) => x.hasAttribute('required')) && !group.some((x) => x.checked);
+    }
+    if (!e.hasAttribute('required')) return false;
+    if (type === 'checkbox') return !e.checked;
+    if (type === 'file') return e.files.length === 0;
+    if (type === 'select') {
+      const all = e.options;
+      const [first] = all;
+      const placeholder = !e.multiple && e.size <= 1 && first !== undefined && first.value === '' && first.parentNode === e ? first : null;
+      return ![...e.selectedOptions].some((o) => o !== placeholder && !o.disabled);
+    }
+    return !noEmptiness.test(type) && !e.hasAttribute('readonly') && value === '';
+  };
+  const problemsOf = (e) => {
+    const { localName } = e;
+    const type = localName === 'input' ? e.type : localName;
+    const out = { customError: complaints.has(e) };
+    if (localName === 'button' || localName === 'fieldset' || localName === 'output' || localName === 'object') return out;
+    const value = type === 'select' ? '' : e.value;
+    out.valueMissing = !isDisabled(e) && missing(e, type, value);
+    if (localName !== 'input' || value === '') return out;
+    const text = /^(?:text|search|tel|url|email|password)$/.test(type);
+    const values = type === 'email' && e.hasAttribute('multiple') ? value.split(',').map((v) => v.trim()) : [value];
+    if (type === 'email') out.typeMismatch = !values.every((v) => EMAIL.test(v));
+    else if (type === 'url') out.typeMismatch = native.url(value) === null;
+    const pattern = text ? e.getAttribute('pattern') : null;
+    if (pattern !== null) {
+      try {
+        new RegExp(pattern, 'v');
+        const whole = new RegExp(`^(?:${pattern})$`, 'v');
+        out.patternMismatch = !values.every((v) => whole.test(v));
+      } catch {}
+    }
+    const read = numbersOf[type];
+    if (read === undefined) return out;
+    const n = read(value);
+    if (Number.isNaN(n)) return out;
+    const limit = (name) => read((e.getAttribute(name) ?? '').trim());
+    const [min, max] = [limit('min'), limit('max')];
+    const least = type === 'range' && Number.isNaN(min) ? 0 : min;
+    const most = type === 'range' && Number.isNaN(max) ? Math.max(100, least) : max;
+    if (type === 'time' && most < least) out.rangeUnderflow = out.rangeOverflow = n > most && n < least;
+    else {
+      out.rangeUnderflow = n < least;
+      out.rangeOverflow = n > most;
+    }
+    const step = (e.getAttribute('step') ?? '').trim();
+    if (/^any$/i.test(step)) return out;
+    const [usual, scale, start] = stepsOf[type];
+    const own = numbersOf.number(step);
+    const size = (own > 0 ? own : usual) * scale;
+    const initialValue = read(e.getAttribute('value') ?? '');
+    const base = Number.isNaN(min) ? (type === 'number' && !Number.isNaN(initialValue) && initialValue !== n ? initialValue : start) : min;
+    const steps = (n - base) / size;
+    out.stepMismatch = Math.abs(steps - Math.round(steps)) > 1e-7 * Math.max(1, Math.abs(steps) * 1e-3);
+    return out;
+  };
+  const isRight = (e) => validityOf(e, () => problemsOf(e)).valid;
+  internals.isValid = (e) => {
+    if (internalsOf.has(e)) {
+      const it = internalsOf.get(e);
+      return internals.formState(it) && it.willValidate ? it.validity.valid : null;
+    }
+    return isCandidate(e) ? isRight(e) : null;
+  };
+  // Tells the control; `show` for what the user is to see.
+  const examine = (e, show = false) => {
+    if (!isCandidate(e) || isRight(e)) return true;
+    if (dispatch(e, new Event('invalid', { cancelable: true }), true) && show && native.focused(0) === null) e.focus();
+    return false;
+  };
+  // Texts for each problem, the first of which counts.
+  const messages = {
+    __proto__: null,
+    valueMissing: 'Please fill out this field.', typeMismatch: 'Please enter a valid address.', patternMismatch: 'Please match the requested format.',
+    rangeUnderflow: 'The value is too low.', rangeOverflow: 'The value is too high.', stepMismatch: 'Please enter a valid value.',
+  };
   const validity = {
-    get willValidate() { return !this.disabled; },
-    get validity() { return { valid: !(this.required && !this.value), valueMissing: !!(this.required && !this.value), customError: false }; },
-    get validationMessage() { return ''; },
-    checkValidity() { return this.validity.valid; },
-    reportValidity() { return this.validity.valid; },
-    setCustomValidity() {},
+    get willValidate() { return isCandidate(this); },
+    get validity() { return validityOf(this, () => problemsOf(this)); },
+    get validationMessage() {
+      if (!isCandidate(this)) return '';
+      const now = problemsOf(this);
+      if (now.customError) return complaints.get(this);
+      for (const name in messages) if (now[name]) return messages[name];
+      return '';
+    },
+    checkValidity() { return examine(this); },
+    reportValidity() { return examine(this, true); },
+    setCustomValidity(message) {
+      need(arguments, 1);
+      message = `${message}`.replace(/\r\n?/g, '\n');
+      if (message === '') complaints.delete(this);
+      else complaints.set(this, message);
+    },
   };
   const formOf = {
     get form() {
@@ -360,6 +511,11 @@
         get length() { return this.elements.length; },
         submit() { if (!native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
+          if (submitter !== null && submitter !== undefined) {
+            if (!/^(?:submit|image)$/.test(submitter.type)) throw new TypeError('the submitter is not a submit button');
+            if (submitter.form !== this) throw new DOMException('the submitter is not of this form', 'NotFoundError');
+          }
+          if (!this.noValidate && !submitter?.formNoValidate && !this.reportValidity()) return;
           const event = new (the('SubmitEvent'))('submit', { bubbles: true, cancelable: true, submitter });
           // A host may have put its own `submit` in the place of this one.
           if (dispatch(this, event, true) && !native.submitForm(this, submitter)) this.submit();
@@ -373,8 +529,13 @@
             if (callback) guarded(() => apply(callback, e, []));
           }
         },
-        checkValidity() { return this.elements.every((e) => e.checkValidity?.() ?? true); },
-        reportValidity() { return this.checkValidity(); },
+        // Each of them hears about it.
+        checkValidity() {
+          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).checkValidity() : examine(e))).every(Boolean);
+        },
+        reportValidity() {
+          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).reportValidity() : examine(e, true))).every(Boolean);
+        },
       });
     },
     HTMLLabelElement(p) {

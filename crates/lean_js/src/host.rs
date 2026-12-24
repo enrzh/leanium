@@ -440,6 +440,21 @@ pub struct ScrollIntoView {
     pub behavior: ScrollBehavior,
 }
 
+/// See [`JsHost::user_state`]. An element is in a state if the pointer or what
+/// is active is in it, too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct UserState {
+    pub hover: bool,
+    pub active: bool,
+    pub focus_visible: bool,
+    pub user_valid: bool,
+    pub user_invalid: bool,
+    /// The fragment of the URL leads to it.
+    pub target: bool,
+    pub fullscreen: bool,
+}
+
 /// Services the embedder provides to scripts.
 ///
 /// Methods are called while the runtime is on the stack; they must return
@@ -809,6 +824,32 @@ pub trait JsHost {
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let _ = (view, node, property);
         None
+    }
+
+    /// What the user does with an element, for `matches()` and the like: it
+    /// counts besides what [`JsRuntime::pointer`](crate::JsRuntime::pointer),
+    /// [`JsRuntime::set_pointed`](crate::JsRuntime::set_pointed) and
+    /// [`JsRuntime::focus`](crate::JsRuntime::focus) have told already. Asked
+    /// for each element that such a selector looks at.
+    fn user_state(&mut self, node: NodeId) -> UserState {
+        let _ = node;
+        UserState::default()
+    }
+
+    /// Whether elements of this document may fill the screen:
+    /// `document.fullscreenEnabled`. In a frame that takes `allowfullscreen`.
+    fn allows_fullscreen(&mut self) -> bool {
+        false
+    }
+
+    /// `requestFullscreen()`, once the rules are kept and an activation by the
+    /// user is used up, or `exitFullscreen()` for `None`. Returns whether it
+    /// will happen; then
+    /// [`JsRuntime::fullscreen_changed`](crate::JsRuntime::fullscreen_changed)
+    /// says so.
+    fn request_fullscreen(&mut self, view: &DomView, element: Option<NodeId>) -> bool {
+        let _ = (view, element);
+        false
     }
 
     /// Whether the host knows a value of a CSS property or a custom property:

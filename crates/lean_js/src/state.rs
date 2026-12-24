@@ -34,12 +34,15 @@ use crate::sockets::Sockets;
 use crate::strings::StringCaches;
 use crate::workers::{Inside, Workers};
 
+/// The host, which `matches()` asks from the middle of a search, too.
+pub(crate) type HostCell = RefCell<Box<dyn JsHost>>;
+
 /// Everything callbacks can reach. Borrow rule: never hold a borrow of a cell
 /// while calling into JavaScript.
 pub(crate) struct Shared {
     pub state: RefCell<State>,
     pub queues: RefCell<Queues>,
-    pub host: RefCell<Box<dyn JsHost>>,
+    pub host: Rc<HostCell>,
     /// Shared with the frames of the page.
     pub templates: OnceCell<Rc<Templates>>,
     /// `HTMLDivElement` and its siblings, made on first use.

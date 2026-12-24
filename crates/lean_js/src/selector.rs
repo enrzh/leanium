@@ -108,10 +108,9 @@ enum Simple {
 
 /// Pseudo-classes that are known, but that nothing here has.
 const NEVER: &[&str] = &[
-    "visited", "target", "target-within", "indeterminate",
-    "default", "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range",
-    "read-only", "read-write", "autofill", "-webkit-autofill", "fullscreen",
-    "-webkit-full-screen", "picture-in-picture", "local-link", "blank", "active-view-transition",
+    "visited", "target-within", "indeterminate",
+    "default", "valid", "invalid", "in-range", "out-of-range",
+    "read-only", "read-write", "autofill", "-webkit-autofill", "picture-in-picture", "local-link", "blank", "active-view-transition",
     "seeking", "buffering", "stalled", "muted", "volume-locked", "host",
 ];
 
@@ -152,6 +151,10 @@ enum State {
 /// What does not show in the document.
 #[derive(Clone, Copy, Debug)]
 enum LiveState {
+    Target,
+    UserValid,
+    UserInvalid,
+    Fullscreen,
     Modal,
     Popover,
     Focus,
@@ -486,6 +489,12 @@ impl Parser<'_, '_> {
             "focus-visible" => Simple::Live(LiveState::FocusVisible, self.live.clone()),
             "hover" => Simple::Live(LiveState::Hover, self.live.clone()),
             "active" => Simple::Live(LiveState::Active, self.live.clone()),
+            "target" => Simple::Live(LiveState::Target, self.live.clone()),
+            "user-valid" => Simple::Live(LiveState::UserValid, self.live.clone()),
+            "user-invalid" => Simple::Live(LiveState::UserInvalid, self.live.clone()),
+            "fullscreen" | "-webkit-full-screen" => {
+                Simple::Live(LiveState::Fullscreen, self.live.clone())
+            }
             "open" => Simple::Open,
             "has-slotted" => Simple::HasSlotted,
             "heading" => Simple::Heading(Vec::new()),
@@ -1451,9 +1460,13 @@ fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
             LiveState::Popover => live.is_popover(el),
             LiveState::Focus => live.focused() == Some(el),
             LiveState::FocusWithin => live.has_focus_within(doc, el),
-            LiveState::FocusVisible => live.has_visible_focus(el),
-            LiveState::Hover => live.is_hovered(doc, el),
-            LiveState::Active => live.is_active(doc, el),
+            LiveState::FocusVisible => live.has_visible_focus(el) || live.user(el).focus_visible,
+            LiveState::Hover => live.is_hovered(doc, el) || live.user(el).hover,
+            LiveState::Active => live.is_active(doc, el) || live.user(el).active,
+            LiveState::Target => live.user(el).target,
+            LiveState::UserValid => live.user(el).user_valid,
+            LiveState::UserInvalid => live.user(el).user_invalid,
+            LiveState::Fullscreen => live.fullscreen.get() == Some(el) || live.user(el).fullscreen,
             LiveState::Playing => is_media(doc, el) && live.is_playing(el),
             LiveState::Paused => is_media(doc, el) && !live.is_playing(el),
         },

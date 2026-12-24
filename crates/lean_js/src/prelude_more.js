@@ -32,7 +32,7 @@
   // that is not Object.
   values.EventTarget = EventTarget;
   for (const [names, parent] of [
-    ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges Touch '
+    ['ResizeObserverEntry ResizeObserverSize IdleDeadline TimeRanges Touch '
       + 'PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
     ['Screen ScreenOrientation VisualViewport', 'EventTarget'],

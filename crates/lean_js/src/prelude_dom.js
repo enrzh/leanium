@@ -1626,7 +1626,7 @@
     get shadowRoot() { return native.shadowRoot(this, false); },
     attachShadow(init) { return attachShadow(this, init); },
     get assignedSlot() { return native.assignedSlot(this); },
-    async requestFullscreen() { throw new TypeError('fullscreen is not supported'); },
+    requestFullscreen(options = undefined) { return fullscreen().enter(this, options); },
     requestPointerLock() {},
   });
   reflect.string(Element.prototype, 'slot');
@@ -1717,6 +1717,54 @@
     });
   }
 
+  // ----- fullscreen -----
+
+  const fullscreenIn = (root) => {
+    const now = native.fullscreen(0);
+    if (now === null || !now.isConnected) return null;
+    const seen = native.retarget(now, root);
+    return seen.getRootNode() === root ? seen : null;
+  };
+  const fullscreen = () => fullscreen.made ??= (() => {
+    // Promises until the host says what has become of it: `[element or null, resolve, reject]`.
+    let waiting = [];
+    const fire = (type, element) => dispatch(element !== null && element.isConnected ? element : document, new Event(type, { bubbles: true, composed: true }), true);
+    const refuse = (element, reject) => {
+      later(() => fire('fullscreenerror', element));
+      reject(new TypeError('the element cannot fill the screen'));
+    };
+    internals.fullscreenChanged = (to) => {
+      const old = native.fullscreen(0);
+      native.fullscreen(3, to);
+      if (old !== to) fire('fullscreenchange', to ?? old);
+      const all = waiting;
+      waiting = [];
+      for (const [element, resolve, reject] of all) if (element === to) resolve(); else refuse(element, reject);
+    };
+    return {
+      enter: (element, options) => new Promise((resolve, reject) => {
+        const { navigationUI } = options ?? {};
+        if (navigationUI !== undefined && !['auto', 'show', 'hide'].includes(`${navigationUI}`)) throw new TypeError(`'${navigationUI}' is not a kind of navigation UI`);
+        const possible = element.isConnected && element.ownerDocument === document && element.localName !== 'dialog'
+          && /^http:\/\/www\.w3\.org\/(?:1999\/xhtml|2000\/svg|1998\/Math\/MathML)$/.test(element.namespaceURI)
+          && !native.topLayer(0).includes(element) && native.fullscreen(1);
+        if (possible && native.fullscreen(0) === element) return resolve();
+        if (!possible) return refuse(element, reject);
+        // The host may answer at once.
+        const one = [element, resolve, reject];
+        waiting.push(one);
+        if (native.fullscreen(2, element)) return undefined;
+        waiting = waiting.filter((w) => w !== one);
+        return refuse(element, reject);
+      }),
+      leave: (doc) => new Promise((resolve, reject) => {
+        if (doc !== document || native.fullscreen(0) === null) throw new TypeError('no element fills the screen');
+        waiting.push([null, resolve, reject]);
+        if (!native.fullscreen(2, null)) internals.fullscreenChanged(null);
+      }),
+    };
+  })();
+
   const focusEvents = (target, names, relatedTarget) => {
     for (const name of names) {
       const bubbles = name.startsWith('focus') && name !== 'focus';
@@ -1741,15 +1789,25 @@
     native.focused(0, to);
     focusEvents(to, ['focus', 'focusin'], old);
   };
+  const isInert = (e) => {
+    let modal;
+    const top = native.topLayer(0);
+    for (let i = top.length - 2; i >= 0 && modal === undefined; i -= 2) if (top[i + 1] === 1) modal = top[i];
+    for (let x = e; x; x = x.assignedSlot ?? x.parentElement ?? x.getRootNode().host) {
+      if (x === modal) return x.hasAttribute('inert');
+      if (x.hasAttribute('inert') && x instanceof HTMLElement) return true;
+    }
+    return modal !== undefined;
+  };
   const focusMembers = {
     focus() {
       const root = native.shadowRoot(this, true);
       if (root?.delegatesFocus) {
         // Not if the focus is in there already.
-        if (!root.activeElement) [...root.querySelectorAll('*')].find(focusable)?.focus();
+        if (!root.activeElement) [...root.querySelectorAll('*')].find((e) => focusable(e) && !isInert(e))?.focus();
         return;
       }
-      if (this.isConnected && focusable(this)) moveFocus(this);
+      if (this.isConnected && focusable(this) && !isInert(this)) moveFocus(this);
     },
     blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
@@ -1869,6 +1927,28 @@
     const id = element.getAttribute('form');
     return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
   };
+  // `validity` of an element: `flags()` is what is wrong now.
+  const validities = new WeakMap();
+  const validityOf = (element, flags) => {
+    let state = validities.get(element);
+    if (state === undefined) validities.set(element, state = new (the('ValidityState'))(only, flags));
+    return state;
+  };
+  lazy('ValidityState', () => {
+    class ValidityState {
+      #flags;
+      constructor(...[key, flags]) { guard(key); this.#flags = flags; }
+      static { internals.validityFlag = (v, name) => !!v.#flags()[name]; }
+      get valid() {
+        const now = this.#flags();
+        return !FLAGS.some((name) => now[name]);
+      }
+    }
+    const FLAGS = 'valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError'.split(' ');
+    for (const name of FLAGS) define(ValidityState.prototype, { get [name]() { return internals.validityFlag(this, name); } });
+    tag(ValidityState);
+    return ValidityState;
+  });
   section('ElementInternals', () => {
     class ElementInternals {
       #element; #value = null; #flags = {}; #message = '';
@@ -1900,12 +1980,7 @@
       get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
       get validity() {
         this.#inForm();
-        const flags = this.#flags;
-        const state = {};
-        for (const name of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
-          'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError']) state[name] = !!flags[name];
-        state.valid = !Object.values(state).includes(true);
-        return as('ValidityState', state);
+        return validityOf(this.#element, () => this.#flags);
       }
       get validationMessage() { this.#inForm(); return this.#message; }
       setFormValue(value) {
@@ -1954,7 +2029,7 @@
     },
     get adoptedStyleSheets() { return adoptedBy(this).proxy; },
     set adoptedStyleSheets(v) { adoptedBy(this).replace(v); },
-    get fullscreenElement() { return null; },
+    get fullscreenElement() { return fullscreenIn(this); },
     get pointerLockElement() { return null; },
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
     elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); },
@@ -3091,8 +3166,8 @@
     get lastModified() { return new Date(timeOrigin).toLocaleString('en-US'); },
     get visibilityState() { return 'visible'; },
     get hidden() { return false; },
-    get fullscreenElement() { return null; },
-    get fullscreenEnabled() { return false; },
+    get fullscreenElement() { return fullscreenIn(this); },
+    get fullscreenEnabled() { return this === document && native.fullscreen(1); },
     get pointerLockElement() { return null; },
     get activeElement() {
       const active = native.focused(0);
@@ -3203,7 +3278,7 @@
     execCommand() { return false; },
     queryCommandSupported() { return false; },
     queryCommandEnabled() { return false; },
-    async exitFullscreen() {},
+    exitFullscreen() { return fullscreen().leave(this); },
     write(...text) {
       text = text.join('');
       canWrite(this);
