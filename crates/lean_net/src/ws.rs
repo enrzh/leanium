@@ -1203,7 +1203,7 @@ impl Inflater {
                 return Err(InflateError::TooBig);
             }
             if out.capacity() - out.len() < 1024 {
-                out.reserve_exact(64 * 1024.min(max + 1 - out.len()).max(1024));
+                out.reserve_exact((max + 1 - out.len()).clamp(1024, 64 * 1024));
             }
             let (before_in, before_out) = (d.total_in(), d.total_out());
             let room = out.capacity() - out.len();
