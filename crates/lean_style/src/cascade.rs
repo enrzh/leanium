@@ -217,10 +217,24 @@ impl Styler {
             rest.apply(P::ColorScheme, &mut style);
         }
         rest.values.dark = style.fine().color_scheme.is_dark(self.dark);
+        // Lengths can depend on this, too.
+        if cascade.winner(P::LineHeight).is_some() {
+            match cascade.is_font_shorthand(P::LineHeight) {
+                true => font.apply(P::LineHeight, &mut style),
+                false => {
+                    rest.apply(P::LineHeight, &mut style);
+                    rest.late.clear();
+                }
+            }
+        }
+        rest.values.line.0 = line(&style);
+        if is_root {
+            rest.values.line.1 = rest.values.line.0;
+        }
         let mut parts = false;
         for &id in &cascade.touched {
             match id {
-                P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
+                P::LineHeight | P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
                 P::BackgroundPositionX | P::BackgroundPositionY => parts = true,
                 // The `font` shorthand is relative to the parent as a whole.
                 _ if cascade.is_font_shorthand(id) => font.apply(id, &mut style),
@@ -279,6 +293,11 @@ impl Styler {
             style,
         }
     }
+}
+
+/// See [`Cx::line`].
+pub(crate) fn line(s: &ComputedStyle) -> f32 {
+    s.text.line_height.px(s.text.font_size)
 }
 
 const PROPERTY_COUNT: usize = PropertyId::ALL.len();
@@ -568,6 +587,10 @@ impl<'c, 's> Resolver<'c, 's> {
                 medium
             } else {
                 styler.root_font_size
+            },
+            line: match line(parent) {
+                own if is_root => (own, own),
+                own => (own, styler.root_line),
             },
             viewport: styler.viewport,
             container: styler

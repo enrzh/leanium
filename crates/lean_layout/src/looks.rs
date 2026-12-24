@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use lean_paint::{Color, FontFeature, FontRequest, FontVariation};
 use lean_style::{
-    BackgroundBox, ClipMargin, ComputedStyle, FineStyle, FontKerning, FontVariantPosition,
+    BackgroundBox, ComputedStyle, Contain, FineStyle, FontKerning, FontVariantPosition,
     OpticalSizing, Overflow, TextStyle,
 };
 
@@ -142,18 +142,54 @@ pub fn underline_offset(st: &ComputedStyle) -> Option<f32> {
     Some(finite(offset.resolve(st.text.font_size)).clamp(-FAR, FAR))
 }
 
-/// How the area that a clipping box shows is not simply its padding box:
-/// `overflow-clip-margin`, which only counts where nothing can be scrolled.
+/// What a clipping box shows if it is not simply its padding box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown {
+    /// The box it counts from.
+    pub from: BackgroundBox,
+    /// How much more there is to the left and right, above and below.
+    pub more: [f32; 2],
+}
+
+impl Shown {
+    /// Whether nothing is cut off in one of the directions.
+    pub fn is_open(&self) -> bool {
+        self.more.contains(&OPEN)
+    }
+}
+
+/// Further than anything goes, in px.
+const OPEN: f32 = 1e7;
+
+/// How the area that a clipping box shows is not its padding box: because of
+/// `overflow-clip-margin`, which only counts where nothing can be scrolled, or
+/// if only one direction has `overflow: clip`.
 #[inline]
-pub fn clip_margin(st: &ComputedStyle) -> Option<ClipMargin> {
-    let m = st.rare.extra.as_deref()?.overflow_clip_margin;
-    let scrolls = |o| !matches!(o, Overflow::Visible | Overflow::Clip);
-    let usual = m.from == BackgroundBox::PaddingBox && m.margin == 0.0;
-    let ignored = usual || scrolls(st.layout.overflow_x) || scrolls(st.layout.overflow_y);
-    (!ignored && crate::build::clips(st)).then_some(ClipMargin {
-        margin: finite(m.margin).clamp(0.0, FAR),
-        ..m
-    })
+pub fn shown(st: &ComputedStyle) -> Option<Shown> {
+    let l = &st.layout;
+    let one = (l.overflow_x == Overflow::Visible) != (l.overflow_y == Overflow::Visible);
+    match one || st.rare.extra.is_some() {
+        true => shown_more(st),
+        false => None,
+    }
+}
+
+#[inline(never)]
+fn shown_more(st: &ComputedStyle) -> Option<Shown> {
+    let m = st.extra().overflow_clip_margin;
+    let both = [st.layout.overflow_x, st.layout.overflow_y];
+    let scrolls = |o: &Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+    if both.iter().any(scrolls) || !crate::build::clips(st) {
+        return None;
+    }
+    let all = st.contains().has(Contain::PAINT);
+    let margin = finite(m.margin).clamp(0.0, FAR);
+    let more = both.map(|o| match o == Overflow::Visible && !all {
+        true => OPEN,
+        false => margin,
+    });
+    let from = m.from;
+    (from != BackgroundBox::PaddingBox || more != [0.0; 2]).then_some(Shown { from, more })
 }
 
 /// Lines and outlines do not get further from their text, in px.

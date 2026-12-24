@@ -32,6 +32,15 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
         || st.is_isolated()
 }
 
+/// The level that a stacking context is painted on. Only positioned boxes and
+/// items have a `z-index`; others may be such roots because of other properties.
+fn level(st: &ComputedStyle, item: bool) -> i32 {
+    match st.layout.z_index {
+        ZIndex::Index(z) if item || st.layout.position != Position::Static => z,
+        _ => 0,
+    }
+}
+
 pub fn is_item(t: &Tree, id: u32) -> bool {
     let p = t.b(id).parent;
     p != NONE && matches!(t.b(p).kind, Kind::Flex | Kind::Grid)
@@ -143,11 +152,12 @@ impl Reach {
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
     }
     /// What of it is in a box or up to a distance around that.
-    fn within(&self, b: &BoxRec, far: f32) -> Reach {
+    fn within(&self, b: &BoxRec, [fx, fy]: [f32; 2]) -> Reach {
         let v = self.0;
-        let of = |v: f32, long: f32| v.clamp(-far, long.max(0.0) + far);
+        let of = |v: f32, long: f32, far: f32| v.clamp(-far, long.max(0.0) + far);
+        let (x, y) = (|v| of(v, b.w, fx), |v| of(v, b.h, fy));
         match v[0] <= v[2] && v[1] <= v[3] {
-            true => Reach([of(v[0], b.w), of(v[1], b.h), of(v[2], b.w), of(v[3], b.h)]),
+            true => Reach([x(v[0]), y(v[1]), x(v[2]), y(v[3])]),
             false => Reach::NONE,
         }
     }
@@ -382,11 +392,10 @@ impl Walk {
                     t.blends |= st.rare.mix_blend_mode != BlendMode::Normal;
                     t.sticky |= st.layout.position == Position::Sticky;
                     t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
-                    let z = match st.layout.z_index {
-                        // The top layer; the order in the tree does the rest.
-                        _ if st.layout.overlay && context == 0 => i32::MAX,
-                        ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
-                        _ => 0,
+                    // The top layer; the order in the tree does the rest.
+                    let z = match st.layout.overlay && context == 0 {
+                        true => i32::MAX,
+                        false => level(st, is_item(t, id)),
                     };
                     layer = push(
                         &mut t.layers,
@@ -436,11 +445,15 @@ impl Walk {
                     let id = done.id;
                     t.scrollers.push(Scroller { id, w, h, x, y });
                 }
-                let inside = std::mem::replace(&mut ink, own_reach(&b, st, true));
-                if let Some(m) = crate::looks::clip_margin(st) {
-                    ink.merge(inside.within(&b, m.margin), 0.0, 0.0);
+                let (own, plain) = own_reach(&b, st);
+                let inside = std::mem::replace(&mut ink, own);
+                let around = std::mem::replace(&mut scroll, plain);
+                if let Some(m) = crate::looks::shown(st) {
+                    ink.merge(inside.within(&b, m.more), 0.0, 0.0);
+                    if m.is_open() {
+                        scroll.merge(around.within(&b, m.more), 0.0, 0.0);
+                    }
                 }
-                scroll = own_reach(&b, st, false);
             }
             let i = ink.0;
             if !record {
@@ -462,8 +475,8 @@ impl Walk {
                 if context {
                     if !b.has(CLIP) {
                         all.merge(layers, 0.0, 0.0);
-                    } else if let Some(m) = crate::looks::clip_margin(st) {
-                        all.merge(layers.within(&b, m.margin), 0.0, 0.0);
+                    } else if let Some(m) = crate::looks::shown(st) {
+                        all.merge(layers.within(&b, m.more), 0.0, 0.0);
                     }
                     layers = Reach::NONE;
                 }
@@ -677,43 +690,43 @@ pub fn compact(t: &mut Tree) {
     (t.lines, t.frags) = (lines, frags);
 }
 
+/// How far a box itself reaches, with what is painted around it and without.
 #[inline(always)]
-fn own_reach(b: &BoxRec, st: &ComputedStyle, ink: bool) -> Reach {
+fn own_reach(b: &BoxRec, st: &ComputedStyle) -> (Reach, Reach) {
     let mut r = Reach::NONE;
     if b.kind == Kind::Inline {
-        return r;
+        return (r, r);
     }
     r.add(0.0, 0.0, b.w, b.h);
-    if ink {
-        for s in st.rare.box_shadow.iter().filter(|s| !s.inset) {
-            let d = s.blur + s.spread.max(0.0);
-            r.add(s.x - d, s.y - d, b.w + s.x + d, b.h + s.y + d);
-        }
-        if crate::border_image::has(st) {
-            let o = crate::border_image::outset(st);
-            r.add(-o[3], -o[0], b.w + o[1], b.h + o[2]);
-        }
-        let o = st.rare.outline_width + st.rare.outline_offset.max(0.0);
-        if st.rare.outline_width > 0.0 {
-            r.add(-o, -o, b.w + o, b.h + o);
-        }
-        if b.has(MARKER) {
-            let size = st.text.font_size;
-            // The first line may be flat, with the marker above the item.
-            r.add(-4.0 * size, -size, b.w + 4.0 * size, b.h.max(size * 1.5));
-        }
+    let plain = r;
+    for s in st.rare.box_shadow.iter().filter(|s| !s.inset) {
+        let d = s.blur + s.spread.max(0.0);
+        r.add(s.x - d, s.y - d, b.w + s.x + d, b.h + s.y + d);
     }
-    r
+    if crate::border_image::has(st) {
+        let o = crate::border_image::outset(st);
+        r.add(-o[3], -o[0], b.w + o[1], b.h + o[2]);
+    }
+    let o = st.rare.outline_width + st.rare.outline_offset.max(0.0);
+    if st.rare.outline_width > 0.0 {
+        r.add(-o, -o, b.w + o, b.h + o);
+    }
+    if b.has(MARKER) {
+        let size = st.text.font_size;
+        // The first line may be flat, with the marker above the item.
+        r.add(-4.0 * size, -size, b.w + 4.0 * size, b.h.max(size * 1.5));
+    }
+    (r, plain)
 }
 
 fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
     let b = t.b(id);
     let st = &styles[b.style as usize];
-    let mut ink = own_reach(b, st, true);
+    let (mut ink, plain) = own_reach(b, st);
     // What a clipping box scrolls is its content only.
     let mut scroll = match b.has(CLIP) {
         true => Reach::NONE,
-        false => own_reach(b, st, false),
+        false => plain,
     };
     let (mut spread, mut more, mut known) = (0.0f32, 0.0, (NONE, NONE));
     if b.has(INLINE_KIDS) {

@@ -93,6 +93,8 @@ input, textarea, select { background-color: Field }
 /* Layout rounds the corners of controls that keep these borders and colours,
    and draws the wide ones as thin lines. */
 input { padding: 1px 2px; border: 2px solid #8c9097; white-space: pre; overflow: clip }
+/* All of the text can be seen while it is edited. */
+input:focus, textarea:focus { text-overflow: clip !important }
 textarea { vertical-align: text-bottom; padding: 2px; border: 1px solid #8c9097; font-family: monospace; white-space: pre-wrap; overflow: auto; overflow-wrap: break-word }
 select { padding: 0; border: 1px solid #8c9097; box-sizing: border-box; white-space: pre; cursor: default }
 option { display: block; white-space: nowrap }

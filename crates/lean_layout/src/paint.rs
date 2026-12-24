@@ -296,17 +296,27 @@ impl<'a> Painter<'a> {
     }
 
     fn containing_width(&self, id: u32) -> f32 {
-        let f = self.t.frame_of(id);
-        if f == NONE {
-            return self.r.viewport.width;
+        // Paddings in percent there go by the next box around, and so on.
+        let mut around = Vec::new();
+        let mut at = self.t.frame_of(id);
+        while at != NONE && around.len() < 32 {
+            around.push(at);
+            let p = self.st(at).padding();
+            if !(p.left.has_percent() || p.right.has_percent()) {
+                break;
+            }
+            at = self.t.frame_of(at);
         }
-        let b = self.t.b(f);
-        let v = &self.st(f).visual;
-        let p = self.st(f).padding();
-        let px = |l: &LengthPercentage| l.to_px().unwrap_or(0.0);
-        let bars = crate::finish::gutter(self.t, f, self.st(f));
-        let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
-        (b.w - edges - px(p.left) - px(p.right)).max(0.0)
+        let mut width = self.r.viewport.width;
+        for f in around.into_iter().rev() {
+            let st = self.st(f);
+            let (v, p) = (&st.visual, st.padding());
+            let px = |l: &LengthPercentage| finite(l.resolve(width)).max(0.0);
+            let bars = crate::finish::gutter(self.t, f, st);
+            let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
+            width = (self.t.b(f).w - edges - px(p.left) - px(p.right)).max(0.0);
+        }
+        width
     }
 
     fn rect(&self, id: u32, x: f32, y: f32) -> Rect {
@@ -343,27 +353,30 @@ impl<'a> Painter<'a> {
             (r.width - by[1] - by[3]).max(0.0),
             (r.height - by[0] - by[2]).max(0.0),
         );
-        let mut shape = (area, by);
-        if let Some(m) = looks::clip_margin(st) {
+        let (mut shape, mut corners) = ((area, by), radii(st, r));
+        if let Some(m) = looks::shown(st) {
             shape = self.wider_clip(id, r, m);
+            if m.is_open() {
+                corners = CornerRadii::ZERO;
+            }
         }
         let (area, by) = shape;
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
-        let round = inner_radii(radii(st, r), by);
+        let round = inner_radii(corners, by);
         if let Some(a) = &mut self.apart {
             a.enter(area, round.is_zero());
         }
         self.list.push_clip_rounded_rect(area, round);
     }
 
-    /// The area that a box with an `overflow-clip-margin` shows, and how far
-    /// that is inside of its border box `r` on each side.
+    /// The area that such a box shows, and how far that is inside of its
+    /// border box `r` on each side.
     #[cold]
-    fn wider_clip(&self, id: u32, r: Rect, m: lean_style::ClipMargin) -> (Rect, [f32; 4]) {
+    fn wider_clip(&self, id: u32, r: Rect, m: looks::Shown) -> (Rect, [f32; 4]) {
         let (area, _) = clip_area(r, CornerRadii::ZERO, &self.edges(id), m.from);
-        let area = area.inflate(m.margin);
+        let area = wider(area, m.more);
         let by = [
             area.y - r.y,
             r.right() - area.right(),
@@ -376,8 +389,8 @@ impl<'a> Painter<'a> {
     /// Whether what a clipping box with border box `r` shows of its content
     /// may be in view.
     fn shows_inside(&self, id: u32, r: Rect) -> bool {
-        let more = looks::clip_margin(self.st(id)).map_or(0.0, |m| m.margin);
-        intersect(r.inflate(more), self.visible).is_some()
+        let more = looks::shown(self.st(id)).map_or([0.0; 2], |m| m.more);
+        intersect(wider(r, more), self.visible).is_some()
     }
 
     /// Clips to the `clip-path`, if there is one.
@@ -458,6 +471,41 @@ impl<'a> Painter<'a> {
             None => self.list.push_clip_path(path),
         }
         true
+    }
+
+    /// Clips to a plain area.
+    fn enter_area(&mut self, area: Rect) {
+        match &mut self.probe {
+            Some(p) => p.enter(area),
+            None => self.list.push_clip_rect(area),
+        }
+        if let Some(a) = &mut self.apart {
+            a.enter(area, true);
+        }
+    }
+
+    /// Where a float at a place shows if the content of the `line-clamp` around
+    /// it ends before it: above that, however far to the sides.
+    fn clamp_area(&self, id: u32, x: f32, y: f32) -> Option<Rect> {
+        if !self.t.clamps_floats || !self.t.b(id).has(FLOAT) {
+            return None;
+        }
+        let mut at = self.t.b(id).parent;
+        while at != NONE && !crate::clamp::holds_floats(self.st(at)) {
+            if self.t.b(at).has(FLOAT | ABS | CLIP | ATOMIC) {
+                return None;
+            }
+            at = self.t.b(at).parent;
+        }
+        if at == NONE {
+            return None;
+        }
+        const FAR: f32 = 65536.0;
+        let e = self.edges(at);
+        let top = y - self.t.offset_to(id, at).1;
+        let end = top + self.t.b(at).h - e.bottom();
+        (y + self.t.b(id).h > end || self.t.b(id).has(OVERFLOWS))
+            .then(|| Rect::new(x - FAR / 2.0, end - FAR, FAR, FAR))
     }
 
     fn unclip(&mut self) {
@@ -557,7 +605,10 @@ impl<'a> Painter<'a> {
         if !held
             && self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
-            && (b.first == NONE || b.has(CLIP) || !context || self.layers(id).is_empty())
+            && (b.first == NONE
+                || b.has(CLIP) && looks::shown(st).is_none()
+                || !context
+                || self.layers(id).is_empty())
         {
             self.back_to(around);
             return;
@@ -579,13 +630,10 @@ impl<'a> Painter<'a> {
                 Turn::None => area,
                 _ => turn.back_about(r).map_rect(&area),
             };
-            match &mut self.probe {
-                Some(p) => p.enter(area),
-                None => self.list.push_clip_rect(area),
-            }
-            if let Some(a) = &mut self.apart {
-                a.enter(area, true);
-            }
+            self.enter_area(area);
+            cut = true;
+        } else if let Some(area) = self.clamp_area(id, fixed.0, fixed.1) {
+            self.enter_area(area);
             cut = true;
         }
         let opacity = st.rare.opacity;
@@ -1283,8 +1331,16 @@ impl<'a> Painter<'a> {
                 _ => (x + k.x, y + k.y),
             };
             if k.has(FLOAT) {
-                if !self.hidden(at, self.rect(at, kx, ky)) {
-                    self.atomic(at, kx, ky);
+                if self.hidden(at, self.rect(at, kx, ky)) {
+                    continue;
+                }
+                let area = self.clamp_area(at, kx, ky);
+                if let Some(area) = area {
+                    self.enter_area(area);
+                }
+                self.atomic(at, kx, ky);
+                if area.is_some() {
+                    self.unclip();
                 }
             } else if k.has(FLOATS_IN) && !k.has(CLIP | ATOMIC) {
                 deep(|| self.floats(at, kx, ky));
@@ -2168,4 +2224,9 @@ fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
         }
     }
     (before, after)
+}
+
+/// Moves the sides of a rectangle out.
+fn wider(r: Rect, [x, y]: [f32; 2]) -> Rect {
+    Rect::new(r.x - x, r.y - y, r.width + 2.0 * x, r.height + 2.0 * y)
 }

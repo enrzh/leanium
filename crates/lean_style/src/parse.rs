@@ -38,6 +38,8 @@ pub(crate) struct Cx<'a> {
     /// Advance of the digit zero and height of an x in em, for `ch` and `ex`.
     pub zero: (f32, f32),
     pub rem: f32,
+    /// The height of a line of the element and of the root element, in px.
+    pub line: (f32, f32),
     pub viewport: (f32, f32),
     /// What `cqw` and `cqh` are a hundredth of.
     pub container: (f32, f32),
@@ -105,6 +107,7 @@ impl<'a> Cx<'a> {
             em: 16.0,
             zero: (0.5, 0.5),
             rem: 16.0,
+            line: (19.2, 19.2),
             viewport: (1280.0, 720.0),
             container: (1280.0, 720.0),
             medium: 16.0,
@@ -130,6 +133,7 @@ impl<'a> Cx<'a> {
             em,
             zero: self.zero,
             rem: self.rem,
+            line: self.line,
             viewport: self.viewport,
             container: self.container,
             medium: self.medium,
@@ -185,7 +189,8 @@ impl<'a> Cx<'a> {
         } else if u("ic") {
             self.em()
         } else if u("lh") {
-            self.em() * 1.2
+            self.size_relative.set(true);
+            dep(self.line.0)
         } else if u("rex") || u("rch") {
             dep(self.rem) * 0.5
         } else if u("rcap") {
@@ -193,7 +198,7 @@ impl<'a> Cx<'a> {
         } else if u("ric") {
             dep(self.rem)
         } else if u("rlh") {
-            dep(self.rem) * 1.2
+            dep(self.line.1)
         } else {
             // Viewport units with optional s/l/d prefix, and container units.
             let b = unit.as_bytes();
@@ -999,21 +1004,30 @@ pub(crate) fn block_ellipsis(input: &mut Parser, _: &Cx) -> Res<Option<ThinStr>>
     if try_word(input, "no-ellipsis") {
         return Ok(None);
     }
-    if try_word(input, "auto") {
+    if try_word(input, "ellipsis") {
         return Ok(Some("\u{2026}".into()));
     }
     Ok(Some(input.expect_string()?.as_ref().into()))
 }
 
 /// `max-lines`.
-pub(crate) fn max_lines(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
-    if try_word(input, "none") {
-        return Ok(None);
-    }
-    match integer(input, cx)? {
-        n if n > 0 => Ok(Some(n as u32)),
+pub(crate) fn max_lines(input: &mut Parser, cx: &Cx) -> Res<MaxLines> {
+    let early = try_word(input, "auto");
+    let count = |i: &mut Parser| match integer(i, cx)? {
+        n if n > 0 => Ok(n as u32),
         _ => err(),
-    }
+    };
+    let n = match early {
+        true => match input.try_parse(count) {
+            Ok(n) => n,
+            Err(_) => return Ok(MaxLines::Auto),
+        },
+        false => count(input)?,
+    };
+    Ok(match early || try_word(input, "auto") {
+        true => MaxLines::CountOrAuto(n),
+        false => MaxLines::Count(n),
+    })
 }
 
 pub(crate) fn text_align(input: &mut Parser, cx: &Cx) -> Res<TextAlign> {
