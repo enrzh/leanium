@@ -61,6 +61,13 @@ const SLICE: Duration = Duration::from_millis(2);
 const AHEAD: u32 = 4;
 /// A page whose next timer is at least this far away counts as quiet.
 const QUIET: Duration = Duration::from_millis(50);
+/// Counting the memory of a page takes about a millisecond, so it is not done
+/// more often than this,
+const REPORTS: Duration = Duration::from_secs(1);
+/// and only after the page had nothing to do for this time,
+const CALM: Duration = Duration::from_millis(200);
+/// unless the figures are this old. What gives up memory is told at once.
+const STALE: Duration = Duration::from_secs(5);
 
 /// Identifies a loaded document; unique in the process.
 pub type PageId = u64;
@@ -450,12 +457,19 @@ fn run(
         direction: 1,
         prepared: false,
         report: true,
+        reported: None,
+        acted: now,
         forms,
         spent: now - started,
     };
     w.start();
     w.serve();
     *fonts = w.session.close();
+}
+
+/// When memory figures are sent again.
+fn report_due(last: Instant, acted: Instant) -> Instant {
+    (last + REPORTS).max((acted + CALM).min(last + STALE))
 }
 
 /// The current layout.
@@ -523,6 +537,10 @@ struct Worker<'a, 'p> {
     prepared: bool,
     /// Memory figures changed since they were last sent.
     report: bool,
+    /// When that was. `None` if the next ones are urgent.
+    reported: Option<Instant>,
+    /// When the page last had something to do.
+    acted: Instant,
     /// What is still to be filled in.
     forms: Vec<FormValue>,
     /// Time the last update of the page took.
@@ -567,6 +585,7 @@ impl Worker<'_, '_> {
                 (request, rows, s.shown)
             };
             if let Some((number, request)) = request {
+                self.acted = Instant::now();
                 self.answer(number, request);
                 continue;
             }
@@ -646,7 +665,9 @@ impl Worker<'_, '_> {
                     self.session.restore_form(forms);
                     continue;
                 }
-                self.rest();
+                let report = self.rest(now);
+                self.sleep(until.into_iter().chain(report).min(), quiet);
+                continue;
             }
             self.sleep(until, quiet);
         }
@@ -671,15 +692,33 @@ impl Worker<'_, '_> {
         s.quiet = false;
     }
 
-    /// Before sleeping: sends memory figures.
-    fn rest(&mut self) {
+    /// Before sleeping: sends memory figures, or tells when to do so.
+    fn rest(&mut self, now: Instant) -> Option<Instant> {
         if self.visible && !std::mem::replace(&mut self.prepared, true) {
             self.session.prepare();
         }
-        if std::mem::take(&mut self.report) {
-            let memory = self.session.memory();
-            self.post.send(PageEvent::Memory(memory));
+        if !self.report {
+            return None;
         }
+        let due = self.reported.map(|last| report_due(last, self.acted));
+        if due.is_some_and(|t| t > now) {
+            return due;
+        }
+        (self.report, self.reported) = (false, Some(now));
+        let memory = self.session.memory();
+        self.post.send(PageEvent::Memory(memory));
+        None
+    }
+
+    /// The page may take more or less memory than before.
+    fn changed(&mut self) {
+        self.report = true;
+        self.acted = Instant::now();
+    }
+
+    /// The page gave up memory. The window may be waiting for that.
+    fn report_now(&mut self) {
+        (self.report, self.reported) = (true, None);
     }
 
     /// After an attempt to freeze the page.
@@ -687,7 +726,7 @@ impl Worker<'_, '_> {
         let frozen = self.session.is_frozen();
         if frozen {
             lean_sys::release_free_memory();
-            self.report = true;
+            self.report_now();
         }
         self.post.send(PageEvent::Frozen(frozen));
     }
@@ -738,7 +777,7 @@ impl Worker<'_, '_> {
             }
             Request::Relieve(pressure) => {
                 relieve(pressure, None, Some(&mut self.session));
-                self.report = true;
+                self.report_now();
             }
             Request::Part => {
                 let hold = self.session.hold();
@@ -763,7 +802,7 @@ impl Worker<'_, '_> {
         self.unfilled = false;
         self.session.drop_caches();
         lean_sys::release_free_memory();
-        self.report = true;
+        self.report_now();
     }
 
     /// Records again what [`hide`](Self::hide) has dropped.
@@ -789,7 +828,7 @@ impl Worker<'_, '_> {
             self.post.send(PageEvent::Overlay(overlay));
         }
         for update in self.session.take_updates() {
-            self.report = true;
+            self.changed();
             self.post.send(PageEvent::Update(self.command, update));
         }
     }
@@ -875,7 +914,7 @@ impl Worker<'_, '_> {
 
     /// Sends a scene. `same` if only sticky boxes differ from the one before.
     fn send(&mut self, overlay: Overlay, same: bool) {
-        self.report = true;
+        self.changed();
         let viewport = self.laid.viewport;
         let boxes = match same {
             true => std::mem::take(&mut self.laid.boxes),
@@ -1035,7 +1074,7 @@ impl Worker<'_, '_> {
             });
             if let Some(band) = band {
                 scene.put(row, band);
-                self.report = true;
+                (self.report, self.acted) = (true, Instant::now());
             }
         }
     }
@@ -1054,5 +1093,20 @@ impl Worker<'_, '_> {
             Some((parts, band)) => laid.scene.put_layers(&parts, Some(band)),
             None => laid.scene.put_layers(&[], None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_is_counted_when_the_page_is_calm() {
+        let last = Instant::now();
+        let ms = |n| last + Duration::from_millis(n);
+        assert_eq!(report_due(last, last), ms(1000));
+        assert_eq!(report_due(last, ms(1500)), ms(1700));
+        // A page that never rests is counted all the same.
+        assert_eq!(report_due(last, ms(60_000)), ms(5000));
     }
 }
