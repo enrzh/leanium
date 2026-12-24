@@ -302,6 +302,16 @@ impl TileCache {
         self.cache.contains(key)
     }
 
+    /// Gives a new tile the name of an older one if both look the same, so
+    /// that nothing on screen is different. Ends at the first other pixel.
+    pub fn name(old: &Tile, new: &mut Tile) {
+        if let (Pixels::Bitmap(a), Pixels::Bitmap(b)) = (&old.pixels, &new.pixels) {
+            if (old.width, old.height) == (new.width, new.height) && a[..] == b[..] {
+                new.id = old.id;
+            }
+        }
+    }
+
     /// Stores a tile. To stay within the budget, the tiles farthest from
     /// `view` go first, so what is on screen is never replaced by what is not.
     /// Returns false if the new tile itself is the farthest and was dropped.

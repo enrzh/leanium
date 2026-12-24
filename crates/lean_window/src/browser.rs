@@ -2246,10 +2246,24 @@ impl Browser {
             (None, Some(Loading { info: Some(i), scroll, .. })) => view_of(i, *scroll, area),
             _ => PxRect::default(),
         };
-        for (key, tile) in new {
+        // What is on screen in the place of a new one, which may look the same:
+        // a canvas is often drawn on again without a difference.
+        let older: Vec<(TileKey, TileKey)> = match t.shown.as_ref().filter(|_| !new.is_empty()) {
+            Some(s) => {
+                let spots = s.info.scene.spots(&visible(view, s.info.content_px)).into_iter().filter_map(|p| Some((p.key?, p.before?)));
+                let layers = s.info.scene.layers().into_iter().flatten().filter_map(|(_, key, before)| Some((key, before?)));
+                spots.chain(layers).collect()
+            }
+            None => Vec::new(),
+        };
+        for (key, mut tile) in new {
             // It may have been asked for so long ago that nobody needs it.
             if !self.tiles.keep.contains(&key) {
                 continue;
+            }
+            if let Some((_, old)) = older.iter().find(|o| o.0 == key) {
+                let old = if key.is_layer() { self.tiles.layers.get(old) } else { self.tiles.cache.get(old) };
+                old.inspect(|old| TileCache::name(old, &mut tile));
             }
             // One that is here already was painted without its images.
             let known = self.tiles.cache.contains(&key) || self.tiles.layers.contains_key(&key);

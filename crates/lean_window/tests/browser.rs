@@ -890,12 +890,17 @@ fn only_frames_that_look_different_are_handed_over() {
     // As a control, one that never stands still.
     let (smooth, _) = handed_over(&format!("{TURN}<div style='animation:r 1.6s linear infinite'></div>"));
     assert!(smooth > 15, "{smooth}");
+    let (canvas, _) = handed_over("<canvas id=c></canvas><script>let g=c.getContext('2d'),n=0;setInterval(()=>{g.fillStyle='#ff000'+n++%9;g.fillRect(n%100,0,1,1)},20)</script>");
+    assert!(canvas > 15, "{canvas}");
     // Out of view.
     let (away, drawn) = handed_over(&format!("{TURN}<p style='height:3000px'></p><div style='animation:r 1s linear infinite'></div>"));
     assert_eq!(away, 0, "of {drawn}");
     // The page is laid out again, but nothing of it can be seen.
     let tick = |what: &str, body: &str| format!("<body style='margin:0'>{body}<script>let n=0;setInterval(()=>{{n++;{what}}},20)</script>");
+    let canvas = "<canvas id=c></canvas><script>g=c.getContext('2d')</script>";
     for body in [
+        tick("g.fillStyle='red';g.fillRect(0,0,99,99)", canvas),
+        tick("g.fillStyle='red';g.fillRect(0,0,99,99)", &format!("<div style='position:fixed;top:0'>{canvas}</div>")),
         tick("p.textContent=n", "<div style='height:3000px'></div><p id=p>x</p>"),
         tick("p.textContent=n", "<p id=p>x</p><div style='position:absolute;inset:0;background:#0f0'></div>"),
         tick("p.style.width=n%50+'px'", "<p id=p style='opacity:0;height:20px'></p>"),
