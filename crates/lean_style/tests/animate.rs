@@ -1735,3 +1735,41 @@ fn keyframes_of_a_document_have_a_limit() {
     let bytes = p.map.memory_usage().other_bytes;
     assert!(bytes < 1_000_000, "{bytes}");
 }
+
+/// What a script sets is the time, whatever the clock says.
+#[test]
+fn times_that_are_set_are_exact_for_every_clock() {
+    let mut p = Page::new(
+        "<style>@keyframes k { 0%, 50% { filter: blur(20px) } 50.0001% { filter: blur(5px) } to { filter: blur(0) } }
+         #a { animation: k 1000ms linear }</style><p id=a>x",
+    );
+    p.tick(0.0);
+    let id = p.map.animations(&p.doc, &p.cx, None, true)[0];
+    // A script counts from where its document began.
+    let zero = 1234.567_89;
+    let mut now = 0.1;
+    for i in 0..5000 {
+        now += 0.123_456_7 * f64::from(i % 977) + 1.0 / 3.0;
+        p.cx.now = Some(now);
+        for rate in [1.0, -1.0, 0.3, 7.0] {
+            p.map.set_animation_rate(&p.cx, id, rate).unwrap();
+            for time in [500.0, 0.0, 333.25, 999.999] {
+                p.map.seek_animation(&p.cx, id, time).unwrap();
+                let info = p.map.animation(&p.cx, id).unwrap();
+                assert_eq!(info.current_time, Some(time), "{now} {rate}");
+                let start = (now - zero - time / rate) + zero;
+                p.map.set_animation_start(&p.cx, id, Some(start)).unwrap();
+                let info = p.map.animation(&p.cx, id).unwrap();
+                assert_eq!(info.current_time, Some(time), "{now} {rate}");
+            }
+        }
+        if i % 50 == 0 {
+            p.map.set_animation_rate(&p.cx, id, 1.0).unwrap();
+            p.map.seek_animation(&p.cx, id, 500.0).unwrap();
+            let moment = p.map.animation(&p.cx, id).unwrap().moment;
+            assert_eq!(moment.progress, Some(0.5));
+            p.tick(now);
+            assert_eq!(p.get("a", "filter"), "blur(20px)", "{now}");
+        }
+    }
+}
