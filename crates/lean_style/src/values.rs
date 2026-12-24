@@ -799,6 +799,20 @@ impl Align {
         (a, safe)
     }
 
+    /// The value as scripts see it when it is computed: `flex-start` and
+    /// `flex-end` are old names of `flow-start` and `flow-end`.
+    pub fn computed(self) -> Align {
+        match self {
+            Align::FlexStart => Align::FlowStart,
+            Align::FlexEnd => Align::FlowEnd,
+            Align::SafeFlexStart => Align::SafeFlowStart,
+            Align::SafeFlexEnd => Align::SafeFlowEnd,
+            Align::UnsafeFlexStart => Align::UnsafeFlowStart,
+            Align::UnsafeFlexEnd => Align::UnsafeFlowEnd,
+            a => a,
+        }
+    }
+
     /// Whether `unsafe` is in front: it is aligned as asked for, even if parts
     /// of it are out of reach then.
     pub fn is_unsafe(self) -> bool {
