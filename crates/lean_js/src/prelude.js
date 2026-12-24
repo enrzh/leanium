@@ -16,6 +16,9 @@
   const objectPrototype = Object.prototype;
   // For V8, an object that has been a prototype has one shape of its own, and
   // not one more for each of its properties, all of which stay.
+  // Functions that few pages need, in groups: see `RARE` in `bindings.rs`.
+  const rare = (n) => rare[n] ??= native.part(n);
+  setPrototypeOf(rare, null);
   create(native);
   // A page may replace the methods of every built-in, for its own document and
   // for others of its origin. So nothing that the page must not see, and no
@@ -182,7 +185,7 @@
       // Around shadow trees, more is known than the nodes with listeners.
       const plain = Array.isArray(path);
       const nodes = plain ? path : path.nodes;
-      const list = native.composedPath(plain ? path[0] : path.origin, this.#composed,
+      const list = rare(5).composedPath(plain ? path[0] : path.origin, this.#composed,
         plain ? null : path.related, this.#current === window ? document : this.#current);
       if (list === undefined) return nodes.slice();
       if (nodes[nodes.length - 1] === window) list[list.length] = window;
@@ -242,12 +245,9 @@
     const cls = { [name]: class extends parent {} }[name];
     for (const key in fields) {
       const fallback = fields[key];
-      defineProperty(cls.prototype, key, {
-        get() { return internals.field(this, key) ?? fallback; },
-        enumerable: true,
-        configurable: true,
-      });
+      define(cls.prototype, { get [key]() { return internals.field(this, key) ?? fallback; } });
     }
+    defineProperty(cls, 'length', { value: 1 });
     tag(cls, name);
     return cls;
   };
@@ -322,8 +322,8 @@
       CompositionEvent: ['UIEvent', { data: '' }],
       TextEvent: ['UIEvent', { data: '' }],
       TouchEvent: ['UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
-      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
-      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
+      AnimationEvent: ['Event', { animationName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
+      TransitionEvent: ['Event', { propertyName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
       ClipboardEvent: ['Event', { clipboardData: null }],
       ProgressEvent: ['Event', { lengthComputable: false, loaded: 0, total: 0 }],
       MessageEvent: ['Event', { data: null, origin: '', lastEventId: '', source: null, ports: [] }],
@@ -939,8 +939,8 @@
     const url = native.resolveFor(`${to}`);
     const here = url !== null && url !== href && apply(includes, url, ['#']) && beforeHash(url) === beforeHash(href);
     const code = url !== null && begins(url, 'javascript:');
-    if (here || code) native.maySteer();
-    if (code) return native.runUrl(url);
+    if (here || code) rare(8).maySteer();
+    if (code) return rare(5).runUrl(url);
     if (url !== null && begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
@@ -1026,7 +1026,7 @@
     }
     list[steps.at] = entry;
     historyState = state;
-    native.historyPush(url, replace, work().pack([state, entry.n], []).plain);
+    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain);
   };
   // The host went to another entry of this document.
   const restored = (packed, url) => {
@@ -1058,7 +1058,7 @@
     class History {
       #length = 1;
       constructor(key) { guard(key); }
-      get length() { return native.historyLength() ?? this.#length; }
+      get length() { return rare(8).historyLength() ?? this.#length; }
       get state() { return historyState; }
       scrollRestoration = 'auto';
       #change(state, url, replace) {
@@ -1083,10 +1083,10 @@
       }
       pushState(state, title, url) { this.#change(state, url, false); this.#length++; }
       replaceState(state, title, url) { this.#change(state, url, true); }
-      back() { native.historyGo(-1); }
-      forward() { native.historyGo(1); }
+      back() { rare(8).historyGo(-1); }
+      forward() { rare(8).historyGo(1); }
       go(delta) {
-        if (delta | 0) native.historyGo(delta | 0);
+        if (delta | 0) rare(8).historyGo(delta | 0);
         else reload();
       }
     }

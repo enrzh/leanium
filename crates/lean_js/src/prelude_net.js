@@ -159,12 +159,12 @@
         const url = `blob:${ownOrigin}/${the('crypto').randomUUID()}`;
         objectUrls.set(url, blob);
         // The page has to know it too, and forgets it when the worker ends.
-        if (inWorker && internals.isBlob(blob)) native.shareBlob(url, blob.type, internals.blobBytes(blob));
+        if (inWorker && internals.isBlob(blob)) rare(6).shareBlob(url, blob.type, internals.blobBytes(blob));
         return url;
       }
       static revokeObjectURL(url) {
         url = `${url}`;
-        if (objectUrls.delete(url) && inWorker) native.shareBlob(url);
+        if (objectUrls.delete(url) && inWorker) rare(6).shareBlob(url);
       }
       static {
         internals.urlPart = (url, i) => url.#parts[i];
@@ -278,8 +278,8 @@
     tag(TextDecoder);
     return { TextEncoder, TextDecoder };
   });
-  expose('atob', (text) => native.atob(`${text}`));
-  expose('btoa', (text) => native.btoa(`${text}`));
+  expose('atob', (text) => rare(8).atob(`${text}`));
+  expose('btoa', (text) => rare(8).btoa(`${text}`));
 
   section('Crypto crypto', () => {
     class Crypto {
@@ -289,11 +289,11 @@
       getRandomValues(array) {
         if (!ArrayBuffer.isView(array)) throw new TypeError("parameter 1 is not of type 'ArrayBufferView'");
         if (array.byteLength > 65536) throw new DOMException('too many bytes requested', 'QuotaExceededError');
-        bytesOf(array).set(native.random(array.byteLength));
+        bytesOf(array).set(rare(8).random(array.byteLength));
         return array;
       }
       randomUUID() {
-        const b = native.random(16);
+        const b = rare(8).random(16);
         b[6] = (b[6] & 0x0f) | 0x40;
         b[8] = (b[8] & 0x3f) | 0x80;
         const hex = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -355,7 +355,7 @@
       #part(from, size) {
         const [id, start] = this.#file;
         const bytes = new Uint8Array(size);
-        if (!native.readFile(id, start + from, bytes)) throw new DOMException('the file cannot be read', 'NotReadableError');
+        if (!rare(6).readFile(id, start + from, bytes)) throw new DOMException('the file cannot be read', 'NotReadableError');
         return bytes;
       }
       #all() { return this.#file ? this.#part(0, this.#file[2]) : this.#bytes; }
@@ -409,7 +409,7 @@
     const base64 = (bytes) => {
       let text = '';
       for (let i = 0; i < bytes.length; i += 4096) text += String.fromCharCode(...bytes.subarray(i, i + 4096));
-      return native.btoa(text);
+      return rare(8).btoa(text);
     };
     class FileReader extends EventTarget {
       readyState = 0; result = null; error = null;

@@ -60,9 +60,9 @@
     };
 
     define(Element.prototype, {
-      setPointerCapture(id) { native.pointer(this, id, 1); },
-      releasePointerCapture(id) { native.pointer(this, id, 2); },
-      hasPointerCapture(id) { return native.pointer(this, id, 0) === true; },
+      setPointerCapture(id) { rare(8).pointer(this, id, 1); },
+      releasePointerCapture(id) { rare(8).pointer(this, id, 2); },
+      hasPointerCapture(id) { return rare(8).pointer(this, id, 0) === true; },
     });
 
     // ----- toggling -----

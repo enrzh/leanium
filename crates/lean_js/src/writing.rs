@@ -8,7 +8,7 @@ use std::mem::swap;
 
 use lean_dom::{atoms, Document, HtmlParser, NodeId, ParseLimits, ParseOptions, Progress, QuirksMode};
 
-use crate::bindings::{add_native, wrap, Args, Ret, Scope};
+use crate::bindings::{add_native, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::fastmap::FastSet;
 use crate::ffi;
@@ -585,7 +585,7 @@ pub(crate) fn frame_arrived(scope: &mut v8::PinScope, node: NodeId) {
     }
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "mayOpen", may_open);
     add_native(s, natives, "heardNodes", heard_nodes);
     add_native(s, natives, "openDocument", open_document);

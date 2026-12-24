@@ -4,7 +4,7 @@
 
 use lean_dom::NodeId;
 
-use crate::bindings::{add_native, node_arg, Args, Ret, Scope};
+use crate::bindings::{add_native, node_arg, Args, Ret, Scope, Natives};
 use crate::ffi;
 use crate::strings::{js_str, to_text};
 
@@ -42,7 +42,7 @@ pub enum InputFile {
     },
 }
 
-pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "chosenFiles", chosen_files);
     add_native(s, natives, "readFile", read_file);
     add_native(s, natives, "filesSet", files_set);

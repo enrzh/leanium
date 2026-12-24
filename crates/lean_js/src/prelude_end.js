@@ -33,7 +33,7 @@
       #media;
       constructor(key, media) { guard(key); super(); this.#media = media; }
       get media() { return this.#media; }
-      get matches() { return native.media(this.#media); }
+      get matches() { return rare(8).media(this.#media); }
       addListener(f) { this.addEventListener('change', f); }
       removeListener(f) { this.removeEventListener('change', f); }
     }
@@ -49,7 +49,7 @@
   // One period: those asked for by now, as long as there is time.
   const beIdle = () => {
     const last = lastIdle;
-    const time = native.idleTime();
+    const time = rare(8).idleTime();
     const end = native.now() + time;
     const step = () => {
       const now = native.now();
@@ -241,6 +241,18 @@
         if (found.length > 1) return asList('HTMLCollection', found);
         return found[0]?.localName === 'iframe' ? found[0].contentWindow : found[0];
       }
+      if (call === 17) return internals.animations?.reported(name);
+      if (call === 18) {
+        const [, target, type, transition, title, elapsedTime, pseudoElement, id] = arguments;
+        const init = { bubbles: true, elapsedTime, pseudoElement, animation: internals.animations?.byId(id) ?? null };
+        init[transition ? 'propertyName' : 'animationName'] = title;
+        return dispatch(target, new (the(transition ? 'TransitionEvent' : 'AnimationEvent'))(type, init), true);
+      }
+      if (call === 19) {
+        fullscreen();
+        return internals.fullscreenChanged(name);
+      }
+      if (call === 20) return internals.isValid(name);
       return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
     },
   );

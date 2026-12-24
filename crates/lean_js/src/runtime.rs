@@ -47,6 +47,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_idb.js"),
         include_str!("prelude_apis.js"),
         include_str!("prelude_xpath.js"),
+        include_str!("prelude_animations.js"),
         include_str!("prelude_events.js"),
         include_str!("prelude_media.js"),
         include_str!("prelude_frames.js"),
@@ -341,7 +342,7 @@ impl JsRuntime {
     /// Runs `f` inside the context, then restores the heap limit if the script
     /// had run into it.
     pub(crate) fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
-        self.shared.state.borrow_mut().created = 0;
+        self.shared.state.borrow_mut().new_task();
         let entered = Entered::new(&mut self.isolate);
         if self.shared.multi.get() {
             ffi::set_current(entered.0, &self.shared);
@@ -455,7 +456,7 @@ impl JsRuntime {
     }
 
     /// Whether there is no context, and so nothing that could listen or run.
-    fn is_bare(&self) -> bool {
+    pub(crate) fn is_bare(&self) -> bool {
         self.shared.context.borrow().is_none()
     }
 
@@ -578,6 +579,7 @@ impl JsRuntime {
             let origin = js.shared.time_origin.get();
             js.with_scope(|scope| {
                 let time = crate::bindings::coarse(event_loop::now(scope) - origin);
+                ffi::shared(scope).state.borrow_mut().timeline = Some(time + origin);
                 event_loop::run_frame(scope, time);
                 crate::canvas::sweep(ffi::shared(scope));
                 crate::media::sweep(ffi::shared(scope));
@@ -1613,6 +1615,20 @@ impl JsRuntime {
         out
     }
 
+    /// The parts of the V8 heap: name, bytes in use, and bytes taken from the
+    /// system, which are whole pages of 256 KB.
+    pub fn heap_spaces(&mut self) -> Vec<(String, usize, usize)> {
+        let entered = Entered::new(&mut self.isolate);
+        let count = entered.0.number_of_heap_spaces();
+        (0..count)
+            .filter_map(|i| entered.0.get_heap_space_statistics(i))
+            .map(|s| {
+                let name = s.space_name().to_string_lossy().into_owned();
+                (name, s.space_used_size(), s.space_size())
+            })
+            .collect()
+    }
+
     /// Heap statistics and the size of the binding tables.
     pub fn memory_usage(&mut self) -> JsMemory {
         let (heap, code) = {
@@ -1795,10 +1811,12 @@ pub(crate) fn shared_parts(
     state.language.clone_from(&config.language);
     state.viewport = config.viewport;
     state.device_pixel_ratio = config.device_pixel_ratio;
+    let host = Rc::new(RefCell::new(host));
+    let _ = state.live.host.set(crate::events::HostLink(host.clone()));
     Shared {
         state: RefCell::new(state),
         queues: RefCell::new(Queues::default()),
-        host: RefCell::new(host),
+        host,
         templates: OnceCell::new(),
         interfaces: RefCell::default(),
         modules: RefCell::default(),
