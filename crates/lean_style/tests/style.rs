@@ -3625,3 +3625,21 @@ fn functions_with_percentages_under_zoom() {
     assert_eq!(l.padding_right.resolve(100.0), 150.0);
     assert_eq!(l.padding_top.resolve(100.0), 30.0);
 }
+
+#[test]
+fn what_is_hidden_until_it_is_found_has_a_box_without_content() {
+    use lean_style::ContentVisibility::{Hidden, Visible};
+    let page = Page::new(
+        "<div id=a hidden></div><div id=b hidden=hidden></div><div id=c hidden=Until-Found></div>
+         <embed id=d hidden><embed id=e hidden=until-found>",
+    );
+    let of = |id: &str| {
+        let s = page.style(id);
+        (s.layout.display, s.rare.content_visibility)
+    };
+    assert_eq!(of("a"), (Display::None, Visible));
+    assert_eq!(of("b"), (Display::None, Visible));
+    assert_eq!(of("c"), (Display::Block, Hidden));
+    assert_eq!(of("d"), (Display::Inline, Visible));
+    assert_eq!(of("e"), (Display::Inline, Hidden));
+}
