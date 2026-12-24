@@ -424,14 +424,22 @@ impl Page {
         }
         let paints = state.visible && self.shown;
         self.session.set_playing(paints);
+        let mut framed = false;
         if paints && now >= self.frame_at && (self.session.wants_animation() || self.session.is_dirty()) {
             self.frame_at = now + FRAME;
             self.session.animate();
             self.session.refresh();
+            framed = true;
         }
         self.follow(state);
         let blocked = paints && !self.mail.has_room();
-        if paints && !blocked {
+        // A script has asked for a layout. If the document has changed since,
+        // that is nothing to be seen: the next frame shows what became of it.
+        let ahead = !framed && self.session.generation() != self.painted.generation;
+        if paints && ahead {
+            self.session.hurry();
+        }
+        if paints && !blocked && !(ahead && self.session.is_dirty()) {
             // A document that got shorter does not stay beyond its end.
             let (at, most) = (self.session.scroll(), self.session.limits());
             if at.0 > most.0 || at.1 > most.1 {

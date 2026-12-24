@@ -468,6 +468,9 @@ fn run(
         },
         session,
         generation: 0,
+        partial: false,
+        starved: false,
+        later: Vec::new(),
         overlay: Overlay::default(),
         frame_at: now,
         framed: false,
@@ -600,6 +603,12 @@ struct Worker<'a, 'p> {
     laid: Laid,
     /// The layout of the session that was sent last.
     generation: u64,
+    /// That one was not whole: the page was hidden and has changed since.
+    partial: bool,
+    /// The window waits for rows that are made with the next layout.
+    starved: bool,
+    /// What is sent after the next layout, with the command it answers.
+    later: Vec<(u64, Update)>,
     overlay: Overlay,
     /// When the next frame may start.
     frame_at: Instant,
@@ -645,13 +654,16 @@ impl Worker<'_, '_> {
 
     fn serve(&mut self) {
         loop {
+            let (now, ahead) = (Instant::now(), self.is_ahead());
             let (request, rows, shown) = {
                 let mut s = self.mailbox.lock();
                 if s.quit {
                     return;
                 }
                 s.news = false;
-                let request = s.requests.pop_front();
+                // A layout that waits is not put off by one request after another.
+                let late = ahead && now >= self.frame_at + FRAME && self.session.is_dirty() && !self.blocked(s.shown, now);
+                let request = if late { None } else { s.requests.pop_front() };
                 let mut rows = Vec::new();
                 if request.is_none() {
                     // Rows of an older layout are of no use to anybody.
@@ -674,7 +686,7 @@ impl Worker<'_, '_> {
                 // the old one stays, and a newer size or input comes first.
                 self.session.refresh_until(now + RESIZING);
                 self.spent += now.elapsed();
-                self.flush(false);
+                self.show_frame();
                 if !rows.is_empty() {
                     self.record(rows);
                     self.laid.scene.announce();
@@ -683,7 +695,7 @@ impl Worker<'_, '_> {
                 continue;
             }
             let behind = shown != self.laid.id || self.laid.scene.is_behind();
-            let blocked = behind && now < self.published + UNSHOWN;
+            let blocked = self.blocked(shown, now);
             let animates = self.session.wants_animation();
             let wake = self.session.wake_at(now);
             let due = wake.is_some_and(|t| t <= now);
@@ -696,10 +708,10 @@ impl Worker<'_, '_> {
                 self.session.animate();
                 self.session.refresh_until(now + RESIZING);
                 self.spent = now.elapsed();
-                self.flush(false);
+                self.show_frame();
                 continue;
             }
-            if self.visible && !blocked && self.has_drawn() {
+            if self.visible && !blocked && !ahead && self.has_drawn() {
                 self.repaint();
             }
             let moved = self.moved();
@@ -708,9 +720,13 @@ impl Worker<'_, '_> {
                 continue;
             }
             if !rows.is_empty() {
-                self.record(rows);
-                self.laid.scene.announce();
-                (self.post.waker)();
+                if ahead {
+                    self.starved = true;
+                } else {
+                    self.record(rows);
+                    self.laid.scene.announce();
+                    (self.post.waker)();
+                }
                 continue;
             }
             self.fill();
@@ -728,7 +744,7 @@ impl Worker<'_, '_> {
             let frame = (self.visible && (dirty || animates)).then(|| {
                 self.frame_at.max(if blocked { self.published + UNSHOWN } else { self.frame_at })
             });
-            let moved = (moved || behind && self.has_drawn()).then_some(self.published + UNSHOWN);
+            let moved = (moved || behind && !ahead && self.has_drawn()).then_some(self.published + UNSHOWN);
             let until = [wake, frame, moved].into_iter().flatten().min();
             if self.unfilled {
                 continue;
@@ -839,7 +855,10 @@ impl Worker<'_, '_> {
                 }
                 if let Some(v) = sees {
                     self.visible = v;
-                    if v && frozen && self.session.refresh() {
+                    if v && self.partial {
+                        self.session.hurry();
+                    }
+                    if v && (frozen || self.partial) && self.session.refresh() {
                         // There is a new layout, which is sent below.
                     } else if v {
                         self.unhide();
@@ -896,23 +915,66 @@ impl Worker<'_, '_> {
         (self.post.waker)();
     }
 
+    /// The page has a layout that a script has asked for and that is not shown,
+    /// as the page has changed since. The scene is of an older one, so nothing
+    /// may be recorded for it.
+    fn is_ahead(&self) -> bool {
+        self.visible && self.session.generation() != self.generation
+    }
+
+    /// Whether the window has yet to show what it was sent. Not for ever, and
+    /// not if it waits for the next layout itself.
+    fn blocked(&self, shown: u64, now: Instant) -> bool {
+        let behind = shown != self.laid.id || self.laid.scene.is_behind();
+        behind && now < self.published + UNSHOWN && !(self.starved && self.is_ahead())
+    }
+
     /// Sends what the page has done: a new layout first, as the rest may refer
-    /// to it.
+    /// to it. If the page has changed since that was made, it was made for a
+    /// script and is nothing to be seen: the next frame shows what became of it.
     fn flush(&mut self, first: bool) {
-        let overlay = self.session.overlay();
-        if first || self.session.generation() != self.generation {
-            self.publish(overlay.clone());
-        } else if self.visible && self.has_drawn() && !self.laid.scene.is_behind() {
-            self.repaint();
+        let ahead = !first && self.is_ahead();
+        if ahead {
+            // The most of the work is done, also while the document arrives.
+            self.session.hurry();
         }
-        self.follow();
-        if overlay != self.overlay {
-            self.overlay = overlay.clone();
-            self.post.send(PageEvent::Overlay(overlay));
+        let whole = !ahead || !self.session.is_dirty();
+        self.tell(first, whole);
+    }
+
+    /// The same after a frame, which has laid out everything. What has changed
+    /// by now is for the next one, so a page that always changes is shown, too.
+    fn show_frame(&mut self) {
+        let whole = !self.is_ahead() || !self.session.is_unfinished();
+        self.tell(false, whole);
+    }
+
+    fn tell(&mut self, first: bool, whole: bool) {
+        if whole {
+            let overlay = self.session.overlay();
+            if first || self.session.generation() != self.generation {
+                self.publish(overlay.clone());
+            } else if self.visible && self.has_drawn() && !self.laid.scene.is_behind() {
+                self.repaint();
+            }
+            self.follow();
+            if overlay != self.overlay {
+                self.overlay = overlay.clone();
+                self.post.send(PageEvent::Overlay(overlay));
+            }
+            for (command, update) in std::mem::take(&mut self.later) {
+                self.post.send(PageEvent::Update(command, update));
+            }
         }
         for update in self.session.take_updates() {
             self.changed();
-            self.post.send(PageEvent::Update(self.command, update));
+            // Places are those of the next layout, and all stays in its order.
+            let waits = !self.later.is_empty() || !whole && matches!(update, Update::ScrollTo(..) | Update::Popup(_));
+            if waits {
+                self.later.push((self.command, update));
+            } else {
+                self.post.send(PageEvent::Update(self.command, update));
+            }
         }
     }
 
@@ -967,7 +1029,7 @@ impl Worker<'_, '_> {
     /// shows it.
     fn moved(&self) -> bool {
         let laid = &self.laid;
-        if !self.visible || laid.scroll == self.session.scroll() || laid.stuck(&laid.sticky).next().is_none() {
+        if !self.visible || self.is_ahead() || laid.scroll == self.session.scroll() || laid.stuck(&laid.sticky).next().is_none() {
             return false;
         }
         let window = self.window();
@@ -992,6 +1054,11 @@ impl Worker<'_, '_> {
 
     fn publish(&mut self, overlay: Overlay) {
         self.generation = self.session.generation();
+        if !self.visible {
+            self.session.hurry();
+        }
+        self.partial = !self.visible && self.session.is_dirty();
+        self.starved = false;
         // The scene holds what is needed to compare with it.
         drop(self.session.take_old_layout());
         self.send(overlay, false);
@@ -1117,7 +1184,8 @@ impl Worker<'_, '_> {
 
     /// Records more rows around the view, for a short time.
     fn fill(&mut self) {
-        if !std::mem::take(&mut self.unfilled) || !self.visible {
+        // The next layout asks for them again.
+        if !std::mem::take(&mut self.unfilled) || !self.visible || self.is_ahead() {
             return;
         }
         let end = Instant::now() + SLICE;
@@ -1142,6 +1210,9 @@ impl Worker<'_, '_> {
 
     /// Records some rows of tiles from the current layout.
     fn record(&mut self, rows: Vec<u32>) {
+        if self.is_ahead() {
+            return;
+        }
         let scene = &self.laid.scene;
         let g = scene.geometry();
         let count = g.content.1.div_ceil(TILE);

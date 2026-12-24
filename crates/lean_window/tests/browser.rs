@@ -906,6 +906,94 @@ fn only_frames_that_look_different_are_handed_over() {
     }
 }
 
+/// Shows a page for a while, looks at each frame, and returns how many there
+/// were.
+fn frames_of(t: &mut Bench, time: Duration, mut seen: impl FnMut(&Bench)) -> usize {
+    let (start, mut frames) = (Instant::now(), 0);
+    while start.elapsed() < time {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.b.update(Instant::now());
+        if t.b.needs_frame() {
+            frames += 1;
+            let mut p = std::mem::take(&mut t.pixels);
+            t.b.draw(&mut p, Instant::now());
+            t.pixels = p;
+            seen(t);
+        }
+    }
+    frames
+}
+
+/// A script that measures has the page laid out in a state that it does not
+/// leave it in. Nobody sees that.
+#[test]
+fn what_a_script_measures_is_not_shown() {
+    const BOX: &str = "<body style='margin:0'><p id=p style='position:relative;margin:0;width:50px;height:50px;background:#f00'></p><b id=b>x</b>";
+    // The number shows that there are frames.
+    const MEASURE: &str = "function m(){p.style.left='200px';p.offsetLeft;p.style.left='0';b.textContent=n++}let n=0;";
+    let frame = |script: &str| format!("{BOX}<script>{MEASURE}{script}</script>");
+    let inner = frame("setInterval(m,20)").replace('\'', "&#39;");
+    for (name, body) in [
+        ("timer", frame("setInterval(m,20)")),
+        ("slow timer", frame("setInterval(()=>{m();p.style.left='200px';p.offsetLeft;const e=performance.now()+30;while(performance.now()<e);p.style.left='0'},40)")),
+        ("one after another", frame("const c=new MessageChannel;c.port1.onmessage=()=>{m();c.port2.postMessage(0)};c.port2.postMessage(0)")),
+        ("frames", frame("(function f(){m();requestAnimationFrame(f)})()")),
+        ("a promise", frame("setInterval(()=>{p.style.left='200px';p.offsetLeft;Promise.resolve().then(()=>{p.style.left='0';b.textContent=n++})},20)")),
+        ("in a frame", format!("<body style='margin:0'><iframe style='border:0;width:400px;height:200px' srcdoc='{inner}'></iframe>")),
+    ] {
+        let origin = serve(Box::leak(Box::new([("/", &*String::leak(body))])));
+        let mut t = Bench::new(1.0);
+        t.b.navigate(&origin, Instant::now());
+        t.until("loaded", |b| b.complete());
+        let (mut between, mut there, first) = (0, 0, t.b.layout_id());
+        let frames = frames_of(&mut t, Duration::from_millis(1200), |t| {
+            between += usize::from(t.color(220.0, 20.0, 1.0) == 0xff0000);
+            there += usize::from(t.color(20.0, 20.0, 1.0) == 0xff0000);
+        });
+        println!("{name}: {frames} frames, {between} between, layouts {}", t.b.layout_id() - first);
+        assert!(between == 0 && there + 3 > frames, "{name}: {between} of {frames} show what was between, {there} the box");
+        assert!(frames > 10, "{name}: {frames}");
+    }
+}
+
+/// The page scrolls to what a script has just added, and to nothing else.
+#[test]
+fn a_scroll_waits_for_the_layout_it_belongs_to() {
+    let origin = serve(&[("/", "<body style='margin:0'><div id=d style='background:#00f'></div>\
+        <script>let n=0;setInterval(()=>{const e=document.createElement('p');e.style='margin:0;height:50px';d.append(e);\
+        scrollTo(0,1e9);d.style.color=n++%2?'red':'blue'},20)</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("scrolled", |b| b.scroll().0 .1 > 100.0);
+    let (mut last, mut far) = (0.0, 0);
+    let frames = frames_of(&mut t, Duration::from_millis(1000), |t| {
+        let y = t.y();
+        assert!(y >= last, "{y} after {last}");
+        far += usize::from(y > last);
+        last = y;
+    });
+    assert!(far > 10, "{far} of {frames}");
+}
+
+/// A hidden page has no frames. What it shows when it is back is whole.
+#[test]
+fn a_page_comes_back_whole() {
+    let origin = serve(&[("/", "<body style='margin:0'><p id=p style='position:relative;margin:0;width:50px;height:50px;background:#f00'></p>\
+        <script>let n=0;setInterval(()=>{p.style.left='200px';p.offsetLeft;p.style.left='0';document.title=++n},50)</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", |b| b.complete());
+    for _ in 0..5 {
+        t.b.open_tab("about:blank", false, Instant::now());
+        frames_of(&mut t, Duration::from_millis(300), |_| {});
+        t.b.close_tab(1, Instant::now());
+        let mut between = 0;
+        let frames = frames_of(&mut t, Duration::from_millis(300), |t| between += usize::from(t.color(220.0, 20.0, 1.0) == 0xff0000));
+        assert!(frames > 0 && between == 0, "{between} of {frames}");
+        assert_eq!(t.color(20.0, 20.0, 1.0), 0xff0000);
+    }
+}
+
 /// Scrolling goes on while a script keeps the page busy.
 /// Documents in frames are painted by the window itself. Scrolling one paints
 /// only the tiles that it is on.

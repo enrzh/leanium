@@ -1699,6 +1699,11 @@ impl<'a> PageSession<'a> {
         self.is_outdated() && !self.is_held(Instant::now())
     }
 
+    /// The next layout does not wait for more of the document.
+    pub fn hurry(&mut self) {
+        self.pace.urgent = true;
+    }
+
     /// Whether a new layout has to wait for more of the document.
     fn is_held(&self, now: Instant) -> bool {
         !self.pace.urgent && now < self.pace.next && self.is_parsing()
