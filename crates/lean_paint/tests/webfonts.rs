@@ -145,6 +145,23 @@ fn damaged_web_fonts_are_errors() {
         }
     }
     assert_eq!(fonts.memory_usage().registered_font_bytes, 0);
+    // Units per em: 16 at least.
+    let tables = usize::from(u16::from_be_bytes([ttf[4], ttf[5]]));
+    let mut records = ttf[12..12 + tables * 16].chunks(16);
+    let head = be32(records.find(|r| r.starts_with(b"head")).unwrap(), 8);
+    for (units, good) in [
+        (0u16, false),
+        (1, false),
+        (11, false),
+        (15, false),
+        (16, true),
+    ] {
+        let mut font = ttf.clone();
+        font[head + 18..head + 20].copy_from_slice(&units.to_be_bytes());
+        let done = fonts.register_font_face(font, FontFace::new("x"));
+        assert_eq!(done.is_ok(), good, "{units}");
+    }
+    fonts.clear_font_faces();
     // A directory that promises far more than allowed.
     let mut bomb = to_woff(&ttf);
     bomb[44 + 12..44 + 16].copy_from_slice(&u32::MAX.to_be_bytes());

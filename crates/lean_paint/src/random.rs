@@ -182,6 +182,12 @@ fn svg(r: &mut Random) -> Vec<u8> {
         "<svg xmlns='http://www.w3.org/2000/svg' width='#' height='#' viewBox='# # # #'><rect x='#' width='#' height='#'/></svg>",
         "<svg xmlns='http://www.w3.org/2000/svg' width='#%' viewBox='0 0 # #' preserveAspectRatio='xMidYMid slice'><circle r='#' cx='#'/></svg>",
         "<svg xmlns='http://www.w3.org/2000/svg' height='#em' viewBox='#,#,#'><g transform='scale(#) translate(# #) rotate(#)'><path d='M# #h#v#a# # # 0 1 # #z' stroke='red' stroke-width='#' stroke-dasharray='# #'/></g></svg>",
+"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><image x='#' width='#' height='#' preserveAspectRatio='xMidYMid slice' href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='#' height='#'%3E%3Ccircle r='#'/%3E%3C/svg%3E\"/><path d='M# #Q# # # #T# #' stroke='red' stroke-width='#'/></svg>",
+"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><filter id='f' x='#' y='#' width='#' height='#' primitiveUnits='objectBoundingBox'><feMorphology operator='dilate' radius='# #'/><feTile x='#' width='#' height='#'/><feConvolveMatrix order='# 3' kernelMatrix='# # # # # # # # #' divisor='#' targetX='#'/></filter><rect filter='url(#f)' width='#' height='#' fill='red'/></svg>",
+"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><filter id='f' x='#%' width='#%' filterUnits='userSpaceOnUse'><feTurbulence baseFrequency='# #' numOctaves='#' seed='#' stitchTiles='stitch'/><feDisplacementMap in2='SourceGraphic' scale='#' xChannelSelector='R'/><feDropShadow dx='#' dy='#' stdDeviation='# #'/></filter><rect filter='url(#f)' width='#' height='#' fill='red'/></svg>",
+"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><filter id='f'><feDiffuseLighting surfaceScale='#' diffuseConstant='#'><fePointLight x='#' y='#' z='#'/></feDiffuseLighting><feSpecularLighting specularExponent='#'><feSpotLight x='#' z='#' pointsAtX='#' limitingConeAngle='#'/></feSpecularLighting><feComponentTransfer><feFuncR type='gamma' amplitude='#' exponent='#' offset='#'/><feFuncG type='table' tableValues='# # #'/></feComponentTransfer></filter><rect filter='url(#f)' width='#' height='#' fill='red'/></svg>",
+"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90' font-family='x'><text x='# #' y='#' dx='# #' rotate='#' font-size='#' letter-spacing='#' word-spacing='#' textLength='#' stroke='red' stroke-width='#' text-decoration='underline'>A b<tspan dy='#' baseline-shift='#%' font-size='#%' dominant-baseline='no-change'>cd</tspan></text></svg>",
+"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90' font-family='x'><path id='g' d='M# #Q# # # #L# #'/><text font-size='#' text-anchor='middle' textLength='#' lengthAdjust='spacingAndGlyphs'><textPath href='#g' startOffset='#%'>A b<tspan dy='#' baseline-shift='super'>cd</tspan></textPath></text><text writing-mode='tb' x='#' font-size='#'>ef</text></svg>",
 "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><clipPath id='f' transform='scale(#) rotate(#)'><path d='M# #h#v#z'/><rect x='#' width='#' height='#'/></clipPath><rect clip-path='url(#f)' width='#' height='#'/></svg>",
 "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><mask id='f' x='#' width='#' maskUnits='userSpaceOnUse' maskContentUnits='objectBoundingBox'><rect x='#' width='#' height='#' fill='red'/></mask><g transform='scale(#)'><rect mask='url(#f)' width='#' height='#' rx='#'/></g></svg>",
 "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'><pattern id='f' x='#' width='#' height='#' patternUnits='userSpaceOnUse' patternTransform='scale(#) rotate(#)' viewBox='0 # # #'><circle r='#'/></pattern><rect fill='url(#f)' stroke='url(#f)' stroke-width='#' stroke-miterlimit='#' width='#' height='#'/></svg>",
@@ -201,6 +207,7 @@ fn svg(r: &mut Random) -> Vec<u8> {
                 "1e6",
                 "3e7",
                 "1e9",
+                "1e30",
                 "1e-3",
                 "1e-6",
                 "1e38",
@@ -239,6 +246,19 @@ fn heads_with_odd_numbers() {
     );
     let files = files();
     let fonts = FontContext::without_system_fonts(FontBudget::default());
+    for path in [
+        "/System/Library/Fonts/Supplemental/Georgia.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    ] {
+        if let Ok(font) = std::fs::read(path) {
+            fonts
+                .register_font_face(font, crate::FontFace::new("x"))
+                .unwrap();
+            let text =
+                "<svg xmlns='http://www.w3.org/2000/svg' font-family='x'><text>A</text></svg>";
+            assert!(crate::svg_text::SvgFonts::find(text.as_bytes(), &fonts).is_some());
+        }
+    }
     let paint = |file: &[u8], r: &mut Random| {
         let images = ImageStore::new(1 << 22);
         let Ok(id) = images.add(file.to_vec()) else {
@@ -280,7 +300,7 @@ fn heads_with_odd_numbers() {
     let mut slowest = (Duration::ZERO, 0);
     for seed in first..first + rounds {
         let mut r = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let kind = r.below(files.len() + 1);
+        let kind = number("KIND").map_or(r.below(files.len() + 1), |k| files.len().min(k as usize));
         let file = match files.get(kind) {
             None => svg(&mut r),
             Some(f) => {
@@ -301,12 +321,9 @@ fn heads_with_odd_numbers() {
         shown[kind] += usize::from(done.unwrap_or_else(|_| {
             let place = PLACE.take();
             // Known, and nothing else: in debug builds `image-webp` asserts
-            // `255 < 255` where it blends with an alpha of 1, and `usvg` turns
-            // a box around that has no width as an `f32`.
-            let blend = cfg!(debug_assertions)
-                && place.contains("image-webp-0.2.5/src/alpha_blending.rs:23:");
-            let known = blend || place.contains("tiny-skia-path-0.12.0/src/rect.rs:691:");
-            assert!(known, "seed {seed}: {place}");
+            // `255 < 255` where it blends with an alpha of 1.
+            let known = place.contains("image-webp-0.2.5/src/alpha_blending.rs:23:");
+            assert!(cfg!(debug_assertions) && known, "seed {seed}: {place}");
             foreign += 1;
             true
         }));
@@ -315,5 +332,8 @@ fn heads_with_odd_numbers() {
     }
     println!("{foreign} times, a dependency complained");
     println!("{shown:?} of {rounds} are not refused, the slowest: {slowest:?}");
-    assert!(rounds < 2000 || shown.iter().all(|n| *n > 5), "{shown:?}");
+    assert!(
+        rounds < 2000 || number("KIND").is_some() || shown.iter().all(|n| *n > 5),
+        "{shown:?}"
+    );
 }

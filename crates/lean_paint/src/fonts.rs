@@ -454,7 +454,8 @@ impl FontContext {
         let data = Arc::new(unpack_font(data)?);
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
         let font = Font::new(blob, 0).ok_or(FontError::Unsupported)?;
-        if font.num_glyphs() == 0 || font.units_per_em() == 0 {
+        // Fewer than 16 are invalid, and `usvg` panics below 12.
+        if font.num_glyphs() == 0 || font.units_per_em() < 16 {
             return Err(FontError::Unsupported);
         }
         let axis = |tag: &[u8; 4]| {

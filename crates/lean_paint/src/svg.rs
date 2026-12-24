@@ -456,6 +456,34 @@ fn with_attributes(text: &str, root: &Node, set: &[(&str, String)]) -> Option<St
 mod tests {
     use super::*;
 
+    /// Each of these made `tiny-skia-path` panic; `third_party` has a changed one.
+    #[test]
+    fn odd_boxes_do_not_panic() {
+        let draw = |content: &str| {
+            let head = "<svg xmlns='http://www.w3.org/2000/svg' width='2000' height='2000'>";
+            let text = format!("{head}{content}<rect width='900' height='900'/></svg>");
+            // `is_modest` may refuse it.
+            if let Some(pixels) = rasterize(text.as_bytes(), &Request::whole(20, 20), None) {
+                assert_eq!(pixels.data[..4], [0, 0, 0, 255], "{content}");
+            }
+        };
+        draw("<pattern id='p' width='.1' height='.1'><rect width='2' height='2'/></pattern><path d='M1500 10L1500.0002 90L1500 95z' fill='url(#p)'/>");
+        for (w, h, fit) in [
+            ("1e-30", "1e30", "slice"),
+            ("1e30", "1e-30", "meet"),
+            ("1e30", "1e-30", "slice"),
+            ("1e-30", "1e30", "meet"),
+        ] {
+            draw(&format!("<image width='30' height='20' preserveAspectRatio='xMidYMid {fit}' href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'%3E%3Crect width='4' height='4'/%3E%3C/svg%3E\"/>"));
+        }
+        let mut path = tiny_skia::PathBuilder::new();
+        path.move_to(-2e-14, 4.5);
+        path.quad_to(1e38, 5.7, 0.5, 3.4e38);
+        path.finish()
+            .unwrap()
+            .stroke(&tiny_skia::Stroke::default(), 1.0);
+    }
+
     /// Each of these ended the process or took many seconds in `resvg`.
     #[test]
     fn immodest_drawings_are_left_out() {
