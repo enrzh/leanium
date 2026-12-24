@@ -512,3 +512,24 @@ fn one_direction_can_be_clipped_alone() {
     // And it can be scrolled to.
     assert_eq!(p.out.content.height, 900.0);
 }
+
+#[test]
+fn the_room_beside_a_block_belongs_to_the_link_around_it() {
+    let p = page(
+        "<style>body{margin:0}</style><div id=o style='padding:0 9px;width:200px'><a id=a href=x>\
+         <div id=x style='width:50px;height:20px;margin:30px'></div></a>\
+         <div id=y style='width:50px;height:20px'></div></div>\
+         <div id=s><a id=b href=y><p id=z style='position:relative;z-index:-1;margin:0;height:20px'></p></a></div>",
+    );
+    for (x, y, want) in [
+        (50.0, 40.0, "x"),
+        (150.0, 40.0, "a"),
+        (12.0, 40.0, "a"),
+        (4.0, 40.0, "o"),
+        (150.0, 90.0, "o"),
+        (150.0, 110.0, "b"),
+    ] {
+        assert_eq!(id_at(&p, x, y), want, "{x} {y}");
+    }
+    assert!(hit(&p, 150.0, 40.0).link_href_node.is_some());
+}

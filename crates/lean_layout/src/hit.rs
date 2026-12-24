@@ -79,6 +79,8 @@ pub struct Probe {
     hit: Option<(u32, Option<(Frag, f32)>)>,
     /// `point` at the time of the hit, inside of transforms.
     at: Point,
+    /// Where the box that was hit begins.
+    corner: Point,
 }
 
 impl Probe {
@@ -88,6 +90,7 @@ impl Probe {
             clips: Vec::new(),
             hit: None,
             at: point,
+            corner: Point::new(0.0, 0.0),
         }
     }
 
@@ -102,6 +105,11 @@ impl Probe {
     pub fn leave(&mut self) {
         self.clips.pop();
     }
+}
+
+/// An `<a>` or `<area>` with `href`.
+fn is_link(doc: &Document, n: NodeId) -> bool {
+    matches!(doc.tag(n), Some(atoms::A | atoms::AREA)) && doc.attr(n, atoms::HREF).is_some()
 }
 
 fn holds(r: Rect, p: Point) -> bool {
@@ -125,6 +133,7 @@ impl Painter<'_> {
         if seen && st.text.pointer_events != PointerEvents::None {
             p.hit = Some((id, text));
             p.at = p.point;
+            p.corner = Point::new(r.x, r.y);
         }
     }
 
@@ -269,13 +278,14 @@ impl LayoutResult {
             }
             at = b.parent;
         };
-        let is_link = |n: &NodeId| {
-            matches!(doc.tag(*n), Some(atoms::A | atoms::AREA))
-                && doc.attr(*n, atoms::HREF).is_some()
-        };
         let nodes = Nodes {
             doc,
             flat: self.flat,
+        };
+        let inside = Point::new(probe.at.x - probe.corner.x, probe.at.y - probe.corner.y);
+        let node = match at == id && text.is_none() {
+            true => self.inline_beside(&nodes, id, node, inside).unwrap_or(node),
+            false => node,
         };
         let own = std::iter::once(node).chain(nodes.ancestors(node));
         let st = p.st(id);
@@ -301,11 +311,53 @@ impl LayoutResult {
         };
         Some(HitResult {
             node,
-            link_href_node: own.into_iter().find(is_link),
+            link_href_node: own.into_iter().find(|n| is_link(doc, *n)),
             cursor,
             text_offset,
             scroll_node,
         })
+    }
+
+    /// The inline element around a block next to which a point is, in the box
+    /// `id` of `node`: all of the room beside the block belongs to it.
+    fn inline_beside(&self, nodes: &Nodes, id: u32, node: NodeId, p: Point) -> Option<NodeId> {
+        let t = &self.tree;
+        if t.b(id).kind != Kind::Block || t.b(id).has(INLINE_KIDS) {
+            return None;
+        }
+        let y = p.y + self.scroll_of(id).y;
+        // Not next to it in the padding of the box.
+        let (st, w) = (&self.styles[t.b(id).style as usize], t.b(id).w);
+        let left = st.visual.border_left_width + st.padding().left.resolve(w);
+        let right = st.visual.border_right_width + st.padding().right.resolve(w);
+        if p.x < left || p.x >= w - right {
+            return None;
+        }
+        let mut c = t.b(id).first;
+        while c != NONE {
+            let b = t.b(c);
+            let own = NodeId::from_index(b.node as usize).filter(|_| b.node != 0);
+            c = b.next;
+            let Some(own) = own.filter(|_| b.in_flow() && b.kind != Kind::Inline) else {
+                continue;
+            };
+            let m = self.styles[b.style as usize].margin();
+            let of = |v: &lean_style::LengthOrAuto| v.resolve(t.b(id).w).unwrap_or(0.0).max(0.0);
+            if y < b.y - of(m.top) || y >= b.y + b.h + of(m.bottom) {
+                continue;
+            }
+            // Links with nothing but the block in them have no box, but not
+            // everything without a box is inline.
+            let inline = |n: &NodeId| {
+                let of = |b: &BoxRec| b.kind == Kind::Inline && b.node as usize == n.index();
+                is_link(nodes.doc, *n) || t.boxes.iter().any(of)
+            };
+            let mut around = nodes.ancestors(own).take_while(|n| *n != node);
+            if let Some(n) = around.find(inline) {
+                return Some(n);
+            }
+        }
+        None
     }
 
     /// The place in the document of an offset in `Tree::text`.
