@@ -7,14 +7,15 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    TrustedTypes, WorkerRequest, WorkerScriptKind,
+    BlobData, TrustedTypes, WorkerRequest, WorkerScriptKind,
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest, ResponseInfo, ResponseKind,
 };
 use lean_net::{CookieContext, MemoryCookieJar};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
-use super::fetch::{Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
+use super::integrity::{integrity_matches, parse_integrity};
+use super::fetch::{is_javascript, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use super::origin::ReferrerPolicy;
 use super::origin::Origin;
 use super::page::{request_nonce, PageSecurity};
@@ -270,6 +271,29 @@ impl PageSecurity {
         let mut tables = self.script_tables();
         tables.options.remove(&id);
         tables.infos.remove(&id)
+    }
+
+    /// The source of a module that a `blob:` URL of the document stands for, if
+    /// `script-src` allows the URL or the nonce of the script that wants it.
+    pub(crate) fn module_of_blob(&self, url: Url, blob: impl FnOnce() -> Option<BlobData>) -> Result<String, String> {
+        let mut request = SubresourceRequest::new(url, Destination::Module);
+        self.complete_request(&mut request);
+        let subject = CspSubject {
+            nonce: &request.nonce,
+            integrity: "",
+            parser_inserted: request.parser_inserted,
+            redirected_from: None,
+        };
+        self.check_url(CspUse::Script, &request.url, subject)?;
+        let blob = blob().ok_or("there is no such blob")?;
+        if !request.integrity.iter().all(|i| parse_integrity(i).is_empty() || integrity_matches(i, &blob.bytes)) {
+            return Err("the content does not match the integrity attribute".into());
+        }
+        let kind = blob.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if !is_javascript(&kind) {
+            return Err(format!("the type is {:?}, which is no script", super::page::short(&blob.mime)));
+        }
+        Ok(encoding_rs::UTF_8.decode(&blob.bytes).0.into_owned())
     }
 
     /// Completes a request with what script said about it. Returns its number

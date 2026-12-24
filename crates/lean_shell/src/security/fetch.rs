@@ -760,7 +760,7 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
     Err(format!("not a {what} ({kind}{})", if nosniff { ", nosniff" } else { "" }))
 }
 
-fn is_javascript(mime: &str) -> bool {
+pub(super) fn is_javascript(mime: &str) -> bool {
     matches!(
         mime,
         "text/javascript"

@@ -2229,6 +2229,61 @@ fn violations_stay_in_their_document() {
     });
 }
 
+/// `import()` of what the page has itself needs the permission of `script-src`,
+/// by the URL or by the nonce of the script that imports.
+#[test]
+fn imports_of_data_and_blobs() {
+    let all = "const got = [];
+        const all = () => {
+          const code = 'export default 1; globalThis.ran = (globalThis.ran ?? 0) + 1';
+          import('data:text/javascript,' + encodeURIComponent(code)).then(() => got.push('data ran'), () => got.push('data refused'));
+          import(URL.createObjectURL(new Blob([code + ' '], { type: 'text/javascript' }))).then(() => got.push('blob ran'), () => got.push('blob refused'));
+        }; setTimeout(all)";
+    for (policy, nonce, want) in [
+        ("content-security-policy: script-src 'self'", "", "blob refused,data refused undefined"),
+        ("content-security-policy: script-src 'self' data:", "", "blob refused,data ran 1"),
+        ("content-security-policy: script-src 'self' blob:", "", "blob ran,data refused 1"),
+        ("content-security-policy: script-src 'nonce-n'", "nonce=n", "blob ran,data ran 2"),
+        // Without one, it does not get that of another script.
+        ("content-security-policy: script-src 'nonce-n' 'self'", "", "blob refused,data refused undefined"),
+        ("", "", "blob ran,data ran 2"),
+    ] {
+        let w = world(move |r| match r.url.rsplit('/').next() {
+            Some("all.js") => open_to_all("text/javascript", all),
+            _ => html(policy, &format!("<body><script nonce=n>1</script><script {nonce} src=/all.js></script>")),
+        });
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(10));
+                p.settle();
+            }
+            assert_eq!(p.eval("got.sort().join() + ' ' + globalThis.ran"), want, "{policy} {nonce}");
+        });
+    }
+}
+
+/// A `blob:` URL is only a module if its type says so, and never one of another
+/// document.
+#[test]
+fn blobs_that_are_no_modules() {
+    let w = world(move |r| match r.url.as_str() {
+        "http://b.test/" => html("", "<script>parent.postMessage(URL.createObjectURL(new Blob(['parent.got'], { type: 'text/javascript' })), '*')</script>"),
+        _ => html("", "<body><script>const got = [];
+            const test = (name, url) => import(url).then(() => got.push(name + ' ran'), () => got.push(name + ' refused'));
+            const make = (type) => URL.createObjectURL(new Blob(['1'], { type }));
+            test('plain', make('text/plain')); test('none', make('')); test('good', make('Text/JavaScript; charset=utf-8'));
+            const gone = make('text/javascript'); URL.revokeObjectURL(gone); test('gone', gone);
+            onmessage = (e) => test('foreign', e.data);</script><iframe src=http://b.test/></iframe><iframe sandbox=allow-scripts srcdoc=\"<script>parent.postMessage(URL.createObjectURL(new Blob(['1'], { type: 'text/javascript' })), '*')</script>\"></iframe>"),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            p.settle();
+        }
+        assert_eq!(p.eval("got.sort().join()"), "foreign refused,foreign refused,gone refused,good ran,none refused,plain refused");
+    });
+}
+
 /// The page around a frame hears of what its own policies refuse, but not where
 /// a frame of others wanted to go.
 #[test]

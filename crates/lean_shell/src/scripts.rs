@@ -934,7 +934,12 @@ impl Driver {
                     self.wanted.push(url);
                 }
                 None => {
-                    match Url::parse(&url).ok().filter(|u| allowed(&self.page_url, u)) {
+                    match Url::parse(&url).ok().filter(|u| u.scheme() == "blob" || allowed(&self.page_url, u)) {
+                        Some(target) if target.scheme() == "blob" => {
+                            let source = self.security.module_of_blob(target, || self.js.blob(&url));
+                            self.note_failure(Some(url.clone()), &source);
+                            self.answers.push_back(Answer::Module(url.clone(), source.map(|text| (url, text))));
+                        }
                         Some(target) => {
                             let request = self.module_requests.remove(&url).unwrap_or_else(|| SubresourceRequest {
                                 nonce: self.nonce.clone(),
