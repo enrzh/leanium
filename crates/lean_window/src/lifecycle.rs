@@ -28,7 +28,7 @@ use std::time::Duration;
 use lean_mem::{decompress, Charge, Codec, Compressor, MemoryAccount, MemoryKind, PageVec};
 use lean_shell::session::FormValue;
 
-use crate::tiles::{Frame, PxRect};
+use crate::tiles::{new_id, Frame, Image, PxRect};
 
 /// Time between two looks at the memory while there is enough.
 pub(crate) const TEND: Duration = Duration::from_secs(10);
@@ -151,6 +151,8 @@ pub(crate) struct Picture {
     /// The scroll position in device pixels.
     pub scroll: (i32, i32),
     kept: Arc<Mutex<Kept>>,
+    /// Names what it looks like.
+    id: u64,
 }
 
 /// The pixels of a picture.
@@ -180,7 +182,7 @@ impl Picture {
             // It would take too much for as long as the tab is hidden.
             *lock(&kept) = Kept::Nothing;
         }
-        Picture { size, scroll, kept }
+        Picture { size, scroll, kept, id: new_id() }
     }
 
     /// Heap bytes.
@@ -192,11 +194,17 @@ impl Picture {
         }
     }
 
+    /// Whether there is something to draw in a part of a frame of this size.
+    pub fn can_draw(&self, area: PxRect) -> bool {
+        self.size == (area.w, area.h) && !matches!(*lock(&self.kept), Kept::Nothing)
+    }
+
     /// Draws it into a part of a frame that has the same size.
     pub fn draw(&self, f: &mut Frame, area: PxRect) -> bool {
         if self.size != (area.w, area.h) {
             return false;
         }
+        let Some(part) = f.place(area, (5u8, self.id)) else { return true };
         // Not drawn under the lock, for which the other thread would wait.
         let (raw, strips) = match &*lock(&self.kept) {
             Kept::Raw(p) => (Some(p.clone()), None),
@@ -204,7 +212,7 @@ impl Picture {
             Kept::Nothing => (None, None),
         };
         if let Some(pixels) = raw {
-            f.copy(area.x, area.y, &pixels, area.w as u32, area);
+            f.copy(area.x, area.y, Image { pixels: &pixels, width: area.w as u32, id: 0 }, area);
             return true;
         }
         let Some(strips) = strips else { return false };
@@ -213,6 +221,10 @@ impl Picture {
         let mut row = vec![0u32; width];
         for (i, (codec, data)) in strips.iter().enumerate() {
             let rows = STRIP.min(height.saturating_sub(i * STRIP));
+            let place = PxRect::new(area.x, area.y + (i * STRIP) as i32, area.w, rows as i32);
+            if place.intersect(&part).is_empty() {
+                continue;
+            }
             bytes.resize(rows * width * 4, 0);
             // The data never left the process, so this cannot fail.
             if decompress(*codec, data, &mut bytes).is_err() {
@@ -222,7 +234,7 @@ impl Picture {
                 for (out, b) in row.iter_mut().zip(line.as_chunks::<4>().0) {
                     *out = u32::from_le_bytes(*b);
                 }
-                f.copy(area.x, area.y + (i * STRIP + y) as i32, &row, width as u32, area);
+                f.copy(area.x, area.y + (i * STRIP + y) as i32, Image { pixels: &row, width: width as u32, id: 0 }, area);
             }
         }
         true
@@ -264,7 +276,7 @@ mod tests {
 
     fn drawn_now(p: &Picture, w: i32, h: i32) -> Option<Vec<u32>> {
         let mut pixels = vec![7; (w * (h + 10)) as usize];
-        let mut f = Frame { pixels: &mut pixels, width: w, height: h + 10 };
+        let mut f = Frame::new(&mut pixels, w, h + 10);
         p.draw(&mut f, PxRect::new(0, 10, w, h)).then_some(pixels)
     }
 

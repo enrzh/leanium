@@ -258,7 +258,62 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
 /// Sent to the event loop by page threads.
 struct Wake;
 
-type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
+/// How pixels get into the window.
+enum Surface {
+    /// They stay where they are, and the system reads them there.
+    #[cfg(target_os = "macos")]
+    Shared(lean_sys::WindowSurface),
+    /// Each frame is a new image.
+    Copied(softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>),
+}
+
+impl Surface {
+    fn new(window: &Arc<Window>, el: &ActiveEventLoop) -> Result<Surface, String> {
+        #[cfg(target_os = "macos")]
+        match lean_sys::WindowSurface::new(window) {
+            Ok(s) => return Ok(Surface::Shared(s)),
+            Err(e) => eprintln!("leanium-window: frames are copied: {e}"),
+        }
+        let context = softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
+        softbuffer::Surface::new(&context, window.clone()).map(Surface::Copied).map_err(|e| e.to_string())
+    }
+
+    /// Returns whether there was something new to show. If not, no surface is
+    /// touched, so that those that are not needed can go.
+    fn draw(&mut self, browser: &mut Browser, window: &Window, (w, h): (NonZeroU32, NonZeroU32), now: Instant) -> Result<bool, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Surface::Shared(s) => {
+                s.resize(w.get(), h.get());
+                let is_new = browser.draw_if_new(now, || s.frame())?;
+                if is_new {
+                    window.pre_present_notify();
+                    s.present();
+                }
+                Ok(is_new)
+            }
+            Surface::Copied(s) => {
+                s.resize(w, h).map_err(|e| e.to_string())?;
+                let mut buffer = s.buffer_mut().map_err(|e| e.to_string())?;
+                browser.draw(&mut buffer, now);
+                window.pre_present_notify();
+                buffer.present().map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Nothing has been drawn for a while, or the window cannot be seen.
+    fn rest(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Surface::Shared(s) = self {
+            s.rest();
+        }
+    }
+}
+
+/// Without a frame for this long, only the surface on screen is kept.
+const CALM: Duration = Duration::from_millis(500);
 
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
@@ -281,6 +336,8 @@ struct Open {
     window: Arc<Window>,
     /// Without the GPU.
     surface: Option<Surface>,
+    /// When the surface may rest.
+    calm_at: Option<Instant>,
     #[cfg(feature = "gpu")]
     gpu: Option<lean_window::gpu::Gpu>,
     browser: Browser,
@@ -327,8 +384,7 @@ impl App {
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
         let mut surface = None;
         if !self.args.gpu {
-            let context = softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
-            surface = Some(Surface::new(&context, window.clone()).map_err(|e| e.to_string())?);
+            surface = Some(Surface::new(&window, el)?);
         }
         #[cfg(feature = "gpu")]
         let gpu = match self.args.gpu {
@@ -378,6 +434,7 @@ impl App {
         self.open = Some(Open {
             window,
             surface,
+            calm_at: None,
             #[cfg(feature = "gpu")]
             gpu,
             browser,
@@ -408,11 +465,9 @@ impl App {
             o.browser.draw_gpu(gpu, started)?;
         }
         if let Some(surface) = &mut o.surface {
-            surface.resize(w, h).map_err(|e| e.to_string())?;
-            let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
-            o.browser.draw(&mut buffer, started);
-            o.window.pre_present_notify();
-            buffer.present().map_err(|e| e.to_string())?;
+            if surface.draw(&mut o.browser, &o.window, (w, h), started)? {
+                o.calm_at = Some(started + CALM);
+            }
         }
         o.browser.frame_done(started, Instant::now(), self.period);
         // Keep the beat of the display unless this frame was late.
@@ -528,6 +583,12 @@ impl App {
             let at = at.max(self.frame_due);
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
+        if o.calm_at.take_if(|at| now >= *at).is_some() {
+            if let Some(s) = &mut o.surface {
+                s.rest();
+            }
+        }
+        wake = [wake, o.calm_at].into_iter().flatten().min();
         el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         Ok(())
     }
@@ -624,6 +685,11 @@ impl ApplicationHandler<Wake> for App {
                 if on {
                     // The user may come from the settings of the system.
                     self.asked = None;
+                }
+            }
+            WindowEvent::Occluded(true) => {
+                if let Some(s) = &mut o.surface {
+                    s.rest();
                 }
             }
             WindowEvent::Resized(s) => b.resize((s.width, s.height), scale, now),
