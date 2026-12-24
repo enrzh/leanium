@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use lean_paint::{Color, DeviceRect, DisplayList, FontContext, ImageId, ImageStore, RasterAssets, Rect};
+use lean_paint::{Affine, Color, DeviceRect, DisplayList, FontContext, ImageId, ImageStore, RasterAssets, Rect};
 
 use crate::raster::Job;
 use crate::tiles::{tile_size, PxRect, TileKey, TILE};
@@ -73,11 +73,34 @@ struct Layer {
     band: Arc<Band>,
 }
 
+/// A part that is moved or faded without painting its tiles again, such as one
+/// with an animation. The window draws it over the rows.
+#[derive(Clone)]
+pub struct MovingLayer {
+    /// Its name in [`Scene::move_layer`].
+    pub id: u64,
+    /// What it looks like.
+    pub band: Arc<Band>,
+    /// The place of the band before `matrix`, in CSS px of the page, or of the
+    /// window if it is `fixed`.
+    pub area: Rect,
+    /// Where it is now.
+    pub matrix: Affine,
+    /// How much of it is seen, up to 1.
+    pub opacity: f32,
+    /// What is seen of it at most. The matrix does not move this.
+    pub clip: Option<Rect>,
+    /// It does not scroll.
+    pub fixed: bool,
+}
+
 #[derive(Default)]
 struct Content {
     rows: BTreeMap<u32, Row>,
     /// `None` until they are recorded.
     layers: Option<Vec<Layer>>,
+    /// In the order of painting.
+    moving: Vec<MovingLayer>,
 }
 
 /// A tile of the page and what there is to show for it.
@@ -122,6 +145,7 @@ impl Scene {
             let from = previous.lock();
             let mut to = scene.lock();
             to.layers.clone_from(&from.layers);
+            to.moving.clone_from(&from.moving);
             for (&row, r) in &from.rows {
                 // The last row can have another height now.
                 if tile_size(old.content, 0, row) == tile_size(new.content, 0, row) {
@@ -220,6 +244,23 @@ impl Scene {
         c.layers = Some(parts.iter().map(layer).collect());
     }
 
+    /// Puts in the parts that move, in the order of painting, in place of all
+    /// before. The tiles stay as they are.
+    pub fn put_moving(&self, layers: Vec<MovingLayer>) {
+        let old = std::mem::replace(&mut self.lock().moving, layers);
+        // Without the lock: it can be the last use of a list.
+        drop(old);
+    }
+
+    /// Moves or fades one of them. `false` if there is none with this name. No
+    /// tile has to be painted for it, so nobody has to wait.
+    pub fn move_layer(&self, id: u64, matrix: Affine, opacity: f32) -> bool {
+        let mut c = self.lock();
+        let Some(l) = c.moving.iter_mut().find(|l| l.id == id) else { return false };
+        (l.matrix, l.opacity) = (matrix, opacity);
+        true
+    }
+
     /// Pictures have other pixels now, in these parts; see
     /// [`lean_paint::CanvasStore::take_damage`]. Tiles that show them are
     /// painted again, the others stay. Returns whether there are any.
@@ -280,11 +321,17 @@ impl Scene {
                 any = true;
             }
         }
+        // These are not made of tiles that the page would have to wait for.
+        let mut moving = false;
+        for l in c.moving.iter_mut().filter(|l| area(&l.band.list).is_some()) {
+            l.band = fresh(&l.band);
+            moving = true;
+        }
         drop(c);
         if any {
             self.behind.store(true, Ordering::Release);
         }
-        any
+        any || moving
     }
 
     /// Frames look different. Returns the rows that show one of them, which have
@@ -387,6 +434,11 @@ impl Scene {
         Some(c.layers.as_ref()?.iter().map(|l| (l.rect, l.key, l.before)).collect())
     }
 
+    /// The parts that move, in the order of painting.
+    pub fn moving(&self) -> Vec<MovingLayer> {
+        self.lock().moving.clone()
+    }
+
     /// The jobs that paint some layers.
     pub fn layer_jobs(&self, keep: impl Fn(&TileKey) -> bool) -> Vec<Job> {
         let c = self.lock();
@@ -487,6 +539,36 @@ mod tests {
         assert!(s.is_fresh(0) && s.is_fresh(3) && !s.is_fresh(11));
         s.clear();
         assert!(s.trim(0..=0) && !s.is_fresh(3));
+    }
+
+    #[test]
+    fn layers_move_without_new_tiles() {
+        let s = Scene::new(G);
+        s.put(0, band(&[60.0]));
+        let before = stamps(&s, 0);
+        let layer = |id| MovingLayer {
+            id,
+            band: Arc::new(band(&[0.0])),
+            area: Rect::new(0.0, 0.0, 10.0, 10.0),
+            matrix: Affine::IDENTITY,
+            opacity: 1.0,
+            clip: None,
+            fixed: false,
+        };
+        assert!(s.moving().is_empty() && !s.move_layer(7, Affine::IDENTITY, 1.0));
+        s.put_moving(vec![layer(7), layer(3)]);
+        let to = Affine::translate(5.0, 0.0);
+        assert!(s.move_layer(3, to, 0.5) && !s.move_layer(4, to, 0.5));
+        let now = |s: &Scene| s.moving().iter().map(|l| (l.id, l.matrix, l.opacity)).collect::<Vec<_>>();
+        assert_eq!(now(&s), [(7, Affine::IDENTITY, 1.0), (3, to, 0.5)]);
+        assert!(!s.is_behind() && stamps(&s, 0) == before);
+        // The next layout shows them until it has its own.
+        let next = Scene::after(&s, G);
+        assert_eq!(now(&next), now(&s));
+        next.put_moving(vec![layer(1)]);
+        assert_eq!((next.moving().len(), s.moving().len()), (1, 2));
+        s.clear();
+        assert!(s.moving().is_empty());
     }
 
     #[test]
