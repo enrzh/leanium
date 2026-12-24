@@ -763,6 +763,46 @@ fn named_color(name: &str) -> Option<Color> {
         ("marktext", 0x000000),
         ("graytext", 0x808080),
     ];
+    /// The names of CSS 2, and which of the others they mean.
+    const OLD: [(&str, &[&str]); 6] = [
+        (
+            "canvas",
+            &[
+                "activecaption",
+                "appworkspace",
+                "background",
+                "inactivecaption",
+                "infobackground",
+                "menu",
+                "scrollbar",
+                "window",
+            ],
+        ),
+        (
+            "canvastext",
+            &["captiontext", "infotext", "menutext", "windowtext"],
+        ),
+        (
+            "buttonborder",
+            &["activeborder", "inactiveborder", "windowframe"],
+        ),
+        (
+            "buttonborder",
+            &[
+                "threeddarkshadow",
+                "threedhighlight",
+                "threedlightshadow",
+                "threedshadow",
+            ],
+        ),
+        (
+            "buttonface",
+            &["buttonhighlight", "buttonshadow", "threedface"],
+        ),
+        ("graytext", &["inactivecaptiontext"]),
+    ];
+    let old = OLD.iter().find(|o| o.1.iter().any(|k| is(k)));
+    let is = |k: &str| old.map_or(is(k), |o| o.0 == k);
     let v = SYSTEM.iter().find(|(k, _)| is(k))?.1;
     Some(Color::Rgba(Rgba::rgb(
         (v >> 16) as u8,

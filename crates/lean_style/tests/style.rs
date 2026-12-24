@@ -4792,3 +4792,19 @@ fn a_vertical_tab_is_no_white_space() {
     let width = inline("width: 1px; width: \u{b}5px").layout.width.clone();
     assert_eq!(width, inline("width: 1px").layout.width);
 }
+
+#[test]
+fn the_old_names_of_system_colours() {
+    let get = |c: &str| property_value(&inline(&format!("color: {c}")), "color").unwrap();
+    for (old, new) in [
+        ("Menu", "Canvas"),
+        ("WindowText", "CanvasText"),
+        ("ThreeDFace", "ButtonFace"),
+        ("InactiveCaptionText", "GrayText"),
+        ("windowframe", "ButtonBorder"),
+    ] {
+        assert!(supports_condition(&format!("(color: {old})")), "{old}");
+        assert_eq!(get(old), get(new), "{old}");
+    }
+    assert!(!supports_condition("(color: Menus)"));
+}
