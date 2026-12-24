@@ -270,6 +270,11 @@ pub(crate) struct Posted {
 }
 
 impl Place {
+    /// Whether the document is gone, and this only stands for it.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     pub fn is_main(&self) -> bool {
         self.id == 0 && !self.dead
     }
@@ -665,6 +670,7 @@ pub(crate) fn realise(scope: &mut v8::PinScope<'_, '_, ()>, shared: &Shared) {
     let context = crate::runtime::make_context(scope).unwrap_or_else(|_| {
         // Out of memory, or the like. In an empty context, nothing works.
         let context = v8::Context::new(scope, v8::ContextOptions::default());
+        context.set_allow_generation_from_strings(false);
         set_number(scope, context, DEAD);
         v8::Global::new(scope, context)
     });
