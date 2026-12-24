@@ -4860,3 +4860,48 @@ fn each_side_of_a_border_has_its_own_colour() {
     assert_eq!(of("b"), [new, old, old, old]);
     assert_eq!(of("c"), [new; 4]);
 }
+
+#[test]
+fn addresses_are_trimmed_as_the_url_standard_says() {
+    let log = RefCell::new(Vec::new());
+    let loader = |url: &str| -> Option<LoadedCss> {
+        log.borrow_mut().push(url.to_owned());
+        None
+    };
+    let load = |head: &str| {
+        let html = format!("<!doctype html>{head}<p id=p>");
+        let cx = StyleContext::new(100.0, 100.0)
+            .with_base_url("https://e.com/")
+            .with_loader(&loader);
+        Page::with(&html, &cx);
+        log.borrow_mut().drain(..).collect::<Vec<_>>().join(" ")
+    };
+    // Control characters and the space go, any other white space is a part.
+    let link = |href: &str| load(&format!("<link rel=stylesheet href='{href}'>"));
+    assert_eq!(link(" \n\u{1}a.css\u{1f}\t "), "https://e.com/a.css");
+    assert_eq!(
+        link("\u{a0}a.css\u{3000}"),
+        "https://e.com/%C2%A0a.css%E3%80%80"
+    );
+    assert_eq!(link("\u{85}"), "https://e.com/%C2%85");
+    assert_eq!(link(""), "");
+    let base = |href: &str| {
+        load(&format!(
+            "<base href='{href}'><link rel=stylesheet href=a.css>"
+        ))
+    };
+    assert_eq!(base("\u{1} b/ "), "https://e.com/b/a.css");
+    assert_eq!(base("\u{2003}b/"), "https://e.com/%E2%80%83b/a.css");
+    let image = |url: &str| {
+        let cx = StyleContext::new(100.0, 100.0).with_base_url("https://e.com/");
+        let html = format!("<!doctype html><p id=p style='background: url(\"{url}\")'>");
+        let BackgroundImage::Url(u) =
+            Page::with(&html, &cx).style("p").visual.background_image[0].clone()
+        else {
+            panic!("no image");
+        };
+        u.to_string()
+    };
+    assert_eq!(image(" \u{1}a.png "), "https://e.com/a.png");
+    assert_eq!(image("\u{a0}a.png"), "https://e.com/%C2%A0a.png");
+}
