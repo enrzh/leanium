@@ -3663,3 +3663,205 @@ fn ranges_insets_and_shifts() {
         );
     }
 }
+
+/// A sheet with `@property --p` of this syntax and initial value.
+fn registered(syntax: &str, initial: &str, css: &str) -> Page {
+    sheet(&format!(
+        "@property --p {{ syntax: \"{syntax}\"; inherits: false; initial-value: {initial} }}\
+         #x {{ font-size: 10px; line-height: 20px; color: blue }} {css}"
+    ))
+}
+
+#[test]
+fn values_of_registered_properties_are_computed() {
+    for (syntax, initial, value, want) in [
+        ("<length>", "0", "14em", "140px"),
+        ("<length>", "0", "calc(16px - 7em + 10vh)", "-4px"),
+        ("<length>", "0", "10lh", "200px"),
+        ("<length>", "0", "2.54cm", "96px"),
+        ("<length>", "3px", "50%", "3px"),
+        ("<length>", "3px", "tomato", "3px"),
+        ("<length>", "1in", "unset", "96px"),
+        ("<length>", "3px", "revert", "3px"),
+        (
+            "<length-percentage>",
+            "0",
+            "calc(19em - 2%)",
+            "calc(-2% + 190px)",
+        ),
+        ("<length>#", "0", "4em ,9px", "40px, 9px"),
+        ("<length>+", "0", "10px 3em", "10px 30px"),
+        (
+            "<transform-function>",
+            "scale(1)",
+            "translateX(10em)",
+            "translateX(100px)",
+        ),
+        ("<integer>+", "0", "15 calc(2.4) calc(2.6)", "15 2 3"),
+        ("<number>", "0", "calc(24 / 10)", "2.4"),
+        ("<color>", "red", "#badbee33", "rgba(186, 219, 238, 0.2)"),
+        ("<color>", "red", "light-dark(lime, red)", "rgb(0, 255, 0)"),
+        ("*", "a", "tomato", "tomato"),
+        ("tomato | plum | <color>", "plum", "plum", "plum"),
+        ("<angle>", "0deg", "400grad", "360deg"),
+        ("<time>", "0s", "calc(1000ms + 1s)", "2s"),
+        ("<resolution>", "1x", "calc(1dppx + 96dpi)", "2dppx"),
+        ("<string>", "''", "'\"a\" b'", "\"\\\"a\\\" b\""),
+        ("<url>", "url(a)", "url(b)", "url(\"b\")"),
+    ] {
+        let css = format!("#x {{ --p: {value}; --q: var(--p) }}");
+        let s = registered(syntax, initial, &css).style("x");
+        assert_eq!(s.custom_property("--p"), Some(want), "{syntax}: {value}");
+        assert_eq!(s.custom_property("--q"), Some(want), "{syntax}: {value}");
+    }
+    let page = registered("<length>", "10vw", "#x { --p: 1px }");
+    assert_eq!(page.style("x").custom_property("--p"), Some("1px"));
+    assert_eq!(page.style("y").custom_property("--p"), Some("100px"));
+    // Units of the line need the line height, which has units of the font.
+    let s =
+        sheet("#x { font-size: 10px; line-height: 3em; width: 2lh; font-weight: calc(1em / 1px) }");
+    assert_eq!(s.style("x").layout.width, Size::Length(PX(60.0)));
+}
+
+#[test]
+fn what_does_not_register() {
+    let is = |rule: &str, want: Option<&str>| {
+        let s = sheet(rule).style("x");
+        assert_eq!(s.custom_property("--p"), want, "{rule}");
+    };
+    is(
+        "@property --p { initial-value: green; inherits: false }",
+        Some("green"),
+    );
+    is(
+        "@property --p { syntax: '<color>'; initial-value: green }",
+        Some("rgb(0, 128, 0)"),
+    );
+    is(
+        "@property --p { syntax: '<gandalf>'; initial-value: grey }",
+        Some("grey"),
+    );
+    is(
+        "@property --p { syntax: 'gandalf'; initial-value: grey }",
+        None,
+    );
+    is(
+        "@property --p { syntax: '<length>'; initial-value: 10em }",
+        None,
+    );
+    is(
+        "@property --p { syntax: '<length>'; initial-value: 1px; initial-value: red }",
+        None,
+    );
+    is("@property --p <length>: 1in;", Some("96px"));
+    is("@property --p type(<length> | auto): auto;", Some("auto"));
+    is("@property --p : one, two;", Some("one, two"));
+    is("@property --p <length> | auto: auto;", None);
+    is("@property --p <number>; #x { --p: red }", None);
+    is("@property --p <length>: 1px {}", None);
+}
+
+#[test]
+fn registered_properties_in_cycles() {
+    let get = |css: &str, names: &[&str]| -> Vec<String> {
+        let s = registered("<length>", "3px", css).style("x");
+        let one = |n: &&str| match property_value(&s, n) {
+            Some(v) => v,
+            None => s.custom_property(n).unwrap_or("none").into(),
+        };
+        names.iter().map(one).collect()
+    };
+    assert_eq!(
+        get(
+            "#x { --p: 3em; --y: var(--p); font-size: var(--y); --zx: var(--p, 5px); --zy: var(--y, 5px) }",
+            &["--p", "--zx", "--zy", "font-size"],
+        ),
+        ["3px", "3px", "5px", "16px"]
+    );
+    assert_eq!(
+        get("#x { --p: 3em; font-size: var(--p, 42px) }", &["font-size"]),
+        ["16px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 3em; font-size: var(--no, var(--p)) }",
+            &["font-size"]
+        ),
+        ["16px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 2rem; font-size: var(--p) }",
+            &["font-size", "--p"]
+        ),
+        ["32px", "32px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 2px; font-size: var(--p) }",
+            &["font-size", "--p"]
+        ),
+        ["2px", "2px"]
+    );
+    assert_eq!(
+        get("#x { --p: 2em; line-height: var(--p) }", &["line-height"]),
+        ["20px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: 2lh; line-height: var(--p, 9px) }",
+            &["line-height", "--p"]
+        ),
+        ["normal", "3px"]
+    );
+    assert_eq!(
+        get(
+            "#x { --p: var(--a, 10px); --a: var(--p, 20px); left: var(--a, 80px) }",
+            &["--p", "--a", "left"]
+        ),
+        ["3px", "none", "80px"]
+    );
+    let root = sheet(
+        "@property --p { syntax: '<length>'; inherits: true; initial-value: 3px }\
+         html { --p: 2rem; font-size: var(--p) } #x { --p: nolength }",
+    );
+    assert_eq!(root.style("html").text.font_size, 16.0);
+    assert_eq!(root.style("x").custom_property("--p"), Some("3px"));
+    // Long chains take a time in proportion.
+    let mut css = String::from("#x { font-size: var(--c0); --c5000: var(--p); --p: 1em;");
+    (0..5000).for_each(|i| css += &format!("--c{i}: var(--c{});", i + 1));
+    get(&(css + "}"), &["font-size"]);
+}
+
+#[test]
+fn scripts_register_properties() {
+    assert!(Registered::from_script("--p", "<length>", false, None).is_none());
+    assert!(Registered::from_script("--p", "<length>", false, Some("red")).is_none());
+    assert!(Registered::from_script("p", "*", false, None).is_none());
+    assert!(Registered::from_script("--p", "nope nope", false, Some("nope")).is_none());
+    let doc = parse_html(
+        b"<!doctype html><p id=x style='--p: 2em'><b>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(1000.0, 500.0);
+    let mut cache = SheetCache::default();
+    let mut map = StyleMap::default();
+    let get = |map: &StyleMap, tag: &str| {
+        let n = doc
+            .descendants(doc.root())
+            .find(|&n| doc.tag_name(n) == Some(tag));
+        map.get(n.unwrap())
+            .unwrap()
+            .custom_property("--p")
+            .map(String::from)
+    };
+    let mut sheets = cache.collect(&doc, &cx, None);
+    map.restyle(&doc, &cx, &sheets, &[]);
+    assert_eq!(get(&map, "b").as_deref(), Some("2em"));
+    let p = Registered::from_script("--p", "<length>", false, Some(" 1in ")).unwrap();
+    assert_eq!(p.name(), "--p");
+    sheets.register(Rc::new([p]));
+    map.restyle(&doc, &cx, &sheets, &[]);
+    assert_eq!(get(&map, "p").as_deref(), Some("32px"));
+    assert_eq!(get(&map, "b").as_deref(), Some("96px"));
+}

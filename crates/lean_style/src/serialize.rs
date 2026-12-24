@@ -65,6 +65,11 @@ pub(crate) fn length(l: &LengthPercentage) -> String {
         LengthPercentage::Calc(n) => match &**n {
             n @ (CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Within(..)) => calc(n),
             n @ CalcNode::Math(m) if m.is_function() => calc(n),
+            // A percentage of nothing is only kept between two values.
+            CalcNode::Linear { px, percent: 0.0 } => {
+                let sign = if *px < 0.0 { '-' } else { '+' };
+                format!("calc(0% {sign} {}px)", number(px.abs()))
+            }
             n => format!("calc({})", calc(n)),
         },
     }

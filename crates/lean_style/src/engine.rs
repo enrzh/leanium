@@ -37,7 +37,7 @@ use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tr
 use crate::slots::Slots;
 use crate::stylesheet::{Keyframes, Stylesheet};
 use crate::values::*;
-use crate::vars::{CustomProperties, Names, NamesUsed, Registry};
+use crate::vars::{CustomProperties, Names, NamesUsed, Registered, Registry};
 use crate::within::{self, Scopes};
 use crate::{ColorScheme, MediaType, StyleContext};
 
@@ -249,6 +249,7 @@ impl Basis {
         cx.states.is_some().hash(&mut h);
         (cx.shadow.is_some(), cx.is_defined.is_some()).hash(&mut h);
         doc.quirks_mode().hash(&mut h);
+        sheets.registered.hash(&mut h);
         Basis {
             sheets: sheets
                 .entries
@@ -293,6 +294,16 @@ impl Basis {
             ..cx.clone()
         };
         let resized = self.viewport != new.viewport;
+        let mut inner = cx.shadow.into_iter().flat_map(|s| s.scopes());
+        let mut all = sheets
+            .sheets()
+            .chain(inner.by_ref().flat_map(|(_, s)| s.set.sheets()));
+        if resized
+            && (sheets.registered.iter().any(Registered::sees_viewport)
+                || all.any(|s| s.properties.iter().any(|p| p.1.sees_viewport())))
+        {
+            return None;
+        }
         let flips = |s: &Stylesheet| s.active_conditions(&old) != s.active_conditions(cx);
         let mut inner = cx.shadow.into_iter().flat_map(|s| s.scopes());
         if resized && inner.any(|(_, s)| s.set.entries.iter().any(|e| flips(&e.sheet))) {
@@ -530,6 +541,9 @@ impl Engine {
             if let Some(s) = &mut engine.shadows {
                 s.roots = scoped.roots.clone();
             }
+        }
+        for p in sheets.registered.iter() {
+            engine.styler.register(p);
         }
         engine.styler.register_initial();
         engine.styler.find_keyframes(tree, cx, sheets);
@@ -1065,7 +1079,7 @@ impl Styler {
         let active = sheet.active_conditions(cx);
         for (condition, p) in &sheet.properties {
             if active[*condition as usize] {
-                self.registry.insert(p.name.clone(), p.clone());
+                self.register(p);
             }
         }
         // Also those that are not active, so that the numbers stay the same.
@@ -1157,6 +1171,17 @@ impl Styler {
         self.hints = PageMap::default();
         self.blocks.truncate(self.rule_blocks);
         self.cache_bytes = 0;
+    }
+
+    fn register(&mut self, rule: &Registered) {
+        let style = &self.initial.text;
+        let cx = crate::parse::Cx {
+            viewport: self.viewport,
+            container: self.viewport,
+            dark: self.dark,
+            ..crate::parse::Cx::probe(&self.attr_env, style)
+        };
+        self.registry.insert(rule.clone(), &cx);
     }
 
     /// Gives the initial style the initial values of registered properties.

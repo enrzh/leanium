@@ -1612,7 +1612,7 @@ impl Styler {
                 _ => None,
             });
             let names: HashSet<Rc<str>> = named
-                .chain(self.registry.keys().cloned())
+                .chain(self.registry.names().cloned())
                 .take(MAX_CUSTOM)
                 .collect();
             let mut names: Vec<Rc<str>> = names.into_iter().collect();

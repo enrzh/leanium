@@ -160,7 +160,8 @@ impl Shared {
         let name = self.text(name);
         let (value, key) = match value {
             Some(Wide::Initial) => (CustomValue::Initial, 0),
-            Some(_) => (CustomValue::Inherit, 1),
+            Some(Wide::Inherit) => (CustomValue::Inherit, 1),
+            Some(_) => (CustomValue::Unset, 2),
             None => {
                 let text = self.text(text);
                 let key = Rc::as_ptr(&text).addr();

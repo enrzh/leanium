@@ -108,6 +108,7 @@ pub use stylesheet::{
 pub use timing::{AnimationPhase, EffectTiming, Moment};
 pub use url::Url;
 pub use values::*;
+pub use vars::Registered;
 
 /// Value of `prefers-color-scheme`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

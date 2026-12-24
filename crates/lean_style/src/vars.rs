@@ -9,8 +9,9 @@ use cssparser::{ParseError, Parser, Token};
 
 use crate::declarations::Custom;
 use crate::map::NONE;
-use crate::parse::Res;
+use crate::parse::{Cx, Res};
 use crate::rules::{FastMap, Mix, PageMap, PageSet};
+use crate::typed::{self, Syntax};
 use crate::values::Field;
 
 /// Longest text a substitution may produce ("billion laughs" protection).
@@ -180,22 +181,123 @@ impl Field for CustomProperties {
     }
 }
 
-/// An `@property` rule.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Registered {
-    pub name: Rc<str>,
-    pub syntax: Rc<str>,
-    pub inherits: bool,
-    pub initial: Option<Rc<str>>,
+/// A registered custom property: an `@property` rule, or a call of
+/// `CSS.registerProperty()`; see
+/// [`SheetSet::register`](crate::SheetSet::register).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Registered {
+    pub(crate) name: Rc<str>,
+    pub(crate) syntax: Syntax,
+    pub(crate) inherits: bool,
+    pub(crate) initial: Option<Rc<str>>,
 }
 
-pub(crate) type Registry = PageMap<Rc<str>, Registered>;
+impl Registered {
+    /// `None` if the initial value does not fit.
+    pub(crate) fn new(
+        name: Rc<str>,
+        syntax: Syntax,
+        inherits: bool,
+        initial: Option<Rc<str>>,
+    ) -> Option<Self> {
+        let fits = initial
+            .as_ref()
+            .is_none_or(|v| typed::is_initial(&syntax, v));
+        fits.then_some(Registered {
+            name,
+            syntax,
+            inherits,
+            initial,
+        })
+    }
+
+    /// What a script registers. `None` is a `SyntaxError`: the name, which has
+    /// its dashes, or the syntax is wrong, or the initial value does not fit
+    /// or is missing. Whether there is one of the name already is for the
+    /// caller to know.
+    pub fn from_script(
+        name: &str,
+        syntax: &str,
+        inherits: bool,
+        initial: Option<&str>,
+    ) -> Option<Self> {
+        let syntax = Syntax::parse(syntax)?;
+        let is_name = name.len() > 2 && name.starts_with("--");
+        if !is_name || initial.is_none() && !syntax.is_any() {
+            return None;
+        }
+        Self::new(
+            name.into(),
+            syntax,
+            inherits,
+            initial.map(|v| v.trim().into()),
+        )
+    }
+
+    /// The name, with the dashes.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the initial value is another one when the viewport is.
+    pub(crate) fn sees_viewport(&self) -> bool {
+        // Only its units have a `v` behind a digit or a letter.
+        let lengths = !self.syntax.is_any();
+        lengths
+            && self.initial.as_ref().is_some_and(|v| {
+                let v = v.as_bytes();
+                v.windows(2)
+                    .any(|w| w[0].is_ascii_alphanumeric() && w[1].eq_ignore_ascii_case(&b'v'))
+            })
+    }
+}
+
+/// The registered properties by name, with computed initial values.
+#[derive(Default)]
+pub(crate) struct Registry {
+    all: PageMap<Rc<str>, Registered>,
+    /// Some have types.
+    typed: bool,
+}
+
+impl Registry {
+    pub fn insert(&mut self, mut rule: Registered, cx: &Cx) {
+        if !rule.syntax.is_any() {
+            self.typed = true;
+            if let Some(v) = &rule.initial {
+                rule.initial = typed::compute(&rule.syntax, v, cx).map(Rc::from);
+            }
+        }
+        self.all.insert(rule.name.clone(), rule);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Registered> {
+        self.all.get(name)
+    }
+
+    /// Whether there are some with a type.
+    pub fn has_types(&self) -> bool {
+        self.typed
+    }
+
+    /// One with a type.
+    pub fn typed(&self, name: &str) -> Option<&Registered> {
+        self.typed
+            .then(|| self.get(name))?
+            .filter(|r| !r.syntax.is_any())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &Rc<str>> {
+        self.all.keys()
+    }
+}
 
 impl CustomProperties {
     /// The initial values of registered properties, which everything starts
     /// from.
     pub fn initial(registry: &Registry) -> Option<Rc<Self>> {
         let mut own: Vec<Entry> = registry
+            .all
             .values()
             .filter(|r| r.initial.is_some())
             .map(|r| (r.name.clone(), r.initial.clone()))
@@ -411,8 +513,72 @@ pub(crate) enum CustomValue {
     Text(Rc<str>),
     /// `initial`: the guaranteed-invalid value.
     Initial,
-    /// `inherit`, `unset` and the `revert` keywords.
     Inherit,
+    /// `unset` and the `revert` keywords.
+    Unset,
+}
+
+/// How values of registered properties with a type are computed.
+pub(crate) struct Typing<'a> {
+    pub cx: &'a Cx<'a>,
+    /// This is for the root, whose font size `rem` is about.
+    pub is_root: bool,
+    /// Those that are part of a cycle with a property of CSS.
+    pub banned: &'a PageSet<Rc<str>>,
+    pub ties: Ties,
+}
+
+/// What custom properties depend on.
+#[derive(Default)]
+pub(crate) struct Ties {
+    /// Names and those that they look at.
+    links: Vec<(Rc<str>, Rc<str>)>,
+    /// Those that depend on the font size.
+    font: Vec<Rc<str>>,
+    /// Those that depend on the line height.
+    line: Vec<Rc<str>>,
+}
+
+impl Ties {
+    /// The names between a value of `font-size` with this text, or with
+    /// `line` one of `line-height`, and what depends on it: none of them has
+    /// a value then, nor has the property.
+    pub fn cycle(
+        &self,
+        text: &str,
+        line: bool,
+        lookup: impl Fn(&str) -> Option<Rc<str>>,
+    ) -> PageSet<Rc<str>> {
+        let ends = if line { &self.line } else { &self.font };
+        if ends.is_empty() {
+            return PageSet::default();
+        }
+        let mut first = Vec::new();
+        let _ = substitute(text, &mut |n| {
+            first.push(Rc::from(n));
+            lookup(n)
+        });
+        let walk = |from: Vec<Rc<str>>, back: bool| {
+            let mut next: PageMap<&str, Vec<&Rc<str>>> = PageMap::default();
+            for (a, b) in &self.links {
+                let (a, b) = if back { (b, a) } else { (a, b) };
+                next.entry(a).or_default().push(b);
+            }
+            let mut found: PageSet<Rc<str>> = PageSet::default();
+            let mut open = from;
+            while let Some(n) = open.pop() {
+                if found.contains(&n) {
+                    continue;
+                }
+                let more = next.get(&*n).into_iter().flatten();
+                open.extend(more.map(|n| (*n).clone()));
+                found.insert(n);
+            }
+            found
+        };
+        let (from, to) = (walk(first, false), walk(ends.clone(), true));
+        from.into_iter().filter(|n| to.contains(n)).collect()
+    }
 }
 
 /// Computes an element's custom properties from the winning declarations.
@@ -421,6 +587,7 @@ pub(crate) fn resolve(
     declared: &PageMap<&str, &Custom>,
     registry: &Registry,
     names: &mut Names,
+    typing: Option<&mut Typing>,
 ) -> Option<Rc<CustomProperties>> {
     let base = CustomProperties::inherited(inherited);
     let mut r = Resolver {
@@ -431,6 +598,7 @@ pub(crate) fn resolve(
         stack: Vec::new(),
         cyclic: PageSet::default(),
         names,
+        typing,
     };
     let (mut own, mut local) = (Vec::new(), Vec::new());
     for (&name, custom) in declared {
@@ -463,7 +631,7 @@ pub(crate) fn resolve(
     set
 }
 
-struct Resolver<'a> {
+struct Resolver<'a, 't, 'c> {
     registry: &'a Registry,
     inherited: Option<&'a Rc<CustomProperties>>,
     declared: &'a PageMap<&'a str, &'a Custom>,
@@ -472,9 +640,34 @@ struct Resolver<'a> {
     cyclic: PageSet<&'a str>,
     /// All names that were looked up.
     names: &'a mut Names,
+    /// Without it, values are what the text says.
+    typing: Option<&'t mut Typing<'c>>,
 }
 
-impl<'a> Resolver<'a> {
+impl<'a> Resolver<'a, '_, '_> {
+    /// The value of a registered property with a type; `None` if it has none.
+    fn compute(&mut self, rule: &Registered, text: &str) -> Option<Rc<str>> {
+        let Some(t) = &mut self.typing else {
+            return Some(text.into());
+        };
+        let cx = t.cx.with_em(t.cx.em);
+        let value = typed::compute(&rule.syntax, text, &cx);
+        if cx.size_relative.get() || t.is_root && cx.uses_rem.get() {
+            t.ties.font.push(rule.name.clone());
+        }
+        if cx.uses_line.get() {
+            t.ties.line.push(rule.name.clone());
+        }
+        for (own, all) in [
+            (&cx.measures, &t.cx.measures),
+            (&cx.sees_viewport, &t.cx.sees_viewport),
+            (&cx.uses_line, &t.cx.uses_line),
+        ] {
+            all.set(all.get() || own.get());
+        }
+        value.map(|v| if v == text { text.into() } else { v.into() })
+    }
+
     fn lookup(&mut self, name: &str) -> Option<Rc<str>> {
         self.names.add(name);
         let declared = self.declared;
@@ -484,7 +677,12 @@ impl<'a> Resolver<'a> {
         };
         let initial = |s: &Self| s.registry.get(name).and_then(|r| r.initial.clone());
         let text = match &value.1 {
-            CustomValue::Inherit => return self.inherited.and_then(|c| c.get(name)).cloned(),
+            CustomValue::Unset if self.registry.get(name).is_some_and(|r| !r.inherits) => {
+                return initial(self)
+            }
+            CustomValue::Inherit | CustomValue::Unset => {
+                return self.inherited.and_then(|c| c.get(name)).cloned()
+            }
             CustomValue::Initial => return initial(self),
             CustomValue::Text(t) => t,
         };
@@ -500,14 +698,35 @@ impl<'a> Resolver<'a> {
             return None;
         }
         self.stack.push(name);
-        let result = if has_substitution(text) {
-            substitute(text, &mut |n| self.lookup(n)).map(|s| s.trim().into())
+        let has_links = self.typing.is_some() && has_substitution(text);
+        let mut links = Vec::new();
+        let result: Option<Rc<str>> = if has_substitution(text) {
+            let mut one = |n: &str| {
+                if has_links {
+                    links.push((value.0.clone(), n.into()));
+                }
+                self.lookup(n)
+            };
+            substitute(text, &mut one).map(|s| s.trim().into())
         } else {
             Some(text.clone())
         };
         self.stack.pop();
-        let result = result.filter(|_| !self.cyclic.contains(name));
-        let result = result.or_else(|| initial(self));
+        let mut banned = self.cyclic.contains(name);
+        if let Some(t) = &mut self.typing {
+            t.ties.links.append(&mut links);
+            banned |= t.banned.contains(name);
+        }
+        let mut result = result.filter(|_| !banned);
+        let registry = self.registry;
+        if let Some(rule) = registry.typed(name) {
+            // What does not fit is as `unset`.
+            result = result.and_then(|t| self.compute(rule, &t));
+            result = result.or_else(|| match rule.inherits {
+                true => self.inherited.and_then(|c| c.get(name)).cloned(),
+                false => initial(self),
+            });
+        }
         self.done.insert(name, result.clone());
         result
     }

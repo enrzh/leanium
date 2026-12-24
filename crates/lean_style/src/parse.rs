@@ -38,6 +38,8 @@ pub(crate) struct Cx<'a> {
     /// Advance of the digit zero and height of an x in em, for `ch` and `ex`.
     pub zero: (f32, f32),
     pub rem: f32,
+    /// The line height in px: of the parent, or of the element once known.
+    pub line: f32,
     pub viewport: (f32, f32),
     /// What `cqw` and `cqh` are a hundredth of.
     pub container: (f32, f32),
@@ -57,6 +59,10 @@ pub(crate) struct Cx<'a> {
     pub vertical: bool,
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
+    /// A length refers to `line`.
+    pub uses_line: Cell<bool>,
+    /// A length refers to the font size of the root.
+    pub uses_rem: Cell<bool>,
     /// What the names in a relative colour stand for.
     pub channels: Cell<Option<Channels>>,
     /// A colour was written in another way than those of old, so that it
@@ -66,6 +72,19 @@ pub(crate) struct Cx<'a> {
     pub unitless: Cell<bool>,
     /// In calculations, percentages are of angles.
     pub angles: Cell<bool>,
+}
+
+/// What `line-height: normal` is of the font size where nobody has asked the
+/// font.
+const NORMAL_LINE: f32 = 1.2;
+
+/// The line height of a text in px.
+pub(crate) fn line_of(height: LineHeight, em: f32) -> f32 {
+    finite(match height {
+        LineHeight::Normal => em * NORMAL_LINE,
+        LineHeight::Number(n) => em * n,
+        LineHeight::Px(px) => px,
+    })
 }
 
 /// Lengths beyond this are clamped; keeps layout arithmetic finite.
@@ -105,6 +124,7 @@ impl<'a> Cx<'a> {
             em: 16.0,
             zero: (0.5, 0.5),
             rem: 16.0,
+            line: 16.0 * NORMAL_LINE,
             viewport: (1280.0, 720.0),
             container: (1280.0, 720.0),
             medium: 16.0,
@@ -117,6 +137,8 @@ impl<'a> Cx<'a> {
             sees_viewport: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
+            uses_line: Cell::new(false),
+            uses_rem: Cell::new(false),
             channels: Cell::new(None),
             modern: Cell::new(false),
             unitless: Cell::new(false),
@@ -130,6 +152,7 @@ impl<'a> Cx<'a> {
             em,
             zero: self.zero,
             rem: self.rem,
+            line: self.line,
             viewport: self.viewport,
             container: self.container,
             medium: self.medium,
@@ -157,13 +180,17 @@ impl<'a> Cx<'a> {
             self.dependent.set(true);
             x
         };
+        let rem = || {
+            self.uses_rem.set(true);
+            dep(self.rem)
+        };
         let u = |s: &str| unit.eq_ignore_ascii_case(s);
         let factor = if u("px") {
             1.0
         } else if u("em") {
             self.em()
         } else if u("rem") {
-            dep(self.rem)
+            rem()
         } else if u("pt") {
             96.0 / 72.0
         } else if u("pc") {
@@ -185,15 +212,17 @@ impl<'a> Cx<'a> {
         } else if u("ic") {
             self.em()
         } else if u("lh") {
-            self.em() * 1.2
+            self.em();
+            self.uses_line.set(true);
+            self.line
         } else if u("rex") || u("rch") {
-            dep(self.rem) * 0.5
+            rem() * 0.5
         } else if u("rcap") {
-            dep(self.rem) * 0.7
+            rem() * 0.7
         } else if u("ric") {
-            dep(self.rem)
+            rem()
         } else if u("rlh") {
-            dep(self.rem) * 1.2
+            rem() * NORMAL_LINE
         } else {
             // Viewport units with optional s/l/d prefix, and container units.
             let b = unit.as_bytes();

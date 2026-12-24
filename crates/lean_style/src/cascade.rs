@@ -4,16 +4,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::containers::{Question, UNITS};
-use crate::declarations::{Block, Decl, Late, Wide};
+use crate::declarations::{Block, Custom, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
-use crate::parse::{font_units, is_monospace, Cx};
+use crate::parse::{font_units, is_monospace, line_of, Cx};
 use crate::properties::*;
-use crate::rules::{Origin, PageMap};
+use crate::rules::{Origin, PageMap, PageSet};
 use crate::scope::OWN_CONTEXT;
 use crate::shorthands::{parse_property, Flow, Property, Shorthand};
 use crate::values::*;
-use crate::vars::{self, CustomProperties, Names};
+use crate::vars::{self, CustomProperties, Names, Ties, Typing};
 use PropertyId as P;
 
 /// A block that applies to the element.
@@ -169,11 +169,27 @@ impl Styler {
                 cascade = Cascade::new(self, &matched, own, extra.is_some());
             }
         }
+        let typed = cascade.has_types();
+        let mut banned = PageSet::default();
+        let mut ties = Ties::default();
         let mut style = ComputedStyle {
             text: parent_style.text.clone(),
-            custom: cascade.variables(parent_style),
+            custom: match typed {
+                false => cascade.variables(parent_style),
+                // The font size may refer to some.
+                true => {
+                    let cx = Resolver::new(&cascade, parent_style, &None, is_root).values;
+                    let (set, found) = cascade.typed(parent_style, &cx, is_root, &banned);
+                    ties = found;
+                    set
+                }
+            },
             ..self.initial.clone()
         };
+        if let Some((_, Decl::Late(_, l))) = cascade.winner(P::FontSize).filter(|_| typed) {
+            let lookup = |n: &str| style.custom.as_ref().and_then(|c| c.get(n)).cloned();
+            banned = ties.cycle(&l.text, false, lookup);
+        }
 
         // The family decides which default size keywords refer to, and the
         // size must be known before other relative lengths.
@@ -194,6 +210,7 @@ impl Styler {
         font.values.size_keyword.set(false);
         font.values.size_relative.set(false);
         let (size, keyword) = match font.settle(P::FontSize) {
+            _ if !banned.is_empty() => (inherited, parent_text.size_from_keyword),
             None | Some(Settled::Inherit) => (inherited, parent_text.size_from_keyword),
             Some(Settled::Initial) => (font.values.medium, true),
             Some(Settled::Value(Value::FontSize(v))) => {
@@ -217,9 +234,31 @@ impl Styler {
             rest.apply(P::ColorScheme, &mut style);
         }
         rest.values.dark = style.fine().color_scheme.is_dark(self.dark);
+        if typed {
+            let cx = &rest.values;
+            let (mut set, ties) = cascade.typed(parent_style, cx, is_root, &banned);
+            if cx.uses_line.get() {
+                // Now that is needed too, and it may refer to some itself.
+                if let Some((_, Decl::Late(_, l))) = cascade.winner(P::LineHeight) {
+                    let lookup = |n: &str| set.as_ref().and_then(|c| c.get(n)).cloned();
+                    let more = ties.cycle(&l.text, true, lookup);
+                    rest.no_line = !more.is_empty();
+                    banned.extend(more);
+                }
+                rest.vars = set;
+                rest.find_line();
+                set = cascade
+                    .typed(parent_style, &rest.values, is_root, &banned)
+                    .0;
+                rest.late.clear();
+            }
+            rest.vars = set.clone();
+            style.custom = set;
+        }
         let mut parts = false;
         for &id in &cascade.touched {
             match id {
+                P::LineHeight if rest.no_line => {}
                 P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
                 P::BackgroundPositionX | P::BackgroundPositionY | P::BaselineShift => parts = true,
                 // The `font` shorthand is relative to the parent as a whole.
@@ -280,6 +319,20 @@ impl Styler {
             style,
         }
     }
+}
+
+/// Whether units of the font are those of the parent for this property, as the
+/// font is not known without it.
+fn is_of_font(id: PropertyId) -> bool {
+    matches!(
+        id,
+        P::FontWeight
+            | P::FontStyle
+            | P::FontStretch
+            | P::FontSizeAdjust
+            | P::FontFeatureSettings
+            | P::FontVariationSettings
+    )
 }
 
 const PROPERTY_COUNT: usize = PropertyId::ALL.len();
@@ -422,15 +475,9 @@ impl<'s> Cascade<'s> {
                 known.remove(&key);
             }
             let (_, set, names) = known.entry(key.clone()).or_insert_with(|| {
-                let mut declared = PageMap::default();
-                for d in self.custom.iter().flat_map(|d| d.iter()) {
-                    if let Decl::Custom(c) = d {
-                        declared.insert(&*c.0, &**c);
-                    }
-                }
                 let mut names = Names::default();
                 let registry = &self.styler.registry;
-                let set = vars::resolve(inherited, &declared, registry, &mut names);
+                let set = vars::resolve(inherited, &self.declared(), registry, &mut names, None);
                 (inherited.cloned(), set, names)
             });
             let mut all = self.names.get();
@@ -442,6 +489,57 @@ impl<'s> Cascade<'s> {
             }
             set
         }
+    }
+
+    /// Whether one of the element's custom properties is registered with a
+    /// type.
+    fn has_types(&self) -> bool {
+        let registry = &self.styler.registry;
+        let mut all = self.custom.iter().flat_map(|d| d.iter());
+        !self.custom.is_empty()
+            && registry.has_types()
+            && all.any(|d| matches!(d, Decl::Custom(c) if registry.typed(&c.0).is_some()))
+    }
+
+    /// The same for one where [`has_types`](Self::has_types) says so. The
+    /// values depend on more than the declarations then.
+    fn typed(
+        &self,
+        parent: &ComputedStyle,
+        cx: &Cx,
+        is_root: bool,
+        banned: &PageSet<Rc<str>>,
+    ) -> (Option<Rc<CustomProperties>>, Ties) {
+        let declared = self.declared();
+        let mut names = self.names.get();
+        let mut typing = Typing {
+            cx,
+            is_root,
+            banned,
+            ties: Ties::default(),
+        };
+        let registry = &self.styler.registry;
+        let inherited = parent.custom.as_ref();
+        let set = vars::resolve(
+            inherited,
+            &declared,
+            registry,
+            &mut names,
+            Some(&mut typing),
+        );
+        self.names.set(names);
+        (set, typing.ties)
+    }
+
+    /// The custom properties that are declared, by name.
+    fn declared(&self) -> PageMap<&'s str, &'s Custom> {
+        let mut declared = PageMap::default();
+        for d in self.custom.iter().flat_map(|d| d.iter()) {
+            if let Decl::Custom(c) = d {
+                declared.insert(&*c.0, &**c);
+            }
+        }
+        declared
     }
 
     /// The strongest normal declaration among weaker matches.
@@ -467,7 +565,8 @@ impl<'s> Cascade<'s> {
 
     fn is_font_shorthand(&self, id: PropertyId) -> bool {
         matches!(self.winner(id),
-            Some((_, Decl::Late(_, l))) if l.property == Property::Short(Shorthand::Font))
+            Some((_, Decl::Late(_, l))) if l.property == Property::Short(Shorthand::Font)
+                || is_of_font(id))
     }
 
     /// Line widths are 0 without a line. The initial width is `medium`, but
@@ -552,6 +651,10 @@ struct Resolver<'c, 's> {
     explicit: Option<&'c Cell<IdSet>>,
     /// The last value has a colour that changes through Oklab.
     modern: bool,
+    /// `values.line` is the line height of the element and not the parent's.
+    own_line: bool,
+    /// `line-height` refers to itself.
+    no_line: bool,
 }
 
 impl<'c, 's> Resolver<'c, 's> {
@@ -566,6 +669,7 @@ impl<'c, 's> Resolver<'c, 's> {
         let values = Cx {
             em: parent.text.font_size,
             zero: font_units(&parent.text.font_family),
+            line: line_of(parent.text.line_height, parent.text.font_size),
             rem: if is_root {
                 medium
             } else {
@@ -589,7 +693,24 @@ impl<'c, 's> Resolver<'c, 's> {
             late: Vec::new(),
             explicit: None,
             modern: false,
+            own_line: false,
+            no_line: false,
         }
+    }
+
+    /// Finds out about the line height of the element, for units of it.
+    fn find_line(&mut self) {
+        self.own_line = true;
+        let settled = match self.no_line {
+            true => None,
+            false => self.settle(P::LineHeight),
+        };
+        let height = match settled {
+            None | Some(Settled::Inherit) => self.parent.text.line_height,
+            Some(Settled::Value(Value::LineHeight(v))) => v,
+            Some(_) => LineHeight::Normal,
+        };
+        self.values.line = line_of(height, self.values.em);
     }
 
     /// What `font` resets, if nothing is declared for it itself.
@@ -609,12 +730,10 @@ impl<'c, 's> Resolver<'c, 's> {
         if id == P::FontRest {
             return self.reset_font(style);
         }
-        // Next to all of them; no copy is needed for these.
+        // Next to all of them; no copy is needed for these. A value may also be
+        // the one of a whole that this is a part of.
         if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
-            if !matches!(
-                v,
-                Value::FontRest(_) | Value::BackgroundPosition(_) | Value::VerticalAlign(_)
-            ) {
+            if v.id() == id {
                 self.modern = false;
                 return style.set(v);
             }
@@ -702,7 +821,12 @@ impl<'c, 's> Resolver<'c, 's> {
         let i = match self.late.iter().position(|l| l.0 == key) {
             Some(i) => i,
             None => {
-                let (r, modern) = self.evaluate(late);
+                let (mut r, mut modern) = self.evaluate(late);
+                let is_line = late.property == Property::Long(P::LineHeight);
+                if self.values.uses_line.replace(false) && !self.own_line && !is_line {
+                    self.find_line();
+                    (r, modern) = self.evaluate(late);
+                }
                 self.late.push((key, r, modern));
                 self.late.len() - 1
             }
@@ -742,6 +866,9 @@ impl<'c, 's> Resolver<'c, 's> {
         let result = parse_property(late.property, text, &cx, &mut values);
         if cx.measures.get() {
             self.values.measures.set(true);
+        }
+        if cx.uses_line.get() {
+            self.values.uses_line.set(true);
         }
         if cx.sees_viewport.get() {
             self.values.sees_viewport.set(true);
