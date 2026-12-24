@@ -2013,11 +2013,9 @@
         this.#message = bad ? `${message}` : '';
       }
       checkValidity() {
-        if (this.validity.valid) return true;
-        dispatch(this.#element, new Event('invalid', { cancelable: true }), true);
-        return false;
+        return internals.examine([this.#inForm()]);
       }
-      reportValidity() { return this.checkValidity(); }
+      reportValidity() { return internals.examine([this.#inForm()], true); }
     }
     const said = new WeakMap();
     for (const name of ownKeys(Element.prototype)) {

@@ -958,6 +958,22 @@
     splitUrl();
     return true;
   };
+  // Goes to another fragment of this document, for a script or the user.
+  // Returns whether it did.
+  const goToFragment = (url, replace, options = undefined) => {
+    replace = replace || url === href;
+    const type = replace ? 'replace' : 'push';
+    const asked = internals.navigation;
+    if (asked !== undefined && !asked.ask(type, url, { __proto__: null, ...options, same: true, hash: true })) return false;
+    const old = href;
+    const from = steps.list[steps.at];
+    if (!moveTo(url)) return false;
+    enter(url, replace, null, asked?.state(), true);
+    asked?.entered(type, from);
+    dispatch(window, new (the('PopStateEvent'))('popstate', { state: null }), true);
+    if (old !== url) native.task(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true));
+    return true;
+  };
   // `kind`: 0 for a new entry in the history, 1 for none.
   // The rights and the base of references are those of the script that calls,
   // which may belong to another document.
@@ -970,18 +986,10 @@
     if (url !== null && begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
+    if (here) return void goToFragment(url, kind === 1);
     const asked = internals.navigation;
     if (asked !== undefined && url !== null
-      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: here, hash: here })) return;
-    if (here) {
-      const old = href;
-      const from = steps.list[steps.at];
-      moveTo(url);
-      enter(url, kind === 1, null, asked?.state());
-      asked?.entered(kind === 1 ? 'replace' : 'push', from);
-      setTimeout(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true), 0);
-      return;
-    }
+      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: false, hash: false })) return;
     if (url === null || !native.navigate(ownFrame, url, kind)) {
       native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
     }
@@ -1038,7 +1046,7 @@
   forgetSteps();
   // There is another entry with what `history.state` is now, or instead of this
   // one.
-  const enter = (url, replace, state, own) => {
+  const enter = (url, replace, state, own, fragment = false) => {
     const { list } = steps;
     const entry = { n: ++steps.last, url, state: own };
     if (replace) {
@@ -1052,7 +1060,7 @@
     }
     list[steps.at] = entry;
     historyState = state;
-    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain);
+    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain, fragment);
   };
   // The host went to another entry of this document.
   const restored = (packed, url) => {

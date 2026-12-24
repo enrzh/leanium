@@ -167,6 +167,21 @@ fn a_window_uses_up_the_click() {
 }
 
 #[test]
+fn reports_lead_to_the_first_control_that_is_wrong() {
+    let (mut js, _) = page("<form id=f><input id=a><input id=b required><input id=c required><button id=d>x</button></form>");
+    check(
+        &mut js,
+        &[
+            ("d.focus(); const heard = []; for (const e of [a, b, c]) e.oninvalid = () => heard.push(e.id); [f.reportValidity(), document.activeElement.id, heard].join()", "false,b,b,c"),
+            ("d.focus(); [f.checkValidity(), c.checkValidity(), document.activeElement.id].join()", "false,false,d"),
+            ("b.oninvalid = () => false; [f.reportValidity(), document.activeElement.id].join()", "false,c"),
+            ("a.focus(); [a.reportValidity(), c.reportValidity(), document.activeElement.id].join()", "true,false,c"),
+            ("b.value = c.value = 1; d.focus(); [f.reportValidity(), document.activeElement.id].join()", "true,d"),
+        ],
+    );
+}
+
+#[test]
 fn what_is_inert_gets_no_focus() {
     let (mut js, _) = page("<div id=o inert><button id=a>a</button></div><button id=b>b</button><dialog id=d><button id=c>c</button></dialog>");
     check(

@@ -162,11 +162,18 @@
       return out;
     };
     const isRight = (e) => validityOf(e, () => problemsOf(e)).valid;
-    // Tells the control; `show` for what the user is to see.
-    const examine = (e, show = false) => {
-      if (!isCandidate(e) || isRight(e)) return true;
-      if (dispatch(e, new Event('invalid', { cancelable: true }), true) && show && native.focused(0) === null) e.focus();
-      return false;
+    // Tells each control that is wrong. With `show`, the user gets to the first
+    // of them that the page does not handle.
+    const examine = (controls, show = false) => {
+      let right = true;
+      let first = null;
+      for (const e of controls) {
+        if (internals.isValid(e) !== false) continue;
+        right = false;
+        if (dispatch(e, new Event('invalid', { cancelable: true }), true)) first ??= e;
+      }
+      if (show) first?.focus();
+      return right;
     };
     // Texts for each problem, the first of which counts.
     const messages = {
@@ -176,6 +183,7 @@
     };
     return { complaints, isCandidate, isRight, examine, problemsOf, messages, showPicker };
   })();
+  internals.examine = (controls, show) => validation().examine(controls, show);
   internals.isValid = (e) => {
     if (internalsOf.has(e)) {
       const it = internalsOf.get(e);
@@ -194,8 +202,8 @@
       for (const name in messages) if (now[name]) return messages[name];
       return '';
     },
-    checkValidity() { return validation().examine(this); },
-    reportValidity() { return validation().examine(this, true); },
+    checkValidity() { return validation().examine([this]); },
+    reportValidity() { return validation().examine([this], true); },
     setCustomValidity(message) {
       need(arguments, 1);
       message = `${message}`.replace(/\r\n?/g, '\n');
@@ -551,10 +559,10 @@
         },
         // Each of them hears about it.
         checkValidity() {
-          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).checkValidity() : validation().examine(e))).every(Boolean);
+          return validation().examine([...this.elements]);
         },
         reportValidity() {
-          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).reportValidity() : validation().examine(e, true))).every(Boolean);
+          return validation().examine([...this.elements], true);
         },
       });
     },

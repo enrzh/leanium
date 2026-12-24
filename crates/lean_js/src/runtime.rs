@@ -1039,6 +1039,8 @@ impl JsRuntime {
     /// prevented it, or it shows the other URL by itself and
     /// [`JsHost::push_history`](crate::JsHost::push_history) was called for it.
     /// `source` is the link or the button. What script starts asks by itself.
+    /// For another fragment of this document there is
+    /// [`go_to_fragment`](JsRuntime::go_to_fragment).
     pub fn navigate_event(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
         if self.is_bare() {
             return true;
@@ -1052,6 +1054,31 @@ impl JsRuntime {
         !matches!(
             self.call_host(crate::events::Call::Navigate, &args),
             crate::events::Answer::Flag(false)
+        )
+    }
+
+    /// The user goes to another fragment of this document, by a link (`source`)
+    /// or otherwise: `navigate` fires as for
+    /// [`navigate_event`](JsRuntime::navigate_event), but says so, then the
+    /// document has the URL, the host hears of it with
+    /// [`JsHost::push_fragment`](crate::JsHost::push_fragment), and `popstate`
+    /// and `hashchange` follow. All of that is done here; `false` if the page has
+    /// prevented it or shows the place by itself (then there may have been a
+    /// `push_history`). If `url` is that of the document, the entry is replaced.
+    pub fn go_to_fragment(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
+        if self.is_bare() {
+            self.restore_history(url, None);
+            self.shared.host.borrow_mut().push_fragment(url, replace, &[]);
+            return true;
+        }
+        let args = [
+            crate::events::Arg::Text(url),
+            crate::events::Arg::Flag(replace),
+            crate::events::Arg::node(source),
+        ];
+        matches!(
+            self.call_host(crate::events::Call::Fragment, &args),
+            crate::events::Answer::Flag(true)
         )
     }
 

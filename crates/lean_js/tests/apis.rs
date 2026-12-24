@@ -63,6 +63,7 @@ struct Heard {
     pushed: Vec<(String, bool, Vec<u8>)>,
     went: Vec<String>,
     delta: i32,
+    places: Vec<String>,
 }
 
 struct History(Rc<RefCell<Heard>>);
@@ -76,6 +77,10 @@ impl JsHost for History {
     }
     fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
         self.0.borrow_mut().pushed.push((url.into(), replace, state.into()));
+    }
+    fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.0.borrow_mut().places.push(format!("{} {replace}", &url[17..]));
+        self.push_history(url, replace, state);
     }
     fn history_go(&mut self, delta: i32) -> bool {
         self.0.borrow_mut().delta = delta;
@@ -133,6 +138,36 @@ fn navigation() {
     js.eval("n.onnavigate = (e) => { try { e.intercept() } catch (x) { out.push(x.name) } }; location = 'https://b.example/'", "a").unwrap();
     check(&mut js, &[("out.join()", "AbortError,SecurityError")]);
     assert_eq!(heard.borrow().went, ["https://b.example/"]);
+}
+
+#[test]
+fn places_in_a_document() {
+    let heard = Rc::new(RefCell::new(Heard::default()));
+    let doc = lean_dom::parse_html(b"<a id=a href=#u>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(History(heard.clone())), doc, "https://a.example/x").unwrap();
+    let out = after(
+        &mut js,
+        "onpopstate = (e) => out.push('pop' + e.state + location.hash); onhashchange = (e) => out.push('hash' + e.newURL.slice(19));
+         navigation.navigate('#x'); out.push('then'); location.hash = 'y'; location.replace('#z'); history.pushState(1, '', '#w');",
+    );
+    assert_eq!(out, "popnull#x,then,popnull#y,popnull#z,hash#x,hash#y,hash#z");
+    assert_eq!(heard.borrow().places, ["/x#x false", "/x#y false", "/x#z true"]);
+    assert_eq!(heard.borrow().pushed.len(), 4);
+    // The user follows a link.
+    js.eval("out = []; navigation.onnavigate = (e) => out.push([e.hashChange, e.destination.sameDocument, e.userInitiated, e.sourceElement === a, e.navigationType])", "a").unwrap();
+    let link = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("a")));
+    assert!(js.go_to_fragment("https://a.example/x#u", false, link));
+    js.run_until_idle(Duration::from_secs(5));
+    check(&mut js, &[("out.join()", "true,true,true,true,push,popnull#u,hash#u"), ("navigation.currentEntry.url.slice(17)", "/x#u")]);
+    // The page takes it, or wants none of it.
+    js.eval("out = []; navigation.onnavigate = (e) => e.intercept()", "a").unwrap();
+    assert!(!js.go_to_fragment("https://a.example/x#v", false, None));
+    js.run_until_idle(Duration::from_secs(5));
+    check(&mut js, &[("out.join() + location.hash", "#v")]);
+    js.eval("navigation.onnavigate = (e) => e.preventDefault()", "a").unwrap();
+    assert!(!js.go_to_fragment("https://a.example/x#t", false, None));
+    check(&mut js, &[("out.join() + location.hash", "#v")]);
+    assert_eq!(heard.borrow().places.len(), 4);
 }
 
 #[test]
