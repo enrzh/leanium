@@ -54,6 +54,9 @@ pub struct StyleMap {
     pub(crate) engine: Option<Box<Engine>>,
     /// Hidden elements styled on request, by node index.
     pub(crate) revealed: Vec<u32>,
+    /// Nodes that lost their style, or that of a pseudo-element, since the
+    /// last restyle, whose animations end with it. By index.
+    pub(crate) lost: Vec<u32>,
     pub(crate) dropped: Counter,
     /// The shadow roots and their scopes, if the flat tree was styled.
     pub(crate) roots: Option<Roots>,

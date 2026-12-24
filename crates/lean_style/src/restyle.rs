@@ -710,7 +710,7 @@ impl StyleMap {
                 return all;
             }
         };
-        self.end_unstyled(doc, cx.now);
+        self.end_unstyled(doc, cx.now, false);
         self.drop_unused_styles(&mut engine.styler);
         let asked = self.introduce(doc, &engine.styler.questions);
         self.engine = Some(engine);
@@ -778,7 +778,7 @@ impl StyleMap {
             // Now it is known what the containers are asked.
             containers = take(&mut self.containers).renewed(true);
         }
-        self.end_unstyled(doc, cx.now);
+        self.end_unstyled(doc, cx.now, true);
         let mut cache = DamageCache::default();
         let mut result = RestyleResult {
             changed: Vec::new(),
@@ -807,6 +807,7 @@ impl StyleMap {
         if let Some(s) = self.index.get_mut(i).filter(|s| **s != NONE) {
             *s = NONE;
             self.elements -= 1;
+            self.lost.push(i as u32);
             if let Some(id) = NodeId::from_index(i).filter(|_| !self.pseudo.is_empty()) {
                 let [most, seldom] = PseudoStyles::of(id, [NONE; PSEUDOS]);
                 pseudo.push(most);
@@ -825,6 +826,8 @@ impl StyleMap {
                     self.clear(n.index(), &mut pseudo);
                     self.containers.forget(*n);
                     self.end_removed(*n, cx.now);
+                    // Scripts animate what has no style as well.
+                    self.lost.push(n.index() as u32);
                     if !self.is_flat() || !doc.is_alive(*n) {
                         continue;
                     }
@@ -835,6 +838,7 @@ impl StyleMap {
                             self.clear(n.index(), &mut pseudo);
                             self.containers.forget(n);
                             self.end_removed(n, cx.now);
+                            self.lost.push(n.index() as u32);
                         }
                     }
                 }
@@ -1134,6 +1138,10 @@ impl StyleMap {
             let (old, new) = (PseudoStyles::of(id, was), PseudoStyles::of(id, now.pseudo));
             let differ = old.iter().zip(new).filter(|(a, b)| *a != b);
             pseudo.extend(differ.map(|(_, b)| b));
+            let mut pairs = was.into_iter().zip(now.pseudo);
+            if pairs.any(|(a, b)| a != NONE && b == NONE) {
+                self.lost.push(id.index() as u32);
+            }
         }
         if new {
             return Styled {

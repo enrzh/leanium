@@ -2640,14 +2640,16 @@ impl StyleMap {
         points.reach()
     }
 
-    /// Ends the animations of elements that have no style any more.
-    pub(crate) fn end_unstyled(&mut self, doc: &Document, now: Option<f64>) {
+    /// Ends the animations of elements that have no style any more: of those
+    /// in `lost`, or of all after a full run.
+    pub(crate) fn end_unstyled(&mut self, doc: &Document, now: Option<f64>, full: bool) {
+        let mut lost = take(&mut self.lost);
         let Some(mut all) = self.animations.take() else {
             return;
         };
         let now = now.unwrap_or(0.0);
         let mut gone: Vec<Key> = Vec::new();
-        for (key, t) in &all.targets {
+        let mut look = |key: &Key, t: &Target| {
             let there = match key.part {
                 0 => self
                     .index
@@ -2659,6 +2661,20 @@ impl StyleMap {
             };
             if !there || t.slot != NONE && !all.owned.contains_key(&t.slot) {
                 gone.push(*key);
+            }
+        };
+        if full || lost.len() > all.targets.len() {
+            all.targets.iter().for_each(|(key, t)| look(key, t));
+        } else {
+            lost.sort_unstable();
+            lost.dedup();
+            for node in lost {
+                for part in 0..AnimatedPart::ALL.len() as u8 {
+                    let key = Key { node, part };
+                    if let Some(t) = all.targets.get(&key) {
+                        look(&key, t);
+                    }
+                }
             }
         }
         gone.sort_unstable_by_key(|k| (k.node, k.part));

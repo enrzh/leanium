@@ -975,3 +975,34 @@ fn a_transition_of_one_axis_of_a_background() {
     assert_eq!(position.x, lean_style::LengthPercentage::Px(50.0));
     assert_eq!(position.y, lean_style::LengthPercentage::Px(100.0));
 }
+
+#[test]
+fn many_animated_elements_come_one_by_one() {
+    let mut p = Page::new("<div id=a></div>");
+    let parent = p.id("a");
+    let frames = ["opacity: 0", "opacity: 1"].map(|css| AnimationFrame {
+        css: css.into(),
+        ..AnimationFrame::default()
+    });
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        for _ in 0..2_000 {
+            let node = p.doc.create_element("p");
+            p.doc.append_child(parent, node).unwrap();
+            p.restyle(&[StyleChange::inserted(node)]);
+            let timing = EffectTiming {
+                duration: 1000.0,
+                ..EffectTiming::default()
+            };
+            let of = AnimatedPart::Element;
+            p.map
+                .animate(&p.cx, node, of, &frames, timing, Composite::Replace)
+                .unwrap();
+        }
+        took.push(start.elapsed().as_millis());
+    }
+    println!("10,000 one by one, by 2,000: {took:?} ms");
+    // The last ones take as long as the first.
+    assert!(took[4] < 4 * took[0] + 100, "{took:?}");
+}
