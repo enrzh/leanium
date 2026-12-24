@@ -305,6 +305,45 @@ pub struct CollapsedBorder {
     pub from: [(u32, u8); 4],
 }
 
+/// Looks for a box in a list in the order of ids. The cells of a table are
+/// about as far from each other everywhere, so that the search starts where the
+/// box would be if they all were, and goes on from there in growing steps.
+fn near(all: &[CollapsedBorder], id: u32) -> Option<&CollapsedBorder> {
+    let (first, last) = (all.first()?.id, all.last()?.id);
+    if id < first || id > last {
+        return None;
+    }
+    let (part, whole) = (u64::from(id - first), u64::from(last - first).max(1));
+    let guess = (part * (all.len() as u64 - 1) / whole) as usize;
+    // `id` can only be in `from..to`.
+    let (mut from, mut to) = (0, all.len());
+    let mut step = 1;
+    if all.get(guess)?.id <= id {
+        from = guess;
+        while from + step < to {
+            if all[from + step].id > id {
+                to = from + step;
+                break;
+            }
+            from += step;
+            step *= 2;
+        }
+    } else {
+        to = guess;
+        while step < to {
+            if all[to - step].id <= id {
+                from = to - step;
+                break;
+            }
+            to -= step;
+            step *= 2;
+        }
+    }
+    let part = &all[from..to];
+    let i = part.binary_search_by_key(&id, |c| c.id).ok()?;
+    part.get(i)
+}
+
 /// A box painted by a stacking context.
 #[derive(Clone, Copy, Debug)]
 pub struct Layer {
@@ -555,8 +594,7 @@ impl Tree {
     }
 
     pub fn collapsed_border(&self, id: u32) -> Option<&CollapsedBorder> {
-        let i = self.collapsed.binary_search_by_key(&id, |c| c.id).ok()?;
-        self.collapsed.get(i)
+        near(&self.collapsed, id)
     }
 
     pub fn memory(&self) -> usize {
