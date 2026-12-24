@@ -10,7 +10,7 @@ use lean_paint::{
 };
 
 use crate::downloads::{Act, Row};
-use crate::tiles::to_argb;
+use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
 
 /// Height of the tab strip.
@@ -167,6 +167,8 @@ pub struct Toolbar {
     request: FontRequest,
     pixels: PageVec<u32>,
     size: (u32, u32),
+    /// Names what is drawn.
+    id: u64,
     /// How far the address is scrolled to the left.
     shift: f32,
 }
@@ -186,13 +188,19 @@ impl Toolbar {
             request: FontRequest::new([FontFamily::Generic(GenericFamily::SystemUi)]),
             pixels: PageVec::new(),
             size: (0, 0),
+            id: 0,
             shift: 0.0,
         }
     }
 
-    /// The pixels drawn last, and their size.
-    pub fn pixels(&self) -> (&[u32], (u32, u32)) {
-        (&self.pixels, self.size)
+    /// The pixels drawn last.
+    pub fn pixels(&self) -> Image<'_> {
+        Image { pixels: &self.pixels, width: self.size.0, id: self.id }
+    }
+
+    /// Their size.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     fn width_of(&self, text: &str) -> f32 {
@@ -356,6 +364,7 @@ impl Toolbar {
         if let Ok(p) = render(&l, &self.images, &self.fonts, width, height, scale, SURFACE) {
             self.pixels = to_argb(p.data());
             self.size = (width, height);
+            self.id = new_id();
         }
     }
 
@@ -512,7 +521,7 @@ mod tests {
             downloads: true,
         };
         t.draw(&state, 1600, 2.0);
-        let (pixels, size) = t.pixels();
+        let (pixels, size) = (t.pixels().pixels, t.size());
         assert_eq!(size, (1600, 148));
         assert_eq!(pixels.len(), 1600 * 148);
         assert!(pixels.contains(&0xff1a_73e8), "focus ring");

@@ -31,13 +31,13 @@ use crate::moving::{Moving, Sight};
 use crate::page::{PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
-use crate::scene::{MovingLayer, Scene};
+use crate::scene::{MovingLayer, Scene, Spot};
 use crate::scroll::Scroll;
 use crate::stats::{FrameSample, FrameStats};
 use crate::threads::Threads;
 use crate::tiles::{
-    ahead, budget_for, compose_layer, compose_page, tile_cost, visible, Frame, Gaps, Pixels, PxRect, Tile, TileCache,
-    TileKey,
+    ahead, budget_for, changes, compose_layer, compose_page, joined, tile_cost, visible, Frame, Gaps, Image, Mark, Pixels, PxRect,
+    Tile, TileCache, TileKey,
 };
 #[cfg(feature = "gpu")]
 use crate::tiles::TILE;
@@ -533,9 +533,60 @@ impl Tiles {
 
 /// The debug panel as drawn last.
 struct Panel {
-    pixels: PageVec<u32>,
-    size: (u32, u32),
+    picture: Above,
     drawn: Instant,
+}
+
+/// Something small that lies above the page.
+struct Above {
+    at: (i32, i32),
+    pixels: PageVec<u32>,
+    width: u32,
+    id: u64,
+}
+
+impl Above {
+    fn new(at: (i32, i32), pixels: PageVec<u32>, width: u32) -> Above {
+        let id = Image::of(&pixels, width).id;
+        Above { at, pixels, width, id }
+    }
+
+    fn draw(&self, f: &mut Frame, area: PxRect) {
+        f.blend(self.at.0, self.at.1, Image { pixels: &self.pixels, width: self.width, id: self.id }, area);
+    }
+}
+
+/// What the last frames looked like.
+#[derive(Default)]
+struct Drawn {
+    whole: PxRect,
+    marks: Vec<Mark>,
+    /// What each of them changed, the last one first.
+    changes: VecDeque<Vec<PxRect>>,
+}
+
+impl Drawn {
+    /// More than there are surfaces in turn.
+    const FRAMES: usize = 8;
+
+    /// Adds a frame. Returns whether it looks different from the one before.
+    fn add(&mut self, whole: PxRect, marks: Vec<Mark>) -> bool {
+        if self.whole != whole {
+            *self = Drawn { whole, ..Drawn::default() };
+        }
+        let new = changes(&self.marks, &marks);
+        let differs = !new.is_empty();
+        self.marks = marks;
+        self.changes.truncate(Self::FRAMES - 1);
+        self.changes.push_front(new);
+        differs
+    }
+
+    /// What is different from `age` frames ago; `None` if all of it can be.
+    fn since(&self, age: usize) -> Option<Vec<PxRect>> {
+        let of = (1..=self.changes.len()).contains(&age).then(|| self.changes.range(..age))?;
+        Some(joined(of.flatten().copied()))
+    }
 }
 
 /// Memory of one tab, for the debug panel and statistics.
@@ -616,6 +667,7 @@ pub struct Browser {
     toolbar: Toolbar,
     toolbar_dirty: bool,
     dirty: bool,
+    drawn: Drawn,
     edit: LineEdit,
     focused: bool,
     hover: Option<Zone>,
@@ -764,6 +816,7 @@ impl Browser {
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
             dirty: true,
+            drawn: Drawn::default(),
             edit: LineEdit::default(),
             focused: false,
             hover: None,
@@ -1194,8 +1247,9 @@ impl Browser {
         }
         let area = PxRect::new(0, 0, area.w, area.h);
         let mut pixels = PageVec::<u32>::zeroed(area.w as usize * area.h as usize);
-        let mut f = Frame { pixels: &mut pixels, width: area.w, height: area.h };
-        compose(&mut f, area, &mut self.tiles, &s.info, view);
+        let mut f = Frame::new(&mut pixels, area.w, area.h);
+        let seen = Seen::new(&mut self.tiles, &s.info, view);
+        compose(&mut f, area, &self.tiles, &s.info, &seen);
         t.picture = Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)));
     }
 
@@ -2927,11 +2981,45 @@ impl Browser {
 
     /// Composes the window contents. `pixels` has the size of the window.
     pub fn draw(&mut self, pixels: &mut [u32], now: Instant) {
+        self.draw_on(pixels, self.size.0 as usize, 0, now);
+    }
+
+    /// The same for pixels that still show what the window looked like `age`
+    /// frames ago, with `stride` of them from one row to the next: only what
+    /// looks different since is drawn. 0 if nobody knows what they show.
+    /// Returns whether the window looks different from the last frame.
+    pub fn draw_on(&mut self, pixels: &mut [u32], stride: usize, age: usize, now: Instant) -> bool {
         let (w, h) = self.size;
-        if pixels.len() != w as usize * h as usize {
-            return;
+        if stride < w as usize || pixels.len() < stride * h as usize {
+            return false;
         }
         self.ticked = None;
+        let above = self.prepare(now);
+        self.dirty = false;
+        let area = self.page_area();
+        let shown = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()).filter(|_| self.showing == Showing::Page);
+        let seen = shown.map(|s| Seen::new(&mut self.tiles, &s.info, view_of(&s.info, s.scroll.offset(), area)));
+        // What there is to draw is asked first, by the same code that draws it.
+        let (w, h) = (w as i32, h as i32);
+        let mut marks = Vec::with_capacity(self.drawn.marks.len());
+        self.gaps = self.paint(&mut Frame::marking(&mut marks, w, h), seen.as_ref(), &above, now);
+        // Something has come near, or has become much larger.
+        let blurred = self.shown().zip(seen.as_ref()).is_some_and(|(s, seen)| self.tiles.moving.is_blurred(&seen.moving, &sight_of(&s.info, seen.view)));
+        let whole = PxRect::new(0, 0, w, h);
+        let differs = self.drawn.add(whole, marks);
+        for part in self.drawn.since(age).unwrap_or_else(|| vec![whole]) {
+            self.paint(&mut Frame::part(pixels, stride, part), seen.as_ref(), &above, now);
+        }
+        if blurred {
+            self.refresh_tiles();
+        }
+        differs
+    }
+
+    /// Brings up to date what is drawn in one piece, and returns those pieces
+    /// that lie above the page.
+    fn prepare(&mut self, now: Instant) -> Vec<Above> {
+        let w = self.size.0;
         if std::mem::take(&mut self.toolbar_dirty) {
             let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
@@ -2950,33 +3038,19 @@ impl Browser {
             };
             self.toolbar.draw(&state, w, self.scale);
         }
-        self.dirty = false;
         let area = self.page_area();
-        let mut f = Frame {
-            pixels,
-            width: w as i32,
-            height: h as i32,
-        };
-        let bounds = f.bounds();
-
-        self.gaps = Gaps::default();
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let mut above = Vec::new();
         self.showing = Showing::Page;
-        self.tiles.moving.begin();
         if let Some(t) = self.tabs.get_mut(self.active) {
             let view = t.shown.as_ref().map(|s| view_of(&s.info, s.scroll.offset(), area));
             let whole = t.shown.as_ref().zip(view).is_some_and(|(s, v)| self.tiles.complete(&s.info, v));
             // The picture is of use until the page is painted or was scrolled.
             let same = |p: &Picture| !whole && view.is_none_or(|v| p.scroll == (v.x, v.y));
             t.picture = t.picture.take().filter(same);
-            if t.picture.as_ref().is_some_and(|p| p.draw(&mut f, area)) {
-                self.gaps.missing = 1;
+            if t.picture.as_ref().is_some_and(|p| p.can_draw(area)) {
                 self.showing = Showing::Picture;
-            } else if let Some((s, view)) = t.shown.as_ref().zip(view) {
-                self.gaps = compose(&mut f, area, &mut self.tiles, &s.info, view);
-                draw_overlay(&mut f, area, (view.x, view.y), &s.live.overlay, self.scale);
-                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), self.scale, |r, c| f.blend_rect(r, area, c));
-            } else {
-                f.fill(area, bounds, 0xffff_ffff);
+            } else if t.shown.is_none() {
                 self.showing = Showing::Nothing;
                 if t.waits() {
                     let note = match (t.wake == Wake::Guilty, t.url().is_empty()) {
@@ -2987,39 +3061,55 @@ impl Browser {
                     };
                     let (pixels, size) = self.toolbar.panel(&[note.into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
-                    f.blend(area.x + at(area.w, size.0), area.y + at(area.h, size.1), &pixels, size.0, area);
+                    above.push(Above::new((area.x + at(area.w, size.0), area.y + at(area.h, size.1)), pixels, size.0));
                 }
             }
-        } else {
-            f.fill(area, bounds, 0xffff_ffff);
         }
-
-        self.tiles.moving.end();
-        // Something has come near, or has become much larger.
-        let blurred = self.shown().is_some_and(|s| {
-            let view = view_of(&s.info, s.scroll.offset(), area);
-            self.tiles.moving.is_blurred(&moving_in(&s.info, view), &sight_of(&s.info, view))
-        });
-        if blurred {
-            self.refresh_tiles();
-        }
-
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
             if let Some(p) = &s.live.popup {
                 let (pixels, size) = self.toolbar.list(&p.options, s.live.marked, rows, r.width, self.scale);
-                let px = |v: f32| (v * self.scale).round() as i32;
-                f.blend(px(r.x), px(r.y), &pixels, size.0, area);
+                above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
             }
         }
-
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
-            let px = |v: f32| (v * self.scale).round() as i32;
-            f.blend(px(x), px(y), &pixels, size.0, area);
+            above.push(Above::new((px(x), px(y)), pixels, size.0));
         }
+        let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);
+        if self.panel_on && self.panel.as_ref().is_none_or(is_old) {
+            let (pixels, size) = self.toolbar.panel(&self.panel_lines(), self.scale);
+            let gap = (12.0 * self.scale) as i32;
+            let picture = Above::new((area.w - size.0 as i32 - gap, area.y + gap), pixels, size.0);
+            self.panel = Some(Panel { picture, drawn: now });
+        }
+        above
+    }
 
-        let (toolbar, size) = self.toolbar.pixels();
-        f.copy(0, 0, toolbar, size.0, bounds);
+    /// Draws a frame, or a part of it. Does the same each time with the same
+    /// arguments, which nothing may be asked beside that other threads change.
+    fn paint(&mut self, f: &mut Frame, seen: Option<&Seen>, above: &[Above], now: Instant) -> Gaps {
+        let area = self.page_area();
+        let bounds = f.bounds();
+        let mut gaps = Gaps::default();
+        match self.tabs.get(self.active) {
+            Some(t) if self.showing == Showing::Picture => {
+                if !t.picture.as_ref().is_some_and(|p| p.draw(f, area)) {
+                    f.fill(area, bounds, 0xffff_ffff);
+                }
+                gaps.missing = 1;
+            }
+            Some(Tab { shown: Some(s), .. }) => {
+                let view = view_of(&s.info, s.scroll.offset(), area);
+                gaps = seen.map_or(gaps, |seen| compose(f, area, &self.tiles, &s.info, seen));
+                draw_overlay(f, area, (view.x, view.y), &s.live.overlay, self.scale);
+                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), self.scale, |r, c| f.blend_rect(r, area, c));
+            }
+            _ => f.fill(area, bounds, 0xffff_ffff),
+        }
+        for a in above {
+            a.draw(f, area);
+        }
+        f.copy(0, 0, self.toolbar.pixels(), bounds);
         if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()) {
             // The loader reports no progress, so the bar shows time: it nears
             // its end but only reaches it when the page is there.
@@ -3030,34 +3120,13 @@ impl Browser {
                 0.05 + 0.75 * (1.0 - (-t / 1.5).exp())
             };
             let height = (2.0 * self.scale).round() as i32;
-            let bar = PxRect::new(0, area.y - height, (w as f32 * part) as i32, height);
+            let bar = PxRect::new(0, area.y - height, (self.size.0 as f32 * part) as i32, height);
             f.fill(bar, bounds, 0xff1a_73e8);
         }
-
-        if self.panel_on {
-            if self
-                .panel
-                .as_ref()
-                .is_none_or(|p| now.saturating_duration_since(p.drawn) > Duration::from_millis(250))
-            {
-                let (pixels, size) = self.toolbar.panel(&self.panel_lines(), self.scale);
-                self.panel = Some(Panel {
-                    pixels,
-                    size,
-                    drawn: now,
-                });
-            }
-            if let Some(p) = &self.panel {
-                let gap = (12.0 * self.scale) as i32;
-                f.blend(
-                    area.w - p.size.0 as i32 - gap,
-                    area.y + gap,
-                    &p.pixels,
-                    p.size.0,
-                    area,
-                );
-            }
+        if let Some(p) = self.panel.as_ref().filter(|_| self.panel_on) {
+            p.picture.draw(f, area);
         }
+        gaps
     }
 
     /// Like [`draw`](Self::draw), on the GPU. What is on screen for a moment
@@ -3085,14 +3154,14 @@ impl Browser {
             let mut pixels = vec![0; w as usize * h as usize];
             self.draw(&mut pixels, now);
             gpu.window(&pixels, (w, h));
-            let (toolbar, size) = self.toolbar.pixels();
-            gpu.toolbar(Some(toolbar), size);
+            let (toolbar, size) = (self.toolbar.pixels(), self.toolbar.size());
+            gpu.toolbar(Some(toolbar.pixels), size);
             return gpu.present();
         }
         self.dirty = false;
         self.gaps = Gaps::default();
         self.showing = Showing::Page;
-        let bar = self.toolbar.pixels().1;
+        let bar = self.toolbar.size();
         let scale = self.scale;
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.picture = None;
@@ -3126,13 +3195,6 @@ impl Browser {
         gpu.toolbar(None, bar);
         self.gaps = gaps;
         gpu.present()
-    }
-
-    /// What the last frame shows differently because parts of the page have
-    /// moved, in pixels of the window: the place of each before and after. A
-    /// surface that has an older frame needs those of all frames since.
-    pub fn moved(&self) -> &[PxRect] {
-        self.tiles.moving.damage()
     }
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
@@ -3224,29 +3286,44 @@ impl Browser {
     }
 }
 
-/// Draws what is painted of a page.
-fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, view: PxRect) -> Gaps {
-    let spots = info.scene.spots(&visible(view, info.content_px));
-    let Tiles { cache, layers, moving, .. } = tiles;
-    for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
-        cache.unpack(&key);
+/// What a scene shows in a view. The page changes scenes at any time, so all of
+/// one frame goes by the same.
+struct Seen {
+    view: PxRect,
+    spots: Vec<Spot>,
+    layers: Option<Vec<(PxRect, TileKey, Option<TileKey>)>>,
+    moving: Vec<MovingLayer>,
+}
+
+impl Seen {
+    fn new(tiles: &mut Tiles, info: &LayoutInfo, view: PxRect) -> Seen {
+        let spots = info.scene.spots(&visible(view, info.content_px));
+        for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
+            tiles.cache.unpack(&key);
+        }
+        Seen { view, spots, layers: info.scene.layers(), moving: moving_in(info, view) }
     }
-    let mut gaps = compose_page(f, area, cache, &spots, info.content_px, (view.x, view.y), info.background);
-    let all_moving = moving_in(info, view);
+}
+
+/// Draws what is painted of a page.
+fn compose(f: &mut Frame, area: PxRect, tiles: &Tiles, info: &LayoutInfo, seen: &Seen) -> Gaps {
+    let Tiles { cache, layers, moving, .. } = tiles;
+    let view = seen.view;
+    let mut gaps = compose_page(f, area, cache, &seen.spots, info.content_px, (view.x, view.y), info.background);
     let sight = Sight { area, ..sight_of(info, view) };
-    moving.draw(f, all_moving.iter().filter(|l| !l.fixed), &sight, |k| layers.get(k), &mut gaps);
-    let Some(all) = info.scene.layers() else {
+    moving.draw(f, seen.moving.iter().filter(|l| !l.fixed), &sight, |k| layers.get(k), &mut gaps);
+    let Some(all) = &seen.layers else {
         gaps.missing += 1;
         return gaps;
     };
     for (rect, key, before) in all {
-        gaps.stale += usize::from(before.is_some() && !layers.contains_key(&key));
-        match layers.get(&key).or_else(|| layers.get(&before?)) {
-            Some(tile) => compose_layer(f, area, rect, tile),
+        gaps.stale += usize::from(before.is_some() && !layers.contains_key(key));
+        match layers.get(key).or_else(|| layers.get(before.as_ref()?)) {
+            Some(tile) => compose_layer(f, area, *rect, tile),
             None => gaps.missing += 1,
         }
     }
-    moving.draw(f, all_moving.iter().filter(|l| l.fixed), &sight, |k| layers.get(k), &mut gaps);
+    moving.draw(f, seen.moving.iter().filter(|l| l.fixed), &sight, |k| layers.get(k), &mut gaps);
     gaps
 }
 
@@ -3401,7 +3478,7 @@ mod tests {
         let mut bar = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
         let painted = |bar: &Bar, now| {
             let mut pixels = vec![0u32; 220 * 220];
-            let mut f = Frame { pixels: &mut pixels, width: 220, height: 220 };
+            let mut f = Frame::new(&mut pixels, 220, 220);
             let all = f.bounds();
             bar_rects(bar, now, (10, 20), 2.0, |r, c| f.blend_rect(r, all, c));
             let count = pixels.iter().filter(|p| **p != 0).count();

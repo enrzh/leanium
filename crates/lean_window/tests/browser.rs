@@ -20,7 +20,16 @@ struct Bench {
     pixels: Vec<u32>,
     size: (u32, u32),
     wake: Receiver<()>,
+    /// Surfaces that are drawn on in turn, and the frame that each shows.
+    surfaces: [(Vec<u32>, usize); 3],
+    frames: usize,
+    draws: usize,
+    /// How often a surface was compared with a whole frame.
+    compared: usize,
 }
+
+/// Pixels between the rows of a surface.
+const GAP: usize = 5;
 
 impl Bench {
     fn new(scale: f32) -> Bench {
@@ -36,19 +45,73 @@ impl Bench {
             (SIZE.0 as f32 * scale) as u32,
             (SIZE.1 as f32 * scale) as u32,
         );
-        let b = Browser::new(options, size, scale, waker);
+        Bench::of(Browser::new(options, size, scale, waker), size, wake)
+    }
+
+    fn of(b: Browser, size: (u32, u32), wake: Receiver<()>) -> Bench {
         Bench {
             b,
             pixels: vec![0; (size.0 * size.1) as usize],
             size,
             wake,
+            surfaces: std::array::from_fn(|_| (Vec::new(), 0)),
+            frames: 0,
+            draws: 0,
+            compared: 0,
         }
     }
 
     fn frame(&mut self) {
         self.b.update(Instant::now());
         if self.b.needs_frame() {
-            self.b.draw(&mut self.pixels, Instant::now());
+            self.draw();
+        }
+    }
+
+    /// Draws a surface that shows an older frame, and all of the window, which
+    /// must be the same.
+    fn draw(&mut self) {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        self.pixels.resize(w * h, 0);
+        let now = Instant::now();
+        let stride = w + GAP;
+        let n = self.surfaces.len();
+        // Now and then nothing is drawn beside it, so that the next one has to
+        // know what this one has changed.
+        let alone = self.draws % 3 == 2;
+        self.draws += 1;
+        if !alone {
+            self.b.draw(&mut self.pixels, now);
+            self.frames += 1;
+        }
+        self.frames += 1;
+        // Not always the next one: the system can still read it.
+        let (pixels, frame) = &mut self.surfaces[(self.draws + self.draws / 7) % n];
+        if pixels.len() != stride * h {
+            (*pixels, *frame) = (vec![0xdead_beef; stride * h], 0);
+        }
+        let age = if *frame == 0 { 0 } else { self.frames - *frame };
+        self.b.draw_on(pixels, stride, age, now);
+        *frame = self.frames;
+        if alone {
+            for (part, whole) in pixels.chunks(stride).zip(self.pixels.chunks_mut(w)) {
+                whole.copy_from_slice(&part[..w]);
+            }
+            return;
+        }
+        let before = std::mem::take(&mut self.pixels);
+        self.pixels = vec![0; w * h];
+        self.b.draw(&mut self.pixels, now);
+        self.frames += 1;
+        if before != self.pixels {
+            // The page has changed something in between.
+            return;
+        }
+        self.compared += 1;
+        for (y, (part, whole)) in pixels.chunks(stride).zip(self.pixels.chunks(w)).enumerate() {
+            let differs = part[..w].iter().zip(whole).position(|(a, b)| a != b);
+            assert!(differs.is_none(), "after {age} frames, row {y} differs from {}", differs.unwrap_or(0));
+            assert!(part[w..].iter().all(|p| *p == 0xdead_beef), "row {y} is drawn too far");
         }
     }
 
@@ -730,6 +793,50 @@ fn the_caret_and_a_frame_in_a_stuck_box() {
     wait_until(&mut t, "the frame has changed", |t| t.color(210.0, 30.0, 1.0) == 0x00ff00);
 }
 
+/// Drawing only what has changed gives the pixels of a whole frame, which
+/// [`Bench::draw`] checks each time.
+#[test]
+fn parts_of_frames_are_right_whatever_happens() {
+    let origin = serve(&[("/", "<style>@keyframes r{to{transform:rotate(1turn)}}@keyframes o{50%{opacity:.2}}\
+        #a{animation:r 1s linear infinite;width:80px;height:80px;background:linear-gradient(red,blue);margin:120px}\
+        #b{animation:o .4s infinite;width:90px;height:30px;background:#0a0;position:fixed;right:30px;top:60px}\
+        #s{position:sticky;top:0;background:#fffc;height:40px}p{height:300px;background:linear-gradient(90deg,#fea,#aef)}</style>\
+        <div id=b></div><div id=a></div><div id=s>sticks <input id=t><select id=c><option>one<option>two<option>three</select></div>\
+        <canvas id=k width=200 height=80></canvas><div id=m style='width:2000px'></div><p>1<p>2<p>3<p>4<p>5<p>6<p>7<p>8\
+        <script>const g=k.getContext('2d');let n=0;setInterval(()=>{g.fillStyle='hsl('+(n+=40)+',90%,50%)';g.fillRect(n%200,0,30,80)},50)</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", Browser::complete);
+    let mut x = 9u32;
+    let mut random = |below: u32| {
+        (x ^= x << 13, x ^= x >> 17, x ^= x << 5);
+        x % below
+    };
+    let sizes = [(SIZE, 1.0), ((500, 700), 1.0), ((900, 640), 2.0), ((801, 333), 1.25)];
+    for _ in 0..500 {
+        let now = Instant::now();
+        let at = (random(600) as f32, random(400) as f32);
+        match random(24) {
+            0..6 => t.b.scroll_pixels(0.0, random(400) as f32 - 180.0, now),
+            6 => t.b.scroll_to(random(3000) as f32, now),
+            7 => t.b.scroll_pixels(random(300) as f32 - 100.0, 0.0, now),
+            8..11 => t.b.pointer_moved(at.0, at.1),
+            11 => t.click(at.0, at.1),
+            12 => t.write("a"),
+            13 => {
+                let (size, scale) = sizes[random(4) as usize];
+                t.size = size;
+                t.b.resize(size, scale, now);
+            }
+            14 => t.b.eval(["m.textContent+='x '", "a.hidden=!a.hidden", "k.style.opacity=.5", "document.body.style.background=n%80?'#eee':'#fff'"][random(4) as usize]),
+            _ => {}
+        }
+        let _ = t.wake.recv_timeout(Duration::from_millis(4));
+        t.frame();
+    }
+    assert!(t.compared > 100, "only {} of {} frames", t.compared, t.draws);
+}
+
 /// Scrolling goes on while a script keeps the page busy.
 /// Documents in frames are painted by the window itself. Scrolling one paints
 /// only the tiles that it is on.
@@ -952,7 +1059,7 @@ fn hidden_pages_freeze() {
         let _ = tx.send(());
     });
     let b = Browser::new(options, SIZE, 1.0, waker);
-    let mut t = Bench { b, pixels: vec![0; (SIZE.0 * SIZE.1) as usize], size: SIZE, wake };
+    let mut t = Bench::of(b, SIZE, wake);
     t.b.navigate(&origin, Instant::now());
     t.shows("5");
     t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
@@ -1358,7 +1465,7 @@ fn tabs_come_back_from_every_state() {
         t.b.select_tab(0, Instant::now());
         // The first frame shows it already, though no page has answered yet.
         t.pixels.fill(0);
-        t.b.draw(&mut t.pixels, Instant::now());
+        t.draw();
         t.b.frame_done(Instant::now(), Instant::now(), Duration::from_millis(16));
         let from = (HEIGHT as u32 * t.size.0) as usize;
         assert!(t.pixels[from..] == looks[from..], "{state:?}");
@@ -1389,7 +1496,7 @@ fn a_tab_left_for_a_moment_is_there_at_once() {
     for i in 0..20 {
         t.b.select_tab(0, Instant::now());
         t.pixels.fill(0);
-        t.b.draw(&mut t.pixels, Instant::now());
+        t.draw();
         assert!(t.pixels[from..] == looks[from..], "{i}");
         if i % 3 == 0 {
             t.settle();
@@ -1527,7 +1634,7 @@ fn a_page_moves_once_per_frame() {
         }
         let now = Instant::now();
         assert!(t.b.next_wakeup(now).is_none_or(|at| at > now + Duration::from_millis(20)) || !t.b.moving());
-        t.b.draw(&mut t.pixels, now);
+        t.draw();
         t.b.frame_done(now, Instant::now(), Duration::from_millis(16));
         assert!(t.b.next_wakeup(now).is_some_and(|at| at <= now) || !t.b.moving(), "the next frame is due");
         frames += 1;
