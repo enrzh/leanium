@@ -699,6 +699,16 @@ impl Engine<'_> {
             }
             g.cells.get(at[r as usize * cols + c as usize] as usize)
         };
+        // The table comes before its cells, so that the list is in order
+        // already for most pages.
+        let place = self.t.collapsed.len();
+        if !g.cells.is_empty() {
+            self.t.collapsed.push(CollapsedBorder {
+                id,
+                width: outer,
+                from: [(id, 0); 4],
+            });
+        }
         for c in &g.cells {
             let (right, bottom) = (c.col + c.cols, c.row + c.rows);
             let row = g.rows[c.row as usize];
@@ -790,11 +800,7 @@ impl Engine<'_> {
             self.t.m(c).flags |= COLLAPSED;
         }
         if !g.cells.is_empty() {
-            self.t.collapsed.push(CollapsedBorder {
-                id,
-                width: outer,
-                from: [(id, 0); 4],
-            });
+            self.t.collapsed[place].width = outer;
             self.t.m(id).flags |= COLLAPSED;
         }
         true
