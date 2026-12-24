@@ -1798,6 +1798,8 @@ fn colours_on_their_way_have_more_than_8_bits() {
             "oklab(1 0 0 / 0.25)",
         ),
         ("black", "white", 0.6, "rgb(153, 153, 153)"),
+        // A clock with whole nanoseconds is a hair before the half.
+        ("black", "orange", 0.299_999_99, "rgb(77, 50, 0)"),
     ] {
         assert_eq!(at(from, to, t), want, "{from} {to} {t}");
     }
