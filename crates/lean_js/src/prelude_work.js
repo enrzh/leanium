@@ -412,6 +412,7 @@
         #port = new MessageChannel().port1;
         constructor(url) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+          if (internals.typed) url = internals.typed('TrustedScriptURL', url, 'SharedWorker constructor');
           if (native.resolve(`${url}`) === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           super();
           native.log(3, `SharedWorker is not supported yet: ${url}`);

@@ -292,22 +292,22 @@ fn replace_children(
     Outcome::Done(state.replace_all(target, |state| state.insert_all(target, nodes, None)))
 }
 
-/// The markup argument; `null` counts as empty.
-fn markup_arg<'s>(
-    scope: &v8::PinScope<'s, '_>,
+/// Markup from script after trusted types; null is the empty string.
+fn admitted_markup<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sink: &str,
+    about: Option<v8::Local<'s, v8::Value>>,
     value: v8::Local<'s, v8::Value>,
 ) -> Option<v8::Local<'s, v8::String>> {
-    if value.is_null() {
-        Some(v8::String::empty(scope))
-    } else {
-        to_js_string(scope, value)
-    }
+    let value = if value.is_null() { v8::String::empty(scope).into() } else { value };
+    let value = policy::admit(scope, policy::Trusted::Html, sink, about, value)?;
+    to_js_string(scope, value)
 }
 
 /// The `innerHTML` setter.
-pub(crate) fn set_inner_html(scope: Scope, args: Args, _rv: Ret) {
+pub(crate) fn set_inner_html<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = this(&args) else { return };
-    let Some(html) = markup_arg(scope, args.get(0)) else {
+    let Some(html) = admitted_markup(scope, "Element innerHTML", Some(args.this().into()), args.get(0)) else {
         return;
     };
     let outcome = {
@@ -320,13 +320,14 @@ pub(crate) fn set_inner_html(scope: Scope, args: Args, _rv: Ret) {
     finish(scope, outcome);
 }
 
-/// `setMarkup(node, html, shadows)`: `innerHTML` for fragments and shadow
+/// `setMarkup(node, html, shadows, sink)`: `innerHTML` for fragments and shadow
 /// roots, and `setHTMLUnsafe`.
-fn set_markup(scope: Scope, args: Args, _rv: Ret) {
+fn set_markup<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let Some(html) = markup_arg(scope, args.get(1)) else {
+    let sink = to_text(scope, args.get(3)).unwrap_or_default();
+    let Some(html) = admitted_markup(scope, &sink, Some(args.get(0)), args.get(1)) else {
         return;
     };
     let shadows = args.get(2).boolean_value(scope);
@@ -341,9 +342,9 @@ fn set_markup(scope: Scope, args: Args, _rv: Ret) {
 }
 
 /// The `outerHTML` setter.
-pub(crate) fn set_outer_html(scope: Scope, args: Args, _rv: Ret) {
+pub(crate) fn set_outer_html<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = this(&args) else { return };
-    let Some(html) = markup_arg(scope, args.get(0)) else {
+    let Some(html) = admitted_markup(scope, "Element outerHTML", Some(args.this().into()), args.get(0)) else {
         return;
     };
     let outcome = {
@@ -369,12 +370,13 @@ pub(crate) fn set_outer_html(scope: Scope, args: Args, _rv: Ret) {
 
 /// `insertMarkup(element, where, html)` for `insertAdjacentHTML`; `where` is
 /// 0 `beforebegin`, 1 `afterbegin`, 2 `beforeend`, 3 `afterend`.
-fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
+fn insert_markup<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
     let place = args.get(1).uint32_value(scope).unwrap_or(2);
-    let Some(html) = to_js_string(scope, args.get(2)) else {
+    let html = policy::admit(scope, policy::Trusted::Html, "Element insertAdjacentHTML", Some(args.get(0)), args.get(2));
+    let Some(html) = html.and_then(|html| to_js_string(scope, html)) else {
         return;
     };
     let outcome = {
@@ -411,8 +413,9 @@ fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
 
 /// `fragment(html, context)`: parsed markup in a new fragment. Its scripts
 /// run when inserted, as for `Range.createContextualFragment`.
-fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(html) = to_js_string(scope, args.get(0)) else {
+fn markup_fragment<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
+    let html = policy::admit(scope, policy::Trusted::Html, "Range createContextualFragment", None, args.get(0));
+    let Some(html) = html.and_then(|html| to_js_string(scope, html)) else {
         return;
     };
     let context = node_arg(scope, args.get(1));

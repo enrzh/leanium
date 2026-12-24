@@ -805,6 +805,7 @@ impl JsRuntime {
         let state = &mut *self.shared.state.borrow_mut();
         state.started_scripts.insert(node);
         state.pinned.insert(node);
+        policy::note_taken(&self.shared, state, node);
     }
 
     /// Runs the source of a classic script element, with
@@ -815,6 +816,10 @@ impl JsRuntime {
         }
         self.announce();
         self.with_scope(|scope| {
+            let Ok(other) = policy::admit_taken(scope, node, source) else {
+                return Ok(());
+            };
+            let source = other.as_deref().unwrap_or(source);
             let shared = ffi::shared(scope);
             let written = writing::script_begins(shared, node);
             let result = scripts::run(scope, node, source, url, true);
@@ -825,8 +830,12 @@ impl JsRuntime {
         })
     }
 
-    /// The text of an inline script.
+    /// The text of an inline script. For a module that script inserted, what
+    /// it was at that moment.
     pub fn script_text(&self, node: NodeId) -> String {
+        if let Some(text) = self.shared.state.borrow().module_texts.get(&node) {
+            return text.to_string();
+        }
         self.with_document(|doc| scripts::script_text(doc, node))
     }
 
@@ -852,6 +861,7 @@ impl JsRuntime {
         let alive = {
             let state = &mut *self.shared.state.borrow_mut();
             state.pinned.remove(&node);
+            state.module_texts.remove(&node);
             state.doc.is_alive(node)
         };
         if alive {
@@ -1737,6 +1747,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.decoders.clear();
     state.requests.clear();
     state.pinned.clear();
+    state.module_texts.clear();
     state.kept.clear();
     state.parsing = None;
     state.base = None;

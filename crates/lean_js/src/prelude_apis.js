@@ -537,7 +537,7 @@
       const namespaceURI = apply(spaceOf, element, []);
       if (ns === null && begins(name, 'on')) {
         const known = namespaceURI === XHTML || namespaceURI === SVG || namespaceURI === MATHML;
-        return known && (name in window || name in HTMLElement.prototype || name in SVGElement.prototype) ? ['TrustedScript', `Element ${name}`] : undefined;
+        return known && rare(8).isHandler(name) ? ['TrustedScript', `Element ${name}`] : undefined;
       }
       if (localName === 'script') {
         if (namespaceURI === XHTML && ns === null && name === 'src') return ['TrustedScriptURL', 'HTMLScriptElement src'];
@@ -546,96 +546,31 @@
       if (localName === 'iframe' && namespaceURI === XHTML && ns === null && name === 'srcdoc') return ['TrustedHTML', 'HTMLIFrameElement srcdoc'];
       return undefined;
     };
-    // Puts the check before everything that makes script of text. Until a
-    // document asks for it, all of that is as if there were none.
-    const guardSinks = () => {
-      const method = (target, name, check) => {
-        const old = target?.[name];
-        if (typeof old !== 'function') return;
-        const made = { [name](...args) {
-          check(args, this);
-          return apply(old, this, args);
-        } }[name];
-        defineProperty(made, 'length', { value: old.length, configurable: true });
-        const now = getOwnPropertyDescriptor(target, name);
-        if (now === undefined || now.configurable) defineProperty(target, name, { value: made, writable: true, enumerable: true, configurable: true });
-      };
-      const setter = (proto, name, set, from = proto) => {
-        const old = getOwnPropertyDescriptor(from, name);
-        if (old?.set === undefined) return;
-        const it = { set [name](v) { set(this, v, old.set); } };
-        defineProperty(proto, name, { get: old.get, set: getOwnPropertyDescriptor(it, name).set, enumerable: true, configurable: true });
-      };
-      const orEmpty = (v) => (v === null ? '' : v);
-      const plain = (proto, name, kind, sink, empty = false) => setter(proto, name,
-        (it, v, set) => apply(set, it, [compliant(kind, empty ? orEmpty(v) : v, sink, it)]));
-      const first = (at, kind, sink) => (args, it) => { if (args.length > at) args[at] = compliant(kind, args[at], sink, it); };
-      const scope = inWorker ? 'WorkerGlobalScope' : 'Window';
-      for (const name of ['setTimeout', 'setInterval']) {
-        method(window, name, (args) => { if (args.length > 0 && typeof args[0] !== 'function') args[0] = compliant('TrustedScript', args[0], `${scope} ${name}`); });
+    // The checks are in the functions that take the text, which ask here: the
+    // native ones by `policy::admit`, for the document of the element.
+    internals.typedSink = (kind, value, sink) => compliant(kind === 0 ? 'TrustedHTML' : 'TrustedScript', value, sink);
+    // `ns` is undefined for `setAttribute`, with a name in any case.
+    internals.typedAttribute = (element, ns, name, value) => {
+      if (ns === undefined) {
+        if (apply(spaceOf, element, []) === XHTML) name = apply(toLowerCase, name, []);
+      } else name = apply(cut, name, [apply(indexOf, name, [':']) + 1]);
+      const found = kindOf(element, ns === undefined || ns === '' ? null : ns, name);
+      return found === undefined ? value : compliant(found[0], value, found[1]);
+    };
+    internals.typedParts = (parts, sink, it) => {
+      let trusted = true;
+      let text = '';
+      for (let i = 0; i < parts.length; i++) {
+        const known = textIn('TrustedHTML', parts[i]);
+        if (known === undefined) trusted = false;
+        text += known ?? `${parts[i]}`;
       }
-      if (inWorker) return;
-      const E = Element.prototype;
-      plain(E, 'innerHTML', 'TrustedHTML', 'Element innerHTML', true);
-      plain(E, 'outerHTML', 'TrustedHTML', 'Element outerHTML', true);
-      plain(ShadowRoot.prototype, 'innerHTML', 'TrustedHTML', 'ShadowRoot innerHTML', true);
-      method(E, 'insertAdjacentHTML', first(1, 'TrustedHTML', 'Element insertAdjacentHTML'));
-      method(E, 'setHTMLUnsafe', first(0, 'TrustedHTML', 'Element setHTMLUnsafe'));
-      method(ShadowRoot.prototype, 'setHTMLUnsafe', first(0, 'TrustedHTML', 'ShadowRoot setHTMLUnsafe'));
-      method(the('Range').prototype, 'createContextualFragment', first(0, 'TrustedHTML', 'Range createContextualFragment'));
-      method(the('DOMParser').prototype, 'parseFromString', first(0, 'TrustedHTML', 'DOMParser parseFromString'));
-      method(Document, 'parseHTMLUnsafe', first(0, 'TrustedHTML', 'Document parseHTMLUnsafe'));
-      const { write } = Document.prototype;
-      for (const name of ['write', 'writeln']) {
-        method(Document.prototype, name, () => {});
-        defineProperty(Document.prototype, name, { value: { [name](...parts) {
-          let trusted = true;
-          let text = '';
-          for (let i = 0; i < parts.length; i++) {
-            const known = textIn('TrustedHTML', parts[i]);
-            if (known === undefined) trusted = false;
-            text += known ?? `${parts[i]}`;
-          }
-          apply(write, this, [(trusted ? text : compliant('TrustedHTML', text, `Document ${name}`, this)) + (name === 'write' ? '' : '\n')]);
-        } }[name], writable: true, enumerable: true, configurable: true });
-      }
-      const attribute = (element, ns, name, value) => {
-        const found = kindOf(element, ns, name);
-        return found === undefined ? value : compliant(found[0], value, found[1], element);
-      };
-      method(E, 'setAttribute', (args, it) => {
-        if (args.length < 2) return;
-        args[0] = `${args[0]}`;
-        args[1] = attribute(it, null, apply(spaceOf, it, []) === XHTML ? apply(toLowerCase, args[0], []) : args[0], args[1]);
-      });
-      method(E, 'setAttributeNS', (args, it) => {
-        if (args.length < 3) return;
-        // Made text once, as it could be another the next time.
-        const ns = args[0] = args[0] === null || args[0] === undefined ? null : `${args[0]}`;
-        const name = args[1] = `${args[1]}`;
-        args[2] = attribute(it, ns === '' ? null : ns, apply(cut, name, [apply(indexOf, name, [':']) + 1]), args[2]);
-      });
-      const protoOf = (tag) => getPrototypeOf(apply(nativeCreate, document, [tag]));
-      plain(protoOf('iframe'), 'srcdoc', 'TrustedHTML', 'HTMLIFrameElement srcdoc');
-      const script = protoOf('script');
-      plain(script, 'src', 'TrustedScriptURL', 'HTMLScriptElement src');
-      const content = getOwnPropertyDescriptor(Node.prototype, 'textContent').set;
-      const text = (name, from) => setter(script, name, (it, v) => {
-        v = compliant('TrustedScript', orEmpty(v), `HTMLScriptElement ${name}`, it);
-        apply(content, it, [v]);
-        rare(8).trustScript(it, v);
-      }, from);
-      text('text', script);
-      text('textContent', Node.prototype);
-      text('innerText', HTMLElement.prototype);
+      return trusted ? text : compliant('TrustedHTML', text, sink, it);
     };
     internals.requireTypes = (now) => {
       const before = level;
       level = now;
-      if (!internals.typed) {
-        internals.typed = compliant;
-        guardSinks();
-      }
+      internals.typed = compliant;
       if (before === 0 && now > 0) guardFunctions();
     };
     // `Function` of nothing but trusted types makes trusted code, which V8 does

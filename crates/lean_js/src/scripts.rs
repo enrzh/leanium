@@ -198,7 +198,7 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         let kind = script_kind(&state.doc, node);
         let src = state.doc.attr(node, atoms::SRC).map(str::to_owned);
         // Not what is there now: whoever was asked may have changed it.
-        let text = approved.unwrap_or_else(|| state.doc.text_content(node));
+        let text = approved.unwrap_or_else(|| script_text(&state.doc, node));
         if src.is_none() && text.is_empty() {
             // Not started: it may get a source later.
             return None;
@@ -221,7 +221,12 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         match (kind, src) {
             (ScriptKind::Classic, None) => return Some(text),
             (ScriptKind::Classic, Some(src)) => (ResourceKind::Script, src),
-            (ScriptKind::Module, src) => (ResourceKind::Module, src.unwrap_or_default()),
+            (ScriptKind::Module, None) => {
+                // The embedder asks for it later, when it may have changed.
+                state.module_texts.insert(node, text.into());
+                (ResourceKind::Module, String::new())
+            }
+            (ScriptKind::Module, Some(src)) => (ResourceKind::Module, src),
             _ => return None,
         }
     };
@@ -238,6 +243,13 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
 /// Runs an inline script that the embedder's parser has completed while
 /// `document.write` fed it.
 pub(crate) fn run_written(scope: &mut v8::PinScope, node: NodeId) {
+    if ffi::shared(scope).place.allows_scripts() {
+        policy::note_written_script(&mut ffi::shared(scope).state.borrow_mut(), node);
+    }
+    // Script can reach it while it is written, and add to it.
+    let Ok(approved) = policy::admit_text(scope, node) else {
+        return;
+    };
     let source = {
         let shared = ffi::shared(scope);
         // Others may write into a document whose own script may not run.
@@ -248,8 +260,7 @@ pub(crate) fn run_written(scope: &mut v8::PinScope, node: NodeId) {
         if !state.doc.is_alive(node) || state.started_scripts.contains(&node) {
             return;
         }
-        policy::note_written_script(state, node);
-        let text = script_text(&state.doc, node);
+        let text = approved.unwrap_or_else(|| script_text(&state.doc, node));
         if script_kind(&state.doc, node) != ScriptKind::Classic || text.is_empty() {
             return;
         }

@@ -387,7 +387,7 @@
           this.toggleAttribute('async', !!v);
         },
         get text() { return this.textContent; },
-        set text(v) { this.textContent = v; },
+        set text(v) { rare(8).setScriptText(this, v, 'HTMLScriptElement text'); },
       });
     },
     HTMLTitleElement(p) {

@@ -1595,7 +1595,7 @@
     insertAdjacentHTML(where, html) { native.insertMarkup(this, placeOf(where), html); },
     insertAdjacentElement(where, element) { need(arguments, 2); return insertAt(this, where, element); },
     insertAdjacentText(where, text) { need(arguments, 2); insertAt(this, where, document.createTextNode(text)); },
-    setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
+    setHTMLUnsafe(html) { native.setMarkup(this, html, true, 'Element setHTMLUnsafe'); },
     getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
@@ -1895,6 +1895,7 @@
     },
     get innerText() { return this.textContent; },
     set innerText(text) {
+      if (internals.typed !== undefined && apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
       this.textContent = '';
       `${text}`.split(/\r\n|\r|\n/).forEach((line, i) => {
         if (i) this.appendChild(document.createElement('br'));
@@ -2042,8 +2043,8 @@
     get clonable() { return rare(5).rootInfo(this)[4]; },
     get serializable() { return rare(5).rootInfo(this)[5]; },
     get innerHTML() { return rare(5).getHTML(this, false, []); },
-    set innerHTML(html) { native.setMarkup(this, html); },
-    setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
+    set innerHTML(html) { native.setMarkup(this, html, false, 'ShadowRoot innerHTML'); },
+    setHTMLUnsafe(html) { native.setMarkup(this, html, true, 'ShadowRoot setHTMLUnsafe'); },
     getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     get activeElement() {
       const active = native.focused(0);
@@ -2532,7 +2533,8 @@
     const definition = byConstructor.get(newTarget);
     if (definition === undefined) throw new TypeError('Illegal constructor');
     const extending = definition.localName !== definition.name;
-    if (extending === (data === undefined) || extending && definition.base !== data) throw new TypeError('Illegal constructor');
+    // Of elements without an interface of their own, it is HTMLElement.
+    if ((definition.base ?? HTMLElement.prototype) !== (data ?? HTMLElement.prototype)) throw new TypeError('Illegal constructor');
     const waiting = constructing[constructing.length - 1];
     if (waiting !== undefined && definitionOf(waiting) === definition) {
       constructing[constructing.length - 1] = undefined;
@@ -3136,7 +3138,10 @@
     tag(DOMImplementation);
     const implementation = new DOMImplementation(only, document);
     class DOMParser {
-      parseFromString(text, type) { return inertDocument(text, `${type}`); }
+      parseFromString(text, type) {
+        if (internals.typed !== undefined) text = internals.typed('TrustedHTML', text, 'DOMParser parseFromString');
+        return inertDocument(text, `${type}`);
+      }
     }
     tag(DOMParser);
     class XMLSerializer {
@@ -3152,7 +3157,7 @@
     parseHTMLUnsafe(html) {
       // Not like a parsed document: with the shadow roots it declares.
       const doc = inertDocument('');
-      native.setMarkup(doc.documentElement, html, true);
+      native.setMarkup(doc.documentElement, html, true, 'Document parseHTMLUnsafe');
       return doc;
     },
   });
@@ -3225,6 +3230,21 @@
     images: list(0), forms: list(1), links: list(2), scripts: list(3), embeds: list(4), plugins: list(4),
     anchors: list(5), applets: list(6),
   });
+  const localNameOf = getOwnPropertyDescriptor(Element.prototype, 'localName').get;
+  // `document.write`. The text is put together only here, so that what was
+  // checked is what is written.
+  const writeParts = (doc, parts, end) => {
+    let text = '';
+    if (internals.typed !== undefined) text = internals.typedParts(parts, end === '' ? 'Document write' : 'Document writeln', doc);
+    else for (let i = 0; i < parts.length; i++) text += `${parts[i]}`;
+    text += end;
+    canWrite(doc);
+    if (inert.has(doc)) return writeInert(doc, text);
+    const kind = rare(5).writeKind();
+    if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
+    if (kind === 1) openDocument();
+    if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
+  };
   define(Document.prototype, {
     // If the embedder has no cookies, they are kept for the lifetime of the
     // page and never sent.
@@ -3368,16 +3388,8 @@
     queryCommandSupported() { return false; },
     queryCommandEnabled() { return false; },
     exitFullscreen() { return fullscreen().leave(this); },
-    write(...text) {
-      text = text.join('');
-      canWrite(this);
-      if (inert.has(this)) return writeInert(this, text);
-      const kind = rare(5).writeKind();
-      if (kind === 2) return native.log(3, 'document.write of a script that came after loading; ignored');
-      if (kind === 1) openDocument();
-      if (!rare(5).write(text)) native.log(3, 'document.write puts its markup behind the running script');
-    },
-    writeln(...text) { this.write(...text, '\n'); },
+    write(...text) { writeParts(this, text, ''); },
+    writeln(...text) { writeParts(this, text, '\n'); },
     open(...args) {
       if (args.length > 2) return window.open(...args);
       canWrite(this);

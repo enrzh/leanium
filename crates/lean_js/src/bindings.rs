@@ -841,7 +841,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated trustScript trustSource adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource isHandler adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -954,7 +954,9 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "codeLike", policy::code_like);
     add(s, natives, "allowsTypes", policy::allows_types);
     add(s, natives, "typesViolated", policy::types_violated);
-    add(s, natives, "trustScript", policy::trust_script);
+    add(s, natives, "setScriptText", set_script_text);
+    add(s, natives, "isHandler", is_handler);
+    add(s, natives, "handlerNames", handler_names);
     add(s, natives, "trustSource", policy::trust_source);
     add(s, natives, "isOf", is_of);
     add(s, natives, "nameIs", name_is);
@@ -1383,16 +1385,48 @@ fn text_content(scope: Scope, args: Args, mut rv: Ret) {
     rv.set(text.into());
 }
 
-fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
+fn set_text_content<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = this(&args) else { return };
-    let text = if args.get(0).is_undefined() {
-        v8::String::empty(scope)
-    } else {
-        let Some(text) = nullable_string(scope, args.get(0)) else {
+    put_text(scope, node, args.this().into(), args.get(0), "HTMLScriptElement textContent");
+}
+
+/// `setScriptText(element, text, sink)`: for the other properties that set the
+/// text of a `<script>`.
+fn set_script_text<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
+    let sink = to_text(scope, args.get(2)).unwrap_or_default();
+    if let Some(node) = node_arg(scope, args.get(0)) {
+        put_text(scope, node, args.get(0), args.get(1), &sink);
+    }
+}
+
+fn put_text<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: NodeId,
+    target: v8::Local<'s, v8::Value>,
+    value: v8::Local<'s, v8::Value>,
+    sink: &str,
+) {
+    let mut value = value;
+    if value.is_null_or_undefined() {
+        value = v8::String::empty(scope).into();
+    }
+    let shared = ffi::shared(scope);
+    let checked = shared.trusted.get() != crate::host::TrustedTypes::Free && {
+        let doc = &shared.state.borrow().doc;
+        doc.tag(node) == Some(atoms::SCRIPT) && doc.is_html_element(node)
+    };
+    if checked {
+        let Some(admitted) = policy::admit(scope, policy::Trusted::Script, sink, Some(target), value) else {
             return;
         };
-        text
-    };
+        value = admitted;
+    }
+    let Some(text) = to_js_string(scope, value) else { return };
+    if checked {
+        // Whether it is enforced or only reported, it was asked for.
+        let text = text.to_rust_string_lossy(scope);
+        policy::trust_script(ffi::shared(scope), node, text);
+    }
     if !reserve_nodes(scope, 1) {
         return;
     }
@@ -1898,17 +1932,18 @@ fn attribute_ns(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// `setAttributeNS(element, ns, name, value)`
-fn set_attribute_ns(scope: Scope, args: Args, _rv: Ret) {
+fn set_attribute_ns<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let (Some(ns), Some(name), Some(value)) = (
-        nullable_text(scope, args.get(1)),
-        to_text(scope, args.get(2)),
-        to_js_string(scope, args.get(3)),
-    ) else {
+    let (Some(ns), Some(name)) = (nullable_text(scope, args.get(1)), to_js_string(scope, args.get(2))) else {
         return;
     };
+    let Some(value) = policy::admit_attribute(scope, args.get(0), Some(&ns), name, args.get(3)) else {
+        return;
+    };
+    let Some(value) = to_js_string(scope, value) else { return };
+    let name = name.to_rust_string_lossy(scope);
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         check_qualified(&ns, &name, true).map(|()| {
@@ -2153,12 +2188,15 @@ fn has_attribute(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(found);
 }
 
-fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
+fn set_attribute<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = this(&args) else { return };
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
-    let Some(value) = to_js_string(scope, args.get(1)) else {
+    let Some(value) = policy::admit_attribute(scope, args.this().into(), None, name, args.get(1)) else {
+        return;
+    };
+    let Some(value) = to_js_string(scope, value) else {
         return;
     };
     let mut source = None;
@@ -2931,12 +2969,17 @@ fn function_arg<'s>(
     function
 }
 
-fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
+fn set_timer<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret, repeat: bool) {
     let function = match v8::Local::<v8::Function>::try_from(args.get(0)) {
         Ok(f) => f,
         Err(_) => {
             // A string is compiled now and run later.
-            let Some(text) = to_text(scope, args.get(0)) else {
+            let of = if ffi::shared(scope).inside.is_some() { "WorkerGlobalScope" } else { "Window" };
+            let sink = format!("{of} {}", if repeat { "setInterval" } else { "setTimeout" });
+            let Some(text) = policy::admit(scope, policy::Trusted::Script, &sink, None, args.get(0)) else {
+                return;
+            };
+            let Some(text) = to_text(scope, text) else {
                 return;
             };
             let shared = ffi::shared(scope);
@@ -3003,11 +3046,11 @@ fn throw_eval_error(scope: &mut v8::PinScope) {
     make(scope);
 }
 
-fn set_timeout(scope: Scope, args: Args, rv: Ret) {
+fn set_timeout<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, rv: Ret) {
     set_timer(scope, args, rv, false);
 }
 
-fn set_interval(scope: Scope, args: Args, rv: Ret) {
+fn set_interval<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, rv: Ret) {
     set_timer(scope, args, rv, true);
 }
 
@@ -3223,6 +3266,44 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// The events that elements have attributes and properties for.
+const ELEMENT_EVENTS: &str = "webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend abort \
+    animationcancel animationend animationiteration animationstart auxclick command \
+    beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close \
+    contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter \
+    dragleave dragover dragstart drop durationchange emptied ended error focus formdata \
+    gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata \
+    loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover \
+    mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave \
+    pointermove pointerout pointerover pointerup progress ratechange reset resize scroll \
+    scrollend securitypolicyviolation seeked seeking select selectionchange selectstart \
+    slotchange stalled submit suspend timeupdate toggle touchcancel touchend touchmove \
+    touchstart transitioncancel transitionend transitionrun transitionstart volumechange \
+    waiting wheel";
+
+/// Those that `<body>` has for the window.
+const WINDOW_EVENTS: &str = "load error blur focus resize scroll afterprint beforeprint beforeunload hashchange \
+    languagechange message messageerror offline online pagehide pagereveal pageswap pageshow \
+    popstate rejectionhandled storage unhandledrejection unload";
+
+/// `handlerNames(which)`: the events of elements, or of the window with 1.
+fn handler_names(scope: Scope, args: Args, mut rv: Ret) {
+    let names = if args.get(0).is_undefined() { ELEMENT_EVENTS } else { WINDOW_EVENTS };
+    rv.set(js_str(scope, names).into());
+}
+
+/// Whether an element can have an attribute with a handler for this event. Not
+/// a question for the prototypes, whose properties a page can delete.
+fn has_handler(kind: &str) -> bool {
+    [ELEMENT_EVENTS, WINDOW_EVENTS].iter().any(|all| all.split(' ').any(|n| n == kind))
+}
+
+/// `isHandler(name)`: the same by the name of the attribute.
+fn is_handler(scope: Scope, args: Args, mut rv: Ret) {
+    let name = to_text(scope, args.get(0)).unwrap_or_default();
+    rv.set_bool(name.strip_prefix("on").is_some_and(has_handler));
+}
+
 /// `handler(target, type, source, form)`: compiles an event handler attribute
 /// as the HTML standard says: a function whose scope chain is the element, its
 /// form and the document. `null` if the content security policy forbids it;
@@ -3254,9 +3335,9 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
     let form = v8::Local::<v8::Object>::try_from(args.get(3)).ok();
     let node = node_arg(scope, args.get(0));
     if let Some(node) = node {
-        // Elements of other languages have no such attributes.
+        // Other elements and events have no such attributes.
         let space = shared.state.borrow().doc.namespace(node);
-        if !matches!(space, Some(Namespace::Html | Namespace::Svg | Namespace::MathMl)) {
+        if !matches!(space, Some(Namespace::Html | Namespace::Svg | Namespace::MathMl)) || !has_handler(&name) {
             return;
         }
     }

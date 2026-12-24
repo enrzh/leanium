@@ -87,3 +87,17 @@ fn unknown_elements_and_documents_without_a_window() {
         ],
     );
 }
+
+#[test]
+fn customized_elements_without_an_interface() {
+    let (mut js, _) = page("<body>");
+    check(
+        &mut js,
+        &[
+            ("class A extends HTMLElement {} customElements.define('x-a', A, { extends: 'address' }); [new A().localName, document.createElement('address', { is: 'x-a' }) instanceof A].join()", "address,true"),
+            ("const e = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:address', { is: 'x-a' }); [e instanceof A, e.prefix].join()", "true,p"),
+            ("class B extends HTMLParagraphElement {} customElements.define('x-b', B, { extends: 'address' }); try { new B() } catch (e) { e.name }", "TypeError"),
+            ("class C extends HTMLParagraphElement {} customElements.define('x-c', C); try { new C() } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}

@@ -267,6 +267,11 @@
           return undefined;
         }
       }
+      if (call === 26 || call === 27) {
+        // These may throw.
+        the('trustedTypes');
+        return call === 26 ? internals.typedSink(name, arguments[2], arguments[3]) : internals.typedAttribute(name, arguments[2], arguments[3], arguments[4]);
+      }
       if (call === 23) {
         const [, target, disposition, statusCode, lineNumber, columnNumber, documentURI, referrer, blockedURI, effectiveDirective,
           originalPolicy, sourceFile, sample] = arguments;

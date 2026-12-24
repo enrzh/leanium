@@ -10,7 +10,7 @@ use crate::ffi;
 use crate::bindings::{Args, Ret, Scope};
 use crate::events::{call_prelude, Answer, Arg, Call};
 use crate::host::{ContentCheck, ContentKind, TrustedTypes};
-use crate::strings::to_text;
+use crate::strings::{js_str, to_text};
 use crate::mutation::MutationRecord;
 use crate::state::{Shared, State};
 
@@ -32,6 +32,11 @@ pub(crate) struct Policy {
     /// The text of scripts as a trusted type has given it. Only with
     /// `require-trusted-types-for`.
     texts: FastMap<NodeId, Box<str>>,
+    /// Scripts whose text script has changed: what the parser put there is no
+    /// longer all there is.
+    touched: FastSet<NodeId>,
+    /// Those of the embedder's document that were like this when it took them.
+    doubtful: FastSet<NodeId>,
     /// What `Function` is about to compile, made of nothing but trusted types.
     source: Option<Box<str>>,
 }
@@ -46,6 +51,8 @@ impl Policy {
             self.scripted.remove(&node);
             self.trusted.remove(&node);
             self.texts.remove(&node);
+            self.touched.remove(&node);
+            self.doubtful.remove(&node);
         }
     }
 }
@@ -183,12 +190,12 @@ pub(crate) fn admit_text(scope: &mut v8::PinScope, node: NodeId) -> Result<Optio
             && state.doc.is_html_element(node)
             && state.doc.attr(node, atoms::SRC).is_none()
             && !state.started_scripts.contains(&node)
-            && !state.policy.written.contains(&node)
+            && (!state.policy.written.contains(&node) || state.policy.touched.contains(&node))
             && crate::scripts::is_script(&state.doc, node);
         if !runs {
             return Ok(None);
         }
-        state.doc.text_content(node)
+        crate::scripts::script_text(&state.doc, node)
     };
     let known = shared.state.borrow().policy.texts.get(&node).is_some_and(|t| **t == *text);
     if known || text.is_empty() {
@@ -198,6 +205,30 @@ pub(crate) fn admit_text(scope: &mut v8::PinScope, node: NodeId) -> Result<Optio
         Some(new) => Ok(Some(new)),
         None => Err(()),
     }
+}
+
+/// Notes that the embedder has taken a script out of the document it parsed.
+pub(crate) fn note_taken(shared: &Shared, state: &mut State, node: NodeId) {
+    if shared.trusted.get() != TrustedTypes::Free
+        && state.policy.touched.contains(&node)
+        && state.doc.attr(node, atoms::SRC).is_none()
+    {
+        state.policy.doubtful.insert(node);
+    }
+}
+
+/// The same for a script that the embedder found in the document it parsed,
+/// and whose text it hands over now.
+pub(crate) fn admit_taken(scope: &mut v8::PinScope, node: NodeId, text: &str) -> Result<Option<String>, ()> {
+    let shared = ffi::shared(scope);
+    let known = {
+        let policy = &mut shared.state.borrow_mut().policy;
+        !policy.doubtful.remove(&node) || policy.texts.get(&node).is_some_and(|t| **t == *text)
+    };
+    if known {
+        return Ok(None);
+    }
+    trusted_code(scope, text, "HTMLScriptElement text").map(Some).ok_or(())
 }
 
 /// `allowsTypes(name, again)`: whether a policy for trusted types may be made.
@@ -216,13 +247,81 @@ pub(crate) fn types_violated(scope: Scope, args: Args, _rv: Ret) {
     ffi::shared(scope).host.borrow_mut().trusted_types_violated(&sink, &text);
 }
 
-/// `trustScript(element, text)`: the text of a script came from a trusted type.
-pub(crate) fn trust_script(scope: Scope, args: Args, _rv: Ret) {
-    let node = crate::bindings::node_arg(scope, args.get(0));
-    if let (Some(node), Some(text)) = (node, to_text(scope, args.get(1))) {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
-        state.policy.texts.insert(node, text.into());
+/// Notes that the text of a script came from a trusted type.
+pub(crate) fn trust_script(shared: &Shared, node: NodeId, text: String) {
+    shared.state.borrow_mut().policy.texts.insert(node, text.into());
+}
+
+/// Which trusted type a text has to be, by its number in the prelude.
+#[derive(Clone, Copy)]
+pub(crate) enum Trusted {
+    Html = 0,
+    Script = 1,
+}
+
+/// What to use of a value that was given to a `sink`, for the document the
+/// current state is that of. `None` if it is refused, with an exception
+/// pending. `about` is the node it is for, if any. Called with nothing
+/// borrowed, and may call script: what was looked up before has to be looked up
+/// again, but the node is still one of this document.
+///
+/// Everything that makes script or markup of a text of script has to come
+/// through here or [`admit_attribute`]. That is so in the functions
+/// themselves, as a page may have kept them from before there was a policy, or
+/// have those of another document.
+pub(crate) fn admit<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    kind: Trusted,
+    sink: &str,
+    about: Option<v8::Local<'s, v8::Value>>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if ffi::shared(scope).trusted.get() == TrustedTypes::Free {
+        return Some(value);
     }
+    let kind = v8::Integer::new(scope, kind as i32).into();
+    let sink = js_str(scope, sink).into();
+    ask_prelude(scope, Call::TrustedSink, about, &[kind, value, sink])
+}
+
+/// The same for an attribute, by its name as script gives it. Without `ns` it
+/// is the name for `setAttribute`.
+pub(crate) fn admit_attribute<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    element: v8::Local<'s, v8::Value>,
+    ns: Option<&str>,
+    name: v8::Local<'s, v8::String>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if ffi::shared(scope).trusted.get() == TrustedTypes::Free {
+        return Some(value);
+    }
+    let ns = match ns {
+        Some(ns) => js_str(scope, ns).into(),
+        None => v8::undefined(scope).into(),
+    };
+    ask_prelude(scope, Call::TrustedAttribute, Some(element), &[element, ns, name.into(), value])
+}
+
+fn ask_prelude<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    call: Call,
+    about: Option<v8::Local<'s, v8::Value>>,
+    args: &[v8::Local<'s, v8::Value>],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let hook = ffi::shared(scope).state.borrow().hooks.host.clone()?;
+    let mut list = vec![v8::Integer::new(scope, call as i32).into()];
+    list.extend(args);
+    crate::html::complete(scope);
+    let hook = v8::Local::new(scope, &hook);
+    let this = v8::undefined(scope).into();
+    let found = hook.call(scope, this, &list)?;
+    if about.is_some_and(|node| crate::bindings::node_arg(scope, node).is_none()) {
+        // The default policy has taken it to another document.
+        crate::bindings::throw_dom(scope, "InvalidStateError", "the node is in another document now");
+        return None;
+    }
+    Some(found)
 }
 
 /// `trustSource(text)`: `Function` was called with trusted types only, which
@@ -548,7 +647,7 @@ pub(crate) fn parse_markup(
             crate::node::subtree(&state.doc, n, &mut all);
         }
         for n in all.into_iter().filter(|&n| state.doc.tag(n) == Some(atoms::SCRIPT)) {
-            let text = state.doc.text_content(n);
+            let text = crate::scripts::script_text(&state.doc, n);
             state.policy.texts.insert(n, text.into());
         }
     }
@@ -597,6 +696,8 @@ pub(crate) fn text_changed(state: &mut State, parent: NodeId) {
         if state.is_connected(parent) {
             state.index.arrived.push(parent);
         }
+    } else if state.doc.tag(parent) == Some(atoms::SCRIPT) {
+        state.policy.touched.insert(parent);
     }
 }
 

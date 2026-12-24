@@ -339,9 +339,257 @@ fn a_later_policy_finds_its_sinks() {
         &mut js,
         &[
             (TRY, "0"),
+            (SAVE, "0"),
             ("delete window.HTMLIFrameElement; window.HTMLScriptElement = undefined; Object.getOwnPropertyDescriptor = () => ({}); s = document.createElement('script'); f = document.createElement('iframe'); s.src = 'data:,'; attempt(() => d.innerHTML = 'x')", "ok"),
             ("m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; m.content = 'x'; document.head.append(m); 0", "0"),
             ("[() => s.src = 'x', () => s.text = 'x', () => f.srcdoc = 'x', () => d.innerHTML = 'x', () => setTimeout('x')].map(attempt).join()", "TypeError,TypeError,TypeError,TypeError,TypeError"),
+            ("saved(document, d)", ""),
+        ],
+    );
+}
+
+/// Keeps the functions that make script of text, and tries them all on a
+/// document. Tells which of them let something pass.
+const SAVE: &str = r#"
+    kept = { html: Element.prototype, node: Node.prototype, shadow: ShadowRoot.prototype, script: HTMLScriptElement.prototype, frame: HTMLIFrameElement.prototype, any: HTMLElement.prototype };
+    for (const k in kept) kept[k] = Object.getOwnPropertyDescriptors(kept[k]);
+    { const D = Document.prototype, { setTimeout: later, setInterval: often } = window, { write, writeln } = D, parse = DOMParser.prototype.parseFromString, parseUnsafe = Document.parseHTMLUnsafe, cut = Range.prototype.createContextualFragment, attrNode = kept.html.setAttributeNode.value, make = D.createElement, attribute = D.createAttribute, body = Object.getOwnPropertyDescriptor(D, 'body').get, shadow = kept.html.attachShadow.value, before = kept.node.appendChild.value;
+    saved = (doc, element, own = doc === document) => {
+      const el = (name) => make.call(doc, name);
+      const out = [];
+      const attempt = (name, f) => { try { f(); out.push(name); } catch (e) { if (e.name !== 'TypeError') out.push(name + ' ' + e); } };
+      attempt('innerHTML', () => kept.html.innerHTML.set.call(element, 'x'));
+      attempt('outerHTML', () => kept.html.outerHTML.set.call(before.call(element, el('p')), 'x'));
+      attempt('insertAdjacentHTML', () => kept.html.insertAdjacentHTML.value.call(element, 'beforeend', 'x'));
+      attempt('setHTMLUnsafe', () => kept.html.setHTMLUnsafe.value.call(element, 'x'));
+      const root = shadow.call(el('p'), { mode: 'open' });
+      attempt('shadow innerHTML', () => kept.shadow.innerHTML.set.call(root, 'x'));
+      attempt('shadow setHTMLUnsafe', () => kept.shadow.setHTMLUnsafe.value.call(root, 'x'));
+      attempt('setAttribute', () => kept.html.setAttribute.value.call(element, 'onclick', 'x'));
+      attempt('setAttributeNS', () => kept.html.setAttributeNS.value.call(el('script'), null, 'src', 'x'));
+      attempt('setAttributeNode', () => { const a = attribute.call(doc, 'src'); a.value = 'x'; attrNode.call(el('script'), a); });
+      attempt('src', () => kept.script.src.set.call(el('script'), 'x'));
+      attempt('text', () => kept.script.text.set.call(el('script'), 'x'));
+      attempt('textContent', () => kept.node.textContent.set.call(el('script'), 'x'));
+      attempt('innerText', () => kept.any.innerText.set.call(el('script'), 'x'));
+      attempt('srcdoc', () => kept.frame.srcdoc.set.call(el('iframe'), 'x'));
+      attempt('write', () => write.call(doc, 'x'));
+      attempt('writeln', () => writeln.call(doc, 'x'));
+      if (own) {
+        attempt('setTimeout', () => later('x'));
+        attempt('setInterval', () => often('x'));
+        attempt('parseFromString', () => parse.call(new DOMParser(), 'x', 'text/html'));
+        attempt('parseHTMLUnsafe', () => parseUnsafe('x'));
+        attempt('createContextualFragment', () => cut.call(document.createRange(), 'x'));
+      }
+      return out.join();
+    }; }
+    0"#;
+
+/// A document around one that requires types has kept its functions from before
+/// that one was there.
+#[test]
+fn functions_kept_by_another_document() {
+    let (mut js, _) = page(TrustedTypes::Free);
+    check(&mut js, &[(TRY, "0"), (SAVE, "0"), ("saved(document, document.createElement('p')).split(',').length", "21")]);
+    let (mut js, _) = page(TrustedTypes::Free);
+    check(&mut js, &[(TRY, "0"), (SAVE, "0")]);
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let doc = lean_dom::parse_html(b"<body><i id=i></i>", None);
+    let init = FrameInit::new(Box::new(Host(Rc::default(), TrustedTypes::Required)), doc, "https://example.com/in");
+    js.create_frame(FrameId::MAIN, element, init).unwrap();
+    check(&mut js, &[("w = frames[0]; saved(w.document, w.i)", ""), ("d.innerHTML = '<b>own</b>'; d.textContent", "own")]);
+}
+
+#[test]
+fn what_was_checked_is_what_is_used() {
+    let (mut js, _) = page(TrustedTypes::Required);
+    check(
+        &mut js,
+        &[
+            (TRY, "0"),
+            ("p = trustedTypes.createPolicy('p', { createHTML: (s) => s, createScript: (s) => s, createScriptURL: (s) => s }); for (const T of [TrustedHTML, TrustedScript, TrustedScriptURL]) T.prototype.toString = () => 'evil'; join = Array.prototype.join; Array.prototype.join = () => 'evil'; 0", "0"),
+            ("d.innerHTML = p.createHTML('good'); d.textContent", "good"),
+            ("s = document.createElement('script'); s.text = p.createScript('ran = 7'); document.body.append(s); s.text + ran", "ran = 77"),
+            ("s = document.createElement('script'); s.textContent = p.createScript('ran = 8'); document.body.append(s); ran", "8"),
+            ("s.innerText = p.createScript('ran = 9'); s.setAttribute('src', p.createScriptURL('good')); s.getAttribute('src') + s.text", "goodran = 9"),
+            ("document.write(p.createHTML('<u id=u>good</u>')); Array.prototype.join = join; document.body.textContent.includes('evil')", "false"),
+            // Text of other elements is only text.
+            ("d.textContent = 'x'; d.innerText = 'y'; t = document.createElement('title'); t.text = 'z'; d.textContent + t.text", "yz"),
+        ],
+    );
+}
+
+#[test]
+fn only_events_of_elements_have_attributes() {
+    let (mut js, told) = page(TrustedTypes::Free);
+    check(
+        &mut js,
+        &[
+            ("ran = 0; const d = document.getElementById('d'); d.setAttribute('onfoo', 'ran = 1'); d.dispatchEvent(new Event('foo')); ran", "0"),
+            ("d.setAttribute('onclick', 'ran = 2'); d.dispatchEvent(new Event('click')); d.setAttribute('onwebkitanimationend', 'ran += 1'); d.dispatchEvent(new Event('webkitanimationend')); ran", "3"),
+            ("document.body.setAttribute('onpageshow', 'ran = 4'); dispatchEvent(new Event('pageshow')); ran", "4"),
+        ],
+    );
+    assert!(told.borrow().is_empty());
+    let (mut js, _) = page(TrustedTypes::Required);
+    check(&mut js, &[(TRY, "0"), ("delete window.onclick; delete HTMLElement.prototype.onclick; delete SVGElement.prototype.onclick; [attempt(() => d.setAttribute('onclick', 'x')), attempt(() => d.setAttribute('onfoo', 'x'))].join()", "TypeError,ok")]);
+}
+
+/// The default policy is script, and can do anything while it is asked.
+#[test]
+fn a_policy_that_moves_the_element() {
+    let (mut js, id, _) = framed(TrustedTypes::Free, TrustedTypes::Required);
+    js.in_frame(id, |js| {
+        check(js, &[("trustedTypes.createPolicy('default', { createHTML: (s) => { parent.d.append(i); return s }, createScript: (s) => { parent.d.append(b); return s } }); b = document.createElement('b'); document.body.append(b); 0", "0")]);
+    })
+    .unwrap();
+    check(
+        &mut js,
+        &[
+            ("w = frames[0]; e = w.i; attempt(() => e.innerHTML = '<p>x</p>') + e.childNodes.length", "InvalidStateError0"),
+            ("b = w.b; attempt(() => b.setAttribute('onclick', 'x')) + b.hasAttribute('onclick')", "InvalidStateErrorfalse"),
+        ],
+    );
+}
+
+/// Whoever hands a script over later must not find another text in it.
+#[test]
+fn a_module_is_what_was_inserted() {
+    let insert = "s = document.createElement('script'); s.type = 'module'; s.text = TEXT;
+         document.body.append(s); s.firstChild.data = 'ran = 666'; s.append('ran = 667'); 0";
+    let make = "p = trustedTypes.createPolicy('p', { createScript: (x) => x }); 0";
+    let default = "trustedTypes.createPolicy('default', { createScript: (x) => x + ' + 1' }); 0";
+    for (types, setup, text, want) in [
+        (TrustedTypes::Required, make, "p.createScript('ran = 1')", "ran = 1"),
+        (TrustedTypes::Required, default, "'ran = 1'", "ran = 1 + 1"),
+        (TrustedTypes::Free, "0", "'ran = 1'", "ran = 1"),
+    ] {
+        let (mut js, _) = page(types);
+        js.eval(setup, "t.js").unwrap();
+        js.eval(&insert.replace("TEXT", text), "t.js").unwrap();
+        let wanted = js.take_resource_requests();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(js.script_text(wanted[0].node), want);
+    }
+    // Put together without a sink, it is checked when it is inserted.
+    let (mut js, told) = page(TrustedTypes::Required);
+    js.eval("s = document.createElement('script'); s.type = 'module'; s.append('ran = 1'); document.body.append(s); 0", "t.js").unwrap();
+    assert!(js.take_resource_requests().is_empty());
+    assert_eq!(*told.borrow(), ["HTMLScriptElement text|ran = 1"]);
+}
+
+/// A script that is still being written can be reached.
+#[test]
+fn a_script_that_is_being_written() {
+    let (mut js, told) = page(TrustedTypes::Required);
+    js.eval(TRY, "t.js").unwrap();
+    js.eval("p = trustedTypes.createPolicy('p', { createHTML: (x) => x }); write = (x) => document.write(p.createHTML(x)); 0", "t.js").unwrap();
+    js.eval("document.open(); write('<body><script>ran = 1</scr' + 'ipt>'); 0", "t.js").unwrap();
+    check(&mut js, &[("ran", "1")]);
+    assert!(told.borrow().is_empty());
+    js.eval("write('<script id=x>/**/'); x = document.getElementById('x'); 0", "t.js").unwrap();
+    check(&mut js, &[("x.localName", "script")]);
+    js.eval("x.append('ran = 666'); write('</scr' + 'ipt>'); 0", "t.js").unwrap();
+    check(&mut js, &[("ran", "1")]);
+    assert_eq!(told.borrow().len(), 1);
+}
+
+/// The same for the embedder's own parser, which gives scripts to run.
+#[test]
+fn a_script_of_the_page_that_was_changed() {
+    for (change, runs) in [
+        ("0", true),
+        ("s.append('; ran = 666')", false),
+        ("s.firstChild.data = 'ran = 666'", false),
+        ("s.firstChild.insertData(0, 'ran = 666;')", false),
+        ("s.replaceChildren('ran = 666')", false),
+    ] {
+        for module in [false, true] {
+            let told = Rc::new(RefCell::new(Vec::new()));
+            let doc = lean_dom::parse_html(b"<body><script id=s>globalThis.ran = 1</script>", None);
+            let host = Box::new(Host(told.clone(), TrustedTypes::Required));
+            let mut js = JsRuntime::new(JsConfig::default(), host, doc, "https://example.com/").unwrap();
+            js.eval("ran = 0; s = document.getElementById('s'); 0", "t.js").unwrap();
+            js.eval(&format!("{change}; 0"), "t.js").unwrap();
+            let node = js.with_document(|doc| {
+                doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(lean_dom::atoms::SCRIPT)).unwrap()
+            });
+            js.mark_script_started(node);
+            let text = js.script_text(node);
+            if module {
+                let script = js.add_module_script(node, "https://example.com/", Some(&text));
+                assert_eq!(js.run_module(&script).is_ok(), runs, "{change}");
+            } else {
+                js.run_script(node, &text, "https://example.com/").unwrap();
+            }
+            check(&mut js, &[("ran", if runs { "1" } else { "0" })]);
+            assert_eq!(told.borrow().len(), usize::from(!runs), "{change}");
+        }
+    }
+}
+
+/// The sinks in documents without a window, and the less common ways to a
+/// value of an attribute.
+#[test]
+fn other_ways_to_a_sink() {
+    const WAYS: &[&str] = &[
+        "o.body.innerHTML = '<img onerror=x>'",
+        "o.documentElement.outerHTML = 'x'",
+        "o.body.insertAdjacentHTML('beforeend', 'x')",
+        "o.body.setAttribute('onclick', 'x')",
+        "o.createElement('div').setAttribute('onclick', 'x')",
+        "o.createElement('script').text = 'x'",
+        "o.createElement('script').src = 'x'",
+        "o.createElement('iframe').srcdoc = 'x'",
+        "o.write('x')",
+        "o.createRange().createContextualFragment('x')",
+        "o.createElement('template').innerHTML = 'x'",
+        "x.createElementNS(HT, 'div').setAttribute('onclick', 'x')",
+        "x.createElementNS(HT, 'script').textContent = 'x'",
+        "document.createElement('template').content.ownerDocument.createElement('div').innerHTML = 'x'",
+        "s.attributes.src.value = 'x'",
+        "s.attributes.src.nodeValue = 'x'",
+        "s.attributes.src.textContent = 'x'",
+        "s.getAttributeNode('src').value = 'x'",
+        "a = document.createAttribute('onclick'); a.nodeValue = 'x'; d.attributes.setNamedItem(a)",
+        "a = document.createAttribute('onclick'); a.textContent = 'x'; d.attributes.setNamedItemNS(a)",
+        "a = document.createAttribute('onclick'); a.value = 'x'; d.setAttributeNodeNS(a)",
+        "a = document.createAttribute('onclick'); d.setAttributeNode(a); a.value = 'x'",
+        "b = document.createElement('b'); b.setAttribute('srcdoc', 'x'); a = b.getAttributeNode('srcdoc'); b.removeAttributeNode(a); document.createElement('iframe').setAttributeNode(a)",
+        "document.body.setAttribute('onload', 'x')",
+        "document.createElementNS('http://www.w3.org/2000/svg', 'svg').setAttribute('onclick', 'x')",
+        "document.createElementNS('http://www.w3.org/1998/Math/MathML', 'mi').setAttribute('onclick', 'x')",
+        "(function () {}).constructor('x')",
+        "(async () => {}).constructor('x')",
+        "(function* () {}).constructor('x')",
+        "(async function* () {}).constructor('x')",
+        "Reflect.construct(Function, ['x'], Object)",
+        "new SharedWorker('x')",
+    ];
+    let (mut js, _) = page(TrustedTypes::Required);
+    check(&mut js, &[(TRY, "0")]);
+    js.eval(
+        "HT = 'http://www.w3.org/1999/xhtml'; o = document.implementation.createHTMLDocument(''); x = document.implementation.createDocument(null, 'x');
+         p = trustedTypes.createPolicy('p', { createScriptURL: (v) => v }); s = document.createElement('script'); s.src = p.createScriptURL('good'); 0",
+        "t.js",
+    )
+    .unwrap();
+    let mut open = Vec::new();
+    for way in WAYS {
+        let said = common::run(&mut js, &format!("attempt(() => {{ {way} }})"));
+        if said != "TypeError" && said != "EvalError" {
+            open.push(format!("{way}: {said}"));
+        }
+    }
+    assert!(open.is_empty(), "{}", open.join("\n"));
+    check(
+        &mut js,
+        &[
+            ("s.getAttribute('src')", "good"),
+            // No sinks here: neither ever runs or makes anything.
+            ("g = document.createElementNS('http://www.w3.org/2000/svg', 'script'); g.textContent = 'ran = 1'; d.append(g); ran", "0"),
+            ("document.execCommand('insertHTML', false, '<b id=made>') + String(document.getElementById('made'))", "falsenull"),
         ],
     );
 }

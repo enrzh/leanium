@@ -176,6 +176,9 @@ pub(crate) struct State {
     pub requests: Vec<ResourceRequest>,
     /// Nodes the embedder still has a request for; they must not be freed.
     pub pinned: HashSet<NodeId>,
+    /// The text of inline modules that script inserted, until the embedder has
+    /// dealt with them.
+    pub module_texts: HashMap<NodeId, Box<str>>,
     /// Nodes the embedder asked to keep, see `JsRuntime::pin_node`.
     pub kept: HashSet<NodeId>,
     /// What the embedder's parser may still refer to, while it is not done.
@@ -349,6 +352,7 @@ impl State {
             made_as: HashMap::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),
+            module_texts: HashMap::new(),
             kept: HashSet::new(),
             parsing: None,
             inherited_base: None,

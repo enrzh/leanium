@@ -371,9 +371,7 @@
   // handler is an entry of the listener list, so it keeps its place there.
   let handlers = new WeakMap();
   // Events that `<body onload=...>` hears on behalf of the window.
-  const windowEvents = new Set(('load error blur focus resize scroll afterprint beforeprint '
-    + 'beforeunload hashchange languagechange message messageerror offline online pagehide '
-    + 'pagereveal pageswap pageshow popstate rejectionhandled storage unhandledrejection unload').split(' '));
+  const windowEvents = new Set(native.handlerNames(1).split(' '));
 
   // The types that someone listens to, for the browser: 1 if none of them can
   // prevent anything, else 2.
@@ -686,17 +684,7 @@
   };
   {
     // In a block of its own, so that the list goes.
-    const handlerNames = ('webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend abort animationcancel animationend animationiteration animationstart '
-      + 'auxclick command beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close '
-      + 'contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
-      + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
-      + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '
-      + 'mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing '
-      + 'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover '
-      + 'pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked '
-      + 'seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate '
-      + 'toggle touchcancel touchend touchmove touchstart transitioncancel transitionend '
-      + 'transitionrun transitionstart volumechange waiting wheel').split(' ');
+    const handlerNames = native.handlerNames().split(' ');
     defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
     defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
   }
