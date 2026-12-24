@@ -70,7 +70,7 @@ pub(crate) struct Shared {
     /// How many native functions are at work on this document, see
     /// [`Shared::working`], and whether its ids stay unused meanwhile.
     pub working: Cell<u32>,
-    pub fresh_ids: Cell<bool>,
+    pub holds_ids: Cell<bool>,
     /// What the document is in the tree of frames.
     pub place: Place,
     /// `now()` when the document was loaded.
@@ -114,6 +114,9 @@ pub(crate) struct Heap {
     pub limit_raised: Cell<Option<usize>>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
+    /// Whether script was stopped and may have left something undone, see
+    /// `event_loop::tidy`.
+    pub stopped: Cell<bool>,
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,
@@ -122,28 +125,34 @@ pub(crate) struct Heap {
 impl Shared {
     /// Runs a native function on this document. It may hold the ids of nodes
     /// while it calls script, as to read an argument, and script may have
-    /// another frame take these nodes. So what is called meanwhile makes nodes
-    /// with new ids only: an old one names its node or none.
+    /// another frame take these nodes. So the ids of nodes that go meanwhile
+    /// are given out again only when no function is at work any more: an old
+    /// one names its node or none.
     #[inline(always)]
     pub fn working<R>(&self, f: impl FnOnce() -> R) -> R {
         let depth = self.working.get();
         self.working.set(depth + 1);
         // Without other documents, nodes do not go away.
-        if depth > 0 && self.multi.get() && !self.fresh_ids.get() {
-            self.use_fresh_ids(true);
+        if depth > 0 && self.multi.get() && !self.holds_ids.get() {
+            self.hold_ids(&mut self.state.borrow_mut());
         }
         let result = f();
         self.working.set(depth);
-        if depth == 0 && self.fresh_ids.get() {
-            self.use_fresh_ids(false);
+        if depth == 0 && self.holds_ids.get() {
+            self.holds_ids.set(false);
+            self.state.borrow_mut().doc.hold_ids(false);
         }
         result
     }
 
+    /// Keeps the ids of nodes that go from now on, if a native function is at
+    /// work. To be called before script can make any go.
     #[cold]
-    fn use_fresh_ids(&self, fresh: bool) {
-        self.state.borrow_mut().doc.set_fresh_ids(fresh);
-        self.fresh_ids.set(fresh);
+    pub fn hold_ids(&self, state: &mut State) {
+        if self.working.get() > 0 {
+            state.doc.hold_ids(true);
+            self.holds_ids.set(true);
+        }
     }
 
     /// Milliseconds on the clock that all of the page's times come from.

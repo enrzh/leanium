@@ -153,7 +153,7 @@
     #target = null; #current = null; #phase = 0; #path = null;
     #prevented = false; #stop = false; #stopNow = false; #passive = false;
     #trusted = false; #time = native.now();
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       this.#type = `${type}`;
       this.#bubbles = !!init?.bubbles;
@@ -544,6 +544,9 @@
     else delete lists[type];
   };
 
+  // What to forget when script was stopped, as no `finally` runs then.
+  const whenStopped = [];
+
   // A function of the page that is called later, in the name of the document
   // that has asked for it if that is not evident: see `asker`. What is asked
   // about may be the object that has the function.
@@ -641,7 +644,7 @@
   };
 
   define(EventTarget.prototype, {
-    addEventListener(type, callback, options) {
+    addEventListener(type, callback, options = undefined) {
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
@@ -665,7 +668,7 @@
         signal.addEventListener('abort', () => l.removed || unlisten(target, type, l), { once: true });
       }
     },
-    removeEventListener(type, callback, options) {
+    removeEventListener(type, callback, options = undefined) {
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
@@ -715,7 +718,8 @@
     defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
     defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
   }
-  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'fullscreenchange']);
+  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange']);
+  defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror']);
 
   section('AbortSignal AbortController', () => {
     const signalKey = {};

@@ -417,21 +417,25 @@ fn insert_markup<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     finish(scope, outcome);
 }
 
-/// `fragment(html, context)`: parsed markup in a new fragment. Its scripts
-/// run when inserted, as for `Range.createContextualFragment`.
+/// `fragment(node, html)`: markup in a new fragment, parsed as what is in the
+/// node, or in its parent if it is no element. Its scripts run when inserted, as
+/// for `Range.createContextualFragment`.
 fn markup_fragment<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
-    let html = policy::admit(scope, policy::Trusted::Html, "Range createContextualFragment", None, args.get(0));
+    let html = policy::admit(scope, policy::Trusted::Html, "Range createContextualFragment", Some(args.get(0)), args.get(1));
     let Some(html) = html.and_then(|html| to_js_string(scope, html)) else {
         return;
     };
-    let context = node_arg(scope, args.get(1));
-    let shadows = args.get(2).boolean_value(scope);
+    // Now, as reading the text may have run script.
+    let Some(at) = node_arg(scope, args.get(0)) else {
+        return throw_dom(scope, "InvalidStateError", "the range has moved to another document");
+    };
     let shared = ffi::shared(scope);
     let fragment = {
         let state = &mut *shared.state.borrow_mut();
         let fragment: Result<NodeId, NotParsed> = with_str(scope, html, |html| {
+            let context = [Some(at), state.doc.parent(at)].into_iter().flatten().find(|&n| state.doc.is_element(n));
             let context = context.unwrap_or(state.doc.root());
-            let nodes = parse(shared, state, context, html, (true, shadows))?;
+            let nodes = parse(shared, state, context, html, (true, false))?;
             let fragment = state.doc.create_fragment();
             for n in nodes {
                 // Cannot fail: fresh nodes in a fresh fragment.
@@ -492,12 +496,12 @@ fn feed_parser(scope: Scope, html: &str) -> bool {
     }
 }
 
-/// `write(html)`: `document.write`. A document that script has opened has a
+/// `write(document, html)`: `document.write`. A document that script has opened has a
 /// parser of its own, see `writing.rs`. Without a parser to feed, as all scripts
 /// run after parsing, the markup goes right behind the running script, or to
 /// the end of the body. Returns whether there was one.
 fn document_write(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(html) = to_js_string(scope, args.get(0)) else {
+    let Some(html) = to_js_string(scope, args.get(1)).filter(|_| crate::writing::is_told(scope, &args)) else {
         return;
     };
     let parsing = ffi::shared(scope).state.borrow().parsing.is_some();

@@ -520,10 +520,8 @@ fn empty_frames_say_whether_they_may() {
     visit(&refused, |p| assert_eq!(p.eval(both), "false false"));
 }
 
-/// `lean_js` refuses the promise, although it has happened: `fullscreenChanged`
-/// in `prelude_dom.js` compares `null` with the element that is on top now.
+/// Whoever leaves has what was wanted, also if there is an element below.
 #[test]
-#[ignore = "for lean_js"]
 fn leaving_one_of_two() {
     let body = format!("{BOX}<div id=c>c</div>");
     visit(&alone(&body), |p| {

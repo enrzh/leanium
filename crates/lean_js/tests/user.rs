@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::check;
+use common::{check, run};
 use lean_dom::NodeId;
 use lean_js::{DomView, JsConfig, JsError, JsHost, JsRuntime, LogLevel, UserState};
 
@@ -196,4 +196,38 @@ fn what_is_inert_gets_no_focus() {
             ("d.close(); b.focus(); document.activeElement.id", "b"),
         ],
     );
+}
+
+/// A listener that clicks something else gets no further than once around.
+#[test]
+fn a_click_within_a_click() {
+    let (mut js, _) = page("<body><p id=p><b id=b></b></p>");
+    run(&mut js, "n = 0; p.onclick = () => { n++; b.click() }; b.click(); m = n; b.click()");
+    check(&mut js, &[("m", "1"), ("n", "2")]);
+}
+
+#[test]
+fn handlers_for_the_full_screen() {
+    let (mut js, _) = page("<body><p id=p onfullscreenchange='said = event.type'></p>");
+    run(&mut js, "said = ''; p.dispatchEvent(new Event('fullscreenchange'))");
+    check(&mut js, &[
+        ("said", "fullscreenchange"),
+        ("['onfullscreenchange', 'onfullscreenerror'].map((n) => [Element, Document].every((c) => n in c.prototype) && !(n in window)).join()", "true,true"),
+    ]);
+}
+
+/// Two elements fill the screen, one after the other: leaving takes one away.
+#[test]
+fn leaving_the_full_screen_for_the_one_below() {
+    let (mut js, _) = page("<div id=a><p id=b></p></div>");
+    let (a, b) = (node(&js, "a"), node(&js, "b"));
+    for (id, now) in [("a", a), ("b", b)] {
+        js.user_activated();
+        run(&mut js, &format!("{id}.requestFullscreen()"));
+        js.fullscreen_changed(Some(now));
+    }
+    run(&mut js, "log = ''; document.exitFullscreen().then(() => log += 'out', () => log += 'refused')");
+    js.fullscreen_changed(Some(a));
+    js.run_until_idle(Duration::from_secs(1));
+    check(&mut js, &[("log + document.fullscreenElement.id", "outa")]);
 }

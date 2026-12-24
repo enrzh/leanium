@@ -102,6 +102,9 @@ pub(crate) enum Report {
     Socket(SocketOrder),
     /// The sink and the start of a text that is no trusted type.
     Untrusted(String, String),
+    /// Whether a policy with this name may be made, if there is one or not.
+    /// The worker waits for [`Order::Policy`].
+    Policy(String, bool),
     /// The last thing it says.
     Ended,
 }
@@ -131,6 +134,8 @@ pub(crate) enum Order {
         cache: Cached,
     },
     Fetched(Box<Fetched>),
+    /// The answer to [`Report::Policy`].
+    Policy(bool),
     /// More of an answer, by the worker's number.
     Piece(u32, Piece, Option<Ticket>),
     /// What happened to a WebSocket, by the worker's number.
@@ -652,6 +657,12 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
         }
         Report::Socket(order) => sockets::on_order(shared, id, order),
         Report::Untrusted(sink, text) => shared.host.borrow_mut().worker_types_violated(id, &sink, &text),
+        Report::Policy(name, again) => {
+            let allowed = shared.host.borrow_mut().worker_allows_policy(id, &name, again);
+            if let Some(worker) = shared.workers.borrow().running.get(&id) {
+                worker.handle.0.mail.push(Mail::Order(Order::Policy(allowed)));
+            }
+        }
         Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
         Report::Blob(url, data) => tell_blob(scope, &url, id, data),
         Report::Need { kind, url } => {
@@ -1031,9 +1042,19 @@ impl JsHost for WorkerHost {
     fn trusted_types(&mut self) -> TrustedTypes {
         self.trusted
     }
-    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
-        // The page knows only `require-trusted-types-for` of its workers.
-        true
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        // As with `importScripts`, the page answers from its loop.
+        self.inside.report(Report::Policy(name.to_owned(), again));
+        self.inside.handle.busy(false);
+        let answer = self.mail.wait_for(|mail| match mail {
+            Mail::Order(Order::Policy(allowed)) => Some(*allowed),
+            _ => None,
+        });
+        self.inside.handle.busy(true);
+        answer.unwrap_or(false)
+    }
+    fn worker_allows_policy(&mut self, _: u32, name: &str, again: bool) -> bool {
+        self.allows_trusted_policy(name, again)
     }
     fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
         // A worker has none of its own yet; they would be no freer.
@@ -1295,7 +1316,7 @@ pub(crate) fn import_script(scope: &mut v8::PinScope, url: &str, known: Option<S
 pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
     match order {
         // Nobody waits for it any more.
-        Order::Imported { .. } => {}
+        Order::Imported { .. } | Order::Policy(_) => {}
         Order::Module { url, result, cache } => {
             if let Some(inside) = &ffi::shared(scope).inside {
                 inside.expect(cache);

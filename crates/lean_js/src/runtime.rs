@@ -364,6 +364,7 @@ impl JsRuntime {
             frames::forget_askers(scope);
             let before = frames::answer_for(scope, answers);
             crate::animations::begin_task(scope);
+            event_loop::tidy(scope);
             let result = f(scope);
             frames::answer_for(scope, before);
             frames::each(scope, crate::canvas::finish);
@@ -1887,7 +1888,7 @@ pub(crate) fn shared_parts(
         context: RefCell::default(),
         multi: Cell::new(false),
         working: Cell::new(0),
-        fresh_ids: Cell::new(false),
+        holds_ids: Cell::new(false),
         place: Place::default(),
         time_origin: Cell::new(0.0),
         skipped: Rc::default(),

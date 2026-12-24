@@ -848,7 +848,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource isHandler adoptSheets isOf nameIs openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource isHandler adoptSheets isOf nameIs registerProperty openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];
@@ -871,10 +871,43 @@ pub(crate) fn add_native(
     }
     let callback = guarded(callback);
     snapshot::record_function(callback);
-    let f = v8::FunctionTemplate::builder(callback)
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(s);
-    natives.template.set(js_name(s, name).into(), f.into());
+    let mut f = v8::FunctionTemplate::builder(callback).constructor_behavior(v8::ConstructorBehavior::Throw);
+    if !ABOUT_A_NODE.contains(&name) {
+        f = f.data(at_home_only(s));
+    }
+    natives.template.set(js_name(s, name).into(), f.build(s).into());
+}
+
+/// The native functions of the prelude that are about their first argument, a
+/// node, and work in the document of it. All others work in the document of
+/// the prelude that calls them, whatever they are given: what they change is
+/// there. That has to be said here and not left to the arguments, which may be
+/// whatever a page wants.
+#[rustfmt::skip]
+const ABOUT_A_NODE: &[&str] = &[
+    // The document
+    "byName", "contentType", "encoding", "madeBy", "adopt", "adoptSheets", "write", "writeKind", "mayOpen",
+    "openDocument", "closeDocument",
+    // Trees
+    "byNamespace", "customElements", "doctypePart", "elementSet", "equal", "instructionTarget", "moveBefore",
+    "nodeList", "normalize", "position", "replaceData", "serializeXml", "splitText", "templateContent", "walk",
+    // Text that becomes script or markup
+    "attributeNS", "attributeUri", "fragment", "getHTML", "handler", "insertMarkup", "isOf", "nameIs", "nonce",
+    "prefix", "setAttributeNS", "setMarkup", "setScriptText", "setStyle", "sheetText",
+    // Shadow trees
+    "assignSlot", "assigned", "assignedSlot", "attachShadow", "composedEvent", "composedPath", "eventPath",
+    "retarget", "rootInfo", "shadowRoot",
+    // Frames and forms
+    "chosenFiles", "filesSet", "frameDocument", "globalOf", "nodeKind", "submitForm",
+    // Layout and media
+    "computed", "imageSize", "list", "offset", "offsetParent", "offsetSize", "playing", "rect", "scrollBox",
+    "scrollIntoView", "scrollTo", "setTop", "start",
+];
+
+/// What [`crate::frames::routed`] finds with a function that has nothing to do
+/// with the document of its receiver or arguments.
+fn at_home_only<'s>(s: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Value> {
+    v8::Boolean::new(s, true).into()
 }
 
 /// `native.part(number)`: an object with functions that few pages use, so that
@@ -919,6 +952,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "part", native_part);
     add(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
     add(s, natives, "cssValue", crate::animations::css_value);
+    add(s, natives, "registerProperty", crate::animations::register_property);
     if natives.group == 0 {
         let class_token = ffi::quick(quick::class_token, guarded(class_token));
         snapshot::record_raw(class_token);
@@ -1001,6 +1035,7 @@ fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTe
         snapshot::record_function(callback);
         let f = v8::FunctionTemplate::builder(callback)
             .length(length)
+            .data(at_home_only(s))
             .constructor_behavior(v8::ConstructorBehavior::Throw)
             .build(s);
         global.set(js_name(s, name).into(), f.into());
@@ -1618,7 +1653,11 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     let deep = args.get(0).boolean_value(scope);
     let copy = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let copy = state.clone_node(node, deep);
+        // Those without a window are fragments to native code.
+        let copy = match state.is_document(node) {
+            true => Err(CloneError::Document),
+            false => state.clone_node(node, deep),
+        };
         if let (Ok(copy), Some((document, _))) = (&copy, state.inert_document(node)) {
             state.made.insert(*copy, document);
         }
@@ -1629,14 +1668,24 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     };
     match copy {
         Ok(_) => {}
+        Err(CloneError::Document) if ffi::shared(scope).state.borrow().doc.is_shadow_root(node) => {
+            throw_dom(scope, "NotSupportedError", "shadow roots cannot be cloned")
+        }
         Err(CloneError::Document) => {
-            let root = ffi::shared(scope).state.borrow().doc.is_shadow_root(node);
-            let what = if root { "shadow roots" } else { "documents" };
-            throw_dom(
-                scope,
-                "NotSupportedError",
-                &format!("{what} cannot be cloned"),
-            )
+            // The prelude knows how to make documents.
+            let construct = ffi::shared(scope).state.borrow().hooks.construct.clone();
+            let Some(construct) = construct else { return };
+            let construct = v8::Local::new(scope, construct);
+            let args = [
+                v8::Boolean::new(scope, deep).into(),
+                v8::Integer::new(scope, 5).into(),
+                args.this().into(),
+            ];
+            let this = v8::undefined(scope).into();
+            if let Some(copy) = construct.call(scope, this, &args) {
+                rv.set(copy);
+            }
+            return;
         }
         Err(CloneError::TooManyNodes) => throw_too_many_nodes(scope),
     }
@@ -1963,6 +2012,9 @@ fn attribute_ns(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let what = args.get(3).uint32_value(scope).unwrap_or(0);
+    if !v8::Local::<v8::Object>::try_from(args.get(0)).is_ok_and(ffi::is_wrapper) {
+        return throw_type_error(scope, "Illegal invocation");
+    }
     let Some(node) = still(scope, args.get(0)) else { return };
     {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -1995,6 +2047,9 @@ fn set_attribute_ns<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     };
     let Some(value) = to_js_string(scope, value) else { return };
     let name = name.to_rust_string_lossy(scope);
+    if !v8::Local::<v8::Object>::try_from(args.get(0)).is_ok_and(ffi::is_wrapper) {
+        return throw_type_error(scope, "Illegal invocation");
+    }
     let Some(node) = still(scope, args.get(0)) else { return };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -3428,6 +3483,9 @@ const WINDOW_EVENTS: &str = "load error blur focus resize scroll afterprint befo
     languagechange message messageerror offline online pagehide pagereveal pageswap pageshow \
     popstate rejectionhandled storage unhandledrejection unload";
 
+/// Those that all elements have and the window does not.
+const FULLSCREEN_EVENTS: &str = "fullscreenchange fullscreenerror";
+
 /// `handlerNames(which)`: the events of elements, or of the window with 1.
 fn handler_names(scope: Scope, args: Args, mut rv: Ret) {
     let names = if args.get(0).is_undefined() { ELEMENT_EVENTS } else { WINDOW_EVENTS };
@@ -3437,7 +3495,7 @@ fn handler_names(scope: Scope, args: Args, mut rv: Ret) {
 /// Whether an element can have an attribute with a handler for this event. Not
 /// a question for the prototypes, whose properties a page can delete.
 fn has_handler(kind: &str) -> bool {
-    [ELEMENT_EVENTS, WINDOW_EVENTS].iter().any(|all| all.split(' ').any(|n| n == kind))
+    [ELEMENT_EVENTS, WINDOW_EVENTS, FULLSCREEN_EVENTS].iter().any(|all| all.split(' ').any(|n| n == kind))
 }
 
 /// `isHandler(name)`: the same by the name of the attribute.

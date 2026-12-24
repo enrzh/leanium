@@ -357,7 +357,11 @@ pub struct Document {
     /// Slot 0 is an unused dead node, so an id is its own index.
     nodes: PageVec<Node>,
     free: Option<NodeId>,
-    fresh_ids: bool,
+    /// Whether free slots go into the list of `held`, its first and last one,
+    /// see [`Document::hold_ids`].
+    holds: bool,
+    held: Option<(NodeId, NodeId)>,
+    held_count: u32,
     live: usize,
     /// Slot 0 is unused.
     elements: PageVec<ElementData>,
@@ -444,7 +448,9 @@ impl Document {
             followers: None,
             names: HashMap::new(),
             quirks: QuirksMode::NoQuirks,
-            fresh_ids: false,
+            holds: false,
+            held: None,
+            held_count: 0,
             html: true,
             scripting: false,
             tracking: false,
@@ -742,7 +748,7 @@ impl Document {
 
     fn alloc(&mut self, node: Node) -> NodeId {
         self.live += 1;
-        if let Some(id) = self.free.filter(|_| !self.fresh_ids) {
+        if let Some(id) = self.free {
             self.free = self.node(id).next;
             *self.node_mut(id) = node;
             return id;
@@ -754,11 +760,22 @@ impl Document {
         id
     }
 
-    /// Whether new nodes get ids that no node has had before, instead of those
-    /// of nodes that are gone. For as long as somebody holds an id while others
-    /// change the document: it may then name nothing, but never another node.
-    pub fn set_fresh_ids(&mut self, fresh: bool) {
-        self.fresh_ids = fresh;
+    /// Whether the ids of nodes that go from now on are kept, instead of given
+    /// to new nodes. For as long as somebody holds an id while others change
+    /// the document: it may then name nothing, but never another node. With
+    /// `false`, all that were kept can be used again.
+    pub fn hold_ids(&mut self, hold: bool) {
+        self.holds = hold;
+        if let Some((first, last)) = self.held.take_if(|_| !hold) {
+            self.node_mut(last).next = self.free;
+            self.free = Some(first);
+            self.held_count = 0;
+        }
+    }
+
+    /// How many ids are [kept](Document::hold_ids).
+    pub fn held_count(&self) -> usize {
+        self.held_count as usize
     }
 
     // ----- creation -----
@@ -1263,7 +1280,12 @@ impl Document {
             }
             Some(known) => {
                 let name = self.intern(local);
-                self.set_attr_ns(id, known, name, value)
+                self.set_attr_ns(id, known, name, value)?;
+                if matches!(known, Namespace::Html | Namespace::Svg | Namespace::MathMl) {
+                    // The parser gives no attribute such a namespace.
+                    self.node_mut(id).flags |= NAMED;
+                }
+                Ok(())
             }
             None => {
                 let uri = self.intern(uri);
@@ -2034,12 +2056,22 @@ impl Document {
         if let Some(shadow) = &mut self.shadow {
             shadow.forget(id, n.flags);
         }
+        self.live -= 1;
+        if self.holds {
+            let (next, last) = match self.held {
+                Some((first, last)) => (Some(first), last),
+                None => (None, id),
+            };
+            *self.node_mut(id) = Node { next, ..DEAD };
+            self.held = Some((id, last));
+            self.held_count += 1;
+            return;
+        }
         *self.node_mut(id) = Node {
             next: self.free,
             ..DEAD
         };
         self.free = Some(id);
-        self.live -= 1;
     }
 
     fn forget_names(&mut self, id: NodeId) {
@@ -2091,14 +2123,17 @@ impl Document {
         if self.values.dead() > 0 {
             self.compact_values();
         }
-        while self.nodes.len() > 2 && self.nodes.last().is_some_and(|n| n.kind.is_none()) {
+        // Not while somebody knows ids that name nothing any more.
+        while !self.holds && self.nodes.len() > 2 && self.nodes.last().is_some_and(|n| n.kind.is_none()) {
             self.nodes.pop();
         }
-        self.free = None;
-        for i in (2..self.nodes.len()).rev() {
-            if self.nodes[i].kind.is_none() {
-                self.nodes[i].next = self.free;
-                self.free = NodeId::from_index(i);
+        if !self.holds {
+            self.free = None;
+            for i in (2..self.nodes.len()).rev() {
+                if self.nodes[i].kind.is_none() {
+                    self.nodes[i].next = self.free;
+                    self.free = NodeId::from_index(i);
+                }
             }
         }
         self.nodes.shrink_to_fit();

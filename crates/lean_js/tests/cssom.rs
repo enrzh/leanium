@@ -1,4 +1,5 @@
 //! Style sheets as objects: rules, their lists, and what script may put in.
+#[macro_use]
 mod common;
 use common::*;
 
@@ -63,7 +64,7 @@ fn rules_of_all_kinds() {
     check(
         &mut js,
         &[
-            ("[...s.cssRules].map((r) => r.constructor.name.slice(3)).join()", "ScopeRule,ScopeRule,LayerBlockRule,SupportsRule,ContainerRule,KeyframesRule,FontFaceRule,PropertyRule,NamespaceRule,Rule,StartingStyleRule,StyleRule"),
+            ("[...s.cssRules].map((r) => r.constructor.name.slice(3)).join()", "ScopeRule,ScopeRule,LayerBlockRule,SupportsRule,ContainerRule,KeyframesRule,FontFaceRule,PropertyRule,NamespaceRule,CounterStyleRule,StartingStyleRule,StyleRule"),
             ("r = s.cssRules; r[0].cssText", "@scope (.a) to (> .b) {\n  p { top: 0; }\n}"),
             ("[r[0].start, r[0].end, r[1].start, r[1].cssText].join('|')", ".a|> .b||@scope {\n  q { }\n}"),
             ("[r[2].name, r[3].conditionText, r[4].containerName, r[4].containerQuery].join('|')", "x.y|(top: 0)|box|(width > 1px)"),
@@ -111,4 +112,31 @@ fn supports() {
             ("[CSS.supports('color', 'red'), CSS.supports('nope', 'red')].join()", "true,false"),
         ],
     );
+}
+
+#[test]
+fn registered_properties() {
+    struct Registry(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl lean_js::JsHost for Registry {
+        no_trusted_types!();
+        fn log(&mut self, _: lean_js::LogLevel, _: &str) {}
+        fn register_property(&mut self, name: &str, syntax: &str, inherits: bool, initial: Option<&str>) -> bool {
+            self.0.borrow_mut().push(format!("{name} {syntax} {inherits} {initial:?}"));
+            syntax != "<x>"
+        }
+    }
+    let seen = std::rc::Rc::default();
+    let doc = lean_dom::parse_html(b"<body>", None);
+    let host = Box::new(Registry(std::rc::Rc::clone(&seen)));
+    let mut js = lean_js::JsRuntime::new(lean_js::JsConfig::default(), host, doc, "https://example.com/").unwrap();
+    check(
+        &mut js,
+        &[
+            ("set = (d) => { try { return `${CSS.registerProperty(d)}` } catch (e) { return e.name } }; set({ name: '--a', syntax: '<length>', inherits: false, initialValue: '1px' })", "undefined"),
+            ("[set({ name: '--a', inherits: true }), set({ name: '--b', syntax: '<x>', inherits: true }), set({ name: '--b', inherits: true })].join()", "InvalidModificationError,SyntaxError,undefined"),
+            ("[set(), set({ name: '--c' }), set({ inherits: true }), set({ name: 'c', inherits: true }), set({ name: '--', inherits: true })].join()", "TypeError,TypeError,TypeError,SyntaxError,SyntaxError"),
+        ],
+    );
+    let expected = ["--a <length> false Some(\"1px\")", "--b <x> true None", "--b * true None"];
+    assert_eq!(*seen.borrow(), expected);
 }

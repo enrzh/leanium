@@ -22,7 +22,7 @@
     return cls;
   };
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
-    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList MediaList PluginArray '
+    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList PluginArray '
     + 'MimeTypeArray SVGTransformList', listClass);
   // Those of the window. Their lists are native, so none is made with `asList`.
   assign(values, { NodeList, HTMLCollection });

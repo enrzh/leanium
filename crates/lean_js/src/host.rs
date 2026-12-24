@@ -621,7 +621,7 @@ pub trait JsHost {
     /// [`has_content_policy`](JsHost::has_content_policy), if there is one, and
     /// after [`meta_changed`](JsHost::meta_changed).
     ///
-    /// This and the four below have no default: a host that wraps another and
+    /// This and the five below have no default: a host that wraps another and
     /// forgets them would free the page.
     fn trusted_types(&mut self) -> TrustedTypes;
 
@@ -646,6 +646,10 @@ pub trait JsHost {
     /// Like [`trusted_types_violated`](JsHost::trusted_types_violated), in a
     /// worker, whose policy counts. `text` is the start of it.
     fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str);
+
+    /// Like [`allows_trusted_policy`](JsHost::allows_trusted_policy), in a
+    /// worker, whose policy counts. The worker waits for the answer.
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool;
 
     /// Tells the nonce of an element that is about to be named in a
     /// [`ResourceRequest`](crate::ResourceRequest). With a content policy, the
@@ -950,6 +954,16 @@ pub trait JsHost {
     fn css_value(&mut self, property: &str, value: &str) -> CssValue {
         let _ = (property, value);
         CssValue::Unchecked
+    }
+
+    /// `CSS.registerProperty` for the document: from now on the custom property
+    /// `name` has a syntax, is inherited or not, and has an initial value.
+    /// Returns whether both the syntax and the value are valid; script gets a
+    /// `SyntaxError` if not. A name comes only once. By default it has no
+    /// effect.
+    fn register_property(&mut self, name: &str, syntax: &str, inherits: bool, initial: Option<&str>) -> bool {
+        let _ = (name, syntax, inherits, initial);
+        true
     }
 
     /// Whether the host moves what [`animate`](JsHost::animate) tells it to,
@@ -1497,6 +1511,9 @@ impl JsHost for ConsoleHost {
         None
     }
     fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+    fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool {
+        true
+    }
     fn log(&mut self, level: LogLevel, message: &str) {
         eprintln!("[{level:?}] {message}");
     }

@@ -610,6 +610,9 @@ impl JsHost for Nobody {
         Some(crate::TrustedTypes::Required)
     }
     fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+    fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool {
+        false
+    }
     fn log(&mut self, _: LogLevel, _: &str) {}
 }
 
@@ -1058,7 +1061,8 @@ fn is_own(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Option<bool> {
 
 /// Calls a native function with the state and the context of the document it
 /// is about: that of the receiver or of the first argument if they are nodes,
-/// else that of the function.
+/// else that of the function. One that has `true` as its data is about its own
+/// document only; see `ABOUT_A_NODE` in `bindings.rs`.
 #[inline(never)]
 pub(crate) fn routed<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1068,7 +1072,11 @@ pub(crate) fn routed<'s>(
 ) {
     // Script is nearly always about its own document, or none: then there is
     // nothing to switch.
+    let only_home = args.data().is_true();
     let own = |scope: &v8::PinScope| {
+        if only_home {
+            return true;
+        }
         is_own(scope, args.this().into())
             .or_else(|| is_own(scope, args.get(0)))
             .unwrap_or(true)
@@ -1080,9 +1088,11 @@ pub(crate) fn routed<'s>(
     let Some((frames, home)) = here(scope) else {
         return;
     };
-    let target = owner(&frames, scope, &home, args.this().into())
-        .or_else(|| owner(&frames, scope, &home, args.get(0)))
-        .unwrap_or_else(|| home.clone());
+    let about = match only_home {
+        true => None,
+        false => owner(&frames, scope, &home, args.this().into()).or_else(|| owner(&frames, scope, &home, args.get(0))),
+    };
+    let target = about.unwrap_or_else(|| home.clone());
     if may_touch(scope, &home, &target) {
         enter(scope, &target, |scope| {
             target.working(|| callback(scope, args, rv));
@@ -1167,6 +1177,8 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
     if !target.may_create(nodes.len()) {
         return None;
     }
+    // A native function of the source that waits for script may know them.
+    from.hold_ids(source);
     // Before the source forgets the nodes.
     let started: std::collections::HashSet<NodeId> = nodes.iter().copied().filter(|n| source.started_scripts.contains(n)).collect();
     let mut made_as: std::collections::HashMap<_, _> = nodes.iter().filter_map(|n| Some((*n, source.made_as.get(n)?.clone()))).collect();
