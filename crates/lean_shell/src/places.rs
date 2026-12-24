@@ -169,6 +169,10 @@ impl Places<'_> {
         let (px, py) = (x as f32, y as f32);
         let Some(top) = self.layout.hit_test(self.doc, self.fonts, visible, Point::new(px, py)).map(|h| h.node) else { return Vec::new() };
         let root = self.doc.document_element();
+        // Nothing is on the page there: what has a place is cut off.
+        if Some(top) == root {
+            return vec![top];
+        }
         let is_there = |n: &NodeId| {
             let shown = self.styles.get(*n).is_some_and(|s| s.text.visibility == Visibility::Visible && s.text.pointer_events != PointerEvents::None);
             shown && (Some(*n) == root || self.rect(*n).is_some_and(|r| px >= r.x && py >= r.y && px < r.right() && py < r.bottom()))
