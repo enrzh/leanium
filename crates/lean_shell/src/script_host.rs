@@ -1066,7 +1066,7 @@ pub(crate) fn user_state(s: ElementState) -> UserState {
         user_valid: s.contains(ElementState::USER_VALID),
         user_invalid: s.contains(ElementState::USER_INVALID),
         target: s.contains(ElementState::TARGET),
-        fullscreen: false,
+        fullscreen: s.contains(ElementState::FULLSCREEN),
     }
 }
 

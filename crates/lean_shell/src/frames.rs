@@ -348,7 +348,12 @@ impl Frames {
     }
 
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
-        Embedding::new(page, doc.attr_by_name(node, "sandbox"))
+        let attr = |name| doc.attr_by_name(node, name);
+        let src = || {
+            let src = attr("src").filter(|_| attr("srcdoc").is_none())?;
+            page.base(doc).join(src.trim()).ok()
+        };
+        Embedding::new(page, attr("sandbox")).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
     }
 
     fn set_at(&self, node: NodeId) -> Option<u64> {

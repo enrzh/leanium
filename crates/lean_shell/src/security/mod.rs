@@ -11,6 +11,7 @@
 //!   requests.
 //! * `navigate`: fetching the document.
 //! * `frame`: documents in frames: who may embed whom, `sandbox`, third parties.
+//! * `fullscreen`: which documents may fill the screen (Permissions Policy).
 //! * `socket`: WebSockets.
 //!
 //! # Requests ahead of time
@@ -59,6 +60,7 @@ mod ahead;
 mod csp;
 mod fetch;
 mod frame;
+mod fullscreen;
 mod integrity;
 mod navigate;
 mod origin;

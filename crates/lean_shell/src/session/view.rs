@@ -24,6 +24,7 @@ use super::forms::takes_text;
 use super::glide::Glides;
 use super::moves::Moves;
 use super::play::Plays;
+use super::screen::Screen;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
@@ -31,7 +32,7 @@ use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, stuck, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{raised, too_deep, user_state, Services, ShellHost};
+use crate::script_host::{too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
 use crate::web_moves::css_value;
@@ -144,6 +145,8 @@ pub(crate) struct View {
     pub shows_focus: bool,
     /// What CSS moves.
     pub(super) moves: Moves,
+    /// What fills the screen.
+    pub(super) screen: Screen,
     /// Pictures that move.
     pub(super) plays: Plays,
     /// Elements whose picture has arrived since the last layout.
@@ -854,10 +857,25 @@ impl JsHost for LiveHost {
         });
     }
 
-    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
-        let v = &mut *self.view.borrow_mut();
-        let changes = v.states.set_top_layer(&raised(top));
-        v.tell_states(changes);
+    fn top_layer_changed(&mut self, dom: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        self.view.borrow_mut().set_raised(dom.document, top);
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.services.borrow().page.security.allows_fullscreen()
+    }
+
+    fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
+        if element.is_some() {
+            // One thing for each click or key.
+            let services = &mut *self.services.borrow_mut();
+            let touched = services.just_touched().is_some();
+            services.touched = None;
+            if !touched || !services.page.security.allows_fullscreen() {
+                return false;
+            }
+        }
+        self.view.borrow_mut().wish(element)
     }
 
     fn observes_layout(&mut self) -> bool {

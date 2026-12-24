@@ -183,6 +183,7 @@ impl PageSession<'_> {
                 self.input.files_frame = Some((ask, node));
                 self.updates.push(Update::Files { ask, multiple });
             }
+            News::Fullscreen(ask) => self.frame_screen(node, ask),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
             News::Out(back) => {

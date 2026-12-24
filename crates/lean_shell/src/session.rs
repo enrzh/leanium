@@ -39,6 +39,7 @@ mod layers;
 mod moves;
 mod order;
 mod play;
+mod screen;
 mod sheets;
 mod states;
 pub(crate) mod view;
@@ -67,6 +68,7 @@ pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
+pub use screen::{FullscreenAnswer, FullscreenAsk};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
@@ -297,6 +299,8 @@ pub enum Command {
         /// Where they are.
         paths: Vec<PathBuf>,
     },
+    /// The answer to [`Update::Fullscreen`], or the end of it.
+    Fullscreen(FullscreenAnswer),
     /// The page was scrolled to this offset.
     Scroll(f32, f32),
     /// The window has another size.
@@ -367,6 +371,11 @@ pub enum Update {
         /// Whether it may be more than one.
         multiple: bool,
     },
+    /// A document wants to fill the screen. Each question gets an answer with
+    /// [`Command::Fullscreen`]; it is up to the browser to look whether the user
+    /// has just done something in the page. `None`: nothing in the page fills it
+    /// any more, or wants to.
+    Fullscreen(Option<FullscreenAsk>),
     /// The clipboard gets this text.
     Clipboard(String),
     /// The page did nothing with a key, so the browser may scroll.
@@ -1098,6 +1107,7 @@ impl<'a> PageSession<'a> {
             states_told: Vec::new(),
             shows_focus: true,
             moves: moves::Moves::new(options.animations),
+            screen: screen::Screen::default(),
             plays: Default::default(),
             arrived: Vec::new(),
             fonts,
@@ -1999,6 +2009,7 @@ impl<'a> PageSession<'a> {
             }
             Command::Choose(option) => self.choose(option),
             Command::Files { ask, paths } => self.take_files(ask, paths),
+            Command::Fullscreen(answer) => self.answer_screen(answer),
             Command::Scroll(x, y) => self.scrolled(x, y),
             Command::Resize(v) => self.resize(v),
             Command::Visible(on) => self.set_visible(on, now),
@@ -2130,6 +2141,7 @@ impl<'a> PageSession<'a> {
             self.follow_security();
             self.follow_opening();
             self.absorb(mutations);
+            self.follow_screen();
             self.pending.changes.append(&mut self.view.borrow_mut().states_told);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();

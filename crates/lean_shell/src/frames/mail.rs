@@ -19,7 +19,7 @@ use crate::bars::Bar;
 use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::Embedding;
-use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
+use crate::session::{Cancel, Command, FullscreenAsk, Key, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
@@ -90,6 +90,8 @@ pub(crate) enum News {
     /// It wants files from the user: the number of the question, and whether it
     /// may be several.
     Files(u64, bool),
+    /// It wants to fill the screen, or does not any more.
+    Fullscreen(Option<FullscreenAsk>),
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),
@@ -215,7 +217,7 @@ impl Mailbox {
         }
         if s.orders.len() >= MAX_ORDERS {
             // Of the others, there are only a few.
-            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_));
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
             if let Some(i) = s.orders.iter().position(input) {
                 s.orders.remove(i);
             }
@@ -377,7 +379,8 @@ impl Mailbox {
 
     pub fn news(&self, news: News) {
         self.tell(|s| {
-            if s.news.len() < MAX_NEWS {
+            // Few, and the page would wait for them.
+            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(_)) {
                 s.news.push(news);
             }
         });

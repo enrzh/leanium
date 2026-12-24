@@ -394,6 +394,9 @@ struct Page {
 impl Page {
     /// Ends the document. Returns what follows it, `None` for nothing.
     fn close(self, after: After) -> Option<Target> {
+        if self.session.has_screen() {
+            self.mail.news(News::Fullscreen(None));
+        }
         self.session.close();
         match after {
             After::End => None,
@@ -592,6 +595,7 @@ impl Page {
                             p
                         })));
                     }
+                    Update::Fullscreen(ask) => self.mail.news(News::Fullscreen(ask)),
                     Update::Files { ask, multiple } => self.mail.news(News::Files(ask, multiple)),
                     Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),

@@ -16,6 +16,7 @@ use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Requ
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
+use super::fullscreen::Grant;
 use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
 use super::page::{short, Inner, PageSecurity};
@@ -56,6 +57,7 @@ pub(crate) struct Embedding {
     /// The document that the frame is in.
     by: PageSecurity,
     pub framing: Arc<Framing>,
+    fullscreen: Grant,
 }
 
 impl Embedding {
@@ -98,7 +100,16 @@ impl Embedding {
             let flags: Vec<&str> = flags.split_ascii_whitespace().filter(known).collect();
             framing.sandbox.extend(Policy::parse(&format!("sandbox {}", flags.join(" ")), false, false));
         }
-        Embedding { by: by.clone(), framing: Arc::new(framing) }
+        Embedding { by: by.clone(), framing: Arc::new(framing), fullscreen: Grant::Same }
+    }
+
+    /// With what the frame says about filling the screen. `src` is what it is
+    /// meant to show, `None` for a document that is in the page.
+    pub fn with_fullscreen(mut self, allow: Option<&str>, allowfullscreen: bool, src: impl Fn() -> Option<Url>) -> Embedding {
+        let own = &self.by.origin;
+        let src = || Some(src().map_or_else(|| own.clone(), |u| Origin::of(&u)));
+        self.fullscreen = Grant::new(allow, allowfullscreen, own, src);
+        self
     }
 
     /// Whether a sandbox takes something away from what the frame shows.
@@ -225,6 +236,8 @@ impl Embedding {
 
     fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
         page.confine(&self.framing.sandbox);
+        // Only now is the origin the real one.
+        page.fullscreen.enclose(&page.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
         page.tab = self.by.tab.clone();
         page.secure |= self.framing.secure;
         page.framing = Some(self.framing.clone());
@@ -233,6 +246,11 @@ impl Embedding {
 }
 
 impl Framing {
+    /// The URLs around, the innermost first.
+    pub(super) fn hosts(&self) -> impl Iterator<Item = &Url> {
+        self.around.iter().map(|a| &a.url)
+    }
+
     /// The one for a document of this origin, if it is a third party.
     pub(super) fn partition(&self, own: &Origin) -> Option<Partition> {
         let site = own.site();

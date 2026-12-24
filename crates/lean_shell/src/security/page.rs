@@ -10,6 +10,7 @@ use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Preflights, SubresourceRequest};
 use super::frame::Framing;
+use super::fullscreen::Fullscreen;
 use super::navigate::{Confinement, FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
@@ -37,6 +38,7 @@ pub struct PageSecurity {
     pub(super) inner: Option<Arc<Inner>>,
     /// The sandbox of the tab, which is among the policies too.
     pub(super) tab: Confinement,
+    pub(super) fullscreen: Fullscreen,
     /// `content` of the `<meta>` policies already in `policies`.
     seen_meta: Vec<String>,
     shared: Arc<Shared>,
@@ -93,9 +95,11 @@ impl PageSecurity {
             "file" => AddressSpace::Loopback,
             _ => space.unwrap_or(AddressSpace::Public),
         };
+        let origin = if sandboxed { Origin::opaque() } else { Origin::of(url) };
         PageSecurity {
             url: url.clone(),
-            origin: if sandboxed { Origin::opaque() } else { Origin::of(url) },
+            fullscreen: Fullscreen::new(&origin, headers),
+            origin,
             policies,
             referrer_policy,
             space,
@@ -134,6 +138,24 @@ impl PageSecurity {
     /// `document.URL`, and what it says about references in the document.
     pub(crate) fn shown(&self) -> (&Url, Option<&Url>) {
         self.inner.as_ref().map_or((&self.url, None), |i| (&i.shown, i.base.as_ref()))
+    }
+
+    /// Whether elements of the document may fill the screen.
+    pub(crate) fn allows_fullscreen(&self) -> bool {
+        self.fullscreen.allowed
+    }
+
+    /// What to call the document in front of the user: its host as it is on the
+    /// wire, so that no letter looks like another one. A document without a host
+    /// goes by the one around it.
+    pub(crate) fn name(&self) -> String {
+        let host = |u: &Url| {
+            let host = u.host_str().filter(|h| !h.is_empty())?;
+            Some(u.port().map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")))
+        };
+        let outer = || self.framing.as_ref().and_then(|f| f.hosts().find_map(host));
+        let local = || self.local.then(|| "A file on this computer".to_owned());
+        host(&self.url).or_else(outer).or_else(local).unwrap_or_else(|| "This page".to_owned())
     }
 
     /// Whether the picture of a `blob:` URL may be shown.
