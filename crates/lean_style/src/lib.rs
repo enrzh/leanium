@@ -44,6 +44,7 @@ mod media;
 mod motion;
 mod parse;
 mod properties;
+mod reach;
 mod restyle;
 mod rules;
 mod scope;
@@ -83,6 +84,7 @@ pub use properties::{
     BoxStyle, ComputedStyle, MotionStyle, PropertyId, RareStyle, ScrollStyle, TextStyle,
     VisualStyle,
 };
+pub use reach::Reach;
 pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
 pub use selector::{is_style_rule, supports_selector};

@@ -1011,7 +1011,7 @@ fn path_steps(text: &str) -> Option<Vec<(char, Vec<f32>)>> {
 // ----- transforms -----
 
 /// The function that does nothing in the place of another.
-fn identity(like: &TransformOp) -> TransformOp {
+pub(crate) fn identity(like: &TransformOp) -> TransformOp {
     let zero = LengthPercentage::ZERO;
     match like {
         TransformOp::Matrix(_) => TransformOp::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
@@ -1023,7 +1023,7 @@ fn identity(like: &TransformOp) -> TransformOp {
 }
 
 /// Two functions of the same kind.
-fn step(by: Blend, a: &TransformOp, b: &TransformOp) -> Option<TransformOp> {
+pub(crate) fn step(by: Blend, a: &TransformOp, b: &TransformOp) -> Option<TransformOp> {
     use TransformOp::*;
     Some(match (a, b) {
         (Translate(x, y), Translate(u, v)) => Translate(by.length(x, u)?, by.length(y, v)?),
@@ -1089,16 +1089,16 @@ fn transforms(
 }
 
 /// What some functions do together: a matrix without a translation, and that.
-struct Whole {
-    matrix: [f32; 6],
-    x: LengthPercentage,
-    y: LengthPercentage,
+pub(crate) struct Whole {
+    pub matrix: [f32; 6],
+    pub x: LengthPercentage,
+    pub y: LengthPercentage,
 }
 
 impl Whole {
     /// `None` if a percentage of the width moves things up or down, or the
     /// other way round: there is no function for that.
-    fn of(list: &[TransformOp]) -> Option<Whole> {
+    pub fn of(list: &[TransformOp]) -> Option<Whole> {
         let mut m = [1.0f64, 0.0, 0.0, 1.0];
         let (mut px, mut py) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64));
         let mut turn = |n: [f64; 4]| {
@@ -1169,17 +1169,17 @@ impl Whole {
 }
 
 /// A matrix as a translation, a rotation, a skew along x and a scaling.
-struct Parts {
-    translate: (f64, f64),
+pub(crate) struct Parts {
+    pub translate: (f64, f64),
     /// In degrees.
-    rotate: f64,
-    skew: f64,
-    scale: (f64, f64),
+    pub rotate: f64,
+    pub skew: f64,
+    pub scale: (f64, f64),
 }
 
 impl Parts {
     /// `None` if it squeezes everything into a line.
-    fn of(m: &[f32; 6]) -> Option<Parts> {
+    pub fn of(m: &[f32; 6]) -> Option<Parts> {
         let [a, b, c, d, e, f] = m.map(f64::from);
         let det = a * d - b * c;
         if det.abs() < 1e-12 || !det.is_finite() {
@@ -1201,6 +1201,17 @@ impl Parts {
             own.skew = (a * c + b * d) / (own.scale.0 * own.scale.1);
         }
         Some(own)
+    }
+
+    /// Turns so that it is not the long way around to another one.
+    pub fn near(&mut self, to: &Parts) {
+        if (self.rotate - to.rotate).abs() > 180.0 {
+            self.rotate += if self.rotate < to.rotate {
+                360.0
+            } else {
+                -360.0
+            };
+        }
     }
 
     fn matrix(&self) -> [f32; 6] {
@@ -1226,10 +1237,7 @@ impl Parts {
         }
         let (num, one): (fn(f64, f64, f64) -> f64, f64) = match by.op {
             Op::Mix(t) => {
-                // Not the long way around.
-                if (a.rotate - b.rotate).abs() > 180.0 {
-                    a.rotate += if a.rotate < b.rotate { 360.0 } else { -360.0 };
-                }
+                a.near(&b);
                 (|a, b, t| a + (b - a) * t, t)
             }
             _ => (|a, b, _| a + b, 0.0),

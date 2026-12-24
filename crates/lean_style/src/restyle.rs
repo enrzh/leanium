@@ -451,7 +451,7 @@ impl StyleMap {
             return RestyleResult::default();
         }
         if self.containers.is_crowded() {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         self.restyle_with(doc, cx, sheets, &[], &changed)
     }
@@ -476,12 +476,12 @@ impl StyleMap {
         also: &[NodeId],
     ) -> RestyleResult {
         self.conceal();
-        self.forget_removed(doc, changes);
+        self.forget_removed(doc, cx, changes);
         if self.elements >= doc.node_count() {
             // More than there are: this is another document, or nobody told of
             // what was removed. What is known may be about other nodes.
             self.engine = None;
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         let root = doc.document_element();
         let basis = Basis::new(doc, cx, sheets);
@@ -495,10 +495,10 @@ impl StyleMap {
             root.filter(|r| self.style_index(*r).is_some() && self.root == root),
             news,
         ) else {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         };
         if HintContext::new(doc, Rc::default()).link != self.link {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         let scoped = cx.shadow.filter(|_| doc.has_shadow_roots());
         let mut tree = Tree::new(doc, cx.states);
@@ -531,7 +531,7 @@ impl StyleMap {
             None => Box::new(Engine::resume(&tree, cx, sheets, self)),
         };
         if engine.deep {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         // Shadow roots with other sheets than before, with their old scopes.
         let mut moved = Vec::new();
@@ -545,7 +545,7 @@ impl StyleMap {
         let had_parts = moved.iter().map(|m| is_new || engine.has_parts(m.1));
         let had_parts: Vec<bool> = had_parts.collect();
         if !engine.update_scopes(&tree, cx) {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         if let (Some(scoped), false) = (scoped, moved.is_empty()) {
             self.font_faces = sheets.font_faces(cx);
@@ -593,7 +593,7 @@ impl StyleMap {
             Some(_) => mark_in_all_trees(doc, &mut engine, &mut marks, root, changes),
         };
         if !marked {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         if let Some(shadows) = &engine.shadows {
             for (m, had_parts) in moved.iter().zip(had_parts) {
@@ -639,7 +639,7 @@ impl StyleMap {
         // Restyling runs on one thread, a full run on several.
         let nodes = doc.node_count();
         if cx.threads != 1 && nodes >= MIN_NODES && marks.links.len() > nodes / 3 {
-            return self.restyle_all(doc, cx, sheets);
+            return self.restyle_whole(doc, cx, sheets);
         }
         if self.index.len() <= doc.node_capacity() {
             self.index.resize(doc.node_capacity() + 1, NONE);
@@ -655,7 +655,7 @@ impl StyleMap {
         let result = match result {
             Ok(r) => r,
             Err(before) => {
-                let mut all = self.restyle_all(doc, cx, sheets);
+                let mut all = self.restyle_whole(doc, cx, sheets);
                 all.merge(before);
                 return all;
             }
@@ -675,8 +675,35 @@ impl StyleMap {
         all
     }
 
+    /// Styles everything again, for when it is not known what changed or when
+    /// that is too much. Unlike with a new map from
+    /// [`compute_styles_with`](crate::compute_styles_with), animations go on,
+    /// and what is different now starts transitions.
+    ///
+    /// Ids that belong to other nodes than before have to be told with
+    /// [`forget_freed`](Self::forget_freed) first. Only elements with
+    /// another name are noticed without that.
+    pub fn restyle_all(
+        &mut self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+    ) -> RestyleResult {
+        let top = cx.states.map_or(&[][..], |s| s.top_layer());
+        self.scrollbar_room = room(cx);
+        let old = std::mem::replace(&mut self.top, top.into());
+        self.conceal();
+        self.forget_strangers(doc);
+        self.engine = None;
+        let mut result = self.restyle_whole(doc, cx, sheets);
+        let moved = moved(&old, top).into_iter();
+        let shown = moved.filter(|n| self.style_index(*n).is_some());
+        result.merge(shown.map(|n| (n, Damage::Repaint)).collect());
+        result
+    }
+
     /// Styles everything again and compares.
-    fn restyle_all(
+    fn restyle_whole(
         &mut self,
         doc: &Document,
         cx: &StyleContext,
@@ -740,13 +767,14 @@ impl StyleMap {
         }
     }
 
-    fn forget_removed(&mut self, doc: &Document, changes: &[StyleChange]) {
+    fn forget_removed(&mut self, doc: &Document, cx: &StyleContext, changes: &[StyleChange]) {
         let mut pseudo = Vec::new();
         for c in changes {
             if let StyleChange::Removed { nodes, .. } = c {
                 for n in nodes.iter() {
                     self.clear(n.index(), &mut pseudo);
                     self.containers.forget(*n);
+                    self.end_removed(*n, cx.now);
                     if !self.is_flat() || !doc.is_alive(*n) {
                         continue;
                     }
@@ -756,10 +784,21 @@ impl StyleMap {
                         for n in all.iter().flat_map(|n| with_shadow_trees(doc, *n)) {
                             self.clear(n.index(), &mut pseudo);
                             self.containers.forget(n);
+                            self.end_removed(n, cx.now);
                         }
                     }
                 }
             }
+        }
+        self.update_pseudo(pseudo);
+    }
+
+    /// Forgets which styles some nodes had.
+    pub(crate) fn forget_styles(&mut self, nodes: &HashSet<NodeId>) {
+        let mut pseudo = Vec::new();
+        for n in nodes {
+            self.clear(n.index(), &mut pseudo);
+            self.containers.forget(*n);
         }
         self.update_pseudo(pseudo);
     }

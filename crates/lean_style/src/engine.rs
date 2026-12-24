@@ -1347,7 +1347,7 @@ impl Styler {
                 a.note_parent(parent);
             }
             if self.may_move(id, 0, parent, element) {
-                element = self.animated(id, 0, key, element, inside, *was, lists);
+                element = self.animated(doc, id, 0, key, element, inside, *was, lists);
             }
         }
         if parent == NONE {
@@ -1397,7 +1397,7 @@ impl Styler {
                 if self.may_move(id, which + 1, element, i) {
                     let mut was = *was;
                     was.hidden.1 |= self.is_hidden(element);
-                    i = self.animated(id, which + 1, key, i, None, was, lists);
+                    i = self.animated(doc, id, which + 1, key, i, None, was, lists);
                 }
             }
             match self.styles[i as usize].rare.content {
