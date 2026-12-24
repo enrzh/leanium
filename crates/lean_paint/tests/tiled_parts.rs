@@ -79,3 +79,25 @@ fn odd_parts_are_harmless() {
     }
     assert!(start.elapsed().as_secs() < 60);
 }
+
+#[test]
+fn parts_of_drawings_are_stretched() {
+    let images = ImageStore::default();
+    // Only the left half is blue, and there is no size but the proportions.
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><path fill='#f00' d='M0 0h100v100H0z'/><path fill='#00f' d='M0 0h50v100H0z'/></svg>";
+    let id = images.add(svg.as_bytes().to_vec()).unwrap();
+    let tiling = Tiling { tile: Rect::new(0.0, 40.0, 80.0, 20.0), repeat_x: true, repeat_y: false, spacing: Point::default() };
+    let mut l = DisplayList::new();
+    l.image(id, Rect::new(0.0, 0.0, 80.0, 20.0), Some(Rect::new(0.0, 0.0, 50.0, 50.0)), Sampling::Smooth);
+    l.tiled_part(id, Some(Rect::new(50.0, 0.0, 50.0, 100.0)), Rect::new(0.0, 40.0, 80.0, 20.0), tiling, Sampling::Smooth);
+    let p = render(&l, &images, &FontContext::new(), 80, 80, 1.0, Color::WHITE).unwrap();
+    for (i, c) in p.pixels().iter().enumerate() {
+        let c = c.demultiply();
+        let want = match i / 80 {
+            0..20 => (0, 0, 255),
+            40..60 => (255, 0, 0),
+            _ => (255, 255, 255),
+        };
+        assert_eq!((c.red(), c.green(), c.blue()), want, "{} {}", i % 80, i / 80);
+    }
+}

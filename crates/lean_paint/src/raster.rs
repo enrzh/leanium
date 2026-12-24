@@ -439,6 +439,14 @@ struct Placement {
     scale: (f32, f32),
 }
 
+/// A size at least as large that has the proportions of a drawing, which might
+/// not fill any other one. For parts of it that are stretched afterwards.
+fn in_proportion(need: (f32, f32), size: (u32, u32)) -> (f32, f32) {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let k = (need.0 / w).max(need.1 / h);
+    (w * k, h * k)
+}
+
 impl Placement {
     fn new(ts: &Affine, d: &ImageDraw, (w, h): (u32, u32)) -> Option<Self> {
         let (w, h) = (w as f32, h as f32);
@@ -1192,10 +1200,15 @@ impl Painter<'_> {
         };
         let images = self.images;
         if images.is_vector(d.image) {
-            if place.ts == Affine::IDENTITY {
+            let part = d.src.is_some();
+            let even = !part || (place.scale.0 / place.scale.1 - 1.0).abs() < 1e-3;
+            if place.ts == Affine::IDENTITY && even {
                 return self.drawing(d.image, &place, size);
             }
-            let need = place.covers(size);
+            let mut need = place.covers(size);
+            if part {
+                need = in_proportion(need, size);
+            }
             let request = Self::bounded_drawing(images, need);
             if let Some(p) = images.drawing(d.image, request) {
                 self.placed(&p, &place, size, Sampling::Smooth);
@@ -1432,7 +1445,11 @@ impl Painter<'_> {
                     v
                 }
             };
-            let request = Self::bounded_drawing(images, (near(need.0), near(need.1)));
+            let mut need = (near(need.0), near(need.1));
+            if d.src.is_some() {
+                need = in_proportion(need, size);
+            }
+            let request = Self::bounded_drawing(images, need);
             paint(images.drawing(d.image, request));
         } else {
             let need = known.unwrap_or(Need::from(match smooth {
