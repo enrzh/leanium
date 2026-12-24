@@ -211,6 +211,11 @@ pub enum ContentKind {
     /// A module, before it is asked for with
     /// [`JsRuntime::take_module_requests`](crate::JsRuntime::take_module_requests).
     ModuleUrl,
+    /// The same for a module of the type `json`. It is data: `connect-src`
+    /// decides.
+    JsonUrl,
+    /// The same for one of the type `css`: `style-src` decides.
+    StyleUrl,
     /// The text of an event handler attribute, such as `onclick`.
     Handler,
     /// A `javascript:` URL. The text is the whole URL.

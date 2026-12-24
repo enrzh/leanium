@@ -155,11 +155,11 @@ fn load(
     }
     for round in 0..200 {
         let mut idle = true;
-        for url in js.take_module_requests() {
+        for module in js.take_module_requests() {
             idle = false;
-            let text = files.get(&url).ok_or_else(|| "missing".to_owned());
+            let text = files.get(&module.url).ok_or_else(|| "missing".to_owned());
             timed(&mut js, &mut |js| {
-                js.complete_module(&url, text.clone().map(|t| (url.clone(), t)))
+                js.complete_module(&module, text.clone().map(|t| lean_js::ModuleSource::script(&module.url, t)))
             });
         }
         let mut waiting = Vec::new();

@@ -25,6 +25,7 @@ use crate::host::{
     FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, TrustedTypes,
 };
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
+use crate::modules::{ModuleRequest, ModuleSource, ModuleType};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
 use crate::sockets::{self, SocketEvent, SocketMessage, SocketOrder, SocketRequest, Ticket};
 use crate::state::Shared;
@@ -41,6 +42,8 @@ pub enum WorkerScriptKind {
     Import,
     /// A module that a module of the worker imports.
     ModuleImport,
+    /// The same of the type `json`: `connect-src` decides about it.
+    JsonImport,
 }
 
 /// A script that a worker needs, see [`JsHost::worker_script`].
@@ -72,6 +75,10 @@ pub struct WorkerRequest {
 pub struct WorkerSource {
     /// The URL after redirects.
     pub url: String,
+    /// The `Content-Type`. Looked at for
+    /// [`JsonImport`](WorkerScriptKind::JsonImport) only; for scripts the host
+    /// has to look.
+    pub mime: String,
     /// The text.
     pub source: String,
     /// Whether the content policy that came with the worker's script allows
@@ -129,7 +136,7 @@ pub(crate) enum Order {
         cache: Cached,
     },
     Module {
-        url: String,
+        module: ModuleRequest,
         result: Result<WorkerSource, String>,
         cache: Cached,
     },
@@ -479,6 +486,7 @@ pub(crate) fn create(
                 .all(|&kind| crate::policy::allows(shared, kind, ""));
         let source = WorkerSource {
             url: url.to_owned(),
+            mime: String::new(),
             source,
             allow_eval,
         };
@@ -505,6 +513,7 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
     );
     // The page is asked now: a worker could not wait for the answer.
     let cache = match &result {
+        Ok(_) if kind == WorkerScriptKind::JsonImport => None,
         Ok(script) => codecache::ask_for_worker(shared, &script.source, module),
         Err(_) => None,
     };
@@ -513,8 +522,13 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
             let order = Order::Imported { url, result, cache };
             workers.send(worker, order);
         }
-        WorkerScriptKind::ModuleImport => {
-            let order = Order::Module { url, result, cache };
+        WorkerScriptKind::ModuleImport | WorkerScriptKind::JsonImport => {
+            let kind = match kind {
+                WorkerScriptKind::JsonImport => ModuleType::Json,
+                _ => ModuleType::JavaScript,
+            };
+            let module = ModuleRequest { url, kind };
+            let order = Order::Module { module, result, cache };
             workers.send(worker, order);
         }
         WorkerScriptKind::Classic | WorkerScriptKind::Module => {
@@ -687,9 +701,10 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             match (answer, blob) {
                 (Ok(()), None) => {}
                 (Ok(()), Some(blob)) => {
-                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|(_, bytes)| {
+                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|(mime, bytes)| {
                         let text = String::from_utf8_lossy(&bytes);
                         WorkerSource {
+                            mime,
                             url: request.url.clone(),
                             source: text.trim_start_matches('\u{feff}').to_owned(),
                             allow_eval: false,
@@ -1141,6 +1156,8 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         url,
         source,
         allow_eval,
+        // The embedder has seen to it that this is a script.
+        mime: _,
     } = luggage.source;
     let host = WorkerHost {
         inside: inside.clone(),
@@ -1188,8 +1205,11 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
     let mut tidy = false;
     let began = Instant::now();
     while !ended() {
-        for url in js.take_module_requests() {
-            let kind = WorkerScriptKind::ModuleImport;
+        for ModuleRequest { url, kind } in js.take_module_requests() {
+            let kind = match kind {
+                ModuleType::Json => WorkerScriptKind::JsonImport,
+                _ => WorkerScriptKind::ModuleImport,
+            };
             inside.report(Report::Need { kind, url });
         }
         if let Some(script) = module.take_if(|script| js.is_module_ready(script)) {
@@ -1265,6 +1285,7 @@ pub(crate) fn import_script(scope: &mut v8::PinScope, url: &str, known: Option<S
     let answer = match known {
         Some(source) => Some(Ok(WorkerSource {
             url: url.to_owned(),
+            mime: String::new(),
             source,
             allow_eval: true,
         })),
@@ -1317,12 +1338,16 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
     match order {
         // Nobody waits for it any more.
         Order::Imported { .. } | Order::Policy(_) => {}
-        Order::Module { url, result, cache } => {
+        Order::Module { module, result, cache } => {
             if let Some(inside) = &ffi::shared(scope).inside {
                 inside.expect(cache);
             }
-            let result = result.map(|s| (s.url, s.source));
-            crate::modules::complete(scope, &url, result);
+            let result = result.map(|s| ModuleSource {
+                url: s.url,
+                mime: s.mime,
+                text: s.source,
+            });
+            crate::modules::complete(scope, &module, result);
             event_loop::checkpoint(scope);
         }
         Order::Fetched(answer) => {

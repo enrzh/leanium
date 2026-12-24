@@ -10,6 +10,7 @@ use crate::ffi;
 use crate::bindings::{Args, Ret, Scope};
 use crate::events::{call_prelude, Answer, Arg, Call};
 use crate::host::{ContentCheck, ContentKind, TrustedTypes};
+use crate::modules::{ModuleRequest, ModuleType};
 use crate::strings::{js_str, to_text};
 use crate::mutation::MutationRecord;
 use crate::state::{Shared, State};
@@ -586,13 +587,17 @@ pub(crate) fn admit_script(
 }
 
 /// Whether a module may be fetched for a script with `meta`.
-pub(crate) fn admit_module(shared: &Shared, url: &str, integrity: &str, meta: &ScriptMeta) -> bool {
+pub(crate) fn admit_module(shared: &Shared, module: &ModuleRequest, integrity: &str, meta: &ScriptMeta) -> bool {
     !shared.policed.get()
         || ask(
             shared,
             ContentCheck {
-                kind: ContentKind::ModuleUrl,
-                text: url,
+                kind: match module.kind {
+                    ModuleType::JavaScript => ContentKind::ModuleUrl,
+                    ModuleType::Json => ContentKind::JsonUrl,
+                    ModuleType::Css => ContentKind::StyleUrl,
+                },
+                text: &module.url,
                 nonce: &meta.nonce,
                 integrity,
                 parser_inserted: meta.parser_inserted,

@@ -988,6 +988,7 @@
       }
       static {
         internals.rewriteSheet = (sheet) => sheet.#rewrite();
+        internals.filledSheet = (sheet, text) => { sheet.#store(text); return sheet; };
         internals.sheetText = (sheet) => sheet.#text;
         // Whether script made it, or nothing if it is not one.
         internals.isMade = (sheet) => (#owner in sheet ? sheet.#owner === null : undefined);

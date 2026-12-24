@@ -296,14 +296,25 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
 pub(crate) fn resolve_module<'s>(
     context: v8::Local<'s, v8::Context>,
     specifier: v8::Local<'s, v8::String>,
-    _attributes: v8::Local<'s, v8::FixedArray>,
+    attributes: v8::Local<'s, v8::FixedArray>,
     referrer: v8::Local<'s, v8::Module>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     // SAFETY: V8 passes the current context, valid for the whole callback.
     v8::callback_scope!(unsafe scope, context);
     crate::frames::at_home(scope, |scope| {
-        crate::modules::on_resolve(scope, specifier, referrer)
+        crate::modules::on_resolve(scope, specifier, attributes, referrer)
     })
+}
+
+/// V8 evaluates a module that is a value and no script.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn evaluate_value<'s>(
+    context: v8::Local<'s, v8::Context>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    // SAFETY: as in `resolve_module`.
+    v8::callback_scope!(unsafe scope, context);
+    crate::frames::at_home(scope, |scope| crate::modules::on_evaluate(scope, module))
 }
 
 /// V8 asks for the contents of `import.meta`.

@@ -252,6 +252,10 @@
         fullscreen();
         return internals.fullscreenChanged(name);
       }
+      if (call === 28) {
+        const CSSStyleSheet = the('CSSStyleSheet');
+        return internals.filledSheet(new CSSStyleSheet({ baseURL: arguments[2] }), name);
+      }
       if (call === 20) return internals.isValid(name);
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);

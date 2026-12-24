@@ -19,7 +19,7 @@ use crate::frames::{self, FrameId, FrameInit, Frames, Place};
 use crate::host::{DomView, FetchResponse, JsHost, ResponseInfo, ResponseKind};
 use crate::limits::{self, JsLimits};
 use crate::messages::{Family, Mailbox, Ports};
-use crate::modules::{self, ModuleScript};
+use crate::modules::{self, ModuleRequest, ModuleScript, ModuleSource};
 use crate::mutation::Mutations;
 use crate::parsing::Parsing;
 use crate::platform::{self, JsMode};
@@ -912,16 +912,16 @@ impl JsRuntime {
         self.with_scope(|scope| modules::add_script(scope, node, url, inline))
     }
 
-    /// URLs of modules to fetch, for static and dynamic imports. Each must be
+    /// The modules to fetch, for static and dynamic imports. Each must be
     /// answered with [`JsRuntime::complete_module`].
-    pub fn take_module_requests(&mut self) -> Vec<String> {
+    pub fn take_module_requests(&mut self) -> Vec<ModuleRequest> {
         self.shared.modules.borrow_mut().take_requests()
     }
 
-    /// Delivers a module: its URL after redirects and its source.
-    pub fn complete_module(&mut self, url: &str, result: Result<(String, String), String>) {
+    /// Delivers a module that was asked for.
+    pub fn complete_module(&mut self, module: &ModuleRequest, result: Result<ModuleSource, String>) {
         self.with_scope(|scope| {
-            modules::complete(scope, url, result);
+            modules::complete(scope, module, result);
             event_loop::checkpoint(scope);
         });
     }

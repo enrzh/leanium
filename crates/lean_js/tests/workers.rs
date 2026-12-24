@@ -128,6 +128,7 @@ impl Page {
                 (record.files.get(&request.url).cloned(), record.no_eval)
             };
             let answer = source.map(|source| WorkerSource {
+                mime: if request.url.ends_with(".json") { "text/json" } else { "" }.to_owned(),
                 url: request.url,
                 source,
                 allow_eval: !no_eval,
@@ -410,6 +411,18 @@ fn module_workers() {
 }
 
 #[test]
+fn modules_that_are_data() {
+    let mut page = Page::new(&[
+        ("w.js", "import a from './a.json' with { type: 'json' }; const all = [a.b]; for (const [u, type] of [['./no.txt', 'json'], ['./a.json', 'css'], [URL.createObjectURL(new Blob(['[7]'], { type: 'application/json' })), 'json']]) await import(u, { with: { type } }).then((m) => all.push(m.default[0]), (e) => all.push(e.name)); postMessage(all.join())"),
+        ("a.json", "{\"b\":5}"),
+        ("no.txt", "[1]"),
+    ]);
+    page.worker("{ type: 'module' }");
+    page.until("seen.length === 1");
+    assert_eq!(page.run("seen.join()"), "5,TypeError,TypeError,7");
+}
+
+#[test]
 fn errors_reach_the_page() {
     let mut page = Page::new(&[
         ("w.js", "onmessage = (e) => { if (e.data === 1) throw new Error('one'); if (e.data === 2) Promise.reject(new Error('two')); if (e.data === 3) { onerror = (...a) => { postMessage(a.length); return true }; throw 3 } }; throw new Error('start')"),
@@ -546,6 +559,7 @@ fn message_bombs() {
         for r in asked {
             let source = page.host.0.borrow().files[&r.url].clone();
             let source = WorkerSource {
+                mime: String::new(),
                 url: r.url,
                 source,
                 allow_eval: true,

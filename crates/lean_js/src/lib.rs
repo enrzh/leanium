@@ -162,7 +162,7 @@ pub use media::{
     MediaUpdate,
 };
 pub use messages::{BroadcastGroup, Waker};
-pub use modules::ModuleScript;
+pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};
 pub use platform::{use_lean_malloc, JsMode};
 pub use remotes::WindowMessage;
