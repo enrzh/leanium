@@ -2216,7 +2216,9 @@ impl<'a> Builder<'a> {
         let mut boxes = 0;
         if boxed {
             let st = self.st(style);
-            self.open(box_kind(&st), class_of(&st), style, None, 0);
+            // See `NO_START` for what these mean.
+            let which = if which == 0 { NO_START } else { NO_END };
+            self.open(box_kind(&st), class_of(&st), style, None, which);
             if st.layout.display == Display::ListItem {
                 self.marker(node, None, style, deco);
             }

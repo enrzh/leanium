@@ -24,6 +24,9 @@
 #![warn(missing_docs)]
 
 mod abs;
+mod apart;
+#[cfg(test)]
+mod apart_tests;
 mod background;
 mod baseline;
 mod box_map;
@@ -79,6 +82,7 @@ use lean_dom::{Document, NodeId};
 use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
 use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap};
 
+pub use apart::{Apart, Moving};
 pub use hit::{HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
 pub use places::{BoxIndex, ElementBox};
@@ -264,6 +268,8 @@ pub struct LayoutResult {
     pub(crate) rebuilt: Option<&'static str>,
     /// The boxes are those of the flat tree.
     pub(crate) flat: bool,
+    /// What is known about elements that move.
+    pub(crate) moves: apart::Moves,
     /// The next version of the page, if it is not finished.
     pub(crate) pending: Option<Box<slices::Pending>>,
 }
@@ -354,6 +360,7 @@ pub(crate) fn build_boxes(
         index: None,
         rebuilt: None,
         flat: styles.is_flat(),
+        moves: Default::default(),
         pending: None,
     }
 }
@@ -477,6 +484,7 @@ impl LayoutResult {
         self.tree.memory()
             + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
             + self.shown.memory()
+            + self.moves.memory()
             + self.texts.borrow().memory()
             + self.index.as_ref().map_or(0, |i| i.memory())
             + self.pending.as_ref().map_or(0, |p| p.memory())

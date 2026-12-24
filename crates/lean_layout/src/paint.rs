@@ -12,6 +12,7 @@ use lean_style::{
     Position, ShapeRadius, TextDecorationStyle, Visibility,
 };
 
+use crate::apart::{Around, Parting};
 use crate::background::average;
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
@@ -46,11 +47,13 @@ pub struct Painter<'a> {
     /// Scroll position.
     pub origin: Point,
     /// The viewport in the list's coordinates.
-    port: Rect,
+    pub port: Rect,
     /// Paint boxes that are fixed to the viewport.
     fixed: bool,
     /// Nesting of transforms.
-    turned: u32,
+    pub turned: u32,
+    /// What to record in lists of their own, if anything.
+    pub apart: Option<Box<Parting>>,
     /// Instead of recording, look for what is at a point.
     pub probe: Option<Probe>,
     /// This is a first line with styles of its own.
@@ -91,10 +94,7 @@ pub fn run<'a>(
     point: Option<Point>,
 ) -> Painter<'a> {
     let mut p = painter(r, fonts, view, point);
-    if p.probe.is_none() {
-        p.canvas(p.visible);
-    }
-    p.atomic(0, -p.origin.x, -p.origin.y);
+    p.draw();
     p
 }
 
@@ -133,6 +133,7 @@ pub fn painter<'a>(
         ),
         fixed: view.fixed,
         turned: 0,
+        apart: None,
         probe: point.map(Probe::new),
         lead: false,
         fonts,
@@ -210,6 +211,14 @@ fn around(p: Point) -> Rect {
 }
 
 impl<'a> Painter<'a> {
+    /// Paints the page.
+    pub fn draw(&mut self) {
+        if self.probe.is_none() {
+            self.canvas(self.visible);
+        }
+        self.atomic(0, -self.origin.x, -self.origin.y);
+    }
+
     pub fn st(&self, id: u32) -> &'a ComputedStyle {
         &self.r.styles[self.t.b(id).style as usize]
     }
@@ -313,8 +322,11 @@ impl<'a> Painter<'a> {
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
-        self.list
-            .push_clip_rounded_rect(area, inner_radii(radii(st, r), by));
+        let round = inner_radii(radii(st, r), by);
+        if let Some(a) = &mut self.apart {
+            a.enter(area, round.is_zero());
+        }
+        self.list.push_clip_rounded_rect(area, round);
     }
 
     /// Clips to the `clip-path`, if there is one.
@@ -442,6 +454,9 @@ impl<'a> Painter<'a> {
             Some(p) => p.leave(),
             None => self.list.pop_clip(),
         }
+        if let Some(a) = &mut self.apart {
+            a.leave();
+        }
     }
 
     /// The scroll offset of a box.
@@ -477,14 +492,20 @@ impl<'a> Painter<'a> {
         let sticky = self.t.sticky && self.st(id).layout.position == Position::Sticky;
         let seen =
             |p: &Self, y: f32| y + l.top <= p.visible.bottom() && y + l.bottom >= p.visible.y;
-        if !sticky && !seen(self, y) {
+        // Something in it may be recorded apart wherever it is.
+        let held = self.holds(id);
+        if !sticky && !held && !seen(self, y) {
             return;
         }
         let st = self.st(id);
         let b = *self.t.b(id);
+        let around = self.apart.as_ref().map(|a| a.around);
         let (x, y) = if self.pinned(id) {
             if !self.fixed {
                 return;
+            }
+            if let Some(a) = &mut self.apart {
+                a.fix();
             }
             self.pinned_at(id, l.owner, x, y)
         } else {
@@ -495,7 +516,8 @@ impl<'a> Painter<'a> {
         let (x, y) = if sticky {
             let d = self.stuck(id, x, y);
             let (_, up) = self.t.offset_to(id, l.owner);
-            if !seen(self, y + d.y - up) {
+            if !held && !seen(self, y + d.y - up) {
+                self.back_to(around);
                 return;
             }
             (x + d.x, y + d.y)
@@ -508,10 +530,12 @@ impl<'a> Painter<'a> {
             true => 0.0,
             false => crate::finish::reach(&st.rare.filter),
         };
-        if self.hidden(id, r.inflate(blurred))
+        if !held
+            && self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
             && (b.first == NONE || b.has(CLIP) || !context || self.layers(id).is_empty())
         {
+            self.back_to(around);
             return;
         }
         let clips = self.ancestor_clips(l, fixed.0, fixed.1);
@@ -535,11 +559,16 @@ impl<'a> Painter<'a> {
                 Some(p) => p.enter(area),
                 None => self.list.push_clip_rect(area),
             }
+            if let Some(a) = &mut self.apart {
+                a.enter(area, true);
+            }
             cut = true;
         }
         let opacity = st.rare.opacity;
         if self.probe.is_some() {
             self.look_into(id, x, y, r);
+        } else if held && !cut && self.parts(id) {
+            self.record_apart(id, x, y);
         } else if opacity > 0.0 {
             let turn = st.is_transformed().then(|| transform(st, r));
             if !st.rare.backdrop_filter.is_empty() {
@@ -554,11 +583,7 @@ impl<'a> Painter<'a> {
             }
             let mut groups = 0;
             let mode = blend_mode(st.rare.mix_blend_mode);
-            let blends =
-                |l: &Layer| self.st(l.id).rare.mix_blend_mode != lean_style::BlendMode::Normal;
-            if mode != BlendMode::Normal
-                || self.t.blends && context && self.layers(id).iter().any(blends)
-            {
+            if mode != BlendMode::Normal || self.t.blends && context && self.blends_inside(id) {
                 self.list.push_blend(mode);
                 groups += 1;
             }
@@ -573,43 +598,12 @@ impl<'a> Painter<'a> {
                 self.visible = Rect::new(-1e7, -1e7, 2e7, 2e7);
                 self.turned += 1;
             }
-            // The transform goes around the mask, and that around the filter.
-            let mut inner = 0;
-            let around = Turn::around(st);
-            let mut masked = false;
-            if b.kind != Kind::Inline && !st.rare.mask_image.is_empty() {
-                let e = self.edges(id);
-                if around != Turn::None {
-                    self.list.push_transform(around.back_about(r));
-                }
-                masked = self.push_mask(st, around.page_rect(r), &around.page_edges(&e));
-                if around != Turn::None {
-                    self.list.push_transform(around.about(r));
+            if mode != BlendMode::Normal || opacity < 1.0 || turn.is_some() {
+                if let Some(a) = &mut self.apart {
+                    a.block();
                 }
             }
-            let turned =
-                around != Turn::None && b.kind != Kind::Inline && !st.rare.mask_image.is_empty();
-            if !st.rare.filter.is_empty() {
-                let filters = filters(&st.rare.filter, st);
-                if !filters.is_empty() {
-                    self.list.push_filter(&filters);
-                    inner += 1;
-                    self.visible = self.visible.inflate(blurred);
-                }
-            }
-            self.atomic(id, x, y);
-            for _ in 0..inner {
-                self.list.pop_layer();
-            }
-            if turned {
-                self.list.pop_transform();
-            }
-            if masked {
-                self.list.pop_layer();
-            }
-            if turned {
-                self.list.pop_transform();
-            }
+            self.effects(id, x, y, r);
             self.visible = visible;
             if turn.is_some() {
                 self.turned -= 1;
@@ -624,6 +618,71 @@ impl<'a> Painter<'a> {
         }
         for _ in clips {
             self.unclip();
+        }
+        self.back_to(around);
+    }
+
+    /// Something ends that is around what is painted.
+    #[inline]
+    fn back_to(&mut self, around: Option<Around>) {
+        if let (Some(a), Some(around)) = (&mut self.apart, around) {
+            a.around = around;
+        }
+    }
+
+    /// Whether something mixes with what is below it in a stacking context.
+    pub fn blends_inside(&self, id: u32) -> bool {
+        let layers = self.layers(id).iter();
+        let mut modes = layers.map(|l| self.st(l.id).rare.mix_blend_mode);
+        modes.any(|m| m != lean_style::BlendMode::Normal)
+    }
+
+    /// Paints what is inside of the transform and the opacity of a layer.
+    pub fn effects(&mut self, id: u32, x: f32, y: f32, r: Rect) {
+        let st = self.st(id);
+        let b = *self.t.b(id);
+        if let Some(a) = &mut self.apart {
+            if !(st.rare.filter.is_empty() && st.rare.mask_image.is_empty()) {
+                a.block();
+            }
+        }
+        // The transform goes around the mask, and that around the filter.
+        let mut inner = 0;
+        let around = Turn::around(st);
+        let mut masked = false;
+        if b.kind != Kind::Inline && !st.rare.mask_image.is_empty() {
+            let e = self.edges(id);
+            if around != Turn::None {
+                self.list.push_transform(around.back_about(r));
+            }
+            masked = self.push_mask(st, around.page_rect(r), &around.page_edges(&e));
+            if around != Turn::None {
+                self.list.push_transform(around.about(r));
+            }
+        }
+        let turned =
+            around != Turn::None && b.kind != Kind::Inline && !st.rare.mask_image.is_empty();
+        if !st.rare.filter.is_empty() {
+            let filters = filters(&st.rare.filter, st);
+            if !filters.is_empty() {
+                self.list.push_filter(&filters);
+                inner += 1;
+                let blurred = crate::finish::reach(&st.rare.filter);
+                self.visible = self.visible.inflate(blurred);
+            }
+        }
+        self.atomic(id, x, y);
+        for _ in 0..inner {
+            self.list.pop_layer();
+        }
+        if turned {
+            self.list.pop_transform();
+        }
+        if masked {
+            self.list.pop_layer();
+        }
+        if turned {
+            self.list.pop_transform();
         }
     }
 
@@ -934,6 +993,9 @@ impl<'a> Painter<'a> {
             let b = *self.t.b(id);
             let r = self.rect(id, x, y);
             let shaped = self.clip_path(id, r);
+            if let (true, Some(a)) = (shaped, &mut self.apart) {
+                a.enter(r, false);
+            }
             self.decorate(id, r, WHOLE);
             let clip = b.has(CLIP);
             let layers = self.layers(id);

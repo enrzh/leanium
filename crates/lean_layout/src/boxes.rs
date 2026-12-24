@@ -54,9 +54,10 @@ pub const BFC: u16 = 1 << 4;
 pub const PCT_H: u16 = 1 << 5;
 /// Painted by the stacking context instead of its parent.
 pub const LAYER: u16 = 1 << 6;
-/// Piece of a split inline box without its left edge.
+/// Piece of a split inline box without its left edge. Any other box without a
+/// node is that of a `::before` then.
 pub const NO_START: u16 = 1 << 7;
-/// Piece of a split inline box without its right edge.
+/// Piece of a split inline box without its right edge, or an `::after`.
 pub const NO_END: u16 = 1 << 8;
 /// Has an outside list marker.
 pub const MARKER: u16 = 1 << 9;

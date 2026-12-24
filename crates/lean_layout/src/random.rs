@@ -428,12 +428,12 @@ pub fn with_shadow_trees(html: &str) -> Document {
 }
 
 /// A page that changes together with its document.
-struct Live {
-    doc: Document,
+pub struct Live {
+    pub doc: Document,
     sheets: lean_style::SheetSet,
     scoped: lean_style::ScopedSheets,
-    styles: lean_style::StyleMap,
-    page: LayoutResult,
+    pub styles: lean_style::StyleMap,
+    pub page: LayoutResult,
     size: Size,
     /// Interrupts the layout, if there is one.
     stops: Option<Random>,
@@ -446,7 +446,7 @@ struct Live {
 
 /// Effects on whole boxes. Only some seeds have them, so that the documents
 /// of the others stay as they are.
-const EFFECTS: &[&str] = &[
+pub const EFFECTS: &[&str] = &[
     "filter:drop-shadow(3px 90px 2px red)",
     "filter:none",
     "backdrop-filter:blur(3px)",
@@ -485,7 +485,7 @@ const PAINT_PROPS: &[&str] = &[
 ];
 
 impl Live {
-    fn new(html: &str) -> Self {
+    pub fn new(html: &str) -> Self {
         // Some depend on the window; the others are as they were.
         let doc = with_shadow_trees(html);
         let mut cx = lean_style::StyleContext::new(800.0, 600.0);
@@ -582,7 +582,7 @@ impl Live {
     }
 
     /// Does `edit`, which returns what it changed.
-    fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
+    pub fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
         let mut changes = edit(&mut self.doc);
         changes.extend(self.raise());
         for m in self.doc.take_mutations() {
@@ -652,7 +652,7 @@ impl Live {
     }
 
     /// How the page differs from one that is laid out from scratch.
-    fn difference(&self) -> Option<String> {
+    pub fn difference(&self) -> Option<String> {
         if self.page.pending_viewport().is_some() {
             return None;
         }

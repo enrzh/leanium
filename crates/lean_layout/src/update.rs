@@ -195,6 +195,10 @@ impl Index {
     pub fn new(r: &LayoutResult, doc: &Document) -> Self {
         let mut styles = HashMap::with_capacity(r.styles.len());
         for (i, st) in r.styles.iter().enumerate() {
+            // These are exchanged without anyone being told.
+            if r.moves.owns(i as u32) {
+                continue;
+            }
             styles.entry(Rc::as_ptr(st) as usize).or_insert(i as u32);
         }
         let mut nodes = PageVec::new();
@@ -436,6 +440,7 @@ impl<'a> Update<'a> {
     ) -> Self {
         let old = std::mem::replace(&mut r.viewport, viewport);
         let resized = old != viewport || unfinished;
+        let moved = r.moves.forget();
         Update {
             nodes: Nodes {
                 doc: all.doc,
@@ -455,7 +460,7 @@ impl<'a> Update<'a> {
             old,
             unfinished,
             done: HashSet::new(),
-            finish: false,
+            finish: moved,
             // What does not depend on the size is remembered.
             again: resized,
             counts: None,
@@ -682,7 +687,7 @@ impl<'a> Update<'a> {
 
     /// Does what is left to do after [`apply`](Self::apply).
     fn run(&mut self) {
-        if self.out == Updated::Nothing {
+        if self.out == Updated::Nothing && !self.finish {
             return;
         }
         if self.again {
@@ -2957,7 +2962,7 @@ impl<'a> Update<'a> {
         }
         debug_assert_eq!(self.flags_for(id, &old), b.flags & STYLED, "{b:?}");
         let clipped = id == self.r.root.0 && build::clips(&old) != build::clips(&st);
-        self.restyle(id, b.style, new);
+        self.r.restyle(id, b.style, new);
         let flags = self.flags_for(id, &st);
         let rec = self.r.tree.m(id);
         rec.flags = rec.flags & !STYLED | flags;
@@ -3061,26 +3066,28 @@ impl<'a> Update<'a> {
         }
         false
     }
+}
 
+impl LayoutResult {
     /// Gives a box, its text and its anonymous boxes another style.
-    fn restyle(&mut self, id: u32, old: u32, new: u32) {
-        self.r.tree.m(id).style = new;
-        self.r.tree.ordered |= self.st(id).rare.order != 0;
+    pub(crate) fn restyle(&mut self, id: u32, old: u32, new: u32) {
+        self.tree.m(id).style = new;
+        self.tree.ordered |= self.styles[new as usize].rare.order != 0;
         // Styles to replace: that of the element, and those derived from it.
         let mut map = vec![(old, new)];
         let mut stack = vec![id];
         while let Some(at) = stack.pop() {
-            if self.b(at).kind == Kind::Text {
+            if self.tree.b(at).kind == Kind::Text {
                 continue;
             }
             let own = |b: &BoxRec| b.kind == Kind::Text || b.node == 0;
-            let t = &self.r.tree;
+            let t = &self.tree;
             let kids: Vec<u32> = t.children(at).filter(|k| own(t.b(*k))).collect();
             for k in kids {
-                let style = self.b(k).style;
+                let style = self.tree.b(k).style;
                 let mut next = map.iter().find(|m| m.0 == style).map(|m| m.1);
                 if next.is_none() {
-                    let r = &mut *self.r;
+                    let r = &mut *self;
                     let from = r.derived.iter().find_map(|(d, v)| {
                         let base = map.iter().find(|m| m.0 == d.0)?;
                         (*v == style).then_some((base.1, d.1))
@@ -3092,8 +3099,10 @@ impl<'a> Update<'a> {
                     }
                 }
                 if let Some(n) = next {
-                    self.r.tree.m(k).style = n;
-                    self.index().memory.forget(k);
+                    self.tree.m(k).style = n;
+                    if let Some(i) = &mut self.index {
+                        i.memory.forget(k);
+                    }
                     stack.push(k);
                 }
             }
