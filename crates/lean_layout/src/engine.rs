@@ -886,11 +886,10 @@ impl<'a> Engine<'a> {
 
     fn room_at_top(&self, id: u32) -> Option<f32> {
         let (root, body) = (self.t.root, self.t.body);
+        // Not if a calculation is made with it.
         let open = |id: u32| {
             let b = self.t.b(id);
-            b.kind == Kind::Block
-                && b.in_flow()
-                && crate::sized::is_auto(&self.st(id).layout.height)
+            b.kind == Kind::Block && b.in_flow() && self.st(id).layout.height == Dim::Auto
         };
         let w = self.window(root).0;
         let outer = |id: u32| {

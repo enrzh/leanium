@@ -204,13 +204,14 @@ impl Engine<'_> {
             Some(_) => self.sized(id, &l.height, content, basis, e, 1),
             None => content,
         });
-        let h = h
-            .min(limits.1)
-            .min(of(&l.max_height).unwrap_or(f32::INFINITY));
+        let most = limits.1.min(of(&l.max_height).unwrap_or(f32::INFINITY));
+        let h = h.min(most);
         let least = match waits(&l.min_height, basis.is_some()) {
-            Some(Waits::Auto) if grows => self.sized(id, &l.min_height, content, basis, e, 1),
+            Some(Waits::Auto) if grows => {
+                self.sized(id, &l.min_height, content.min(most), basis, e, 1)
+            }
             // As without any.
-            None if grows && l.min_height == Dim::Auto => content,
+            None if grows && l.min_height == Dim::Auto => content.min(most),
             _ => of(&l.min_height).unwrap_or(0.0),
         };
         h.max(limits.0).max(least)

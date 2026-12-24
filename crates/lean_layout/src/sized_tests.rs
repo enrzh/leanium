@@ -184,6 +184,30 @@ fn parts_of_a_line() {
     assert_eq!(p.rect("x").height, 40.0);
 }
 
+#[test]
+fn ratios_grow_up_to_a_limit() {
+    for (style, want) in [
+        ("width:100px;aspect-ratio:5", 40.0),
+        ("width:100px;aspect-ratio:5;max-height:30px", 30.0),
+        (
+            "width:100px;aspect-ratio:5;height:calc-size(auto, size + 1px)",
+            40.0,
+        ),
+        (
+            "width:100px;aspect-ratio:5;max-height:30px;height:calc-size(auto, size)",
+            30.0,
+        ),
+        ("width:100px;aspect-ratio:5;overflow:hidden", 20.0),
+    ] {
+        assert_eq!(size("", style).1, want, "{style}");
+    }
+    // The quirk that the body fills the window is not for calculations.
+    let p = crate::tests::raw(
+        "<style>body{height:calc-size(auto,size)}</style><body id=x><div style='height:9px'>",
+    );
+    assert_eq!(p.rect("x").height, 9.0);
+}
+
 /// Their margins do not count twice.
 #[test]
 fn items_with_margins_have_room() {
