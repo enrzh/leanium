@@ -110,6 +110,11 @@ fn in_sight(list: &DisplayList, window: Rect, mut found: impl FnMut(ImageId, (f3
 }
 
 impl View {
+    /// Nobody sees the page.
+    pub(super) fn is_paused(&self) -> bool {
+        self.plays.paused
+    }
+
     /// A picture has arrived.
     pub(super) fn may_play(&mut self, id: ImageId) {
         if !self.plays.all.contains(&id) && self.images.store.animation_info(id).is_some() {

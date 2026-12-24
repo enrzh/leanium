@@ -260,6 +260,9 @@ struct Wake;
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 
+/// The settings of the system are looked at this often at most.
+const ASKING: Duration = Duration::from_secs(1);
+
 struct Open {
     window: Arc<Window>,
     /// Without the GPU.
@@ -283,6 +286,8 @@ struct App {
     period: Duration,
     /// The next frame may be drawn from this time on.
     frame_due: Instant,
+    /// When the system was asked whether the user wants less motion.
+    asked: Option<Instant>,
     exit: u8,
 }
 
@@ -333,6 +338,9 @@ impl App {
             waker,
         );
         let now = Instant::now();
+        if !scripted {
+            browser.set_reduced_motion(lean_sys::reduces_motion());
+        }
         match &self.args.url {
             // There are the tabs from before a crash.
             _ if browser.tab_count().0 > 0 => {}
@@ -401,6 +409,12 @@ impl App {
             return Ok(());
         };
         let mut now = Instant::now();
+        // The window is awake already; nobody wakes it for this. Scripts say it
+        // themselves.
+        if self.runner.is_none() && self.asked.is_none_or(|t| now >= t + ASKING) {
+            self.asked = Some(now);
+            o.browser.set_reduced_motion(lean_sys::reduces_motion());
+        }
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= self.frame_due {
             o.browser.update(now);
@@ -558,6 +572,8 @@ impl ApplicationHandler<Wake> for App {
         let mut keep = true;
         match event {
             WindowEvent::CloseRequested => keep = false,
+            // The user may come from the settings of the system.
+            WindowEvent::Focused(true) => self.asked = None,
             WindowEvent::Resized(s) => b.resize((s.width, s.height), scale, now),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let s = o.window.inner_size();
@@ -722,6 +738,7 @@ fn main() -> ExitCode {
         mods: Mods::default(),
         period: Duration::from_micros(16_667),
         frame_due: Instant::now(),
+        asked: None,
         exit: 0,
     };
     if let Err(e) = el.run_app(&mut app) {

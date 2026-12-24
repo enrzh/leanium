@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,8 @@ pub struct Shared {
     pub raster: Raster,
     /// How pages behave; the viewport is that of the window at the time.
     pub session: SessionOptions,
+    /// The user wants less motion at the moment.
+    pub reduces_motion: AtomicBool,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
 }
@@ -373,6 +375,7 @@ impl Post {
 fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport, post: &Post) -> Option<(Arrived, bool)> {
     let mut options = shared.session.clone();
     options.load.viewport = viewport;
+    options.reduced_motion = shared.reduces_motion.load(Ordering::Acquire);
     options.load.tab = storage;
     let special = pages::builtin(&to.url).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {

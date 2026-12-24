@@ -1,0 +1,382 @@
+//! CSS animations and transitions of live pages: what moves, what scripts hear
+//! of it, and that nobody is woken for what nobody sees.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_paint::{render, Color, Rect};
+use lean_shell::session::{Arrived, Cancel, Command, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+use lean_shell::{ScriptOptions, Viewport};
+
+struct Page<'a> {
+    s: PageSession<'a>,
+    updates: Vec<Update>,
+    frames: u32,
+}
+
+fn data(html: &str) -> String {
+    let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    format!("data:text/html;charset=utf-8,{coded}")
+}
+
+fn options() -> SessionOptions {
+    let mut o = SessionOptions::default();
+    o.load.viewport = Viewport { width: 400.0, height: 300.0, device_pixel_ratio: 1.0 };
+    o
+}
+
+fn with_options(html: &str, options: SessionOptions, f: impl FnOnce(&mut Page)) {
+    let client = Arc::new(Client::new(Default::default()));
+    let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }}</style>{html}");
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(data(&html)), options).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut page = Page { s, updates: Vec::new(), frames: 0 };
+    page.run(40);
+    f(&mut page);
+}
+
+fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    with_options(html, options(), f);
+}
+
+impl Page<'_> {
+    /// What the window does: frames only if they are wanted.
+    fn turn(&mut self) {
+        let now = Instant::now();
+        if self.s.wake_at(now).is_some_and(|t| t <= now) {
+            self.s.run(now);
+        }
+        if self.s.wants_animation() || self.s.is_dirty() {
+            self.s.animate();
+            self.s.refresh();
+            self.frames += 1;
+        }
+        self.updates.extend(self.s.take_updates());
+    }
+
+    fn run(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            self.turn();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn until(&mut self, what: &str, mut f: impl FnMut(&mut Page) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f(self) {
+            assert!(Instant::now() < end, "never: {what}");
+            self.run(10);
+        }
+    }
+
+    fn send(&mut self, c: Command) {
+        self.s.command(c, Instant::now());
+        self.turn();
+    }
+
+    /// Without a frame before or after it.
+    fn eval(&mut self, js: &str) -> String {
+        self.s.command(Command::Eval(js.into()), Instant::now());
+        self.updates.extend(self.s.take_updates());
+        let at = self.updates.iter().rposition(|u| matches!(u, Update::Evaluated(_))).unwrap();
+        match self.updates.remove(at) {
+            Update::Evaluated(Ok(v)) => v,
+            Update::Evaluated(Err(e)) => panic!("{js}: {e}"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn number(&mut self, js: &str) -> f64 {
+        self.eval(js).parse().unwrap()
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        let (sx, sy) = self.s.scroll();
+        let picture = self.s.paint(|layout, fonts, images| {
+            let list = layout.display_list(fonts, Rect::new(sx, sy, 400.0, 300.0));
+            render(&list, images, fonts, 400, 300, 1.0, Color::WHITE).unwrap()
+        });
+        let p = picture.unwrap().pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue()]
+    }
+
+    /// How long nobody has to do anything; `None` for ever.
+    fn rest(&self) -> Option<Duration> {
+        let now = Instant::now();
+        assert!(!self.s.wants_animation() && !self.s.is_dirty());
+        self.s.wake_at(now).map(|t| t.saturating_duration_since(now))
+    }
+
+    fn rests(&mut self) {
+        self.run(60);
+        self.frames = 0;
+        self.run(120);
+        assert_eq!(self.frames, 0);
+        assert!(self.rest().is_none_or(|t| t > Duration::from_secs(1)), "{:?}", self.rest());
+    }
+}
+
+const LOG: &str = "<script>const log=[];const note=(...a)=>log.push(a.join(':'));</script>";
+const SPIN: &str = "@keyframes spin{to{transform:rotate(360deg)}} .spin{width:20px;height:20px;background:red;animation:spin 1s linear infinite}";
+
+#[test]
+fn an_animation_goes_its_way_and_tells() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:100px}}to{{width:200px}}}} #a{{height:50px;background:red;width:20px}} .on{{animation:go .3s linear 50ms}}</style>
+        <div id=o><div id=a></div></div><script>
+        for (const t of ['animationstart','animationiteration','animationend','animationcancel']) o.addEventListener(t, e => note(e.type, e.target.id, e.isTrusted, e.bubbles, e.cancelable));
+        a.className='on'</script>"
+    );
+    with(&html, |p| {
+        p.until("the start", |p| p.eval("log.length") == "1");
+        p.run(30);
+        let first = p.number("a.offsetWidth");
+        assert!((100.0..200.0).contains(&first), "{first}");
+        p.run(60);
+        let second = p.number("a.offsetWidth");
+        assert!(second > first, "{first} {second}");
+        assert_eq!(p.pixel(90, 20), [255, 0, 0]);
+        p.until("the end", |p| p.eval("log.length") == "2");
+        assert_eq!(p.eval("log.join(' ')"), "animationstart:a:true:true:false animationend:a:true:true:false");
+        assert_eq!(p.eval("a.offsetWidth"), "20");
+        assert_eq!(p.pixel(90, 20), [255, 255, 255]);
+        p.rests();
+    });
+}
+
+#[test]
+fn a_transition_begins_when_script_looks() {
+    let html = format!(
+        "{LOG}<style>#a{{height:50px;width:50px;background:red;opacity:1;transition:opacity .2s linear}}</style><div id=a></div><script>
+        for (const t of ['transitionrun','transitionstart','transitionend','transitioncancel']) a.addEventListener(t, e => note(e.type));</script>"
+    );
+    with(&html, |p| {
+        p.rests();
+        assert_eq!(p.eval("a.style.opacity=0; getComputedStyle(a).opacity"), "1");
+        // The time stands still while a script runs.
+        assert_eq!(p.eval("const t=performance.now(); while(performance.now()<t+80); getComputedStyle(a).opacity"), "1");
+        p.run(80);
+        let half = p.number("getComputedStyle(a).opacity");
+        assert!(half > 0.0 && half < 1.0, "{half}");
+        p.until("the end", |p| p.eval("log.includes('transitionend')") == "true");
+        assert_eq!(p.eval("log.join(' ')"), "transitionrun transitionstart transitionend");
+        assert_eq!(p.eval("getComputedStyle(a).opacity"), "0");
+        assert_eq!(p.pixel(20, 20), [255, 255, 255]);
+        p.rests();
+        // Taken back halfway.
+        p.eval("log.length=0; a.style.opacity=1");
+        p.run(60);
+        p.eval("a.style.display='none'");
+        p.until("the cancel", |p| p.eval("log.at(-1)") == "transitioncancel");
+        p.rests();
+    });
+}
+
+#[test]
+fn hover_moves_without_any_script() {
+    let html = "<style>#a{height:50px;width:50px;background:rgb(255,0,0);transition:background-color .15s linear} #a:hover{background:rgb(0,0,255)}</style><div id=a></div>";
+    with(html, |p| {
+        p.rests();
+        p.send(Command::Mouse { kind: MouseKind::Move, point: (10.0, 10.0), mods: Mods::default() });
+        p.until("something between", |p| {
+            let [r, _, b] = p.pixel(20, 20);
+            r > 0 && b > 0
+        });
+        p.until("blue", |p| p.pixel(20, 20) == [0, 0, 255]);
+        p.rests();
+    });
+}
+
+#[test]
+fn a_page_without_scripts_moves() {
+    let mut o = options();
+    o.load.scripts = ScriptOptions { enabled: false, ..ScriptOptions::default() };
+    let html = "<style>@keyframes go{from{background:rgb(255,0,0)}to{background:rgb(0,0,255)}} #a{height:50px;width:50px;animation:go .2s linear forwards}</style><div id=a></div>";
+    with_options(html, o, |p| {
+        p.until("blue", |p| p.pixel(20, 20) == [0, 0, 255]);
+        p.rests();
+    });
+}
+
+#[test]
+fn what_nobody_sees_wakes_nobody() {
+    let html = format!("{LOG}<style>{SPIN} #gap{{height:4000px}}</style><div id=gap></div><div id=a class=spin></div>");
+    with(&html, |p| {
+        p.rests();
+        // It is right when a script looks, all the same.
+        let turn = "getComputedStyle(a).transform";
+        let first = p.eval(turn);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_ne!(p.eval(turn), first);
+        p.rests();
+        p.send(Command::Scroll(0.0, 3800.0));
+        p.frames = 0;
+        p.run(200);
+        assert!(p.frames > 5, "{}", p.frames);
+        // In a hidden tab,
+        p.send(Command::Visible(false));
+        p.frames = 0;
+        p.run(200);
+        assert_eq!(p.frames, 0);
+        assert!(!p.s.wants_animation());
+        let first = p.eval(turn);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_ne!(p.eval(turn), first);
+        p.send(Command::Visible(true));
+        p.run(200);
+        assert!(p.frames > 5, "{}", p.frames);
+        // and when it is gone.
+        p.eval("a.style.display='none'");
+        p.rests();
+    });
+}
+
+#[test]
+fn delays_and_steps_are_slept_through() {
+    let html = "<style>@keyframes go{to{opacity:0}} div{width:50px;height:50px;background:red} #a{animation:go .1s 30s} #b{animation:go 40s steps(4) infinite}</style><div id=a></div><div id=b></div>";
+    with(html, |p| {
+        p.rests();
+        let rest = p.rest().unwrap();
+        assert!(rest > Duration::from_secs(5) && rest < Duration::from_secs(10), "{rest:?}");
+    });
+}
+
+#[test]
+fn moving_and_fading_lays_nothing_out() {
+    let many = "<p>text</p>".repeat(3000);
+    let html = format!("<style>{SPIN}</style><div class=spin></div><div id=n></div>{many}");
+    with(&html, |p| {
+        p.run(100);
+        let before = (p.s.rebuilt(), p.s.generation());
+        let from = Instant::now();
+        p.frames = 0;
+        for _ in 0..20 {
+            p.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let each = from.elapsed() / 20;
+        assert!(p.frames > 10 && p.s.generation() > before.1);
+        assert_eq!(p.s.rebuilt(), before.0);
+        eprintln!("a frame of a spinner among 3000 paragraphs: {each:?}");
+        assert!(each < Duration::from_millis(60), "{each:?}");
+    });
+}
+
+#[test]
+fn ten_thousand_that_move_are_one_frame() {
+    let many = "<i></i>".repeat(10_000);
+    let html = format!("{LOG}<style>{SPIN} i{{display:block;width:1px;height:1px;animation:spin 1s linear infinite}}</style>{many}");
+    with(&html, |p| {
+        p.run(300);
+        let from = Instant::now();
+        p.s.animate();
+        p.s.refresh();
+        let took = from.elapsed();
+        eprintln!("10,000 spinners: {took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // Script looks at each of them, in a tab that nobody sees.
+        p.send(Command::Visible(false));
+        std::thread::sleep(Duration::from_millis(80));
+        let from = Instant::now();
+        p.eval("let n=0; for (const i of document.querySelectorAll('i')) n+=getComputedStyle(i).transform.length; n");
+        eprintln!("all of them looked at: {:?}", from.elapsed());
+        assert!(from.elapsed() < Duration::from_secs(4), "{:?}", from.elapsed());
+    });
+}
+
+#[test]
+fn less_motion_is_told_live() {
+    let html = format!(
+        "{LOG}<style>{SPIN} @media (prefers-reduced-motion: reduce) {{ .spin {{ animation: none; height: 30px }} }}</style><div id=a class=spin></div>
+        <script>const m=matchMedia('(prefers-reduced-motion: reduce)'); note(m.matches); m.onchange=e=>note('change',e.matches)</script>"
+    );
+    with(&html, |p| {
+        assert_eq!(p.eval("a.offsetHeight"), "20");
+        p.send(Command::ReduceMotion(true));
+        p.run(30);
+        assert_eq!(p.eval("log.join(' ')+a.offsetHeight"), "false change:true30");
+        p.rests();
+        p.send(Command::ReduceMotion(false));
+        p.run(30);
+        assert_eq!(p.eval("log.join(' ')+a.offsetHeight"), "false change:true change:false20");
+        assert!(p.s.wants_animation());
+    });
+    let mut o = options();
+    o.reduced_motion = true;
+    with_options(&html, o, |p| assert_eq!(p.eval("log.join(' ')+a.offsetHeight"), "true30"));
+}
+
+#[test]
+fn without_animations_all_stays_still() {
+    let mut o = options();
+    o.animations = false;
+    let html = format!("{LOG}<style>{SPIN} #b{{transition:opacity 9s}}</style><div id=a class=spin></div><div id=b></div>");
+    with_options(&html, o, |p| {
+        p.rests();
+        assert_eq!(p.eval("b.style.opacity=0; getComputedStyle(b).opacity+getComputedStyle(a).transform"), "0none");
+        p.rests();
+    });
+}
+
+/// First the events, then the callbacks, and both see the same time.
+#[test]
+fn a_frame_has_its_order() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:1000px}}}} #a{{height:9px;animation:go 1s linear .1s}}</style><div id=a></div><script>
+        a.onanimationstart=()=>{{ note('start'); requestAnimationFrame(()=>note('after')) }};
+        const f=()=>{{ const w=getComputedStyle(a).width; if(log.at(-1)==='start') {{ const t=performance.now(); while(performance.now()<t+20); note('frame',w===getComputedStyle(a).width) }} if(!log.includes('after')) requestAnimationFrame(f) }};
+        requestAnimationFrame(f)</script>"
+    );
+    with(&html, |p| {
+        p.until("all of it", |p| p.eval("log.includes('after')") == "true");
+        assert_eq!(p.eval("log.join(' ')"), "start frame:true after");
+    });
+}
+
+/// Changes to a page do not have what moves begin again, and what they start
+/// goes with the rest.
+#[test]
+fn changes_leave_what_moves_alone() {
+    let many = "<p>text</p>".repeat(1000);
+    let html = format!("{LOG}<style>@keyframes go{{from{{width:0}}to{{width:1000px}}}} #a{{height:9px;animation:go 10s linear}}</style><div id=a></div><div id=n></div>{many}");
+    with(&html, |p| {
+        let mut last = p.number("parseFloat(getComputedStyle(a).width)");
+        for i in 0..10 {
+            p.eval(&format!("n.textContent='{i}'; n.style.width='{i}px'; for(const x of document.querySelectorAll('p')) x.className='c{i}'"));
+            p.run(30);
+            let now = p.number("parseFloat(getComputedStyle(a).width)");
+            assert!(now > last && now < 990.0, "{last} {now}");
+            last = now;
+        }
+    });
+}
+
+/// Frames have their own clock and see their own animations; what a foreign
+/// one can find out is what it could before.
+#[test]
+fn frames_move_and_hear_of_less_motion() {
+    let inner = format!(
+        "<style>{SPIN}</style><div id=a class=spin></div><script>const m=matchMedia('(prefers-reduced-motion: reduce)');
+         const say=x=>parent.postMessage(x,'*'); a.addEventListener('animationiteration',()=>say('round')); m.onchange=()=>say('less '+m.matches); say('here '+m.matches)</script>"
+    )
+    .replace("1s linear", ".1s linear")
+    .replace('"', "&quot;");
+    // Without `allow-same-origin` its origin is foreign to the page.
+    for sandbox in ["", "sandbox=allow-scripts"] {
+        let html = format!("{LOG}<script>onmessage=e=>note(e.data,e.origin)</script><iframe {sandbox} srcdoc=\"{inner}\"></iframe>");
+        with(&html, |p| {
+            p.until("rounds", |p| p.eval("log.filter(l=>l.startsWith('round')).length>2") == "true");
+            assert!(p.eval("log[0]").starts_with("here false"));
+            p.send(Command::ReduceMotion(true));
+            p.until("less motion", |p| p.eval("log.some(l=>l.startsWith('less true'))") == "true");
+        });
+    }
+    // A sandbox without scripts moves, as nothing of it is told to anybody.
+    let still = format!("<style>{SPIN}</style><div class=spin></div>");
+    with(&format!("{LOG}<iframe sandbox srcdoc=\"{still}\"></iframe>"), |p| {
+        p.run(200);
+        assert_eq!(p.eval("frames.length"), "1");
+    });
+}

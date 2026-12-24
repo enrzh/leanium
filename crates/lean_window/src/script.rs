@@ -30,6 +30,7 @@
 //! | `resize W H` | changes the size of the window |
 //! | `drag-size W H W2 H2 MS` | changes it from one size to the other, a step per frame |
 //! | `screenshot FILE` | writes the composed frame as PNG |
+//! | `reduce-motion on\|off` | tells pages that the user wants less motion |
 //! | `idle SECONDS` | does nothing and measures CPU time and frames |
 //! | `mark NAME` | notes the memory use for the statistics |
 //! | `reset-stats` | starts the frame statistics over |
@@ -93,6 +94,7 @@ pub enum Command {
     DragSize([f32; 5]),
     Screenshot(String),
     Idle(f32),
+    ReduceMotion(bool),
     Mark(String),
     ResetStats,
     Stats(String),
@@ -176,6 +178,11 @@ fn parse_line(line: &str) -> Option<Command> {
         }
         "screenshot" => Command::Screenshot(text()?),
         "idle" => Command::Idle(number(rest).filter(|s| *s > 0.0)?),
+        "reduce-motion" => Command::ReduceMotion(match rest {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        }),
         "mark" => Command::Mark(text()?),
         "reset-stats" => Command::ResetStats,
         "stats" => Command::Stats(text()?),
@@ -387,6 +394,7 @@ impl Runner {
                     frames: b.stats.frames,
                 });
             }
+            Command::ReduceMotion(on) => b.set_reduced_motion(*on),
             Command::Mark(name) => {
                 lean_sys::release_free_memory();
                 let m = lean_sys::memory();

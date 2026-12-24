@@ -19,9 +19,10 @@ use lean_style::{
 
 use super::forms::takes_text;
 use super::glide::Glides;
+use super::moves::Moves;
 use super::play::Plays;
 use crate::canvas::{self, SharedCanvases};
-use crate::computed::{computed_value, tracks};
+use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
 use crate::incremental::Look;
 use crate::page::LoadedImage;
@@ -135,6 +136,8 @@ pub(crate) struct View {
     /// Whether something that gets the focus shows it (`:focus-visible`). Not
     /// after the pointer has given it to something, until a key is pressed.
     pub shows_focus: bool,
+    /// What CSS moves.
+    pub(super) moves: Moves,
     /// Pictures that move.
     pub(super) plays: Plays,
     /// Elements whose picture has arrived since the last layout.
@@ -187,6 +190,7 @@ impl View {
 
     /// Styles the whole document.
     pub fn style_all(&mut self, doc: &Document, sheets: Sheets) {
+        self.keep_time();
         let cx = self.cx.clone();
         let cx = sheets.dress(&cx, Some(&self.states));
         self.styles = Some(compute_styles_with(doc, &cx, sheets.document));
@@ -197,6 +201,7 @@ impl View {
     /// Brings the styles up to date with a document as `look` has followed it,
     /// as while a script runs.
     pub fn follow(&mut self, doc: &Document, sheets: Sheets) {
+        self.keep_time();
         let cx = self.cx.clone();
         let states = std::mem::take(&mut self.states_changed);
         let cx = sheets.dress(&cx, Some(&self.states));
@@ -495,36 +500,12 @@ impl LiveHost {
     fn update(&mut self, dom: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
-        let version = Some(dom.version);
-        let styled = v.styles.is_some() && v.style_version == version;
-        let laid = v.layout.is_some() && v.layout_version == version;
-        if styled && (laid || !layout) {
-            return;
+        if v.hides_moves() && !too_deep(dom.document) {
+            bring_up(services, v, dom, false);
+            let defined = |n: NodeId| dom.is_defined(n);
+            v.show_moves(dom.document, services.sheets(&defined));
         }
-        let late = services.layout_time >= LAYOUT_BUDGET && v.styles.is_some() && v.layout.is_some();
-        if late || too_deep(dom.document) {
-            return;
-        }
-        let t = Instant::now();
-        if !styled {
-            services.refresh_sheets(&v.cx, dom.document);
-            v.look.gather(dom, &mut services.scoped);
-            services.follow_scopes(&v.cx, dom.document, Some(dom), v.look.told());
-        }
-        let defined = |n: NodeId| dom.is_defined(n);
-        let sheets = services.sheets(&defined);
-        if !styled {
-            v.follow(dom.document, sheets);
-            v.style_version = version;
-        }
-        // `@container` rules are part of the styles.
-        if layout || v.styles.as_ref().is_some_and(|s| s.has_containers()) {
-            v.catch_up(dom.document, sheets);
-            v.layout_version = version;
-            services.layouts += 1;
-        }
-        v.computed = true;
-        services.layout_time += t.elapsed();
+        bring_up(services, v, dom, layout);
     }
 
     /// Has the box of a node made, wherever it is.
@@ -540,6 +521,41 @@ impl LiveHost {
         self.update(dom, true);
         self.view.borrow().look(dom.document, f).flatten()
     }
+}
+
+/// Brings styles, and with `layout` that too, up to date with the document as
+/// scripts see it.
+pub(super) fn bring_up(services: &mut Services, v: &mut View, dom: &DomView, layout: bool) {
+    let version = Some(dom.version);
+    let styled = v.styles.is_some() && v.style_version == version;
+    let laid = v.layout.is_some() && v.layout_version == version;
+    if styled && (laid || !layout) {
+        return;
+    }
+    let late = services.layout_time >= LAYOUT_BUDGET && v.styles.is_some() && v.layout.is_some();
+    if late || too_deep(dom.document) {
+        return;
+    }
+    let t = Instant::now();
+    if !styled {
+        services.refresh_sheets(&v.cx, dom.document);
+        v.look.gather(dom, &mut services.scoped);
+        services.follow_scopes(&v.cx, dom.document, Some(dom), v.look.told());
+    }
+    let defined = |n: NodeId| dom.is_defined(n);
+    let sheets = services.sheets(&defined);
+    if !styled {
+        v.follow(dom.document, sheets);
+        v.style_version = version;
+    }
+    // `@container` rules are part of the styles.
+    if layout || v.styles.as_ref().is_some_and(|s| s.has_containers()) {
+        v.catch_up(dom.document, sheets);
+        v.layout_version = version;
+        services.layouts += 1;
+    }
+    v.computed = true;
+    services.layout_time += t.elapsed();
 }
 
 impl Scrolls for View {
@@ -806,9 +822,8 @@ impl JsHost for LiveHost {
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
-        let sized = matches!(property, "width" | "height");
         let tracks = tracks(property);
-        self.update(dom, sized || tracks.is_some());
+        self.update(dom, tracks.is_some());
         if let Some(rows) = tracks {
             let view = self.view.borrow();
             let value = view.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut view.index.borrow_mut()));
@@ -816,13 +831,12 @@ impl JsHost for LiveHost {
                 return value;
             }
         }
-        let border_box = if sized {
-            self.view.borrow().look(dom.document, |p| p.size(node)).flatten()
-        } else {
-            None
-        };
+        let style = self.view.borrow().styles.as_ref()?.get(node)?.clone();
+        let border_box = is_sized(&style, property).then(|| self.ask(dom, |p| p.size(node))).flatten();
         let v = self.view.borrow();
-        computed_value(v.styles.as_ref()?.get(node)?, property, border_box)
+        // Sizes of containers may have changed it.
+        let style = v.styles.as_ref()?.get(node)?;
+        computed_value(style, property, border_box, v.cx.now.is_some())
     }
 
     fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {

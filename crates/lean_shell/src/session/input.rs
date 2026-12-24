@@ -285,7 +285,7 @@ impl PageSession<'_> {
     }
 
     /// Does something that makes script run.
-    fn stir<R>(&mut self, f: impl FnOnce(&mut JsRuntime) -> R) -> Option<R> {
+    pub(super) fn stir<R>(&mut self, f: impl FnOnce(&mut JsRuntime) -> R) -> Option<R> {
         let Engine::Live(l) = &mut self.engine else { return None };
         let out = l.run(f);
         self.after_script();

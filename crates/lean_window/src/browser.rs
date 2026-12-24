@@ -701,7 +701,7 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, pages: Arc::default() };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), pages: Arc::default() };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, saved.crashes));
@@ -882,6 +882,19 @@ impl Browser {
     /// Whether the user is just changing the size of the window.
     pub fn resizing(&self, now: Instant) -> bool {
         self.resized_at.is_some_and(|t| now.saturating_duration_since(t) < RESIZING)
+    }
+
+    /// Whether the user wants less motion, which all pages are told.
+    pub fn set_reduced_motion(&mut self, on: bool) {
+        if self.shared.reduces_motion.swap(on, Ordering::AcqRel) == on {
+            return;
+        }
+        for t in &self.tabs {
+            let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
+            for p in pages {
+                p.send(Command::ReduceMotion(on));
+            }
+        }
     }
 
     /// When [`update`](Self::update) should run even without input.

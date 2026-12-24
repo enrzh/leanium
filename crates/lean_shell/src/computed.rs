@@ -1,8 +1,9 @@
 //! `getComputedStyle` values from `lean_style`'s computed styles.
 //!
-//! Covers what scripts ask for most. Properties not listed here read as the
-//! empty string.
+//! Covers what scripts ask for most, the rest as `lean_style` writes it.
+//! Properties that neither knows read as the empty string.
 
+use lean_paint::Affine;
 use lean_style::{
     BackgroundImage, Color, ComputedStyle, Display, LengthOrAuto, LengthPercentage, LineHeight,
     Rgba, Size, TransformOp, ZIndex,
@@ -78,15 +79,30 @@ pub(crate) fn tracks(property: &str) -> Option<bool> {
     }
 }
 
+/// Whether the value of a property depends on the size of the box.
+pub(crate) fn is_sized(s: &ComputedStyle, property: &str) -> bool {
+    let relative = |l: &LengthPercentage| !matches!(l, LengthPercentage::Px(_));
+    match property {
+        "width" | "height" => true,
+        "transform" => {
+            let mut ops = s.rare.transform.iter();
+            ops.any(|o| matches!(o, TransformOp::Translate(x, y) if relative(x) || relative(y)))
+        }
+        _ => false,
+    }
+}
+
 /// The value of `property`. `border_box` is the element's size, if layout is
-/// known; it turns `width: auto` into px.
+/// known; it turns `width: auto` into px. `moves` is whether animations and
+/// transitions take place: scripts wait for the end of those that do.
 pub(crate) fn computed_value(
     s: &ComputedStyle,
     property: &str,
     border_box: Option<(f32, f32)>,
+    moves: bool,
 ) -> Option<String> {
     if property.starts_with("--") {
-        return None;
+        return s.custom_property(property).map(|v| v.trim().to_owned());
     }
     let (t, l, v, r) = (&*s.text, &*s.layout, &*s.visual, &*s.rare);
     let color = |c: Color| rgba(c.resolve(t.color));
@@ -234,14 +250,23 @@ pub(crate) fn computed_value(
             Some(_) => return None,
         },
         "transform" => {
-            let mut ops = r.transform.iter();
-            match (ops.next(), ops.next()) {
-                (None, _) => "none".into(),
-                (Some(TransformOp::Matrix(m)), None) => {
-                    format!("matrix({})", m.map(number).join(", "))
-                }
-                _ => return None,
+            if r.transform.is_empty() {
+                return Some("none".into());
             }
+            let (w, h) = border_box.unwrap_or_default();
+            let mut m = Affine::IDENTITY;
+            for op in r.transform.iter() {
+                let tan = |d: f32| d.to_radians().tan();
+                m = m.concat(&match op {
+                    TransformOp::Matrix([a, b, c, d, e, f]) => Affine::new(*a, *b, *c, *d, *e, *f),
+                    TransformOp::Translate(x, y) => Affine::translate(x.resolve(w), y.resolve(h)),
+                    TransformOp::Scale(x, y) => Affine::scale(*x, *y),
+                    TransformOp::Rotate(d) => Affine::rotate_degrees(*d),
+                    TransformOp::Skew(x, y) => Affine::new(1.0, tan(*y), tan(*x), 1.0, 0.0, 0.0),
+                });
+            }
+            let all = [m.a, m.b, m.c, m.d, m.e, m.f].map(number);
+            format!("matrix({})", all.join(", "))
         }
         "flex-direction" => r.flex_direction.as_str().into(),
         "flex-wrap" => r.flex_wrap.as_str().into(),
@@ -254,14 +279,15 @@ pub(crate) fn computed_value(
         "column-gap" => return length(&r.column_gap),
         "object-fit" => r.object_fit.as_str().into(),
         "appearance" => r.appearance.as_str().into(),
-        // Nothing moves here.
-        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => {
+        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay"
+            if !moves =>
+        {
             "0s".into()
         }
-        "transition-property" => "all".into(),
-        "animation-name" => "none".into(),
+        "transition-property" if !moves => "all".into(),
+        "animation-name" if !moves => "none".into(),
         "pointer-events" | "user-select" => "auto".into(),
-        _ => return lean_style::grid_value(s, property),
+        _ => return lean_style::property_value(s, property),
     })
 }
 
@@ -269,6 +295,25 @@ pub(crate) fn computed_value(
 mod tests {
     use super::*;
     use lean_style::{compute_styles, StyleContext};
+
+    #[test]
+    fn what_moves_is_told_where_it_moves() {
+        let html = "<style>#a{--x: 3px;transition:opacity .3s ease-in 50ms,width 1s;animation:go 2s infinite;
+            transform:translate(50%,10px) scale(2)}</style><div id=a></div>";
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+        let node = doc.descendants(doc.root()).find(|n| doc.attr_by_name(*n, "id").is_some()).unwrap();
+        let s = map.get(node).unwrap();
+        let of = |name, moves| computed_value(s, name, Some((100.0, 40.0)), moves).unwrap();
+        assert_eq!(of("transition-duration", true), "0.3s, 1s");
+        assert_eq!(of("transition-delay", true), "0.05s, 0s");
+        assert_eq!(of("transition-property", true), "opacity, width");
+        assert_eq!((of("animation-name", true), of("animation-duration", true)), ("go".into(), "2s".into()));
+        assert_eq!((of("animation-name", false), of("transition-duration", false)), ("none".into(), "0s".into()));
+        assert_eq!(of("transform", true), "matrix(2, 0, 0, 2, 50, 10)");
+        assert_eq!(of("--x", true), "3px");
+        assert!(is_sized(s, "transform") && !is_sized(s, "opacity"));
+    }
 
     #[test]
     fn common_properties() {
@@ -295,9 +340,9 @@ mod tests {
             ("transform", "none"),
             ("nonsense", ""),
         ] {
-            let got = computed_value(s, property, Some((100.0, 40.0)));
+            let got = computed_value(s, property, Some((100.0, 40.0)), false);
             assert_eq!(got.unwrap_or_default(), want, "{property}");
         }
-        assert_eq!(computed_value(s, "width", None).as_deref(), Some("50%"));
+        assert_eq!(computed_value(s, "width", None, false).as_deref(), Some("50%"));
     }
 }

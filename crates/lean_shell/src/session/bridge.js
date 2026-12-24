@@ -240,6 +240,10 @@
         devicePixelRatio: ratio });
       assign(window.visualViewport ?? {}, { width, height });
       api.fire('resize');
+      api.asked();
+    },
+    // What media queries ask for may be different.
+    asked() {
       lists.forEach((l) => {
         const list = apply(deref, l.list, []);
         if (!list) return void lists.delete(l);

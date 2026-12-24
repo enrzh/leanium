@@ -254,23 +254,31 @@ impl Look {
             changes.extend(also);
             let result = styles.restyle(doc, cx, sheets, &changes);
             let new = for_layout(doc, styles, &changes, &result, &[]);
-            self.behind = match (self.behind.take(), new) {
-                (Some(mut all), Some(new)) => {
-                    // Those from before may be about nodes that are gone.
-                    all.retain(|c| match *c {
-                        Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => is_connected(doc, n),
-                        Change::Removed { parent, .. } => is_connected(doc, parent),
-                        _ => true,
-                    });
-                    all.extend(new);
-                    Some(all).filter(|a| a.len() <= TOO_MANY)
-                }
-                _ => None,
-            };
+            self.add(doc, new);
             return;
         }
         *styles = Some(compute_styles_with(doc, cx, sheets));
         self.behind = None;
+    }
+
+    /// Notes what the layout does not know yet; `None` if it needs to be made
+    /// anew.
+    pub fn add(&mut self, doc: &Document, new: Option<Vec<Change>>) {
+        self.behind = match (self.behind.take(), new) {
+            (Some(mut all), Some(new)) => {
+                // Those from before may be about nodes that are gone.
+                all.retain(|c| match *c {
+                    Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => is_connected(doc, n),
+                    Change::Removed { parent, .. } => is_connected(doc, parent),
+                    _ => true,
+                });
+                all.extend(new);
+                let moves = |c: &&Change| !matches!(c, Change::Style(_, d) if *d < Damage::Relayout);
+                let many = all.len() > TOO_MANY && all.iter().filter(moves).count() > TOO_MANY;
+                Some(all).filter(|_| !many)
+            }
+            _ => None,
+        };
     }
 
     /// Whether the document is followed.
