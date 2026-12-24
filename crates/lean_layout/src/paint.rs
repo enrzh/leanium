@@ -1935,8 +1935,11 @@ impl<'a> Painter<'a> {
                 }
             };
             for r in runs {
-                let part = || word.get(r.text_range.clone()).unwrap_or("");
-                let ends = skips && part().chars().any(is_wide) != solid;
+                let mut ends = false;
+                if skips {
+                    let part = word.get(r.text_range.clone()).unwrap_or("");
+                    ends = part.chars().any(is_wide) != solid;
+                }
                 let new = (r.font_id, r.size_px);
                 if let Some((id, size)) = font.filter(|f| *f != new || ends) {
                     let origin = Point::new(at.x + from, at.y);
@@ -1953,15 +1956,18 @@ impl<'a> Painter<'a> {
                 }
                 solid ^= ends;
                 font = Some(new);
+                // Its own variables, which can stay in registers.
+                let (start, mut x) = (from, pen);
                 glyphs.extend(r.glyphs.iter().map(|g| {
-                    let x = pen - from + g.x_offset;
-                    pen += g.x_advance;
+                    let at = x - start + g.x_offset;
+                    x += g.x_advance;
                     PositionedGlyph {
-                        x,
+                        x: at,
                         y: g.y_offset,
                         id: g.id,
                     }
                 }));
+                pen = x;
             }
             pen += more;
         }

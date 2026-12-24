@@ -205,15 +205,17 @@ pub fn may_have_controls(text: &str) -> bool {
         let space = (b == b'\t') | (b == b'\n') | (b == b'\r');
         u8::from((b < 0x20) & !space | (b == 0x7F) | (b == 0xC2))
     };
-    // No early end, so that this works on many bytes at once. The last piece
-    // overlaps the one before it.
+    let exact = |part: &[u8]| part.iter().fold(0, |any, b| any | odd(*b)) != 0;
     let bytes = text.as_bytes();
     let Some(last) = bytes.last_chunk::<16>() else {
-        return bytes.iter().fold(0, |any, b| any | odd(*b)) != 0;
+        return exact(bytes);
     };
-    let any = |part: &[u8; 16]| part.iter().fold(0, |any, b| any | odd(*b));
+    // Most text is ASCII without line feeds. No early end, so that this works
+    // on many bytes at once. The last piece overlaps the one before it.
+    let other = |b: u8| u8::from(b.wrapping_sub(b' ') >= 0x7F - b' ');
+    let any = |part: &[u8; 16]| part.iter().fold(0, |any, b| any | other(*b));
     let (parts, _) = bytes.as_chunks::<16>();
-    parts.iter().fold(any(last), |all, part| all | any(part)) != 0
+    parts.iter().fold(any(last), |all, part| all | any(part)) != 0 && exact(bytes)
 }
 
 /// Control characters that are not white space have to be visible, but fonts

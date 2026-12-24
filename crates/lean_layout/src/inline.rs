@@ -178,6 +178,8 @@ pub struct Scratch {
     soft: bool,
     /// There may be tabs in the text.
     tabs: bool,
+    /// Spaces at the end of a line may take room.
+    keeps: bool,
     /// Where boxes with `box-decoration-break: clone` start and end. Their
     /// edges are on each of their lines.
     clones: Vec<Around>,
@@ -207,6 +209,7 @@ impl Scratch {
         self.bidi = false;
         self.rtl = false;
         self.tabs = false;
+        self.keeps = false;
         self.next = 0;
     }
 
@@ -218,7 +221,7 @@ impl Scratch {
         std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
-        (self.lead, self.tabs) = (o.lead, o.tabs);
+        (self.lead, self.tabs, self.keeps) = (o.lead, o.tabs, o.keeps);
     }
 
     /// Whether text in `p..q` may be cut between any two characters.
@@ -576,6 +579,7 @@ impl Engine<'_> {
                 Kind::Text | Kind::Break => {
                     let st = self.st(at);
                     let ws = st.text.white_space;
+                    s.keeps |= matches!(ws, WhiteSpace::Pre | WhiteSpace::BreakSpaces);
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
@@ -1108,8 +1112,8 @@ impl Engine<'_> {
                 _ => break,
             }
         }
-        if e == q {
-            return q;
+        if e == q || !s.keeps {
+            return e;
         }
         match self.space_before(q, s) {
             Some(WhiteSpace::Pre | WhiteSpace::BreakSpaces) => {
