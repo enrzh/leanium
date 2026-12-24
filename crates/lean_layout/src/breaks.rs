@@ -114,11 +114,12 @@ pub fn find(text: &str, add: &mut dyn FnMut(u32, bool), scratch: &mut Vec<u32>) 
 }
 
 /// Finds breaks between ideographs that the algorithm leaves out because it is
-/// as strict as possible. `part` is the piece of the text with this style.
+/// as strict as possible. `part` is the piece of the text with this style,
+/// where all letters are like ideographs if it `cuts` words.
 pub fn soften(
     text: &str,
     part: std::ops::Range<usize>,
-    rule: LineBreak,
+    (rule, cuts): (LineBreak, bool),
     lang: &str,
     add: &mut dyn FnMut(usize),
 ) {
@@ -133,7 +134,7 @@ pub fn soften(
     let mut last = text.get(..part.start).and_then(|t| t.chars().next_back());
     for (i, c) in own.char_indices() {
         let before = last.replace(c);
-        let Some(before) = before.filter(|b| wide(*b)) else {
+        let Some(before) = before.filter(|b| wide(*b) || cuts && b.is_alphanumeric()) else {
             if loose && inseparable(c) && before == Some(c) {
                 add(part.start + i);
             }
@@ -154,6 +155,44 @@ pub fn soften(
             add(part.start + i);
         }
     }
+}
+
+/// Whether `word-break: break-all` adds a break between two characters.
+pub fn between_letters(before: char, after: char) -> bool {
+    let letter = |c: char| {
+        c.is_alphanumeric()
+            || matches!(
+                c,
+                '@' | '#' | '&' | '*' | '=' | '<' | '>' | '_' | '~' | '^' | '`'
+            )
+    };
+    let after_it = |c: char| {
+        matches!(
+            c,
+            '.' | ',' | ':' | ';' | '!' | '?' | '/' | '-' | ')' | ']' | '}' | '|'
+        )
+    };
+    letter(before)
+        && (letter(after) || matches!(after, '(' | '[' | '{' | '\\' | '$' | '+' | '£' | '€' | '¥'))
+        || after_it(before) && letter(after)
+}
+
+/// Whether `word-break: keep-all` removes a break between two characters.
+pub fn kept_together(before: char, after: char) -> bool {
+    let letter = |c: char| c.is_alphanumeric() || wide(c) || small_kana(c);
+    let closes = |c: char| {
+        matches!(
+            c,
+            ')' | '）' | '」' | '』' | '】' | '〉' | '》' | '〕' | '］' | '｝'
+        )
+    };
+    let opens = |c: char| {
+        matches!(
+            c,
+            '(' | '（' | '「' | '『' | '【' | '〈' | '《' | '〔' | '［' | '｛'
+        )
+    };
+    (letter(before) || closes(before)) && (letter(after) || opens(after))
 }
 
 /// `‥` and `…`

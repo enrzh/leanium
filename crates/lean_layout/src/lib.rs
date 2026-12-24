@@ -30,6 +30,7 @@ mod box_map;
 mod boxes;
 mod breaks;
 mod build;
+mod clamp;
 mod columns;
 mod counters;
 mod engine;
@@ -65,6 +66,7 @@ mod tests;
 mod text;
 #[cfg(test)]
 mod top_tests;
+mod trims;
 mod turn;
 mod update;
 mod words;

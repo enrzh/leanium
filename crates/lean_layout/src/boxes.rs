@@ -422,6 +422,12 @@ pub struct Tree {
     pub lettered: HashSet<u32>,
     /// Styles on first lines, by box, see `leads.rs`.
     pub leads: HashMap<u32, crate::leads::Lead>,
+    /// Boxes that do not show, with all that is inside, see `clamp.rs`.
+    pub hidden: HashSet<u32>,
+    /// What texts end with where they are cut off, if not an ellipsis.
+    pub dots: HashMap<u32, lean_style::ThinStr>,
+    /// Blocks whose lines end at their letters, see `trims.rs`.
+    pub trims: HashMap<u32, crate::trims::Trim>,
     /// Text boxes that show only a part of their node, and which.
     pub pieces: HashMap<u32, (u32, u32)>,
 }
@@ -564,6 +570,9 @@ impl Tree {
             + self.lettered.capacity() * 5
             + self.pieces.capacity() * 13
             + self.leads.capacity() * 13
+            + self.trims.capacity() * 7
+            + self.hidden.capacity() * 5
+            + self.dots.capacity() * 13
             + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
     }
 

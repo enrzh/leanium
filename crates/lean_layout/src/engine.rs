@@ -359,6 +359,8 @@ pub struct Engine<'a> {
     pub scratch: Vec<Box<crate::inline::Scratch>>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
     pub pace: Option<Pace<'a>>,
+    /// The block around that shows only some of its lines.
+    pub clamp: Option<crate::clamp::Clamp>,
     /// Time is up: everything returns as fast as it can, and nothing that is
     /// computed on the way counts.
     pub stopped: bool,
@@ -413,6 +415,7 @@ impl<'a> Engine<'a> {
             scratch: Vec::new(),
             grids: HashMap::new(),
             pace: None,
+            clamp: None,
             stopped: false,
         }
     }
@@ -1384,7 +1387,8 @@ impl<'a> Engine<'a> {
             Kind::Flex | Kind::Grid | Kind::Table | Kind::Control
         ) || b.has(PCT_H | BUTTON)
             || crate::build::content_shift(self.st(id)).is_some()
-            || crate::update::has_columns(self.st(id));
+            || crate::update::has_columns(self.st(id))
+            || crate::clamp::clamps(self.st(id));
         let p = self.st(id).padding();
         let relative = [p.top, p.right, p.bottom, p.left]
             .iter()
@@ -1427,9 +1431,9 @@ impl<'a> Engine<'a> {
                 if self.pause() {
                     return Laid::default();
                 }
-                let outer = self.across.take();
+                let outer = (self.across.take(), self.clamp.take());
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
-                self.across = outer;
+                (self.across, self.clamp) = outer;
                 if self.stopped {
                     // Some of what is inside has moved.
                     let partial = std::mem::take(&mut self.memory.partial);
@@ -1598,7 +1602,16 @@ impl<'a> Engine<'a> {
         let inner = inner.map(|h| (h - e.y()).max(0.0)).or(key.through);
         fl.start = b.kind == Kind::Cell && self.full_quirks;
         let cw = (key.w - e.x()).max(0.0);
-        self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);
+        if b.kind == Kind::Block && crate::clamp::clamps(self.st(id)) {
+            let room = key.h.unwrap_or(key.max_h) - e.bottom();
+            let room = room.is_finite().then_some(room);
+            let left = e.left();
+            self.flow_clamped(id, &mut fl, room, full, &mut |en, fl, full| {
+                en.flow_inside(id, fl, 0.0, left, cw, inner, full)
+            });
+        } else {
+            self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);
+        }
         if b.kind == Kind::Cell {
             fl.strut.end_of_cell();
         }

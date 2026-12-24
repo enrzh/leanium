@@ -953,6 +953,22 @@ const FIRST_LINES: &str =
     p+p::first-line{text-decoration:underline;line-height:40px;color:blue}\
     td::first-line{font-weight:bold} li:hover::first-line,.a::first-line{font-size:9px}</style>";
 
+/// Rules for white space, breaks and edges of lines.
+const SPACES: &str = "<style>div{white-space:pre-wrap;text-align:right;tab-size:31px} \
+    p{word-break:break-all;text-align-last:justify;hyphenate-character:'='} \
+    ul{line-break:anywhere;white-space:break-spaces} li{word-break:keep-all;text-align:justify} \
+    b{overflow-wrap:anywhere;text-box:trim-end cap alphabetic} pre{tab-size:3;text-align:center} \
+    table{line-break:loose;text-transform:capitalize full-width}</style>";
+/// Lines that end at their letters.
+const TRIMS: &str = "<style>div{text-box:text} p{text-box:trim-end cap alphabetic} \
+    b{text-box:ex} li:hover{text-box:trim-start}</style>";
+
+/// Blocks that show some of their lines.
+const CLAMPS: &str = "<style>div{line-clamp:3} p{max-height:50px;continue:collapse} \
+    section{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2} \
+    ul{line-clamp:2 ' (more)'} li:hover{line-clamp:1} td{line-clamp:no-ellipsis 2} \
+    article{text-overflow:'--';overflow:hidden;white-space:nowrap}</style>";
+
 const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1fr [a] 2fr 30px;gap:3px;\
     justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
     ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
@@ -1085,6 +1101,7 @@ fn random_updates(interrupted: bool) {
                 2 => LANES,
                 0 => SIDES,
                 3 => BASELINES,
+                6 => [SPACES, TRIMS, CLAMPS][(seed / 9 % 3) as usize],
                 5 | 8 => FIRST_LINES,
                 _ => "",
             };

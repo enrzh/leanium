@@ -142,7 +142,7 @@ impl Engine<'_> {
             let b = *self.t.b(id);
             self.t.abs[i] = Abs { id, x: b.x, y: b.y };
             let parent = b.parent;
-            if parent == NONE {
+            if parent == NONE || self.is_hidden(id) {
                 continue;
             }
             let mut area = self.containing_area(id);

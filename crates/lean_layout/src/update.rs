@@ -504,6 +504,9 @@ impl<'a> Update<'a> {
         if self.b(0).kind == Kind::Flex {
             return Err("vertical page");
         }
+        if !self.r.tree.trims.is_empty() || crate::trims::any(self.map.styles()) {
+            return Err("trimmed lines");
+        }
         let first = self.r.index.is_none();
         if first {
             self.r.index = Some(Box::new(Index::new(self.r, self.doc)));
@@ -1666,6 +1669,8 @@ impl<'a> Update<'a> {
         t.boxes.truncate(m.boxes);
         t.pieces.retain(|id, _| (*id as usize) < m.boxes);
         t.leads.retain(|id, _| (*id as usize) < m.boxes);
+        t.hidden.retain(|id| (*id as usize) < m.boxes);
+        t.dots.retain(|id, _| (*id as usize) < m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
         t.lines.truncate(m.lines);
@@ -1870,6 +1875,14 @@ impl<'a> Update<'a> {
             || st.rare.aspect_ratio.ratio.is_some()
         {
             return Err(Stop::Climb(p, "a container that is special"));
+        }
+        // Its lines are counted with others.
+        let mut up = p;
+        while !self.b(up).has(BFC) && self.b(up).parent != NONE {
+            up = self.b(up).parent;
+        }
+        if crate::clamp::clamps(self.st(up)) {
+            return Err(Stop::Climb(up, "a container with some of its lines"));
         }
         // Lines across those of the container are as long as it is high.
         if self.r.tree.children(p).any(|k| self.crosses(k, p)) {

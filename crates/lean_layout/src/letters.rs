@@ -175,6 +175,29 @@ fn full_width(c: char, spaces: bool) -> char {
     char::from_u32(other).unwrap_or(c)
 }
 
+/// Whether a character is as wide as an ideograph, or half of that but from
+/// the same scripts. Hangul is not, as it has spaces between words.
+pub fn is_asian(c: char) -> bool {
+    matches!(c as u32,
+        0x2329 | 0x232A | 0x2E80..=0x303E | 0x3041..=0x312F | 0x3190..=0x4DBF | 0x4E00..=0xA4CF
+        | 0xF900..=0xFAFF | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF01..=0xFF9F | 0xFFE0..=0xFFEE
+        | 0x1B000..=0x1B2FF | 0x1F200 | 0x20000..=0x3FFFD)
+        && !matches!(c as u32, 0x302E | 0x302F)
+}
+
+/// The length of the space other than U+0020 that a text ends with, which
+/// takes no room at the end of a line; 0 without one.
+#[cold]
+pub fn trailing_space(text: &[u8]) -> u32 {
+    match text {
+        [.., b'\t'] => 1,
+        // An ideographic one, those of a certain width and one for formulas.
+        [.., 0xE3, 0x80, 0x80] | [.., 0xE2, 0x81, 0x9F] | [.., 0xE1, 0x9A, 0x80] => 3,
+        [.., 0xE2, 0x80, 0x80..=0x86 | 0x88..=0x8A] => 3,
+        _ => 0,
+    }
+}
+
 /// Whether there may be a character for [`show_controls`] in a text.
 #[inline]
 pub fn may_have_controls(text: &str) -> bool {

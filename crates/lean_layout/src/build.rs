@@ -543,6 +543,7 @@ pub fn build(
         b.tree.tops.push(Top { node, id, behind });
     }
     link_tops(&mut b.tree);
+    crate::trims::find_trims(&mut b.tree, &b.styles);
     find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.shown.odd_quotes |= !b.quotes.is_empty();
     let mut images = HashMap::new();
@@ -2770,6 +2771,7 @@ pub fn keeps_inside(kind: Kind, st: &ComputedStyle) -> bool {
         || (kind == Kind::Block && content_shift(st).is_some())
         || st.contains().has(Contain::PAINT)
         || st.rare.container_type != ContainerType::Normal
+        || (kind == Kind::Block && crate::clamp::clamps(st))
 }
 
 /// The flags of a box that come from its own style.
@@ -2865,6 +2867,8 @@ fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
                 }
                 out.extend(std::iter::repeat_n('\n', lines));
                 buf.space = true;
+            } else if lines > 0 && !buf.space && vanishes(out, &text[i..]) {
+                // Nothing separates these characters.
             } else if !buf.space {
                 out.push(' ');
                 buf.space = true;
@@ -2879,6 +2883,21 @@ fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
         out.push_str(text.get(start..i).unwrap_or(""));
         buf.space = false;
     }
+}
+
+/// Whether the end of a line in the source between two texts is not a space.
+#[inline]
+fn vanishes(before: &str, after: &str) -> bool {
+    #[cold]
+    fn look(before: &str, after: &str) -> bool {
+        let (a, b) = (before.chars().next_back(), after.chars().next());
+        let (Some(a), Some(b)) = (a, b) else {
+            return false;
+        };
+        a == '\u{200B}' || b == '\u{200B}' || letters::is_asian(a) && letters::is_asian(b)
+    }
+    let high = |b: Option<&u8>| b.is_some_and(|b| *b >= 0x80);
+    (high(before.as_bytes().last()) || high(after.as_bytes().first())) && look(before, after)
 }
 
 /// The `@counter-style` rule of this name.

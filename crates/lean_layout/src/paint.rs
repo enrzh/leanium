@@ -1445,10 +1445,13 @@ impl<'a> Painter<'a> {
     /// Draws what stands after some text at the end of its line.
     fn after(&mut self, info: u32, f: &Frag, end: f32, y: f32, ink: Color) {
         if f.hyphen {
-            self.runs(info, "-", f, end, y, ink, None);
+            let text = self.st(f.id).text.hyphenate_character.clone();
+            self.runs(info, text.as_deref().unwrap_or("-"), f, end, y, ink, None);
         }
         if f.ellipsis {
-            let dots = self.texts.shape(info, false, "\u{2026}", self.fonts);
+            let own = self.t.dots.get(&f.id).cloned();
+            let dots = own.as_deref().unwrap_or("\u{2026}");
+            let dots = self.texts.shape(info, false, dots, self.fonts);
             let mut x = end;
             for r in dots.iter() {
                 self.list.shaped_run(r, Point::new(x, y), ink, None);

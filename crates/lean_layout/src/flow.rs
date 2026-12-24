@@ -388,7 +388,10 @@ impl Engine<'_> {
         if self.t.b(id).has(INLINE_KIDS) {
             return self.layout_inline(id, fl, px, cx, cw, ch, full);
         }
-        if !self.memory.all {
+        if !self.memory.all || self.clamp.is_some() {
+            if self.memory.all {
+                self.memory.forget_lines(id);
+            }
             return self.flow_blocks(id, fl, px, cx, cw, ch, full);
         }
         // Columns move the blocks afterwards, and in quirks mode more things
@@ -489,6 +492,12 @@ impl Engine<'_> {
         }
         while c != NONE {
             let b = *self.t.b(c);
+            if self.clamp.as_ref().is_some_and(|c| c.done) {
+                self.hide(c);
+                c = b.next;
+                continue;
+            }
+            self.show(c);
             let open = fl.tops.len();
             let before = match &mut self.pace {
                 Some(p) if fl.floats.bands.len() > MOST_BANDS => {

@@ -362,8 +362,12 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
     r.column_rule_style = from.column_rule_style;
     r.column_rule_color = from.column_rule_color;
     r.column_fill = from.column_fill;
-    r.text_overflow = from.text_overflow;
+    r.text_overflow = from.text_overflow.clone();
     r.line_clamp = from.line_clamp;
+    r.block_ellipsis = from.block_ellipsis.clone();
+    r.continue_ = from.continue_;
+    r.box_orient = from.box_orient;
+    r.text_box_trim = from.text_box_trim;
     out
 }
 
