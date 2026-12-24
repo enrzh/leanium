@@ -719,7 +719,6 @@ fn what_is_in_a_stuck_box_changes_without_a_new_layout() {
 }
 
 #[test]
-#[ignore = "lean_shell: `rect_of` does not know that the box sticks, so the frame counts as out of view and the caret is drawn there"]
 fn the_caret_and_a_frame_in_a_stuck_box() {
     let mut t = stuck_row();
     t.b.scroll_to(1000.0, Instant::now());

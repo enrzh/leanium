@@ -1544,3 +1544,72 @@ fn elements_from_a_point_are_those_on_top() {
         assert_eq!(p.eval("b.style.zIndex=4;document.elementFromPoint(50,50).id"), "b");
     });
 }
+
+/// Script and the user find a box where it sticks.
+#[test]
+fn script_finds_boxes_where_they_stick() {
+    let html = "<style>body{margin:0}section{height:1000px}</style><div style='height:100px'></div>
+        <section><div id=a style='position:sticky;top:20px;height:30px'><b id=b>x</b>
+        <div style='height:200px'><p id=n style='position:sticky;top:40px;height:10px;margin:0'></p></div></div></section>
+        <section id=z>end</section><div style='height:3000px'></div><script>
+        const at=()=>[a,b,n,z].map(e=>Math.round(e.getBoundingClientRect().top-(e===b?a.getBoundingClientRect().top:0))).join();
+        a.onclick=e=>document.title=e.offsetY</script>";
+    with(html, |p| {
+        let start = p.eval("at()");
+        let first: Vec<i32> = start.split(',').map(|v| v.parse().unwrap()).collect();
+        assert_eq!(first[0], 100, "{start}");
+        assert_eq!(p.eval("scrollTo(0,500);at()"), format!("20,{},40,{}", first[1], first[3] - 500));
+        assert_eq!(p.eval("document.elementFromPoint(400,25)===a||document.elementFromPoint(400,25).parentNode===a"), "true");
+        // Its section takes it along at the end.
+        assert_eq!(p.eval("scrollTo(0,1090);at().split(',')[0]"), "-20");
+        assert_eq!(p.eval("scrollTo(0,0);at()"), start);
+        p.eval("scrollTo(0,500)");
+        p.settle();
+        p.click(400.0, 25.0);
+        assert_eq!(p.eval("document.title"), "5");
+    });
+}
+
+/// Focus into a stuck box leaves the page where it is, and a link to one goes
+/// where the box belongs. Observers hear of what is stuck in view.
+#[test]
+fn what_sticks_is_in_view() {
+    let html = "<style>body{margin:0}</style><div style='height:300px'></div><div id=s style='position:sticky;top:0;height:40px'><input id=i></div>
+        <div style='height:4000px'></div><script>let seen='';
+        new IntersectionObserver(l=>{for(const e of l)seen+=e.isIntersecting?'+':'-'}).observe(i)</script>";
+    with(html, |p| {
+        p.eval("scrollTo(0,2000)");
+        p.settle();
+        assert_eq!(p.eval("scrollY+' '+Math.round(s.getBoundingClientRect().top)"), "2000 0");
+        assert_eq!(p.eval("i.focus();i.scrollIntoView({block:'nearest'});scrollY"), "2000");
+        assert!(!p.eval("seen").contains('-'), "{}", p.eval("seen"));
+        assert_eq!(p.eval("s.scrollIntoView();scrollY"), "300");
+    });
+}
+
+#[test]
+fn many_in_a_stuck_box_are_found_in_time() {
+    let html = "<style>body{margin:0}</style><div id=s style='position:sticky;top:0'></div><div style='height:9000px'></div><div id=o></div>
+        <script>s.innerHTML='<b>x</b> '.repeat(5000);o.innerHTML='<p style=\"position:sticky;top:0;margin:0\">y</p>'.repeat(1000)</script>";
+    with(html, |p| {
+        let start = Instant::now();
+        assert_eq!(p.eval("scrollTo(0,3000);[...document.querySelectorAll('b')].filter(e=>e.getBoundingClientRect().top>=0).length"), "5000");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    });
+}
+
+/// The same in a box that scrolls itself.
+#[test]
+fn script_finds_boxes_that_stick_in_a_scroller() {
+    let html = "<style>body{margin:0}</style><div style='height:50px'></div><div id=o style='height:200px;overflow:auto'><div style='height:100px'></div>
+        <div id=a style='position:sticky;top:10px;height:30px'><b id=b>x</b></div><div style='height:2000px'></div></div><script>let live</script>";
+    with(html, |p| {
+        let tops = "[a,b].map(e=>Math.round(e.getBoundingClientRect().top)).join()";
+        let first = p.eval(tops);
+        assert!(first.starts_with("150,"), "{first}");
+        let inner: i32 = first[4..].parse().unwrap();
+        assert_eq!(p.eval(&format!("o.scrollTop=700;{tops}")), format!("60,{}", inner - 90));
+        assert_eq!(p.eval("const h=document.elementFromPoint(300,65);h===a||h===b"), "true");
+        assert_eq!(p.eval("a.scrollIntoView({block:'nearest'});o.scrollTop"), "700");
+    });
+}

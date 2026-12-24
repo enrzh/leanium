@@ -68,6 +68,14 @@ pub(crate) fn shift(doc: &Document, styles: &StyleMap, scrolls: &HashMap<NodeId,
     (by, fixed)
 }
 
+/// How far `position: sticky` moves a node in a window that is scrolled to
+/// `scroll`: itself, and everything around it.
+pub(crate) fn stuck(layout: &LayoutResult, fonts: &FontContext, index: &mut BoxIndex, scroll: (f32, f32), node: NodeId) -> (f32, f32) {
+    let size = layout.viewport();
+    let by = layout.stuck(fonts, node, Rect::new(scroll.0, scroll.1, size.width, size.height), index);
+    (by.x, by.y)
+}
+
 /// The offset that brings `from..to` into a window of `size` at `offset`.
 fn into_view(how: ScrollAlign, (from, to): (f32, f32), size: f32, offset: f32) -> f32 {
     match how {
@@ -87,8 +95,9 @@ impl Places<'_> {
         let r = self.layout.element_rect(self.doc, self.styles, self.fonts, node, index)?;
         let r = self.layout.transformed(node, r, index);
         let ((dx, dy), fixed) = shift(self.doc, self.styles, self.scrolls, node);
+        let (sx, sy) = stuck(self.layout, self.fonts, index, self.scroll, node);
         let (x, y) = if fixed { (0.0, 0.0) } else { self.scroll };
-        Some(Rect::new(r.x - x - dx, r.y - y - dy, r.width, r.height))
+        Some(Rect::new(r.x - x - dx + sx, r.y - y - dy + sy, r.width, r.height))
     }
 
     /// See [`JsHost::layout_rect`](lean_js::JsHost::layout_rect).
@@ -293,7 +302,14 @@ pub(crate) trait Scrolls {
             }
             let view = p.layout.viewport();
             let size = (view.width, view.height);
-            Some(p.limit(place(p.target(node, None, size)?, p.scroll, size)))
+            let now = p.target(node, None, size)?;
+            // To go to what sticks is to go where it belongs: it is in view
+            // anyway. Only who wants no more than that can stay.
+            let (dx, dy) = stuck(p.layout, p.fonts, &mut p.index.borrow_mut(), p.scroll, node);
+            let stays = |how| matches!(how, ScrollAlign::Nearest);
+            let x = if stays(how.inline) { now.x } else { now.x - dx };
+            let y = if stays(how.block) { now.y } else { now.y - dy };
+            Some(p.limit(place(Rect::new(x, y, now.width, now.height), p.scroll, size)))
         });
         if let Some(to) = to.flatten() {
             self.scroll_page(to);

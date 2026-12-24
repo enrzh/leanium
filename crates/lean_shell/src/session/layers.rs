@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_layout::{Apart, LayoutResult};
 use lean_paint::{Affine, Rect};
-use lean_style::{AnimatedPart, ComputedStyle, Composited, StyleMap};
+use lean_style::{AnimatedPart, ComputedStyle, Composited, Position, StyleMap};
 
 use super::moves::Spot;
 use super::play::room_around;
@@ -136,8 +136,10 @@ impl View {
             // The style says whether something of that kind still goes on.
             light.retain(|p| doc.is_connected(p.0) && style_of(styles, *p).is_some_and(|s| s.rare.moving != 0));
             for piece in light.iter().take(MOST) {
-                // The page would have to be moved within what is around it.
-                if around(doc, piece.0).filter_map(|n| styles.get(n)).any(|s| s.is_transformed()) {
+                // The page would have to be moved within what is around it, or
+                // with what sticks.
+                let carries = |s: &std::rc::Rc<ComputedStyle>| s.is_transformed() || s.layout.position == Position::Sticky;
+                if around(doc, piece.0).filter_map(|n| styles.get(n)).any(carries) {
                     continue;
                 }
                 let Some(spot) = self.spot_of(doc, styles, piece.0) else { continue };
