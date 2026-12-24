@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::attr::{self, Attributes};
 use crate::containers::{Question, UNITS};
 use crate::declarations::{Block, Custom, Decl, Late, Wide};
 use crate::engine::Styler;
@@ -77,6 +78,10 @@ impl Styler {
         list: &[u32],
         with: With,
     ) -> Computed {
+        let (inline, attributes) = self.with_attributes(inline);
+        if let Some(a) = attributes {
+            a.restart();
+        }
         let is_root = parent == NONE;
         let parent_style = match is_root {
             true => &self.initial,
@@ -147,7 +152,7 @@ impl Styler {
             mode: parent_style.text.writing_mode,
             direction: parent_style.text.direction,
         };
-        let mut cascade = Cascade::new(self, &matched, guess, extra.is_some());
+        let mut cascade = Cascade::new(self, &matched, guess, extra.is_some(), attributes);
         let turns = |id: P| cascade.winner(id).is_some();
         if turns(P::WritingMode) || cascade.has_flow && turns(P::Direction) {
             let vars = match cascade.has_types() {
@@ -173,7 +178,7 @@ impl Styler {
             };
             names.add_all(&cascade.names.get());
             if own != guess {
-                cascade = Cascade::new(self, &matched, own, extra.is_some());
+                cascade = Cascade::new(self, &matched, own, extra.is_some(), attributes);
             }
         }
         let typed = cascade.has_types();
@@ -194,8 +199,8 @@ impl Styler {
             ..self.initial.clone()
         };
         if let Some((_, Decl::Late(_, l))) = cascade.winner(P::FontSize).filter(|_| typed) {
-            let lookup = |n: &str| style.custom.as_ref().and_then(|c| c.get(n)).cloned();
-            banned = ties.cycle(&l.text, false, lookup);
+            let r = Resolver::new(&cascade, parent_style, &style.custom, is_root);
+            banned = ties.cycle(&l.text, false, &mut Known::new(&r));
         }
 
         // The family decides which default size keywords refer to, and the
@@ -247,8 +252,8 @@ impl Styler {
             if cx.uses_line.get() {
                 // Now that is needed too, and it may refer to some itself.
                 if let Some((_, Decl::Late(_, l))) = cascade.winner(P::LineHeight) {
-                    let lookup = |n: &str| set.as_ref().and_then(|c| c.get(n)).cloned();
-                    let more = ties.cycle(&l.text, true, lookup);
+                    let r = Resolver::new(&cascade, parent_style, &set, is_root);
+                    let more = ties.cycle(&l.text, true, &mut Known::new(&r));
                     rest.no_line = !more.is_empty();
                     banned.extend(more);
                 }
@@ -365,6 +370,8 @@ struct Cascade<'s> {
     names: Cell<Names>,
     /// There is a block that will not stay where it is.
     fresh: bool,
+    /// Those that `attr()` asks for.
+    attributes: Option<&'s Rc<Attributes>>,
 }
 
 /// The property a declaration sets, and whether it depended on the flow.
@@ -389,7 +396,13 @@ impl<'s> Cascade<'s> {
         self.won.get(at.wrapping_sub(1)).copied()
     }
 
-    fn new(styler: &'s Styler, matched: &[Matched<'s>], flow: Flow, fresh: bool) -> Self {
+    fn new(
+        styler: &'s Styler,
+        matched: &[Matched<'s>],
+        flow: Flow,
+        fresh: bool,
+        attributes: Option<&'s Rc<Attributes>>,
+    ) -> Self {
         let mut c = Cascade {
             styler,
             matched: matched.to_vec(),
@@ -402,6 +415,7 @@ impl<'s> Cascade<'s> {
             custom: Vec::new(),
             names: Cell::default(),
             fresh,
+            attributes,
         };
         for m in matched {
             c.take(m, m.block.normal());
@@ -529,6 +543,7 @@ impl<'s> Cascade<'s> {
         let mut typing = Typing {
             cx,
             styler: self.styler,
+            attributes: self.attributes,
             is_root,
             banned,
             ties: Ties::default(),
@@ -855,15 +870,13 @@ impl<'c, 's> Resolver<'c, 's> {
         let replaced;
         let mut text = &*late.text;
         if late.has_var {
-            let mut values = Known {
-                resolver: self,
-                names: self.cascade.names.get(),
-            };
+            let mut values = Known::new(self);
             let text_now = vars::substitute(text, &mut values);
             self.cascade.names.set(values.names);
             match text_now {
-                Some(s) => replaced = s,
-                None => return (LateResult::Invalid, false),
+                Some(s) if !attr::is_marked(&s) => replaced = s,
+                Some(s) if attr::allows(&s) => replaced = attr::strip(&s),
+                _ => return (LateResult::Invalid, false),
             }
             text = replaced.trim();
             if let Some(w) = Wide::from_keyword(text) {
@@ -907,6 +920,15 @@ struct Known<'r, 'c, 's> {
     names: Names,
 }
 
+impl<'r, 'c, 's> Known<'r, 'c, 's> {
+    fn new(resolver: &'r Resolver<'c, 's>) -> Self {
+        Known {
+            resolver,
+            names: resolver.cascade.names.get(),
+        }
+    }
+}
+
 impl Values for Known<'_, '_, '_> {
     fn var(&mut self, name: &str) -> Option<Rc<str>> {
         self.names.add(name);
@@ -919,6 +941,10 @@ impl Values for Known<'_, '_, '_> {
             inherited: self.resolver.parent.custom.as_deref(),
             styler: self.resolver.cascade.styler,
         })
+    }
+
+    fn attributes(&self) -> Option<Rc<Attributes>> {
+        self.resolver.cascade.attributes.cloned()
     }
 }
 

@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use lean_dom::{Atom, Document, NodeId};
 
+use crate::attr;
 use crate::cascade::{adjust, modern_bit, whole_pixels, With};
 use crate::collect::SheetSet;
 use crate::declarations::{parse_frames_text, Block, Decl};
@@ -554,8 +555,14 @@ impl Mixer<'_> {
             }
             (Val::Custom(Some(a)), Val::Custom(Some(b))) => {
                 let rule = self.registry?.get(name?)?;
-                let text = crate::typed::combine(&rule.syntax, a, b, op, self.current, self.em)?;
-                Some(Val::Custom(Some(text.into())))
+                let (x, y) = (attr::plain(a), attr::plain(b));
+                let text = crate::typed::combine(&rule.syntax, x, y, op, self.current, self.em)?;
+                Some(Val::Custom(Some(
+                    match attr::is_marked(a) || attr::is_marked(b) {
+                        true => attr::seal(&attr::mark(&text)).into(),
+                        false => text.into(),
+                    },
+                )))
             }
             _ => None,
         }
@@ -569,8 +576,17 @@ impl Mixer<'_> {
         };
         mixed.unwrap_or_else(|| match (a, b) {
             (Val::Long(a), Val::Long(b)) => Val::Long(flip(a, b, t)),
-            _ if t < 0.5 => a.clone(),
-            _ => b.clone(),
+            _ => {
+                let is_marked = |v: &Val| matches!(v, Val::Custom(Some(v)) if attr::is_marked(v));
+                match if t < 0.5 { a } else { b } {
+                    // That it is this one tells something about the other.
+                    Val::Custom(Some(v)) if is_marked(a) != is_marked(b) => {
+                        let new = attr::seal(&attr::mark(attr::plain(v)));
+                        Val::Custom(Some(new.into()))
+                    }
+                    v => v.clone(),
+                }
+            }
         })
     }
 }
@@ -1515,6 +1531,12 @@ impl Styler {
         });
         match target {
             Some(t) if !t.animations.is_empty() => {
+                let own = t.animations.clone();
+                let mut rules = own.iter().filter_map(|i| all.at(*i)?.rule.as_ref());
+                let mut key = key;
+                if rules.any(|r| r.frames.iter().any(|f| f.block.attr)) {
+                    key[3] = self.ask_attributes(doc, id, key[3], None);
+                }
                 out = self.compose(&mut all, place, base, key, lists, now);
             }
             Some(_) => {
@@ -3144,7 +3166,9 @@ impl StyleMap {
                         crate::serialize::property_value(&own, id.name())
                             .map(|v| format!("{}: {v};", id.name()))
                     }
-                    (Prop::Custom(n), Val::Custom(Some(v))) => Some(format!("{n}: {v};")),
+                    (Prop::Custom(n), Val::Custom(Some(v))) => {
+                        Some(format!("{n}: {};", attr::plain(&v)))
+                    }
                     _ => None,
                 };
                 // Without the noise of numbers with less precision.
@@ -3225,7 +3249,7 @@ impl StyleMap {
                     }
                 }
                 (Prop::Custom(name), Val::Custom(Some(v))) => {
-                    out.push((name.clone(), v.to_string()));
+                    out.push((name.clone(), attr::plain(&v).to_owned()));
                 }
                 _ => {}
             }

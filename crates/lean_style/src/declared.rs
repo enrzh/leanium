@@ -9,13 +9,13 @@ use std::rc::Rc;
 use cssparser::{Parser, Token};
 
 use crate::calc;
+use crate::declarations::is_replaced;
 use crate::declarations::BlockBuilder;
 use crate::media;
 use crate::parse::{self, Cx, Env};
 use crate::serialize;
 use crate::shorthands::Property;
 use crate::values::Color;
-use crate::vars::has_substitution;
 
 /// What [`check_declaration`] says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub fn check_declaration(name: &str, value: &str) -> DeclarationCheck {
     if !builder.add(name, value) || builder.is_important() {
         return DeclarationCheck::Invalid;
     }
-    let Some(property) = property.filter(|_| !has_substitution(value)) else {
+    let Some(property) = property.filter(|p| !is_replaced(*p, value)) else {
         return DeclarationCheck::Valid(value.into());
     };
     if parse::is_css_wide(value) {

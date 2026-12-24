@@ -3948,6 +3948,224 @@ fn cycles_within_cycles() {
 }
 
 #[test]
+fn values_of_attributes() {
+    let long = "x".repeat(20);
+    for (value, a, want) in [
+        ("attr(data-a)", "abc", Some("\"abc\"")),
+        ("attr(DATA-A raw-string)", "var(--n)", Some("\"var(--n)\"")),
+        ("attr(data-a)", "attr(", Some("\"attr(\"")),
+        ("attr(data-a,)", "a\\", Some("\"a\\\\\"")),
+        ("attr(|data-a)", "abc", Some("\"abc\"")),
+        ("attr(ns|data-a, no)", "abc", Some("no")),
+        ("attr(data-x)", "", Some("\"\"")),
+        ("attr(data-x raw-string)", "", None),
+        ("attr(data-x, b, c)", "", Some("b, c")),
+        ("attr(data-x, {b, c})", "", Some("b, c")),
+        ("attr(data-a px) 11px", "10", Some("10px 11px")),
+        ("attr(data-a px)11px", "10", Some("10px/**/11px")),
+        ("attr(data-a %)", " 10 ", Some("10%")),
+        ("attr(data-a px)", "10px", None),
+        ("attr(data-a px)", "calc(1 + 1)", None),
+        ("attr(data-a px)", "/**/3", None),
+        ("attr(data-a xx, 3px)", "10", Some("3px")),
+        ("attr(data-a string)", "10", None),
+        ("attr(data-a number)", "1e2", Some("1e2")),
+        ("attr(data-a type(<length>))", "3EM", Some("3em")),
+        ("attr(data-a type(<length>), 1px)", "3", Some("1px")),
+        ("attr(data-a type(<length>))", "var(--l, 1px)", Some("7px")),
+        ("attr(data-a type(<number> | auto))", "auto", Some("auto")),
+        ("attr(data-a type(<number> +))", "1", None),
+        ("attr(data-a type(<custom-ident>))", "initial", None),
+        ("attr(data-a type(<number>) &, 30)", "1", Some("30")),
+        ("attr(data-a type(*))", "attr(data-b number) 1", Some("5 1")),
+        ("attr(data-a type(*))", "initial", None),
+        ("attr(data-a type(*), ok)", "\"abc", Some("ok")),
+        ("attr(data-a type(*), ok)", "abc /*", Some("ok")),
+        ("attr(data-a type(*), ok)", "abc \\", Some("ok")),
+        ("attr(data-a type(*), ok)", "a; b", Some("ok")),
+        ("attr(data-a type(*), ok)", "a ! b", Some("ok")),
+        ("attr(data-a type(*), ok)", "a)", Some("ok")),
+        ("attr(data-a type(<url>), ok)", "url(x)", Some("ok")),
+        ("attr(data-a type(<image>), ok)", "url(x)", Some("ok")),
+        ("attr(var(--what))", "4", Some("4")),
+        ("attr(var(--none), ok)", "4", Some("ok")),
+        (
+            "var(attr(data-a type(*)))",
+            "--type",
+            Some("type(<number>)"),
+        ),
+        ("var(attr(data-a), ok)", "--type", Some("ok")),
+        ("var({ var(--name) })", "", Some("type(<number>)")),
+        ("var(--none var(--name), ok)", "", Some("ok")),
+        ("var(var(--none), ok)", "", Some("ok")),
+        ("var(--, ok)", "", Some("ok")),
+        ("attr(var(--two))", "4", None),
+        ("attr(data-a var(--type))", "4", Some("4")),
+        // It leads back to itself, over others or not.
+        (
+            "attr(data-a type(*), 1px)",
+            "attr(data-a type(*), 2px)",
+            Some("1px"),
+        ),
+        ("attr(data-a type(*), 1px)", "attr(data-a)", Some("1px")),
+        (
+            "attr(data-a type(*), 1px)",
+            "attr(data-c type(*), 2px)",
+            Some("1px"),
+        ),
+        ("attr(data-a type(*), 1px)", "var(--p)", None),
+        ("attr(data-a type(*), var(--p))", "3", Some("3")),
+        (
+            "attr(data-a type(*), ok)",
+            "attr(data-a type(*)",
+            Some("ok"),
+        ),
+        ("attr(data-a type(*))", &long, Some(&long)),
+        // What only the engine may write.
+        (
+            "attr(data-a)",
+            "a\u{fdd0}b\u{fdd2}",
+            Some("\"a\u{fffd}b\u{fffd}\""),
+        ),
+    ] {
+        let html = format!(
+            "<!doctype html><style>
+             @property --l {{ syntax: '<length>'; inherits: false; initial-value: 7px }}
+             #x {{ --what: data-a type(<number>); --two: data-a type(<number>), 10;
+                  --type: type(<number>); --name: --type; --p: {value} }}</style>
+             <p id=x data-a='{a}' data-b=5 data-c='attr(data-a type(*), 3px)'>x"
+        );
+        let page = Page::new(&html);
+        let has = page.style("x");
+        assert_eq!(has.custom_property("--p"), want, "{value} with {a:?}");
+    }
+}
+
+#[test]
+fn attributes_in_other_values() {
+    let page = Page::new(
+        "<!doctype html><style>
+         p { width: attr(data-w px, 5px); color: attr(data-c type(<color>), blue) }
+         p::before { content: attr(data-t, 'none'); width: calc(attr(data-w px) * 2) }
+         i::before { content: attr(title) }
+         #e { font-size: 20px; --f: 2em; height: attr(data-h type(*)) }
+         @keyframes k { from, to { width: attr(data-w px) } }
+         </style>
+         <p id=a data-w=10 data-c=red data-t=x></p><p id=b data-w=10 data-c=red data-t=x></p>
+         <p id=c data-w=11></p><p id=d></p>
+         <p id=e data-h='var(--f)'></p>
+         <p id=f style='width: attr(data-w em)' data-w=2></p>
+         <p id=g style='width: attr(data-w em)' data-w=3></p>
+         <p id=k style='width: attr(data-w type(<length>)' data-w=9px></p>
+         <i id=h title=x></i><i id=j title=y></i>",
+    );
+    let width = |n: &str| page.style(n).layout.width.clone();
+    let px = |v: f32| Size::Length(LengthPercentage::Px(v));
+    assert_eq!(width("a"), px(10.0));
+    assert_eq!(width("c"), px(11.0));
+    assert_eq!(width("d"), px(5.0));
+    assert_eq!(width("f"), px(32.0));
+    assert_eq!(width("g"), px(48.0));
+    assert_eq!(width("k"), px(9.0));
+    assert_eq!(page.style("e").layout.height, px(40.0));
+    assert_eq!(page.style("a").text.color, color("red"));
+    assert_eq!(page.style("d").text.color, color("blue"));
+    // The same attributes give one style, and so does a plain `attr(name)`.
+    assert!(Rc::ptr_eq(&page.style("a"), &page.style("b")));
+    let before = |n: &str| page.map.before(page.node(n)).cloned().unwrap();
+    assert_eq!(before("a").layout.width, px(20.0));
+    assert!(Rc::ptr_eq(&before("h"), &before("j")));
+}
+
+#[test]
+fn attributes_do_not_get_into_urls() {
+    let url = "https://a.test/s.png";
+    for (value, a, fine) in [
+        ("url(x.png)", "", true),
+        ("image-set(attr(data-a))", url, false),
+        ("image-set(var(--s))", url, false),
+        ("image-set(var(--typed))", url, false),
+        ("var(attr(data-a type(*)))", "--image", false),
+        ("var(attr(data-a), url(x.png))", "--image", false),
+        ("var(--any)", "url(x.png)", false),
+        ("attr(data-a type(*))", "url(x.png)", false),
+        ("attr(data-a type(*))", "url(\"x.png\")", false),
+        ("image-set(url(x.png) attr(data-a x))", "1", false),
+        (
+            "image-set(url(x.png) calc(attr(data-a number) * 1x))",
+            "1",
+            false,
+        ),
+        (
+            "image-set(linear-gradient(attr(data-a type(<color>)), red) 1x)",
+            "red",
+            true,
+        ),
+        (
+            "url(x.png), linear-gradient(attr(data-a type(<color>)), red)",
+            "red",
+            true,
+        ),
+        (
+            "if(style(--any: 3): url(x.png); else: url(y.png))",
+            "3",
+            false,
+        ),
+        (
+            "if(style(--any: 4): url(x.png); else: url(y.png))",
+            "3",
+            false,
+        ),
+        ("if(style(--n > 2): url(x.png))", "3", false),
+        (
+            "if(style(--what: attr(data-a type(*))): url(x.png); else: url(y.png))",
+            "3",
+            false,
+        ),
+        (
+            "if(style(--what): url(x.png); style(--any: 3): url(y.png))",
+            "3",
+            true,
+        ),
+    ] {
+        let page = Page::new(&format!(
+            "<!doctype html><style>
+             @property --typed {{ syntax: '<string>'; inherits: true; initial-value: 'x' }}
+             @property --n {{ syntax: '<number>'; inherits: true; initial-value: 0 }}
+             div {{ --s: attr(data-a); --typed: attr(data-a); --any: attr(data-a type(*));
+                   --n: attr(data-a number); --what: 3; --image: url(x.png) }}
+             p {{ background-image: {value} }}</style>
+             <div data-a='{a}'><p id=x data-a='{a}'>x"
+        ));
+        let has = !page.style("x").visual.background_image.is_empty();
+        assert_eq!(has, fine, "{value}");
+    }
+}
+
+#[test]
+fn attributes_with_too_much_to_do() {
+    // Each asks twice for the next one, which would never end.
+    let mut attrs = String::new();
+    for i in 0..60 {
+        let n = i + 1;
+        attrs += &format!(" data-a{i}='attr(data-a{n} type(*)) attr(data-a{n} type(*))'");
+    }
+    let page = Page::new(&format!(
+        "<!doctype html><style>p {{ --p: attr(data-a0 type(*), no) }}</style>
+         <p id=x{attrs} data-a60=''>x"
+    ));
+    assert!(page.style("x").custom_property("--p").is_some());
+    let deep = "(".repeat(5000);
+    for a in [deep.clone(), format!("var(--x, {deep}"), "{[".repeat(3000)] {
+        let page = Page::new(&format!(
+            "<!doctype html><style>p {{ width: attr(data-a type(*), 3px);
+             background: attr(data-a type(*)) }}</style><p id=x data-a='{a}'>x"
+        ));
+        page.style("x");
+    }
+}
+
+#[test]
 fn values_with_conditions() {
     let html = |value: &str, x: &str| {
         format!(

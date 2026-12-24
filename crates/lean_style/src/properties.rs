@@ -1055,7 +1055,8 @@ impl ComputedStyle {
 
     /// The value of a custom property (`--name`, with the dashes).
     pub fn custom_property(&self, name: &str) -> Option<&str> {
-        self.custom.as_ref()?.get(name).map(|v| &**v)
+        let value = self.custom.as_ref()?.get(name);
+        value.map(|v| crate::attr::plain(v))
     }
 
     /// Whether all custom properties have equal values.

@@ -3336,8 +3336,9 @@ pub(crate) fn content(input: &mut Parser, cx: &Cx) -> Res<Content> {
                 };
                 match () {
                     _ if name.eq_ignore_ascii_case("attr") => {
+                        // With more in it, it is replaced before.
                         let attr = i.expect_ident()?.to_ascii_lowercase();
-                        while i.next().is_ok() {}
+                        i.expect_exhausted()?;
                         Ok(ContentItem::Attr(attr.into()))
                     }
                     _ if name.eq_ignore_ascii_case("counter") => {

@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::mem::{size_of, take};
 use std::rc::{Rc, Weak};
@@ -16,6 +17,7 @@ use selectors::parser::AncestorHashes;
 use url::Url;
 
 use crate::animate::{Animations, Before, Was};
+use crate::attr::{names_in, Attributes};
 use crate::cascade::With;
 use crate::collect::{collect_sheets, SheetSet};
 use crate::containers::{Containers, Questions};
@@ -37,7 +39,7 @@ use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tr
 use crate::slots::Slots;
 use crate::stylesheet::{Keyframes, Stylesheet};
 use crate::values::*;
-use crate::vars::{CustomProperties, Names, NamesUsed, Registered, Registry};
+use crate::vars::{has_attr, CustomProperties, Names, NamesUsed, Registered, Registry};
 use crate::within::{self, Scopes};
 use crate::{ColorScheme, MediaType, StyleContext};
 
@@ -930,6 +932,18 @@ pub(crate) struct Styled {
 pub(crate) type ResultKey = [u32; 4];
 /// Set in the list number for pseudo-elements.
 const PSEUDO: u32 = 1 << 31;
+/// Set in the number of the inline block if it is one in
+/// [`Styler::attributes`] instead.
+const WITH_ATTRIBUTES: u32 = 1 << 31;
+
+/// The attributes that `attr()` in some blocks asks for.
+#[derive(Clone)]
+enum Asks {
+    Nothing,
+    Some(Rc<[Rc<str>]>),
+    /// Which ones shows only when the values are computed.
+    Any,
+}
 
 /// Custom properties by the address of the inherited ones and those of the
 /// declarations. Keeps what is inherited, and the names that were looked at.
@@ -951,6 +965,14 @@ pub(crate) struct Styler {
     /// `blocks` beyond this come from attributes and may be dropped.
     pub rule_blocks: usize,
     inline: PageMap<Box<str>, u32>,
+    /// Inline blocks, each with some attributes of the elements that have it.
+    attributes: Vec<(u32, Rc<Attributes>)>,
+    /// Their positions, by all that is in them.
+    attribute_sets: PageMap<Box<str>, u32>,
+    /// By match list and inline block.
+    asks: FastMap<(u32, u32), Asks>,
+    /// There is an `attr()` in some block.
+    has_attr: bool,
     hints: PageMap<Box<str>, u32>,
     pub hint_cx: HintContext,
     pub attr_env: Rc<Env>,
@@ -1023,6 +1045,10 @@ impl Styler {
             scopes: Scopes::default(),
             rule_blocks: 0,
             inline: PageMap::default(),
+            attributes: Vec::new(),
+            attribute_sets: PageMap::default(),
+            asks: FastMap::default(),
+            has_attr: false,
             hints: PageMap::default(),
             hint_cx: HintContext::new(tree.doc, attr_env.clone()),
             attr_env,
@@ -1148,6 +1174,7 @@ impl Styler {
             }
             if used {
                 self.has_starting |= rule.block.starting;
+                self.has_attr |= rule.block.attr;
                 self.blocks.push((origin, layer, rule.block.clone()));
             }
         }
@@ -1187,6 +1214,9 @@ impl Styler {
         self.epoch += 1;
         self.variables = RefCell::default();
         self.inline = PageMap::default();
+        self.attributes = Vec::new();
+        self.attribute_sets = PageMap::default();
+        self.asks = FastMap::default();
         self.hints = PageMap::default();
         self.blocks.truncate(self.rule_blocks);
         self.cache_bytes = 0;
@@ -1362,6 +1392,7 @@ impl Styler {
     /// For when the numbers of match lists change.
     pub fn forget_results(&mut self) {
         self.results = FastMap::default();
+        self.asks = FastMap::default();
         self.epoch += 1;
     }
 
@@ -1391,6 +1422,9 @@ impl Styler {
             inline = self.inline_block(doc, id);
         }
         let parent = parent.unwrap_or(NONE);
+        if self.has_attr {
+            inline = self.ask_attributes(doc, id, inline, Some((found.element, lists)));
+        }
         let key = [parent, found.element, hint, inline];
         let (mut element, asked) = self.style(key, lists);
         let mut inside = None;
@@ -1442,7 +1476,11 @@ impl Styler {
             if !is_there {
                 return NONE;
             }
-            let key = [element, list | PSEUDO, NONE, NONE];
+            let own = match self.has_attr {
+                true => self.ask_attributes(doc, id, NONE, Some((list, lists))),
+                false => NONE,
+            };
+            let key = [element, list | PSEUDO, NONE, own];
             let (mut i, asked) = self.style(key, lists);
             inside[which] = asked;
             self.names.copy(element, i);
@@ -1517,9 +1555,113 @@ impl Styler {
             return b;
         }
         let block = parse_style_attribute(text, &self.attr_env);
+        self.has_attr |= block.attr;
         let b = self.add_attr_block(Origin::Inline, block, text.len());
         self.inline.insert(text.into(), b);
         b
+    }
+
+    /// The inline block for a key, with the attributes that the blocks of a
+    /// match list or it ask for, or without a list with all. Elements that
+    /// have the same ones share it, and with it their styles.
+    pub fn ask_attributes(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        inline: u32,
+        list: Option<(u32, &Lists)>,
+    ) -> u32 {
+        let inline = self.with_attributes(inline).0;
+        let mut asks = match list {
+            None => Asks::Any,
+            Some((list, lists)) => match self.asks.get(&(list, inline)) {
+                Some(known) => known.clone(),
+                None => {
+                    let asks = self.asks_of(&lists.lists[list as usize], inline);
+                    self.asks.insert((list, inline), asks.clone());
+                    asks
+                }
+            },
+        };
+        let html = doc.is_html_document() && doc.is_html_element(id);
+        if let Asks::Some(names) = &asks {
+            // One can ask for others itself.
+            let value = |n: &Rc<str>| match html {
+                true => doc.attr_by_name(id, &n.to_ascii_lowercase()),
+                false => doc.attr_by_name(id, n),
+            };
+            if names.iter().filter_map(value).any(has_attr) {
+                asks = Asks::Any;
+            }
+        }
+        let mut values: Vec<(Rc<str>, Option<Rc<str>>)> = Vec::new();
+        match asks {
+            Asks::Nothing => return inline,
+            Asks::Some(names) => values.extend(names.iter().map(|n| {
+                let name = match html {
+                    true => n.to_ascii_lowercase().into(),
+                    false => n.clone(),
+                };
+                let atom = doc.atom(&name);
+                let other = |a| doc.attr_namespace_uri(id, Namespace::None, a).is_some();
+                let value = atom.filter(|a| !other(*a)).and_then(|a| doc.attr(id, a));
+                let value = value.map(Rc::from);
+                (name, value)
+            })),
+            Asks::Any => {
+                let own = doc.attrs(id).filter(|a| {
+                    a.namespace == Namespace::None
+                        && doc
+                            .attr_namespace_uri(id, Namespace::None, a.name)
+                            .is_none()
+                });
+                values.extend(own.map(|a| (doc.atom_str(a.name).into(), Some(a.value.into()))));
+            }
+        }
+        let mut key = format!("{inline} {html}");
+        for (name, value) in &values {
+            let _ = match value {
+                Some(v) => write!(key, " {} {} {name}{v}", name.len(), v.len()),
+                None => write!(key, " {} - {name}", name.len()),
+            };
+        }
+        if let Some(&known) = self.attribute_sets.get(key.as_str()) {
+            return known | WITH_ATTRIBUTES;
+        }
+        self.cache_bytes += 128 + 2 * key.len();
+        let number = self.attributes.len() as u32;
+        self.attribute_sets.insert(key.into(), number);
+        let set = Rc::new(Attributes::new(html, values));
+        self.attributes.push((inline, set));
+        number | WITH_ATTRIBUTES
+    }
+
+    /// What the last number in a key stands for.
+    pub fn with_attributes(&self, inline: u32) -> (u32, Option<&Rc<Attributes>>) {
+        if inline == NONE || inline & WITH_ATTRIBUTES == 0 {
+            return (inline, None);
+        }
+        let (block, set) = &self.attributes[(inline & !WITH_ATTRIBUTES) as usize];
+        (*block, Some(set))
+    }
+
+    fn asks_of(&self, list: &[u32], inline: u32) -> Asks {
+        let mut names = Vec::new();
+        for i in list.iter().chain([&inline]) {
+            // The list has marks in it, too.
+            let Some((_, _, block)) = self.blocks.get(*i as usize).filter(|b| b.2.attr) else {
+                continue;
+            };
+            if !block.replaced().all(|t| names_in(t, &mut names)) {
+                return Asks::Any;
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        match names.is_empty() {
+            true => Asks::Nothing,
+            false => Asks::Some(names.into()),
+        }
     }
 
     fn add_attr_block(&mut self, origin: Origin, block: Block, key: usize) -> u32 {

@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use cssparser::{Delimiter, ParseError, Parser, Token};
 
+use crate::attr::{self, Attributes, Read};
 use crate::declarations::{Custom, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
@@ -541,6 +542,11 @@ pub(crate) trait Values {
     fn asked(&self) -> Option<Asked<'_>> {
         None
     }
+
+    /// Without them `attr()` has no value.
+    fn attributes(&self) -> Option<Rc<Attributes>> {
+        None
+    }
 }
 
 impl<F: FnMut(&str) -> Option<Rc<str>>> Values for F {
@@ -553,6 +559,7 @@ impl<F: FnMut(&str) -> Option<Rc<str>>> Values for F {
 pub(crate) struct Typing<'a> {
     pub cx: &'a Cx<'a>,
     pub styler: &'a Styler,
+    pub attributes: Option<&'a Rc<Attributes>>,
     /// This is for the root, whose font size `rem` is about.
     pub is_root: bool,
     /// Those that are part of a cycle with a property of CSS.
@@ -575,21 +582,17 @@ impl Ties {
     /// The names between a value of `font-size` with this text, or with
     /// `line` one of `line-height`, and what depends on it: none of them has
     /// a value then, nor has the property.
-    pub fn cycle(
-        &self,
-        text: &str,
-        line: bool,
-        lookup: impl Fn(&str) -> Option<Rc<str>>,
-    ) -> PageSet<Rc<str>> {
+    pub fn cycle(&self, text: &str, line: bool, values: &mut dyn Values) -> PageSet<Rc<str>> {
         let ends = if line { &self.line } else { &self.font };
         if ends.is_empty() {
             return PageSet::default();
         }
-        let mut first = Vec::new();
-        let _ = substitute(text, &mut |n: &str| {
-            first.push(Rc::from(n));
-            lookup(n)
-        });
+        let mut first = First {
+            values,
+            names: Vec::new(),
+        };
+        let _ = substitute(text, &mut first);
+        let first = first.names;
         let walk = |from: Vec<Rc<str>>, back: bool| {
             let mut next: PageMap<&str, Vec<&Rc<str>>> = PageMap::default();
             for (a, b) in &self.links {
@@ -610,6 +613,27 @@ impl Ties {
         };
         let (from, to) = (walk(first, false), walk(ends.clone(), true));
         from.into_iter().filter(|n| to.contains(n)).collect()
+    }
+}
+
+/// Notes the names that a text asks for.
+struct First<'a> {
+    values: &'a mut dyn Values,
+    names: Vec<Rc<str>>,
+}
+
+impl Values for First<'_> {
+    fn var(&mut self, name: &str) -> Option<Rc<str>> {
+        self.names.push(name.into());
+        self.values.var(name)
+    }
+
+    fn asked(&self) -> Option<Asked<'_>> {
+        self.values.asked()
+    }
+
+    fn attributes(&self) -> Option<Rc<Attributes>> {
+        self.values.attributes()
     }
 }
 
@@ -778,7 +802,13 @@ impl<'a> Resolver<'a, '_, '_> {
                     CustomValue::Own(_) => self.replace_own(&value.0, text),
                     _ => substitute(text, self),
                 };
-                wide = new.as_ref().and_then(|s| Wide::from_keyword(s.trim()));
+                let new = new.map(|s| match attr::is_marked(&s) {
+                    true => attr::seal(&s),
+                    false => s,
+                });
+                wide = new
+                    .as_ref()
+                    .and_then(|s| Wide::from_keyword(attr::plain(s).trim()));
                 new.map(|s| s.trim().into())
             }
             false => Some(text.clone()),
@@ -811,7 +841,12 @@ impl<'a> Resolver<'a, '_, '_> {
         let cx = self.typing.as_ref()?.cx;
         let flags = [&cx.size_relative, &cx.uses_rem, &cx.uses_line];
         let before = flags.map(|f| f.replace(false));
+        let attributes = self.attributes();
+        let outer = attributes.as_ref().map(|a| a.enter());
         let result = substitute(text, self);
+        if let (Some(a), Some(outer)) = (attributes, outer) {
+            a.leave(outer);
+        }
         if let Some(t) = &mut self.typing {
             if cx.size_relative.get() || t.is_root && cx.uses_rem.get() {
                 t.ties.font.push(name.clone());
@@ -849,10 +884,18 @@ impl<'a> Resolver<'a, '_, '_> {
         let text = text.filter(|_| !banned);
         let registry = self.registry;
         let Some(rule) = registry.typed(name) else {
-            return text;
+            // Those of SVG are never looked at again.
+            let is_bad = |t: &str| attr::is_marked(t) && !attr::allows(attr::marked(t));
+            return text.filter(|t| !name.starts_with("--lean-") || !is_bad(t));
         };
         // What does not fit is as `unset`.
-        let value = text.and_then(|t| self.compute(rule, &t));
+        let value = text.and_then(|t| match attr::is_marked(&t) {
+            true => {
+                let new = self.compute(rule, attr::plain(&t))?;
+                Some(attr::seal(&attr::mark(&new)).into())
+            }
+            false => self.compute(rule, &t),
+        });
         value.or_else(|| match rule.inherits {
             true => self.inherited.and_then(|c| c.get(name)).cloned(),
             false => rule.initial.clone(),
@@ -873,6 +916,10 @@ impl Values for Resolver<'_, '_, '_> {
             styler: t.styler,
         })
     }
+
+    fn attributes(&self) -> Option<Rc<Attributes>> {
+        self.typing.as_ref()?.attributes.cloned()
+    }
 }
 
 /// The functions that are replaced by something else before a value is parsed.
@@ -881,6 +928,7 @@ enum Function {
     Var,
     Env,
     If,
+    Attr,
 }
 
 impl Function {
@@ -889,6 +937,7 @@ impl Function {
             _ if name.eq_ignore_ascii_case("var") => Function::Var,
             _ if name.eq_ignore_ascii_case("env") => Function::Env,
             _ if name.eq_ignore_ascii_case("if") => Function::If,
+            _ if name.eq_ignore_ascii_case("attr") => Function::Attr,
             _ => return None,
         })
     }
@@ -906,6 +955,7 @@ fn functions(text: &str) -> impl Iterator<Item = Function> + '_ {
         };
         match bytes[end - 1] {
             b'r' | b'R' if is(b"var") => Some(Function::Var),
+            b'r' | b'R' if is(b"attr") => Some(Function::Attr),
             b'v' | b'V' if is(b"env") => Some(Function::Env),
             b'f' | b'F' if is(b"if") => Some(Function::If),
             _ => None,
@@ -921,7 +971,17 @@ pub(crate) fn has_substitution(text: &str) -> bool {
 
 /// Whether what is replaced may depend on more than custom properties.
 pub(crate) fn is_own(text: &str) -> bool {
-    functions(text).any(|f| f == Function::If)
+    functions(text).any(|f| matches!(f, Function::If | Function::Attr))
+}
+
+/// Whether `attr()` is in it.
+pub(crate) fn has_attr(text: &str) -> bool {
+    functions(text).any(|f| f == Function::Attr)
+}
+
+/// Whether nothing but `attr()` is replaced in it, if anything.
+pub(crate) fn only_attr(text: &str) -> bool {
+    functions(text).all(|f| f == Function::Attr)
 }
 
 /// Whether nothing is in the text that no value may contain, at any depth, and
@@ -1070,7 +1130,7 @@ pub(crate) fn substitute(text: &str, values: &mut dyn Values) -> Option<String> 
 }
 
 /// Appends `s`, keeping it from merging with the token before it.
-fn push(out: &mut String, s: &str) -> Res<()> {
+pub(crate) fn push(out: &mut String, s: &str) -> Res<()> {
     let joins = |c: char| {
         c.is_alphanumeric() || matches!(c, '-' | '_' | '%' | '#' | '.' | '@' | '+' | '\\')
     };
@@ -1145,6 +1205,7 @@ fn expand(input: &mut Parser, values: &mut dyn Values, out: &mut String) -> Res<
         push(out, input.slice(copied..before))?;
         let value = input.parse_nested_block(|i| match function {
             Function::If => branch(i, values),
+            Function::Attr => attribute(i, values),
             _ => reference(i, values, function),
         })?;
         push(out, &value)?;
@@ -1153,30 +1214,88 @@ fn expand(input: &mut Parser, values: &mut dyn Values, out: &mut String) -> Res<
     push(out, input.slice_from(copied))
 }
 
+/// The first argument of a function with everything replaced, `None` if that is
+/// not possible, and whether there is another one, which comes next.
+fn first(i: &mut Parser, values: &mut dyn Values) -> Res<(Option<String>, bool)> {
+    let start = i.position();
+    argument(i)?;
+    let more = !i.is_exhausted();
+    // The position after a function is inside of it, so not before the comma.
+    let _ = i.next();
+    let text = i.slice_from(start);
+    let text = match more {
+        true => text.strip_suffix(',').unwrap_or(text),
+        false => text,
+    };
+    let value = argument_value(&mut Parser::new(text), values);
+    Ok((value.ok(), more))
+}
+
 /// What a `var()` or `env()` stands for.
 fn reference(i: &mut Parser, values: &mut dyn Values, function: Function) -> Res<String> {
-    let name = i.expect_ident_cloned()?;
-    let found = if function == Function::Var {
-        if !name.starts_with("--") {
-            return Err(ParseError::custom(()));
+    // Nearly always there is just a name.
+    let start = i.state();
+    let mut name = i.expect_ident_cloned().ok();
+    let mut marked = false;
+    let (mut fallback, found);
+    if function == Function::Var {
+        fallback = !i.is_exhausted();
+        if name.is_none() || fallback && i.expect_comma().is_err() {
+            i.reset(&start);
+            let text;
+            (text, fallback) = first(i, values)?;
+            let text = text.unwrap_or_default();
+            marked = attr::is_marked(&text);
+            let mut own = Parser::new(&text);
+            let word = own.expect_ident_cloned().ok();
+            name = word.map(|n| n.to_string().into());
+            if !own.is_exhausted() {
+                name = None;
+            }
         }
-        values.var(&name)
+        let name = name.filter(|n| n.len() > 2 && n.starts_with("--"));
+        found = name.and_then(|n| values.var(&n));
     } else {
         while i.try_parse(|i| i.expect_integer()).is_ok() {}
-        name.starts_with("safe-area-inset-").then(|| "0px".into())
-    };
-    let fallback = !i.is_exhausted();
-    if fallback {
-        i.expect_comma()?;
+        let name = name.ok_or(ParseError::custom(()))?;
+        let is_known = name.starts_with("safe-area-inset-");
+        found = is_known.then(|| "0px".into());
+        fallback = !i.is_exhausted();
+        if fallback {
+            i.expect_comma()?;
+        }
     }
-    match found {
+    let value = match found {
         Some(v) => {
             while i.next().is_ok() {}
-            Ok(v.to_string())
+            attr::marked(&v).to_owned()
         }
-        None if fallback => argument_value(i, values),
-        None => Err(ParseError::custom(())),
-    }
+        None if fallback => argument_value(i, values)?,
+        None => return Err(ParseError::custom(())),
+    };
+    Ok(match marked {
+        true => attr::mark(&value),
+        false => value,
+    })
+}
+
+/// What an `attr()` stands for.
+fn attribute(i: &mut Parser, values: &mut dyn Values) -> Res<String> {
+    let (what, fallback) = first(i, values)?;
+    let found = match what {
+        Some(s) => attr::read(&attr::strip(&s), values),
+        None => Read::Invalid,
+    };
+    let value = match found {
+        Read::Value(v) => {
+            while i.next().is_ok() {}
+            v
+        }
+        _ if fallback => argument_value(i, values)?,
+        Read::Missing => "\"\"".to_owned(),
+        Read::Invalid => return Err(ParseError::custom(())),
+    };
+    Ok(attr::mark(&value))
 }
 
 /// The rest of the input with everything replaced, or what is in the one block
@@ -1207,6 +1326,7 @@ fn argument_value(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
 /// The value of the first condition in an `if()` that holds. The others are
 /// not looked at, so they are no part of a cycle.
 fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
+    let mut tells = false;
     while !input.is_exhausted() {
         let start = input.position();
         let condition = loop {
@@ -1216,7 +1336,10 @@ fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
                 break text.strip_suffix(':').unwrap_or(text).trim();
             }
         };
-        let holds = crate::media::holds_for(condition, values);
+        let marked = Cell::new(false);
+        let holds = crate::media::holds_for(condition, values, &marked);
+        // Which branch it is tells something about the attribute.
+        tells |= marked.get();
         let value = input.parse_until_before(Delimiter::Semicolon, |i| -> Res<_> {
             if holds {
                 return argument_value(i, values).map(Some);
@@ -1226,7 +1349,10 @@ fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
         })?;
         if let Some(value) = value {
             while input.next().is_ok() {}
-            return Ok(value);
+            return Ok(match tells {
+                true => attr::mark(&value),
+                false => value,
+            });
         }
         // The semicolon, if there is one.
         let _ = input.next();
