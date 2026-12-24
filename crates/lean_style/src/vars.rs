@@ -12,6 +12,7 @@ use crate::attr::{self, Attributes, Read};
 use crate::declarations::{Custom, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
+use crate::parse::Blanks;
 use crate::parse::{Cx, Res};
 use crate::rules::{FastMap, Mix, PageMap, PageSet};
 use crate::typed::{self, Syntax};
@@ -233,7 +234,7 @@ impl Registered {
             name.into(),
             syntax,
             inherits,
-            initial.map(|v| v.trim().into()),
+            initial.map(|v| v.css_trim().into()),
         )
     }
 
@@ -520,8 +521,10 @@ pub(crate) enum CustomValue {
     /// `initial`: the guaranteed-invalid value.
     Initial,
     Inherit,
-    /// `unset` and the `revert` keywords.
     Unset,
+    /// `revert`, `revert-layer` or `revert-rule`. The cascade puts what they
+    /// go back to in their place; `unset` where there is none.
+    Back(Wide),
 }
 
 /// What the conditions of an `if()` are about.
@@ -757,15 +760,22 @@ impl<'a> Resolver<'a, '_, '_> {
         };
         let initial = |s: &Self| s.registry.get(name).and_then(|r| r.initial.clone());
         let text = match &value.1 {
-            CustomValue::Unset if self.registry.get(name).is_some_and(|r| !r.inherits) => {
+            CustomValue::Unset | CustomValue::Back(_)
+                if self.registry.get(name).is_some_and(|r| !r.inherits) =>
+            {
                 return initial(self)
             }
-            CustomValue::Inherit | CustomValue::Unset => {
+            CustomValue::Inherit | CustomValue::Unset | CustomValue::Back(_) => {
                 return self.inherited.and_then(|c| c.get(name)).cloned()
             }
             CustomValue::Initial => return initial(self),
             CustomValue::Text(t) | CustomValue::Own(t) => t,
         };
+        let replaces = has_substitution(text);
+        if !replaces && self.registry.typed(name).is_none() {
+            // Most are like this. It leads nowhere and is done at once.
+            return self.finish(name, Some(text.clone()));
+        }
         // Every member of a cycle is invalid, fallbacks or not. One reached
         // on a second way belongs to it as well.
         let back = match self.done.get(name) {
@@ -796,7 +806,7 @@ impl<'a> Resolver<'a, '_, '_> {
         });
         // Where a keyword is what is left after replacing, it counts.
         let mut wide = None;
-        let result: Option<Rc<str>> = match has_substitution(text) {
+        let result: Option<Rc<str>> = match replaces {
             true => {
                 let new = match value.1 {
                     CustomValue::Own(_) => self.replace_own(&value.0, text),
@@ -808,8 +818,8 @@ impl<'a> Resolver<'a, '_, '_> {
                 });
                 wide = new
                     .as_ref()
-                    .and_then(|s| Wide::from_keyword(attr::plain(s).trim()));
-                new.map(|s| s.trim().into())
+                    .and_then(|s| Wide::from_keyword(attr::plain(s).css_trim()));
+                new.map(|s| s.css_trim().into())
             }
             false => Some(text.clone()),
         };
@@ -1323,7 +1333,7 @@ fn argument_value(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
     } else {
         expand(input, values, &mut s)?;
     }
-    Ok(s.trim().to_owned())
+    Ok(s.css_trim().to_owned())
 }
 
 /// The value of the first condition in an `if()` that holds. The others are
@@ -1336,7 +1346,7 @@ fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
             // The position after a function is inside of it, so not before.
             if matches!(input.next()?, Token::Colon) {
                 let text = input.slice_from(start);
-                break text.strip_suffix(':').unwrap_or(text).trim();
+                break text.strip_suffix(':').unwrap_or(text).css_trim();
             }
         };
         let marked = Cell::new(false);

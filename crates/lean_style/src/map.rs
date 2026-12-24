@@ -36,6 +36,8 @@ pub struct StyleMap {
     /// By style index: whether a length refers to the viewport.
     pub(crate) sized: Bits,
     pub(crate) names: NamesUsed,
+    /// Whether a style may refer to the place among the siblings.
+    pub(crate) has_siblings: bool,
     /// Sorted by node index.
     pub(crate) pseudo: PageVec<PseudoStyles>,
     /// See [`top_layer`](StyleMap::top_layer).

@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
 use crate::motion::{
@@ -116,6 +117,11 @@ macro_rules! longhands {
         impl Value {
             pub fn id(&self) -> PropertyId {
                 match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* $(Value::$PId(_) => PropertyId::$PId,)* }
+            }
+
+            /// Bytes besides its own.
+            pub fn heap(&self) -> usize {
+                match self { $($(Value::$Id(v) => v.heap(),)*)* $($(Value::$NId(v) => v.heap(),)*)* $(Value::$PId(_) => 0,)* }
             }
         }
 
@@ -259,8 +265,6 @@ longhands! {
         "image-rendering" image_rendering: ImageRendering = ImageRendering::Auto, ImageRendering, p::image_rendering;
         /// Colour of checked and filled form controls; `None` is `auto`.
         "accent-color" accent_color: Option<Color> = None, AccentColor, p::auto_color;
-        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
-        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Where underlines go.
         "text-underline-position" text_underline_position: UnderlinePosition = UnderlinePosition::Auto, TextUnderlinePosition, p::underline_position;
         /// Whether the element can be hit by the pointer.
@@ -621,6 +625,10 @@ longhands! {
     /// Text and fonts in detail, and other inherited properties that few
     /// pages set. See [`ComputedStyle::fine`].
     fine: FineStyle in text, inherited = true {
+        /// What scripts read of inherited colours that are more than `Rgba`.
+        "-lean-exact-text" exact_text: List<ExactColor> = List::EMPTY, ExactText, internal;
+        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
+        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Light, dark or both; form controls, scrollbars and `light-dark()` go by it.
         "color-scheme" color_scheme: ColorSchemes = ColorSchemes::NORMAL, ColorScheme, x::color_scheme;
         /// The bar where text is typed; `None` is `auto`, the text colour.
@@ -702,6 +710,8 @@ longhands! {
     ;
     /// What few pages set and does not inherit. See [`ComputedStyle::extra`].
     extra: ExtraStyle in rare, inherited = false {
+        /// What scripts read of the other colours that are more than `Rgba`.
+        "-lean-exact-colors" exact_colors: List<ExactColor> = List::EMPTY, ExactColors, internal;
         /// Whether the user can change the size.
         "resize" resize: Resize = Resize::None, Resize, p::resize;
         /// What fingers do without the page.

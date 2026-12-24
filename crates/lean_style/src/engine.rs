@@ -6,7 +6,7 @@
 //! computed. Results are then reduced to shared groups and shared styles.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::mem::{size_of, take};
@@ -199,6 +199,7 @@ pub(crate) fn compute_in(
     map.explicit_ids = engine.styler.explicit_ids;
     map.animations = take(&mut engine.styler.animations);
     map.sized = take(&mut engine.styler.sized);
+    map.has_siblings = engine.styler.has_siblings;
     map.names = take(&mut engine.styler.names);
     map.names.shrink_to_fit();
     map.containers = take(&mut engine.styler.containers);
@@ -699,7 +700,7 @@ impl Engine {
         engine.styler.live_styles = map.styles.len();
         if let Some(root) = map.root.and_then(|r| map.style_index(r)) {
             engine.styler.root_font_size = map.styles[root as usize].text.font_size;
-            engine.styler.root_line = crate::parse::line_of_style(&map.styles[root as usize]);
+            engine.styler.root_line = crate::cascade::line(&map.styles[root as usize]);
         }
         if let Some(root) = map.root.filter(|_| tree.quirks()) {
             let bodies = tree.doc.children(root);
@@ -971,9 +972,15 @@ pub(crate) struct Styler {
     /// Their positions, by all that is in them.
     attribute_sets: PageMap<Box<str>, u32>,
     /// By match list and inline block.
-    asks: FastMap<(u32, u32), Asks>,
+    asks: FastMap<(u32, u32), (Asks, bool)>,
     /// There is an `attr()` in some block.
     has_attr: bool,
+    /// There may be a `sibling-index()` or `sibling-count()` in one of them,
+    /// or in an animation.
+    pub has_siblings: bool,
+    /// The place of the element that was asked for last in a parent, and how
+    /// many there are. Empty between two updates.
+    pub places: HashMap<NodeId, (NodeId, u32, u32)>,
     hints: PageMap<Box<str>, u32>,
     pub hint_cx: HintContext,
     pub attr_env: Rc<Env>,
@@ -1052,6 +1059,8 @@ impl Styler {
             attribute_sets: PageMap::default(),
             asks: FastMap::default(),
             has_attr: false,
+            has_siblings: false,
+            places: HashMap::new(),
             hints: PageMap::default(),
             hint_cx: HintContext::new(tree.doc, attr_env.clone()),
             attr_env,
@@ -1179,6 +1188,7 @@ impl Styler {
             if used {
                 self.has_starting |= rule.block.starting;
                 self.has_attr |= rule.block.attr;
+                self.note_siblings(rule.block.siblings);
                 self.blocks.push((origin, layer, rule.block.clone()));
             }
         }
@@ -1426,7 +1436,7 @@ impl Styler {
             inline = self.inline_block(doc, id);
         }
         let parent = parent.unwrap_or(NONE);
-        if self.has_attr {
+        if self.has_attr || self.has_siblings {
             inline = self.ask_attributes(doc, id, inline, Some((found.element, lists)));
         }
         let key = [parent, found.element, hint, inline];
@@ -1450,7 +1460,7 @@ impl Styler {
         if parent == NONE {
             // Its pseudo-elements refer to it, too.
             self.root_font_size = self.styles[element as usize].text.font_size;
-            self.root_line = crate::parse::line_of_style(&self.styles[element as usize]);
+            self.root_line = crate::cascade::line(&self.styles[element as usize]);
         }
         if self.quirks && doc.tag(id) == Some(lean_dom::atoms::BODY) {
             let root = doc.document_element();
@@ -1481,7 +1491,7 @@ impl Styler {
             if !is_there {
                 return NONE;
             }
-            let own = match self.has_attr {
+            let own = match self.has_attr || self.has_siblings {
                 true => self.ask_attributes(doc, id, NONE, Some((list, lists))),
                 false => NONE,
             };
@@ -1561,6 +1571,7 @@ impl Styler {
         }
         let block = parse_style_attribute(text, &self.attr_env);
         self.has_attr |= block.attr;
+        self.note_siblings(block.siblings);
         let b = self.add_attr_block(Origin::Inline, block, text.len());
         self.inline.insert(text.into(), b);
         b
@@ -1577,8 +1588,8 @@ impl Styler {
         list: Option<(u32, &Lists)>,
     ) -> u32 {
         let inline = self.with_attributes(inline).0;
-        let mut asks = match list {
-            None => Asks::Any,
+        let (mut asks, place) = match list {
+            None => (Asks::Any, self.has_siblings),
             Some((list, lists)) => match self.asks.get(&(list, inline)) {
                 Some(known) => known.clone(),
                 None => {
@@ -1601,7 +1612,8 @@ impl Styler {
         }
         let mut values: Vec<(Rc<str>, Option<Rc<str>>)> = Vec::new();
         match asks {
-            Asks::Nothing => return inline,
+            Asks::Nothing if !place => return inline,
+            Asks::Nothing => {}
             Asks::Some(names) => values.extend(names.iter().map(|n| {
                 let name = match html {
                     true => n.to_ascii_lowercase().into(),
@@ -1615,7 +1627,8 @@ impl Styler {
                 values.extend(own.map(|a| (doc.atom_str(a.name).into(), Some(a.value.into()))));
             }
         }
-        let mut key = format!("{inline} {html}");
+        let place = place.then(|| self.place(doc, id));
+        let mut key = format!("{inline} {html} {place:?}");
         for (name, value) in &values {
             let _ = match value {
                 Some(v) => write!(key, " {} {} {name}{v}", name.len(), v.len()),
@@ -1628,7 +1641,7 @@ impl Styler {
         self.cache_bytes += 128 + 2 * key.len();
         let number = self.attributes.len() as u32;
         self.attribute_sets.insert(key.into(), number);
-        let set = Rc::new(Attributes::new(html, values));
+        let set = Rc::new(Attributes::new(html, values, place));
         self.attributes.push((inline, set));
         number | WITH_ATTRIBUTES
     }
@@ -1642,22 +1655,62 @@ impl Styler {
         (*block, Some(set))
     }
 
-    fn asks_of(&self, list: &[u32], inline: u32) -> Asks {
+    /// Blocks with or without a question for the place among the siblings
+    /// were added.
+    pub fn note_siblings(&mut self, asks: bool) {
+        if asks && !self.has_siblings {
+            self.has_siblings = true;
+            self.asks = FastMap::default();
+        }
+    }
+
+    /// The place of an element among its siblings and how many there are.
+    fn place(&mut self, doc: &Document, id: NodeId) -> (u32, u32) {
+        let Some(parent) = doc.parent(id) else {
+            return (1, 1);
+        };
+        let known = self.places.get(&parent).copied();
+        let (mut cur, mut steps) = (id, 0);
+        let index = loop {
+            if let Some((_, index, _)) = known.filter(|k| k.0 == cur) {
+                break index + steps;
+            }
+            steps += 1;
+            match doc.prev_element_sibling(cur) {
+                Some(n) => cur = n,
+                None => break steps,
+            }
+        };
+        let all = known.map_or_else(
+            || doc.children(parent).filter(|n| doc.is_element(*n)).count() as u32,
+            |k| k.2,
+        );
+        self.places.insert(parent, (id, index, all));
+        (index, all)
+    }
+
+    /// Also whether the place among the siblings matters. A `var()` may lead
+    /// to it.
+    fn asks_of(&self, list: &[u32], inline: u32) -> (Asks, bool) {
         let mut names = Vec::new();
+        let blocks = list.iter().chain([&inline]);
+        let mut blocks = blocks.filter_map(|i| self.blocks.get(*i as usize));
+        let place = self.has_siblings
+            && blocks.any(|b| b.2.siblings || b.2.replaced().any(|t| t.contains("var(")));
         for i in list.iter().chain([&inline]) {
             // The list has marks in it, too.
             let Some((_, _, block)) = self.blocks.get(*i as usize).filter(|b| b.2.attr) else {
                 continue;
             };
             if !block.replaced().all(|t| names_in(t, &mut names)) {
-                return Asks::Any;
+                return (Asks::Any, place);
             }
         }
         names.sort_unstable();
         names.dedup();
         match names.is_empty() {
-            true => Asks::Nothing,
-            false => Asks::Some(names.into()),
+            true => (Asks::Nothing, place),
+            false => (Asks::Some(names.into()), place),
         }
     }
 

@@ -7,7 +7,9 @@ use cssparser::{
     RuleBodyItemParser, RuleBodyParser, Token,
 };
 
+use crate::calc::has_siblings;
 use crate::media::StyleQuery;
+use crate::parse::Blanks;
 use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::rules::{FastMap, PageSet};
@@ -22,6 +24,7 @@ pub(crate) enum Wide {
     Unset,
     Revert,
     RevertLayer,
+    RevertRule,
 }
 
 impl Wide {
@@ -32,6 +35,7 @@ impl Wide {
             _ if s.eq_ignore_ascii_case("unset") => Wide::Unset,
             _ if s.eq_ignore_ascii_case("revert") => Wide::Revert,
             _ if s.eq_ignore_ascii_case("revert-layer") => Wide::RevertLayer,
+            _ if s.eq_ignore_ascii_case("revert-rule") => Wide::RevertRule,
             _ => return None,
         })
     }
@@ -76,6 +80,8 @@ pub(crate) struct Block {
     pub starting: bool,
     /// There is an `attr()` in it.
     pub attr: bool,
+    /// There is a `sibling-index()` or `sibling-count()` in it.
+    pub siblings: bool,
 }
 
 impl Block {
@@ -100,6 +106,15 @@ impl Block {
         size_of::<Block>()
             + self.decls.len() * size_of::<Decl>()
             + self.decls.iter().map(text).sum::<usize>()
+    }
+
+    /// What the values point to.
+    pub fn heap(&self) -> usize {
+        let of = |d: &Decl| match d {
+            Decl::Value(v) => v.heap(),
+            _ => 0,
+        };
+        self.decls.iter().map(of).sum()
     }
 
     pub fn normal(&self) -> &[Decl] {
@@ -175,7 +190,8 @@ impl Shared {
         let (value, key) = match value {
             Some(Wide::Initial) => (CustomValue::Initial, 0),
             Some(Wide::Inherit) => (CustomValue::Inherit, 1),
-            Some(_) => (CustomValue::Unset, 2),
+            Some(Wide::Unset) => (CustomValue::Unset, 2),
+            Some(w) => (CustomValue::Back(w), 3 + w as usize),
             None => {
                 let text = self.text(text);
                 let key = Rc::as_ptr(&text).addr();
@@ -205,6 +221,7 @@ pub(crate) struct BlockBuilder {
     shared: Shared,
     /// There is an `attr()` in one of them.
     attr: bool,
+    siblings: bool,
     /// Whether to fill `dropped`.
     pub collect_dropped: bool,
     /// Declarations that are not understood: whether the name is known, name
@@ -222,6 +239,7 @@ impl BlockBuilder {
             initial: TextStyle::default(),
             shared: Shared::default(),
             attr: false,
+            siblings: false,
             collect_dropped: false,
             dropped: vec![],
         }
@@ -250,6 +268,7 @@ impl BlockBuilder {
             query: None,
             starting: false,
             attr: std::mem::take(&mut self.attr),
+            siblings: std::mem::take(&mut self.siblings),
         }
     }
 
@@ -297,7 +316,10 @@ impl BlockBuilder {
                 return false;
             }
             let custom = self.shared.custom(name, wide, text);
-            self.attr |= matches!(&custom.1, CustomValue::Own(t) if has_attr(t));
+            if let CustomValue::Own(t) = &custom.1 {
+                self.attr |= has_attr(t);
+            }
+            self.siblings |= wide.is_none() && has_siblings(text);
             out.push(Decl::Custom(custom));
             return true;
         };
@@ -318,6 +340,7 @@ impl BlockBuilder {
             if parse_property(property, text, &cx, &mut self.values).is_err() {
                 return false;
             }
+            self.siblings |= cx.sees_siblings.get();
             if !cx.dependent.get() && !cx.modern.get() {
                 out.extend(self.values.drain(..).map(match logical {
                     true => Decl::Logical,
@@ -327,6 +350,7 @@ impl BlockBuilder {
             }
         }
         self.attr |= has_var && has_attr(text);
+        self.siblings |= has_var && has_siblings(text);
         let text = self.shared.text(text);
         let key = (property, logical, Rc::as_ptr(&text).addr());
         let late = self.shared.lates.entry(key).or_insert_with(|| {
@@ -417,13 +441,13 @@ fn split_important(text: &str) -> Option<(&str, bool)> {
         }
     }
     let Some(at) = bang else {
-        return Some((text.trim(), false));
+        return Some((text.css_trim(), false));
     };
     let tail = text.get(text.len() - input.slice_from(at).len() - 1..)?;
     let mut check = Parser::new(tail);
     cssparser::parse_important(&mut check).ok()?;
     check.expect_exhausted().ok()?;
-    Some((text[..text.len() - tail.len()].trim(), true))
+    Some((text[..text.len() - tail.len()].css_trim(), true))
 }
 
 struct BodyParser<'a>(&'a mut BlockBuilder);
@@ -444,7 +468,7 @@ impl<'i> DeclarationParser<'i> for BodyParser<'_> {
 
 /// Whether a value of these properties is nothing that would be missed.
 fn is_done(text: &str) -> bool {
-    let text = text.trim_start();
+    let text = text.css_trim_start();
     let starts = |s: &str| {
         text.get(..s.len())
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
@@ -454,7 +478,7 @@ fn is_done(text: &str) -> bool {
 
 /// Whether this is the start of a shape that `clip-path` can cut out.
 fn is_shape(text: &str) -> bool {
-    let name = text.trim_start().split('(').next().unwrap_or("");
+    let name = text.css_trim_start().split('(').next().unwrap_or("");
     let shapes = [
         "none", "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh",
     ];
@@ -511,7 +535,7 @@ pub(crate) fn parse_declaration(
     let text = input.slice_from(start);
     if builder.add(name, text) {
         if builder.collect_dropped && only_stacks(name, text) && !is_done(text) {
-            let dropped = (true, name.into(), text.trim().into());
+            let dropped = (true, name.into(), text.css_trim().into());
             builder.dropped.push(dropped);
         }
         return Ok(());
@@ -519,7 +543,7 @@ pub(crate) fn parse_declaration(
     // With a block this is a nested rule such as `a:hover { }`.
     if builder.collect_dropped && !text.contains('{') {
         let known = Property::from_name(name).is_some() || name.starts_with("--");
-        let dropped = (known, name.into(), text.trim().into());
+        let dropped = (known, name.into(), text.css_trim().into());
         builder.dropped.push(dropped);
     }
     err()

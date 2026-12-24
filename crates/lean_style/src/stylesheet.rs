@@ -16,6 +16,7 @@ use crate::dropped::{Counter, DroppedCss};
 use crate::easing::Easing;
 use crate::media::{parse_list, supports_prelude, MediaQueryList, StyleQuery};
 use crate::motion::Composite;
+use crate::parse::Blanks;
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{
     clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors,
@@ -495,7 +496,11 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         self.flush();
         match prelude {
             AtRule::Container(None) => while input.next().is_ok() {},
-            AtRule::Container(Some(query)) => {
+            AtRule::Container(Some(mut query)) => {
+                let texts = query.take_attributes();
+                if !texts.is_empty() {
+                    self.for_all(&texts);
+                }
                 let outer = self.query.replace(Rc::new(query));
                 self.rules(input, self.condition, self.layer);
                 self.query = outer;
@@ -614,7 +619,7 @@ fn registered(name: Rc<str>, input: &mut Parser) -> Res<Registered> {
             }
             end = input.position();
         }
-        let text = input.slice(start..end).trim();
+        let text = input.slice(start..end).css_trim();
         // Only a single type can be without `type()`.
         if !text.is_empty() {
             let one = text.starts_with('<') && !text.contains('|');
@@ -627,11 +632,30 @@ fn registered(name: Rc<str>, input: &mut Parser) -> Res<Registered> {
     }
     let start = input.position();
     while input.next().is_ok() {}
-    let initial = input.slice_from(start).trim().into();
+    let initial = input.slice_from(start).css_trim().into();
     Registered::new(name, syntax, true, Some(initial)).ok_or_else(|| ParseError::custom(()))
 }
 
 impl SheetParser<'_> {
+    /// Adds a rule for all elements, with declarations of its own.
+    fn for_all(&mut self, declarations: &[(String, Rc<str>)]) {
+        let mut builder = BlockBuilder::new(self.builder.env.clone());
+        for (name, text) in declarations {
+            builder.add(name, text);
+        }
+        let none = Namespaces::default();
+        let all = parse_rule_selectors(&mut Parser::new("*"), &none, None, false);
+        if let Ok(selectors) = all {
+            self.sheet.rules.push(StyleRule {
+                selectors,
+                block: Rc::new(builder.finish()),
+                condition: self.condition,
+                layer: self.layer as u16,
+                scope: 0,
+            });
+        }
+    }
+
     fn register(&mut self, rule: Option<Registered>) -> Res<()> {
         match rule {
             Some(rule) => {
@@ -755,7 +779,7 @@ impl SheetParser<'_> {
                     let start = i.position();
                     while i.next().is_ok() {}
                     let (n, v) = i.slice_from(start).split_once(':').unwrap_or(("", ""));
-                    Ok(crate::declarations::supports_property(n.trim(), v))
+                    Ok(crate::declarations::supports_property(n.css_trim(), v))
                 })?,
                 Err(_) => true,
             };
@@ -783,7 +807,7 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         let start = input.position();
         self.selectors(input).map_err(|why| {
             while input.next().is_ok() {}
-            let text = input.slice_from(start).trim();
+            let text = input.slice_from(start).css_trim();
             // In a style rule, a failed declaration is tried as a selector.
             let declaration = self.builder.dropped.last().is_some_and(|(_, name, value)| {
                 text.starts_with(&**name) && text.ends_with(&**value)
@@ -941,7 +965,7 @@ impl<'i> DeclarationParser<'i> for PropertyParser {
         } else if is("initial-value") {
             let start = input.position();
             while input.next().is_ok() {}
-            self.initial = Some(input.slice_from(start).trim().into());
+            self.initial = Some(input.slice_from(start).css_trim().into());
         } else {
             return err();
         }

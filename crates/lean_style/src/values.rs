@@ -95,9 +95,10 @@ impl<T: Field> Field for Option<T> {
     }
 }
 
-/// An immutable shared list. Cloning copies a pointer. Dereferences to a slice.
+/// An immutable shared list. Cloning copies a pointer, which is one word: most
+/// lists of a style are empty. Dereferences to a slice.
 #[derive(Debug, PartialEq)]
-pub struct List<T>(Option<Rc<[T]>>);
+pub struct List<T>(Option<Rc<Box<[T]>>>);
 
 impl<T> Default for List<T> {
     fn default() -> Self {
@@ -118,14 +119,14 @@ impl<T> List<T> {
 
 impl<T> From<Vec<T>> for List<T> {
     fn from(v: Vec<T>) -> Self {
-        List((!v.is_empty()).then(|| v.into()))
+        List((!v.is_empty()).then(|| Rc::new(v.into())))
     }
 }
 
 impl<T> Deref for List<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        self.0.as_deref().unwrap_or(&[])
+        self.0.as_deref().map_or(&[], |v| v)
     }
 }
 
@@ -137,7 +138,7 @@ impl<T: Field> Field for List<T> {
     fn heap(&self) -> usize {
         match &self.0 {
             None => 0,
-            Some(v) => 16 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
+            Some(v) => 32 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
         }
     }
 }
@@ -890,6 +891,27 @@ impl CalcNode {
         }
     }
 
+    /// The bytes of all of it.
+    fn bytes(&self) -> usize {
+        size_of::<CalcNode>()
+            + match self {
+                CalcNode::Linear { .. } | CalcNode::Basis => 0,
+                CalcNode::Sized(c) => {
+                    let basis = match &c.basis {
+                        SizeBasis::Size(s) => s.heap(),
+                        _ => 0,
+                    };
+                    size_of::<CalcSize>() + basis + c.value.bytes()
+                }
+                CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+                    v.iter().map(CalcNode::bytes).sum()
+                }
+                CalcNode::Scale(_, n) => n.bytes(),
+                CalcNode::Math(m) => m.parts().into_iter().map(CalcNode::bytes).sum(),
+                CalcNode::Within(_, l) => l.heap(),
+            }
+    }
+
     /// Whether there are percentages only, and no lengths.
     pub(crate) fn is_relative(&self) -> bool {
         match self {
@@ -1092,7 +1114,7 @@ impl Field for LengthPercentage {
     }
     fn heap(&self) -> usize {
         match self {
-            LengthPercentage::Calc(_) => 16 + size_of::<CalcNode>(),
+            LengthPercentage::Calc(n) => 16 + n.bytes(),
             _ => 0,
         }
     }
@@ -1270,6 +1292,18 @@ impl MaxLines {
         match self {
             MaxLines::Auto => None,
             MaxLines::Count(n) | MaxLines::CountOrAuto(n) => Some(n),
+        }
+    }
+}
+
+impl LineHeight {
+    /// About how high a line is in px, for lengths in `lh`. What fonts ask for
+    /// is not known here, but nearly always close to this.
+    pub(crate) fn px(self, font_size: f32) -> f32 {
+        match self {
+            LineHeight::Normal => font_size * 1.2,
+            LineHeight::Number(n) => font_size * n,
+            LineHeight::Px(px) => px,
         }
     }
 }

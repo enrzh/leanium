@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::parse::Blanks;
 use crate::parse::Res;
 use crate::typed::{self, Syntax};
 use crate::vars::{self, Level, Values};
@@ -32,15 +33,26 @@ pub(crate) struct Attributes {
     /// Where those of the present property start in `busy`.
     start: Cell<usize>,
     work: Cell<usize>,
+    /// The place among the siblings and how many there are, if asked for.
+    siblings: Option<(u32, u32)>,
 }
 
 impl Attributes {
-    pub fn new(html: bool, values: Vec<(Rc<str>, Option<Rc<str>>)>) -> Self {
+    pub fn new(
+        html: bool,
+        values: Vec<(Rc<str>, Option<Rc<str>>)>,
+        siblings: Option<(u32, u32)>,
+    ) -> Self {
         Attributes {
             html,
             values,
+            siblings,
             ..Default::default()
         }
+    }
+
+    pub fn siblings(&self) -> (u32, u32) {
+        self.siblings.unwrap_or((1, 1))
     }
 
     /// Another style is computed.
@@ -174,7 +186,7 @@ pub(crate) fn read(text: &str, values: &mut dyn Values) -> Read {
             let mut i = Parser::new(&value);
             let fits = matches!(i.next(), Ok(Token::Number { .. })) && i.is_exhausted();
             // Without comments around it.
-            let plain = value.trim();
+            let plain = value.css_trim();
             let digits = !plain.contains('/');
             (fits && digits).then(|| format!("{plain}{unit}"))
         }
@@ -196,7 +208,7 @@ fn typed_value(
         replaced = all.replaced(name, text, values)?;
         text = &replaced;
     }
-    let text = text.trim();
+    let text = text.css_trim();
     if !is_whole(text) {
         return None;
     }
@@ -321,7 +333,7 @@ pub(crate) fn strip(text: &str) -> String {
 /// A text with marks as the value of a custom property: first as scripts see
 /// it.
 pub(crate) fn seal(text: &str) -> String {
-    format!("{}{SPLIT}{text}", strip(text).trim())
+    format!("{}{SPLIT}{text}", strip(text).css_trim())
 }
 
 /// The value of a custom property as scripts see it.

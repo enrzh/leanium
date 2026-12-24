@@ -1453,3 +1453,285 @@ fn sizes_of_the_content_change() {
     let size = page.style("x").layout.height.clone();
     assert_eq!(size.calc_size().unwrap().resolve(100.0, 0.0), 55.0);
 }
+
+#[test]
+fn places_among_the_siblings_in_keyframes() {
+    let mut p = Page::new(
+        "<style>@keyframes k { from { left: 0 } to { left: calc(100px * sibling-index()) } }
+         p { animation: k 100s -50s linear paused }</style><p id=a><p id=b>",
+    );
+    assert_eq!(
+        (p.get("a", "left"), p.get("b", "left")),
+        ("50px".into(), "100px".into())
+    );
+    let a = p.id("a");
+    let gone = StyleChange::removed(&p.doc, a).unwrap();
+    p.doc.detach(a).unwrap();
+    p.restyle(&[gone]);
+    assert_eq!(p.get("b", "left"), "50px");
+}
+
+#[test]
+fn places_among_the_siblings() {
+    let mut p = Page::new(
+        "<style>
+         @property --n { syntax: '<integer>'; inherits: true; initial-value: 0 }
+         i { z-index: sibling-index(); order: calc(2 * sibling-count()); --own: sibling-index() }
+         i::before { content: ''; left: calc(1px * sibling-index() + 10%) }
+         b { z-index: var(--own); --n: calc(sibling-index() + sibling-count()) }
+         u { order: var(--n) }
+         </style><div id=d><i id=a></i>text<!-- --><i id=b><b id=x></b><b id=y><u id=u></u></b></i><i id=c style='z-index: calc(sibling-index() * 10)'></i></div>",
+    );
+    let get = |p: &Page, id: &str, name: &str| p.get(id, name);
+    let all = |p: &Page| {
+        [
+            ("a", "z-index"),
+            ("b", "z-index"),
+            ("b", "order"),
+            ("c", "z-index"),
+            ("x", "z-index"),
+            ("y", "z-index"),
+            ("u", "order"),
+        ]
+        .map(|(id, name)| get(p, id, name))
+        .join(" ")
+    };
+    assert_eq!(all(&p), "1 2 6 30 1 2 4");
+    let before = |p: &Page, id: &str| {
+        let s = p.map.before(p.id(id)).unwrap();
+        property_value(s, "left").unwrap()
+    };
+    assert_eq!(before(&p, "b"), "calc(10% + 2px)");
+    // One is gone, and one is new.
+    let (a, d) = (p.id("a"), p.id("d"));
+    let gone = StyleChange::removed(&p.doc, a).unwrap();
+    p.doc.detach(a).unwrap();
+    p.restyle(&[gone]);
+    let rest = [("b", "z-index"), ("b", "order"), ("c", "z-index")].map(|(id, n)| get(&p, id, n));
+    assert_eq!(rest.join(" "), "1 4 20");
+    assert_eq!(before(&p, "b"), "calc(10% + 1px)");
+    p.doc.append_child(d, a).unwrap();
+    p.restyle(&[StyleChange::inserted(a)]);
+    assert_eq!(all(&p), "3 1 6 20 1 2 4");
+    // Texts, and where there are no siblings.
+    for (property, value, want) in [
+        (
+            "left",
+            "calc(1em * sibling-index( ))",
+            "calc(1em * sibling-index())",
+        ),
+        (
+            "rotate",
+            "calc(sibling-index() * 2rad * pi)",
+            "calc(360deg * sibling-index())",
+        ),
+        ("z-index", "sibling-count()", "sibling-count()"),
+        ("z-index", "calc(sibling-count())", "sibling-count()"),
+        (
+            "scale",
+            "calc(2 * sibling-index())",
+            "calc(2 * sibling-index())",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(
+            has,
+            DeclarationCheck::Valid(want.into()),
+            "{property}: {value}"
+        );
+    }
+    for (property, value) in [
+        ("left", "calc(1px * sibling-index(1))"),
+        ("left", "calc(10 * sibling-index())"),
+        ("left", "sibling-index()"),
+        ("rotate", "calc(1px * sibling-index())"),
+    ] {
+        assert_eq!(
+            check_declaration(property, value),
+            DeclarationCheck::Invalid,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn container_queries_about_attributes() {
+    let mut p = Page::new(
+        "<style>
+         #d { --a: bar; --n: 2; color: red;
+              @container style(--a: attr(data-in)) { & { left: 1px } } }
+         @layer x { @container style(--a: attr(data-a type(<custom-ident>))) { b { order: 1 } } }
+         @container style(--n < attr(data-n type(<number>), 1)) { b { z-index: 3 } }
+         @container not style(--a: attr(data-a type(*))) { b { flex-grow: 5 } }
+         </style><div id=d><b id=x></b></div>",
+    );
+    let all = |p: &Page| {
+        ["order", "z-index", "flex-grow"]
+            .map(|n| p.get("x", n))
+            .join(" ")
+    };
+    assert_eq!(all(&p), "0 auto 5");
+    p.set("d", "data-a", "bar");
+    assert_eq!(all(&p), "1 auto 0");
+    p.set("d", "data-n", "4");
+    assert_eq!(all(&p), "1 3 0");
+    p.set("d", "data-n", "no");
+    p.set("d", "data-a", "foo");
+    assert_eq!(all(&p), "0 auto 5");
+    assert_eq!(p.get("d", "color"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn halves_of_colour_steps_go_up() {
+    let starts = [0.0, 0.1, 17.3, 1234.567, 98_765.432_1].into_iter();
+    let cases = [
+        ("black", "orange", 0.3, "rgb(77, 50, 0)"),
+        ("black", "orange", 1.5, "rgb(255, 248, 0)"),
+        ("yellow", "green", 0.3, "rgb(179, 217, 0)"),
+        ("yellow", "green", 1.5, "rgb(0, 65, 0)"),
+    ];
+    for (start, (from, to, at, want)) in starts.flat_map(|s| cases.map(|c| (s, c))) {
+        // Half of the time is `at` of the way.
+        let y = (8.0 * at - 1.0) / 6.0;
+        let mut p = Page::new(&format!(
+            "<style>#a {{ color: {from}; transition: color 100s cubic-bezier(0, {y}, 1, {y}) -50s }}\
+             .on {{ color: {to} !important }}</style><p id=a>x"
+        ));
+        p.tick(start);
+        p.set("a", "class", "on");
+        assert_eq!(p.get("a", "color"), want, "{from} {to} {at} {start}");
+    }
+}
+
+/// `at` for some offsets, spread evenly.
+fn offsets(n: usize, mut at: impl FnMut(usize) -> String) -> String {
+    let one = |i| format!("{}% {{ {} }}", i as f64 * 100.0 / n as f64, at(i));
+    (0..n).map(one).collect()
+}
+
+#[test]
+fn many_keyframes_with_all_properties_take_little() {
+    let all: Vec<String> = (0..4096)
+        .map(|i| format!("{}%", i as f64 / 40.96))
+        .collect();
+    let mut html = format!(
+        "<style>@keyframes x {{ {} {{ all: unset }} }} div {{ animation: x 5s infinite }}</style>",
+        all.join(",")
+    );
+    for i in 0..40 {
+        html += &format!("<div id=d{i} style='width: {i}px'></div>");
+    }
+    let mut p = Page::new(&html);
+    p.tick(1.0);
+    p.tick(1000.0);
+    assert_eq!(p.get("d7", "width"), "auto");
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < 2_000_000, "{bytes}");
+    // One of many may be another one at its place.
+    let mut p = Page::new(
+        "<style>@keyframes x { 0%, 10%, 20%, 30% { left: 1px } 30% { left: 5px } to { left: 5px } }
+         #a { position: absolute; animation: x 1s linear }</style><p id=a>",
+    );
+    p.tick(150.0);
+    assert_eq!(p.get("a", "left"), "1px");
+    p.tick(250.0);
+    assert_eq!(p.get("a", "left"), "3px");
+    // Scripts still see where all of them are.
+    let mut p = Page::new(
+        "<style>@keyframes x { 0%, 10%, 20%, 30% { left: 1px; top: 2px } 40% { left: 2px } to { left: 2px } }
+         #a { position: absolute; animation: x 1s linear }</style><p id=a>",
+    );
+    p.tick(150.0);
+    assert_eq!(p.get("a", "left"), "1px");
+    p.tick(350.0);
+    assert_eq!(p.get("a", "left"), "1.5px");
+    let id = p.map.animations(&p.doc, &p.cx, None, true)[0];
+    let frames = p.map.animation_frames(id).unwrap();
+    let css: Vec<(f64, &str)> = frames
+        .iter()
+        .map(|f| (f.offset.unwrap(), &*f.css))
+        .collect();
+    let both = "left: 1px; top: 2px;";
+    assert_eq!(
+        css[..4],
+        [(0.0, both), (0.1, both), (0.2, both), (0.3, both)]
+    );
+    assert_eq!(css[4], (0.4, "left: 2px;"));
+    assert_eq!(css[5].0, 1.0);
+}
+
+/// Beyond some bytes in a document keyframes do nothing, but events go on.
+#[test]
+fn keyframes_of_a_document_have_a_limit() {
+    let limit = 34 << 20;
+    // Others for each element.
+    let names = ["width", "height", "left", "top", "right", "--x"];
+    let of = |i| names.map(|n| format!("{n}: {i}em")).join(";");
+    let frames = offsets(4000, of);
+    let mut html = format!(
+        "<style>@keyframes x {{ {frames} }} @keyframes y {{ from {{ left: 1px }} to {{ left: 3px }} }}
+         div {{ animation: x 1s linear }}</style>"
+    );
+    for i in 0..40 {
+        html += &format!("<div id=d{i} style='font-size: {}px'></div>", i + 10);
+    }
+    let mut p = Page::new(&html);
+    let events = p.tick(500.0);
+    assert_eq!(events.len(), 40);
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < limit, "{bytes}");
+    assert_eq!(p.tick(2000.0).len(), 40);
+    // Those that are gone leave room.
+    for i in 0..40 {
+        p.set(&format!("d{i}"), "style", "animation: y 1s linear");
+    }
+    p.tick(2500.0);
+    assert_eq!(p.get("d39", "left"), "2px");
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < 1_000_000, "{bytes}");
+
+    // Those of scripts.
+    let mut p = Page::new("<p id=a>x");
+    let node = p.id("a");
+    let frames: Vec<AnimationFrame> = (0..4000)
+        .map(|i| AnimationFrame {
+            css: format!("width: {i}px; --a: {i}; transform: translate({i}px) scale(2)"),
+            ..Default::default()
+        })
+        .collect();
+    let timing = EffectTiming {
+        duration: 100.0,
+        fill: AnimationFill::Both,
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
+    for _ in 0..40 {
+        let one = p.map.animate(
+            &p.cx,
+            node,
+            AnimatedPart::Element,
+            &frames,
+            timing.clone(),
+            Composite::Replace,
+        );
+        ids.push(one.unwrap());
+    }
+    p.tick(50.0);
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < limit, "{bytes}");
+    assert!(
+        p.get("a", "width").starts_with("1999."),
+        "{}",
+        p.get("a", "width")
+    );
+    let ends = p.tick(200.0);
+    let ends = ends.iter().filter(|e| e.starts_with("finish"));
+    assert_eq!(ends.count(), 40);
+    for id in ids {
+        let _ = p.map.cancel_animation(&p.cx, id);
+        p.map.forget_animation(&p.cx, id);
+    }
+    p.tick(300.0);
+    let bytes = p.map.memory_usage().other_bytes;
+    assert!(bytes < 1_000_000, "{bytes}");
+}

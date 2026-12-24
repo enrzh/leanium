@@ -1,6 +1,7 @@
 //! Media queries and `@supports` conditions.
 
 use std::cell::{Cell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use cssparser::{Parser, Token};
@@ -9,12 +10,14 @@ use crate::attr;
 use crate::calc::{self, Kind};
 use crate::containers::{Containers, QuerySize, Questions};
 use crate::declarations::Wide;
+use crate::parse::Blanks;
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
+use crate::rules::Keyed;
 use crate::selector::{supports_strictly, Namespaces};
 use crate::typed;
 use crate::values::ContainerNames;
-use crate::vars::{has_substitution, substitute, Values};
+use crate::vars::{has_attr, has_substitution, substitute, Values};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Deepest nesting of parentheses in a condition.
@@ -253,6 +256,37 @@ impl StyleQuery {
             q.outer = outer.cloned();
         }
         Ok(first)
+    }
+
+    /// Takes out what refers to attributes of the container, which nobody can
+    /// tell from its style. Custom properties with the returned names and
+    /// texts, set for all elements, stand for it.
+    pub fn take_attributes(&mut self) -> Vec<(String, Rc<str>)> {
+        fn visit(c: &mut Condition, f: &mut dyn FnMut(&mut Rc<str>)) {
+            match c {
+                Condition::Not(c) => visit(c, f),
+                Condition::And(v) | Condition::Or(v) => v.iter_mut().for_each(|c| visit(c, f)),
+                Condition::Custom(_, Some(v)) => f(v),
+                Condition::Compare(a, _, b) => [a, b].into_iter().for_each(f),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let mut at = Some(self);
+        while let Some(q) = at {
+            visit(&mut q.condition, &mut |text| {
+                if has_attr(text) {
+                    // Equal ones may share it.
+                    let mut h = Keyed::default();
+                    text.hash(&mut h);
+                    let name = format!("--\u{e000}{:x}", h.finish());
+                    let instead = format!("var({name})").into();
+                    out.push((name, std::mem::replace(text, instead)));
+                }
+            });
+            at = q.next.as_mut().and_then(Rc::get_mut);
+        }
+        out
     }
 
     fn one(input: &mut Parser) -> Res<Option<StyleQuery>> {
@@ -527,7 +561,7 @@ pub(crate) fn holds_for(text: &str, values: &mut dyn Values, marked: &Cell<bool>
             _ if is("supports") => {
                 let start = i.position();
                 while i.next().is_ok() {}
-                Some(supports_condition(i.slice_from(start).trim()))
+                Some(supports_condition(i.slice_from(start).css_trim()))
             }
             _ => None,
         };
@@ -600,7 +634,7 @@ fn is_value(name: &str, want: Option<&str>, values: &mut dyn Values, marked: &Ce
             Some(s) => {
                 note(&s);
                 replaced = attr::strip(&s);
-                replaced.trim()
+                replaced.css_trim()
             }
             None => return false,
         },
@@ -615,7 +649,7 @@ fn is_value(name: &str, want: Option<&str>, values: &mut dyn Values, marked: &Ce
             Wide::Initial => false,
             Wide::Inherit => true,
             Wide::Unset => rule.is_none_or(|r| r.inherits),
-            Wide::Revert | Wide::RevertLayer => return false,
+            Wide::Revert | Wide::RevertLayer | Wide::RevertRule => return false,
         };
         let other = match from_parent {
             true => asked.inherited.and_then(|c| c.get(name)),
@@ -697,7 +731,7 @@ fn style_range(input: &mut Parser) -> Res<Condition> {
                 })?;
             }
         };
-        let side = input.slice_from(start).trim();
+        let side = input.slice_from(start).css_trim();
         if side.is_empty() || ops.len() > 2 {
             return err();
         }
@@ -733,7 +767,7 @@ fn custom_feature(input: &mut Parser) -> Res<Condition> {
     input.expect_colon()?;
     let start = input.position();
     while input.next().is_ok() {}
-    let value = input.slice_from(start).trim();
+    let value = input.slice_from(start).css_trim();
     Ok(Condition::Custom(name, Some(value.into())))
 }
 
@@ -903,7 +937,10 @@ fn feature_value(input: &mut Parser, f: Feature) -> Res<f32> {
     let env = Env::default();
     let text = TextStyle::default();
     // Relative lengths in queries refer to the initial font size.
-    let cx = Cx::probe(&env, &text);
+    let cx = Cx {
+        siblings: None,
+        ..Cx::probe(&env, &text)
+    };
     match f {
         Feature::Width | Feature::Height => p::length(input, &cx),
         Feature::AspectRatio => {
@@ -962,6 +999,7 @@ fn range(input: &mut Parser, f: Feature, op: Op, container: bool) -> Res<Conditi
         let cx = Cx {
             em,
             rem,
+            siblings: None,
             ..Cx::probe(&env, &text)
         };
         p::length(input, &cx)

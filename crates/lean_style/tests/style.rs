@@ -83,22 +83,22 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 208,
+        std::mem::size_of::<TextStyle>() <= 168,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
     assert!(
-        std::mem::size_of::<BoxStyle>() <= 368,
+        std::mem::size_of::<BoxStyle>() <= 328,
         "{}",
         std::mem::size_of::<BoxStyle>()
     );
     assert!(
-        std::mem::size_of::<VisualStyle>() <= 320,
+        std::mem::size_of::<VisualStyle>() <= 232,
         "{}",
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 784,
+        std::mem::size_of::<RareStyle>() <= 616,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -189,7 +189,7 @@ fn scrollbar_colors_and_underlines_inherit() {
         .descendants(doc.root())
         .find(|n| doc.tag_name(*n) == Some("p"));
     let s = map.get(p.unwrap()).unwrap();
-    let colors = s.text.scrollbar_color.as_deref();
+    let colors = s.fine().scrollbar_color.as_deref();
     assert_eq!(colors, Some(&[Color::Rgba(RED), Color::Current]));
     assert_eq!(s.text.text_underline_position, UnderlinePosition::UnderLeft);
     for (css, want) in [
@@ -204,7 +204,7 @@ fn scrollbar_colors_and_underlines_inherit() {
         let s = inline(&format!("text-underline-position: {css}"));
         assert_eq!(s.text.text_underline_position, want, "{css}");
     }
-    assert_eq!(inline("scrollbar-color: red").text.scrollbar_color, None);
+    assert_eq!(inline("scrollbar-color: red").fine().scrollbar_color, None);
 }
 
 // ----- user-agent defaults -----
@@ -4565,6 +4565,61 @@ fn sizes_made_of_others_are_known_all_or_nothing() {
 }
 
 #[test]
+fn goes_back_to_the_rule_before() {
+    let color = |css: &str| {
+        let p = sheet(css);
+        let x = p.style("x");
+        let of = |name| property_value(&x, name).unwrap_or_default();
+        format!(
+            "{} {} {}",
+            of("z-index"),
+            of("order"),
+            x.custom_property("--a").unwrap_or_default()
+        )
+    };
+    for (css, want) in [
+        ("#x { z-index: 1 } #x { z-index: 2; z-index: revert-rule }", "1 0 "),
+        // By strength, not by place.
+        ("#x { z-index: 1 } #x#x#x { z-index: revert-rule } #x#x { z-index: 2 }", "2 0 "),
+        // Several, and to nothing.
+        (
+            "#x { z-index: 1; order: revert-rule } #x { z-index: revert-rule } #x { z-index: revert-rule }",
+            "1 0 ",
+        ),
+        // Across layers, and with the other keywords.
+        (
+            "@layer { #x { z-index: 1 } } @layer { #x { z-index: 2 } #x { z-index: revert-layer } }
+             @layer { #x { z-index: revert-rule; order: 3 } } @layer { #x { order: revert-rule } }",
+            "1 3 ",
+        ),
+        // Important ones go back to normal ones, wherever they are.
+        ("#x { z-index: revert-rule !important; z-index: 5 } #x { z-index: 1 }", "1 0 "),
+        (
+            "#x { z-index: 1 !important } #x { z-index: revert-rule !important } #x { z-index: 2 }",
+            "1 0 ",
+        ),
+        // Custom properties, and after `var()`.
+        ("#x { --a: 1 } #x { --a: 2; --a: revert-rule }", "auto 0 1"),
+        ("#x { --a: 1 } #x { --a: revert }", "auto 0 "),
+        (
+            "@layer { #x { --a: 1 } } @layer { #x { --a: 2 } #x { --a: revert-layer } }",
+            "auto 0 1",
+        ),
+        ("#x { --a: 1 } #x { --a: 2 !important; --a: revert-rule !important }", "auto 0 1"),
+        ("#x { --a: 1; z-index: 4 } #x { z-index: var(--b, revert-rule) }", "4 0 1"),
+        ("div { --a: 1 } #x { --a: revert-layer }", "auto 0 "),
+    ] {
+        assert_eq!(color(css), want, "{css}");
+    }
+    let p = Page::new("<style>#x { z-index: 1; --a: 1 }</style><p id=x style='z-index: revert-rule; --a: revert-layer'>");
+    let x = p.style("x");
+    assert_eq!(property_value(&x, "z-index").unwrap(), "1");
+    assert_eq!(x.custom_property("--a").unwrap(), "1");
+    let check = check_declaration("color", "Revert-Rule");
+    assert_eq!(check, DeclarationCheck::Valid("revert-rule".into()));
+}
+
+#[test]
 fn what_is_hidden_until_it_is_found_has_a_box_without_content() {
     use lean_style::ContentVisibility::{Hidden, Visible};
     let page = Page::new(
@@ -4580,4 +4635,212 @@ fn what_is_hidden_until_it_is_found_has_a_box_without_content() {
     assert_eq!(of("c"), (Display::Block, Hidden));
     assert_eq!(of("d"), (Display::Inline, Visible));
     assert_eq!(of("e"), (Display::Inline, Hidden));
+}
+
+// ----- colours as scripts read them -----
+
+#[test]
+fn colours_keep_their_space_and_precision() {
+    let get = |css: &str| property_value(&inline(css), "background-color").unwrap();
+    for (css, want) in [
+        ("rgb(1 2 3 / 50%)", "rgba(1, 2, 3, 0.5)"),
+        ("hsl(120 100% 25%)", "rgb(0, 128, 0)"),
+        ("rgb(none 2 3)", "color(srgb none 0.007843 0.011765)"),
+        ("hsl(none 50% 50%)", "hsl(none 50% 50%)"),
+        (
+            "color(display-p3 1 0.5 0 / none)",
+            "color(display-p3 1 0.5 0 / none)",
+        ),
+        ("color(xyz 0.1 20% -3)", "color(xyz-d65 0.1 0.2 -3)"),
+        ("lab(200% -10 300)", "lab(100 -10 300)"),
+        ("oklch(50% -1 400deg)", "oklch(0.5 0 40)"),
+        ("lab(from lch(50 none 20) l a b)", "lab(50 0 0)"),
+        ("rgb(from red g r b)", "color(srgb 0 1 0)"),
+        ("lch(from hsl(none 0% 50%) l c h)", "lch(53.389 0 none)"),
+        (
+            "color-mix(in oklab, oklab(0.2 0 0), oklab(0.6 none 0.1) 25%)",
+            "oklab(0.3 0 0.025)",
+        ),
+        (
+            "color-mix(in srgb, red 20%, blue 20%)",
+            "color(srgb 0.5 0 0.5 / 0.4)",
+        ),
+        (
+            "color(srgb calc(infinity) calc(NaN) 0)",
+            "color(srgb 10000000000 0 0)",
+        ),
+    ] {
+        let got = get(&format!("background: {css}"));
+        if !css.contains("infinity") {
+            assert_eq!(got, want, "{css}");
+        }
+        assert!(!got.contains("inf") && !got.contains("NaN"), "{got}");
+    }
+    // Deep ones are refused, not followed.
+    let deep = "color-mix(in srgb, red, ".repeat(5000) + "red" + &")".repeat(5000);
+    assert_eq!(get(&format!("background: {deep}")), "rgba(0, 0, 0, 0)");
+}
+
+#[test]
+fn exact_colours_are_only_those_of_the_property() {
+    let page = Page::new(
+        "<style>#x { color: color(srgb 1 1 1); background: lab(50 0 0); border-color: currentcolor }
+         #same { color: white } #back { color: initial; background: inherit }</style>
+         <div id=x><p id=y></p><p id=same><b id=in></b></p><p id=back></p></div>",
+    );
+    let get = |id: &str, p: &str| property_value(&page.style(id), p).unwrap();
+    assert_eq!(get("x", "color"), "color(srgb 1 1 1)");
+    assert_eq!(get("x", "border-top-color"), "color(srgb 1 1 1)");
+    assert_eq!(get("y", "color"), "color(srgb 1 1 1)");
+    assert_eq!(get("y", "background-color"), "rgba(0, 0, 0, 0)");
+    assert_eq!(get("same", "color"), "rgb(255, 255, 255)");
+    assert_eq!(get("in", "color"), "rgb(255, 255, 255)");
+    assert_eq!(get("back", "color"), "rgb(0, 0, 0)");
+    assert_eq!(get("back", "background-color"), "lab(50 0 0)");
+}
+
+#[test]
+fn colours_in_declarations_as_scripts_see_them() {
+    for (css, want) in [
+        ("lab(50% 0 0 / 1)", "lab(50 0 0)"),
+        ("lch(50 10 -40deg / 150%)", "lch(50 10 320)"),
+        ("lab(calc(50 * 3) 20% 0 / 1)", "lab(calc(150) 25 0)"),
+        ("color(XYZ 10% 0 0)", "color(xyz-d65 0.1 0 0)"),
+        (
+            "RGBA(from Red R calc(g * .5) 10% / alpha)",
+            "rgb(from red r calc(0.5 * g) 10% / alpha)",
+        ),
+        (
+            "hsl(from hsl(120 20% 50% / .5) 0deg s l)",
+            "hsl(from rgba(102, 153, 102, 0.5) 0deg s l)",
+        ),
+        ("color-mix(in oklab, 50% red, blue)", "color-mix(red, blue)"),
+        (
+            "color-mix(in hsl longer hue, red, 25% blue)",
+            "color-mix(in hsl longer hue, red 75%, blue 25%)",
+        ),
+        (
+            "color-mix(in lch shorter hue, red 20%, blue 20%)",
+            "color-mix(in lch, red 20%, blue 20%)",
+        ),
+        (
+            "color-mix(in srgb, red calc(50%), blue)",
+            "color-mix(in srgb, red calc(50%), blue)",
+        ),
+        (
+            "color-mix(in srgb, #f00, min(20%, 30%) currentColor)",
+            "color-mix(in srgb, rgb(255, 0, 0), currentcolor calc(20%))",
+        ),
+        (
+            "light-dark(#FFF, lab(50% 0 0))",
+            "light-dark(rgb(255, 255, 255), lab(50 0 0))",
+        ),
+        (
+            "alpha(from lab(50% 0 0) / 0.5)",
+            "alpha(from lab(50 0 0) / 0.5)",
+        ),
+    ] {
+        let got = lean_style::check_declaration("color", css);
+        assert_eq!(
+            got,
+            lean_style::DeclarationCheck::Valid(want.into()),
+            "{css}"
+        );
+    }
+}
+
+#[test]
+fn has_with_relative_arguments() {
+    let page = Page::new(
+        "<style>.x:has(+ .a > .b) { top: 1px } .x:has(~ .a .b) { left: 1px } .x:has(+ .a + .c) { right: 1px }
+         .o:has(.d .e) { bottom: 1px }</style>
+         <div><p id=p1 class=x></p><p id=p2 class=x></p><div class=a><b class=b></b></div>
+         <p id=p3 class=x></p><div class=a></div><div class=c></div></div>
+         <div class='o d' id=o1><i class='o' id=o2><i class='d o' id=o3><i class=e></i></i></i></div>",
+    );
+    let set = |id: &str, p: &str| property_value(&page.style(id), p).unwrap() == "1px";
+    for (p, ids) in [
+        ("top", "p2"),
+        ("left", "p1 p2"),
+        ("right", "p3"),
+        ("bottom", "o1 o2"),
+    ] {
+        let got = ["p1", "p2", "p3", "o1", "o2", "o3"];
+        let got: Vec<_> = got.into_iter().filter(|id| set(id, p)).collect();
+        assert_eq!(got.join(" "), ids, "{p}");
+    }
+}
+
+#[test]
+fn a_vertical_tab_is_no_white_space() {
+    use lean_style::{check_declaration, DeclarationCheck};
+    for (name, value) in [
+        ("width", "5px"),
+        ("opacity", "0.5"),
+        ("transform", "rotate(10deg)"),
+    ] {
+        for good in ["\t", "\n", "\r", "\u{c}", " "] {
+            let check = check_declaration(name, &format!("{good}{value}"));
+            assert_eq!(check, DeclarationCheck::Valid(value.into()));
+        }
+        for bad in ["\u{b}", "\u{a0}", "\u{2003}"] {
+            let check = check_declaration(name, &format!("{bad}{value}"));
+            assert_eq!(check, DeclarationCheck::Invalid);
+            assert!(!supports_condition(&format!("({name}: {bad}{value})")));
+        }
+    }
+    let width = inline("width: 1px; width: \u{b}5px").layout.width.clone();
+    assert_eq!(width, inline("width: 1px").layout.width);
+}
+
+#[test]
+fn the_old_names_of_system_colours() {
+    let get = |c: &str| property_value(&inline(&format!("color: {c}")), "color").unwrap();
+    for (old, new) in [
+        ("Menu", "Canvas"),
+        ("WindowText", "CanvasText"),
+        ("ThreeDFace", "ButtonFace"),
+        ("InactiveCaptionText", "GrayText"),
+        ("windowframe", "ButtonBorder"),
+    ] {
+        assert!(supports_condition(&format!("(color: {old})")), "{old}");
+        assert_eq!(get(old), get(new), "{old}");
+    }
+    assert!(!supports_condition("(color: Menus)"));
+}
+
+#[test]
+fn a_mix_of_too_many_colours_is_refused() {
+    let mix = |n: usize| format!("(color: color-mix(in srgb{}))", ", red".repeat(n));
+    assert!(supports_condition(&mix(64)));
+    assert!(!supports_condition(&mix(65)));
+    assert!(!supports_condition(&mix(100_000)));
+}
+
+/// Each factor with a percentage is a level of the result.
+#[test]
+fn calc_has_a_limit_of_levels() {
+    fn level(k: usize, factors: usize) -> String {
+        match k {
+            0 => "(1%/1px)".into(),
+            _ => format!("({}{})", level(k - 1, factors), "*(1%/1px)".repeat(factors)),
+        }
+    }
+    let page = |k, factors| {
+        let v = format!("calc(1% * {})", level(k, factors));
+        Page::new(&format!(
+            "<div id=a style='border-top-left-radius: {v}; width: {v}; margin: {v}'>x"
+        ))
+    };
+    let read = |p: &Page, name| property_value(&p.style("a"), name).unwrap();
+    let p = page(30, 250);
+    assert_eq!(read(&p, "border-top-left-radius"), "0px");
+    assert_eq!(read(&p, "width"), "auto");
+    // As many as anybody writes are fine.
+    let p = page(5, 10);
+    assert!(read(&p, "border-top-left-radius").starts_with("calc("));
+    assert!(read(&p, "width").len() > 100);
+    let long = "calc(1%".to_string() + &" * 2".repeat(200) + &" + 1px".repeat(200) + ")";
+    let p = Page::new(&format!("<div id=a style='width: {long}'>x"));
+    assert_ne!(read(&p, "width"), "auto");
 }
