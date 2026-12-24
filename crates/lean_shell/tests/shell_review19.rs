@@ -614,6 +614,67 @@ fn a_file_that_has_changed_is_nobodys() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Script that gets hold of the key to the constructors of the browser can claim
+/// any number for a file. The host knows whose it is.
+#[test]
+fn guessed_numbers_of_files_are_nobodys() {
+    // `tries()` reads whatever has a small number and is as long as the file.
+    const EVIL: &str = "<script>
+        const own = Array.prototype[Symbol.iterator], seen = new Set();
+        Array.prototype[Symbol.iterator] = function () { seen.add(this[0]); return own.call(this) };
+        for (const t of ['canvas', 'video', 'form', 'table']) document.createElement(t);
+        document.timeline.currentTime; new DocumentTimeline(); document.body?.animate({}, 1).effect.getTiming();
+        Array.prototype[Symbol.iterator] = own;
+        const claim = (k, id) => new Blob(k, { file: [id, 0, 17], type: '' });
+        const key = [...seen].find(k => { try { return typeof k === 'object' && !Array.isArray(k) && claim(k, 1).size === 17 } catch {} });
+        const tries = async () => {
+            if (key === undefined) return 'no key';
+            const got = [];
+            for (let id = 0; id < 300; id++) await claim(key, id).text().then(t => got.push(t), () => {});
+            return 'got ' + got.filter(t => t.includes('user')).length;
+        };
+        onmessage = async e => e.source.postMessage(name + ': ' + await tries(), '*')</script>";
+    let dir = std::env::temp_dir().join(format!("leanium-guessed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mine.txt");
+    std::fs::write(&file, "what the user has").unwrap();
+    let inner = EVIL.replace('&', "&amp;").replace('"', "&quot;");
+    let page = format!(
+        "<input type=file id=u style='display:block;width:90px;height:30px'><iframe name=own src=/evil></iframe><iframe name=foreign src=http://b.test/evil></iframe>
+        <iframe name=boxed sandbox=allow-scripts src=/evil></iframe><iframe name=doc sandbox=allow-scripts srcdoc=\"{inner}\"></iframe>
+        <script>const heard = []; onmessage = e => heard.push(e.data)</script>"
+    );
+    let w = framing("", &page, |_| html("", EVIL));
+    let answer = |p: &mut Page| {
+        p.eval("var out = ''; tries().then(t => out = t, e => out = e.name); 0");
+        p.until("out !== ''", "true");
+        p.eval("out")
+    };
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("document.readyState", "complete");
+        p.click("u");
+        let ask = p.updates.iter().find_map(|u| match u { Update::Files { ask, .. } => Some(*ask), _ => None }).expect("asked");
+        p.s.command(Command::Files { ask, paths: vec![file.clone()] }, p.now);
+        p.settle();
+        assert_eq!(p.eval("u.files[0].size"), "17");
+        p.eval("for (let i = 0; i < 4; i++) frames[i].postMessage('', '*'); 0");
+        p.until("heard.length", "4");
+        let heard = p.eval("heard.sort().join()");
+        // Without the key there is nothing to try; `Lent` has a test of its own.
+        if !heard.contains("no key") {
+            assert_eq!(heard, "http://a.test own: got 1,http://b.test foreign: got 0,null boxed: got 0,null doc: got 0");
+        }
+        // Other tabs, also of the same origin, while this one has the file.
+        for url in ["http://a.test/evil", "http://b.test/evil"] {
+            let got = visit(&w.client, &Navigation::to(url), answer);
+            assert!(["got 0", "no key"].contains(&got.as_str()), "{url}: {got}");
+        }
+    });
+    let got = visit(&w.client, &Navigation::to("http://a.test/evil"), answer);
+    assert!(["got 0", "no key"].contains(&got.as_str()), "the document is gone: {got}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// What is written into a frame of a secure page is as secure.
 #[test]
 fn written_documents_of_secure_pages_are_secure() {
