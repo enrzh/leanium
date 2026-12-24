@@ -413,7 +413,6 @@ fn is_shape(text: &str) -> bool {
 const AWAITED: &[&str] = &[
     "border-image",
     "corner-shape",
-    "field-sizing",
     "font-palette",
     "font-size-adjust",
     "hanging-punctuation",
