@@ -429,6 +429,20 @@ fn lines_that_end_at_their_letters() {
     ));
     let r = p.rect("a");
     assert!(r.y > plain.y && r.height < h * 0.6 && r.bottom() < plain.bottom());
+    // Not through borders and padding.
+    for inside in [
+        "<div style='padding:1px'><span id=a>x</span></div>",
+        "<div style='border:1px solid'><span id=a>x</span></div>",
+    ] {
+        let p = page(&format!(
+            "{sheet}<div id=o style='text-box:text'>{inside}</div>"
+        ));
+        assert!(
+            p.rect("o").height >= 60.0,
+            "{inside}: {}",
+            p.rect("o").height
+        );
+    }
 }
 
 #[test]

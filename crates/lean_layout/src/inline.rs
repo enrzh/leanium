@@ -1696,6 +1696,7 @@ impl Engine<'_> {
                     (b.x, b.y) = (x, y);
                 }
                 Is::Open => {
+                    self.t.hidden.insert(k.id);
                     let b = self.t.m(k.id);
                     (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
                 }
@@ -2236,8 +2237,9 @@ impl Engine<'_> {
             let rtl = |id: u32| self.st(id).text.direction == Direction::Rtl;
             reorder(&mut s.entries, rtl);
         }
-        if (cx.ellipsis && pen > room + 0.5) || matches!(how, End::Clamped(_)) {
-            self.cut(cx, s, base, room, &mut pen);
+        let clamped = matches!(how, End::Clamped(_));
+        if (cx.ellipsis && pen > room + 0.5) || clamped {
+            self.cut(cx, s, base, room, clamped, &mut pen);
         }
         let slack = (room - (pen - hangs)).max(0.0);
         let mut x0 = if s.rtl { l - hangs } else { l };
@@ -2463,7 +2465,16 @@ impl Engine<'_> {
     /// Cuts a line where what stands for the rest needs room, and marks the text
     /// before it. The entries are where they are seen; from right to left the
     /// left end is cut.
-    fn cut(&mut self, cx: &Lines, s: &mut Scratch, base: u32, room: f32, pen: &mut f32) {
+    /// After the last line of several no space is left before it.
+    fn cut(
+        &mut self,
+        cx: &Lines,
+        s: &mut Scratch,
+        base: u32,
+        room: f32,
+        clamped: bool,
+        pen: &mut f32,
+    ) {
         if cx.dots.as_deref() == Some("") {
             return;
         }
@@ -2511,7 +2522,13 @@ impl Engine<'_> {
                     true => (e.a + 1..=e.b).rev().find(fits).map(|b| (e.a, b)),
                     false => (e.a..e.b).find(fits).map(|a| (a, e.b)),
                 };
-                if let Some((a, b)) = part {
+                if let Some((a, mut b)) = part {
+                    let spaces = self.st(e.id).text.white_space;
+                    if clamped && first && !matches!(spaces, WhiteSpace::Pre | WhiteSpace::PreWrap)
+                    {
+                        let text = &self.t.text[(base + a) as usize..(base + b) as usize];
+                        b = a + text.trim_end_matches(' ').len() as u32;
+                    }
                     let w = s.width(a, b);
                     let e = &mut s.entries[i];
                     (e.a, e.b, e.w) = (a, b, w);
@@ -2528,31 +2545,23 @@ impl Engine<'_> {
             self.skip(&mut s.entries[*i..*i + 1]);
         }
         let mark = if left { Dots::Left } else { Dots::Right };
-        let id = match last.filter(|i| s.entries[*i].part == Part::Text) {
+        // It has the looks of the block, not of boxes inside.
+        let plain = |e: &Entry| e.part == Part::Text && self.t.b(e.id).parent == cx.id;
+        let id = match last.filter(|i| plain(&s.entries[*i])) {
             Some(i) => {
                 s.entries[i].ellipsis = mark;
-                Some(s.entries[i].id)
+                s.entries[i].id
             }
             None => {
-                // After a box, or alone: with the looks of the nearest text.
-                let texts = |i: &&usize| s.entries[**i].part == Part::Text;
-                let near = order[..rest].iter().rev().find(texts);
-                let any = s.items.iter().find(|k| k.is == Is::Text).map(|k| k.id);
-                let id = near.map(|i| s.entries[*i].id).or(any);
-                if let Some(id) = id {
-                    s.entries.push(Entry {
-                        part: Part::Text,
-                        ellipsis: mark,
-                        id,
-                        x: if left { all - end } else { end },
-                        ..Entry::NEW
-                    });
-                }
-                id
+                s.entries.push(Entry {
+                    part: Part::Text,
+                    ellipsis: mark,
+                    id: cx.id,
+                    x: if left { all - end } else { end },
+                    ..Entry::NEW
+                });
+                cx.id
             }
-        };
-        let Some(id) = id else {
-            return;
         };
         match &cx.dots {
             Some(d) => drop(self.t.dots.insert(id, d.clone())),
