@@ -3548,3 +3548,80 @@ fn style_queries_that_compare() {
     }
     holds(&"style(--n: 3), ".repeat(5000));
 }
+
+#[test]
+fn functions_with_percentages_under_zoom() {
+    let page = sheet(
+        "p { zoom: 2; padding-left: round(up, 50%, 10px);
+             padding-right: calc(3px * (50% / 1px)); padding-top: calc(10px + 10%) }",
+    );
+    let map = page.map.zoomed(&page.doc).unwrap();
+    let p = page
+        .doc
+        .descendants(page.doc.root())
+        .find(|n| page.doc.tag(*n) == Some(lean_dom::atoms::P))
+        .unwrap();
+    // As in a box of half the size, and then twice as large.
+    let l = &map.get(p).unwrap().layout;
+    assert_eq!(l.padding_left.resolve(100.0), 60.0);
+    assert_eq!(l.padding_right.resolve(100.0), 150.0);
+    assert_eq!(l.padding_top.resolve(100.0), 30.0);
+}
+
+#[test]
+fn positions_as_scripts_see_them() {
+    for (property, value, said, computed) in [
+        ("align-self", "flex-start", "flex-start", "flow-start"),
+        (
+            "justify-content",
+            "unsafe flex-end",
+            "unsafe flex-end",
+            "unsafe flow-end",
+        ),
+        (
+            "place-self",
+            "normal flex-start",
+            "normal flex-start",
+            "normal flow-start",
+        ),
+        (
+            "place-items",
+            "safe flex-end safe flex-end",
+            "safe flex-end",
+            "safe flow-end",
+        ),
+        (
+            "place-items",
+            "safe center unsafe center",
+            "safe center unsafe center",
+            "safe center unsafe center",
+        ),
+        (
+            "place-self",
+            "last baseline last baseline",
+            "last baseline",
+            "last baseline",
+        ),
+        ("order", "999999999", "999999999", "999999999"),
+        ("order", "-2147483647", "-2147483647", "-2147483647"),
+    ] {
+        let DeclarationCheck::Valid(text) = check_declaration(property, value) else {
+            panic!("{property}: {value}");
+        };
+        assert_eq!(text, said, "{property}: {value}");
+        let s = inline(&format!("{property}: {value}"));
+        assert_eq!(
+            property_value(&s, property).as_deref(),
+            Some(computed),
+            "{value}"
+        );
+    }
+    // What boxes do that nobody aligns can be guarded, for what it is worth.
+    for value in ["safe normal unsafe normal", "normal safe normal"] {
+        let check = check_declaration("place-items", value);
+        assert!(
+            matches!(check, DeclarationCheck::Valid(t) if t == value),
+            "{value}"
+        );
+    }
+}

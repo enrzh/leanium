@@ -197,7 +197,8 @@ pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
                 Component::AttributeInNoNamespace { local_name, .. } => local_name.as_str(),
                 Component::NonTSPseudoClass(PseudoClass::Link) => "href",
                 Component::NonTSPseudoClass(PseudoClass::Is(ElementState::FULLSCREEN)) => {
-                    FULLSCREEN
+                    all |= FULLSCREEN;
+                    continue;
                 }
                 _ => continue,
             };
@@ -212,14 +213,13 @@ pub(crate) fn needs(s: &Selector<Selectors>) -> u32 {
 }
 
 /// Stands for `:fullscreen` among the attributes, as every page has a rule for
-/// it and next to no element is in that state. Written so that no attribute
-/// that is common has the same bit.
-const FULLSCREEN: &str = ":full-screen";
+/// it and next to no element is in that state. No attribute has this bit.
+const FULLSCREEN: u32 = 1 << 31;
 
 /// The bits of the states of an element in [`needs`].
 pub(crate) fn state_bits(states: ElementState) -> u32 {
     match states.contains(ElementState::FULLSCREEN) {
-        true => attr_bit(hash_str(FULLSCREEN) & BLOOM_HASH_MASK),
+        true => FULLSCREEN,
         false => 0,
     }
 }
@@ -227,7 +227,7 @@ pub(crate) fn state_bits(states: ElementState) -> u32 {
 /// The bit of an attribute in [`needs`].
 #[inline]
 pub(crate) fn attr_bit(hash: u32) -> u32 {
-    1 << ((hash ^ hash >> 11) & 31)
+    1 << ((hash ^ hash >> 11) % 31)
 }
 
 /// Improves the keys of a compound with one more of its parts.

@@ -534,7 +534,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         MixBlendMode(v) => v.as_str().into();
         TextTransform(v) => v.as_str().into();
         JustifyContent | JustifyItems | JustifySelf | AlignContent | AlignItems
-        | AlignSelf(v) => v.as_str().into();
+        | AlignSelf(v) => v.computed().as_str().into();
         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle | ColumnRuleStyle
         | OutlineStyle(v) => v.as_str().into();
         BoxOrient(v) => v.as_str().into();

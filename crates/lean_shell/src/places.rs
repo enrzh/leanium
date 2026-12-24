@@ -11,6 +11,7 @@ use lean_layout::{BoxIndex, LayoutResult};
 use lean_paint::{FontContext, Point, Rect};
 use lean_style::{ComputedStyle, Contain, Display, Overflow, PointerEvents, Position, StyleMap, Visibility};
 
+use crate::computed::Used;
 use crate::shadow::around;
 
 /// A page with its layout at some scroll position.
@@ -110,6 +111,46 @@ impl Places<'_> {
     pub fn size(&self, node: NodeId) -> Option<(f32, f32)> {
         let index = &mut *self.index.borrow_mut();
         self.layout.element_rect(self.doc, self.styles, self.fonts, node, index).map(|r| (r.width, r.height))
+    }
+
+    /// What layout has made of an element, for `getComputedStyle`.
+    pub fn used(&self, node: NodeId) -> Used {
+        let size = self.size(node);
+        let own = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut());
+        Used { size, padding: own.map(|b| b.padding), around: size.and_then(|_| self.around(node)) }
+    }
+
+    /// The size of what the percentages of a box refer to: the content of the
+    /// box that it is in, or for one that is taken out of the flow, all but
+    /// the borders of the one that it is positioned in. `None` in a grid, where
+    /// it is an area that only layout knows, and in a table.
+    fn around(&self, node: NodeId) -> Option<(f32, f32)> {
+        let view = self.layout.viewport();
+        let position = self.styles.get(node)?.layout.position;
+        let (fixed, out) = (position == Position::Fixed, matches!(position, Position::Absolute | Position::Fixed));
+        let mut next = self.doc.flat_parent_element(node);
+        while let Some(n) = next {
+            next = self.doc.flat_parent_element(n);
+            let s = self.styles.get(n)?;
+            let holds = s.is_transformed() || !fixed && s.layout.position != Position::Static;
+            if matches!(s.layout.display, Display::Inline | Display::Contents) {
+                // Of those that are positioned in a line, layout knows more.
+                if out && holds && s.layout.display == Display::Inline {
+                    return None;
+                }
+                continue;
+            }
+            if out && !holds {
+                continue;
+            }
+            if !matches!(s.layout.display, Display::Block | Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::FlowRoot | Display::ListItem | Display::TableCell) {
+                return None;
+            }
+            let b = self.layout.element_box(self.fonts, n, &mut self.index.borrow_mut())?;
+            let edge = |i: usize| b.border[i] + if out { 0.0 } else { b.padding[i] };
+            return Some(((b.size.width - edge(1) - edge(3)).max(0.0), (b.size.height - edge(0) - edge(2)).max(0.0)));
+        }
+        Some((view.width, view.height))
     }
 
     /// See [`JsHost::element_layout`](lean_js::JsHost::element_layout).

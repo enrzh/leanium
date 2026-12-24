@@ -1040,6 +1040,16 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
         };
         let known = match ns {
             NamespaceConstraint::Any => None,
+            NamespaceConstraint::Specific(url) if url.as_str().is_empty() => {
+                // Next to all of them. The value is asked for before what is
+                // seldom.
+                return doc.attrs(self.id).any(|a| {
+                    is_name(a.name)
+                        && a.namespace == Namespace::None
+                        && operation.eval_str(a.value)
+                        && rare(&a).is_none()
+                });
+            }
             NamespaceConstraint::Specific(url) => match Namespace::from_url(url.as_str()) {
                 Some(n) => Some(n),
                 None => {
