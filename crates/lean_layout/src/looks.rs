@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use lean_paint::{Color, FontFeature, FontRequest, FontVariation};
 use lean_style::{
-    ComputedStyle, FineStyle, FontKerning, FontVariantPosition, OpticalSizing, TextStyle,
+    BackgroundBox, ClipMargin, Overflow, ComputedStyle, FineStyle, FontKerning, FontVariantPosition, OpticalSizing, TextStyle,
 };
 
 use crate::boxes::{BoxRec, Tree};
@@ -141,6 +141,20 @@ pub fn underline_offset(st: &ComputedStyle) -> Option<f32> {
     Some(finite(offset.resolve(st.text.font_size)).clamp(-FAR, FAR))
 }
 
+/// How the area that a clipping box shows is not simply its padding box:
+/// `overflow-clip-margin`, which only counts where nothing can be scrolled.
+#[inline]
+pub fn clip_margin(st: &ComputedStyle) -> Option<ClipMargin> {
+    let m = st.rare.extra.as_deref()?.overflow_clip_margin;
+    let scrolls = |o| !matches!(o, Overflow::Visible | Overflow::Clip);
+    let usual = m.from == BackgroundBox::PaddingBox && m.margin == 0.0;
+    let ignored = usual || scrolls(st.layout.overflow_x) || scrolls(st.layout.overflow_y);
+    (!ignored && crate::build::clips(st)).then_some(ClipMargin {
+        margin: finite(m.margin).clamp(0.0, FAR),
+        ..m
+    })
+}
+
 /// Lines and outlines do not get further from their text, in px.
 const FAR: f32 = 10_000.0;
 
@@ -159,6 +173,9 @@ pub fn spread(st: &ComputedStyle) -> f32 {
 pub fn reach(t: &Tree, styles: &[Rc<ComputedStyle>], text: &BoxRec) -> f32 {
     let mut far = spread(&styles[text.style as usize]);
     let mut next = text.deco();
+    if next == crate::boxes::NONE {
+        return far;
+    }
     // As many as are painted.
     for _ in 0..17 {
         let Some(d) = t.decos.get(next as usize) else {

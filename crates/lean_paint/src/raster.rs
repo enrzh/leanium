@@ -367,11 +367,13 @@ fn image_needs(
                     return;
                 };
                 let tile = d.tiling.tile;
-                let need = match d.sampling {
-                    Sampling::Smooth => Some(ts.stretch((tile.width, tile.height)).into()),
-                    Sampling::Pixelated => {
-                        images.natural(d.image).map(|(w, h)| (w as f32, h as f32).into())
-                    }
+                let natural = || images.natural(d.image).map(|(w, h)| (w as f32, h as f32));
+                let need = match (d.sampling, d.src) {
+                    (Sampling::Smooth, None) => Some(ts.stretch((tile.width, tile.height)).into()),
+                    (Sampling::Smooth, Some(s)) => natural().map(|(w, h)| {
+                        ts.stretch((tile.width / s.width * w, tile.height / s.height * h)).into()
+                    }),
+                    (Sampling::Pixelated, _) => natural().map(Need::from),
                 };
                 (d.image, need)
             }
@@ -1358,7 +1360,7 @@ impl Painter<'_> {
             self.image(&ImageDraw {
                 image: d.image,
                 dest: t.tile,
-                src: None,
+                src: d.src,
                 sampling: d.sampling,
             });
             return self.pop_clip();
@@ -1380,22 +1382,45 @@ impl Painter<'_> {
         };
         let (area, _, ts) = device_box(&self.ts, d.area, CornerRadii::ZERO);
         let smooth = d.sampling == Sampling::Smooth;
-        let need = (t.tile.width * sx, t.tile.height * sy);
+        let (width, height) = (size.0 as f32, size.1 as f32);
+        let whole = Rect::new(0.0, 0.0, width, height);
+        let src = match d.src {
+            None => whole,
+            Some(s) if !s.is_empty() && [s.x, s.y, s.width, s.height].iter().all(|v| v.is_finite()) => s,
+            Some(_) => return,
+        };
+        let tile = (t.tile.width * sx, t.tile.height * sy);
+        let need = match d.src {
+            None => tile,
+            Some(s) => (tile.0 / s.width * width, tile.1 / s.height * height),
+        };
         let images = self.images;
         let known = self.needs.get(&d.image).copied();
         let mut paint = |pixels: Option<Shared<Pixels>>| {
             let Some(pixels) = pixels.as_ref().and_then(|p| p.view()) else {
                 return;
             };
-            let axis = |period: Period, have: u32| Axis {
-                period,
-                start: 0.0,
-                scale: f64::from(have) / period.size,
-                low: 0,
-                high: have.max(1) - 1,
-                smooth,
+            let axis = |period: Period, have: u32, of: u32, (from, long): (f32, f32)| {
+                let last = have.max(1) - 1;
+                if d.src.is_none() {
+                    let scale = f64::from(have) / period.size;
+                    return Axis { period, start: 0.0, scale, low: 0, high: last, smooth };
+                }
+                let shrink = f64::from(have) / f64::from(of);
+                let (start, long) = (f64::from(from) * shrink, f64::from(long) * shrink);
+                let low = (start.floor().max(0.0) as u32).min(last);
+                Axis {
+                    period,
+                    start,
+                    scale: long / period.size,
+                    low,
+                    // Not the next pixel because of rounding.
+                    high: ((start + long - 1e-3).ceil().max(1.0) as u32 - 1).clamp(low, last),
+                    smooth,
+                }
             };
-            let (x, y) = (axis(px, pixels.width()), axis(py, pixels.height()));
+            let x = axis(px, pixels.width(), size.0, (src.x, src.width));
+            let y = axis(py, pixels.height(), size.1, (src.y, src.height));
             self.sampled(pixels, x, y, &area, &ts);
         };
         if images.is_vector(d.image) {

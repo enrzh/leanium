@@ -18,7 +18,7 @@ use crate::engine::{deep, finite, Edges};
 use crate::finish::{is_item, page_transform, stacks, transform};
 use crate::hit::Probe;
 use crate::looks;
-use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
+use crate::paint_box::{clip_area, color, inner_radii, intersect, radii, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
 use crate::words::{gaps, is_wide, until_gap};
@@ -181,7 +181,7 @@ fn filters(list: &[FilterFunction], st: &ComputedStyle) -> Vec<Filter> {
     list.iter().filter_map(one).collect()
 }
 
-fn blend_mode(m: lean_style::BlendMode) -> BlendMode {
+pub fn blend_mode(m: lean_style::BlendMode) -> BlendMode {
     use lean_style::BlendMode as S;
     match m {
         S::Normal => BlendMode::Normal,
@@ -311,11 +311,33 @@ impl<'a> Painter<'a> {
             (r.width - by[1] - by[3]).max(0.0),
             (r.height - by[0] - by[2]).max(0.0),
         );
+        let mut shape = (area, by);
+        if let Some(m) = looks::clip_margin(st) {
+            shape = self.wider_clip(id, r, m);
+        }
+        let (area, by) = shape;
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
         self.list
             .push_clip_rounded_rect(area, inner_radii(radii(st, r), by));
+    }
+
+    /// The area that a box with an `overflow-clip-margin` shows, and how far
+    /// that is inside of its border box `r` on each side.
+    #[cold]
+    fn wider_clip(&self, id: u32, r: Rect, m: lean_style::ClipMargin) -> (Rect, [f32; 4]) {
+        let (area, _) = clip_area(r, CornerRadii::ZERO, &self.edges(id), m.from);
+        let area = area.inflate(m.margin);
+        let by = [area.y - r.y, r.right() - area.right(), r.bottom() - area.bottom(), area.x - r.x];
+        (area, by)
+    }
+
+    /// Whether what a clipping box with border box `r` shows of its content
+    /// may be in view.
+    fn shows_inside(&self, id: u32, r: Rect) -> bool {
+        let more = looks::clip_margin(self.st(id)).map_or(0.0, |m| m.margin);
+        intersect(r.inflate(more), self.visible).is_some()
     }
 
     /// Clips to the `clip-path`, if there is one.
@@ -939,7 +961,7 @@ impl<'a> Painter<'a> {
             self.decorate(id, r, WHOLE);
             let clip = b.has(CLIP);
             let layers = self.layers(id);
-            if clip && layers.is_empty() && intersect(r, self.visible).is_none() {
+            if clip && layers.is_empty() && !self.shows_inside(id, r) {
                 if shaped {
                     self.leave_shape(id);
                 }
@@ -1133,7 +1155,7 @@ impl<'a> Painter<'a> {
                 continue;
             }
             if k.has(CLIP) {
-                if intersect(r, self.visible).is_some() {
+                if self.shows_inside(at, r) {
                     self.clip(at, r);
                     let s = self.scrolled(at);
                     deep(|| self.inside(at, kx - s.x, ky - s.y));

@@ -419,8 +419,10 @@ pub struct Tiling {
 /// An image painted as background tiles.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct TiledImage {
-    /// The image; each tile shows all of it.
+    /// The image; each tile shows all of it, or a part.
     pub image: ImageId,
+    /// The part in image pixels.
+    pub src: Option<Rect>,
     /// The painted area; tiles are cut off at its edges.
     pub area: Rect,
     /// The tiles.
@@ -798,10 +800,24 @@ impl DisplayList {
 
     /// Fills `area` with copies of an image.
     pub fn tiled_image(&mut self, image: ImageId, area: Rect, tiling: Tiling, sampling: Sampling) {
+        self.tiled_part(image, None, area, tiling, sampling);
+    }
+
+    /// The same with only a part of the image on each tile, given in image
+    /// pixels. None if the part is empty.
+    pub fn tiled_part(
+        &mut self,
+        image: ImageId,
+        src: Option<Rect>,
+        area: Rect,
+        tiling: Tiling,
+        sampling: Sampling,
+    ) {
         let i = push(
             &mut self.tiled_images,
             TiledImage {
                 image,
+                src,
                 area,
                 tiling,
                 sampling,
@@ -886,6 +902,7 @@ impl DisplayList {
                     &mut self.tiled_images,
                     TiledImage {
                         image,
+                        src: None,
                         area: l.area,
                         tiling: l.tiling,
                         sampling,
@@ -1362,8 +1379,18 @@ impl DisplayList {
                 }
                 Command::TiledImage(n) => {
                     let Some(d) = self.tiled_images.get(n as usize) else { return };
-                    let (w, h) = ts.stretch((d.tiling.tile.width, d.tiling.tile.height));
-                    (d.image, d.sampling, [w, h, 0.0, 0.0])
+                    let tile = d.tiling.tile;
+                    let need = match d.src {
+                        None => {
+                            let (w, h) = ts.stretch((tile.width, tile.height));
+                            [w, h, 0.0, 0.0]
+                        }
+                        Some(s) => {
+                            let (x, y) = ts.stretch((tile.width / s.width, tile.height / s.height));
+                            [0.0, 0.0, x, y]
+                        }
+                    };
+                    (d.image, d.sampling, need)
                 }
                 _ => return,
             };

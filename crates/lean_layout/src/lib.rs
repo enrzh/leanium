@@ -25,6 +25,7 @@
 
 mod abs;
 mod background;
+mod border_image;
 mod baseline;
 mod box_map;
 mod boxes;

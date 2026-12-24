@@ -142,6 +142,15 @@ impl Reach {
         let v = &mut self.0;
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
     }
+    /// What of it is in a box or up to a distance around that.
+    fn within(&self, b: &BoxRec, far: f32) -> Reach {
+        let v = self.0;
+        let of = |v: f32, long: f32| v.clamp(-far, long.max(0.0) + far);
+        match v[0] <= v[2] && v[1] <= v[3] {
+            true => Reach([of(v[0], b.w), of(v[1], b.h), of(v[2], b.w), of(v[3], b.h)]),
+            false => Reach::NONE,
+        }
+    }
     fn merge(&mut self, o: Reach, x: f32, y: f32) {
         if o.0[0] <= o.0[2] {
             self.add(o.0[0] + x, o.0[1] + y, o.0[2] + x, o.0[3] + y);
@@ -427,7 +436,10 @@ impl Walk {
                     let id = done.id;
                     t.scrollers.push(Scroller { id, w, h, x, y });
                 }
-                ink = own_reach(&b, st, true);
+                let inside = std::mem::replace(&mut ink, own_reach(&b, st, true));
+                if let Some(m) = crate::looks::clip_margin(st) {
+                    ink.merge(inside.within(&b, m.margin), 0.0, 0.0);
+                }
                 scroll = own_reach(&b, st, false);
             }
             let i = ink.0;
@@ -450,6 +462,8 @@ impl Walk {
                 if context {
                     if !b.has(CLIP) {
                         all.merge(layers, 0.0, 0.0);
+                    } else if let Some(m) = crate::looks::clip_margin(st) {
+                        all.merge(layers.within(&b, m.margin), 0.0, 0.0);
                     }
                     layers = Reach::NONE;
                 }
@@ -674,6 +688,10 @@ fn own_reach(b: &BoxRec, st: &ComputedStyle, ink: bool) -> Reach {
             let d = s.blur + s.spread.max(0.0);
             r.add(s.x - d, s.y - d, b.w + s.x + d, b.h + s.y + d);
         }
+        if crate::border_image::has(st) {
+            let o = crate::border_image::outset(st);
+            r.add(-o[3], -o[0], b.w + o[1], b.h + o[2]);
+        }
         let o = st.rare.outline_width + st.rare.outline_offset.max(0.0);
         if st.rare.outline_width > 0.0 {
             r.add(-o, -o, b.w + o, b.h + o);
@@ -696,7 +714,7 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
         true => Reach::NONE,
         false => own_reach(b, st, false),
     };
-    let mut spread = 0.0f32;
+    let (mut spread, mut more, mut known) = (0.0f32, 0.0, (NONE, NONE));
     if b.has(INLINE_KIDS) {
         for l in t.lines_of(id) {
             for f in t.frags_of(l) {
@@ -705,13 +723,24 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
                 match f.kind {
                     FragKind::Text => {
                         let below = if t.turns { size } else { size * 0.4 };
-                        let more = crate::looks::reach(t, styles, k);
-                        spread = spread.max(more);
+                        // Most text of a box looks the same.
+                        if (k.style, k.deco()) != known {
+                            known = (k.style, k.deco());
+                            more = crate::looks::reach(t, styles, k);
+                            spread = spread.max(more);
+                        }
                         let (left, right) = (f.x - more, f.x + f.w + more);
                         ink.add(left, f.y - size - more, right, f.y + below + more);
                         scroll.add(f.x, l.y, f.x + f.w, l.y + l.h);
                     }
-                    FragKind::Box => ink.add(f.x, f.y, f.x + f.w, f.y + f.h),
+                    FragKind::Box => {
+                        let mut o = [0.0; 4];
+                        let st = &styles[k.style as usize];
+                        if crate::border_image::has(st) {
+                            o = crate::border_image::outset(st);
+                        }
+                        ink.add(f.x - o[3], f.y - o[0], f.x + f.w + o[1], f.y + f.h + o[2]);
+                    }
                     FragKind::Atom => {}
                 }
             }

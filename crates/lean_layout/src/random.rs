@@ -463,6 +463,7 @@ const EFFECTS: &[&str] = &[
     "writing-mode:horizontal-tb",
     "text-decoration:underline;text-underline-offset:150px",
     "text-underline-offset:auto",
+    "box-decoration-break:clone;padding:0 9px;border:2px solid",
     "-webkit-text-stroke:40px red",
     "-webkit-text-stroke:0;-webkit-text-fill-color:blue",
 ];
