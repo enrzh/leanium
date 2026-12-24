@@ -181,7 +181,7 @@ impl Moving {
             let band = if scale == l.band.scale {
                 l.band.clone()
             } else {
-                Arc::new(Band { list: l.band.list.clone(), assets: l.band.assets.clone(), scale })
+                Arc::new(Band { list: l.band.list.clone(), assets: l.band.assets.clone(), scale, page: l.band.page })
             };
             jobs.push(Job { key, band, region: DeviceRect { x: 0, y: 0, width, height }, background: Color::TRANSPARENT, pack: false });
         }
@@ -278,7 +278,7 @@ mod tests {
         let mut list = DisplayList::new();
         list.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), color);
         let assets = RasterAssets::new(&list, &FontContext::new(), &ImageStore::new(0));
-        Arc::new(Band { list: Arc::new(list), assets, scale: 1.0 })
+        Arc::new(Band { list: Arc::new(list), assets, scale: 1.0, page: 0 })
     }
 
     fn layer(id: u64, matrix: Affine) -> MovingLayer {
