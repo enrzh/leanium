@@ -22,11 +22,13 @@ pub const ARGUMENT: &str = "--recovered";
 const MINUTE: u64 = 60;
 /// After so many of them the window does not come back.
 const ENOUGH: usize = 3;
-const MAX_TABS: usize = 200;
-const MAX_URL: usize = 2048;
+const MAX_TABS: usize = 4096;
+const MAX_URL: usize = 32 << 10;
+/// Bytes of all addresses together.
+const MAX_URLS: usize = 1 << 20;
 const MAX_TITLE: usize = 200;
-/// Bytes of a list.
-const MAX_LIST: usize = 1 << 20;
+/// Bytes of a list: all of the above, and 34 for each tab.
+const MAX_LIST: usize = 2 << 20;
 /// First bytes of a list, with the version.
 const MAGIC: &[u8; 4] = b"LTL1";
 
@@ -45,7 +47,8 @@ pub enum Wake {
 /// A tab, as far as it comes back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedTab {
-    /// Its address.
+    /// Its address. Empty if the tab cannot come back: it keeps its place, and
+    /// the user learns that.
     pub url: String,
     /// Its title, for display.
     pub title: String,
@@ -80,14 +83,20 @@ fn cut(text: &str, most: usize) -> &str {
 }
 
 impl Saved {
-    /// Adds a tab, unless there are too many or its address is too long.
-    pub fn add(&mut self, tab: SavedTab, active: bool) {
-        if self.tabs.len() < MAX_TABS && tab.url.len() <= MAX_URL {
-            if active {
-                self.active = self.tabs.len();
-            }
-            self.tabs.push(tab);
+    /// The tabs of a window. One whose address is too long loses that, and so do
+    /// the longest ones if there is too much of them; none loses its place.
+    pub fn of(tabs: impl Iterator<Item = SavedTab>, active: usize) -> Saved {
+        let mut tabs: Vec<SavedTab> = tabs.take(MAX_TABS).collect();
+        tabs.iter_mut().filter(|t| t.url.len() > MAX_URL).for_each(|t| t.url.clear());
+        let mut all: usize = tabs.iter().map(|t| t.url.len()).sum();
+        while all > MAX_URLS {
+            let Some(longest) = tabs.iter_mut().max_by_key(|t| t.url.len()) else { break };
+            all -= longest.url.len();
+            longest.url.clear();
         }
+        // There is nothing that could load by itself.
+        tabs.iter_mut().filter(|t| t.url.is_empty()).for_each(|t| t.wake = t.wake.max(Wake::Asked));
+        Saved { active: active.min(tabs.len().saturating_sub(1)), tabs, crashes: Vec::new() }
     }
 
     /// The bytes for the pipe, with their length in front.
@@ -145,30 +154,23 @@ impl Saved {
         whole.then(|| Saved::parse(&bytes[4..])).flatten().unwrap_or_default()
     }
 
-    /// What is left after a crash at `now`. The second time within a
-    /// minute even the tab in front stays asleep, and after the third there is
-    /// nothing any more.
+    /// What is left after a crash at `now`. The second time within a minute, or
+    /// if no page is known to have done it, no tab loads before the user asks
+    /// for it, and after the third there is nothing any more.
     fn after(mut self, crash: &Crash, now: u64) -> Option<Saved> {
         self.crashes.retain(|&c| c <= now && now - c < MINUTE);
         self.crashes.push(now);
         if self.crashes.len() >= ENOUGH {
             return None;
         }
-        let has = |t: &SavedTab, name: u64| name != 0 && t.pages.contains(&name);
-        let guilty = |t: &SavedTab| match crash.culprit {
-            Some(c) => has(t, c),
-            None => crash.busy.iter().any(|&b| has(t, b)),
-        };
-        let found = self.tabs.iter().any(guilty);
-        let active = self.active;
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            // If nobody is known, it was probably what the user looked at.
-            if guilty(t) || !found && i == active {
+        let guilty = |t: &SavedTab| crash.culprit.is_some_and(|c| t.pages.contains(&c));
+        // If nobody is known, it may be any of them: nobody is blamed, and
+        // nobody gets to do it again by itself.
+        let all = !self.tabs.iter().any(guilty) || self.crashes.len() + 1 >= ENOUGH;
+        for t in &mut self.tabs {
+            if guilty(t) {
                 t.wake = Wake::Guilty;
-            }
-        }
-        if self.crashes.len() + 1 >= ENOUGH {
-            if let Some(t) = self.tabs.get_mut(active) {
+            } else if all {
                 t.wake = t.wake.max(Wake::Asked);
             }
         }
@@ -323,10 +325,8 @@ mod tests {
         Saved { tabs: vec![tab("http://a.test/", 5), tab("http://b.test/", 6), tab("about:newtab", 7)], active: 1, crashes: vec![100] }
     }
 
-    fn crash(culprit: Option<u64>, busy: &[u64]) -> Crash {
-        let mut all = [0; 8];
-        all[..busy.len()].copy_from_slice(busy);
-        Crash { signal: 6, culprit, busy: all }
+    fn crash(culprit: Option<u64>) -> Crash {
+        Crash { signal: 6, culprit }
     }
 
     #[test]
@@ -352,16 +352,26 @@ mod tests {
 
     #[test]
     fn limits() {
-        let mut s = Saved::default();
-        s.add(tab(&"x".repeat(MAX_URL + 1), 1), true);
-        assert!(s.tabs.is_empty());
-        for i in 0..MAX_TABS + 5 {
-            s.add(SavedTab { title: "ä".repeat(500), ..tab(&"y".repeat(MAX_URL), 1) }, i == 3);
-        }
-        assert_eq!((s.tabs.len(), s.active), (MAX_TABS, 3));
+        // Only the address goes, not the place nor who did it.
+        let long = |n: usize| tab(&"x".repeat(n), 6);
+        let s = Saved::of([tab("a", 5), long(MAX_URL), long(MAX_URL + 1)].into_iter(), 2);
+        assert_eq!((s.tabs.len(), s.active, s.tabs[1].url.len()), (3, 2, MAX_URL));
+        assert_eq!(s.tabs[2], SavedTab { url: String::new(), wake: Wake::Asked, ..long(MAX_URL + 1) });
+        let s = s.after(&crash(Some(6)), 130).unwrap();
+        assert_eq!(s.tabs[2].wake, Wake::Guilty);
+        assert_eq!(Saved::receive(&s.to_bytes()[..]).tabs.len(), 3);
+
+        // As much as there can be. The long ones lose most.
+        let many = |i: usize| SavedTab { title: "ä".repeat(500), ..tab(&"y".repeat(if i % 9 == 3 { MAX_URL } else { 150 }), 1) };
+        let s = Saved::of((0..MAX_TABS + 5).map(many), MAX_TABS + 1);
+        assert_eq!((s.tabs.len(), s.active), (MAX_TABS, MAX_TABS - 1));
+        assert!(s.tabs.iter().enumerate().all(|(i, t)| i % 9 == 3 || t.url.len() == 150));
+        let urls: usize = s.tabs.iter().map(|t| t.url.len()).sum();
+        assert!((MAX_URLS - MAX_URL..=MAX_URLS).contains(&urls), "{urls}");
         let bytes = s.to_bytes();
-        assert!(bytes.len() < MAX_LIST);
+        assert!(bytes.len() < MAX_LIST, "{}", bytes.len());
         assert_eq!(Saved::receive(&bytes[..]).tabs.len(), MAX_TABS);
+        assert_eq!(Saved::of(std::iter::empty(), 3), Saved::default());
     }
 
     #[test]
@@ -369,17 +379,21 @@ mod tests {
         let wake = |s: Option<Saved>| s.unwrap().tabs.iter().map(|t| t.wake).collect::<Vec<_>>();
         let first = Saved { crashes: vec![], ..saved() };
         use Wake::*;
-        assert_eq!(wake(first.clone().after(&crash(Some(5), &[5, 6]), 130)), [Guilty, Shown, Shown]);
-        assert_eq!(wake(first.clone().after(&crash(None, &[5, 7]), 130)), [Guilty, Shown, Guilty]);
-        assert_eq!(wake(first.clone().after(&crash(None, &[]), 130)), [Shown, Guilty, Shown]);
-        assert_eq!(wake(first.after(&crash(Some(99), &[5]), 130)), [Shown, Guilty, Shown]);
+        assert_eq!(wake(first.clone().after(&crash(Some(5)), 130)), [Guilty, Shown, Shown]);
+        // Nobody is known: a thread without a page, or a page that is gone.
+        assert_eq!(wake(first.clone().after(&crash(None), 130)), [Asked, Asked, Asked]);
+        assert_eq!(wake(first.clone().after(&crash(Some(99)), 130)), [Asked, Asked, Asked]);
+        // One that was guilty before stays so.
+        let mut again = first;
+        again.tabs[2].wake = Guilty;
+        assert_eq!(wake(again.after(&crash(None), 130)), [Asked, Asked, Guilty]);
         // The second within a minute, and the third.
-        let second = saved().after(&crash(Some(5), &[]), 130).unwrap();
-        assert_eq!(wake(Some(second.clone())), [Guilty, Asked, Shown]);
-        assert_eq!(second.clone().after(&crash(None, &[]), 140), None);
-        let later = second.after(&crash(None, &[]), 189).unwrap();
+        let second = saved().after(&crash(Some(5)), 130).unwrap();
+        assert_eq!(wake(Some(second.clone())), [Guilty, Asked, Asked]);
+        assert_eq!(second.clone().after(&crash(None), 140), None);
+        let later = second.after(&crash(None), 189).unwrap();
         assert_eq!(later.crashes, [130, 189]);
-        assert_eq!(wake(saved().after(&crash(Some(5), &[]), 500)), [Guilty, Shown, Shown]);
+        assert_eq!(wake(saved().after(&crash(Some(5)), 500)), [Guilty, Shown, Shown]);
     }
 
     #[test]

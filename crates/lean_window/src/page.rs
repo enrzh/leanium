@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use lean_mem::MemoryPressure;
 use lean_net::{CancelHandle, Client};
-use lean_sys::Job;
+use lean_sys::{current_job, Job};
 use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
@@ -236,6 +236,8 @@ impl PageHandle {
         let (sh, mb, stop) = (shared.clone(), mailbox.clone(), cancel.clone());
         let failed = post.clone();
         let thread = shared.threads.run(move |fonts| {
+            // Names the page if this thread crashes, or one that it starts.
+            let _job = Job::begin(id);
             run(&sh, &to, storage, viewport, visible, forms, &mb, &stop, post, fonts);
             // The engine and the document are gone now.
             lean_sys::release_free_memory();
@@ -423,7 +425,6 @@ fn run(
         (None, _) => arrived.url().to_owned(),
     };
     let started = Instant::now();
-    let job = Job::begin(post.id);
     let Some(session) = PageSession::open(&mut arrived, fragment, fonts.take(), visible, cancel) else {
         return;
     };
@@ -464,7 +465,6 @@ fn run(
         report: true,
         forms,
         spent: now - started,
-        job,
     };
     w.start();
     w.serve();
@@ -505,7 +505,7 @@ impl Same {
         }
         let spot = self.scene.spots(&[(0, row)]).pop().filter(|s| s.fresh)?;
         let band = self.scene.job(spot.key?, false)?.band;
-        Some(Band { list: band.list.clone(), assets: band.assets.clone(), scale: band.scale })
+        Some(Band { list: band.list.clone(), assets: band.assets.clone(), scale: band.scale, page: band.page })
     }
 }
 
@@ -540,8 +540,6 @@ struct Worker<'a, 'p> {
     forms: Vec<FormValue>,
     /// Time the last update of the page took.
     spent: Duration,
-    /// Names the page if its thread crashes.
-    job: Job,
 }
 
 impl Worker<'_, '_> {
@@ -669,7 +667,6 @@ impl Worker<'_, '_> {
 
     /// Waits for a message, or until a time.
     fn sleep(&self, until: Option<Instant>, quiet: bool) {
-        self.job.set_busy(false);
         let mut s = self.mailbox.lock();
         s.quiet = quiet;
         while !(s.quit || s.news || !s.requests.is_empty() || !s.wanted.1.is_empty()) {
@@ -685,7 +682,6 @@ impl Worker<'_, '_> {
             };
         }
         s.quiet = false;
-        self.job.set_busy(true);
     }
 
     /// Before sleeping: sends memory figures.
@@ -1048,7 +1044,7 @@ impl Worker<'_, '_> {
                     self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
                     let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
-                    Band { list: Arc::new(list), assets, scale: g.scale }
+                    Band { list: Arc::new(list), assets, scale: g.scale, page: current_job() }
                 })
             });
             if let Some(band) = band {
@@ -1066,7 +1062,7 @@ impl Worker<'_, '_> {
             let (parts, mut list) = fixed::record(result, fonts, &laid.boxes, laid.viewport)?;
             self.session.nest_frames(&mut list);
             let assets = RasterAssets::new(&list, fonts, images);
-            Some((parts, Band { list: Arc::new(list), assets, scale }))
+            Some((parts, Band { list: Arc::new(list), assets, scale, page: current_job() }))
         });
         match recorded.flatten() {
             Some((parts, band)) => laid.scene.put_layers(&parts, Some(band)),

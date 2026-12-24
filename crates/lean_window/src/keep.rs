@@ -109,15 +109,20 @@ fn serve(how: &Recovery, lists: &Receiver<Vec<u8>>) {
     let Ok(mut child) = child else { return };
     let Some(mut pipe) = child.stdin.take() else { return };
     let told = pipe.as_fd().try_clone_to_owned().and_then(|p| lean_sys::tell_crashes(p, &key));
+    // Whenever it ends, it is not to stay in the table of processes. Nothing
+    // else would notice that before the list changes.
+    let end = move || {
+        let _ = child.wait();
+        lean_sys::keep_crashes_quiet();
+    };
+    let _ = std::thread::Builder::new().name("watcher".into()).stack_size(64 << 10).spawn(end);
     while let (true, Ok(mut list)) = (told.is_ok(), lists.recv()) {
         // Only the last one counts.
         while let Ok(newer) = lists.try_recv() {
             list = newer;
         }
         if pipe.write_all(&list).is_err() {
-            // It has ended, and is not to stay in the table of processes.
-            lean_sys::keep_crashes_quiet();
-            let _ = child.wait();
+            // It has ended.
             return;
         }
     }

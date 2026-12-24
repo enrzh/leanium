@@ -306,7 +306,7 @@ impl Watchdog {
     pub fn new(handle: InterruptHandle) -> Watchdog {
         let shared = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
         let theirs = shared.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(lean_sys::same_job(move || {
             let (lock, wake) = &*theirs;
             let Ok(mut state) = lock.lock() else { return };
             while !state.quit {
@@ -327,7 +327,7 @@ impl Watchdog {
                     Err(()) => return,
                 }
             }
-        });
+        }));
         Watchdog { shared }
     }
 

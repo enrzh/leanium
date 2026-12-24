@@ -857,7 +857,7 @@ pub(crate) fn match_all(
                 if let Some(s) = plan.stack {
                     b = b.stack_size(s);
                 }
-                b.spawn_scoped(scope, move || worker(i).work())
+                b.spawn_scoped(scope, lean_sys::same_job(move || worker(i).work()))
             })
             .collect();
         let started = handles.iter().any(Result::is_ok);

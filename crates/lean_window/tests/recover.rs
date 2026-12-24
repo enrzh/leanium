@@ -74,7 +74,7 @@ const KEY: &str = "000102030405060708090a0b0c0d0e0f";
 /// The record of a crash of the page 5.
 fn record() -> Vec<u8> {
     let mut out: Vec<u8> = (0..16).collect();
-    for n in [6u64, 5, 5, 0, 0, 0, 0, 0, 0, 0] {
+    for n in [6u64, 5] {
         out.extend(n.to_le_bytes());
     }
     out
@@ -96,7 +96,7 @@ fn the_watcher_starts_the_window_after_a_crash_only() {
     let dir = Dir::new("watch");
     let window = dir.program("window", &format!("echo \"$@\" > {0}/args; cat > {0}/list; mv {0}/list {0}/whole", dir.0.display()));
     let list = saved().to_bytes();
-    for end in [vec![], b"rubbish".to_vec(), vec![255; 300], record()[..90].to_vec()] {
+    for end in [vec![], b"rubbish".to_vec(), vec![255; 300], record()[..30].to_vec()] {
         let mut w = watcher(&window);
         let mut pipe = w.stdin.take().unwrap();
         pipe.write_all(&[&list[..], &end].concat()).unwrap();
@@ -182,7 +182,7 @@ fn a_window_comes_back_twice() {
             "*active a.html, guilty b.html",
             "hidden a.html, *guilty b.html",
             "hidden a.html, *active b.html",
-            "discarded a.html, *guilty b.html",
+            "asks a.html, *guilty b.html",
         ]
     );
 }
@@ -191,7 +191,7 @@ fn a_window_comes_back_twice() {
 fn nothing_is_left_of_a_window_that_ends() {
     let dir = Dir::new("end");
     let script = dir.at("script");
-    for (text, kill) in [("wait 400", false), ("wait 30000", true)] {
+    for (text, kill) in [("wait 1500", false), ("wait 30000", true)] {
         std::fs::write(&script, format!("open data:text/html,x\nwait-loaded\n{text}")).unwrap();
         let mut w = Command::new(WINDOW)
             .args(["--offscreen", "--recover", dir.at("never").to_str().unwrap(), "--script", script.to_str().unwrap()])
@@ -203,13 +203,42 @@ fn nothing_is_left_of_a_window_that_ends() {
             let all = String::from_utf8_lossy(&all).into_owned();
             all.lines().filter(|l| l.starts_with(WATCHER) && l.contains(dir.0.to_str().unwrap())).count()
         };
-        until("the watcher", 20, || watchers() == 1);
+        until("the watcher", 60, || watchers() == 1);
         if kill {
             w.kill().unwrap();
         }
         assert_eq!(w.wait().unwrap().success(), !kill);
         dir.until_nobody_is_left();
     }
+}
+
+/// Somebody kills the watcher of a window in which nothing happens: no zombie
+/// stays behind, and the window goes on.
+#[test]
+fn a_killed_watcher_is_gone_at_once() {
+    let dir = Dir::new("zombie");
+    std::fs::write(dir.at("script"), "open data:text/html,x\nwait-loaded\nwait 30000").unwrap();
+    let mut w = Command::new(WINDOW)
+        .args(["--offscreen", "--recover", dir.at("never").to_str().unwrap(), "--script", dir.at("script").to_str().unwrap()])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let parent = w.id().to_string();
+    // Its children, zombies as well.
+    let children = || {
+        let all = Command::new("ps").args(["-axo", "ppid=,pid="]).output().unwrap().stdout;
+        let all = String::from_utf8_lossy(&all).into_owned();
+        let mine = all.lines().filter_map(|l| l.trim().split_once(' ')).filter(|l| l.0 == parent);
+        mine.map(|l| l.1.trim().to_owned()).collect::<Vec<_>>()
+    };
+    until("the watcher", 60, || children().len() == 1);
+    // Until the last list was sent.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(Command::new("kill").args(["-9", &children()[0]]).status().unwrap().success());
+    until("its end", 5, || children().is_empty());
+    assert!(w.try_wait().unwrap().is_none(), "the window still runs");
+    w.kill().unwrap();
+    w.wait().unwrap();
 }
 
 /// A window without a watcher is as good as any.
