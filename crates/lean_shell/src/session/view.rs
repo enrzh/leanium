@@ -715,6 +715,10 @@ impl JsHost for LiveHost {
         self.shell.worker_types_violated(worker, sink, text)
     }
 
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.shell.worker_allows_policy(worker, name, again)
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.shell.element_nonce(node, nonce)
     }

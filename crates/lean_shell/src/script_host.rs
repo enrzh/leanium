@@ -1218,6 +1218,10 @@ impl JsHost for ShellHost {
         self.of_worker(worker).silent().trusted_types_violated(sink, text)
     }
 
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.of_worker(worker).silent().allows_trusted_policy(name, again)
+    }
+
     fn allows_fullscreen(&mut self) -> bool {
         self.security().allows_fullscreen()
     }

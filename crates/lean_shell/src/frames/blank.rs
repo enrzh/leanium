@@ -185,6 +185,10 @@ impl JsHost for Blank {
         }
     }
 
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.shell().is_some_and(|s| s.worker_allows_policy(worker, name, again))
+    }
+
     fn allows_fullscreen(&mut self) -> bool {
         self.shell().is_some_and(|s| s.allows_fullscreen())
     }
