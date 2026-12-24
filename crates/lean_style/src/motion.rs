@@ -224,7 +224,10 @@ fn duration(input: &mut Parser) -> Res<Time> {
 
 fn name(input: &mut Parser) -> Res<AnimationName> {
     if let Ok(s) = input.try_parse(|i| i.expect_string_cloned()) {
-        return Ok(AnimationName(Some((&*s).into())));
+        return match s.is_empty() {
+            true => crate::parse::err(),
+            false => Ok(AnimationName(Some((&*s).into()))),
+        };
     }
     ident(input, |s| {
         if s.eq_ignore_ascii_case("none") {

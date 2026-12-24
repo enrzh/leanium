@@ -10,13 +10,14 @@
 // documents of its origin. So what is used after the start is taken here, and
 // what decides something does without methods of arrays, strings and regular
 // expressions, and without `[a, b] = list`. `begins`, `beforeHash`, `includes`,
-// `href` and `native` are those of the prelude, and so are `Map` and `WeakMap`,
-// which have methods of their own.
+// `href`, `steps`, `enter`, `moveTo`, `navigate`, `dispatch`, `internals`, `rare` and
+// `native` are those of the prelude, and so are `Map` and `WeakMap`, which have
+// methods of their own.
 (function (name, probe) {
   'use strict';
   const window = globalThis;
   const {
-    document, history, location, URL, Event, PointerEvent, PopStateEvent, HashChangeEvent, MediaQueryListEvent,
+    document, location, Event, PointerEvent, PopStateEvent, HashChangeEvent, MediaQueryListEvent,
     DOMException, WeakRef,
   } = window;
   const { defineProperty, getOwnPropertyDescriptor: own, assign, freeze } = Object;
@@ -104,87 +105,42 @@
 
   // ----- navigation -----
 
-  const L = window.Location.prototype;
-  const { assign: lead, replace: leadAndReplace } = L;
-  const media = window.matchMedia;
-  // Whether the script that calls may lead this window: the functions here can
-  // be called by other documents, and only the engine knows whose script it is.
-  // It asks the host, as for a real URL, or throws if a sandbox forbids it.
-  const may = () => {
-    // What someone else has asked is no answer for this.
-    tellHost('may');
-    apply(lead, location, ['leanium-ask:']);
-    return tellHost('may') === true;
+  // The prelude does all of it, and the browser keeps the entries. What is left
+  // to do here is to go to a fragment of this document: script hears of that
+  // with `popstate` too, and the browser has to scroll there.
+  const goToFragment = (url, replace, user, element) => {
+    const asked = internals.navigation;
+    const type = replace ? 'replace' : 'push';
+    if (asked !== undefined && !asked.ask(type, url, { __proto__: null, same: true, hash: true, user, element })) return;
+    const old = href;
+    const from = steps.list[steps.at];
+    if (!moveTo(url)) return;
+    enter(url, replace, null, asked?.state());
+    tellHost('fragment');
+    asked?.entered(type, from);
+    dispatch(window, new PopStateEvent('popstate', { state: null }), true);
+    later(() => dispatch(window, new HashChangeEvent('hashchange', { oldURL: old, newURL: url }), true), 0);
   };
-  const go = (to, replace) => {
+  const later = window.setTimeout;
+  const place = internals.placeOf(location);
+  const go = (to, kind = 0) => {
     const text = `${to}`;
     // A reference is relative to the document that calls.
     const url = native.resolveFor(text);
     if (url === null) throw new DOMException(`'${text}' is not a valid URL`, 'SyntaxError');
-    const here = href;
-    if (apply(includes, url, ['#']) && beforeHash(url) === beforeHash(here)) {
-      if (!may()) return;
-      if (url !== here) later(moved(url, !replace));
-      tellHost('hash', url, replace || url === here ? 1 : 0, current);
-    } else if (begins(url, 'javascript:')) {
-      if (may()) tellHost('go', url, replace ? 1 : 0);
-    } else {
-      apply(replace ? leadAndReplace : lead, location, [url]);
+    if (begins(url, 'javascript:')) {
+      // The browser refuses it, whatever the policies say.
+      rare(8).maySteer();
+      return void tellHost('go', url);
     }
+    if (url === href || !apply(includes, url, ['#']) || beforeHash(url) !== beforeHash(href)) return navigate(url, kind);
+    // Throws if the script that calls may not lead this window: the functions
+    // of a location can be called by other documents.
+    rare(8).maySteer();
+    goToFragment(url, kind === 1, false);
   };
-  method(L, 'assign', function (to) { go(to, false); });
-  method(L, 'replace', function (to) { go(to, true); });
-  method(L, 'reload', function () { tellHost('reload'); });
-  const { get: whole } = own(URL.prototype, 'href');
-  for (const key of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
-    const { set } = own(URL.prototype, key);
-    getter(L, key, own(L, key).get, (value) => {
-      if (key === 'href') return go(value, false);
-      const url = new URL(href);
-      apply(set, url, [value]);
-      go(apply(whole, url, []), false);
-    });
-  }
-  for (const target of [window, document]) getter(target, 'location', () => location, (v) => go(v, false));
-
-  const H = window.History.prototype;
-  const { pushState, replaceState } = H;
-  const { get: stateOf } = own(H, 'state');
-  // States of the entries of this document, by the number the browser keeps.
-  const states = new Map([[0, null]]);
-  let current = 0;
-  let last = 0;
-  const later = window.setTimeout;
-  // Moves to a fragment of this document. Returns what fires the events.
-  const moved = (url, push) => {
-    const old = href;
-    if (push) { states.set(++last, null); current = last; }
-    apply(replaceState, history, [states.get(current) ?? null, '', url]);
-    return () => {
-      apply(send, window, [new PopStateEvent('popstate', { state: apply(stateOf, history, []) })]);
-      apply(send, window, [new HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
-    };
-  };
-  method(H, 'pushState', function (state, title, url) {
-    apply(pushState, history, [state, title, url]);
-    states.set(++last, state);
-    current = last;
-    tellHost('push', href, current);
-  });
-  method(H, 'replaceState', function (state, title, url) {
-    apply(replaceState, history, [state, title, url]);
-    states.set(current, state);
-    tellHost('replace', href, current);
-  });
-  const travel = (by) => {
-    let ok = false;
-    // Whoever may not, is not told.
-    try { ok = may(); } catch {}
-    if (ok) tellHost('travel', by);
-  };
-  method(H, 'back', () => travel(-1));
-  method(H, 'forward', () => travel(1));
-  method(H, 'go', (n = 0) => (n | 0 ? travel(n | 0) : tellHost('reload')));
+  place.navigate = go;
+  for (const target of [window, document]) getter(target, 'location', () => location, (v) => go(v));
 
   // ----- forms -----
 
@@ -211,6 +167,7 @@
   const D = window.Document.prototype;
   getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
   getter(D, 'hidden', () => !visible);
+  const media = window.matchMedia;
   const lists = new Set();
   const { deref } = WeakRef.prototype;
   method(window, 'matchMedia', (query) => {
@@ -263,23 +220,13 @@
       }
       api.fire('unload');
     },
-    travel(url, entry, hash) {
-      const old = href;
-      const state = states.get(entry) ?? null;
-      apply(replaceState, history, [state, '', url]);
-      current = entry;
-      apply(send, window, [new PopStateEvent('popstate', { state })]);
-      if (hash) apply(send, window, [new HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
-    },
     // The document was opened anew, and had `url` before.
     opened(url) {
       hear();
       if (href !== url) tellHost('opened', href);
     },
-    hash(url, push) {
-      if (href !== url) moved(url, push)();
-      return current;
-    },
+    // The user goes there, by a link if the browser pointed at one.
+    fragment(url) { goToFragment(url, false, true, take().first); },
   };
   defineProperty(window, name, { __proto__: null, value: freeze(api) });
 })

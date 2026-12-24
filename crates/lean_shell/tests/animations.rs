@@ -595,3 +595,25 @@ fn some_that_move_stay_on_the_page() {
         });
     }
 }
+
+/// `animate()` asks for no style: a change that is taken back starts nothing.
+/// One of a new element that has the id of an old one is its own.
+#[test]
+fn an_animation_does_not_look_at_the_styles() {
+    let html = format!("{LOG}<style>div{{opacity:1;transition:opacity 1s}}</style><div id=a>a</div><section id=n></section>");
+    with(&html, |p| {
+        let how = "a.offsetWidth; a.style.opacity = 0; a.animate({width: ['1px', '9px']}, 1000); a.style.opacity = ''; a.offsetWidth;
+            document.getAnimations().map(x => x.constructor.name).join()";
+        assert_eq!(p.eval(how), "Animation");
+        let how = "a.getAnimations().forEach(x => x.cancel()); a.animate({opacity: [0.5, 0.5]}, 1000); a.style.opacity = 0; getComputedStyle(a).opacity";
+        assert_eq!(p.eval(how), "0.5");
+        for _ in 0..3 {
+            p.eval("n.innerHTML = '<i>1</i><i>2</i><i>3</i>'; n.offsetWidth; 0");
+            p.eval("n.innerHTML = ''; 0");
+            p.run(50);
+            let how = "n.innerHTML = '<b>1</b><b>2</b>'; const all = [...n.children].map(e => e.animate({opacity: [0.25, 0.25]}, 5000));
+                all.map(x => getComputedStyle(x.effect.target).opacity) + ' ' + n.getAnimations({subtree: true}).length";
+            assert_eq!(p.eval(&format!("{{ {how} }}")), "0.25,0.25 2");
+        }
+    });
+}

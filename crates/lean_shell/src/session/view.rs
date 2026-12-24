@@ -99,6 +99,8 @@ pub(crate) struct Message {
     pub kind: String,
     pub args: Vec<String>,
     pub nodes: Vec<NodeId>,
+    /// Of an entry in the history, as the script engine wrote it.
+    pub state: Vec<u8>,
 }
 
 pub(crate) struct View {
@@ -177,9 +179,6 @@ pub(crate) struct View {
     pub observing: bool,
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
-    /// Whether the script that has just asked may lead this window; see `may`
-    /// in `bridge.js`.
-    pub may_lead: bool,
     pub messages: Vec<Message>,
     pub console: Vec<(LogLevel, String)>,
     /// Script has opened the document anew, and with that no listener is there
@@ -449,7 +448,7 @@ impl View {
 
     fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
         if self.messages.len() < 1000 {
-            self.messages.push(Message { kind: kind.to_owned(), args, nodes });
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes, state: Vec::new() });
         }
     }
 }
@@ -497,7 +496,7 @@ impl LiveHost {
     fn current_url(&self) -> String {
         let v = self.view.borrow();
         let page = &self.services.borrow().page.security;
-        let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "hash" | "push" | "replace"));
+        let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "push" | "replace"));
         let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.url(), u));
         told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
     }
@@ -727,9 +726,6 @@ impl JsHost for LiveHost {
             return self.shell.told(dom, name, values);
         }
         let v = &mut *self.view.borrow_mut();
-        if name == "may" {
-            return JsValue::Bool(std::mem::take(&mut v.may_lead));
-        }
         let (mut args, mut nodes) = (Vec::new(), Vec::new());
         for value in values {
             match value {
@@ -775,10 +771,17 @@ impl JsHost for LiveHost {
     }
 
     fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
-        // Whoever had this id before is forgotten then. Nothing has to move for
-        // it, which would take long for many.
-        self.view.borrow_mut().go_to(dom);
-        bring_up(&mut self.services.borrow_mut(), &mut self.view.borrow_mut(), dom, false);
+        // Nothing has to move for it, which would take long for many. No
+        // transition may begin either, so a new style is only made if there is
+        // none of this element, but maybe of who had its id before.
+        {
+            let (services, v) = (&mut *self.services.borrow_mut(), &mut *self.view.borrow_mut());
+            v.go_to(dom);
+            v.look.gather(dom, &mut services.scoped);
+            if !(v.look.knows(request.node) && v.styles.as_ref().is_some_and(|s| s.get(request.node).is_some())) {
+                bring_up(services, v, dom, false);
+            }
+        }
         self.view.borrow_mut().with_web(Some(dom), |web, styles, cx| web.animate(styles, cx, request)).flatten()
     }
 
@@ -834,6 +837,7 @@ impl JsHost for LiveHost {
             kind: "focus".into(),
             args: Vec::new(),
             nodes: element.into_iter().collect(),
+            state: Vec::new(),
         });
     }
 
@@ -923,11 +927,6 @@ impl JsHost for LiveHost {
             (frames.seat.me, frames.desk.clone())
         };
         let desk = &mut *desk.borrow_mut();
-        if request.url == "leanium-ask:" {
-            // See `may` in `bridge.js`, which now asks for the answer.
-            self.view.borrow_mut().may_lead = desk.may_lead(Whom::Window(me), request);
-            return true;
-        }
         let is_own = desk.is_own(request, &self.services);
         if !is_own || me != TOP {
             // The document around a frame has the last word about where that is
@@ -944,6 +943,26 @@ impl JsHost for LiveHost {
         }
         self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()], Vec::new());
         true
+    }
+
+    fn history_go(&mut self, delta: i32) -> bool {
+        self.view.borrow_mut().note("travel", vec![delta.to_string()], Vec::new());
+        true
+    }
+
+    fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
+        let v = &mut *self.view.borrow_mut();
+        // Some pages write down where the user is many times a second.
+        if let Some(last) = v.messages.last_mut().filter(|m| replace && matches!(&*m.kind, "push" | "replace")) {
+            last.args[0] = url.to_owned();
+            last.state = state.to_owned();
+            return;
+        }
+        let held = v.messages.len();
+        v.note(if replace { "replace" } else { "push" }, vec![url.to_owned()], Vec::new());
+        if let Some(new) = v.messages.get_mut(held) {
+            new.state = state.to_owned();
+        }
     }
 
     fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {

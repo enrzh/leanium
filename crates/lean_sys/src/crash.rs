@@ -5,15 +5,13 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 /// Bytes of the value that tells a record from anything else in the pipe.
 pub const KEY: usize = 16;
-/// Most jobs in one record.
-const NAMES: usize = 8;
-/// Bytes of a record: the key, the signal, the job of the thread that has
-/// crashed, and those that were at work; 0 for none.
-pub const CRASH_RECORD: usize = KEY + 8 + 8 + NAMES * 8;
+/// Bytes of a record: the key, the signal, and the job of the thread that has
+/// crashed; 0 for none.
+pub const CRASH_RECORD: usize = KEY + 8 + 8;
 
 /// What was going on when the process crashed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,8 +20,6 @@ pub struct Crash {
     pub signal: u32,
     /// The job of the thread that has crashed, if it had one.
     pub culprit: Option<u64>,
-    /// The jobs that were at work.
-    pub busy: [u64; NAMES],
 }
 
 impl Crash {
@@ -33,9 +29,7 @@ impl Crash {
         let mut numbers = record[KEY..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
         let signal = numbers.next()? as u32;
         let culprit = numbers.next().filter(|&n| n != 0);
-        let mut busy = [0; NAMES];
-        busy.iter_mut().zip(numbers).for_each(|(b, n)| *b = n);
-        Some(Crash { signal, culprit, busy })
+        Some(Crash { signal, culprit })
     }
 }
 
@@ -43,13 +37,11 @@ impl Crash {
 struct Slot {
     name: AtomicU64,
     thread: AtomicU64,
-    busy: AtomicBool,
 }
 
 /// More threads than this are not told apart.
-const SLOTS: usize = 256;
-static JOBS: [Slot; SLOTS] =
-    [const { Slot { name: AtomicU64::new(0), thread: AtomicU64::new(0), busy: AtomicBool::new(false) } }; SLOTS];
+const SLOTS: usize = 1024;
+static JOBS: [Slot; SLOTS] = [const { Slot { name: AtomicU64::new(0), thread: AtomicU64::new(0) } }; SLOTS];
 
 /// The job of the current thread, for the record of a crash. It ends when this
 /// is dropped.
@@ -57,30 +49,38 @@ static JOBS: [Slot; SLOTS] =
 pub struct Job(Option<usize>);
 
 impl Job {
-    /// The current thread begins the job `name`, which must not be 0, and is at
-    /// work.
+    /// The current thread begins the job `name`; 0 is none. Several threads can
+    /// have the same one.
     pub fn begin(name: u64) -> Job {
         let free = |s: &Slot| s.name.compare_exchange(0, name, Ordering::AcqRel, Ordering::Relaxed).is_ok();
         let slot = if name == 0 { None } else { JOBS.iter().position(free) };
         if let Some(i) = slot {
             JOBS[i].thread.store(thread_id(), Ordering::Release);
-            JOBS[i].busy.store(true, Ordering::Release);
         }
         Job(slot)
     }
+}
 
-    /// Says whether it is at work or waits.
-    pub fn set_busy(&self, on: bool) {
-        if let Some(i) = self.0 {
-            JOBS[i].busy.store(on, Ordering::Relaxed);
-        }
+/// The name of the job of the current thread; 0 if it has none.
+pub fn current_job() -> u64 {
+    let me = thread_id();
+    let own = JOBS.iter().find(|s| s.thread.load(Ordering::Acquire) == me);
+    own.map_or(0, |s| s.name.load(Ordering::Acquire))
+}
+
+/// Work for another thread, which has the job of the current one meanwhile. For
+/// every thread that is started for a page.
+pub fn same_job<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let name = current_job();
+    move || {
+        let _job = Job::begin(name);
+        work()
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         if let Some(i) = self.0 {
-            JOBS[i].busy.store(false, Ordering::Release);
             JOBS[i].thread.store(0, Ordering::Release);
             JOBS[i].name.store(0, Ordering::Release);
         }
@@ -137,17 +137,7 @@ fn record(signal: i32) -> [u8; CRASH_RECORD] {
         put(k.load(Ordering::Acquire).to_ne_bytes());
     }
     put((signal as u64).to_le_bytes());
-    let me = thread_id();
-    let own = JOBS.iter().find(|s| s.thread.load(Ordering::Acquire) == me);
-    put(own.map_or(0, |s| s.name.load(Ordering::Acquire)).to_le_bytes());
-    let mut left = NAMES;
-    for s in &JOBS {
-        let name = s.name.load(Ordering::Acquire);
-        if left > 0 && name != 0 && s.busy.load(Ordering::Acquire) {
-            put(name.to_le_bytes());
-            left -= 1;
-        }
-    }
+    put(current_job().to_le_bytes());
     out
 }
 
@@ -172,7 +162,7 @@ mod imp {
     use std::io;
     use std::mem::MaybeUninit;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Once;
 
     use libc::{c_int, c_void, sigaction, siginfo_t};
@@ -180,6 +170,11 @@ mod imp {
     const SIGNALS: [c_int; 5] = [libc::SIGABRT, libc::SIGTRAP, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS];
     /// How long to wait for room in the pipe.
     const PATIENCE_MS: c_int = 200;
+    /// How often a thread that crashes meanwhile looks, about once per
+    /// millisecond, whether the record is out: longer than the above.
+    const LOOKS: usize = 400;
+    /// Stands in [`TELLER`] once the record is out.
+    const TOLD: u64 = u64::MAX;
 
     /// What each signal did before. Written once, before the handler that reads
     /// it is installed.
@@ -189,7 +184,8 @@ mod imp {
     unsafe impl Sync for Before {}
     static BEFORE: Before = Before([const { UnsafeCell::new(MaybeUninit::uninit()) }; SIGNALS.len()]);
     static READY: [AtomicBool; SIGNALS.len()] = [const { AtomicBool::new(false) }; SIGNALS.len()];
-    static TOLD: AtomicBool = AtomicBool::new(false);
+    /// The thread that writes the record; 0 before there is one.
+    static TELLER: AtomicU64 = AtomicU64::new(0);
     static INSTALL: Once = Once::new();
 
     pub fn install() -> io::Result<()> {
@@ -226,7 +222,9 @@ mod imp {
     /// `sigaction`, `raise`, and reads of atomics.
     extern "C" fn handler(signal: c_int, info: *mut siginfo_t, _: *mut c_void) {
         let fd = super::PIPE.load(Ordering::Acquire);
-        if fd >= 0 && !TOLD.swap(true, Ordering::AcqRel) {
+        let me = super::thread_id();
+        let teller = TELLER.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire);
+        if fd >= 0 && teller.is_ok() {
             let record = super::record(signal);
             let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
             // SAFETY: `poll` and `record` live on this stack for as long as the
@@ -236,6 +234,19 @@ mod imp {
                 if libc::poll(&mut poll, 1, PATIENCE_MS) == 1 {
                     libc::write(fd, record.as_ptr().cast(), record.len());
                 }
+            }
+        }
+        if teller.is_ok() {
+            TELLER.store(TOLD, Ordering::Release);
+        } else if teller != Err(me) {
+            // Another thread crashes at the same time. This one would end the
+            // process before that one has written.
+            for _ in 0..LOOKS {
+                if TELLER.load(Ordering::Acquire) == TOLD {
+                    break;
+                }
+                // SAFETY: without descriptors, it only waits.
+                unsafe { libc::poll(null_mut(), 0, 1) };
             }
         }
         let Some(i) = SIGNALS.iter().position(|&s| s == signal) else { return };
@@ -313,27 +324,21 @@ mod tests {
     #[test]
     fn records_name_the_thread() {
         let a = Job::begin(7);
-        let (go, gone) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
-        let other = std::thread::spawn(move || {
-            let b = Job::begin(8);
-            b.set_busy(false);
-            go.0.send(()).unwrap();
-            let _ = gone.1.recv();
-        });
-        go.1.recv().unwrap();
         let read = |bytes: &[u8]| Crash::read(bytes, &[0; KEY]).unwrap();
         let mut bytes = b"half of a list".to_vec();
         bytes.extend(record(6));
         bytes.extend(b"the other half");
         let c = read(&bytes);
         assert_eq!((c.signal, c.culprit), (6, Some(7)));
-        assert!(c.busy.contains(&7) && !c.busy.contains(&8));
-        a.set_busy(false);
-        assert!(!read(&record(6)).busy.contains(&7));
+        // Threads have the job of the one that starts them, and so on, until
+        // they are done.
+        let culprit = || Crash::read(&record(6), &[0; KEY]).unwrap().culprit;
+        let deeper = move || (culprit(), std::thread::spawn(same_job(culprit)).join().unwrap());
+        assert_eq!(std::thread::spawn(same_job(deeper)).join().unwrap(), (Some(7), Some(7)));
+        assert_eq!(std::thread::spawn(deeper).join().unwrap(), (None, None));
         drop(a);
-        assert_eq!(read(&record(6)).culprit, None);
-        drop(gone.0);
-        other.join().unwrap();
+        assert_eq!(culprit(), None);
+        assert_eq!(std::thread::spawn(same_job(culprit)).join().unwrap(), None);
         assert_eq!(Crash::read(&bytes, &[1; KEY]), None);
         assert_eq!(Crash::read(b"short", &[0; KEY]), None);
     }

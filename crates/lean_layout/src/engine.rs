@@ -6,8 +6,8 @@ use std::rc::Rc;
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
 use lean_style::{
-    Align, Appearance, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle, Contain,
-    LengthPercentage, Size as Dim, Within,
+    Align, Appearance, BaselineSource, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle,
+    Contain, FieldSizing, LengthPercentage, Size as Dim, Within,
 };
 use lean_sys::PageVec;
 
@@ -1030,12 +1030,22 @@ impl<'a> Engine<'a> {
         };
         let info = self.texts.index(b.style, self.styles, self.fonts);
         let font = self.font(b.style);
+        let by_content = self.sized_by_content(id);
         let mut width = |text: &str| -> f32 {
             let runs = self.texts.shape(info, false, text, self.fonts);
             runs.iter().map(|r| r.advance).sum()
         };
         let (mut w, mut h) = (0.0, c.rows * font.line_height());
-        if c.cols > 0.0 {
+        if by_content {
+            // There is always room for the caret.
+            h = font.line_height();
+            if b.first != NONE {
+                w = self.content_sizes(b.first).1.ceil();
+            }
+            if c.kind != ControlKind::Select {
+                w = w.max(1.0);
+            }
+        } else if c.cols > 0.0 {
             // About what other browsers make of `size` and `cols`.
             let x = width("x");
             w = match c.kind {
@@ -1053,6 +1063,13 @@ impl<'a> Engine<'a> {
             h += 2.0;
         }
         (w, h)
+    }
+
+    /// Whether a control is as large as what is in it, for `field-sizing`.
+    pub fn sized_by_content(&self, id: u32) -> bool {
+        use ControlKind::*;
+        self.st(id).extra().field_sizing == FieldSizing::Content
+            && matches!(self.t.controls.get(self.t.b(id).aux as usize), Some(c) if matches!(c.kind, Text | TextArea | Select))
     }
 
     /// Whether a drop-down list looks like one.
@@ -1654,7 +1671,12 @@ impl<'a> Engine<'a> {
     /// Value text of a control, centred in one-line controls.
     fn layout_control(&mut self, id: u32, w: f32, h: Option<f32>, e: &Edges, full: bool) -> Laid {
         let b = *self.t.b(id);
-        let natural = self.control_size(id).1;
+        let mut natural = self.control_size(id).1;
+        if h.is_none() && b.first != NONE && self.sized_by_content(id) {
+            let cw = (w - e.x()).max(0.0);
+            let c = self.layout_root(b.first, cw, None, Cb { w: cw, h: None }, false);
+            natural = natural.max(c.h);
+        }
         let kind = self.t.controls.get(b.aux as usize).map(|c| c.kind);
         let inner = h.map_or(natural, |h| (h - e.y()).max(0.0));
         let font = self.font(b.style);
@@ -1682,12 +1704,23 @@ impl<'a> Engine<'a> {
             }
             // These stand on the baseline without their margin.
             Some(ControlKind::Check | ControlKind::Radio) => Some(h.unwrap_or(natural + e.y())),
+            // Only those that ask for one have a line.
+            Some(ControlKind::TextArea)
+                if self.st(id).extra().baseline_source != BaselineSource::Auto =>
+            {
+                Some(e.top() + font.above)
+            }
             _ => None,
+        };
+        let more = match b.first {
+            NONE => 0.0,
+            first if area => (self.t.b(first).h - font.line_height()).max(0.0),
+            _ => 0.0,
         };
         Laid {
             h: natural + e.y(),
             first: base,
-            last: base,
+            last: base.map(|v| v + more),
             ..Default::default()
         }
     }

@@ -606,3 +606,16 @@ fn frames_animate_only_themselves() {
         });
     }
 }
+
+/// `document.fonts` says when fonts are on their way, also those that are none.
+#[test]
+fn pages_know_that_fonts_load() {
+    let top = "<style>@font-face{font-family:x;src:url(/f)}p{font-family:x}</style><p>text</p><script>
+        for(const t of ['loading','loadingdone'])document.fonts.addEventListener(t,()=>heard.push(t));
+        document.fonts.ready.then(()=>heard.push('ready '+document.fonts.status))</script>";
+    visit(top, vec![("/f", "no font".into())], |p, hits| {
+        p.wait("loadingdone", |p| p.eval("heard.join('; ')").contains("loadingdone"));
+        assert_eq!(p.eval("heard.join()"), "loading,ready loaded,loadingdone");
+        assert_eq!(hits.lock().unwrap()["/f"], 1);
+    });
+}

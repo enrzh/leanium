@@ -320,7 +320,7 @@ impl FrozenArenas {
         std::thread::scope(|s| {
             let mut shares = jobs.chunks_mut(share);
             let own = shares.next();
-            let others: Vec<_> = shares.map(|jobs| s.spawn(|| run(jobs))).collect();
+            let others: Vec<_> = shares.map(|jobs| s.spawn(crate::same_job(|| run(jobs)))).collect();
             let mut ok = own.is_none_or(run);
             for other in others {
                 ok &= other.join().unwrap_or(false);

@@ -585,7 +585,7 @@ fn start(
     let thread = std::thread::Builder::new()
         .name("lean_js worker".to_owned())
         .stack_size(stack)
-        .spawn(move || run(luggage));
+        .spawn(lean_sys::same_job(move || run(luggage)));
     worker.thread = Some(thread.map_err(|e| format!("no thread for the worker: {e}"))?);
     Ok(())
 }

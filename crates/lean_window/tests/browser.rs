@@ -1603,7 +1603,7 @@ fn saved_tabs_keep_their_limits() {
         ("/two", LONG),
     ]);
     let mut t = Bench::new(1.0);
-    for (page, tabs) in [("/confined", 1), ("/free", 2)] {
+    for (page, confined) in [("/confined", true), ("/free", false)] {
         t.open(&format!("{origin}{page}"));
         t.click(20.0, HEIGHT + 20.0);
         t.until("a second tab", |b| b.tab_count().0 == 2);
@@ -1613,9 +1613,26 @@ fn saved_tabs_keep_their_limits() {
         t.b.scroll_to(700.0, Instant::now());
         t.settle();
         let saved = t.b.saved();
-        assert_eq!(saved.tabs.len(), tabs, "{page}: without its sandbox the tab must not come back");
-        assert_eq!(saved.tabs[0].led, None);
-        if let Some(two) = saved.tabs.get(1) {
+        assert_eq!((saved.tabs.len(), saved.active, saved.tabs[0].led), (2, 1, None));
+        let two = &saved.tabs[1];
+        if confined {
+            // Without its sandbox the page must not come back, whoever clicks.
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.led, two.wake), ("", "/two", None, Wake::Asked));
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.frame();
+            assert_eq!(again.b.tabs_line(), format!("discarded {origin}/confined, *lost "));
+            let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+            assert!(dark > 1000, "there is a note: {dark}");
+            again.click(300.0, HEIGHT + 100.0);
+            again.b.reload(false, Instant::now());
+            again.b.traverse(-1, Instant::now());
+            assert!(!again.b.loading());
+            let two = again.b.saved().tabs.remove(1);
+            assert_eq!((two.url.as_str(), two.title.as_str(), two.wake), ("", "/two", Wake::Asked), "it stays as it is");
+            // But the tab is as good as any other.
+            again.open(&format!("{origin}/two"));
+            assert_eq!(again.b.saved().tabs[1].url, format!("{origin}/two"));
+        } else {
             assert!(two.led.is_some(), "a page has led to it");
             assert_eq!((saved.active, two.scroll), (1, (0.0, 700.0)));
 
@@ -1645,4 +1662,36 @@ fn saved_tabs_keep_their_limits() {
     again.settle();
     assert_eq!(again.b.title(), "/free");
     assert_eq!(again.b.saved().tabs[0].wake, Wake::Shown);
+}
+
+/// A page may give itself addresses of megabytes, one after another.
+#[test]
+fn long_addresses_do_not_hold_the_window() {
+    let origin = serve(&[("/", "<p>long</p><script>const text='x'.repeat(1900000),more='y'.repeat(20000000);let n=0;
+        const go=()=>{history.replaceState(0,'','?'+(++n)+text);if(n%10===5)try{history.replaceState(0,'','?'+more)}catch{}
+        if(n<40)setTimeout(go,1);else document.body.append('ready')};onclick=go</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.shows("long");
+    t.click_on("p");
+    let (start, mut longest) = (Instant::now(), Duration::ZERO);
+    while !t.b.url().contains("?40x") {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", &t.b.address()[..60]);
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        let now = Instant::now();
+        t.frame();
+        longest = longest.max(now.elapsed());
+    }
+    assert!(longest < Duration::from_millis(500), "{longest:?}");
+    assert_eq!((t.b.address().len(), t.b.url().len() > 1_900_000), (2000, true));
+
+    // What is not shown is not forgotten.
+    let long = format!("{origin}/echo?q={}end", "x".repeat(3000));
+    t.open(&long);
+    assert_eq!(t.b.address(), &long[..2000]);
+    let primary = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    t.b.key(&lean_window::input::Key::Text("l".into()), primary, Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert!(t.b.url() == long, "{} of {}", t.b.url().len(), long.len());
 }

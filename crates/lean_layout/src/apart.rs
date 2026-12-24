@@ -761,6 +761,15 @@ impl LayoutResult {
         apart.iter().filter_map(one).collect()
     }
 
+    /// The border box of a part of an element in page coordinates, without
+    /// transforms, as [`node_rect`](Self::node_rect) gives it for elements.
+    /// Only for boxes that could be apart: `None` for one that is no layer,
+    /// such as generated content that is not positioned, animated or
+    /// transformed, and for a part of a line.
+    pub fn part_rect(&self, node: NodeId, part: AnimatedPart) -> Option<Rect> {
+        self.place(node, part).map(|p| self.page_rect(p.id))
+    }
+
     /// Takes over the style of the next frame of an animation, which differs
     /// from the last one only in `opacity`, `translate`, `rotate`, `scale` or
     /// `transform`. Hit tests and later lists see it; nothing is laid out, and

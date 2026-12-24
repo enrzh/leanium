@@ -293,7 +293,7 @@ impl PageSession<'_> {
     }
 
     /// Names a node to the next call of the bridge.
-    fn point_at(&mut self, node: NodeId) {
+    pub(super) fn point_at(&mut self, node: NodeId) {
         self.follow_opening();
         if let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) {
             l.run(|js| js.dispatch_event(node, &b.probe, true));
@@ -444,6 +444,8 @@ impl PageSession<'_> {
             self.input.hover = target;
             let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_hovered(d, target));
             self.restated(changes);
+            let active = self.input.pressed.filter(|p| p.1 == 0).map(|p| p.0);
+            self.tell_pointed(active);
         }
         let told = hit.map(|h| self.under_pointer(h)).unwrap_or((Cursor::Default, None));
         if self.input.told.as_ref() != Some(&told) {
@@ -451,6 +453,13 @@ impl PageSession<'_> {
             self.input.told = Some(told);
         }
         old != target
+    }
+
+    /// For `:hover` and `:active` in the selectors of script.
+    fn tell_pointed(&self, active: Option<NodeId>) {
+        if let Engine::Live(l) = &self.engine {
+            l.js().set_pointed(self.input.hover, active);
+        }
     }
 
     /// The shape of the pointer over an element, and the link there.
@@ -483,6 +492,7 @@ impl PageSession<'_> {
         if button == 0 {
             let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, Some(target)));
             self.restated(changes);
+            self.tell_pointed(Some(target));
         }
         let had_popup = self.input.popup;
         let go = !self.point(PointerAction::Down, Some(target), button.into(), mods).default_prevented;
@@ -539,6 +549,7 @@ impl PageSession<'_> {
         }
         let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, None));
         self.restated(changes);
+        self.tell_pointed(None);
         let detail = self.input.clicks.max(1);
         let up = self.point(PointerAction::Up, target, button.into(), mods);
         let Some((down, _)) = self.input.pressed.take().filter(|p| p.1 == button) else { return };
@@ -751,8 +762,8 @@ impl PageSession<'_> {
         } else if goal == Goal::NewTab {
             self.navigate(url, None, true, false, referrer, false);
         } else if url.fragment().is_some() && bare(&url) == bare(&self.url) {
-            self.go_to_fragment(url);
-        } else {
+            self.go_to_fragment(url, Some(link));
+        } else if self.may_leave_for(&url, link) {
             self.navigate(url, None, false, false, referrer, false);
         }
     }
@@ -816,7 +827,9 @@ impl PageSession<'_> {
                     }
                     goal => goal == Goal::NewTab,
                 };
-                self.navigate(url, post, new_tab, false, None, true);
+                if new_tab || self.may_leave_for(&url, by.unwrap_or(form)) {
+                    self.navigate(url, post, new_tab, false, None, true);
+                }
             }
         }
     }

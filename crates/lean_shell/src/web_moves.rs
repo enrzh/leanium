@@ -52,6 +52,14 @@ impl Captured {
         StyleContext { now: self.is_on.then_some(self.now), ..cx.clone() }
     }
 
+    /// Time goes on for what moves with the frames of a window only: what a
+    /// script has begun is still there for the next one.
+    pub fn follow(&mut self, now: f64) {
+        if now >= self.now + 1000.0 / 60.0 {
+            self.now = now;
+        }
+    }
+
     /// Goes to the time that scripts have now.
     pub fn go_to(&mut self, dom: &DomView) {
         if let Some(time) = dom.timeline().filter(|_| self.web.is_on) {

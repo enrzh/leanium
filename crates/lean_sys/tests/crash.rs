@@ -94,7 +94,6 @@ fn a_crash_is_told_and_stays_what_it_is() {
         assert!(signals.contains(&signal.unwrap()), "{way}: {signal:?}");
         let told = told.unwrap_or_else(|| panic!("{way}: no record"));
         assert_eq!(told.signal as i32, signal.unwrap(), "{way}");
-        assert_eq!(told.busy[0], 42, "{way}");
         if way != "sent" {
             // A signal from outside is handled by any thread.
             assert_eq!(told.culprit, Some(42), "{way}");

@@ -306,7 +306,7 @@ impl Watchdog {
     pub fn new(handle: InterruptHandle) -> Watchdog {
         let shared = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
         let theirs = shared.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(lean_sys::same_job(move || {
             let (lock, wake) = &*theirs;
             let Ok(mut state) = lock.lock() else { return };
             while !state.quit {
@@ -327,7 +327,7 @@ impl Watchdog {
                     Err(()) => return,
                 }
             }
-        });
+        }));
         Watchdog { shared }
     }
 
@@ -446,6 +446,8 @@ enum Answer {
     Picture(NodeId, bool),
     /// The document of an `<iframe>` was loaded.
     Frame(NodeId),
+    /// The document goes to another entry of its history.
+    Travel(crate::past::Entry),
     /// Another page has changed `localStorage`.
     Stored(News),
     /// What brings a message from another frame to its listeners.
@@ -732,6 +734,7 @@ impl Driver {
             hooks.push(("web_storage", vec![JsValue::Null, JsValue::Bool(refused)]));
         }
         d.hooks = hooks;
+        d.tell_encoding();
         if !is_guest {
             d.prime();
         }
@@ -849,6 +852,9 @@ impl Driver {
     /// Sends the requests that scripts have made.
     fn collect(&mut self) {
         self.follow_policies();
+        while let Some(entry) = self.services.borrow_mut().past.take_due() {
+            self.answers.push_back(Answer::Travel(entry));
+        }
         if !self.services.borrow().web.listens() && self.js.listening("storage") != Listening::No {
             self.services.borrow_mut().listen_to_storage();
         }
@@ -985,6 +991,7 @@ impl Driver {
                     Answer::Worker(id, result) => js.complete_worker_script(id, result),
                     Answer::Picture(node, loaded) => js.image_done(node, loaded),
                     Answer::Frame(node) => drop(js.dispatch_event(node, "load", false)),
+                    Answer::Travel((url, state)) => js.restore_history(&url, state.as_deref()),
                     Answer::Stored(news) => {
                         let mut args = vec![JsValue::Number(news.index as f64)];
                         args.extend(news.change.map(JsValue::String));
@@ -1601,7 +1608,7 @@ impl Driver {
     /// first: a timer, the network, or the animation frame at `frame`. Returns
     /// whether nothing is left to do that is worth waiting for.
     fn turn(&mut self, frame: Option<Duration>) -> bool {
-        self.services.borrow_mut().moves.now = self.js.now();
+        self.services.borrow_mut().moves.follow(self.js.now());
         self.mind_frames();
         crate::frames::step_guests(&self.services, &self.js, Instant::now());
         if self.is_behind() {

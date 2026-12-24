@@ -98,7 +98,7 @@ impl Ahead {
             *slot.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(usable);
             slot.done.notify_all();
         };
-        if std::thread::Builder::new().name("early".into()).spawn(work).is_err() {
+        if std::thread::Builder::new().name("early".into()).spawn(lean_sys::same_job(work)).is_err() {
             self.clear();
         }
     }

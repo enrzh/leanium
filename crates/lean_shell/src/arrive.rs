@@ -169,7 +169,7 @@ impl Incoming {
         let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
         let (max_bytes, until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(lean_sys::same_job(move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
                 theirs.wake();
@@ -201,7 +201,7 @@ impl Incoming {
                 end = Err(why);
             }
             send(Message::End(end));
-        });
+        }));
         match messages.recv() {
             Ok(Message::Head(head)) => {
                 let mut incoming = Incoming { kind: Kind::Html, messages, bytes: Vec::new(), end: None, wake, thread: Some(thread), cancel, flow };

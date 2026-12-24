@@ -2074,3 +2074,40 @@ fn frames_that_lead_elsewhere_by_themselves() {
         assert!(p.leaves().is_none(), "the page itself stays");
     });
 }
+
+/// Pictures behind a script wait for it, but their hosts are connected to:
+/// if the policies allow them, and to none with a private address.
+#[test]
+fn hosts_of_pictures_behind_a_script() {
+    for (policy, own) in [("", true), ("content-security-policy: img-src https://other.example.com", false)] {
+        let w = world(move |r| match r.url.ends_with("/") {
+            true => html(policy, "<script src=/slow.js></script><img src=https://cdn.example.com/i.png><img src=https://intra.example.com/i.png><img src=https://other.example.com/i.png>"),
+            false => open_to_all("text/javascript", "document.querySelectorAll('img').forEach(i => i.remove())"),
+        });
+        let ((cdn, reached), (intra, private), (other, allowed)) = (silent(), silent(), silent());
+        let page = w.outside.addr;
+        let public = |a| (a, AddressSpace::Public);
+        let client = Arc::new(Client::new(ClientConfig {
+            cache_budget_bytes: 0,
+            connect_timeout: Some(Duration::from_secs(1)),
+            test_address_spaces: vec![public(page), public(cdn), public(other)],
+            test_resolver: Some(Arc::new(move |host, _| {
+                Some(vec![match host {
+                    "cdn.example.com" => cdn,
+                    "intra.example.com" => intra,
+                    "other.example.com" => other,
+                    _ => page,
+                }])
+            })),
+            ..ClientConfig::default()
+        }));
+        visit(&client, &Navigation::to("http://a.test/"), |_| ());
+        let end = Instant::now() + Duration::from_secs(5);
+        while *allowed.lock().unwrap() == 0 {
+            assert!(Instant::now() < end, "the public host is connected to");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((*reached.lock().unwrap() > 0, *private.lock().unwrap()), (own, 0), "{policy}");
+    }
+}

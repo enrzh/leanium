@@ -90,7 +90,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         let start = Box::new(move || {
             let (client, budget, queue, tx) = (client.clone(), budget.clone(), queue.clone(), tx.clone());
             let (wake, busy, over) = (theirs.clone(), counter.clone(), end.clone());
-            std::thread::spawn(move || loop {
+            std::thread::spawn(lean_sys::same_job(move || loop {
                 // The lock is held while waiting, which is fine: the others
                 // wait for the same thing.
                 let next = queue.lock().map(|q| q.recv());
@@ -104,7 +104,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
                     break;
                 }
                 wake.wake();
-            })
+            }))
         });
         let (threads, workers) = (RefCell::default(), workers.max(1));
         Fetcher { jobs: Some(jobs), page: page.clone(), results, start, threads, workers, busy, over, wake: wake.clone() }
@@ -183,13 +183,13 @@ pub(crate) fn fetch_all(
         for _ in 0..workers {
             let tx = tx.clone();
             let next = &next;
-            scope.spawn(move || loop {
+            scope.spawn(lean_sys::same_job(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(i) else { break };
                 if tx.send((i, fetch_one(client, page, job, budget))).is_err() {
                     break;
                 }
-            });
+            }));
         }
         drop(tx);
         for (i, result) in rx {
