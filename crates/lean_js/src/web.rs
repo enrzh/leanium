@@ -43,6 +43,8 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         "encode": encode_utf8,
         "encodingOf": encoding_of,
         "decode": decode_text,
+        "decoder": new_decoder,
+        "decodePart": decode_part,
         "random": random_bytes,
         "rect": layout_rect,
         "computed": computed_style,
@@ -841,89 +843,96 @@ fn encoding_of(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `decode(bytes, encoding, fatal, more)`; encoding 0 is UTF-8, others have
-/// their names. `null` if the input is malformed and `fatal` is set. With
-/// `more` it is `[text, left, skip]`: the last `left` bytes have to be there
-/// again before the next ones, as they are no whole character or say how to
-/// read what follows, and `skip` is how much of their text is in this one.
-fn decode_text(scope: Scope, args: Args, mut rv: Ret) {
-    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
-        return;
-    };
+/// The encoding of a `label` argument: 0 is UTF-8, others have their names.
+fn encoding_arg(scope: Scope, label: v8::Local<v8::Value>) -> &'static encoding_rs::Encoding {
+    if !label.is_string() {
+        return encoding_rs::UTF_8;
+    }
+    let label = to_text(scope, label).unwrap_or_default();
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+}
+
+fn bytes_of(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
     let mut bytes = vec![0; view.byte_length()];
     view.copy_contents(&mut bytes);
-    let label = args.get(1);
-    let encoding = if label.is_string() {
-        let label = to_text(scope, label).unwrap_or_default();
-        encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
-    } else {
-        encoding_rs::UTF_8
-    };
-    let more = args.get(3).is_true();
-    let (text, malformed) = decode_part(encoding, &bytes, !more);
+    Some(bytes)
+}
+
+/// `decode(bytes, encoding, fatal)`: `null` if the input is malformed and
+/// `fatal` is set.
+fn decode_text(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(bytes) = bytes_of(args.get(0)) else { return };
+    let encoding = encoding_arg(scope, args.get(1));
+    let (text, malformed) = encoding.decode_without_bom_handling(&bytes);
     if malformed && args.get(2).is_true() {
         return rv.set_null();
     }
-    let answer = js_str(scope, &text).into();
-    if !more {
-        return rv.set(answer);
-    }
-    let (left, skip) = undecided(encoding, &bytes, &text);
-    let number = |n: usize| v8::Integer::new_from_unsigned(scope, n as u32).into();
-    let list = [answer, number(left), number(skip)];
-    rv.set(v8::Array::new_with_elements(scope, &list).into());
+    rv.set(js_str(scope, &text).into());
 }
 
-/// Decodes bytes, and whether they were malformed. If they are not the last
-/// ones, a character that is not whole at the end is left out.
-fn decode_part(
-    encoding: &'static encoding_rs::Encoding,
-    bytes: &[u8],
-    last: bool,
-) -> (String, bool) {
-    if last {
-        let (text, malformed) = encoding.decode_without_bom_handling(bytes);
-        return (text.into_owned(), malformed);
-    }
-    let mut decoder = encoding.new_decoder_without_bom_handling();
-    let room = decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(0);
-    let mut text = String::with_capacity(room);
-    let (_, _, malformed) = decoder.decode_to_string(bytes, &mut text, false);
-    (text, malformed)
+/// Decoders that have seen the start of a text, by the numbers that script has
+/// for them.
+#[derive(Default)]
+pub(crate) struct Decoders {
+    list: Vec<(u32, v8::Weak<v8::Object>, encoding_rs::Decoder)>,
+    last: u32,
+    /// With this many, those that script has lost are looked for.
+    full: usize,
 }
 
-/// How many bytes at the end the next ones need, and how much of their text,
-/// in UTF-16, is known already. `text` is that of all of them.
-fn undecided(encoding: &'static encoding_rs::Encoding, bytes: &[u8], text: &str) -> (usize, usize) {
-    if encoding == encoding_rs::ISO_2022_JP {
-        // What the last escape sequence says counts until the next one.
-        let is_escape = |w: &[u8]| {
-            w[0] == 0x1b && matches!(&w[1..], b"(B" | b"(J" | b"(I" | b"$@" | b"$B")
-        };
-        let Some(from) = bytes.windows(3).rposition(is_escape) else {
-            let end = bytes.len().saturating_sub(2);
-            let open = bytes[end..].iter().position(|&b| b == 0x1b);
-            return (open.map_or(0, |at| bytes.len() - end - at), 0);
-        };
-        let known = decode_part(encoding, &bytes[from..], false).0;
-        return (bytes.len() - from, known.encode_utf16().count());
+impl Decoders {
+    /// Takes out those that script has lost.
+    pub fn sweep(&mut self) {
+        self.list.retain(|d| !d.1.is_empty());
+        self.full = (self.list.len() * 2).max(256);
     }
-    if encoding == encoding_rs::UTF_8 {
-        let start = (1..=3.min(bytes.len())).find(|n| bytes[bytes.len() - n] & 0xc0 != 0x80);
-        let is_open = |n: &usize| {
-            let end = std::str::from_utf8(&bytes[bytes.len() - n..]);
-            end.is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
-        };
-        return (start.filter(is_open).unwrap_or(0), 0);
+
+    pub fn clear(&mut self) {
+        self.list.clear();
     }
-    // No character is longer than four bytes. Those that are not whole are the
-    // ones without which the text is the same.
-    let left = (0..4.min(bytes.len() + 1)).find(|n| {
-        let whole = &bytes[..bytes.len() - n];
-        let (known, _) = decode_part(encoding, whole, true);
-        known == text
-    });
-    (left.unwrap_or(0), 0)
+}
+
+/// `decoder(owner, encoding)`: the number of a new decoder for a text in parts.
+/// It is there until its last part, a mistake or the end of `owner`.
+fn new_decoder(scope: Scope, args: Args, mut rv: Ret) {
+    let Ok(owner) = v8::Local::<v8::Object>::try_from(args.get(0)) else { return };
+    let decoder = encoding_arg(scope, args.get(1)).new_decoder_without_bom_handling();
+    let owner = v8::Weak::new(scope, owner);
+    let all = &mut ffi::shared(scope).state.borrow_mut().decoders;
+    if all.list.len() >= all.full {
+        all.sweep();
+    }
+    all.last += 1;
+    all.list.push((all.last, owner, decoder));
+    rv.set_uint32(all.last);
+}
+
+/// `decodePart(number, bytes, fatal, last)`: like `decode`. What is not whole at
+/// the end waits for the next part.
+fn decode_part(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(bytes) = bytes_of(args.get(1)) else { return };
+    let number = args.get(0).uint32_value(scope).unwrap_or(0);
+    let (fatal, last) = (args.get(2).is_true(), args.get(3).is_true());
+    let text = {
+        let all = &mut ffi::shared(scope).state.borrow_mut().decoders;
+        // Numbers ascend.
+        let Ok(at) = all.list.binary_search_by_key(&number, |d| d.0) else {
+            return rv.set_null();
+        };
+        let decoder = &mut all.list[at].2;
+        let mut text = String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(0));
+        let (_, _, malformed) = decoder.decode_to_string(&bytes, &mut text, last);
+        let refused = malformed && fatal;
+        if refused || last {
+            all.list.remove(at);
+        }
+        (!refused).then_some(text)
+    };
+    match text {
+        Some(text) => rv.set(js_str(scope, &text).into()),
+        None => rv.set_null(),
+    }
 }
 
 fn random_bytes(scope: Scope, args: Args, mut rv: Ret) {

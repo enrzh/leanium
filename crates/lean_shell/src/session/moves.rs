@@ -130,12 +130,19 @@ impl View {
         let m = &mut self.moves;
         m.in_frame = true;
         if m.is_on {
-            (m.at, self.cx.now) = (now, Some(m.time(now)));
+            let time = m.time(now);
+            (m.at, self.cx.now) = (now, Some(time));
+            self.cx.between_frames = false;
+            // What has begun since the last one starts now, all at once.
+            if let Some(styles) = &mut self.styles {
+                styles.begin_frame(time);
+            }
         }
     }
 
     pub(super) fn end_frame(&mut self) {
         self.moves.in_frame = false;
+        self.cx.between_frames = self.moves.is_on;
         self.moves.is_told = false;
     }
 
@@ -369,7 +376,14 @@ impl PageSession<'_> {
             return None;
         }
         let v = self.view.borrow();
-        if v.is_paused() || !v.has_moves() {
+        if v.is_paused() {
+            return None;
+        }
+        if !v.moves.events.is_empty() {
+            // Script has looked just when something ended, and has to hear of it.
+            return Some(v.moves.at);
+        }
+        if !v.has_moves() {
             return None;
         }
         self.engine.doc(|doc| v.moves_at(doc))

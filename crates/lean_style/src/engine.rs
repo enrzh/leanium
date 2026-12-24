@@ -976,6 +976,8 @@ pub(crate) struct Styler {
     key: String,
     /// See [`StyleContext::now`].
     pub clock: Option<f64>,
+    /// See [`StyleContext::between_frames`].
+    pub between_frames: bool,
     pub animations: Option<Box<Animations>>,
     /// During a full run, what the map was before.
     pub before: Option<Box<Before>>,
@@ -1038,6 +1040,7 @@ impl Styler {
             pools,
             key: String::new(),
             clock: cx.now.filter(|t| t.is_finite()),
+            between_frames: cx.between_frames,
             animations: None,
             before: None,
             keyframes: PageMap::default(),

@@ -624,6 +624,7 @@ impl StyleMap {
         tree.undefined = undefined.as_deref();
         engine.styler.trim_caches(IDLE_BUDGET);
         engine.styler.clock = cx.now.filter(|t| t.is_finite());
+        engine.styler.between_frames = cx.between_frames;
         let has_rules = !news.is_empty() || !moved.is_empty();
         if has_rules {
             engine.styler.find_keyframes(&tree, cx, sheets);

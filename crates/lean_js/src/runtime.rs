@@ -1707,6 +1707,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.source_bytes = 0;
     state.started_scripts.clear();
     state.made_as.clear();
+    state.decoders.clear();
     state.requests.clear();
     state.pinned.clear();
     state.kept.clear();

@@ -242,9 +242,8 @@
     const typeOf = Object.getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
     tag(TextEncoder);
     class TextDecoder {
-      // `rest` are bytes that wait for the next ones, and `skip` how much of
-      // their text has been given out already.
-      #name; #fatal; #ignoreBom; #rest = null; #skip = 0; #started = false;
+      // `part` is the number of the decoder that waits for more, or 0.
+      #name; #fatal; #ignoreBom; #part = 0; #started = false;
       constructor(label = 'utf-8', options = undefined) {
         this.#name = label === 'utf-8' ? label : native.encodingOf(`${label}`);
         if (this.#name === null) throw new RangeError(`the encoding '${label}' is not supported`);
@@ -255,24 +254,19 @@
       get fatal() { return this.#fatal; }
       get ignoreBOM() { return this.#ignoreBom; }
       decode(data = undefined, options = undefined) {
-        let bytes = bytesOf(data);
+        const bytes = bytesOf(data);
         const more = !!options?.stream;
         const name = this.#name;
-        const [rest, skip] = [this.#rest, this.#skip];
-        if (rest !== null) bytes = joinBytes([rest, bytes]);
-        this.#rest = null;
-        this.#skip = 0;
-        let text = native.decode(bytes, name === 'utf-8' ? 0 : name, this.#fatal, more);
+        const label = name === 'utf-8' ? 0 : name;
+        let part = this.#part;
+        if (more && part === 0) part = native.decoder(this, label);
+        this.#part = more ? part : 0;
+        let text = part === 0 ? native.decode(bytes, label, this.#fatal) : native.decodePart(part, bytes, this.#fatal, !more);
         if (text === null) {
           this.#started = false;
+          this.#part = 0;
           throw new TypeError('The encoded data was not valid.');
         }
-        if (more) {
-          let left;
-          [text, left, this.#skip] = text;
-          if (left > 0) this.#rest = bytes.slice(bytes.length - left);
-        }
-        if (skip > 0) text = text.slice(skip);
         if (!this.#started && !this.#ignoreBom && text.charCodeAt(0) === 0xfeff && name.startsWith('utf-')) text = text.slice(1), this.#started = true;
         this.#started = more && (this.#started || text !== '');
         return text;

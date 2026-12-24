@@ -195,6 +195,13 @@ pub struct StyleContext<'a> {
     /// Animations and transitions run with it, see [`StyleMap::tick`];
     /// without one (the default) there are none.
     pub now: Option<f64>,
+    /// Whether this is not the time of a frame: scripts run, or styles are
+    /// asked for between two frames. Animations and transitions of style sheets
+    /// that begin then stay at their beginning until the next frame, so that
+    /// all of them start together. That is with
+    /// [`StyleMap::begin_frame`] or a [`StyleMap::tick`] that has `false`
+    /// here, one of which has to follow. Off by default.
+    pub between_frames: bool,
 }
 
 impl<'a> StyleContext<'a> {
@@ -216,6 +223,7 @@ impl<'a> StyleContext<'a> {
             threads: 0,
             reduced_motion: false,
             now: None,
+            between_frames: false,
         }
     }
 

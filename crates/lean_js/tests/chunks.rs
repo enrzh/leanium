@@ -41,6 +41,52 @@ fn text_in_all_encodings() {
     );
 }
 
+/// Whatever the bytes are and wherever they are cut, the text is the same.
+#[test]
+fn text_in_parts() {
+    let (mut js, _) = page("");
+    check(
+        &mut js,
+        &[
+            (r#"{
+      let seed = 7; const rnd = (n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff, (seed >> 8) % n);
+      const pools = { 'utf-8': [0x41,0xe2,0x82,0xac,0xf0,0x9f,0x98,0x80,0xef,0xbb,0xbf,0xc0,0xed,0xa0], 'utf-16le': [0x3d,0xd8,0,0xde,0x41,0xff,0xfe,0xdc], 'utf-16be': [0x3d,0xd8,0,0xde,0x41,0xff,0xfe,0xdc],
+        'iso-2022-jp': [0x1b,0x28,0x24,0x42,0x4a,0x49,0x40,0x41,0x30,0x21,0x0e,0x80,0x5c], 'gb18030': [0x81,0x30,0x84,0x31,0x41,0xff,0x80,0xfe,0xa1], gbk: [0x81,0x30,0x84,0x31,0x41,0xff,0x80,0xfe,0xa1], big5: [0x88,0x62,0x64,0xa3,0xa5,0x41,0xff,0x80,0x81],
+        'euc-jp': [0x8f,0x8e,0xa1,0xb0,0xfe,0x41,0xff,0xdf], 'shift_jis': [0x81,0x40,0xa0,0xf0,0xfc,0x41,0xb1,0x9f], 'euc-kr': [0x81,0x41,0xb0,0xa1,0xfe,0xff,0x5b,0xc9], 'x-user-defined': [1,0x80,0xff], 'windows-1252': [1,0x80,0xff], 'koi8-u':[1,0x80,0xff] };
+      const bad = {};
+      for (const name in pools) for (let k = 0; k < 4000; k++) for (const fatal of [false, true]) {
+        const pool = pools[name], b = Uint8Array.from({ length: 1 + rnd(12) }, () => pool[rnd(pool.length)]);
+        const one = new TextDecoder(name, { fatal }), two = new TextDecoder(name, { fatal });
+        let x, y; try { x = one.decode(b) } catch (e) { x = e.name }
+        const cuts = []; try { y = ''; for (let i = 0; i < b.length;) { const n = 1 + rnd(4); cuts.push(n); y += two.decode(b.subarray(i, i + n), { stream: true }); i += n } y += two.decode() } catch (e) { y = e.name }
+        if (x !== y) { bad[name] ??= [0, [...b].map(v => v.toString(16)).join(' ') + ' cut ' + cuts + ' fatal ' + fatal + ' whole ' + JSON.stringify(x) + ' parts ' + JSON.stringify(y)]; bad[name][0]++ }
+      }
+      JSON.stringify(bad)
+    }"#, "{}"),
+            (r#"{
+      let seed = 7; const rnd = (n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff, (seed >> 8) % n);
+      const J = [[0x1b,0x28,0x42],[0x1b,0x28,0x42,0x41,0x5c],[0x1b,0x28,0x4a,0x5c,0x7e],[0x1b,0x28,0x49,0x31,0x32],[0x1b,0x24,0x42,0x30,0x21,0x24,0x22],[0x1b,0x24,0x40,0x30,0x21]];
+      const pools = { 'utf-16le': [[0x41,0],[0x3d,0xd8,0,0xde],[0xac,0x20],[0xff,0xfe]], 'utf-16be': [[0,0x41],[0xd8,0x3d,0xde,0],[0xfe,0xff]], 'iso-2022-jp': J.slice(1),
+        'utf-8': [[0x41],[0xe2,0x82,0xac],[0xf0,0x9f,0x98,0x80],[0xef,0xbb,0xbf]], gb18030: [[0x41],[0x81,0x30,0x84,0x36],[0xb0,0xa1]], big5: [[0x41],[0x88,0x62],[0xa4,0x40]], 'euc-jp': [[0x41],[0x8e,0xb1],[0xb0,0xa1],[0x8f,0xb0,0xa1]] };
+      const bad = {};
+      for (const name in pools) for (let k = 0; k < 5000; k++) {
+        const pool = pools[name], b = Uint8Array.from([].concat(...Array.from({ length: 1 + rnd(5) }, () => pool[rnd(pool.length)])));
+        const x = new TextDecoder(name).decode(b), two = new TextDecoder(name); let y = ''; const cuts = [];
+        for (let i = 0; i < b.length;) { const n = 1 + rnd(4); cuts.push(n); y += two.decode(b.subarray(i, i + n), { stream: true }); i += n } y += two.decode();
+        if (x !== y) { bad[name] ??= [0, [...b].map(v => v.toString(16)).join(' ') + ' cut ' + cuts + JSON.stringify([x, y])]; bad[name][0]++ }
+      }
+      JSON.stringify(bad)
+    }"#, "{}"),
+            ("const u = new Uint8Array(new Uint16Array([0xd83d, 0xd83d, 0x3c, 0x61]).buffer), d = new TextDecoder('utf-16le'); d.decode(u.subarray(0, 4), { stream: true }) + d.decode(u.subarray(4), { stream: true }) + d.decode()", "\u{fffd}\u{fffd}<a"),
+            ("let s = ''; const j = new TextDecoder('iso-2022-jp'); for (const b of [0x41, 0x1b, 0x41, 0x42]) s += j.decode(new Uint8Array([b]), { stream: true }); s + j.decode()", "A\u{fffd}AB"),
+            // A text that is given up costs nothing for others.
+            ("for (let i = 0; i < 3000; i++) new TextDecoder().decode(new Uint8Array([0xe2]), { stream: true }); const k = new TextDecoder(); k.decode(new Uint8Array([0xe2, 0x82]), { stream: true }) + k.decode(new Uint8Array([0xac]))", "\u{20ac}"),
+            // The time grows with the text.
+            ("const time = (n) => { const d = new TextDecoder('iso-2022-jp'), c = new Uint8Array(1024).fill(65), t = performance.now(); for (let i = 0; i < n; i++) d.decode(c, { stream: true }); return performance.now() - t }; time(100); const small = time(500); time(4000) < 40 * small + 200", "true"),
+        ],
+    );
+}
+
 #[test]
 fn streams() {
     let (mut js, _) = page("");
