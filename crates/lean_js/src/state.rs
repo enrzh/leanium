@@ -160,6 +160,7 @@ pub(crate) struct State {
     pub observers: Observers,
     pub layout: LayoutObservers,
     pub canvases: Canvases,
+    pub decoders: crate::web::Decoders,
     /// Slots with other nodes that script has to hear of still.
     pub slot_signals: Vec<NodeId>,
     /// The script element that runs, for `document.currentScript`.
@@ -340,6 +341,7 @@ impl State {
             observers: Observers::default(),
             layout: LayoutObservers::default(),
             canvases: Canvases::default(),
+            decoders: Default::default(),
             slot_signals: Vec::new(),
             current_script: None,
             running: Vec::new(),
