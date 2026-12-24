@@ -413,9 +413,11 @@ impl Writer<'_> {
                     value, int_value, ..
                 } => {
                     let end = input.position().byte_index();
-                    match int_value == Some(0) || value == 0.0 {
-                        true => self.zero(start, end),
-                        false => serialize::with_unit(value, ""),
+                    match int_value {
+                        _ if value == 0.0 => self.zero(start, end),
+                        // More digits than the other number has.
+                        Some(i) if i as f32 == value => i.to_string(),
+                        _ => serialize::with_unit(value, ""),
                     }
                 }
                 Token::Percentage { unit_value, .. }
@@ -575,6 +577,19 @@ fn join(parts: &[String]) -> String {
     out
 }
 
+/// Makes one part of `safe` and `unsafe` and the position behind them, and of
+/// `last baseline`.
+fn join_positions(parts: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    for p in parts {
+        match out.last_mut() {
+            Some(l) if matches!(&**l, "safe" | "unsafe" | "last") => *l = format!("{l} {p}"),
+            _ => out.push(p),
+        }
+    }
+    out
+}
+
 /// The shortest form of shorthands with sides, and the order of those with
 /// parts of different kinds.
 fn shorten(name: &str, mut parts: Vec<String>) -> String {
@@ -623,6 +638,9 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
             | "scroll-padding-block"
             | "scroll-padding-inline"
     );
+    if name.starts_with("place-") {
+        parts = join_positions(parts);
+    }
     if plain && (sides || pair) {
         if parts.len() == 4 && parts[3] == parts[1] {
             parts.pop();
