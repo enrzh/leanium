@@ -119,23 +119,34 @@ fn given(a: Align) -> bool {
 impl Engine<'_> {
     /// The side a block goes to in the room its container has for it, if
     /// `justify-self` says so. Then it is only as wide as its content.
+    #[inline(always)]
     pub fn block_side(&self, id: u32) -> Option<Align> {
         let b = self.t.b(id);
-        if b.parent == NONE || b.node == 0 || b.has(ABS | FLOAT | ATOMIC) {
+        if b.parent == NONE {
             return None;
         }
-        let p = self.t.b(b.parent);
-        if p.has(INLINE_KIDS) || !matches!(p.kind, Kind::Block | Kind::Cell) {
-            return None;
-        }
-        let own = self.st(id).rare.justify_self;
-        let a = match own {
+        let a = match self.st(id).rare.justify_self {
             // `justify-items` means nothing to an inline box.
             Align::Auto if b.has(NO_START) => return None,
             Align::Auto => self.st(b.parent).rare.justify_items,
             a => a,
         };
-        given(a).then_some(a)
+        // Hardly any page asks for that.
+        if given(a) && self.can_have_side(id) {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn can_have_side(&self, id: u32) -> bool {
+        let b = self.t.b(id);
+        let p = self.t.b(b.parent);
+        b.node != 0
+            && !b.has(ABS | FLOAT | ATOMIC)
+            && !p.has(INLINE_KIDS)
+            && matches!(p.kind, Kind::Block | Kind::Cell)
     }
 
     /// How far a block moves to the right for that, with so much room left.

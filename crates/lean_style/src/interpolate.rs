@@ -1045,6 +1045,7 @@ fn terms(l: &LengthPercentage) -> usize {
             }
             CalcNode::Scale(_, n) => 1 + count(n),
             CalcNode::Within(_, l) => 1 + terms(l),
+            CalcNode::Math(m) => 1 + m.parts().into_iter().map(count).sum::<usize>(),
         }
     }
     match l {

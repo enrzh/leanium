@@ -253,6 +253,7 @@
         return internals.fullscreenChanged(name);
       }
       if (call === 20) return internals.isValid(name);
+      if (call === 25) return onName.tell(name, arguments[2]);
       if (call === 21) {
         the('trustedTypes');
         return internals.requireTypes(name);

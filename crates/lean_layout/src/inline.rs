@@ -176,10 +176,10 @@ pub struct Scratch {
     rtl: bool,
     /// The text has soft hyphens.
     soft: bool,
-    /// Spaces at the end of a line may stay, because of `white-space`.
-    keeps: bool,
-    /// The text may have tabs.
+    /// There may be tabs in the text.
     tabs: bool,
+    /// Spaces at the end of a line may take room.
+    keeps: bool,
     /// Where boxes with `box-decoration-break: clone` start and end. Their
     /// edges are on each of their lines.
     clones: Vec<Around>,
@@ -208,7 +208,8 @@ impl Scratch {
         self.frags.clear();
         self.bidi = false;
         self.rtl = false;
-        (self.keeps, self.tabs) = (false, false);
+        self.tabs = false;
+        self.keeps = false;
         self.next = 0;
     }
 
@@ -220,8 +221,7 @@ impl Scratch {
         std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
-        self.lead = o.lead;
-        (self.keeps, self.tabs) = (o.keeps, o.tabs);
+        (self.lead, self.tabs, self.keeps) = (o.lead, o.tabs, o.keeps);
     }
 
     /// Whether text in `p..q` may be cut between any two characters.
@@ -726,9 +726,7 @@ impl Engine<'_> {
             }
         };
         crate::breaks::find(text, &mut add, &mut s.simple);
-        if s.keeps {
-            self.space_breaks(text, s);
-        }
+        self.space_breaks(text, s);
         if !text.is_ascii() {
             let mut more = Vec::new();
             for k in s.items.iter().filter(|k| k.is == Is::Text && !k.nowrap) {
@@ -805,6 +803,9 @@ impl Engine<'_> {
 
     /// With `white-space: break-spaces` a line can end after every space.
     fn space_breaks(&self, text: &str, s: &mut Scratch) {
+        if !s.keeps {
+            return;
+        }
         let own = |k: &&Item| {
             k.is == Is::Text && self.st(k.id).text.white_space == WhiteSpace::BreakSpaces
         };
@@ -897,7 +898,7 @@ impl Engine<'_> {
             if tabs {
                 self.widen_tabs((style, root), off, end, base, sums, line_at);
             }
-            return tabs;
+            return tabs || self.texts.letters(info) == Letters::Combined;
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = sums.last().copied().unwrap_or(0.0);
@@ -1100,13 +1101,15 @@ impl Engine<'_> {
     #[inline]
     fn trimmed(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
         let text = self.t.text.as_bytes();
-        let at = |i: u32| text.get((base + i) as usize).copied();
-        if q > p + 1 && !s.keeps {
-            // Most text ends with a letter or one space.
-            match (at(q - 2), at(q - 1)) {
-                (_, Some(b'!'..=b'~')) => return q,
-                (Some(b'!'..=b'~'), Some(b' ')) => return q - 1,
-                _ => {}
+        let last = text.get((base + q).wrapping_sub(1) as usize);
+        if p >= q || last.is_some_and(|b| *b > b' ' && *b < 0x80) {
+            return q;
+        }
+        // Most other pieces of text end with one space.
+        if q > p + 1 && !s.keeps && last == Some(&b' ') {
+            let before = text.get((base + q - 2) as usize);
+            if before.is_some_and(|b| *b > b' ' && *b < 0x80) {
+                return q - 1;
             }
         }
         self.trim_end(base, p, q, s)
@@ -2452,24 +2455,22 @@ impl Engine<'_> {
 
     /// Adds the text `a..z` of an item, split at tabs.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn place_text(
         &self,
         s: &mut Scratch,
         base: u32,
         k: &Item,
         o: &Open,
-        a: u32,
+        mut a: u32,
         z: u32,
         pen: &mut f32,
     ) {
         let text = self.t.text.as_bytes();
-        let mut a = a;
         while a < z {
             let tab = |i: &u32| text.get((base + i) as usize) == Some(&b'\t');
-            let stop = match s.tabs {
-                true => (a..z).find(tab).unwrap_or(z),
-                false => z,
-            };
+            let stop = if s.tabs { (a..z).find(tab) } else { None };
+            let stop = stop.unwrap_or(z);
             if stop > a {
                 let w = s.width(a, stop);
                 s.entries.push(Entry {

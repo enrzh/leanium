@@ -10,6 +10,7 @@ const LARGE: &str = "あいうえおかけつやゆよわこゐゑをアイウ�
 
 /// Applies `text-transform`. `before` is the character in front of the text
 /// and `spaces` tells whether white space stays as it is.
+#[inline(never)]
 pub fn transform(
     text: &str,
     t: TextTransform,
@@ -201,23 +202,21 @@ pub fn trailing_space(text: &[u8]) -> u32 {
 /// Whether there may be a character for [`show_controls`] in a text.
 #[inline]
 pub fn may_have_controls(text: &str) -> bool {
-    const fn odd(b: u8) -> bool {
-        (b < 0x20) & !matches!(b, b'\t' | b'\n' | b'\r') | (b == 0x7F) | (b == 0xC2)
-    }
-    const ODD: [bool; 256] = {
-        let mut t = [false; 256];
-        let mut b = 0;
-        while b < 256 {
-            t[b] = odd(b as u8);
-            b += 1;
-        }
-        t
+    let odd = |b: u8| {
+        let space = (b == b'\t') | (b == b'\n') | (b == b'\r');
+        (b < 0x20) & !space | (b == 0x7F) | (b == 0xC2)
     };
-    // No early end, so that this works on many bytes at once, if there are.
-    match text.len() < 48 {
-        true => text.bytes().fold(false, |any, b| any | ODD[b as usize]),
-        false => text.bytes().fold(false, |any, b| any | odd(b)),
-    }
+    let exact = |part: &[u8]| part.iter().any(|b| odd(*b));
+    let bytes = text.as_bytes();
+    let Some(last) = bytes.last_chunk::<16>() else {
+        return exact(bytes);
+    };
+    // Most text is ASCII without line feeds. No early end, so that this works
+    // on many bytes at once. The last piece overlaps the one before it.
+    let other = |b: u8| u8::from(b.wrapping_sub(b' ') >= 0x7F - b' ');
+    let any = |part: &[u8; 16]| part.iter().fold(0, |any, b| any | other(*b));
+    let (parts, _) = bytes.as_chunks::<16>();
+    parts.iter().fold(any(last), |all, part| all | any(part)) != 0 && exact(bytes)
 }
 
 /// Control characters that are not white space have to be visible, but fonts

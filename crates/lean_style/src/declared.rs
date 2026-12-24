@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
+use crate::calc;
 use crate::declarations::BlockBuilder;
 use crate::media;
 use crate::parse::{self, Cx, Env};
@@ -413,9 +414,11 @@ impl Writer<'_> {
                     value, int_value, ..
                 } => {
                     let end = input.position().byte_index();
-                    match int_value == Some(0) || value == 0.0 {
-                        true => self.zero(start, end),
-                        false => serialize::with_unit(value, ""),
+                    match int_value {
+                        _ if value == 0.0 => self.zero(start, end),
+                        // More digits than the other number has.
+                        Some(i) if i as f32 == value => i.to_string(),
+                        _ => serialize::with_unit(value, ""),
                     }
                 }
                 Token::Percentage { unit_value, .. }
@@ -459,10 +462,15 @@ impl Writer<'_> {
                         "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
                             self.color(start, end).unwrap_or_else(own)
                         }
-                        "calc" | "min" | "max" | "clamp" | "round" | "mod" | "rem" | "abs"
-                        | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
-                        | "pow" | "sqrt" | "hypot" | "log" | "exp" => {
-                            self.sum(start, end).unwrap_or_else(own)
+                        name if calc::is_math(name) => {
+                            // From the function on: its token has been read.
+                            let text = self.text.get(start..end).unwrap_or("");
+                            let mut again = Parser::new(text);
+                            let shown = match again.next().is_ok() {
+                                true => calc::text(name, &mut again),
+                                false => None,
+                            };
+                            shown.unwrap_or_else(own)
                         }
                         _ => own(),
                     }
@@ -506,31 +514,6 @@ impl Writer<'_> {
         }
     }
 
-    /// The result of a calculation, if it needs nothing of the element.
-    fn sum(&self, start: usize, end: usize) -> Option<String> {
-        let text = self.text.get(start..end)?;
-        let (env, style) = (Env::default(), Default::default());
-        let cx = Cx::probe(&env, &style);
-        let number = parse::number(&mut Parser::new(text), &cx).ok();
-        let number = number.map(|n| serialize::with_unit(n, ""));
-        let length = || {
-            let l = parse::length_percentage(&mut Parser::new(text), &cx).ok()?;
-            Some(serialize::length_text(&l))
-        };
-        let angle = || {
-            let a = parse::angle(&mut Parser::new(text), &cx).ok()?;
-            Some(serialize::with_unit(a, "deg"))
-        };
-        let own = number.or_else(length).or_else(angle)?;
-        if cx.dependent.get() {
-            return None;
-        }
-        Some(match own.ends_with(')') {
-            true => own,
-            false => format!("calc({own})"),
-        })
-    }
-
     /// A zero gets a unit where it stands for a length or an angle.
     fn zero(&mut self, start: usize, end: usize) -> String {
         self.zeros += 1;
@@ -571,6 +554,19 @@ fn join(parts: &[String]) -> String {
             out.push(' ');
         }
         out.push_str(p);
+    }
+    out
+}
+
+/// Makes one part of `safe` and `unsafe` and the position behind them, and of
+/// `last baseline`.
+fn join_positions(parts: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    for p in parts {
+        match out.last_mut() {
+            Some(l) if matches!(&**l, "safe" | "unsafe" | "last") => *l = format!("{l} {p}"),
+            _ => out.push(p),
+        }
     }
     out
 }
@@ -623,6 +619,9 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
             | "scroll-padding-block"
             | "scroll-padding-inline"
     );
+    if name.starts_with("place-") {
+        parts = join_positions(parts);
+    }
     if plain && (sides || pair) {
         if parts.len() == 4 && parts[3] == parts[1] {
             parts.pop();

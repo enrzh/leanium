@@ -719,7 +719,6 @@ fn what_is_in_a_stuck_box_changes_without_a_new_layout() {
 }
 
 #[test]
-#[ignore = "lean_shell: `rect_of` does not know that the box sticks, so the frame counts as out of view and the caret is drawn there"]
 fn the_caret_and_a_frame_in_a_stuck_box() {
     let mut t = stuck_row();
     t.b.scroll_to(1000.0, Instant::now());
@@ -1845,4 +1844,92 @@ fn a_spinner_turns_without_the_page() {
         seen.insert(t.color(105.0, 45.0, 1.0));
     }
     assert!(seen.len() > 1);
+}
+
+/// What is animated inside of a box that sticks goes where that is, whether the
+/// box has a picture of its own or is painted with the page.
+#[test]
+fn a_spinner_in_a_stuck_box_goes_with_it() {
+    // Moves for a second, and is still under way when it has stopped.
+    let moving = "animation:go 100s linear";
+    let still = "transform:translateX(60px)";
+    let page = |how: &str, over: &str| {
+        format!("<style>@keyframes go{{1%,to{{transform:translateX(60px)}}}} body{{margin:0;background:#fff}}</style><div style='height:100px;background:#eeeeee'></div>\
+            <div style='position:sticky;top:10px;height:60px;background:#0000ff'><div style='width:30px;height:20px;background:#ff0000;{how}'></div>\
+            <p style='position:absolute;margin:0;left:200px;top:5px;width:20px;height:20px;background:#ffff00;{how}'></p></div>{over}\
+            <div style='height:3000px;background:linear-gradient(#ffffff,#000000)'></div>")
+    };
+    let over = "<div style='position:absolute;left:70px;top:0;width:10px;height:3000px;background:#00ff00'></div>";
+    // In a box that scrolls itself, by as much as the page.
+    let inner = |how: &str| {
+        format!("<style>@keyframes go{{1%,to{{transform:translateX(60px)}}}} body{{margin:0;background:#fff}}</style>\
+            <div id=o style='position:fixed;left:0;top:0;width:300px;height:200px;overflow:hidden;background:#eeeeee'><div style='height:100px'></div>\
+            <div style='position:sticky;top:10px;height:60px;background:#0000ff'><div style='width:30px;height:20px;background:#ff0000;{how}'></div>\
+            <p style='position:absolute;margin:0;left:200px;top:5px;width:20px;height:20px;background:#ffff00;{how}'></p></div>\
+            <div style='height:3000px;background:linear-gradient(#ffffff,#000000)'></div></div><div style='height:4000px'></div>\
+            <script>onscroll=()=>{{o.scrollTop=scrollY}}</script>")
+    };
+    let mut pages = vec![("a.html", page(moving, "")), ("a-still.html", page(still, "")), ("b.html", page(moving, over)), ("b-still.html", page(still, over))];
+    pages.extend([("c.html", inner(moving)), ("c-still.html", inner(still))]);
+    // The same without `position: fixed`, which stays on the page.
+    let flow = |how: &str| inner(how).replace("position:fixed;left:0;top:0;", "").replace("height:4000px", "height:180px").replace("scrollTop=scrollY", "scrollTop=scrollY*40");
+    pages.extend([("d.html", flow(moving)), ("d-still.html", flow(still))]);
+    // Something above it that is only in the way where it sticks.
+    let lid = |how: &str| flow(how) + "<div style='position:absolute;left:70px;top:22px;width:10px;height:8px;background:#00ff00'></div>";
+    pages.extend([("e.html", lid(moving)), ("e-still.html", lid(still))]);
+    pages.push(("f.html", lid("animation:to 300ms linear infinite alternate").replace("@keyframes go", "@keyframes to{to{transform:translateX(60px)}} @keyframes go")));
+    let files: Vec<(&str, &str)> = pages.iter().map(|(n, p)| (*n, p.as_str())).collect();
+    let site = Site::new("stuck-spinner", &files);
+    let looks = |name: &str| {
+        let mut t = Bench::new(1.0);
+        t.open(&site.url(name));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1400) {
+            let _ = t.wake.recv_timeout(Duration::from_millis(5));
+            t.frame();
+        }
+        let top = t.size.0 as usize * HEIGHT as usize;
+        // Down in steps, far away, and back.
+        let small = [0.0, 1.0, 2.0, 3.0, 6.0, 9.0, 2.0, 0.0];
+        let places = if name.starts_with(['d', 'e']) { small } else { [0.0, 40.0, 95.0, 130.0, 700.0, 2000.0, 60.0, 0.0] };
+        places.map(|y| {
+            t.b.scroll_to(y, Instant::now());
+            t.settle();
+            // Without the bar that fades at the edge.
+            let quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(60) {
+                let _ = t.wake.recv_timeout(Duration::from_millis(5));
+                t.frame();
+            }
+            let w = t.size.0 as usize;
+            t.pixels[top..].chunks(w).flat_map(|r| &r[..w - 20]).copied().collect::<Vec<u32>>()
+        })
+    };
+    for name in ["a", "b", "c", "d", "e"] {
+        let (got, want) = (looks(&format!("{name}.html")), looks(&format!("{name}-still.html")));
+        assert!(want[4].iter().any(|c| c & 0xff_ffff == 0xff0000) && want[4].iter().any(|c| c & 0xff_ffff == 0xffff00), "the box is in view");
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            let other = got.iter().zip(want).filter(|(a, b)| a != b).count();
+            assert_eq!(other, 0, "{name}, place {i}: {other} pixels are others");
+        }
+    }
+    // It has its own picture while nothing is in its way, and goes below the
+    // other one without a new layout.
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&site.url("f.html"), Instant::now());
+    t.until("loaded", Browser::complete);
+    let mut seen = std::collections::HashSet::new();
+    for y in [3.0, 3.125].into_iter().cycle().take(12) {
+        t.b.scroll_to(y, Instant::now());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(230) {
+            let _ = t.wake.recv_timeout(Duration::from_millis(5));
+            t.frame();
+            if t.y() == y && start.elapsed() > Duration::from_millis(60) {
+                assert_eq!(t.color(75.0, 22.0, 1.0), 0x00ff00, "at {y}");
+                seen.insert(t.color(65.0, 22.0, 1.0));
+            }
+        }
+    }
+    assert!(seen.contains(&0xff0000) && seen.contains(&0x0000ff), "{seen:x?}");
 }

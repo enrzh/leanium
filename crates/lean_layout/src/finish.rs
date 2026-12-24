@@ -686,6 +686,7 @@ pub fn compact(t: &mut Tree) {
 }
 
 /// How far a box itself reaches, with what is painted around it and without.
+#[inline(always)]
 fn own_reach(b: &BoxRec, st: &ComputedStyle) -> (Reach, Reach) {
     let mut r = Reach::NONE;
     if b.kind == Kind::Inline {

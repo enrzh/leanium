@@ -349,8 +349,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "placeholder-shown",
             "autofill",
             "-webkit-autofill",
-            "fullscreen",
-            "-webkit-full-screen",
             "playing",
             "paused",
             "picture-in-picture",
@@ -383,6 +381,9 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("has-slotted") => PseudoClass::HasSlotted,
             _ if is("modal") => PseudoClass::Is(ElementState::MODAL),
             _ if is("popover-open") => PseudoClass::Is(ElementState::POPOVER_OPEN),
+            _ if is("fullscreen") || is("-webkit-full-screen") => {
+                PseudoClass::Is(ElementState::FULLSCREEN)
+            }
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
             _ => return unsupported(name),
         })
@@ -824,6 +825,12 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// The states of an element.
+    #[inline]
+    pub fn states_of(&self, id: NodeId) -> ElementState {
+        self.states.map_or(ElementState::NONE, |s| s.get(id))
+    }
+
     /// Whether an element is in the top layer.
     #[inline]
     pub fn is_on_top(&self, id: NodeId) -> bool {
@@ -1033,6 +1040,16 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
         };
         let known = match ns {
             NamespaceConstraint::Any => None,
+            NamespaceConstraint::Specific(url) if url.as_str().is_empty() => {
+                // Next to all of them. The value is asked for before what is
+                // seldom.
+                return doc.attrs(self.id).any(|a| {
+                    is_name(a.name)
+                        && a.namespace == Namespace::None
+                        && operation.eval_str(a.value)
+                        && rare(&a).is_none()
+                });
+            }
             NamespaceConstraint::Specific(url) => match Namespace::from_url(url.as_str()) {
                 Some(n) => Some(n),
                 None => {
