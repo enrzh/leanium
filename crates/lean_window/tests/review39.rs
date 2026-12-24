@@ -454,10 +454,10 @@ fn child_with_two_crashes() {
 }
 
 #[test]
-#[ignore = "review39: the second thread ends the process while the first still writes"]
 fn two_crashes_at_once_are_told() {
     let mut lost = 0;
-    for _ in 0..300 {
+    let tries = 2000;
+    for _ in 0..tries {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "child_with_two_crashes", "--nocapture"])
             .env("LEANIUM_REVIEW39", "1")
@@ -467,7 +467,7 @@ fn two_crashes_at_once_are_told() {
         assert!(!out.status.success());
         lost += usize::from(lean_sys::Crash::read(&out.stderr, b"key of this test").is_none());
     }
-    assert_eq!(lost, 0, "of 300");
+    assert_eq!(lost, 0, "of {tries}");
 }
 
 /// Who clicks in the page that is still there has changed his mind; who only had

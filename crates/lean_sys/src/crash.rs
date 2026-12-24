@@ -172,7 +172,7 @@ mod imp {
     use std::io;
     use std::mem::MaybeUninit;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Once;
 
     use libc::{c_int, c_void, sigaction, siginfo_t};
@@ -180,6 +180,11 @@ mod imp {
     const SIGNALS: [c_int; 5] = [libc::SIGABRT, libc::SIGTRAP, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS];
     /// How long to wait for room in the pipe.
     const PATIENCE_MS: c_int = 200;
+    /// How often a thread that crashes meanwhile looks, about once per
+    /// millisecond, whether the record is out: longer than the above.
+    const LOOKS: usize = 400;
+    /// Stands in [`TELLER`] once the record is out.
+    const TOLD: u64 = u64::MAX;
 
     /// What each signal did before. Written once, before the handler that reads
     /// it is installed.
@@ -189,7 +194,8 @@ mod imp {
     unsafe impl Sync for Before {}
     static BEFORE: Before = Before([const { UnsafeCell::new(MaybeUninit::uninit()) }; SIGNALS.len()]);
     static READY: [AtomicBool; SIGNALS.len()] = [const { AtomicBool::new(false) }; SIGNALS.len()];
-    static TOLD: AtomicBool = AtomicBool::new(false);
+    /// The thread that writes the record; 0 before there is one.
+    static TELLER: AtomicU64 = AtomicU64::new(0);
     static INSTALL: Once = Once::new();
 
     pub fn install() -> io::Result<()> {
@@ -226,7 +232,9 @@ mod imp {
     /// `sigaction`, `raise`, and reads of atomics.
     extern "C" fn handler(signal: c_int, info: *mut siginfo_t, _: *mut c_void) {
         let fd = super::PIPE.load(Ordering::Acquire);
-        if fd >= 0 && !TOLD.swap(true, Ordering::AcqRel) {
+        let me = super::thread_id();
+        let teller = TELLER.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire);
+        if fd >= 0 && teller.is_ok() {
             let record = super::record(signal);
             let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
             // SAFETY: `poll` and `record` live on this stack for as long as the
@@ -236,6 +244,19 @@ mod imp {
                 if libc::poll(&mut poll, 1, PATIENCE_MS) == 1 {
                     libc::write(fd, record.as_ptr().cast(), record.len());
                 }
+            }
+        }
+        if teller.is_ok() {
+            TELLER.store(TOLD, Ordering::Release);
+        } else if teller != Err(me) {
+            // Another thread crashes at the same time. This one would end the
+            // process before that one has written.
+            for _ in 0..LOOKS {
+                if TELLER.load(Ordering::Acquire) == TOLD {
+                    break;
+                }
+                // SAFETY: without descriptors, it only waits.
+                unsafe { libc::poll(null_mut(), 0, 1) };
             }
         }
         let Some(i) = SIGNALS.iter().position(|&s| s == signal) else { return };
