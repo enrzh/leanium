@@ -99,6 +99,7 @@ pub const PROPS: &[&str] = &[
     "border-radius:50%",
     "outline:2px solid",
     "position:sticky",
+    "field-sizing:content",
     "text-indent:40px",
     "clip:rect(0,5px,5px,0)",
     "clip-path:inset(3px 10%)",

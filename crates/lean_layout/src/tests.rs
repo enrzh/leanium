@@ -2071,6 +2071,43 @@ fn containment_and_sizes() {
 }
 
 #[test]
+fn fields_as_large_as_their_content() {
+    let sizes = |style: &str, tags: &[&str]| -> Vec<(f32, f32)> {
+        let html: String = tags.iter().map(|t| format!("<p>{t}</p>")).collect();
+        let style = format!("<style>input,textarea,select{{{style}}}</style>");
+        let p = page(&(style + &html));
+        let t = &p.out.tree;
+        let all = t
+            .boxes
+            .iter()
+            .filter(|b| b.kind == crate::boxes::Kind::Control);
+        all.map(|b| (b.w, b.h)).collect()
+    };
+    let tags = [
+        "<input>",
+        "<input value=foo>",
+        "<input placeholder='a long text that is wider than the field'>",
+        "<textarea></textarea>",
+        "<textarea>foo</textarea>",
+        "<textarea>foo\nbar\nfoo</textarea>",
+        "<select><option>a<option>something long</select>",
+    ];
+    let (fixed, s) = (sizes("", &tags), sizes("field-sizing:content", &tags));
+    assert!(
+        s[0].0 < s[1].0 && s[1].0 < fixed[1].0 && fixed[2].0 < s[2].0,
+        "{s:?}"
+    );
+    assert!((0..3).all(|i| s[i].1 == fixed[i].1), "{s:?} {fixed:?}");
+    assert!(s[3].0 < s[4].0 && s[3].1 == s[4].1 && s[4].1 < fixed[4].1 && fixed[5].1 < s[5].1);
+    assert!(s[6].0 < fixed[6].0 && s[6].1 == fixed[6].1);
+    let set = "field-sizing:content;width:60px;height:70px";
+    assert_eq!(
+        sizes(set, &tags[..6]),
+        sizes("width:60px;height:70px", &tags[..6])
+    );
+}
+
+#[test]
 fn control_sizes() {
     let p = page(
         "<style>input,textarea{font-size:10px}</style><input id=a size=10><input id=b size=20>

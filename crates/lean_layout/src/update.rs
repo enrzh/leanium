@@ -22,8 +22,8 @@ use std::rc::Rc;
 use lean_dom::{Document, NodeId};
 use lean_paint::FontContext;
 use lean_style::{
-    BorderCollapse, ComputedStyle, Contain, Damage, Display, LengthOrAuto, Position, RestyleResult,
-    Size as Dim, StyleChange, StyleMap, WhiteSpace, WritingMode,
+    BorderCollapse, ComputedStyle, Contain, Damage, Display, FieldSizing, LengthOrAuto, Position,
+    RestyleResult, Size as Dim, StyleChange, StyleMap, WhiteSpace, WritingMode,
 };
 use lean_sys::PageVec;
 
@@ -1407,7 +1407,13 @@ impl<'a> Update<'a> {
             return false;
         };
         let nowhere = b.w == 0.0 && b.h == 0.0 || self.unfinished;
-        if nowhere || b.has(MARKER) || has_percent_padding(self.st(id)) || self.r.shown.odd_quotes {
+        let sized = self.st(id).extra().field_sizing != FieldSizing::Fixed;
+        if nowhere
+            || sized
+            || b.has(MARKER)
+            || has_percent_padding(self.st(id))
+            || self.r.shown.odd_quotes
+        {
             return false;
         }
         let mark = self.mark();
@@ -2960,7 +2966,10 @@ impl<'a> Update<'a> {
                 _ => return self.unit(node),
             }
         }
-        debug_assert_eq!(self.flags_for(id, &old), b.flags & STYLED, "{b:?}");
+        // The root loses this one at the end of a layout, which may be still
+        // to come.
+        let late = if id == self.r.root.0 { CLIP } else { 0 };
+        debug_assert_eq!(self.flags_for(id, &old), b.flags & STYLED & !late, "{b:?}");
         let clipped = id == self.r.root.0 && build::clips(&old) != build::clips(&st);
         self.r.restyle(id, b.style, new);
         let flags = self.flags_for(id, &st);
