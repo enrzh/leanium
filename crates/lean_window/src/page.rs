@@ -1176,7 +1176,7 @@ impl Worker<'_, '_> {
                     self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
                     let assets = RasterAssets::new(&list, fonts, images);
-                    Arc::new(Band { list: Arc::new(list), assets, scale })
+                    Arc::new(Band { list: Arc::new(list), assets, scale, page: current_job() })
                 };
                 let layer = |m: Moving| MovingLayer {
                     id: MovingLayer::id_of(m.node, m.part),
