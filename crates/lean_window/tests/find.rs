@@ -231,3 +231,32 @@ fn keys_go_where_the_user_is() {
     t.click(SIZE.0 as f32 - 20.0, HEIGHT - 20.0);
     assert_eq!(t.b.found(), None);
 }
+
+/// The page hears of no release whose press it did not get, and of that of the key
+/// that it did get, whatever that is by then.
+#[test]
+fn releases_go_where_the_press_went() {
+    let mut t = Bench::at(&page());
+    t.click_page();
+    t.eval("heard.length = 0; addEventListener('keyup', (e) => heard.push(e.key)); 1");
+    t.primary("f", false);
+    t.key("n");
+    // The search ends at the press.
+    t.key("Escape");
+    assert_eq!(t.b.found(), None);
+    let text = |t: &str| Key::Text(t.into());
+    t.b.key_up(&text("q"), Mods::default());
+    assert_eq!(t.eval("heard.filter(h => h !== 'focus' && h !== 'blur').join()"), "");
+    // Shift is up before the key is.
+    let shift = Mods { shift: true, ..Mods::default() };
+    t.b.key(&text("!"), shift, Instant::now());
+    t.b.release(&text("!"), &text("1"), Mods::default());
+    t.b.release(&text("!"), &text("1"), Mods::default());
+    assert_eq!(t.eval("heard.filter(h => h !== 'focus' && h !== 'blur').join()"), "keydown,keyup,1");
+}
+
+/// What is mistyped in a test stays on this machine.
+#[test]
+fn nothing_is_searched_elsewhere_by_default() {
+    assert!(Options::default().search_url.starts_with("http://127.0.0.1:"));
+}

@@ -1,6 +1,7 @@
 //! `leanium-window`: opens the browser window, or runs a script in it.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause,
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
-use winit::keyboard::{Key as WinitKey, NamedKey};
+use winit::keyboard::{Key as WinitKey, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const USAGE: &str = "\
@@ -190,10 +191,10 @@ fn parse_args() -> Result<Args, String> {
     if let (Some(window), Some(watcher)) = (window, own.map(|p| p.with_file_name(WATCHER))) {
         a.options.recovery = Some(Recovery { watcher, window, args: a.again.clone() });
     }
-    if a.options.downloads.is_none() && a.script.is_none() {
     if a.options.search_url == lean_window::NO_SEARCH && a.script.is_none() {
         a.options.search_url = "https://html.duckduckgo.com/html/?q=%s".into();
     }
+    if a.options.downloads.is_none() && a.script.is_none() {
         a.options.downloads = lean_window::downloads::default_dir();
     }
     if a.script.is_none() {
@@ -359,6 +360,8 @@ struct Open {
 struct App {
     args: Args,
     proxy: EventLoopProxy<Wake>,
+    /// What the keys that are down were when they were pressed.
+    held: HashMap<PhysicalKey, Key>,
     /// Escape went down in fullscreen.
     escape: Arc<AtomicBool>,
     open: Option<Open>,
@@ -754,10 +757,16 @@ impl ApplicationHandler<Wake> for App {
                     }
                     (k, _) => key_of(k),
                 };
+                if let (Some(k), ElementState::Pressed) = (&key, event.state) {
+                    self.held.insert(event.physical_key, k.clone());
+                }
                 match (key, event.state) {
                     (Some(k), ElementState::Pressed) if event.repeat || is_synthetic => keep = b.key_again(&k, self.mods, now),
                     (Some(k), ElementState::Pressed) => keep = b.key(&k, self.mods, now),
-                    (Some(k), ElementState::Released) => b.key_up(&k, self.mods),
+                    (Some(k), ElementState::Released) => {
+                        let pressed = self.held.remove(&event.physical_key);
+                        b.release(pressed.as_ref().unwrap_or(&k), &k, self.mods);
+                    }
                     _ => {}
                 }
             }
@@ -879,6 +888,7 @@ fn main() -> ExitCode {
     };
     let mut app = App {
         proxy: el.create_proxy(),
+        held: HashMap::new(),
         escape: Arc::default(),
         runner: args.script.take().map(Runner::new),
         args,

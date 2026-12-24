@@ -48,6 +48,11 @@ use crate::urlbar::{interpret, LineEdit, Motion};
 const TIDY_DELAY: Duration = Duration::from_secs(2);
 /// A key that is held down is heard of again before that.
 const KEY_HELD: Duration = Duration::from_secs(3);
+/// What is seen of a key before the window has it comes to the window by then, if
+/// no input method keeps it.
+const KEY_COMES: Duration = Duration::from_millis(500);
+/// Texts of a composition, and keys that are down, that are remembered.
+const REMEMBERED: usize = 32;
 /// Sizes that follow each other within this time are one movement.
 const RESIZING: Duration = Duration::from_millis(50);
 /// Time for pressing the keys that delete browsing data once more.
@@ -142,15 +147,15 @@ pub struct Options {
     pub saved: Saved,
 }
 
+/// Leads nowhere. What is mistyped in a test does not leave the machine; the
+/// program says where else to look.
+pub const NO_SEARCH: &str = "http://127.0.0.1:9/?q=%s";
+
 impl Default for Options {
     fn default() -> Self {
         Options {
             search_url: NO_SEARCH.into(),
             load_images: true,
-/// Leads nowhere. What is mistyped in a test does not leave the machine; the
-/// program says where else to look.
-pub const NO_SEARCH: &str = "http://127.0.0.1:9/?q=%s";
-
             http_cache_bytes: 8 << 20,
             console: false,
             freeze_after: Duration::from_secs(30),
@@ -686,6 +691,9 @@ pub struct Browser {
     full: Option<(PageId, FullscreenName)>,
     /// Escape has ended that and was still down then. The release may never come.
     escaped: Option<Instant>,
+    /// The keys whose press a page has got, with that page. It gets the release of
+    /// no others.
+    down: Vec<(PageId, Key)>,
     /// The window has the keyboard.
     in_front: bool,
     /// Since when it has shown this tab without a break.
@@ -719,6 +727,8 @@ pub struct Browser {
     uncomposed: bool,
     /// What the input method has sent last, until it is done.
     preedit: String,
+    /// What it was before. An input method may go back to that by itself.
+    composed_before: Vec<String>,
     /// When the page was moved for a frame that is not drawn yet.
     ticked: Option<Instant>,
     /// How often the page was moved.
@@ -839,6 +849,7 @@ impl Browser {
             choosing: None,
             full: None,
             escaped: None,
+            down: Vec::new(),
             find: None,
             sought: String::new(),
             in_front: true,
@@ -870,6 +881,7 @@ impl Browser {
             composing: None,
             uncomposed: false,
             preedit: String::new(),
+            composed_before: Vec::new(),
             ticked: None,
             ticks: 0,
             on_bar: false,
@@ -1697,6 +1709,10 @@ impl Browser {
         self.in_front = on;
         self.in_front_since = Instant::now();
         self.escaped.take_if(|_| !on);
+        if !on {
+            // The releases go to others.
+            self.down.clear();
+        }
     }
 
     /// Nothing fills the screen any more. The page is told, not asked, and
@@ -2951,10 +2967,24 @@ impl Browser {
 
     /// A key press. Returns false if the last tab was closed.
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        self.press_key(key, mods, false, now)
+    }
+
+    /// Whether Escape has just ended fullscreen. `again` says that a key which is
+    /// down has come again.
+    fn is_escaping(&self, again: bool, now: Instant) -> bool {
+        let time = if again { KEY_HELD } else { KEY_COMES };
+        self.escaped.is_some_and(|at| now.saturating_duration_since(at) < time)
+    }
+
+    fn press_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
+        if !again {
+            // The release may have gone elsewhere.
+            self.down.retain(|d| d.1 != *key);
+        }
         // The page does not see this one, so it cannot keep the user in.
-        self.escaped.take_if(|at| now.saturating_duration_since(*at) >= KEY_HELD);
-        if *key == Key::Escape && (self.escaped.is_some() || self.fullscreen().is_some()) {
+        if *key == Key::Escape && (self.is_escaping(again, now) || self.fullscreen().is_some()) {
             self.escaped = Some(now);
             self.escape();
             return true;
@@ -2995,7 +3025,7 @@ impl Browser {
     /// A key that is still down comes again. For pages that is no new click.
     pub fn key_again(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         let before = self.shown().and_then(|s| s.touched);
-        let open = self.key(key, mods, now);
+        let open = self.press_key(key, mods, true, now);
         if let Some(s) = self.shown_mut() {
             s.touched = s.touched.and(before);
         }
@@ -3004,14 +3034,19 @@ impl Browser {
 
     /// A key was released.
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
-        if *key == Key::Escape && self.escaped.take().is_some() {
-            return;
-        }
-        if *key == Key::Escape && self.fullscreen().is_some() {
+        self.release(key, key, mods);
+    }
+
+    /// The same for a key that may have been another one when it was pressed, as
+    /// Shift was down then.
+    pub fn release(&mut self, pressed: &Key, key: &Key, mods: Mods) {
+        if *key == Key::Escape && self.escaped.take().is_none() && self.fullscreen().is_some() {
             // An input method has kept the press for itself.
             return self.escape();
         }
-        if let Some(s) = self.shown().filter(|s| !self.in_field() && (s.live.listens.keys || s.heard < s.acting)) {
+        let Some(at) = self.down.iter().position(|d| d.1 == *pressed) else { return };
+        let (page, _) = self.down.swap_remove(at);
+        if let Some(s) = self.shown().filter(|s| s.page.id == page && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
         }
     }
@@ -3054,8 +3089,15 @@ impl Browser {
 
     fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool, now: Instant) {
         // The end of it may come by itself, without any key.
-        let acts = !text.is_empty() && text != self.preedit;
-        self.preedit.clear();
+        let before = text == self.preedit || self.composed_before.iter().any(|b| b == text);
+        let acts = !text.is_empty() && !before && !self.is_escaping(true, now);
+        let last = std::mem::take(&mut self.preedit);
+        if done && !text.is_empty() {
+            self.composed_before.clear();
+        } else if !last.is_empty() && !self.composed_before.contains(&last) {
+            self.composed_before.truncate(REMEMBERED - 1);
+            self.composed_before.insert(0, last);
+        }
         if !done {
             self.preedit.push_str(text);
         }
@@ -3181,6 +3223,11 @@ impl Browser {
         let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
         let paste = pastes.then(clipboard::read);
         s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
+        let press = (s.page.id, key.clone());
+        if !self.down.contains(&press) {
+            self.down.truncate(REMEMBERED - 1);
+            self.down.insert(0, press);
+        }
         match key {
             Key::Escape => self.act(now),
             _ if key.is_modifier() => {}
