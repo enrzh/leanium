@@ -15,7 +15,7 @@ use lean_js::{
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
-    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
+    ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
 use super::forms::takes_text;
 use super::glide::Glides;
@@ -24,7 +24,7 @@ use super::play::Plays;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
-use crate::incremental::Look;
+use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
@@ -188,12 +188,13 @@ impl View {
         Size::new(self.cx.viewport.0, self.cx.viewport.1)
     }
 
-    /// Styles the whole document.
-    pub fn style_all(&mut self, doc: &Document, sheets: Sheets) {
+    /// Styles the whole document. `freed` are the nodes freed since it was styled
+    /// last, if that is known: then what moves goes on.
+    pub fn style_all(&mut self, doc: &Document, sheets: Sheets, freed: Option<Vec<NodeId>>) {
         self.keep_time();
         let cx = self.cx.clone();
         let cx = sheets.dress(&cx, Some(&self.states));
-        self.styles = Some(compute_styles_with(doc, &cx, sheets.document));
+        style_anew(&mut self.styles, doc, &cx, sheets.document, freed);
         self.look.forget();
         self.states_changed.clear();
     }

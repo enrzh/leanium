@@ -380,3 +380,75 @@ fn frames_move_and_hear_of_less_motion() {
         assert_eq!(p.eval("frames.length"), "1");
     });
 }
+
+/// Styling everything again is no new start, and a node with the id of one
+/// that is gone does not take over what moved there.
+#[test]
+fn much_at_once_leaves_what_moves_alone() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:1000px}}}} .go{{height:9px;animation:go 10s linear}}
+        #t{{height:10px;transition:height 5s linear}} #t.tall{{height:1000px}}</style><div id=a class=go></div><div id=t></div><div id=n></div>"
+    );
+    with(&html, |p| {
+        let mut last = p.number("parseFloat(getComputedStyle(a).width)");
+        // By a script that looks at once, and by one that does not.
+        for look in ["a.offsetWidth", "0"] {
+            for count in [3000, 5000] {
+                p.eval(&format!("n.replaceChildren(...Array.from({{length:{count}}},()=>document.createElement('p'))); {look}"));
+                p.run(60);
+                p.eval(&format!("n.textContent=''; {look}"));
+                p.run(60);
+                let now = p.number("parseFloat(getComputedStyle(a).width)");
+                assert!(now > last && now < 990.0, "{look} {count}: {last} {now}");
+                last = now;
+            }
+        }
+        // What is different by then has its transition.
+        p.eval("t.className='tall'; n.replaceChildren(...Array.from({length:5000},()=>document.createElement('p'))); 0");
+        p.run(100);
+        let height = p.number("t.offsetHeight");
+        assert!((10.0..990.0).contains(&height), "{height}");
+    });
+}
+
+#[test]
+fn a_reused_id_starts_anew() {
+    let html = format!(
+        "{LOG}<style>@keyframes go{{from{{width:0}}to{{width:1000px}}}} .go{{height:9px;animation:go 10s linear}}
+        .slow{{width:0;transition:width 10s linear}}</style><section id=n></section>"
+    );
+    for (count, look) in [(1, "0"), (1, "n.offsetWidth"), (5000, "0"), (5000, "n.offsetWidth")] {
+        with(&html, |p| {
+            let make = |class: &str, n: usize| format!("n.replaceChildren(...Array.from({{length:{n}}},()=>{{const e=document.createElement('div');e.className='{class}';return e}})); {look}; 0");
+            p.eval(&make("go", count));
+            p.run(400);
+            let first = p.number("parseFloat(getComputedStyle(n.firstChild).width)");
+            assert!(first > 20.0, "{first}");
+            // They are gone, and others of the same kind come in their place.
+            p.eval("n.textContent=''; 0");
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.eval(&make("go", count));
+            p.run(1);
+            let most = p.number("Math.max(...Array.from(n.children,e=>parseFloat(getComputedStyle(e).width)))");
+            assert!(most < first, "{count} {look}: {first} {most}");
+            p.eval("n.textContent=''; 0");
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.eval(&make("slow", count));
+            p.run(30);
+            assert_eq!(p.number("Math.max(...Array.from(n.children,e=>e.offsetWidth))"), 0.0, "{count} {look}");
+        });
+    }
+}
+
+/// What only a shadow or a blur brings into the window moves, too.
+#[test]
+fn a_shadow_that_is_seen_moves() {
+    for (style, seen) in [("filter:drop-shadow(900px 0 0 red)", true), ("", false)] {
+        let html = format!("{LOG}<style>{SPIN} #o{{position:absolute;left:-700px;width:20px;{style}}}</style><div id=o><div class=spin></div></div>");
+        with(&html, |p| {
+            p.frames = 0;
+            p.run(200);
+            assert_eq!(p.frames > 3, seen, "{style}: {}", p.frames);
+        });
+    }
+}

@@ -12,8 +12,9 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{DomView, EventData, EventTarget, TrustedEvent};
 use lean_layout::Change;
 use lean_paint::Rect;
-use lean_style::{AnimationEvent, AnimationEventKind, ComputedStyle, Damage, RestyleResult, StyleMap, Tick, TransformOp};
+use lean_style::{AnimatedPart, AnimationEvent, AnimationEventKind, Damage, RestyleResult, StyleMap, Tick};
 
+use super::play::room_around;
 use super::view::{bring_up, View};
 use super::{Engine, PageSession, Probe};
 use crate::incremental::for_layout;
@@ -36,8 +37,8 @@ struct Spot {
     node: NodeId,
     rect: Rect,
     fixed: bool,
-    /// Something around it is transformed, which may move as well.
-    carried: bool,
+    /// The next one around it that is transformed.
+    carrier: Option<NodeId>,
 }
 
 pub(super) struct Moves {
@@ -102,15 +103,6 @@ impl Moves {
         let after = Duration::try_from_secs_f64(time.max(0.0) / 1000.0).unwrap_or(Duration::from_secs(1 << 32));
         self.began + after + Duration::from_nanos(1000)
     }
-}
-
-/// Whether the transforms of an element may bring it anywhere. Turning it and
-/// making it larger does not.
-fn travels(s: &ComputedStyle) -> bool {
-    let r = &*s.rare;
-    let ops = || [&r.translate, &r.rotate, &r.scale, &r.transform].into_iter().flat_map(|l| l.iter());
-    // Without any, it is not known what is to come.
-    ops().next().is_none() || ops().any(|o| matches!(o, TransformOp::Translate(..) | TransformOp::Matrix(_)))
 }
 
 impl View {
@@ -178,22 +170,37 @@ impl View {
             *spots.1.entry(node).or_insert_with(|| self.spot(doc, styles, node))
         };
         let Some(spot) = spot else { return false };
+        // Those of what is around it have it inside.
+        let own = std::iter::once(node).chain(around(doc, node)).filter_map(|n| styles.get(n));
+        let filtered: f32 = own.map(|s| room_around(s)).sum();
         let mut r = spot.rect;
-        if spot.carried {
-            r = layout.transformed(spot.node, r, &mut self.index.borrow_mut());
+        let size = self.viewport();
+        // Those inside, and those that style sheets put there, may stick out.
+        let mut room = EDGE + filtered;
+        if doc.children(node).any(|c| doc.is_element(c)) || styles.before(node).is_some() || styles.after(node).is_some() {
+            room += size.width.max(size.height);
+        }
+        if spot.node == node {
+            let own = (r.width, r.height);
+            // Wherever its transforms bring it.
+            let Some(reach) = styles.reach(node, AnimatedPart::Element, own) else { return true };
+            r = Rect::new(r.x + reach.left, r.y + reach.top, reach.right - reach.left, reach.bottom - reach.top);
+            for (part, has) in [(AnimatedPart::Before, styles.before(node)), (AnimatedPart::After, styles.after(node))] {
+                if has.is_some() {
+                    let Some(reach) = styles.reach(node, part, own) else { return true };
+                    let far = [-reach.left, -reach.top, reach.right - own.0, reach.bottom - own.1];
+                    room = far.into_iter().fold(room, f32::max);
+                }
+            }
+        } else {
+            // A part of a drawing: anywhere within or near it.
+            room = room.max(size.width.max(size.height));
+        }
+        if let Some(outer) = spot.carrier {
+            r = layout.transformed(outer, r, &mut self.index.borrow_mut());
         }
         if !spot.fixed {
             (r.x, r.y) = (r.x - self.scroll.0, r.y - self.scroll.1);
-        }
-        let size = self.viewport();
-        // Turned about any point of it, it stays within its diagonal.
-        let mut room = EDGE + r.width.hypot(r.height);
-        if doc.children(node).any(|c| doc.is_element(c)) {
-            // Those inside may stick out.
-            room = room.max(size.width.max(size.height));
-        }
-        if styles.get(node).is_none_or(|s| travels(s)) {
-            room = room.max(2.0 * size.width.max(size.height));
         }
         r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
     }
@@ -215,8 +222,8 @@ impl View {
             }
         })??;
         let ((dx, dy), fixed) = shift(doc, styles, &self.scrolls, node);
-        let carried = around(doc, node).any(|n| styles.get(n).is_some_and(|s| s.is_transformed()));
-        Some(Spot { node, rect: Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed, carried })
+        let carrier = around(doc, node).find(|n| styles.get(*n).is_some_and(|s| s.is_transformed()));
+        Some(Spot { node, rect: Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed, carrier })
     }
 
     /// Moves everything on that is seen, or `all`. Returns what that means for
