@@ -376,6 +376,9 @@ pub enum Update {
     /// has just done something in the page. `None`: nothing in the page fills it
     /// any more, or wants to.
     Fullscreen(Option<FullscreenAsk>),
+    /// Another document of the page than before fills the screen, after the one
+    /// on top of it has left: the name to show.
+    FullscreenName(String),
     /// The clipboard gets this text.
     Clipboard(String),
     /// The page did nothing with a key, so the browser may scroll.

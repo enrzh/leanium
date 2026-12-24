@@ -184,6 +184,7 @@ impl PageSession<'_> {
                 self.updates.push(Update::Files { ask, multiple });
             }
             News::Fullscreen(ask) => self.frame_screen(node, ask),
+            News::FullscreenName(name) => self.frame_screen_name(node, name),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
             News::Out(back) => {

@@ -48,18 +48,21 @@ pub enum FullscreenAnswer {
 }
 
 /// Who waits for the answer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Asked {
     number: u64,
+    name: String,
     node: NodeId,
     /// `node` is a frame, whose document has asked.
     frame: bool,
 }
 
 /// An element that fills the screen, or did before the one above it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Filler {
     node: NodeId,
+    /// Whose document it is: this one's name, or that of one in the frame.
+    name: String,
     /// How many of `Screen::top` lie below it.
     below: usize,
 }
@@ -79,6 +82,8 @@ pub(crate) struct Screen {
     leaves: usize,
     /// The browser was asked, and does not know yet that nothing came of it.
     up: bool,
+    /// The name that the browser shows, if that is known.
+    told: Option<String>,
 }
 
 impl Screen {
@@ -185,22 +190,28 @@ impl PageSession<'_> {
         }
         if let Some(node) = enter {
             let number = ASKS.fetch_add(1, Ordering::Relaxed);
-            let ask = FullscreenAsk { number, name: self.security.name() };
-            self.ask_screen(Asked { number, node, frame: false }, ask);
+            let name = self.security.name();
+            self.ask_screen(Asked { number, name, node, frame: false });
         }
         self.settle_screen();
     }
 
-    fn ask_screen(&mut self, asked: Asked, ask: FullscreenAsk) {
+    fn ask_screen(&mut self, asked: Asked) {
+        let ask = FullscreenAsk { number: asked.number, name: asked.name.clone() };
         let s = &mut self.view.borrow_mut().screen;
         s.asked = Some(asked);
         s.up = true;
         self.updates.push(Update::Fullscreen(Some(ask)));
     }
 
-    /// The browser need not wait any more if nothing is left here.
+    /// The browser need not wait any more if nothing is left here, and shows the
+    /// right name if something is.
     fn settle_screen(&mut self) {
         let s = &mut self.view.borrow_mut().screen;
+        if let Some(name) = s.stack.last().map(|f| &f.name).filter(|n| s.told.as_ref() != Some(*n)).cloned() {
+            s.told = Some(name.clone());
+            self.updates.push(Update::FullscreenName(name));
+        }
         if s.up && s.stack.is_empty() && s.asked.is_none() && s.enter.is_none() {
             s.up = false;
             self.updates.push(Update::Fullscreen(None));
@@ -222,11 +233,16 @@ impl PageSession<'_> {
                 self.order(node, Order::Command(Command::Fullscreen(FullscreenAnswer::Left)));
             }
         }
-        self.engine.doc(|d| self.view.borrow_mut().relayer(d));
-        self.pending.changes.append(&mut self.view.borrow_mut().states_told);
+        self.relayer();
         if always || self.view.borrow().screen.element() != old {
             self.tell_screen();
         }
+    }
+
+    /// Also for a page without script, where nobody else looks for changes.
+    fn relayer(&mut self) {
+        self.engine.doc(|d| self.view.borrow_mut().relayer(d));
+        self.pending.changes.append(&mut self.view.borrow_mut().states_told);
     }
 
     /// Script learns what fills the screen now.
@@ -252,18 +268,22 @@ impl PageSession<'_> {
             }
         };
         let granted = matches!(answer, FullscreenAnswer::Granted(_));
-        if let Some(Asked { number, node, frame }) = asked {
+        if granted {
+            // Whatever comes of it, that is what it shows now.
+            self.view.borrow_mut().screen.told = asked.as_ref().map(|a| a.name.clone());
+        }
+        if let Some(Asked { number, name, node, frame }) = asked {
             // Much may have happened since the question.
             let there = self.engine.doc(|d| d.is_connected(node)) && (!frame || self.frame(node).is_some());
             let fills = granted && there && self.security.allows_fullscreen();
             if fills {
-                self.engine.doc(|d| {
-                    let v = &mut *self.view.borrow_mut();
-                    v.screen.stack.retain(|f| f.node != node);
-                    let below = v.screen.top.len();
-                    v.screen.stack.push(Filler { node, below });
-                    v.relayer(d);
-                });
+                {
+                    let s = &mut self.view.borrow_mut().screen;
+                    s.stack.retain(|f| f.node != node);
+                    let below = s.top.len();
+                    s.stack.push(Filler { node, name, below });
+                }
+                self.relayer();
             }
             if frame {
                 let answer = if fills { answer } else { FullscreenAnswer::Refused(number) };
@@ -293,7 +313,15 @@ impl PageSession<'_> {
             let no = FullscreenAnswer::Refused(ask.number);
             return self.order(node, Order::Command(Command::Fullscreen(no)));
         }
-        self.ask_screen(Asked { number: ask.number, node, frame: true }, ask);
+        self.ask_screen(Asked { number: ask.number, name: ask.name, node, frame: true });
+    }
+
+    /// Another document in the frame than before fills the screen.
+    pub(super) fn frame_screen_name(&mut self, node: NodeId, name: String) {
+        if let Some(f) = self.view.borrow_mut().screen.stack.iter_mut().find(|f| f.node == node) {
+            f.name = name;
+        }
+        self.settle_screen();
     }
 
     /// Whether the browser has to be told when this document ends.

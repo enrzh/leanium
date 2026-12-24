@@ -92,6 +92,8 @@ pub(crate) enum News {
     Files(u64, bool),
     /// It wants to fill the screen, or does not any more.
     Fullscreen(Option<FullscreenAsk>),
+    /// Another document in it does.
+    FullscreenName(String),
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),
@@ -380,7 +382,7 @@ impl Mailbox {
     pub fn news(&self, news: News) {
         self.tell(|s| {
             // Few, and the page would wait for them.
-            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(_)) {
+            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(_) | News::FullscreenName(_)) {
                 s.news.push(news);
             }
         });

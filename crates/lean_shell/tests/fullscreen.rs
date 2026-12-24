@@ -439,6 +439,84 @@ fn a_frame_and_the_page_around_it() {
     });
 }
 
+/// A page without any script, as with a film in a frame. The frame gets the
+/// whole window, and its place back.
+#[test]
+fn a_frame_in_a_page_without_script() {
+    let inner = "<body id=b style='height:100vh' onclick='b.requestFullscreen()'><script>
+        onresize = () => console.log('size ' + innerWidth + 'x' + innerHeight)</script>";
+    let client = serve(vec![
+        ("a.test/", "", "<iframe allowfullscreen src=http://b.test/in style='width:300px;height:150px;display:block'></iframe><p>text</p>".into()),
+        ("b.test/in", "", inner.into()),
+    ]);
+    visit(&client, |p| {
+        p.linger();
+        p.click(150.0, 75.0);
+        assert_eq!(p.grant(), "b.test");
+        let sized = |p: &mut Page, want: &str| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !p.updates.iter().any(|u| matches!(u, Update::Console(t) if t.contains(want))) {
+                assert!(Instant::now() < end, "{want}: {:?}", p.updates);
+                p.linger();
+            }
+            p.updates.clear();
+        };
+        sized(p, "size 600x400");
+        p.answer(FullscreenAnswer::Left);
+        sized(p, "size 300x150");
+    });
+}
+
+/// The browser is told whose document is on top, also when one below comes back.
+#[test]
+fn the_name_goes_with_the_document() {
+    visit(&with_frame("src=http://b.test/in allow=fullscreen", "", ""), |p| {
+        let names = |p: &mut Page| -> Vec<String> {
+            p.updates.extract_if(.., |u| matches!(u, Update::FullscreenName(_))).map(|u| match u { Update::FullscreenName(n) => n, _ => unreachable!() }).collect()
+        };
+        p.until("heard.join()", "may");
+        // The page itself, with the frame in it.
+        p.eval("heard.length = 0; onkeydown = () => document.body.requestFullscreen(); 1");
+        p.s.command(Command::Key { key: lean_shell::session::Key::Text("x".into()), mods: Mods::default(), down: true, paste: None }, Instant::now());
+        p.settle();
+        assert_eq!(p.grant(), "a.test");
+        p.click(300.0, 200.0);
+        assert_eq!(p.grant(), "b.test");
+        p.until("heard.join()", "fills,yes");
+        assert!(names(p).is_empty(), "it is that of the question");
+        // The frame leaves.
+        p.eval("f.src = 'http://b.test/plain'");
+        p.linger();
+        assert_eq!(p.eval("document.fullscreenElement.localName"), "body");
+        assert_eq!((names(p), p.asks()), (vec!["a.test".to_owned()], vec![]));
+        // An answer for somebody who is gone: the name was changed for nothing.
+        p.eval("f.src = 'http://b.test/in'; heard.length = 0");
+        p.until("heard.join()", "may");
+        p.click(300.0, 200.0);
+        let ask = p.ask();
+        p.eval("f.remove()");
+        p.answer(FullscreenAnswer::Granted(ask.number));
+        assert_eq!((names(p), p.asks()), (vec!["a.test".to_owned()], vec![]));
+    });
+}
+
+/// `lean_js` refuses the promise, although it has happened: `fullscreenChanged`
+/// in `prelude_dom.js` compares `null` with the element that is on top now.
+#[test]
+#[ignore = "for lean_js"]
+fn leaving_one_of_two() {
+    let body = format!("{BOX}<div id=c>c</div>");
+    visit(&alone(&body), |p| {
+        p.click(10.0, 10.0);
+        p.grant();
+        p.eval("a.onclick = () => c.requestFullscreen(); a.append(c); 1");
+        p.click(10.0, 10.0);
+        p.grant();
+        p.eval("log.length = 0; document.exitFullscreen().then(() => log.push('out'), () => log.push('refused')); 1");
+        assert_eq!((p.eval(NOW), p.eval("log.join()")), ("a a".into(), "change a,out".into()));
+    });
+}
+
 /// The frame is gone, or something else is in it, before the browser answers.
 #[test]
 fn an_answer_that_comes_too_late() {

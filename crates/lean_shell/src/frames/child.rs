@@ -596,6 +596,7 @@ impl Page {
                         })));
                     }
                     Update::Fullscreen(ask) => self.mail.news(News::Fullscreen(ask)),
+                    Update::FullscreenName(name) => self.mail.news(News::FullscreenName(name)),
                     Update::Files { ask, multiple } => self.mail.news(News::Files(ask, multiple)),
                     Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
