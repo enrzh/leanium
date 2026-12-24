@@ -63,6 +63,7 @@ mod vars;
 mod within;
 #[cfg(test)]
 mod wpt_values;
+mod zoom;
 
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,

@@ -425,7 +425,6 @@ const AWAITED: &[&str] = &[
     "shape-outside",
     "text-emphasis",
     "view-transition-name",
-    "zoom",
 ];
 
 /// Whether a property, or the shorthand that it belongs to, is one of these.
