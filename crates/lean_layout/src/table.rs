@@ -659,138 +659,180 @@ impl Engine<'_> {
             .filter(|&i| self.t.b(i).kind == Kind::Table && self.collapses(i))
             .collect();
         for id in tables {
-            let g = self.slots(id);
-            let (rows, cols) = (g.rows.len(), g.columns.len());
-            if rows.saturating_mul(cols) > 4_000_000 {
-                continue;
-            }
-            // The columns and groups of columns, which have borders too.
-            let mut tracks = vec![(NONE, NONE); cols];
-            for &(c, at, span) in &g.cols {
-                let end = (at.saturating_add(span) as usize).min(cols);
-                let all = tracks.get_mut(at as usize..end).unwrap_or_default();
-                all.iter_mut().for_each(|t| t.0 = c);
-            }
-            for &(c, at, span) in &g.col_groups {
-                let end = (at.saturating_add(span) as usize).min(cols);
-                let all = tracks.get_mut(at as usize..end).unwrap_or_default();
-                all.iter_mut().for_each(|t| t.1 = c);
-            }
-            // The halves of the lines around the table.
-            let mut outer = [0.0f32; 4];
-            let mut at = vec![NONE; rows * cols];
-            for (i, c) in g.cells.iter().enumerate() {
-                for r in c.row..c.row + c.rows {
-                    let start = r as usize * cols + c.col as usize;
-                    at[start..start + c.cols as usize].fill(i as u32);
-                }
-            }
-            let cell = |r: u32, c: u32| {
-                if r as usize >= rows || c as usize >= cols {
-                    return None;
-                }
-                g.cells.get(at[r as usize * cols + c as usize] as usize)
-            };
-            for c in &g.cells {
-                let (right, bottom) = (c.col + c.cols, c.row + c.rows);
-                let row = g.rows[c.row as usize];
-                let end = g.rows[bottom as usize - 1];
-                let mut sides = [
-                    self.side(c.id, 0),
-                    self.side(c.id, 1),
-                    self.side(c.id, 2),
-                    self.side(c.id, 3),
-                ];
-                let mut meet = |i: usize, id: u32, side: u8| {
-                    if id != NONE {
-                        sides[i] = stronger(sides[i], self.side(id, side));
-                    }
-                };
-                if let Some(n) = cell(c.row, right) {
-                    meet(1, n.id, 3);
-                }
-                let ends = right as usize >= cols;
-                if ends {
-                    meet(1, row.id, 1);
-                    meet(1, row.group, 1);
-                }
-                let first = tracks[c.col as usize];
-                let last = tracks[right as usize - 1];
-                let next = tracks.get(right as usize).copied().unwrap_or((NONE, NONE));
-                meet(1, last.0, 1);
-                meet(1, next.0, 3);
-                if last.1 != next.1 {
-                    meet(1, last.1, 1);
-                    meet(1, next.1, 3);
-                }
-                if ends {
-                    meet(1, id, 1);
-                }
-                if let Some(n) = cell(bottom, c.col) {
-                    meet(2, n.id, 0);
-                }
-                meet(2, end.id, 2);
-                match g.rows.get(bottom as usize) {
-                    Some(n) => {
-                        meet(2, n.id, 0);
-                        if n.group != end.group {
-                            meet(2, end.group, 2);
-                            meet(2, n.group, 0);
-                        }
-                    }
-                    None => {
-                        meet(2, end.group, 2);
-                        meet(2, first.0, 2);
-                        meet(2, first.1, 2);
-                        meet(2, id, 2);
-                    }
-                }
-                if c.row == 0 {
-                    meet(0, row.id, 0);
-                    meet(0, row.group, 0);
-                    meet(0, first.0, 0);
-                    meet(0, first.1, 0);
-                    meet(0, id, 0);
-                }
-                if c.col == 0 {
-                    meet(3, row.id, 3);
-                    meet(3, row.group, 3);
-                    meet(3, first.0, 3);
-                    meet(3, first.1, 3);
-                    meet(3, id, 3);
-                }
-                let around = [c.row == 0, ends, bottom as usize >= rows, c.col == 0];
-                for i in 0..4 {
-                    if around[i] {
-                        outer[i] = outer[i].max(sides[i].width / 2.0);
-                    }
-                }
-                if c.row > 0 {
-                    sides[0].width = 0.0;
-                }
-                if c.col > 0 {
-                    sides[3].width = 0.0;
-                }
-                self.t.collapsed.push(CollapsedBorder {
-                    id: c.id,
-                    width: sides.map(|s| s.width),
-                    from: sides.map(|s| s.from),
-                });
-            }
-            let ids: Vec<u32> = g.cells.iter().map(|c| c.id).collect();
-            for c in ids {
-                self.t.m(c).flags |= COLLAPSED;
-            }
-            if !g.cells.is_empty() {
-                self.t.collapsed.push(CollapsedBorder {
-                    id,
-                    width: outer,
-                    from: [(id, 0); 4],
-                });
-                self.t.m(id).flags |= COLLAPSED;
-            }
+            self.collapse_table(id);
         }
         self.t.collapsed.sort_unstable_by_key(|c| c.id);
+    }
+
+    /// The same for one table, at the end of the list. Returns whether it is
+    /// small enough.
+    fn collapse_table(&mut self, id: u32) -> bool {
+        let g = self.slots(id);
+        let (rows, cols) = (g.rows.len(), g.columns.len());
+        if rows.saturating_mul(cols) > 4_000_000 {
+            return false;
+        }
+        // The columns and groups of columns, which have borders too.
+        let mut tracks = vec![(NONE, NONE); cols];
+        for &(c, at, span) in &g.cols {
+            let end = (at.saturating_add(span) as usize).min(cols);
+            let all = tracks.get_mut(at as usize..end).unwrap_or_default();
+            all.iter_mut().for_each(|t| t.0 = c);
+        }
+        for &(c, at, span) in &g.col_groups {
+            let end = (at.saturating_add(span) as usize).min(cols);
+            let all = tracks.get_mut(at as usize..end).unwrap_or_default();
+            all.iter_mut().for_each(|t| t.1 = c);
+        }
+        // The halves of the lines around the table.
+        let mut outer = [0.0f32; 4];
+        let mut at = vec![NONE; rows * cols];
+        for (i, c) in g.cells.iter().enumerate() {
+            for r in c.row..c.row + c.rows {
+                let start = r as usize * cols + c.col as usize;
+                at[start..start + c.cols as usize].fill(i as u32);
+            }
+        }
+        let cell = |r: u32, c: u32| {
+            if r as usize >= rows || c as usize >= cols {
+                return None;
+            }
+            g.cells.get(at[r as usize * cols + c as usize] as usize)
+        };
+        for c in &g.cells {
+            let (right, bottom) = (c.col + c.cols, c.row + c.rows);
+            let row = g.rows[c.row as usize];
+            let end = g.rows[bottom as usize - 1];
+            let mut sides = [
+                self.side(c.id, 0),
+                self.side(c.id, 1),
+                self.side(c.id, 2),
+                self.side(c.id, 3),
+            ];
+            let mut meet = |i: usize, id: u32, side: u8| {
+                if id != NONE {
+                    sides[i] = stronger(sides[i], self.side(id, side));
+                }
+            };
+            if let Some(n) = cell(c.row, right) {
+                meet(1, n.id, 3);
+            }
+            let ends = right as usize >= cols;
+            if ends {
+                meet(1, row.id, 1);
+                meet(1, row.group, 1);
+            }
+            let first = tracks[c.col as usize];
+            let last = tracks[right as usize - 1];
+            let next = tracks.get(right as usize).copied().unwrap_or((NONE, NONE));
+            meet(1, last.0, 1);
+            meet(1, next.0, 3);
+            if last.1 != next.1 {
+                meet(1, last.1, 1);
+                meet(1, next.1, 3);
+            }
+            if ends {
+                meet(1, id, 1);
+            }
+            if let Some(n) = cell(bottom, c.col) {
+                meet(2, n.id, 0);
+            }
+            meet(2, end.id, 2);
+            match g.rows.get(bottom as usize) {
+                Some(n) => {
+                    meet(2, n.id, 0);
+                    if n.group != end.group {
+                        meet(2, end.group, 2);
+                        meet(2, n.group, 0);
+                    }
+                }
+                None => {
+                    meet(2, end.group, 2);
+                    meet(2, first.0, 2);
+                    meet(2, first.1, 2);
+                    meet(2, id, 2);
+                }
+            }
+            if c.row == 0 {
+                meet(0, row.id, 0);
+                meet(0, row.group, 0);
+                meet(0, first.0, 0);
+                meet(0, first.1, 0);
+                meet(0, id, 0);
+            }
+            if c.col == 0 {
+                meet(3, row.id, 3);
+                meet(3, row.group, 3);
+                meet(3, first.0, 3);
+                meet(3, first.1, 3);
+                meet(3, id, 3);
+            }
+            let around = [c.row == 0, ends, bottom as usize >= rows, c.col == 0];
+            for i in 0..4 {
+                if around[i] {
+                    outer[i] = outer[i].max(sides[i].width / 2.0);
+                }
+            }
+            if c.row > 0 {
+                sides[0].width = 0.0;
+            }
+            if c.col > 0 {
+                sides[3].width = 0.0;
+            }
+            self.t.collapsed.push(CollapsedBorder {
+                id: c.id,
+                width: sides.map(|s| s.width),
+                from: sides.map(|s| s.from),
+            });
+        }
+        let ids: Vec<u32> = g.cells.iter().map(|c| c.id).collect();
+        for c in ids {
+            self.t.m(c).flags |= COLLAPSED;
+        }
+        if !g.cells.is_empty() {
+            self.t.collapsed.push(CollapsedBorder {
+                id,
+                width: outer,
+                from: [(id, 0); 4],
+            });
+            self.t.m(id).flags |= COLLAPSED;
+        }
+        true
+    }
+
+    /// Resolves the borders of a table again in which cells or rows were
+    /// exchanged. Returns the boxes whose borders have another width than
+    /// before; `None` if it is too large.
+    pub fn collapse_again(&mut self, id: u32) -> Option<Vec<u32>> {
+        let end = self.t.collapsed.len();
+        if !self.collapse_table(id) {
+            return None;
+        }
+        let mut new = self.t.collapsed.get(end..).unwrap_or_default().to_vec();
+        self.t.collapsed.truncate(end);
+        new.sort_unstable_by_key(|c| c.id);
+        let old = std::mem::take(&mut self.t.collapsed);
+        let mut out = PageVec::with_capacity(old.len().max(new.len()));
+        let mut changed = Vec::new();
+        let mut new = new.into_iter().peekable();
+        for o in old.iter() {
+            while let Some(n) = new.next_if(|n| n.id < o.id) {
+                out.push(n);
+            }
+            match new.next_if(|n| n.id == o.id) {
+                Some(n) => {
+                    if n.width != o.width {
+                        changed.push(n.id);
+                    }
+                    out.push(n);
+                }
+                None if self.t.b(o.id).extra & DEAD != 0 => {}
+                None => out.push(*o),
+            }
+        }
+        new.for_each(|n| out.push(n));
+        self.t.collapsed = out;
+        Some(changed)
     }
 
     fn side(&self, id: u32, side: u8) -> Side {
