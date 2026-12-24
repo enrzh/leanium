@@ -605,6 +605,35 @@ fn ellipsis_and_clamp() {
     assert_eq!(p.lines().len(), 2);
 }
 
+#[test]
+fn an_ellipsis_leaves_what_is_first_in_a_line() {
+    let first = |style: &str, inside: &str| {
+        let p = page(&format!(
+            "<div style='font:100px serif;width:30px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;{style}'>{inside}</div>"
+        ));
+        let tree = &p.out.tree;
+        let shown = tree
+            .frags
+            .iter()
+            .filter(|f| f.kind == FragKind::Text && f.w > 0.0);
+        let shown: Vec<_> = shown.map(|f| (f.x, f.w)).collect();
+        let dots = tree
+            .frags
+            .iter()
+            .find(|f| f.ellipsis != Dots::No)
+            .map(|f| f.x + f.w);
+        (shown, dots.unwrap())
+    };
+    let (one, dots) = first("", "<b>Wab</b>");
+    assert!(one.len() == 1 && one[0].0 == 0.0 && (60.0..130.0).contains(&one[0].1));
+    assert_eq!(dots, one[0].1);
+    let (one, _) = first("direction:rtl", "<b>\u{5E9}\u{5DC}\u{5D5}\u{5DD}</b>");
+    assert!(one.len() == 1 && one[0].1 > 30.0, "{one:?}");
+    assert!((one[0].0 + one[0].1 - 30.0).abs() < 0.1, "{one:?}");
+    let (none, dots) = first("", "<i style='display:inline-block;width:50px'></i>text");
+    assert_eq!((none.len(), dots), (0, 50.0));
+}
+
 /// Where the text of the last line ends for each kind of line limit: the old
 /// one cuts between letters as other browsers do, the new one at the last
 /// opportunity (CSS Overflow 4 section 5.2 and its tests).

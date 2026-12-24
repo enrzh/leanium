@@ -2541,6 +2541,33 @@ impl Engine<'_> {
             }
             break;
         }
+        if let (false, None, Some(&i)) = (clamped, last, order.first()) {
+            // What is first in a line is never left out for that.
+            let e = s.entries[i];
+            let from = span(&e).0;
+            let ends = |b: &u32| self.t.text.is_char_boundary((base + b) as usize);
+            let (a, b) = match (e.part, (e.level % 2 == 1) == left) {
+                (Part::Text, true) => {
+                    let mut to = (e.a + 1..e.b).filter(ends);
+                    (e.a, to.find(|b| s.width(e.a, *b) > 0.0).unwrap_or(e.b))
+                }
+                (Part::Text, false) => {
+                    let mut to = (e.a + 1..e.b).rev().filter(ends);
+                    (to.find(|a| s.width(*a, e.b) > 0.0).unwrap_or(e.a), e.b)
+                }
+                _ => (e.a, e.b),
+            };
+            let w = match e.part {
+                Part::Text => s.width(a, b),
+                _ => e.w,
+            };
+            let e = &mut s.entries[i];
+            (e.a, e.b, e.w) = (a, b, w);
+            if left {
+                e.x = all - from - w;
+            }
+            (last, end, rest) = (Some(i), from + w, 1);
+        }
         for i in &order[rest..] {
             self.skip(&mut s.entries[*i..*i + 1]);
         }
