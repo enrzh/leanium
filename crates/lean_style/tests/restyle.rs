@@ -498,7 +498,15 @@ fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
 
 /// Rules about the top layer.
 fn top_rules(r: &mut Rng) -> String {
-    let own = |r: &mut Rng| r.pick(&[":modal", ":popover-open", ":open", ":not(:modal)"]);
+    let own = |r: &mut Rng| {
+        r.pick(&[
+            ":modal",
+            ":popover-open",
+            ":open",
+            ":not(:modal)",
+            ":fullscreen",
+        ])
+    };
     let rule = |r: &mut Rng, end: &str| {
         let (around, inside) = (complex(r, 1), complex(r, 1));
         let s = match r.below(5) {
@@ -543,6 +551,7 @@ fn change_top_layer(page: &mut Page, r: &mut Rng) -> Vec<StyleChange> {
     let all: Vec<_> = top
         .into_iter()
         .map(|n| match page.doc.tag_name(n) {
+            _ if n.index() % 3 == 0 => (n, ElementState::FULLSCREEN),
             Some("dialog") => (n, ElementState::MODAL),
             _ => (n, ElementState::POPOVER_OPEN),
         })
@@ -1084,4 +1093,61 @@ fn a_smaller_document_is_styled_from_scratch() {
             assert!(alike(map.get(n), fresh.get(n)), "{i}");
         }
     }
+}
+
+#[test]
+fn an_element_fills_the_screen() {
+    let html =
+        "<style>#a { width: 10px; margin: 5px !important; transform: scale(2); max-width: 3px;
+            position: absolute; object-fit: cover } #a:-webkit-full-screen { color: red }</style>
+        <div style='transform: scale(3)'><video id=a></video></div><dialog id=d open>x</dialog>";
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let find = |id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let (a, d, root) = (find("a"), find("d"), doc.document_element().unwrap());
+    let mut states = ElementStates::new();
+    let cx = StyleContext::new(800.0, 600.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx.clone().with_states(&states), &sheets);
+    let get = |map: &StyleMap, n, name: &str| property_value(map.get(n).unwrap(), name).unwrap();
+    let full = ElementState::FULLSCREEN;
+
+    let changes = states.set_top_layer(&[(a, full), (d, ElementState::MODAL | full)]);
+    let r = map.restyle(&doc, &cx.clone().with_states(&states), &sheets, &changes);
+    assert!(!r.full);
+    for n in [a, d] {
+        for (name, value) in [
+            ("position", "fixed"),
+            ("width", "100%"),
+            ("max-width", "none"),
+            ("margin-left", "0px"),
+            ("top", "0px"),
+            ("transform", "none"),
+            ("box-sizing", "border-box"),
+        ] {
+            assert_eq!(get(&map, n, name), value, "{name}");
+        }
+        assert!(map.get(n).unwrap().layout.overlay);
+        let back = map.backdrop(n).unwrap();
+        assert_eq!(
+            back.visual.background_color,
+            Color::Rgba(Rgba::rgb(0, 0, 0))
+        );
+    }
+    // Pages may say this.
+    assert_eq!(get(&map, a, "object-fit"), "cover");
+    assert_eq!(get(&map, a, "color"), "rgb(255, 0, 0)");
+
+    // The root element fills it anyway.
+    let changes = states.set_top_layer(&[(root, full)]);
+    map.restyle(&doc, &cx.clone().with_states(&states), &sheets, &changes);
+    let own = map.get(root).unwrap();
+    assert!(!own.layout.overlay && own.layout.position == Position::Static);
+    let back = map.backdrop(root);
+    assert!(back.is_none_or(|b| b.layout.display == Display::None));
+    assert_eq!(get(&map, a, "width"), "10px");
+    assert!(!states.get(a).contains(full) && states.get(root).contains(full));
 }

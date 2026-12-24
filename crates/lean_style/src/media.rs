@@ -5,11 +5,13 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
+use crate::calc::{self, Kind};
 use crate::containers::{Containers, QuerySize, Questions};
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
 use crate::selector::{supports_strictly, Namespaces};
 use crate::values::ContainerNames;
+use crate::vars::{has_substitution, substitute};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Deepest nesting of parentheses in a condition.
@@ -54,6 +56,8 @@ enum Condition {
     Landscape(bool),
     /// `style(--name: value)` or `style(--name)` in a container query.
     Custom(Rc<str>, Option<Rc<str>>),
+    /// `style(--name > 3px)`: two texts that are compared as values.
+    Compare(Rc<str>, Op, Rc<str>),
     /// Not understood: false, and its negation is false too.
     Unknown,
 }
@@ -213,6 +217,8 @@ impl Condition {
 #[derive(Debug)]
 pub(crate) struct StyleQuery {
     pub outer: Option<Rc<StyleQuery>>,
+    /// The one after a comma: one of them has to hold.
+    pub next: Option<Rc<StyleQuery>>,
     name: Option<Rc<str>>,
     condition: Condition,
     /// Whether it asks for a size, and for the height.
@@ -222,28 +228,45 @@ pub(crate) struct StyleQuery {
     custom: bool,
 }
 
+/// Whether a container can have this name.
+pub(crate) fn is_container_name(name: &str) -> bool {
+    let words = ["none", "and", "or", "not"];
+    !words.iter().any(|w| name.eq_ignore_ascii_case(w)) && !p::is_css_wide(name)
+}
+
 impl StyleQuery {
     /// Reads all of the prelude. `None` if the rule can never apply.
-    pub fn parse(input: &mut Parser, outer: Option<&Rc<StyleQuery>>) -> Option<StyleQuery> {
+    pub fn parse(input: &mut Parser, outer: Option<&Rc<StyleQuery>>) -> Res<Option<StyleQuery>> {
+        let all = input.parse_comma_separated(StyleQuery::one)?;
+        if all.len() > MAX_DEPTH as usize {
+            return err();
+        }
+        let mut first: Option<StyleQuery> = None;
+        for mut q in all.into_iter().flatten().rev() {
+            q.next = first.map(Rc::new);
+            first = Some(q);
+        }
+        if let Some(q) = &mut first {
+            q.outer = outer.cloned();
+        }
+        Ok(first)
+    }
+
+    fn one(input: &mut Parser) -> Res<Option<StyleQuery>> {
         let name = input.try_parse(|i| -> Res<Rc<str>> {
             let name = i.expect_ident_cloned()?;
-            match ["none", "and", "or", "not"]
-                .iter()
-                .any(|w| name.eq_ignore_ascii_case(w))
-            {
-                true => err(),
-                false => Ok((&*name).into()),
+            match is_container_name(&name) {
+                true => Ok((&*name).into()),
+                false => err(),
             }
         });
-        let condition = input
-            .try_parse(|i| -> Res<Condition> {
-                let c = condition(i, 0, &container_feature)?;
-                i.expect_exhausted()?;
-                Ok(c)
-            })
-            .ok();
-        while input.next().is_ok() {}
-        let condition = condition?;
+        let name = name.ok();
+        // The names of elements without a size are not kept.
+        if name.is_some() && input.is_exhausted() {
+            return Ok(None);
+        }
+        let condition = condition(input, 0, &container_feature)?;
+        input.expect_exhausted()?;
         let size = condition.any(&|c| {
             matches!(
                 c,
@@ -254,16 +277,20 @@ impl StyleQuery {
             Condition::Length(f, ..) => *f == Feature::Height,
             c => matches!(c, Condition::Range(..) | Condition::Landscape(_)),
         });
-        let custom = condition.any(&|c| matches!(c, Condition::Custom(..)));
-        // The names of elements without a size are not kept.
-        (size || custom && name.is_err()).then(|| StyleQuery {
-            outer: outer.cloned(),
-            name: name.ok(),
+        let custom =
+            condition.any(&|c| matches!(c, Condition::Custom(..) | Condition::Compare(..)));
+        // No container is one for a query with something unknown in it.
+        let fine = !condition.any(&|c| *c == Condition::Unknown);
+        let fine = fine && (size || custom && name.is_none());
+        Ok(fine.then_some(StyleQuery {
+            outer: None,
+            next: None,
+            name,
             condition,
             size,
             height,
             custom,
-        })
+        }))
     }
 
     /// Calls `f` with the custom properties it or those around it ask for.
@@ -271,11 +298,20 @@ impl StyleQuery {
         if self.custom {
             let f = RefCell::new(&mut *f);
             self.condition.any(&|c| {
-                if let Condition::Custom(name, _) = c {
-                    (f.borrow_mut())(name);
+                let add = |text: &str| dashed(&mut Parser::new(text), 0, &mut **f.borrow_mut());
+                match c {
+                    Condition::Custom(name, value) => {
+                        add(name);
+                        value.iter().for_each(|v| add(v));
+                    }
+                    Condition::Compare(a, _, b) => [a, b].into_iter().for_each(|t| add(t)),
+                    _ => {}
                 }
                 false
             });
+        }
+        if let Some(n) = &self.next {
+            n.names(f);
         }
         if let Some(o) = &self.outer {
             o.names(f);
@@ -348,16 +384,42 @@ impl StyleQuery {
         containers: &Containers,
         questions: &Questions,
     ) -> bool {
+        let mut all = std::iter::successors(Some(self), |q| q.next.as_deref());
+        all.any(|q| q.holds(parent, containers, questions))
+            && self
+                .outer
+                .as_ref()
+                .is_none_or(|o| o.matches(parent, containers, questions))
+    }
+
+    fn holds(
+        &self,
+        parent: &ComputedStyle,
+        containers: &Containers,
+        questions: &Questions,
+    ) -> bool {
         let answer = match self.size {
             true => containers.answer(questions, parent.text.container, self),
             false => &[],
         };
-        let own = if self.custom {
+        if self.custom {
+            let get = |name: &str| parent.custom.as_ref().and_then(|c| c.get(name)).cloned();
             let part = Cell::new(0);
             let leaf = |c: &Condition| {
                 let given = answer.get(part.replace(part.get() + 1));
+                if let Condition::Compare(a, op, b) = c {
+                    return compare(quantity(a, parent, &get)?, *op, quantity(b, parent, &get)?);
+                }
                 if let Condition::Custom(name, want) = c {
-                    let has = parent.custom.as_ref().and_then(|c| c.get(name));
+                    let has = get(name);
+                    let want = match want {
+                        Some(v) if has_substitution(v) => {
+                            // Without a value it is like `initial`.
+                            let v = substitute(v, &mut |n| get(n));
+                            Some(v.map_or_else(|| "initial".into(), Rc::from))
+                        }
+                        want => want.clone(),
+                    };
                     return Some(match want {
                         None => has.is_some(),
                         Some(v) if v.eq_ignore_ascii_case("initial") => has.is_none(),
@@ -376,12 +438,74 @@ impl StyleQuery {
                 && self.condition.walk(&leaf) == Some(true)
         } else {
             answer.first() == Some(&YES)
-        };
-        own && self
-            .outer
-            .as_ref()
-            .is_none_or(|o| o.matches(parent, containers, questions))
+        }
     }
+}
+
+/// Calls `f` with everything that may be the name of a custom property.
+fn dashed(input: &mut Parser, depth: u32, f: &mut dyn FnMut(&str)) {
+    while let Ok(token) = input.next() {
+        match token {
+            Token::Ident(name) if name.starts_with("--") => f(name),
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock
+                if depth < MAX_DEPTH =>
+            {
+                // What is inside cannot fail.
+                let _ = input.parse_nested_block(|i| -> Res<()> {
+                    dashed(i, depth + 1, f);
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A side of a comparison: its value, and of what; `None` is a percentage.
+type Quantity = (Option<Kind>, f64);
+
+fn quantity(
+    text: &str,
+    style: &ComputedStyle,
+    get: &dyn Fn(&str) -> Option<Rc<str>>,
+) -> Option<Quantity> {
+    let own = match () {
+        _ if text.starts_with("--") => get(text)?,
+        _ if has_substitution(text) => substitute(text, &mut |n| get(n))?.into(),
+        _ => text.into(),
+    };
+    let mut input = Parser::new(&own);
+    let start = input.state();
+    let percentage = match input.next().ok()? {
+        Token::Percentage { unit_value, .. } => Some(f64::from(*unit_value)),
+        Token::Number { .. } | Token::Dimension { .. } | Token::Function(_) => None,
+        _ => return None,
+    };
+    let out = match percentage {
+        Some(v) => (None, v),
+        None => {
+            input.reset(&start);
+            let env = Env::default();
+            let cx = Cx {
+                em: style.text.font_size,
+                ..Cx::probe(&env, &style.text)
+            };
+            let c = calc::one(&mut input, &cx).ok()?;
+            (Some(c.kind), c.plain()?)
+        }
+    };
+    input.is_exhausted().then_some(out)
+}
+
+/// `None` if the two cannot be compared.
+fn compare(a: Quantity, op: Op, b: Quantity) -> Option<bool> {
+    let is_zero = |q: Quantity| q == (Some(Kind::NUMBER), 0.0);
+    let is_length = |q: Quantity| q.0 == Some(Kind::LENGTH);
+    let fits = a.0 == b.0 || is_zero(a) && is_length(b) || is_length(a) && is_zero(b);
+    fits.then(|| op.holds(a.1 as f32, b.1 as f32))
 }
 
 /// Parts of an answer; the last one if there is no container to answer.
@@ -403,13 +527,66 @@ fn container_feature(input: &mut Parser, function: Option<&str>) -> Condition {
     if !f.eq_ignore_ascii_case("style") {
         return consume_unknown(input);
     }
-    match input.try_parse(custom_feature) {
+    match input.try_parse(style_feature) {
         Ok(c) => c,
         Err(_) => condition(input, 1, &|i, function| match function {
-            None => i.try_parse(custom_feature).unwrap_or(Condition::Unknown),
+            None => i.try_parse(style_feature).unwrap_or(Condition::Unknown),
             Some(_) => Condition::Unknown,
         })
         .unwrap_or(Condition::Unknown),
+    }
+}
+
+fn style_feature(input: &mut Parser) -> Res<Condition> {
+    let one = input.try_parse(custom_feature);
+    one.or_else(|_| style_range(input))
+}
+
+/// `3px < --name <= 5px`.
+fn style_range(input: &mut Parser) -> Res<Condition> {
+    let (mut sides, mut ops) = (Vec::<Rc<str>>::new(), Vec::new());
+    loop {
+        let start = input.position();
+        let op = loop {
+            let before = input.state();
+            let is_block = match input.next() {
+                Err(_) => break None,
+                Ok(Token::Delim('<' | '>' | '=')) => {
+                    input.reset(&before);
+                    break Some(());
+                }
+                Ok(Token::Colon | Token::Semicolon) => return err(),
+                Ok(Token::Function(_) | Token::ParenthesisBlock) => true,
+                Ok(_) => false,
+            };
+            if is_block {
+                input.parse_nested_block(|i| -> Res<()> {
+                    while i.next().is_ok() {}
+                    Ok(())
+                })?;
+            }
+        };
+        let side = input.slice_from(start).trim();
+        if side.is_empty() || ops.len() > 2 {
+            return err();
+        }
+        sides.push(side.into());
+        match op {
+            Some(()) => ops.push(operator(input)?),
+            None => break,
+        }
+    }
+    let up = |op: Op| matches!(op, Op::Lt | Op::Le);
+    match (&sides[..], &ops[..]) {
+        ([a, b], [op]) => Ok(Condition::Compare(a.clone(), *op, b.clone())),
+        // Both have to point the same way.
+        ([a, b, c], [x, y]) if *x != Op::Eq && *y != Op::Eq && up(*x) == up(*y) => {
+            Ok(Condition::And(vec![
+                Condition::Compare(a.clone(), *x, b.clone()),
+                Condition::Compare(b.clone(), *y, c.clone()),
+            ]))
+        }
+        _ => err(),
     }
 }
 
@@ -426,10 +603,6 @@ fn custom_feature(input: &mut Parser) -> Res<Condition> {
     let start = input.position();
     while input.next().is_ok() {}
     let value = input.slice_from(start).trim();
-    // References would have to be resolved on the container.
-    if crate::vars::has_substitution(value) {
-        return Ok(Condition::Unknown);
-    }
     Ok(Condition::Custom(name, Some(value.into())))
 }
 
@@ -631,53 +804,16 @@ fn dots(unit: &str) -> Option<f32> {
 
 /// A resolution in dppx.
 pub(crate) fn resolution(input: &mut Parser, cx: &Cx) -> Res<f32> {
-    let start = input.position();
     match input.next()?.clone() {
         Token::Ident(w) if w.eq_ignore_ascii_case("infinite") => Ok(f32::INFINITY),
         Token::Dimension { value, unit, .. } => match dots(&unit) {
             Some(d) => Ok(value * d),
             None => err(),
         },
-        Token::Function(_) => {
-            // Calculated like lengths, with a dppx as a px. Lengths of its
-            // own can only be inside of `sign()`.
-            input.parse_nested_block(|i| -> Res<()> {
-                while i.next().is_ok() {}
-                Ok(())
-            })?;
-            let mut text = String::new();
-            in_px(&mut Parser::new(input.slice_from(start)), 0, &mut text)?;
-            let value = p::length(&mut Parser::new(&text), cx);
-            value
+        Token::Function(name) => {
+            p::calculated(&name, Kind::RESOLUTION, input, cx).map(calc::settle)
         }
         _ => err(),
-    }
-}
-
-/// Copies a calculation with px in the place of resolutions.
-fn in_px(input: &mut Parser, depth: u32, out: &mut String) -> Res<()> {
-    if depth > MAX_DEPTH {
-        return err();
-    }
-    loop {
-        let start = input.position();
-        let is_block = match input.next_including_whitespace() {
-            Err(_) => return Ok(()),
-            Ok(Token::Dimension { value, unit, .. }) => {
-                if let Some(d) = dots(unit) {
-                    out.push_str(&format!("{}px", value * d));
-                    continue;
-                }
-                false
-            }
-            Ok(Token::Function(_) | Token::ParenthesisBlock) => true,
-            Ok(_) => false,
-        };
-        out.push_str(input.slice_from(start));
-        if is_block {
-            input.parse_nested_block(|i| in_px(i, depth + 1, out))?;
-            out.push(')');
-        }
     }
 }
 

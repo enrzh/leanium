@@ -11,6 +11,7 @@ use cssparser::color::{parse_hash_color, parse_named_color};
 use cssparser::{ParseError, Parser, Token};
 use url::Url;
 
+use crate::calc::{self, linear, Kind};
 use crate::properties::TextStyle;
 use crate::space::{SpaceOp, Transforms};
 use crate::values::*;
@@ -63,13 +64,12 @@ pub(crate) struct Cx<'a> {
     pub modern: Cell<bool>,
     /// Quirk: unitless numbers are px for the property being parsed.
     pub unitless: Cell<bool>,
-    /// In calculations, dimensions are angles.
+    /// In calculations, percentages are of angles.
     pub angles: Cell<bool>,
 }
 
 /// Lengths beyond this are clamped; keeps layout arithmetic finite.
 const MAX_LENGTH: f32 = 1e7;
-const MAX_CALC_TERMS: usize = 256;
 
 pub(crate) fn finite(v: f32) -> f32 {
     if v.is_nan() {
@@ -89,7 +89,7 @@ pub(crate) struct Channels {
 
 impl<'a> Cx<'a> {
     /// The number a channel name stands for.
-    fn channel(&self, name: &str) -> Option<f32> {
+    pub fn channel(&self, name: &str) -> Option<f32> {
         let c = self.channels.get()?;
         if name.eq_ignore_ascii_case("alpha") {
             return Some(c.alpha);
@@ -146,6 +146,11 @@ impl<'a> Cx<'a> {
         self.em
     }
 
+    /// One of a relative unit in px.
+    pub fn unit(&self, unit: &str) -> Option<f32> {
+        self.length(1.0, unit)
+    }
+
     pub fn length(&self, v: f32, unit: &str) -> Option<f32> {
         let (mut vw, mut vh) = self.viewport;
         let dep = |x: f32| {
@@ -183,6 +188,10 @@ impl<'a> Cx<'a> {
             self.em() * 1.2
         } else if u("rex") || u("rch") {
             dep(self.rem) * 0.5
+        } else if u("rcap") {
+            dep(self.rem) * 0.7
+        } else if u("ric") {
+            dep(self.rem)
         } else if u("rlh") {
             dep(self.rem) * 1.2
         } else {
@@ -357,286 +366,12 @@ pub(crate) fn cursor(input: &mut Parser, cx: &Cx) -> Res<Cursor> {
 
 // ----- numbers and calc() -----
 
-enum Calc {
-    Num(f32),
-    Len(CalcNode),
-}
-
-fn linear(px: f32, percent: f32) -> CalcNode {
-    CalcNode::Linear { px, percent }
-}
-
 pub(crate) fn scale(n: CalcNode, f: f32) -> CalcNode {
     match n {
         CalcNode::Linear { px, percent } => linear(finite(px * f), finite(percent * f)),
         CalcNode::Scale(g, inner) => CalcNode::Scale(finite(f * g), inner),
         n => CalcNode::Scale(f, Box::new(n)),
     }
-}
-
-fn add(a: Calc, b: Calc) -> Res<Calc> {
-    Ok(match (a, b) {
-        (Calc::Num(a), Calc::Num(b)) => Calc::Num(finite(a + b)),
-        (Calc::Len(a), Calc::Len(b)) => Calc::Len(match (a, b) {
-            (
-                CalcNode::Linear { px, percent },
-                CalcNode::Linear {
-                    px: p2,
-                    percent: q2,
-                },
-            ) => linear(finite(px + p2), finite(percent + q2)),
-            (CalcNode::Sum(mut v), b) if v.len() < MAX_CALC_TERMS => {
-                v.push(b);
-                CalcNode::Sum(v)
-            }
-            (a, b) => CalcNode::Sum(vec![a, b]),
-        }),
-        _ => return err(),
-    })
-}
-
-fn calc_sum(input: &mut Parser, cx: &Cx) -> Res<Calc> {
-    let mut acc = calc_product(input, cx)?;
-    let mut terms = 0;
-    loop {
-        let sign = match input.try_parse(|i| match i.next() {
-            Ok(Token::Delim('+')) => Ok(1.0),
-            Ok(Token::Delim('-')) => Ok(-1.0),
-            _ => Err(()),
-        }) {
-            Ok(s) => s,
-            Err(()) => return Ok(acc),
-        };
-        // Bounds the nesting of the tree as well as its size.
-        terms += 1;
-        if terms > MAX_CALC_TERMS {
-            return err();
-        }
-        let term = match calc_product(input, cx)? {
-            Calc::Num(n) => Calc::Num(sign * n),
-            Calc::Len(n) if sign < 0.0 => Calc::Len(scale(n, -1.0)),
-            t => t,
-        };
-        acc = add(acc, term)?;
-    }
-}
-
-fn calc_product(input: &mut Parser, cx: &Cx) -> Res<Calc> {
-    let mut acc = calc_value(input, cx)?;
-    loop {
-        let mul = match input.try_parse(|i| match i.next() {
-            Ok(Token::Delim('*')) => Ok(true),
-            Ok(Token::Delim('/')) => Ok(false),
-            _ => Err(()),
-        }) {
-            Ok(m) => m,
-            Err(()) => return Ok(acc),
-        };
-        let rhs = calc_value(input, cx)?;
-        acc = match (acc, rhs, mul) {
-            (Calc::Num(a), Calc::Num(b), true) => Calc::Num(finite(a * b)),
-            (Calc::Num(a), Calc::Num(b), false) => Calc::Num(finite(a / b)),
-            (Calc::Len(a), Calc::Num(b), true) | (Calc::Num(b), Calc::Len(a), true) => {
-                Calc::Len(scale(a, b))
-            }
-            (Calc::Len(a), Calc::Num(b), false) => Calc::Len(scale(a, finite(1.0 / b))),
-            _ => return err(),
-        };
-    }
-}
-
-fn calc_value(input: &mut Parser, cx: &Cx) -> Res<Calc> {
-    match input.next()?.clone() {
-        Token::Number { value, .. } => Ok(Calc::Num(finite(value))),
-        Token::Percentage { unit_value, .. } => Ok(Calc::Len(linear(0.0, finite(unit_value)))),
-        Token::Dimension { value, unit, .. } => {
-            let own = match cx.angles.get() {
-                true => degrees(value, &unit),
-                false => cx.length(value, &unit),
-            };
-            match own {
-                Some(v) => Ok(Calc::Len(linear(v, 0.0))),
-                None => err(),
-            }
-        }
-        Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, cx)),
-        Token::Function(name) => calc_function(&name, input, cx),
-        Token::Ident(name) => match () {
-            _ if name.eq_ignore_ascii_case("pi") => Ok(Calc::Num(std::f32::consts::PI)),
-            _ if name.eq_ignore_ascii_case("e") => Ok(Calc::Num(std::f32::consts::E)),
-            _ if name.eq_ignore_ascii_case("infinity") => Ok(Calc::Num(MAX_LENGTH)),
-            _ if name.eq_ignore_ascii_case("-infinity") => Ok(Calc::Num(-MAX_LENGTH)),
-            _ => cx
-                .channel(&name)
-                .map(Calc::Num)
-                .ok_or_else(|| ParseError::custom(())),
-        },
-        _ => err(),
-    }
-}
-
-/// `calc()`, `min()`, `max()`, `clamp()`; the function token was consumed.
-fn calc_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
-    let is = |s: &str| name.eq_ignore_ascii_case(s);
-    if is("calc") || is("-webkit-calc") || is("-moz-calc") {
-        return input.parse_nested_block(|i| calc_sum(i, cx));
-    }
-    if !(is("min") || is("max") || is("clamp")) {
-        return input.parse_nested_block(|i| math_function(name, i, cx));
-    }
-    let mut args = input.parse_nested_block(|i| i.parse_comma_separated(|i| calc_sum(i, cx)))?;
-    if args.len() > MAX_CALC_TERMS {
-        return err();
-    }
-    if is("clamp") {
-        // clamp(lo, v, hi) = max(lo, min(v, hi))
-        if args.len() != 3 {
-            return err();
-        }
-        let hi = args.pop();
-        let v = args.pop();
-        let inner = extreme(v.into_iter().chain(hi).collect(), true)?;
-        args.push(inner);
-        return extreme(args, false);
-    }
-    extreme(args, is("min"))
-}
-
-/// The math functions that need the values of their arguments right away. With
-/// percentages, which are only known in layout, they are not supported.
-fn math_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
-    let is = |s: &str| name.eq_ignore_ascii_case(s);
-    if is("sin") || is("cos") || is("tan") {
-        let radians = match with_angles(cx, true, || calc_sum(input, cx))? {
-            Calc::Num(n) => n,
-            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) => px.to_radians(),
-            _ => return err(),
-        };
-        return Ok(Calc::Num(finite(match () {
-            _ if is("sin") => radians.sin(),
-            _ if is("cos") => radians.cos(),
-            _ => radians.tan(),
-        })));
-    }
-    if is("sign") {
-        // Of a value of any type.
-        for angles in [cx.angles.get(), !cx.angles.get()] {
-            let one = |i: &mut Parser| match with_angles(cx, angles, || calc_sum(i, cx))? {
-                Calc::Num(n)
-                | Calc::Len(CalcNode::Linear {
-                    px: n,
-                    percent: 0.0,
-                }) => {
-                    i.expect_exhausted()?;
-                    Ok(if n == 0.0 { 0.0 } else { n.signum() })
-                }
-                _ => err(),
-            };
-            if let Ok(n) = input.try_parse(one) {
-                return Ok(Calc::Num(n));
-            }
-        }
-        return err();
-    }
-    let arc = is("asin") || is("acos") || is("atan");
-    if (arc || is("atan2")) && !cx.angles.get() {
-        return err();
-    }
-    let mut strategy = "nearest";
-    if is("round") {
-        for s in ["nearest", "up", "down", "to-zero"] {
-            if try_word(input, s) {
-                strategy = s;
-                input.expect_comma()?;
-                break;
-            }
-        }
-    }
-    let args = input.parse_comma_separated(|i| calc_sum(i, cx))?;
-    let lengths = matches!(args.first(), Some(Calc::Len(_)));
-    let mut v = Vec::with_capacity(args.len().min(8));
-    for a in args {
-        v.push(match a {
-            Calc::Num(n) if !lengths => n,
-            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) if lengths => px,
-            _ => return err(),
-        });
-    }
-    let same = |n: f32| match lengths {
-        true => Calc::Len(linear(finite(n), 0.0)),
-        false => Calc::Num(finite(n)),
-    };
-    let number = |n: f32| match lengths {
-        true => err(),
-        false => Ok(Calc::Num(finite(n))),
-    };
-    let turned = |radians: f32| Ok(Calc::Len(linear(finite(radians.to_degrees()), 0.0)));
-    match v[..] {
-        [a] if is("abs") => Ok(same(a.abs())),
-        [a] if is("asin") && !lengths => turned(a.asin()),
-        [a] if is("acos") && !lengths => turned(a.acos()),
-        [a] if is("atan") && !lengths => turned(a.atan()),
-        [a, b] if is("atan2") => turned(a.atan2(b)),
-        [a] if is("sqrt") => number(a.sqrt()),
-        [a] if is("exp") => number(a.exp()),
-        [a] if is("log") => number(a.ln()),
-        [a, b] if is("log") => number(a.ln() / b.ln()),
-        [a, b] if is("pow") => number(a.powf(b)),
-        [a, b] if is("rem") => Ok(same(a % b)),
-        [a, b] if is("mod") => Ok(same(a - b * (a / b).floor())),
-        [a] if is("round") && !lengths => Ok(same(round_to(a, 1.0, strategy))),
-        [a, b] if is("round") => Ok(same(round_to(a, b, strategy))),
-        [_, ..] if is("hypot") => Ok(same(v.iter().map(|a| a * a).sum::<f32>().sqrt())),
-        _ => err(),
-    }
-}
-
-fn round_to(a: f32, step: f32, strategy: &str) -> f32 {
-    let step = step.abs();
-    let n = a / step;
-    step * match strategy {
-        "up" => n.ceil(),
-        "down" => n.floor(),
-        "to-zero" => n.trunc(),
-        // Halves go up, also below zero.
-        _ => (n + 0.5).floor(),
-    }
-}
-
-fn extreme(args: Vec<Calc>, min: bool) -> Res<Calc> {
-    let pick = |a: f32, b: f32| if min { a.min(b) } else { a.max(b) };
-    let mut nums = Vec::new();
-    let mut nodes = Vec::new();
-    for a in args {
-        match a {
-            Calc::Num(n) => nums.push(n),
-            Calc::Len(n) => nodes.push(n),
-        }
-    }
-    if nodes.is_empty() {
-        return nums
-            .into_iter()
-            .reduce(pick)
-            .map(Calc::Num)
-            .map_or_else(err, Ok);
-    }
-    if !nums.is_empty() {
-        return err();
-    }
-    let px: Option<Vec<f32>> = nodes
-        .iter()
-        .map(|n| match n {
-            CalcNode::Linear { px, percent } if *percent == 0.0 => Some(*px),
-            _ => None,
-        })
-        .collect();
-    Ok(Calc::Len(
-        match px.and_then(|v| v.into_iter().reduce(pick)) {
-            Some(px) => linear(px, 0.0),
-            None if min => CalcNode::Min(nodes),
-            None => CalcNode::Max(nodes),
-        },
-    ))
 }
 
 pub(crate) fn to_lp(n: CalcNode) -> LengthPercentage {
@@ -657,10 +392,13 @@ pub(crate) fn length_percentage(input: &mut Parser, cx: &Cx) -> Res<LengthPercen
         Token::Number { value, .. } if value == 0.0 || cx.unitless.get() => {
             Ok(LengthPercentage::Px(finite(value)))
         }
-        Token::Function(name) => match calc_function(&name, input, cx)? {
-            Calc::Len(n) => Ok(to_lp(n)),
-            Calc::Num(_) => err(),
-        },
+        Token::Function(name) => {
+            let c = calc::eval(&name, input, cx)?;
+            match c.kind == Kind::LENGTH {
+                true => Ok(to_lp(c.into_node())),
+                false => err(),
+            }
+        }
         _ => err(),
     }
 }
@@ -699,14 +437,26 @@ pub(crate) fn positive_length(input: &mut Parser, cx: &Cx) -> Res<f32> {
     }
 }
 
+/// The result of a math function whose token was consumed.
+pub(crate) fn calculated(name: &str, kind: Kind, input: &mut Parser, cx: &Cx) -> Res<f64> {
+    let c = calc::eval(name, input, cx)?;
+    match c.plain() {
+        Some(v) if c.kind == kind => Ok(v),
+        _ => err(),
+    }
+}
+
 pub(crate) fn number(input: &mut Parser, cx: &Cx) -> Res<f32> {
     match input.next()?.clone() {
         Token::Ident(name) => cx.channel(&name).ok_or_else(|| ParseError::custom(())),
         Token::Number { value, .. } => Ok(finite(value)),
-        Token::Function(name) => match calc_function(&name, input, cx)? {
-            Calc::Num(n) => Ok(n),
-            Calc::Len(_) => err(),
-        },
+        Token::Function(name) => {
+            let c = calc::eval(&name, input, cx)?;
+            match c.ratio() {
+                Some(v) if c.kind == Kind::NUMBER => Ok(calc::settle(v)),
+                _ => err(),
+            }
+        }
         _ => err(),
     }
 }
@@ -725,10 +475,11 @@ pub(crate) fn integer(input: &mut Parser, cx: &Cx) -> Res<i32> {
         return Ok(i);
     }
     match input.next()?.clone() {
-        Token::Function(name) => match calc_function(&name, input, cx)? {
-            Calc::Num(n) => Ok(n.round() as i32),
-            Calc::Len(_) => err(),
-        },
+        Token::Function(name) => {
+            // A cast makes 0 of a NaN and stops at the ends. Halves go up.
+            let n = calculated(&name, Kind::NUMBER, input, cx)?;
+            Ok((n + 0.5).floor() as i32)
+        }
         _ => err(),
     }
 }
@@ -757,29 +508,29 @@ pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
 pub(crate) fn angle(input: &mut Parser, cx: &Cx) -> Res<f32> {
     match input.next()?.clone() {
         Token::Number { value, .. } if value == 0.0 => Ok(0.0),
-        Token::Dimension { value, unit, .. } => match degrees(value, &unit) {
-            Some(v) => Ok(v),
+        Token::Dimension { value, unit, .. } => match degrees(value.into(), &unit) {
+            Some(v) => Ok(calc::settle(v)),
             None => err(),
         },
-        Token::Function(name) => match with_angles(cx, true, || calc_function(&name, input, cx))? {
-            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) => Ok(px),
-            _ => err(),
-        },
+        Token::Function(name) => {
+            let run = || calculated(&name, Kind::ANGLE, input, cx);
+            with_angles(cx, true, run).map(calc::settle)
+        }
         _ => err(),
     }
 }
 
-fn degrees(value: f32, unit: &str) -> Option<f32> {
-    Some(finite(match () {
+pub(crate) fn degrees(value: f64, unit: &str) -> Option<f64> {
+    Some(match () {
         _ if unit.eq_ignore_ascii_case("deg") => value,
         _ if unit.eq_ignore_ascii_case("grad") => value * 0.9,
         _ if unit.eq_ignore_ascii_case("rad") => value.to_degrees(),
         _ if unit.eq_ignore_ascii_case("turn") => value * 360.0,
         _ => return None,
-    }))
+    })
 }
 
-/// Runs something with dimensions in calculations being angles or lengths.
+/// Runs something with percentages in calculations being of angles or lengths.
 fn with_angles<T>(cx: &Cx, on: bool, run: impl FnOnce() -> T) -> T {
     let before = cx.angles.replace(on);
     let out = run();
@@ -2558,10 +2309,7 @@ pub(crate) fn container_name(input: &mut Parser, _: &Cx) -> Res<ContainerNames> 
     }
     let mut names: Vec<Rc<str>> = Vec::new();
     while let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
-        if ["none", "and", "or", "not"]
-            .iter()
-            .any(|w| name.eq_ignore_ascii_case(w))
-        {
+        if !crate::media::is_container_name(&name) {
             return err();
         }
         names.push((&*name).into());

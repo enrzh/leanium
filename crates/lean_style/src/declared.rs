@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
+use crate::calc;
 use crate::declarations::BlockBuilder;
 use crate::media;
 use crate::parse::{self, Cx, Env};
@@ -459,10 +460,15 @@ impl Writer<'_> {
                         "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
                             self.color(start, end).unwrap_or_else(own)
                         }
-                        "calc" | "min" | "max" | "clamp" | "round" | "mod" | "rem" | "abs"
-                        | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
-                        | "pow" | "sqrt" | "hypot" | "log" | "exp" => {
-                            self.sum(start, end).unwrap_or_else(own)
+                        name if calc::is_math(name) => {
+                            // From the function on: its token has been read.
+                            let text = self.text.get(start..end).unwrap_or("");
+                            let mut again = Parser::new(text);
+                            let shown = match again.next().is_ok() {
+                                true => calc::text(name, &mut again),
+                                false => None,
+                            };
+                            shown.unwrap_or_else(own)
                         }
                         _ => own(),
                     }
@@ -504,31 +510,6 @@ impl Writer<'_> {
             Color::Rgba(c) if !cx.dependent.get() => Some(serialize::color(c)),
             _ => None,
         }
-    }
-
-    /// The result of a calculation, if it needs nothing of the element.
-    fn sum(&self, start: usize, end: usize) -> Option<String> {
-        let text = self.text.get(start..end)?;
-        let (env, style) = (Env::default(), Default::default());
-        let cx = Cx::probe(&env, &style);
-        let number = parse::number(&mut Parser::new(text), &cx).ok();
-        let number = number.map(|n| serialize::with_unit(n, ""));
-        let length = || {
-            let l = parse::length_percentage(&mut Parser::new(text), &cx).ok()?;
-            Some(serialize::length_text(&l))
-        };
-        let angle = || {
-            let a = parse::angle(&mut Parser::new(text), &cx).ok()?;
-            Some(serialize::with_unit(a, "deg"))
-        };
-        let own = number.or_else(length).or_else(angle)?;
-        if cx.dependent.get() {
-            return None;
-        }
-        Some(match own.ends_with(')') {
-            true => own,
-            false => format!("calc({own})"),
-        })
     }
 
     /// A zero gets a unit where it stands for a length or an angle.

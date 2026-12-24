@@ -368,12 +368,11 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
-                    let covered: &[P] = match id {
-                        P::FontRest => Shorthand::font_rest(),
-                        P::BackgroundPosition => &[P::BackgroundPositionX, P::BackgroundPositionY],
-                        _ => &[],
-                    };
-                    if !covered.is_empty() {
+                    if matches!(id, P::FontRest | P::BackgroundPosition) {
+                        let covered: &[P] = match id {
+                            P::FontRest => Shorthand::font_rest(),
+                            _ => &[P::BackgroundPositionX, P::BackgroundPositionY],
+                        };
                         // Those that were set before lose; the others follow
                         // from this one.
                         for id in covered {
@@ -607,6 +606,13 @@ impl<'c, 's> Resolver<'c, 's> {
     fn apply(&mut self, id: PropertyId, style: &mut ComputedStyle) {
         if id == P::FontRest {
             return self.reset_font(style);
+        }
+        // Next to all of them; no copy is needed for these.
+        if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
+            if !matches!(v, Value::FontRest(_) | Value::BackgroundPosition(_)) {
+                self.modern = false;
+                return style.set(v);
+            }
         }
         match self.settle(id) {
             None => {}
