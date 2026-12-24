@@ -32,6 +32,15 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
         || st.is_isolated()
 }
 
+/// The level that a stacking context is painted on. Only positioned boxes and
+/// items have a `z-index`; others may be such roots because of other properties.
+fn level(st: &ComputedStyle, item: bool) -> i32 {
+    match st.layout.z_index {
+        ZIndex::Index(z) if item || st.layout.position != Position::Static => z,
+        _ => 0,
+    }
+}
+
 pub fn is_item(t: &Tree, id: u32) -> bool {
     let p = t.b(id).parent;
     p != NONE && matches!(t.b(p).kind, Kind::Flex | Kind::Grid)
@@ -382,11 +391,10 @@ impl Walk {
                     t.blends |= st.rare.mix_blend_mode != BlendMode::Normal;
                     t.sticky |= st.layout.position == Position::Sticky;
                     t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
-                    let z = match st.layout.z_index {
-                        // The top layer; the order in the tree does the rest.
-                        _ if st.layout.overlay && context == 0 => i32::MAX,
-                        ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
-                        _ => 0,
+                    // The top layer; the order in the tree does the rest.
+                    let z = match st.layout.overlay && context == 0 {
+                        true => i32::MAX,
+                        false => level(st, is_item(t, id)),
                     };
                     layer = push(
                         &mut t.layers,

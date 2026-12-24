@@ -3075,6 +3075,7 @@ impl<'a> Update<'a> {
         self.finish |= (flags ^ b.flags) & LAYER != 0
             || stacks(&old) != stacks(&st)
             || old.layout.z_index != st.layout.z_index
+            || old.layout.position != st.layout.position
             || x.mix_blend_mode != y.mix_blend_mode
             || x.filter != y.filter
             || x.backdrop_filter != y.backdrop_filter

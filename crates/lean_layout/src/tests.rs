@@ -1177,6 +1177,33 @@ fn stacking_contexts_contain_their_layers() {
 }
 
 #[test]
+fn boxes_that_are_not_positioned_have_no_z_index() {
+    let of = |style: &str| {
+        let p = page(&format!(
+            "<div style='height:0'><div style='z-index:10;will-change:z-index;{style};{BOX}red'></div></div>
+             <div style='position:relative;{BOX}blue'></div>"
+        ));
+        p.fills()
+    };
+    assert_eq!(of(""), [RED, BLUE]);
+    assert_eq!(of("position:relative"), [BLUE, RED]);
+}
+
+#[test]
+fn paddings_in_percent_go_by_the_content_around() {
+    let p = page(
+        "<div style='width:200px'><div style='padding:0 10%'>
+         <div style='padding-left:10%;height:10px;background:red content-box'></div></div></div>",
+    );
+    let list = p.paint();
+    let commands = list.commands();
+    let Command::FillRect(r, _) = commands[0] else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(r, Rect::new(36.0, 0.0, 144.0, 10.0));
+}
+
+#[test]
 fn canvas_background() {
     let p = page("<style>body{background:red}</style>");
     assert_eq!(p.fills(), [RED]);

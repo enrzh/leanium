@@ -296,17 +296,27 @@ impl<'a> Painter<'a> {
     }
 
     fn containing_width(&self, id: u32) -> f32 {
-        let f = self.t.frame_of(id);
-        if f == NONE {
-            return self.r.viewport.width;
+        // Paddings in percent there go by the next box around, and so on.
+        let mut around = Vec::new();
+        let mut at = self.t.frame_of(id);
+        while at != NONE && around.len() < 32 {
+            around.push(at);
+            let p = self.st(at).padding();
+            if !(p.left.has_percent() || p.right.has_percent()) {
+                break;
+            }
+            at = self.t.frame_of(at);
         }
-        let b = self.t.b(f);
-        let v = &self.st(f).visual;
-        let p = self.st(f).padding();
-        let px = |l: &LengthPercentage| l.to_px().unwrap_or(0.0);
-        let bars = crate::finish::gutter(self.t, f, self.st(f));
-        let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
-        (b.w - edges - px(p.left) - px(p.right)).max(0.0)
+        let mut width = self.r.viewport.width;
+        for f in around.into_iter().rev() {
+            let st = self.st(f);
+            let (v, p) = (&st.visual, st.padding());
+            let px = |l: &LengthPercentage| finite(l.resolve(width)).max(0.0);
+            let bars = crate::finish::gutter(self.t, f, st);
+            let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
+            width = (self.t.b(f).w - edges - px(p.left) - px(p.right)).max(0.0);
+        }
+        width
     }
 
     fn rect(&self, id: u32, x: f32, y: f32) -> Rect {
