@@ -89,6 +89,10 @@ pub struct Policy {
     upgrade: bool,
     /// The allowances of the `sandbox` directive, if there is one.
     sandbox: Option<Vec<String>>,
+    /// `require-trusted-types-for 'script'`.
+    needs_types: bool,
+    /// What `trusted-types` has, if it is there.
+    types: Option<Vec<String>>,
 }
 
 /// A request or element a policy decides about.
@@ -122,6 +126,13 @@ impl Policy {
                         policy.sandbox.get_or_insert(tokens.map(str::to_ascii_lowercase).collect());
                         continue;
                     }
+                    // Their words are no sources.
+                    "trusted-types" => {
+                        policy.types = Some(tokens.by_ref().map(str::to_owned).collect());
+                    }
+                    "require-trusted-types-for" => {
+                        policy.needs_types = tokens.by_ref().any(|t| t.eq_ignore_ascii_case("'script'"));
+                    }
                     _ => {}
                 }
                 policy.directives.push((name, tokens.filter_map(parse_source).collect()));
@@ -129,6 +140,21 @@ impl Policy {
             policy
         });
         parts.filter(|p| !p.directives.is_empty() || p.sandbox.is_some()).collect()
+    }
+
+    /// Whether text must be a trusted type to become script.
+    pub(super) fn needs_trusted_types(&self) -> bool {
+        self.needs_types
+    }
+
+    /// Whether script may make a policy for trusted types with this name;
+    /// `again` if it has one already.
+    pub(super) fn allows_trusted_policy(&self, name: &str, again: bool) -> bool {
+        let Some(words) = &self.types else { return true };
+        let has = |word: &str| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+        // 'none' says nothing beside other words, and is no name either.
+        let named = words.iter().any(|w| w == "*" || (w == name && !w.starts_with('\'')));
+        named && (!again || has("'allow-duplicates'"))
     }
 
     /// Whether `http:` sub-resources are fetched over `https:`.
@@ -540,6 +566,43 @@ mod tests {
         for (text, kind, nonce, want) in cases {
             assert_eq!(policy(text).allows_inline(kind, nonce, "abc").is_ok(), want, "{text} {kind:?}");
         }
+    }
+
+    #[test]
+    fn trusted_types() {
+        for (text, needs) in [
+            ("require-trusted-types-for 'script'", true),
+            ("Require-Trusted-Types-For x 'SCRIPT'", true),
+            ("require-trusted-types-for", false),
+            ("require-trusted-types-for script", false),
+            ("require-trusted-types-for 'style'; require-trusted-types-for 'script'", false),
+            ("trusted-types a", false),
+        ] {
+            assert_eq!(policy(text).needs_trusted_types(), needs, "{text}");
+            assert!(Policy::parse(text, true, true)[0].needs_trusted_types() == needs, "{text}");
+        }
+        // The words, a name, and whether the first and a second one may be made.
+        for (words, name, first, second) in [
+            ("a b", "a", true, false),
+            ("a b", "A", false, false),
+            ("a b", "c", false, false),
+            ("a 'allow-duplicates'", "a", true, true),
+            ("a 'Allow-Duplicates'", "b", false, false),
+            ("'allow-duplicates'", "a", false, false),
+            ("'allow-duplicates'", "'allow-duplicates'", false, false),
+            ("*", "a", true, false),
+            ("* 'allow-duplicates'", "a", true, true),
+            ("", "a", false, false),
+            ("'none'", "a", false, false),
+            ("'none'", "'none'", false, false),
+            ("'none' a", "a", true, false),
+            ("'none' *", "a", true, false),
+            ("a; trusted-types *", "b", false, false),
+        ] {
+            let p = policy(&format!("trusted-types {words}"));
+            assert_eq!((p.allows_trusted_policy(name, false), p.allows_trusted_policy(name, true)), (first, second), "{words} {name}");
+        }
+        assert!(policy("default-src 'none'").allows_trusted_policy("a", true));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    WorkerRequest, WorkerScriptKind,
+    TrustedTypes, WorkerRequest, WorkerScriptKind,
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest, ResponseInfo, ResponseKind,
 };
 use lean_net::{CookieContext, MemoryCookieJar};
@@ -126,6 +126,40 @@ impl PageSecurity {
     /// Whether scripts have to ask about anything.
     pub(crate) fn has_policies(&self) -> bool {
         !self.policies.is_empty()
+    }
+
+    /// What text must be to become script.
+    pub(crate) fn trusted_types(&self) -> TrustedTypes {
+        let need = |report_only| self.policies().iter().any(|p| p.report_only == report_only && p.needs_trusted_types());
+        match () {
+            () if !super::has_trusted_types() => TrustedTypes::Free,
+            () if need(false) => TrustedTypes::Required,
+            () if need(true) => TrustedTypes::Reported,
+            () => TrustedTypes::Free,
+        }
+    }
+
+    /// Whether script may make a policy for trusted types; `again` if it has one
+    /// with this name.
+    pub(crate) fn allows_trusted_policy(&self, name: &str, again: bool) -> bool {
+        let mut allowed = true;
+        for policy in self.policies().iter().filter(|_| super::has_trusted_types()) {
+            if !policy.allows_trusted_policy(name, again) {
+                let verb = if policy.report_only { "would be" } else { "was" };
+                self.warn(format!("the policy '{}' {verb} refused by the content security policy (trusted-types)", super::page::short(name)));
+                allowed &= policy.report_only;
+            }
+        }
+        allowed
+    }
+
+    /// Notes that a text was no trusted type, once for each policy that asks for them.
+    pub(crate) fn trusted_types_violated(&self, sink: &str, text: &str) {
+        let sample: String = text.chars().take(40).collect();
+        for policy in self.policies().iter().filter(|p| p.needs_trusted_types()) {
+            let verb = if policy.report_only { "would be" } else { "was" };
+            self.warn(format!("{sink}|{sample}: {verb} refused by the content security policy (require-trusted-types-for)"));
+        }
     }
 
     /// Answers the engine. Refusals are noted for the developer, except those
@@ -288,5 +322,18 @@ impl PageSecurity {
                 tables.opaque_scripts.insert(url.to_owned());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Until the engine has passed its second review.
+    #[test]
+    fn trusted_types_are_off() {
+        let headers = [("content-security-policy".to_owned(), "require-trusted-types-for 'script'; trusted-types 'none'".to_owned())];
+        let page = PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &headers, None);
+        assert_eq!((page.trusted_types(), page.allows_trusted_policy("a", false)), (TrustedTypes::Free, true));
     }
 }

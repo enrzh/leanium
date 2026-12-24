@@ -17,7 +17,7 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, TopLayerKind, UserState, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
@@ -1186,6 +1186,18 @@ impl JsHost for ShellHost {
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
         self.security().allows_content(check)
+    }
+
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.security().trusted_types()
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.security().allows_trusted_policy(name, again)
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        self.security().trusted_types_violated(sink, text)
     }
 
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
