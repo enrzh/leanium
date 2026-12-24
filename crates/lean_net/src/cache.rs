@@ -480,7 +480,8 @@ pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
     let h: u64 = t.next()?.parse().ok()?;
     let mi: u64 = t.next()?.parse().ok()?;
     let se: u64 = t.next()?.parse().ok()?;
-    if !(1..=31).contains(&day) || h > 23 || mi > 59 || se > 60 || year < 1970 {
+    if !(1..=31).contains(&day) || h > 23 || mi > 59 || se > 60 || !(1970..=9999).contains(&year) {
+        // Four digits are all there can be, and later ones are no time that can be told.
         return None;
     }
     let secs = civil_to_unix(year, month, day as i64, h, mi, se)?;
@@ -509,6 +510,19 @@ mod tests {
 
     fn pol(secs: u64) -> Policy {
         Policy { fresh_for: Duration::from_secs(secs), swr: Duration::ZERO }
+    }
+
+    /// A server decides about these.
+    #[test]
+    fn years_without_end_are_no_dates() {
+        assert!(parse_http_date("Fri, 31 Dec 9999 23:59:60 GMT").is_some());
+        for year in ["10000", "400000000000", "9223372036854775807", "-1", "99999999999999999999"] {
+            let date = format!("Sun, 06 Nov {year} 08:49:37 GMT");
+            assert_eq!(parse_http_date(&date), None, "{date}");
+            for name in ["date", "expires", "last-modified"] {
+                policy(&h(&[(name, &date), ("etag", "x")]), SystemTime::now());
+            }
+        }
     }
 
     fn fresh_for(v: &[(&str, &str)], now: SystemTime) -> Option<Duration> {
