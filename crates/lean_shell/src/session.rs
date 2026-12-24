@@ -40,6 +40,7 @@ mod moves;
 mod order;
 mod play;
 mod sheets;
+mod states;
 pub(crate) mod view;
 
 use std::cell::RefCell;
@@ -94,6 +95,7 @@ use crate::shadow::{above, around, below, is_connected as connected, walk_shown}
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
+use states::States;
 use view::{Images, LiveHost, View};
 
 /// Script tasks run for about this long before the page looks at its input
@@ -965,6 +967,8 @@ pub struct PageSession<'a> {
     /// Number of the current history entry, and the last one given out.
     entry: u32,
     last_entry: u32,
+    /// What script has written into the entries, by their number.
+    states: States,
     title: String,
     bridge: Option<Bridge>,
     before: Option<Before>,
@@ -1100,7 +1104,6 @@ impl<'a> PageSession<'a> {
                 drawings: RefCell::new(Drawings::new(&security)),
             },
             scroll: (0.0, 0.0),
-            may_lead: false,
             messages: Vec::new(),
             page_moved: false,
             glides: glide::Glides::new(visible),
@@ -1146,6 +1149,7 @@ impl<'a> PageSession<'a> {
             url: current,
             entry: 0,
             last_entry: 0,
+            states: States::default(),
             title: String::new(),
             bridge: None,
             before: None,
@@ -1261,13 +1265,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
         }
@@ -1552,6 +1556,7 @@ impl<'a> PageSession<'a> {
         self.pending.layout = true;
         let root = self.engine.doc(|d| d.root());
         self.find_assets(&[root]);
+        self.tell_fonts();
         let until = Instant::now() + self.options.image_patience;
         while self.assets.in_flight > 0 && Instant::now() < until {
             if cancel.is_cancelled() {
@@ -2001,7 +2006,7 @@ impl<'a> PageSession<'a> {
             Command::Fragment(f) => {
                 let mut to = self.url.clone();
                 to.set_fragment(Some(&f));
-                self.go_to_fragment(to);
+                self.go_to_fragment(to, None);
             }
             Command::Eval(source) => {
                 let result = match &mut self.engine {
@@ -2063,6 +2068,7 @@ impl<'a> PageSession<'a> {
         self.follow_frames();
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
+        self.tell_fonts();
         self.go_again(now);
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
@@ -2211,7 +2217,7 @@ impl<'a> PageSession<'a> {
                 if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
                     let bare = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_owned();
                     if url.fragment().is_some() && bare(&url) == bare(&self.url) {
-                        return self.go_to_fragment(url);
+                        return self.go_to_fragment(url, None);
                     }
                     self.navigate(url, None, false, arg(1) == "1", None, false);
                 }
@@ -2234,22 +2240,20 @@ impl<'a> PageSession<'a> {
             }
             "reload" => self.updates.push(Update::Reload(self.security.space())),
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
+            "fragment" => self.follow_fragment(),
             "opened" => {
                 let own = |u: &Url| u.origin().ascii_serialization() == self.security.origin().to_string();
                 if let Some(url) = Url::parse(&arg(0)).ok().filter(own) {
                     self.same_document(url, self.entry, false);
                 }
             }
-            "hash" | "push" | "replace" => {
+            "push" | "replace" => {
                 // The script behind this message runs in the page.
                 let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(&self.page_url, u)) else { return };
-                let hash = m.kind == "hash";
-                let push = m.kind == "push" || (hash && arg(1) != "1");
-                let state = number(if hash { 2 } else { 1 }) as u32;
-                self.same_document(url, state, push);
-                if hash {
-                    self.follow_fragment();
-                }
+                let push = m.kind == "push";
+                let entry = if push { self.last_entry + 1 } else { self.entry };
+                self.states.put(self.entry, entry, m.state);
+                self.same_document(url, entry, push);
             }
             _ => {}
         }
@@ -3034,6 +3038,19 @@ impl<'a> PageSession<'a> {
         }
     }
 
+    /// For `document.fonts.ready`: whether fonts are on their way, or here and
+    /// not in use yet.
+    fn tell_fonts(&mut self) {
+        let some = self.assets.fonts_in_flight > 0 || !self.assets.fonts.is_empty();
+        if some == self.services.borrow().fonts_told || self.view.borrow().styles.is_none() {
+            return;
+        }
+        let Engine::Live(l) = &mut self.engine else { return };
+        self.services.borrow_mut().fonts_told = some;
+        l.run(|js| js.set_fonts_loading(some));
+        self.after_script();
+    }
+
     /// Registers the fonts that are here once all are, or some have waited a
     /// while, so that the page is laid out once and not for each.
     fn use_fonts(&mut self, now: bool) {
@@ -3311,16 +3328,25 @@ impl<'a> PageSession<'a> {
         self.updates.push(Update::SameDocument { url: self.url.to_string(), state, push });
     }
 
-    /// Follows a link to a place of this page.
-    fn go_to_fragment(&mut self, to: Url) {
-        let push = to != self.url;
-        let number = self.call(&format!("hash({},{push})", js_string(to.as_str())));
-        let state = match number {
-            Some(lean_js::JsValue::Number(n)) => n as u32,
-            _ if push => self.last_entry + 1,
-            _ => self.entry,
-        };
-        self.same_document(to, state, push);
+    /// The user goes to a place of this page, by a link if there is one. Script
+    /// may have something else in mind.
+    fn go_to_fragment(&mut self, to: Url, link: Option<NodeId>) {
+        if to == self.url {
+            return self.follow_fragment();
+        }
+        if matches!(&self.engine, Engine::Live(l) if self.bridge.is_some() && l.is_primed()) {
+            if let Some(link) = link {
+                self.point_at(link);
+            }
+            // The rest comes back as messages.
+            self.call(&format!("fragment({})", js_string(to.as_str())));
+            return;
+        }
+        if let Engine::Live(l) = &mut self.engine {
+            l.run(|js| js.restore_history(to.as_str(), None));
+        }
+        self.states.put(self.entry, self.last_entry + 1, Vec::new());
+        self.same_document(to, self.last_entry + 1, true);
         self.follow_fragment();
     }
 
@@ -3357,13 +3383,29 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    fn travel(&mut self, url: &str, state: u32) {
+    fn travel(&mut self, url: &str, entry: u32) {
         let Ok(url) = Url::parse(url) else { return };
-        let hash = url.fragment() != self.url.fragment();
-        self.call(&format!("travel({},{state},{hash})", js_string(url.as_str())));
-        self.set_url(url);
-        self.entry = state;
+        // Before script runs, which may go on from here.
+        self.set_url(url.clone());
+        self.entry = entry;
+        if let Engine::Live(l) = &mut self.engine {
+            let state = self.states.get(entry);
+            l.run(|js| js.restore_history(url.as_str(), state));
+        }
+        self.after_script();
         self.mark_target();
+    }
+
+    /// Asks the page whether the user may leave it for another URL, which it can
+    /// show by itself instead.
+    fn may_leave_for(&mut self, url: &Url, by: NodeId) -> bool {
+        let Engine::Live(l) = &mut self.engine else { return true };
+        if !l.is_primed() {
+            return true;
+        }
+        let go = l.run(|js| js.navigate_event(url.as_str(), false, Some(by))).unwrap_or(true);
+        self.after_script();
+        go
     }
 }
 

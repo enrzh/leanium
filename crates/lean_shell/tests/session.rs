@@ -1319,3 +1319,129 @@ fn inert_parts_are_not_there_for_the_user() {
         assert_eq!(p.eval("document.activeElement.id"), "b");
     });
 }
+
+/// `history.state` and the events of all ways through the entries of a document.
+#[test]
+fn entries_keep_their_states() {
+    let html = format!("{LOG}<script>onpopstate=e=>note('pop',JSON.stringify(e.state)+location.hash);onhashchange=()=>note('hash',location.hash)</script>");
+    with(&html, |p| {
+        p.eval("history.replaceState({n:0},'')");
+        for i in 1..=3 {
+            p.eval(&format!("history.pushState({{n:{i}}},'','#{i}')"));
+        }
+        let entry = |p: &mut Page, i: usize| {
+            let entries = p.updates.iter().filter_map(|u| match u {
+                Update::SameDocument { url, state, push: true } => Some((url.clone(), *state)),
+                _ => None,
+            });
+            entries.collect::<Vec<_>>()[i].clone()
+        };
+        let (url, state) = entry(p, 0);
+        p.eval("log.length=0,history.go(-2)");
+        assert!(p.updates.contains(&Update::Travel(-2)));
+        p.send(Command::Travel { url, state });
+        assert_eq!(p.eval("log.join()+JSON.stringify(history.state)"), "pop:{\"n\":1}#1,hash:#1{\"n\":1}");
+        // The other way of script to say it.
+        assert_eq!(p.eval("navigation.canGoForward+' '+navigation.entries().length"), "true 4");
+        p.updates.clear();
+        p.eval("log.length=0;navigation.forward().finished.then(()=>note('went',history.state.n));0");
+        assert!(p.updates.contains(&Update::Travel(1)), "{:?}", p.updates);
+        // One state goes with each entry, and new ones end what came after.
+        p.eval("history.replaceState({n:9},'');history.pushState({n:4},'','#4');0");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::SameDocument { url, state: 4, push: true } if url.ends_with("#4"))), "{:?}", p.updates);
+        assert_eq!(p.eval("navigation.canGoForward"), "false");
+    });
+}
+
+#[test]
+fn a_page_that_writes_its_history_all_the_time() {
+    with("<script>0</script>", |p| {
+        let from = Instant::now();
+        p.eval("for(let i=0;i<5000;i++)history.replaceState({i,text:'x'.repeat(1000)},'','#'+i);0");
+        assert!(from.elapsed() < Duration::from_secs(5), "{:?}", from.elapsed());
+        assert_eq!(p.updates.iter().filter(|u| matches!(u, Update::SameDocument { .. })).count(), 1);
+        assert_eq!(p.s.url().split('#').next_back(), Some("4999"));
+    });
+}
+
+/// Links and forms of the user ask `window.navigation` first.
+#[test]
+fn a_page_can_keep_the_user() {
+    let html = format!(
+        "{LOG}<a id=l href='https://a.test/x'>link</a><br><a id=h href='#low'>down</a><form action='https://f.test/'><button>go</button></form>
+         <p style='margin-top:900px' id=low>low<p style='height:900px'><script>let how;navigation.onnavigate=e=>{{
+         note(e.navigationType,[e.userInitiated,e.sourceElement?.localName,e.hashChange,e.destination.url.split(/[/#]/).at(-1)]);how?.(e)}}</script>"
+    );
+    with(&html, |p| {
+        p.click(5.0, 10.0);
+        assert_eq!(p.navigations().len(), 1);
+        assert_eq!(p.eval("log.splice(0).join()"), "push:true,a,false,x");
+        p.updates.clear();
+        p.eval("how=e=>e.preventDefault(),0");
+        p.click(5.0, 10.0);
+        p.click(10.0, 52.0);
+        assert_eq!(p.navigations(), []);
+        assert_eq!(p.eval("log.splice(0).join()"), "push:true,a,false,x,push:true,button,false,?");
+        p.click(5.0, 30.0);
+        assert_eq!(p.eval("log.splice(0).join()+location.hash"), "push:true,a,true,low");
+        p.eval("how=null");
+        p.click(5.0, 30.0);
+        assert_eq!(p.eval("log.splice(0).join()+location.hash"), "push:true,a,true,low#low");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 800.0)), "{:?}", p.updates);
+        assert_eq!(p.updates.iter().filter(|u| matches!(u, Update::SameDocument { push: true, .. })).count(), 1);
+        // Where it is already.
+        p.updates.clear();
+        p.eval("scrollTo(0,0)");
+        p.send(Command::Scroll(0.0, 0.0));
+        p.click(5.0, 30.0);
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 800.0)));
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::SameDocument { .. })));
+    });
+}
+
+/// Script only gets there by itself: a fragment scrolls, and a state does not.
+#[test]
+fn scripts_scroll_with_a_fragment_only() {
+    with("<p style='margin-top:900px' id=low>low<p style='height:900px'><script>0</script>", |p| {
+        let scrolled = |p: &mut Page| std::mem::take(&mut p.updates).iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 800.0));
+        p.eval("history.pushState(1,'','#low')");
+        assert!(!scrolled(p));
+        p.eval("location.hash='x';location.hash='low'");
+        assert!(scrolled(p));
+    });
+}
+
+/// What the user does counts, without a listener for it; what script does not.
+#[test]
+fn pages_know_what_the_user_does() {
+    with("<p id=a style='margin:0'>one</p><p id=b style='margin:0'>two</p><script>0</script>", |p| {
+        let state = "[...document.querySelectorAll('p:hover,p:active')].map(e=>e.id+e.matches(':active'))+' '+navigator.userActivation.isActive";
+        p.eval("a.click();a.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))");
+        assert_eq!(p.eval(state), " false");
+        p.mouse(MouseKind::Move, 5.0, 10.0);
+        assert_eq!(p.eval(state), "afalse false");
+        p.mouse(MouseKind::Down(0), 5.0, 10.0);
+        assert_eq!(p.eval(state), "atrue true");
+        p.mouse(MouseKind::Move, 5.0, 30.0);
+        assert_eq!(p.eval(state), "atrue,bfalse true");
+        p.mouse(MouseKind::Up(0), 5.0, 30.0);
+        assert_eq!(p.eval(state), "bfalse true");
+        p.eval("b.remove()");
+        assert_eq!(p.eval("document.querySelectorAll('p:hover').length"), "0");
+    });
+}
+
+#[test]
+fn documents_know_their_encoding() {
+    let page = |charset: &str, body: &str| format!("data:text/html;charset={charset},{body}");
+    let client = Arc::new(Client::new(Default::default()));
+    for (label, name) in [("latin1", "windows-1252"), ("shift_jis", "Shift_JIS"), ("utf-8", "UTF-8")] {
+        let html = page(label, "<script>first=document.characterSet</script><iframe srcdoc='<p>x'></iframe>");
+        let mut arrived = Arrived::fetch(&client, &Navigation::to(html), options()).unwrap();
+        let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+        let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+        p.settle();
+        assert_eq!(p.eval("[first,document.charset]+''"), format!("{name},{name}"));
+        assert_eq!(p.eval("frames[0].document.characterSet"), "UTF-8");
+    }
+}

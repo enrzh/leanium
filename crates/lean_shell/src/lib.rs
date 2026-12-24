@@ -45,6 +45,7 @@ mod json;
 mod loader;
 mod options;
 mod page;
+mod past;
 mod pipeline;
 mod places;
 mod pool;

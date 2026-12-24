@@ -127,17 +127,6 @@ impl Desk {
         }
     }
 
-    /// Whether the script that asks may lead a document, for what happens there
-    /// without a load: its history and its fragment.
-    pub fn may_lead(&self, whom: Whom, request: &NavigationRequest) -> bool {
-        let (own, askers) = self.askers(request);
-        !askers.is_empty() && askers.iter().all(|services| {
-            let services = services.borrow();
-            let asker = if own { Asker::of(&services) } else { Asker::within(&services) };
-            asker.may_lead(whom, request.needs_activation)
-        })
-    }
-
     /// Where a script leads another document: with the referrer of its own, and
     /// only if that may do so now. What the script engine has checked are the
     /// sandboxes; what else counts is known here, for each document on its own.

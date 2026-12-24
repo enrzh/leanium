@@ -176,6 +176,9 @@ macro_rules! pass {
 // gone.
 pass! { on_or_default:
     has_context() -> bool;
+    set_encoding(label: &str) -> bool;
+    set_pointed(hovered: Option<NodeId>, active: Option<NodeId>);
+    user_activated();
     // For the document of the page, these are about all of the engine.
     wants_animation_frame() -> bool;
     wants_layout_delivery() -> bool;

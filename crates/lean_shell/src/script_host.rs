@@ -41,6 +41,7 @@ use crate::frames::{windows, Frames, Place};
 use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::page::ResourceError;
+use crate::past::Past;
 use crate::pool::{fetch_one, Wake};
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
@@ -241,6 +242,8 @@ pub(crate) struct Services {
     /// has come, and whether it does so for fonts in any case.
     pub is_loaded: bool,
     pub asks_for_fonts: bool,
+    /// Script has been told that fonts are on their way.
+    pub fonts_told: bool,
     /// The version of the document that was last looked through for them.
     looked_through: Option<u64>,
     /// The fonts that they draw with.
@@ -248,6 +251,8 @@ pub(crate) struct Services {
     /// The documents in this one.
     pub frames: Frames,
     pub web: WebStorage,
+    /// Without a session around it.
+    pub past: Past,
     /// The encoding of the document.
     pub encoding: &'static encoding_rs::Encoding,
     /// `document.referrer`, if it is not for the engine to say.
@@ -395,11 +400,13 @@ impl Services {
             without: RefCell::default(),
             is_loaded: false,
             asks_for_fonts: false,
+            fonts_told: false,
             looked_through: None,
             canvas_fonts: CanvasFonts::default(),
             frames: Frames::default(),
             web: WebStorage::default(),
             encoding: encoding_rs::UTF_8,
+            past: Past::default(),
             referrer: None,
             last_words: None,
             opened: false,
@@ -719,6 +726,11 @@ impl Services {
         boxes.index.get_mut().clear();
         boxes.layout_version = view.version;
         self.layouts += 1;
+    }
+
+    /// Whether a style sheet of the document names fonts.
+    pub fn names_fonts(&self, doc: &Document) -> bool {
+        names_fonts(doc, &self.css)
     }
 
     /// Whether script that asks for a layout waits for what it shows.
@@ -1046,6 +1058,16 @@ fn is_prefetch(request: &FetchRequest) -> bool {
 }
 
 impl JsHost for ShellHost {
+    fn history_go(&mut self, delta: i32) -> bool {
+        self.services.borrow_mut().past.go(delta);
+        true
+    }
+
+    fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
+        let services = &mut *self.services.borrow_mut();
+        services.past.push(services.page.security.url().as_str(), url, replace, state);
+    }
+
     fn styles_shadow_trees(&mut self) -> bool {
         true
     }

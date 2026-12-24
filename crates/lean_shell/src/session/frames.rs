@@ -350,6 +350,10 @@ impl PageSession<'_> {
         let mut services = self.services.borrow_mut();
         services.touched = Some(now);
         services.acted = true;
+        drop(services);
+        if let Engine::Live(l) = &self.engine {
+            l.js().user_activated();
+        }
     }
 
     /// The frame is far from what the user sees: no animations, and timers now

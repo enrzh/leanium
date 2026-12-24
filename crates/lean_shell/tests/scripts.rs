@@ -640,3 +640,16 @@ fn grids_as_computed_styles() {
     let want = "[a] 50px 250px|\"x y\"|dense|1 / span 2|[a] 50px 1fr|[a] 50px 100px";
     assert_eq!(text(&page, "out"), want);
 }
+
+/// A captured page has the entries that its scripts make.
+#[test]
+fn captured_pages_go_back() {
+    let page = load(
+        "<p id=out><script>const heard = [], to = [-1, -1, 2, -9]; addEventListener('popstate', e => {
+         heard.push(e.state + location.hash); to.length ? history.go(to.shift()) : 0; out.textContent = heard.join() });
+         history.replaceState('a', ''); history.pushState('b', '', '#b'); history.pushState('c', '', '#c'); history.go(to.shift());
+         setTimeout(() => navigation.back().finished.then(() => out.textContent += ' ' + history.state), 100)</script>",
+        vec![],
+    );
+    assert_eq!(text(&page, "out"), "b#b,a,c#c,b#b b");
+}

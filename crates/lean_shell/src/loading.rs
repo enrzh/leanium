@@ -1046,8 +1046,16 @@ impl Driver {
         step
     }
 
+    /// For `document.characterSet`.
+    pub(crate) fn tell_encoding(&self) {
+        let encoding = self.services.borrow().encoding;
+        self.js.set_encoding(encoding.name());
+    }
+
     fn step_parser(&mut self, course: &mut Course, loading: &mut Loading, wait: Duration) -> Step {
-        loading.receive();
+        if loading.receive() {
+            self.tell_encoding();
+        }
         if let Some(i) = course.blocker {
             let hopeful = !self.left.is_zero() && !self.overall_deadline_passed(course.started);
             let missing = loading.lacks_sheets() || (!self.is_ready(i) && self.orders.in_flight > 0);
