@@ -718,6 +718,11 @@ fn blocks_with_some_of_their_lines() {
     // As many as fit, with the edges below.
     let p = clamp("max-height:75px;padding-bottom:5px;line-clamp:auto", some);
     assert_eq!(p.lines(), ["one", "two"]);
+    // A number alone does not look at the height.
+    let p = clamp("max-height:70px;line-clamp:3", some);
+    assert_eq!(p.lines(), ["one", "two", "three"]);
+    let p = clamp("max-height:70px;line-clamp:auto 3", some);
+    assert_eq!(p.lines(), ["one", "two"]);
     // Not in blocks that keep their content together.
     let inner = "<section style='overflow:hidden'>x<br>y</section>one<br>two<br>three";
     let p = clamp("line-clamp:2", inner);

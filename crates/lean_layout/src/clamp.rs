@@ -6,7 +6,7 @@
 //! had never been laid out. If the number of lines depends on the height, the
 //! content is measured first.
 
-use lean_style::{BoxOrient, ComputedStyle, Continue};
+use lean_style::{BoxOrient, ComputedStyle, Continue, MaxLines};
 
 use crate::boxes::*;
 use crate::engine::Engine;
@@ -29,9 +29,9 @@ pub fn clamps(st: &ComputedStyle) -> bool {
     let r = &st.rare;
     let x = st.extra();
     match x.continue_ {
-        Continue::Auto => false,
+        Continue::Normal => false,
         Continue::Legacy => {
-            x.line_clamp.is_some()
+            x.line_clamp.count().is_some()
                 && x.box_orient == BoxOrient::Vertical
                 && r.column_count.is_none()
                 && r.column_width.is_none()
@@ -65,8 +65,11 @@ impl Engine<'_> {
         flow: &mut dyn FnMut(&mut Self, &mut Flow, bool),
     ) {
         let st = self.st(id);
-        let limit = limit.filter(|_| st.extra().continue_ != Continue::Legacy);
-        let mut left = st.extra().line_clamp.unwrap_or(u32::MAX).max(1);
+        let lines = st.extra().line_clamp;
+        let by_height =
+            st.extra().continue_ != Continue::Legacy && !matches!(lines, MaxLines::Count(_));
+        let limit = limit.filter(|_| by_height);
+        let mut left = lines.count().unwrap_or(u32::MAX).max(1);
         // Layout could not go on in the middle of this.
         if let Some(p) = &mut self.pace {
             p.hold += 1;
