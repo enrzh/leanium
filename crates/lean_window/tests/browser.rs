@@ -649,6 +649,87 @@ fn canvases_are_painted_as_they_change() {
     assert_eq!(t.color(310.0, 10.0, 1.0), 0x0000ff);
 }
 
+/// The picture of a box that sticks is moved by whole pixels, so it looks the
+/// same everywhere: also at the end of a page whose height is not whole.
+#[test]
+fn a_stuck_box_looks_the_same_everywhere() {
+    let origin = serve(&[(
+        "/",
+        "<div style='height:100.4px'></div><div style='position:sticky;top:10px;width:200px;height:100px;background:#fff;border:1px solid #888'>\
+         <svg width='40' height='40' style='display:block;margin:3.3px'><circle cx='20' cy='20' r='17'/></svg>sticks <u>here</u></div><div style='height:3000.3px'></div>",
+    )]);
+    for scale in [1.0, 2.0] {
+        let mut t = Bench::new(scale);
+        t.open(&origin);
+        let mut looks = Vec::new();
+        for y in [300.0, 1003.0, 9000.0] {
+            t.b.scroll_to(y, Instant::now());
+            t.settle();
+            let row = t.size.0 as usize;
+            let from = (HEIGHT * scale) as usize * row;
+            looks.push(t.pixels[from..from + (150.0 * scale) as usize * row].to_vec());
+        }
+        assert!(looks[0].iter().any(|p| p & 0xff_ffff == 0), "nothing is drawn");
+        assert!(looks.iter().all(|l| *l == looks[0]), "at {scale}");
+    }
+}
+
+/// A row of boxes that sticks: a canvas, one that is hovered, a late picture, a
+/// frame and a field to type in.
+fn stuck_row() -> Bench {
+    let origin = serve(&[
+        ("/", "<div style='height:200px'></div>\
+            <style>#s{position:sticky;top:0;display:flex;height:60px;background:#fff}#s>*{width:60px;height:60px;flex:none;border:0;padding:0;display:block}\
+            #h{background:#0000ff}#h:hover{background:#00ff00}#t{font:40px monospace;outline:0;background:#ffff00;caret-color:#ff0000}</style>\
+            <div id=s><canvas id=c width=60 height=60></canvas><div id=h></div><img id=i><iframe id=f src=/frame></iframe><input id=t></div>\
+            <div style='height:3000px'></div>\
+            <script>const g=c.getContext('2d');window.fill=v=>{g.fillStyle=v;g.fillRect(0,0,60,60)};fill('#ff0000')</script>"),
+        ("/frame", "<style>body{background:#ff0000}</style>frame"),
+    ]);
+    let mut t = Bench::new(1.0);
+    t.open(&format!("{origin}/"));
+    t
+}
+
+#[test]
+fn what_is_in_a_stuck_box_changes_without_a_new_layout() {
+    for (y, top) in [(0.0, 200.0), (1000.0, 0.0)] {
+        let mut t = stuck_row();
+        t.b.scroll_to(y, Instant::now());
+        t.settle();
+        let is = move |x: f32, color: u32| move |t: &Bench| t.color(x, top + 30.0, 1.0) == color;
+        wait_until(&mut t, "the canvas is there", is(30.0, 0xff0000));
+        for (js, color) in [("fill('#00ff00')", 0x00ff00), ("fill('#0000ff')", 0x0000ff)] {
+            t.eval(&format!("{js};1"));
+            wait_until(&mut t, js, is(30.0, color));
+        }
+        wait_until(&mut t, "no pointer", is(90.0, 0x0000ff));
+        t.b.pointer_moved(90.0, HEIGHT + top + 30.0);
+        wait_until(&mut t, "the pointer is over it", is(90.0, 0x00ff00));
+        t.b.pointer_moved(90.0, HEIGHT + top + 130.0);
+        wait_until(&mut t, "the pointer has left", is(90.0, 0x0000ff));
+        t.eval("setTimeout(()=>i.src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><rect width='60' height='60' fill='lime'/></svg>\",200);1");
+        wait_until(&mut t, "the late picture", is(150.0, 0x00ff00));
+        wait_until(&mut t, "the frame is there", is(210.0, 0xff0000));
+        t.click(270.0, HEIGHT + top + 30.0);
+        t.write("M");
+        let dark = |t: &Bench| (240..270).any(|x| t.color(x as f32 + 0.5, top + 30.0, 1.0) & 0xffff00 == 0);
+        wait_until(&mut t, "a letter", dark);
+    }
+}
+
+#[test]
+#[ignore = "lean_shell: `rect_of` does not know that the box sticks, so the frame counts as out of view and the caret is drawn there"]
+fn the_caret_and_a_frame_in_a_stuck_box() {
+    let mut t = stuck_row();
+    t.b.scroll_to(1000.0, Instant::now());
+    t.settle();
+    t.click(270.0, HEIGHT + 30.0);
+    wait_until(&mut t, "the caret is there", |t| (240..246).any(|x| t.color(x as f32 + 0.5, 30.0, 1.0) == 0xff0000));
+    t.eval("f.contentDocument.body.style.background='#00ff00';1");
+    wait_until(&mut t, "the frame has changed", |t| t.color(210.0, 30.0, 1.0) == 0x00ff00);
+}
+
 /// Scrolling goes on while a script keeps the page busy.
 /// Documents in frames are painted by the window itself. Scrolling one paints
 /// only the tiles that it is on.
