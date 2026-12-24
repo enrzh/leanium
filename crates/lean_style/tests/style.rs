@@ -2695,7 +2695,7 @@ fn safe_alignment() {
     };
     assert_eq!(of("safe end"), Align::SafeEnd);
     assert_eq!(of("safe end").safety(), (Align::End, true));
-    assert_eq!(of("unsafe end"), Align::End);
+    assert_eq!(of("unsafe end"), Align::UnsafeEnd);
     assert_eq!(of("safe end").as_str(), "safe end");
     // Nonsense.
     assert_eq!(of("safe baseline"), Align::Center);

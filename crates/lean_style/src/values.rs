@@ -46,6 +46,32 @@ impl Field for Rc<str> {
     }
 }
 
+/// Text that few styles have: unlike `Rc<str>`, a pointer to it is one word.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThinStr(Rc<Box<str>>);
+
+impl std::ops::Deref for ThinStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for ThinStr {
+    fn from(text: &str) -> Self {
+        ThinStr(Rc::new(text.into()))
+    }
+}
+
+impl Field for ThinStr {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+    fn heap(&self) -> usize {
+        self.0.len() + 32
+    }
+}
+
 impl Field for Rc<Box<str>> {
     fn feed<H: Hasher>(&self, h: &mut H) {
         self.hash(h)
@@ -217,6 +243,38 @@ keywords! {
         Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right", Center = "center",
         Justify = "justify", MatchParent = "match-parent",
     }
+    /// `text-box-trim`: which sides end at an edge of the letters.
+    TextBoxTrim { None = "none", Start = "trim-start", End = "trim-end", Both = "trim-both", }
+    /// `text-box-edge`: the edges above and below; one alone is short for both,
+    /// or for the text itself on the other side.
+    TextBoxEdge {
+        Auto = "auto",
+        Text = "text",
+        TextIdeographic = "text ideographic",
+        TextIdeographicInk = "text ideographic-ink",
+        Alphabetic = "alphabetic",
+        IdeographicText = "ideographic text",
+        Ideographic = "ideographic",
+        IdeographicIdeographicInk = "ideographic ideographic-ink",
+        IdeographicAlphabetic = "ideographic alphabetic",
+        IdeographicInkText = "ideographic-ink text",
+        IdeographicInkIdeographic = "ideographic-ink ideographic",
+        IdeographicInk = "ideographic-ink",
+        IdeographicInkAlphabetic = "ideographic-ink alphabetic",
+        Cap = "cap",
+        CapIdeographic = "cap ideographic",
+        CapIdeographicInk = "cap ideographic-ink",
+        CapAlphabetic = "cap alphabetic",
+        Ex = "ex",
+        ExIdeographic = "ex ideographic",
+        ExIdeographicInk = "ex ideographic-ink",
+        ExAlphabetic = "ex alphabetic",
+    }
+    /// `text-justify`; `distribute` is an old name of `inter-character`.
+    TextJustify {
+        Auto = "auto", None = "none", InterWord = "inter-word",
+        InterCharacter = "inter-character" | "distribute",
+    }
     /// `line-break`.
     LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere", }
     /// `text-transform`; see [`TextTransform::parts`].
@@ -237,7 +295,7 @@ keywords! {
         PreWrap = "pre-wrap" | "-moz-pre-wrap", PreLine = "pre-line", BreakSpaces = "break-spaces",
     }
     /// `word-break`.
-    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", }
+    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", KeepHangul = "keep-hangul", }
     /// `overflow-wrap`.
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere", }
     /// `hyphens`.
@@ -269,8 +327,14 @@ keywords! {
     }
     /// `text-decoration-style`.
     TextDecorationStyle { Solid = "solid", Double = "double", Dotted = "dotted", Dashed = "dashed", Wavy = "wavy", }
-    /// `text-overflow`.
-    TextOverflow { Clip = "clip", Ellipsis = "ellipsis", }
+    /// `continue`: what becomes of the content after the last line that shows.
+    /// `Legacy` is `-webkit-legacy`, which only does something in a box with
+    /// `-webkit-box-orient: vertical`.
+    Continue {
+        Auto = "auto", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
+    }
+    /// `-webkit-box-orient`.
+    BoxOrient { Horizontal = "horizontal" | "inline-axis", Vertical = "vertical" | "block-axis", }
     /// `flex-direction`.
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse", }
     /// `flex-wrap`.
@@ -477,6 +541,47 @@ impl CalcNode {
                 .fold(f32::NEG_INFINITY, f32::max),
             CalcNode::Within(_, l) => l.resolve(basis),
         }
+    }
+}
+
+impl TextBoxEdge {
+    /// The names of the edges above and below.
+    pub fn edges(self) -> (&'static str, &'static str) {
+        use TextBoxEdge::*;
+        match self {
+            Auto => ("text", "text"),
+            Text => ("text", "text"),
+            TextIdeographic => ("text", "ideographic"),
+            TextIdeographicInk => ("text", "ideographic-ink"),
+            Alphabetic => ("text", "alphabetic"),
+            IdeographicText => ("ideographic", "text"),
+            Ideographic => ("ideographic", "ideographic"),
+            IdeographicIdeographicInk => ("ideographic", "ideographic-ink"),
+            IdeographicAlphabetic => ("ideographic", "alphabetic"),
+            IdeographicInkText => ("ideographic-ink", "text"),
+            IdeographicInkIdeographic => ("ideographic-ink", "ideographic"),
+            IdeographicInk => ("ideographic-ink", "ideographic-ink"),
+            IdeographicInkAlphabetic => ("ideographic-ink", "alphabetic"),
+            Cap => ("cap", "text"),
+            CapIdeographic => ("cap", "ideographic"),
+            CapIdeographicInk => ("cap", "ideographic-ink"),
+            CapAlphabetic => ("cap", "alphabetic"),
+            Ex => ("ex", "text"),
+            ExIdeographic => ("ex", "ideographic"),
+            ExIdeographicInk => ("ex", "ideographic-ink"),
+            ExAlphabetic => ("ex", "alphabetic"),
+        }
+    }
+
+    pub(crate) fn from_edges(over: &str, under: &str) -> Option<Self> {
+        let whole = format!("{over} {under}");
+        let short = match (over, under) {
+            _ if over == under => over,
+            ("cap" | "ex", "text") => over,
+            ("text", "alphabetic") => under,
+            _ => &whole,
+        };
+        Self::from_keyword(short)
     }
 }
 
@@ -830,6 +935,16 @@ pub enum FontFamily {
     Math,
 }
 
+/// `text-overflow` at the end of a line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum TextOverflow {
+    Clip,
+    Ellipsis,
+    /// This instead of an ellipsis.
+    String(ThinStr),
+}
+
 /// `list-style-type`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -848,10 +963,10 @@ pub enum ListStyleType {
     DisclosureOpen,
     DisclosureClosed,
     /// A literal marker string.
-    String(Rc<str>),
+    String(ThinStr),
     /// Another counter style name. Layout knows the predefined ones and shows
     /// the others as decimal.
-    Named(Rc<str>),
+    Named(ThinStr),
 }
 
 /// `border-spacing`.
@@ -1403,6 +1518,7 @@ pub struct Sides<T> {
 }
 
 summary_fields!(
+    TextOverflow,
     FlexBasis,
     FitTolerance,
     VerticalAlign,

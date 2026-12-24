@@ -171,6 +171,10 @@ longhands! {
         "text-align" text_align: TextAlign = TextAlign::Start, TextAlign, p::text_align;
         /// Alignment of the last line of a paragraph.
         "text-align-last" text_align_last: TextAlignLast = TextAlignLast::Auto, TextAlignLast, p::text_align_last;
+        /// The edges for `text-box-trim`.
+        "text-box-edge" text_box_edge: TextBoxEdge = TextBoxEdge::Auto, TextBoxEdge, p::text_box_edge;
+        /// Where lines that are justified become wider.
+        "text-justify" text_justify: TextJustify = TextJustify::Auto, TextJustify, p::text_justify;
         /// How strict the rules for breaks between ideographs are.
         "line-break" line_break: LineBreak = LineBreak::Auto, LineBreak, p::line_break;
         /// Marks that may stand outside of the line: 1 is `first`, 2 `last`,
@@ -190,6 +194,8 @@ longhands! {
         "overflow-wrap" overflow_wrap: OverflowWrap = OverflowWrap::Normal, OverflowWrap, p::overflow_wrap;
         /// Hyphenation.
         "hyphens" hyphens: Hyphens = Hyphens::Manual, Hyphens, p::hyphens;
+        /// What is added where a word is hyphenated; `None` is a hyphen.
+        "hyphenate-character" hyphenate_character: Option<ThinStr> = None, HyphenateCharacter, p::hyphenate_character;
         /// Extra px after each character.
         "letter-spacing" letter_spacing: f32 = 0.0, LetterSpacing, p::spacing;
         /// Extra px at each space.
@@ -201,7 +207,7 @@ longhands! {
         /// Marker position.
         "list-style-position" list_style_position: ListStylePosition = ListStylePosition::Outside, ListStylePosition, p::list_style_position;
         /// Marker image URL.
-        "list-style-image" list_style_image: Option<Rc<str>> = None, ListStyleImage, p::url_or_none;
+        "list-style-image" list_style_image: Option<ThinStr> = None, ListStyleImage, p::list_image;
         /// Table border model.
         "border-collapse" border_collapse: BorderCollapse = BorderCollapse::Separate, BorderCollapse, p::border_collapse;
         /// Gaps between table cells in the separate model.
@@ -399,8 +405,17 @@ longhands! {
         "text-decoration-thickness" text_decoration_thickness: Option<f32> = None, TextDecorationThickness, p::thickness;
         /// Overflowing line ends.
         "text-overflow" text_overflow: TextOverflow = TextOverflow::Clip, TextOverflow, p::text_overflow;
+        /// Which sides end at an edge of the letters on their lines.
+        "text-box-trim" text_box_trim: TextBoxTrim = TextBoxTrim::None, TextBoxTrim, p::text_box_trim;
         /// Lines shown before clamping.
-        "-webkit-line-clamp" line_clamp: Option<u32> = None, LineClamp, p::optional_count;
+        "max-lines" line_clamp: Option<u32> = None, LineClamp, p::max_lines;
+        /// What stands after the last line that shows.
+        "block-ellipsis" block_ellipsis: Option<ThinStr> = None, BlockEllipsis, p::block_ellipsis;
+        /// Whether content after a number of lines, or after those that fit,
+        /// is left out.
+        "continue" continue_: Continue = Continue::Auto, Continue, p::continue_;
+        /// Only of interest for `-webkit-line-clamp`.
+        "-webkit-box-orient" box_orient: BoxOrient = BoxOrient::Horizontal, BoxOrient, p::box_orient;
         /// Main axis.
         "flex-direction" flex_direction: FlexDirection = FlexDirection::Row, FlexDirection, p::flex_direction;
         /// Wrapping.

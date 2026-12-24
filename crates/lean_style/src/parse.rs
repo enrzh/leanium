@@ -263,7 +263,7 @@ keyword_parsers! {
     scroll_behavior: ScrollBehavior, overscroll_behavior: OverscrollBehavior, snap_stop: SnapStop,
     snap_axis: SnapAxis, snap_edge: SnapEdge, scrollbar_width: ScrollbarWidth,
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
-    text_align_last: TextAlignLast, line_break: LineBreak, white_space: WhiteSpace, word_break: WordBreak,
+    text_align_last: TextAlignLast, text_justify: TextJustify, line_break: LineBreak, white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
@@ -272,7 +272,7 @@ keyword_parsers! {
     content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
-    text_overflow: TextOverflow, flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
+    continue_: Continue, box_orient: BoxOrient, text_box_trim: TextBoxTrim, flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
     object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
 }
@@ -1097,6 +1097,75 @@ pub(crate) fn spacing(input: &mut Parser, cx: &Cx) -> Res<f32> {
     })
 }
 
+pub(crate) fn text_overflow(input: &mut Parser, _: &Cx) -> Res<TextOverflow> {
+    let one = |i: &mut Parser| -> Res<TextOverflow> {
+        if try_word(i, "clip") {
+            Ok(TextOverflow::Clip)
+        } else if try_word(i, "ellipsis") {
+            Ok(TextOverflow::Ellipsis)
+        } else {
+            Ok(TextOverflow::String(i.expect_string()?.as_ref().into()))
+        }
+    };
+    // With two values the second one is for the end.
+    let first = one(input)?;
+    Ok(input.try_parse(one).unwrap_or(first))
+}
+
+/// The text of `auto` is an ellipsis; `None` is `no-ellipsis`.
+pub(crate) fn block_ellipsis(input: &mut Parser, _: &Cx) -> Res<Option<ThinStr>> {
+    if try_word(input, "no-ellipsis") {
+        return Ok(None);
+    }
+    if try_word(input, "auto") {
+        return Ok(Some("\u{2026}".into()));
+    }
+    Ok(Some(input.expect_string()?.as_ref().into()))
+}
+
+/// `max-lines`.
+pub(crate) fn max_lines(input: &mut Parser, cx: &Cx) -> Res<Option<u32>> {
+    if try_word(input, "none") {
+        return Ok(None);
+    }
+    match integer(input, cx)? {
+        n if n > 0 => Ok(Some(n as u32)),
+        _ => err(),
+    }
+}
+
+pub(crate) fn text_box_edge(input: &mut Parser, _: &Cx) -> Res<TextBoxEdge> {
+    if try_word(input, "auto") {
+        return Ok(TextBoxEdge::Auto);
+    }
+    let edge = |s: &str, words: &[&'static str]| {
+        let word = words.iter().find(|w| s.eq_ignore_ascii_case(w));
+        word.copied()
+    };
+    const OVER: [&str; 5] = ["text", "ideographic", "ideographic-ink", "cap", "ex"];
+    const UNDER: [&str; 4] = ["text", "ideographic", "ideographic-ink", "alphabetic"];
+    let Some(over) = try_ident(input, |s| edge(s, &OVER)) else {
+        ident(input, |s| edge(s, &["alphabetic"]))?;
+        return Ok(TextBoxEdge::Alphabetic);
+    };
+    let under = try_ident(input, |s| edge(s, &UNDER));
+    let under = under.unwrap_or(match over {
+        "cap" | "ex" => "text",
+        both => both,
+    });
+    TextBoxEdge::from_edges(over, under)
+        .ok_or(())
+        .or_else(|()| err())
+}
+
+/// `None` is `auto`.
+pub(crate) fn hyphenate_character(input: &mut Parser, _: &Cx) -> Res<Option<ThinStr>> {
+    if try_word(input, "auto") {
+        return Ok(None);
+    }
+    Ok(Some(input.expect_string()?.as_ref().into()))
+}
+
 /// `hanging-punctuation`: 1 is `first`, 2 `last`, 4 `force-end` and 8
 /// `allow-end`.
 pub(crate) fn hanging_punctuation(input: &mut Parser, _: &Cx) -> Res<u8> {
@@ -1278,6 +1347,10 @@ pub(crate) fn url_or_none(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<str>>> {
         BackgroundImage::Url(u) => Ok(Some(u)),
         _ => Ok(None),
     }
+}
+
+pub(crate) fn list_image(input: &mut Parser, cx: &Cx) -> Res<Option<ThinStr>> {
+    Ok(url_or_none(input, cx)?.map(|u| (&*u).into()))
 }
 
 pub(crate) fn text_decoration_line(input: &mut Parser, _: &Cx) -> Res<TextDecorationLine> {
