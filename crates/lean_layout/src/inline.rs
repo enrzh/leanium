@@ -1607,7 +1607,7 @@ impl Engine<'_> {
             least = f32::INFINITY;
         }
         if lines == clamp {
-            self.leave_out(s, float_at);
+            self.leave_out(s, float_at, (cx - px, fl.y));
         }
         if s.next < s.items.len() && lines < clamp {
             let (a, z) = inside(l, r, indent);
@@ -1619,7 +1619,7 @@ impl Engine<'_> {
             self.finish_line(&cx_lines, s, fl, start, to, end, a, z);
             self.clear_after_break(s, fl);
             if end == End::Clamped(false) {
-                self.leave_out(s, float_at);
+                self.leave_out(s, float_at, (cx - px, fl.y));
             }
         }
         for f in late {
@@ -1685,11 +1685,16 @@ impl Engine<'_> {
     }
 
     /// What is cut off has no place, whatever it had before.
-    fn leave_out(&mut self, s: &Scratch, float_at: usize) {
+    /// Boxes without a line are where the next one would begin.
+    fn leave_out(&mut self, s: &Scratch, float_at: usize, (x, y): (f32, f32)) {
         for (i, k) in s.items.iter().enumerate().skip(s.next) {
             match k.is {
                 Is::Float if i >= float_at => self.hide(k.id),
-                Is::Abs | Is::Atom => self.hide(k.id),
+                Is::Atom => self.hide(k.id),
+                Is::Abs => {
+                    let b = self.t.m(k.id);
+                    (b.x, b.y) = (x, y);
+                }
                 Is::Open => {
                     let b = self.t.m(k.id);
                     (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);

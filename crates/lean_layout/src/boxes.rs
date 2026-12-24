@@ -412,6 +412,8 @@ pub struct Tree {
     pub blends: bool,
     /// There is a box with `position: sticky`.
     pub sticky: bool,
+    /// There are floats in a block with `line-clamp`, which end with it.
+    pub clamps_floats: bool,
     /// Some lines are not horizontal; see `turn.rs`.
     pub turns: bool,
     /// Elements without a box of their own whose `::before` or `::after` has

@@ -158,9 +158,9 @@ impl Engine<'_> {
         self.t.abs.len()
     }
 
-    pub fn containing_area(&self, id: u32) -> Area {
+    /// The box whose area an absolutely positioned one goes by, or `NONE`.
+    pub fn holder(&self, id: u32) -> u32 {
         let fixed = self.st(id).layout.position == Position::Fixed;
-        let frame = self.t.frame_of(id);
         let mut c = self.t.b(id).parent;
         while c != NONE {
             let st = self.st(c);
@@ -171,6 +171,12 @@ impl Engine<'_> {
             }
             c = self.t.b(c).parent;
         }
+        c
+    }
+
+    pub fn containing_area(&self, id: u32) -> Area {
+        let frame = self.t.frame_of(id);
+        let c = self.holder(id);
         let mut rtl = c != NONE && self.st(c).text.direction == Direction::Rtl;
         let mut grid = match c != NONE && self.t.b(c).kind == Kind::Grid {
             true => c,

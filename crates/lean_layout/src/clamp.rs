@@ -42,6 +42,12 @@ pub fn clamps(st: &ComputedStyle) -> bool {
     }
 }
 
+/// Whether floats inside of a block with this style end with its lines and do
+/// not make it higher.
+pub fn holds_floats(st: &ComputedStyle) -> bool {
+    st.extra().continue_ != Continue::Legacy && clamps(st)
+}
+
 /// Lower than this is rounding.
 const EPS: f32 = 0.05;
 /// How often the lines are counted again because of edges below them.
@@ -83,7 +89,7 @@ impl Engine<'_> {
         if let Some(limit) = limit {
             self.probing += 1;
             let (whole, bottoms) = run(self, u32::MAX, true, false);
-            if whole.y.max(whole.floats.bottom()) > limit + EPS {
+            if whole.y > limit + EPS {
                 let fit = bottoms.iter().filter(|b| **b <= limit + EPS).count() as u32;
                 left = left.min(fit.max(1));
                 for _ in 0..ROUNDS {
@@ -96,6 +102,7 @@ impl Engine<'_> {
             self.probing -= 1;
         }
         *fl = run(self, left, false, full).0;
+        self.t.clamps_floats |= !fl.floats.is_empty() && holds_floats(st);
         if let Some(p) = &mut self.pace {
             p.hold -= 1;
         }
@@ -181,9 +188,13 @@ impl Engine<'_> {
         }
     }
 
-    /// Whether something around a box is [hidden](Self::hide).
+    /// Whether what holds an absolutely positioned box is [hidden](Self::hide).
+    /// It does not matter where the box itself would be.
     pub fn is_hidden(&self, id: u32) -> bool {
-        let mut at = id;
+        if self.t.hidden.is_empty() {
+            return false;
+        }
+        let mut at = self.holder(id);
         while !self.t.hidden.is_empty() && at != NONE {
             if self.t.hidden.contains(&at) {
                 return true;

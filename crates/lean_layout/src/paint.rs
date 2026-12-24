@@ -460,6 +460,41 @@ impl<'a> Painter<'a> {
         true
     }
 
+    /// Clips to a plain area.
+    fn enter_area(&mut self, area: Rect) {
+        match &mut self.probe {
+            Some(p) => p.enter(area),
+            None => self.list.push_clip_rect(area),
+        }
+        if let Some(a) = &mut self.apart {
+            a.enter(area, true);
+        }
+    }
+
+    /// Where a float at a place shows if the content of the `line-clamp` around
+    /// it ends before it: above that, however far to the sides.
+    fn clamp_area(&self, id: u32, x: f32, y: f32) -> Option<Rect> {
+        if !self.t.clamps_floats || !self.t.b(id).has(FLOAT) {
+            return None;
+        }
+        let mut at = self.t.b(id).parent;
+        while at != NONE && !crate::clamp::holds_floats(self.st(at)) {
+            if self.t.b(at).has(FLOAT | ABS | CLIP | ATOMIC) {
+                return None;
+            }
+            at = self.t.b(at).parent;
+        }
+        if at == NONE {
+            return None;
+        }
+        const FAR: f32 = 65536.0;
+        let e = self.edges(at);
+        let top = y - self.t.offset_to(id, at).1;
+        let end = top + self.t.b(at).h - e.bottom();
+        (y + self.t.b(id).h > end || self.t.b(id).has(OVERFLOWS))
+            .then(|| Rect::new(x - FAR / 2.0, end - FAR, FAR, FAR))
+    }
+
     fn unclip(&mut self) {
         match &mut self.probe {
             Some(p) => p.leave(),
@@ -579,13 +614,10 @@ impl<'a> Painter<'a> {
                 Turn::None => area,
                 _ => turn.back_about(r).map_rect(&area),
             };
-            match &mut self.probe {
-                Some(p) => p.enter(area),
-                None => self.list.push_clip_rect(area),
-            }
-            if let Some(a) = &mut self.apart {
-                a.enter(area, true);
-            }
+            self.enter_area(area);
+            cut = true;
+        } else if let Some(area) = self.clamp_area(id, fixed.0, fixed.1) {
+            self.enter_area(area);
             cut = true;
         }
         let opacity = st.rare.opacity;
@@ -1283,8 +1315,16 @@ impl<'a> Painter<'a> {
                 _ => (x + k.x, y + k.y),
             };
             if k.has(FLOAT) {
-                if !self.hidden(at, self.rect(at, kx, ky)) {
-                    self.atomic(at, kx, ky);
+                if self.hidden(at, self.rect(at, kx, ky)) {
+                    continue;
+                }
+                let area = self.clamp_area(at, kx, ky);
+                if let Some(area) = area {
+                    self.enter_area(area);
+                }
+                self.atomic(at, kx, ky);
+                if area.is_some() {
+                    self.unclip();
                 }
             } else if k.has(FLOATS_IN) && !k.has(CLIP | ATOMIC) {
                 deep(|| self.floats(at, kx, ky));

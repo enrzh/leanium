@@ -1633,7 +1633,10 @@ impl<'a> Engine<'a> {
             fl.strut.end_of_cell();
         }
         fl.settle();
-        let mut h = fl.y.max(fl.floats.bottom());
+        let mut h = fl.y;
+        if b.kind != Kind::Block || !crate::clamp::holds_floats(self.st(id)) {
+            h = h.max(fl.floats.bottom());
+        }
         let extra = &mut self.t.m(id).extra;
         *extra &= !FLOATED;
         if !fl.floats.is_empty() {

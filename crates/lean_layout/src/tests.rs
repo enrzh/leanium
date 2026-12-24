@@ -717,12 +717,29 @@ fn blocks_with_some_of_their_lines() {
         "aaa bbb ccc",
     );
     assert!(p.lines()[0].starts_with("aaa") && !p.lines()[0].contains("bbb"));
-    // Positioned boxes after it do not show.
-    let p = clamp(
-        "line-clamp:1",
-        "one<br><i id=i style='position:absolute;width:9px;height:9px'></i>two",
+    // Positioned boxes after it show if what holds them does.
+    let i = "<i id=i style='position:absolute;width:9px;height:9px'></i>";
+    let after = |rest: &str| {
+        clamp("line-clamp:1", &format!("one<br>{rest}"))
+            .rect("i")
+            .width
+    };
+    assert_eq!(after(&format!("{i}two")), 9.0);
+    assert_eq!(after(&format!("<p>two{i}</p>")), 9.0);
+    assert_eq!(
+        after(&format!("<p style='position:relative'>two{i}</p>")),
+        0.0
     );
-    assert_eq!(p.rect("i").width, 0.0);
+    // Floats before it do not make it higher, and end with it.
+    let float = "<i id=f style='float:left;width:9px;height:200px;background:red'></i>";
+    let p = clamp("line-clamp:2", &format!("{float}one<br>two<br>three"));
+    let (box_, f) = (p.rect("a"), p.rect("f"));
+    assert!(box_.height < 100.0 && f.height == 200.0);
+    let ends = |c: &Command| match c {
+        Command::PushClipRect(r) => (r.bottom() - box_.bottom()).abs() < 0.1,
+        _ => false,
+    };
+    assert_eq!(p.paint().commands().iter().filter(|c| ends(c)).count(), 1);
 }
 
 #[test]
