@@ -63,7 +63,7 @@ fn rules_of_all_kinds() {
     check(
         &mut js,
         &[
-            ("[...s.cssRules].map((r) => r.constructor.name.slice(3)).join()", "ScopeRule,ScopeRule,LayerBlockRule,SupportsRule,ContainerRule,KeyframesRule,FontFaceRule,PropertyRule,NamespaceRule,Rule,StartingStyleRule,StyleRule"),
+            ("[...s.cssRules].map((r) => r.constructor.name.slice(3)).join()", "ScopeRule,ScopeRule,LayerBlockRule,SupportsRule,ContainerRule,KeyframesRule,FontFaceRule,PropertyRule,NamespaceRule,CounterStyleRule,StartingStyleRule,StyleRule"),
             ("r = s.cssRules; r[0].cssText", "@scope (.a) to (> .b) {\n  p { top: 0; }\n}"),
             ("[r[0].start, r[0].end, r[1].start, r[1].cssText].join('|')", ".a|> .b||@scope {\n  q { }\n}"),
             ("[r[2].name, r[3].conditionText, r[4].containerName, r[4].containerQuery].join('|')", "x.y|(top: 0)|box|(width > 1px)"),

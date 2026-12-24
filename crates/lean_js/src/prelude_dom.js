@@ -113,19 +113,30 @@
 
   // The declarations of a `style` attribute, a CSS rule, or (read only) the
   // computed values of an element.
-  let CSSStyleDeclaration;
-  const styleClass = () => {
-    if (CSSStyleDeclaration) return CSSStyleDeclaration;
-    CSSStyleDeclaration = class CSSStyleDeclaration {
+  // Names that stand for others, which are the ones a computed style lists.
+  const shorthand = /^(?:all|animation|animation-range|background|background-position|border|border-(?:block|block-(?:color|end|start|style|width)|bottom|color|image|inline|inline-(?:color|end|start|style|width)|left|radius|right|style|top|width)|column-rule|columns|contain-intrinsic-size|container|corner-shape|flex|flex-flow|font|font-synthesis|font-variant|gap|grid|grid-(?:area|column|gap|row|template)|grid-(?:column|row)-gap|inset|inset-(?:block|inline)|interest-delay|line-clamp|list-style|margin|margin-(?:block|inline)|marker|mask|mask-(?:border|position)|offset|outline|overflow|overscroll-behavior|padding|padding-(?:block|inline)|page-break-(?:after|before|inside)|place-(?:content|items|self)|position-try|scroll-(?:margin|padding)(?:-block|-inline)?|scroll-timeline|text-box|text-decoration|text-emphasis|text-spacing|text-wrap|timeline-trigger|transition|view-timeline|white-space|word-wrap)$/;
+  const styleClass = () => (the('CSSStyleDeclaration'), values.CSSStyleProperties);
+  section('CSSStyleDeclaration CSSStyleProperties CSSPageDescriptors CSSFontFaceDescriptors CSSPositionTryDescriptors', () => {
+    let longhands;
+    // Numbers are names of properties too. They are made as far as someone has
+    // asked for, since every declaration block shares them.
+    let numbered = 0;
+    const number = (n) => {
+      for (; numbered < n; numbered++) {
+        const i = numbered;
+        defineProperty(CSSStyleDeclaration.prototype, i, { get() { return this.item(i) || undefined; }, configurable: true });
+      }
+      return n;
+    };
+    class CSSStyleDeclaration {
       #source; #text = null; #map; #computed;
       constructor(key = undefined, source = undefined, computed = false) {
-        guard(key);
+        guardHeir(key);
         this.#source = source;
         this.#computed = computed;
       }
       #read() {
-        if (this.#computed) return new Map();
-        const text = this.#source.read();
+        const text = this.#computed ? '' : this.#source.read();
         if (text !== this.#text) {
           this.#map = this.#parse(text);
           this.#text = text;
@@ -133,30 +144,54 @@
         return this.#map;
       }
       // Descriptors, as in `@font-face`, are not properties.
-      #parse(text) { return this.#source.loose ? parseDeclarations(text) : checked(parseDeclarations(text)); }
+      #parse(text) {
+        const map = parseDeclarations(text);
+        const { loose } = this.#source;
+        if (!loose) return checked(map);
+        if (typeof loose === 'function') {
+          for (const [name, one] of map) {
+            const value = one[1] ? undefined : loose(name, one[0]);
+            if (value === undefined) map.delete(name);
+            else one[0] = value;
+          }
+        }
+        return map;
+      }
+      #names() { return this.#computed ? longhands ??= cssNames().filter((name) => name[0] !== '-' && !shorthand.test(name)) : [...this.#read().keys()]; }
       #write(map) {
         this.#map = map;
         this.#text = formatDeclarations(map);
         this.#source.write(this.#text);
       }
       getPropertyValue(name) {
+        need(arguments, 1);
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
         if (this.#computed) return this.#source.value(name);
         return this.#read().get(name)?.[0] ?? '';
       }
-      getPropertyPriority(name) { return this.#read().get(`${name}`.toLowerCase())?.[1] ?? ''; }
+      getPropertyPriority(name) {
+        need(arguments, 1);
+        name = `${name}`;
+        if (!name.startsWith('--')) name = name.toLowerCase();
+        return this.#read().get(name)?.[1] ?? '';
+      }
       setProperty(name, value, priority = '') {
+        need(arguments, 2);
         if (this.#computed) throw new DOMException('computed styles are read-only', 'NoModificationAllowedError');
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
         value = value === null ? '' : `${value}`.trim();
+        priority = priority === null ? '' : `${priority}`.toLowerCase();
         if (value === '') return void this.removeProperty(name);
+        if (priority !== '' && priority !== 'important') return;
         if (value.includes(';') && splitCss(value, ';').length > 1 || value.includes('!') && /!\s*important$/i.test(value)) return;
-        if (!this.#source.loose && (value = checkedValue(name, value)) === undefined) return;
+        const { loose } = this.#source;
+        if (!loose) value = checkedValue(name, value);
+        else if (typeof loose === 'function') value = priority ? undefined : loose(name, value);
+        if (value === undefined) return;
         const map = this.#read();
         const old = map.get(name);
-        priority = priority ? 'important' : '';
         if (old !== undefined && old[0] === value && old[1] === priority) return;
         this.#dropLonghands(map, name);
         map.set(name, [value, priority]);
@@ -169,6 +204,8 @@
         }
       }
       removeProperty(name) {
+        need(arguments, 1);
+        if (this.#computed) throw new DOMException('computed styles are read-only', 'NoModificationAllowedError');
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
         const map = this.#read();
@@ -179,31 +216,75 @@
         return old;
       }
       get cssText() { return formatDeclarations(this.#read()); }
-      set cssText(text) { if (!this.#computed) this.#write(this.#parse(`${text}`)); }
-      get length() { return this.#read().size; }
+      set cssText(text) {
+        if (this.#computed) throw new DOMException('computed styles are read-only', 'NoModificationAllowedError');
+        this.#write(this.#parse(`${text}`));
+      }
+      get length() { return number(this.#computed ? this.#names().length : this.#read().size); }
       get parentRule() { return this.#source.rule ?? null; }
-      item(i) { return [...this.#read().keys()][i] ?? ''; }
-      [Symbol.iterator]() { return [...this.#read().keys()].values(); }
+      item(index) {
+        need(arguments, 1);
+        return this.#names()[index >>> 0] ?? '';
+      }
+    }
+    // As any interface with numbers and a length has it.
+    defineProperty(CSSStyleDeclaration.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+    number(8);
+    tag(CSSStyleDeclaration);
+    const heirOf = (name) => {
+      const made = { [name]: class extends CSSStyleDeclaration {
+        constructor(key = undefined, ...rest) { guard(key); super(heir, ...rest); }
+      } }[name];
+      tag(made);
+      return made;
     };
-    const proto = CSSStyleDeclaration.prototype;
     const property = (name) => ({
       get() { return this.getPropertyValue(name); },
       set(value) { this.setProperty(name, value); },
       enumerable: true,
       configurable: true,
     });
-    for (const name of cssNames()) {
-      const accessor = property(name);
-      const camel = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      defineProperty(proto, name, accessor);
-      if (camel !== name) defineProperty(proto, camel, accessor);
-      if (name[0] === '-') defineProperty(proto, camel[0].toLowerCase() + camel.slice(1), accessor);
+    const fill = ({ prototype }, names) => {
+      for (const name of names) {
+        const accessor = property(name);
+        const camel = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        defineProperty(prototype, name, accessor);
+        if (camel !== name) defineProperty(prototype, camel, accessor);
+        if (name[0] === '-') defineProperty(prototype, camel[0].toLowerCase() + camel.slice(1), accessor);
+      }
+    };
+    const CSSStyleProperties = heirOf('CSSStyleProperties');
+    fill(CSSStyleProperties, cssNames());
+    defineProperty(CSSStyleProperties.prototype, 'cssFloat', property('float'));
+    const CSSPageDescriptors = heirOf('CSSPageDescriptors');
+    fill(CSSPageDescriptors, 'margin margin-top margin-right margin-bottom margin-left size page-orientation marks bleed'.split(' '));
+    const CSSFontFaceDescriptors = heirOf('CSSFontFaceDescriptors');
+    fill(CSSFontFaceDescriptors, ('src font-family font-style font-weight font-stretch font-width font-size-adjust size-adjust unicode-range '
+      + 'font-feature-settings font-variation-settings font-named-instance font-display font-language-override ascent-override '
+      + 'descent-override line-gap-override').split(' '));
+    const CSSPositionTryDescriptors = heirOf('CSSPositionTryDescriptors');
+    fill(CSSPositionTryDescriptors, cssNames().filter((name) => /^(?:margin|inset|top$|right$|bottom$|left$|(?:min-|max-)?(?:width|height|(?:block|inline)-size)$|(?:align|justify|place)-self$|position-a)/.test(name)));
+    return { CSSStyleDeclaration, CSSStyleProperties, CSSPageDescriptors, CSSFontFaceDescriptors, CSSPositionTryDescriptors };
+  });
+  // What `@page` takes.
+  const pageDescriptor = (name, value) => {
+    const lower = value.toLowerCase();
+    switch (name) {
+      case 'size': {
+        const parts = lower.split(/\s+/);
+        const turned = parts.filter((v) => v === 'portrait' || v === 'landscape');
+        const paper = parts.filter((v) => /^(?:a[345]|b[45]|jis-b[45]|letter|legal|ledger)$/.test(v));
+        if (lower === 'auto') return lower;
+        if (turned.length < 2 && paper.length < 2 && turned.length + paper.length === parts.length) return [...paper, ...turned].join(' ');
+        if (parts.length > 2 || parts.some((v) => /^-|%/.test(v) || checkedValue('margin-top', v) === undefined || v === 'auto')) return undefined;
+        return parts[0] === parts[1] ? parts[0] : lower;
+      }
+      case 'page-orientation': return /^(?:upright|rotate-left|rotate-right)$/.test(lower) ? lower : undefined;
+      case 'marks': return /^(?:none|crop|cross|crop cross|cross crop)$/.test(lower) ? lower : undefined;
+      case 'bleed': return lower === 'auto' ? lower : checkedValue('margin-top', value);
     }
-    defineProperty(proto, 'cssFloat', property('float'));
-    tag(CSSStyleDeclaration);
-    return CSSStyleDeclaration;
+    return /^margin(?:-top|-right|-bottom|-left)?$/.test(name) ? checkedValue(name, value) : undefined;
   };
-  lazy('CSSStyleDeclaration', styleClass);
 
   const styles = new WeakMap();
   const styleOf = (element) => {
@@ -225,7 +306,6 @@
 
   // ----- style sheets -----
 
-  lazy('StyleSheet', () => illegal('StyleSheet'));
   // The rules in the text of a sheet or a block, as text: at-rules end with a
   // semicolon or a block. With `list`, declarations between them are told
   // apart: `[text, whether it is a rule]`.
@@ -277,34 +357,78 @@
     return -1;
   };
   const oneSpace = (text) => text.trim().replace(/\s+/g, ' ');
-  const mediaList = (text, changed) => {
-    let list;
-    const fill = (value) => {
-      const parts = splitCss(`${value}`, ',').map(oneSpace).filter(Boolean);
-      list.splice(0, list.length, ...parts);
-    };
-    list = asList('MediaList', []);
-    fill(text ?? '');
-    return defineProperties(list, {
-      mediaText: {
-        get: () => list.join(', '),
-        set(v) { fill(v ?? ''); changed(); },
-      },
-      appendMedium: { value(m) { if (!list.includes(oneSpace(`${m}`))) { list.push(oneSpace(`${m}`)); changed(); } } },
-      deleteMedium: {
-        value(m) {
-          const i = list.indexOf(oneSpace(`${m}`));
-          if (i < 0) throw new DOMException('there is no such medium', 'NotFoundError');
-          list.splice(i, 1);
-          changed();
-        },
-      },
-      toString: { value: () => list.join(', ') },
-    });
+  // One query as it is shown; those that are none are `not all`.
+  const mediaQuery = (text) => {
+    let form = '';
+    let depth = 0;
+    let out = '';
+    text = oneSpace(stripComments(text));
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '(') { if (depth++ === 0) form += '()'; } else if (c === ')') { if (depth-- === 0) return 'not all'; } else if (depth === 0) form += c;
+    }
+    if (depth !== 0) return 'not all';
+    const word = '(?!(?:and|or|not|only|layer)\\b)[a-z-][\\w-]*';
+    if (!new RegExp(`^(?:(?:not |only )?${word}(?: and (?:not )?\\(\\)(?: and \\(\\))*)?|(?:not )?\\(\\)|\\(\\)(?: and \\(\\))+|\\(\\)(?: or \\(\\))+)$`, 'i').test(form)) return 'not all';
+    out = text.replace(/--[\w-]+|[A-Z]+/g, (m) => (m[0] === '-' ? m : m.toLowerCase()));
+    return out.replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s*:\s*/g, ': ').replace(/\s*([<>]=?|=)\s*/g, ' $1 ');
   };
+  let fillMedia;
+  section('MediaList', () => {
+    class MediaList {
+      #list = []; #changed;
+      constructor(key = undefined, text = undefined, changed = undefined) {
+        guard(key);
+        this.#changed = changed;
+        this.#set(splitCss(`${text ?? ''}`, ',').map(mediaQuery));
+      }
+      // The numbers are its own properties, as few lists ever change.
+      #set(list) {
+        const old = this.#list.length;
+        this.#list = list;
+        list.forEach((value, i) => defineProperty(this, i, { value, enumerable: true, configurable: true }));
+        for (let i = list.length; i < old; i++) delete this[i];
+      }
+      get mediaText() { return this.#list.join(', '); }
+      set mediaText(text) {
+        this.#set(splitCss(text === null ? '' : `${text}`, ',').map(mediaQuery));
+        this.#changed();
+      }
+      get length() { return this.#list.length; }
+      item(index) {
+        need(arguments, 1);
+        return this.#list[index >>> 0] ?? null;
+      }
+      appendMedium(medium) {
+        need(arguments, 1);
+        const made = splitCss(`${medium}`, ',').map(mediaQuery);
+        if (made.length !== 1 || this.#list.includes(made[0])) return;
+        this.#set([...this.#list, made[0]]);
+        this.#changed();
+      }
+      deleteMedium(medium) {
+        need(arguments, 1);
+        const made = splitCss(`${medium}`, ',').map(mediaQuery);
+        if (made.length !== 1) return;
+        const rest = this.#list.filter((m) => m !== made[0]);
+        if (rest.length === this.#list.length) throw new DOMException('there is no such medium', 'NotFoundError');
+        this.#set(rest);
+        this.#changed();
+      }
+      toString() { return this.mediaText; }
+      static {
+        fillMedia = (media, text) => media.#set(splitCss(text, ',').map(mediaQuery));
+      }
+    }
+    defineProperty(MediaList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+    tag(MediaList);
+    return { MediaList };
+  });
+  const mediaList = (text, changed) => new (the('MediaList'))(only, text, changed);
   section('CSSRule CSSStyleRule CSSGroupingRule CSSConditionRule CSSMediaRule CSSSupportsRule CSSContainerRule CSSScopeRule '
     + 'CSSLayerBlockRule CSSLayerStatementRule CSSStartingStyleRule CSSImportRule CSSFontFaceRule CSSPageRule CSSKeyframesRule '
-    + 'CSSKeyframeRule CSSPropertyRule CSSNamespaceRule CSSNestedDeclarations CSSStyleSheet', () => {
+    + 'CSSKeyframeRule CSSPropertyRule CSSNamespaceRule CSSNestedDeclarations '
+    + 'CSSMarginRule CSSCounterStyleRule CSSFontPaletteValuesRule CSSPositionTryRule CSSViewTransitionRule StyleSheet CSSStyleSheet', () => {
     // What a rule is made of: kind, prelude, body (the text in its block),
     // parent, sheet, source (its text as long as script has not changed it)
     // and, once asked for, rules and style.
@@ -316,9 +440,9 @@
       const root = s.sheet;
       if (root) internals.rewriteSheet(root);
     };
-    const declarations = (s) => s.style ??= new (styleClass())(only, {
+    const declarations = (s) => s.style ??= new (the({ page: 'CSSPageDescriptors', 'font-face': 'CSSFontFaceDescriptors', 'position-try': 'CSSPositionTryDescriptors' }[s.kind] ?? 'CSSStyleProperties'))(only, {
       rule: s.rule,
-      loose: s.kind === 'font-face' || s.kind === 'page',
+      loose: s.kind === 'page' ? pageDescriptor : s.kind === 'font-face',
       read: () => s.body,
       write: (t) => { s.body = t; changed(s); },
     });
@@ -335,7 +459,7 @@
         };
         for (const [text, block] of splitRules(s.body, true)) {
           if (!block) {
-            if (list.length === 0 && s.kind === 'style') own += text;
+            if (s.kind === 'page' || (list.length === 0 && s.kind === 'style')) own += text;
             else loose += text;
             continue;
           }
@@ -346,7 +470,7 @@
           }
         }
         flush();
-        if (s.kind === 'style') s.body = own;
+        if (s.kind === 'style' || s.kind === 'page') s.body = own;
       } else {
         for (const text of splitRules(s.body)) {
           const made = parse(text, s.rule, s.sheet, false);
@@ -371,7 +495,7 @@
         s.depth = parent ? of(parent).depth + 1 : 0;
         s.sheet = sheet;
       }
-      get type() { return { style: 1, import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, keyframe: 8, namespace: 10, supports: 12 }[this.#s.kind] ?? 0; }
+      get type() { return { style: 1, import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, keyframe: 8, margin: 9, namespace: 10, 'counter-style': 11, supports: 12 }[this.#s.kind] ?? 0; }
       get parentRule() { return this.#s.parent; }
       get parentStyleSheet() { return this.#s.sheet; }
       get cssText() {
@@ -384,7 +508,15 @@
             return rules.length ? block(prelude, rules, style) : plainBlock(prelude, style);
           }
           case 'nested': return declarations(s).cssText;
-          case 'font-face': case 'page': case 'keyframe': return plainBlock(kind === 'keyframe' ? prelude : `@${kind}${prelude && ` ${prelude}`}`, declarations(s).cssText);
+          case 'page': {
+            const rules = rulesOf(s).map((r) => `${r.cssText} `).join('');
+            const style = declarations(s).cssText;
+            return `@page ${prelude && `${prelude} `}{ ${style && `${style} `}${rules}}`;
+          }
+          case 'counter-style': case 'font-palette-values': case 'view-transition': return plainBlock(`@${kind}${prelude && ` ${prelude}`}`, formatDeclarations(parseDeclarations(s.body)));
+          case 'position-try': return plainBlock(`@${kind} ${prelude}`, declarations(s).cssText);
+          case 'margin': return plainBlock(`@${prelude}`, declarations(s).cssText);
+          case 'font-face': case 'keyframe': return plainBlock(kind === 'keyframe' ? prelude : `@${kind}${prelude && ` ${prelude}`}`, declarations(s).cssText);
           case 'property': return plainBlock(`@property ${prelude}`, formatDeclarations(parseDeclarations(s.body)));
           case 'namespace': return `@namespace ${s.prefix && `${s.prefix} `}url(${JSON.stringify(s.href)});`;
           case 'layer-statement': return `@layer ${prelude};`;
@@ -393,7 +525,7 @@
           default: return block(`@${kind}${this.#header()}`, rulesOf(s));
         }
       }
-      set cssText(v) {}
+      set cssText(v) { this.#s; }
       #header() {
         const { kind, prelude, media, from, to } = this.#s;
         if (kind === 'media') return ` ${media.mediaText}`;
@@ -465,7 +597,7 @@
     const hasStyle = (cls) => define(cls.prototype, {
       get style() {
         const s = of(this);
-        if (s.kind === 'style') rulesOf(s);
+        if (s.kind === 'style' || s.kind === 'page') rulesOf(s);
         return declarations(s);
       },
       set style(text) { this.style.cssText = text; },
@@ -516,7 +648,24 @@
       get styleSheet() { return null; },
     });
     cls('CSSFontFaceRule', CSSRule);
-    cls('CSSPageRule', CSSRule, { get selectorText() { return of(this).prelude; } });
+    const pageSelector = (text) => {
+      const all = splitCss(stripComments(text), ',').map((one) => {
+        const [, name, rest] = /^\s*((?!auto\b)-?[_a-z\x80-\uffff][\w\x80-\uffff-]*)?((?::(?:left|right|first|blank))*)\s*$/i.exec(one) ?? [];
+        return rest === undefined || (!name && rest === '') ? null : (name ?? '') + rest.toLowerCase();
+      });
+      return all.includes(null) || (all.length === 0 && text.trim() !== '') ? null : all.join(', ');
+    };
+    cls('CSSPageRule', grouping, {
+      get selectorText() { return of(this).prelude; },
+      set selectorText(v) {
+        const s = of(this);
+        const text = pageSelector(`${v}`);
+        if (text === null || text === s.prelude) return;
+        s.prelude = text;
+        changed(s);
+      },
+    });
+    cls('CSSMarginRule', CSSRule, { get name() { return of(this).prelude; } });
     cls('CSSKeyframeRule', CSSRule, {
       get keyText() { return of(this).prelude; },
       set keyText(v) {
@@ -550,13 +699,46 @@
       get inherits() { return descriptor(this, 'inherits') === 'true'; },
       get initialValue() { return descriptor(this, 'initial-value') ?? null; },
     });
+    // Descriptors as properties: `name=descriptor`, or the same in kebab case.
+    const describes = (name, list, writable) => {
+      const { prototype } = classes[name];
+      for (const item of list.split(' ')) {
+        const key = item.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+        accessor(prototype, item, function get() { return descriptor(this, key) ?? ''; }, writable && function set(v) {
+          const s = of(this);
+          const all = parseDeclarations(s.body);
+          const [made] = parseDeclarations(`${key}: ${v}`).values();
+          if (made === undefined || made[1] !== '' || splitCss(`${v}`, ';').length !== 1) return;
+          all.set(key, made);
+          s.body = formatDeclarations(all);
+          changed(s);
+        });
+      }
+    };
+    const setName = (rule, v) => {
+      if (!isIdent(v = `${v}`) || /^(?:none|decimal|disc|square|circle|disclosure-(?:open|closed)|initial|inherit|unset|revert|revert-layer|default)$/i.test(v)) return;
+      of(rule).prelude = v;
+      changed(of(rule));
+    };
+    cls('CSSCounterStyleRule', CSSRule, {
+      get name() { return of(this).prelude; },
+      set name(v) { setName(this, v); },
+    });
+    describes('CSSCounterStyleRule', 'system symbols additiveSymbols negative prefix suffix range pad speakAs fallback', true);
+    cls('CSSFontPaletteValuesRule', CSSRule, { get name() { return of(this).prelude; } });
+    describes('CSSFontPaletteValuesRule', 'fontFamily basePalette overrideColors');
+    cls('CSSPositionTryRule', CSSRule, { get name() { return of(this).prelude; } });
+    cls('CSSViewTransitionRule', CSSRule, {
+      get types() { return Object.freeze((descriptor(this, 'types') ?? '').split(/\s+/).filter((v) => v !== '' && v !== 'none')); },
+    });
+    describes('CSSViewTransitionRule', 'navigation');
     cls('CSSNamespaceRule', CSSRule, {
       get namespaceURI() { return of(this).href; },
       get prefix() { return of(this).prefix; },
     });
     cls('CSSNestedDeclarations', CSSRule);
     holdsRules(grouping);
-    for (const name of ['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations']) hasStyle(classes[name]);
+    for (const name of ['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations', 'CSSMarginRule', 'CSSPositionTryRule']) hasStyle(classes[name]);
 
     const keyframe = (text) => {
       const parts = text.split(',').map((p) => p.trim().toLowerCase());
@@ -595,6 +777,10 @@
       }
       const kind = at[1].toLowerCase().replace(/^-(webkit|moz|o)-(?=keyframes)/, '');
       const prelude = oneSpace(head.slice(at[0].length));
+      if (parent && of(parent).kind === 'page') {
+        return hasBlock && prelude === '' && /^(?:(?:top|bottom)-(?:left-corner|left|center|right|right-corner)|(?:left|right)-(?:top|middle|bottom))$/.test(kind)
+          ? make('CSSMarginRule', { kind: 'margin', prelude: kind }) : null;
+      }
       if (hasBlock) {
         switch (kind) {
           case 'media': {
@@ -633,12 +819,18 @@
             const name = /^(["'])(.*)\1$/.exec(prelude)?.[2] ?? prelude;
             return name === '' || (name === prelude && !isIdent(name)) ? null : make('CSSKeyframesRule', { kind, prelude: name });
           }
-          // Those without an interface here are kept as they are.
-          case 'counter-style': case 'font-feature-values': case 'font-palette-values': case 'position-try':
-          case 'view-transition': case 'color-profile':
+          // The last ones, without an interface here, are kept as they are.
+          case 'counter-style': return isIdent(prelude) && prelude.toLowerCase() !== 'none' ? make('CSSCounterStyleRule', { kind, prelude }) : null;
+          case 'font-palette-values': return prelude.startsWith('--') && isIdent(prelude) ? make('CSSFontPaletteValuesRule', { kind, prelude }) : null;
+          case 'position-try': return prelude.startsWith('--') && isIdent(prelude) ? make('CSSPositionTryRule', { kind, prelude }) : null;
+          case 'view-transition': return prelude === '' ? make('CSSViewTransitionRule', { kind }) : null;
+          case 'font-feature-values': case 'color-profile':
             return closed ? make('CSSRule', { kind: 'other' }) : null;
           case 'font-face': return prelude === '' ? make('CSSFontFaceRule', { kind }) : null;
-          case 'page': return make('CSSPageRule', { kind, prelude });
+          case 'page': {
+            const selector = pageSelector(prelude);
+            return selector === null ? null : make('CSSPageRule', { kind, prelude: selector, nests: true });
+          }
           case 'property': return prelude.startsWith('--') && isIdent(prelude) ? make('CSSPropertyRule', { kind, prelude }) : null;
         }
         return null;
@@ -683,32 +875,46 @@
     };
 
     // Rules of a <style> live in its text, so changes here reach the page.
-    class CSSStyleSheet extends the('StyleSheet') {
-      #owner; #text = ''; #rules = null; #seen = null; #media;
-      disabled = false;
-      constructor(key = undefined, ...[owner]) {
-        super(heir);
-        this.#owner = key === only ? owner : null;
-        if (key !== only && key !== undefined) {
-          this.#media = mediaList(typeof key.media === 'string' ? key.media : key.media?.mediaText, () => {});
-          this.disabled = !!key.disabled;
-        }
+    class StyleSheet {
+      #owner; #media; #seen = ''; #off;
+      constructor(key = undefined, owner = undefined, media = undefined, off = undefined) {
+        guardHeir(key);
+        this.#owner = owner;
+        this.#off = off;
+        if (owner === null) this.#media = mediaList(media, () => {});
       }
-      get ownerNode() { return this.#owner; }
-      get ownerRule() { return null; }
-      get parentStyleSheet() { return null; }
-      get type() { return 'text/css'; }
+      get type() { return this.#off, 'text/css'; }
       get href() { return this.#owner?.localName === 'link' ? this.#owner.href : null; }
+      get ownerNode() { return this.#owner?.isConnected ? this.#owner : null; }
+      get parentStyleSheet() { return this.#off, null; }
       get title() { return this.#owner?.title || null; }
       get media() {
-        const text = this.#owner?.getAttribute('media') ?? '';
-        if (!this.#media || (this.#owner && this.#media.mediaText !== text)) {
-          this.#media = mediaList(text, () => this.#owner?.setAttribute('media', this.#media.mediaText));
-        }
+        const owner = this.#owner;
+        if (owner === null) return this.#media;
+        const text = owner.getAttribute('media') ?? '';
+        if (this.#media === undefined) {
+          this.#media = mediaList(text, () => owner.setAttribute('media', this.#seen = this.#media.mediaText));
+        } else if (this.#seen !== text) fillMedia(this.#media, text);
+        this.#seen = text;
         return this.#media;
       }
       set media(v) { this.media.mediaText = v; }
-      get text() { return this.#text; }
+      get disabled() { return this.#off; }
+      set disabled(v) { this.#off = !!v; }
+    }
+    tag(StyleSheet);
+    classes.StyleSheet = StyleSheet;
+    class CSSStyleSheet extends StyleSheet {
+      #owner; #text = ''; #rules = null; #seen = null;
+      constructor(options = undefined) {
+        const own = options === only;
+        if (!own && options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('the options are not an object');
+        const { baseURL, disabled, media } = own ? {} : options ?? {};
+        if (baseURL != null && !URL.canParse(baseURL, document.baseURI)) throw new DOMException('the base is not a URL', 'NotAllowedError');
+        super(heir, own ? arguments[1] : null, isA('MediaList', media) ? media.mediaText : media, !!disabled);
+        this.#owner = own ? arguments[1] : null;
+      }
+      get ownerRule() { return this.#seen, null; }
       #source() { return this.#owner ? (this.#owner.localName === 'style' ? this.#owner.textContent : '') : this.#text; }
       get cssRules() {
         const text = this.#source();
@@ -716,7 +922,13 @@
           this.#seen = text;
           const rules = splitRules(stripComments(text)).map((t) => parse(t, null, this, false))
             .filter((rule) => rule !== null && (this.#owner !== null || of(rule).kind !== 'import'));
-          this.#rules = asList('CSSRuleList', rules);
+          // The list stays the same object.
+          if (this.#rules === null) this.#rules = asList('CSSRuleList', rules);
+          else {
+            this.#rules.forEach(detach);
+            this.#rules.length = 0;
+            rules.forEach((rule, i) => { this.#rules[i] = rule; });
+          }
         }
         return this.#rules;
       }
@@ -760,11 +972,21 @@
       }
       removeRule(index = 0) { this.deleteRule(index); }
       replaceSync(text) {
+        need(arguments, 1);
         if (this.#owner) throw new DOMException('the sheet was not made by script', 'NotAllowedError');
         this.#store(`${text}`);
       }
-      async replace(text) { this.replaceSync(text); return this; }
-      static { internals.rewriteSheet = (sheet) => sheet.#rewrite(); }
+      async replace(text) {
+        need(arguments, 1);
+        this.replaceSync(text);
+        return this;
+      }
+      static {
+        internals.rewriteSheet = (sheet) => sheet.#rewrite();
+        internals.sheetText = (sheet) => sheet.#text;
+        // Whether script made it, or nothing if it is not one.
+        internals.isMade = (sheet) => (#owner in sheet ? sheet.#owner === null : undefined);
+      }
     }
     tag(CSSStyleSheet);
     classes.CSSStyleSheet = CSSStyleSheet;
@@ -786,7 +1008,7 @@
     for (const { style } of adopted) style.remove();
     adopted = list.map((sheet) => {
       const style = document.createElement('style');
-      native.sheetText(style, sheet.text, false);
+      native.sheetText(style, internals.sheetText(sheet), false);
       let all = adopters.get(sheet);
       if (!all) adopters.set(sheet, (all = []));
       all.push(style);
@@ -803,6 +1025,13 @@
     let entry = adoptedLists.get(owner);
     if (entry !== undefined) return entry;
     const list = [];
+    const isIndex = (key) => typeof key === 'string' && /^(?:0|[1-9]\d{0,8})$/.test(key);
+    const fits = (sheet) => {
+      const made = sheet !== null && typeof sheet === 'object' && isA('CSSStyleSheet', sheet) ? internals.isMade(sheet) : undefined;
+      if (made === undefined) throw new TypeError('that is no CSSStyleSheet of this window');
+      if (!made) throw new DOMException('the sheet was not made by script', 'NotAllowedError');
+      return sheet;
+    };
     const changed = () => {
       const sheets = list.filter(Boolean);
       if (owner === document) return adopt(sheets);
@@ -812,26 +1041,43 @@
         if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++lastSheet);
         return sheetIds.get(sheet);
       });
-      rare(8).adoptSheets(owner, ids, sheets.map((sheet) => sheet.text));
+      rare(8).adoptSheets(owner, ids, sheets.map(internals.sheetText));
     };
     const proxy = new Proxy(list, {
       set(target, key, value) {
+        if (isIndex(key)) {
+          if (key > target.length) return false;
+          fits(value);
+        } else if (key === 'length') {
+          if (value > target.length) throw new RangeError('the list has no holes');
+        } else return Reflect.set(target, key, value);
         if (target[key] !== value) {
           target[key] = value;
           changed();
         }
         return true;
       },
+      defineProperty(target, key, d) {
+        if (!isIndex(key) && key !== 'length') return Reflect.defineProperty(target, key, d);
+        if ('get' in d || 'set' in d || d.configurable === false && key !== 'length' || d.enumerable === false && key !== 'length' || d.writable === false) return false;
+        if ('value' in d) this.set(target, key, d.value);
+        return true;
+      },
       deleteProperty(target, key) {
-        delete target[key];
-        changed();
+        if (!isIndex(key)) return Reflect.deleteProperty(target, key);
+        // Only the last one goes this way.
+        if (key < target.length - 1) return false;
+        if (key < target.length) {
+          target.length--;
+          changed();
+        }
         return true;
       },
     });
     adoptedLists.set(owner, (entry = {
       proxy,
       replace(sheets) {
-        sheets = [...sheets];
+        sheets = [...sheets].map(fits);
         list.length = 0;
         sheets.forEach((sheet, i) => { list[i] = sheet; });
         changed();
@@ -2053,7 +2299,7 @@
       return seen.getRootNode() === this ? seen : null;
     },
     get styleSheets() {
-      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
+      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].filter((e) => !adopted.some((a) => a.style === e)).map(sheetOf).filter(Boolean);
       return asList('StyleSheetList', all);
     },
     get adoptedStyleSheets() { return adoptedBy(this).proxy; },
@@ -3270,7 +3516,7 @@
       return values.implementation ?? (the('DOMImplementation'), values.implementation);
     },
     get styleSheets() {
-      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
+      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].filter((e) => !adopted.some((a) => a.style === e)).map(sheetOf).filter(Boolean);
       return asList('StyleSheetList', all);
     },
     get adoptedStyleSheets() { return inert.has(this) ? inert.get(this).sheets ??= [] : adoptedBy(document).proxy; },
