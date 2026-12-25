@@ -1198,7 +1198,7 @@ impl Driver {
             services.pictures.take_blobs()
         };
         for url in blobs {
-            let known = Url::parse(&url).is_ok_and(|u| self.security.allows_blob(&u));
+            let known = Url::parse(&url).is_ok_and(|u| self.security.allows_blob(&u, Destination::Image));
             let blob = if known { self.js.blob(&url) } else { None };
             let services = &mut *self.services.borrow_mut();
             let store = services.canvases.borrow().images.clone();

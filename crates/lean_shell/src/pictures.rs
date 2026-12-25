@@ -42,17 +42,22 @@ const LOOSE: (usize, usize) = (8 << 20, 256);
 
 /// Files that came with CORS can be read where the same without cannot, so both
 /// are kept. Those that come from the page itself are the same either way.
-pub(crate) fn key(url: &str, cors: bool) -> String {
-    if cors && !(url.starts_with("blob:") || url.starts_with("data:")) { format!("cors {url}") } else { url.to_owned() }
+/// Another rule of the page decides about those of `<object>` and `<embed>`, so
+/// neither answers for the other.
+pub(crate) fn key(url: &str, cors: bool, what: Destination) -> String {
+    let object = if what == Destination::Object { "object " } else { "" };
+    let cors = if cors && !(url.starts_with("blob:") || url.starts_with("data:")) { "cors " } else { "" };
+    format!("{object}{cors}{url}")
 }
 
 /// The key of what a request brings.
 pub(crate) fn key_of(request: &SubresourceRequest) -> String {
-    key(request.url.as_str(), request.mode == RequestMode::Cors)
+    key(request.url.as_str(), request.mode == RequestMode::Cors, request.destination)
 }
 
 /// The URL in a key.
 pub(crate) fn url_of(key: &str) -> &str {
+    let key = key.strip_prefix("object ").unwrap_or(key);
     key.strip_prefix("cors ").unwrap_or(key)
 }
 
@@ -213,7 +218,7 @@ impl Pictures {
             return None;
         }
         let shown = match &at.src {
-            Some(url) => Some((url.clone(), 1.0)),
+            Some(url) => Some((url.clone(), 1.0, Destination::Image)),
             None => images::shown(doc, node, &(at.base)(), at.cx),
         };
         // With a `src` that is empty or no URL there is an `error`, without any
@@ -224,7 +229,7 @@ impl Pictures {
         }
         let (lazy, how) = (is_lazy(doc, node), How::of(doc, node));
         let (key, density) = match shown {
-            Some((url, density)) => (key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some()), density),
+            Some((url, density, what)) => (key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some(), what), density),
             None => (String::new(), 1.0),
         };
         if let Some(old) = self.of.get_mut(&node).filter(|p| *p.key == *key) {
@@ -519,8 +524,8 @@ pub(crate) fn is_lazy(doc: &Document, node: NodeId) -> bool {
 
 /// The key of the picture that an element shows.
 pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext) -> Option<String> {
-    let (url, _) = images::shown(doc, node, base, cx)?;
-    Some(key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some()))
+    let (url, _, what) = images::shown(doc, node, base, cx)?;
+    Some(key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some(), what))
 }
 
 fn is_in_picture(doc: &Document, node: NodeId) -> bool {

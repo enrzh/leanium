@@ -3043,8 +3043,8 @@ impl<'a> PageSession<'a> {
         let mut blobs = Vec::new();
         jobs.retain(|(asset, job)| match asset {
             Asset::Image(url) if job.request.url.scheme() == "blob" => {
-                let known = self.security.allows_blob(&job.request.url);
-                let blob = if let (true, Engine::Live(l)) = (known, &self.engine) { l.js().blob(url) } else { None };
+                let known = self.security.allows_blob(&job.request.url, job.request.destination);
+                let blob = if let (true, Engine::Live(l)) = (known, &self.engine) { l.js().blob(pictures::url_of(url)) } else { None };
                 blobs.extend(blob.map(|b| (url.clone(), b.bytes)));
                 false
             }

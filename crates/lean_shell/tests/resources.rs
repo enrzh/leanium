@@ -997,3 +997,32 @@ fn changes_of_a_source_do_not_multiply() {
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     });
 }
+
+fn svg_of(color: &str) -> String {
+    format!("<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='{color}'/></svg>")
+}
+
+/// `object-src` and `img-src` are two rules: neither element answers for the
+/// other, whichever comes first, also with a `blob:` URL.
+#[test]
+fn objects_and_pictures_have_rules_of_their_own() {
+    let ways = ["/a.svg", "blob"];
+    for (policy, want) in [("object-src 'none'", "loaded"), ("img-src 'none'", "failed")] {
+        for way in ways {
+            let html = "<!doctype html><p id=p></p><object id=o type=image/svg+xml width=8 height=8></object><script>var L = []</script>";
+            let page = route("/p.html", "text/html", html).header(&format!("Content-Security-Policy: {policy}"));
+            let server = Server::start(vec![page, route("/a.svg", "image/svg+xml", svg_of("red"))]);
+            open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+                p.eval(&format!("var U = '{way}'; if (U === 'blob') U = URL.createObjectURL(new Blob([\"{}\"], {{ type: 'image/svg+xml' }})); o.data = U; 0", svg_of("red")));
+                for _ in 0..60 {
+                    p.s.run(Instant::now());
+                    p.s.refresh();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                p.eval("p.innerHTML = `<img src='${U}' onload=L.push('loaded') onerror=L.push('failed')>`; 0");
+                p.until("an answer", |p| p.eval("L.length") != "0");
+                assert_eq!(p.eval("L.join()"), want, "{policy}, {way}");
+            });
+        }
+    }
+}
