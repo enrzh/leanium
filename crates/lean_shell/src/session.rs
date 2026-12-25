@@ -154,6 +154,10 @@ pub struct SessionOptions {
     /// The system is in dark mode, as pages see it in `prefers-color-scheme`.
     /// [`Command::DarkMode`] tells of changes.
     pub dark: bool,
+    /// Someone shows the page and says when, with [`PageSession::painted`]:
+    /// `first-paint` and `first-contentful-paint` wait for that. Otherwise they
+    /// are reported with the first layout.
+    pub painted_is_told: bool,
 }
 
 impl Default for SessionOptions {
@@ -171,6 +175,7 @@ impl Default for SessionOptions {
             animations: true,
             reduced_motion: false,
             dark: false,
+            painted_is_told: false,
         }
     }
 }
@@ -2719,6 +2724,17 @@ impl<'a> PageSession<'a> {
                 below(doc, body).any(|n| matches!(doc.tag(n), Some(a::IMG | a::CANVAS | a::SVG)) || text(n) && !hidden(n))
             })
         });
+        if self.options.painted_is_told {
+            self.view.borrow_mut().presence.unpainted = Some(content);
+        } else {
+            self.report_paint(content);
+        }
+    }
+
+    /// Makes the entries for what is shown, with or without content.
+    fn report_paint(&mut self, content: bool) {
+        let shown = self.view.borrow().shown;
+        let Engine::Live(l) = &mut self.engine else { return };
         for contentful in [false, true] {
             if if contentful { content && !shown.1 } else { !shown.0 } {
                 l.run(|js| {
@@ -2728,6 +2744,18 @@ impl<'a> PageSession<'a> {
             }
         }
         self.view.borrow_mut().shown = (true, content);
+    }
+
+    /// The newest layout is on the screen. Returns whether scripts have heard
+    /// of that, after which there may be something to send.
+    pub fn painted(&mut self) -> bool {
+        if !self.visible || self.frozen || self.is_covered() {
+            return false;
+        }
+        let Some(content) = self.view.borrow_mut().presence.unpainted.take() else { return false };
+        self.report_paint(content);
+        self.after_script();
+        true
     }
 
     /// Applies the changes to the styles. Returns what that means for the

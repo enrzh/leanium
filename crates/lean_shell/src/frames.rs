@@ -453,6 +453,8 @@ impl Frames {
         }
         let Some(origin) = self.origin.clone() else { return };
         let mut options = launch.options.clone();
+        // Nobody tells a frame.
+        options.painted_is_told = false;
         let load = &mut options.load;
         load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);
         load.image_decoded_budget = load.image_decoded_budget.min(MAX_IMAGES);

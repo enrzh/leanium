@@ -14,6 +14,8 @@ pub(crate) fn scheme(dark: bool) -> ColorScheme {
 pub(crate) struct Presence {
     /// The window is minimized, or others cover all of it.
     pub covered: bool,
+    /// A layout waits to be painted, with or without content.
+    pub unpainted: Option<bool>,
 }
 
 impl PageSession<'_> {

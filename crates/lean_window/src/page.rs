@@ -394,6 +394,7 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.load.viewport = viewport;
     options.reduced_motion = shared.reduces_motion.load(Ordering::Acquire);
     options.dark = shared.dark.load(Ordering::Acquire);
+    options.painted_is_told = true;
     options.load.tab = storage;
     let special = pages::builtin(&to.url).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
@@ -672,6 +673,10 @@ impl Worker<'_, '_> {
                 continue;
             }
             let now = Instant::now();
+            // What was sent last is on the screen.
+            if shown == self.laid.id && self.session.painted() {
+                self.flush(false);
+            }
             if self.visible && self.session.is_unfinished() {
                 // The window has another size. Until the layout for it is there,
                 // the old one stays, and a newer size or input comes first.
