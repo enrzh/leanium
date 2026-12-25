@@ -21,7 +21,8 @@ const MAX_HEADERS: usize = 128;
 const MAX_HEADER: usize = 8 << 10;
 /// All headers together.
 const MAX_HEAD: usize = 64 << 10;
-const MAX_SMALL: usize = 4096;
+/// Longest of the other texts.
+pub const MAX_SMALL: usize = 4096;
 const MAX_INTEGRITY: usize = 8;
 
 /// Longest body of a [`Want`] and of a [`Got`].

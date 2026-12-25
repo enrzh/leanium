@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use lean_js::{FetchCache, FetchRedirect};
 use lean_net::Response;
-use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT};
+use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT, MAX_SMALL, MAX_URL};
 
 use super::*;
 use crate::security::Judge;
@@ -162,8 +162,14 @@ pub(super) fn through(
         of_sheet: request.of_sheet,
     };
     page.check_url(request.destination.csp(), &request.url, subject).map_err(Failure::Refused)?;
-    if request.body.len() > MAX_SENT {
-        return refuse("the body is too large to be sent from here");
+    // The browser ends the connection for what is longer than it takes.
+    let long = [request.url.as_str().len(), options.referrer.as_ref().map_or(0, String::len)].iter().any(|n| *n > MAX_URL)
+        || request.body.len() > MAX_SENT
+        || request.method.len() > 64
+        || request.nonce.len() > MAX_SMALL
+        || request.integrity.iter().any(|i| i.len() > MAX_SMALL);
+    if long {
+        return refuse("the request is too large to be sent from here");
     }
     let want = Want {
         url: request.url.to_string(),
