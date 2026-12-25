@@ -3,7 +3,7 @@
 mod common;
 
 use common::{bytes, Random};
-use lean_ipc::media::{News, Order, MAX_FRAME, MAX_WANT};
+use lean_ipc::media::{News, Order, MAX_FRAME, MAX_PACKET, MAX_WANT};
 use lean_ipc::{Fault, Frames, Message};
 
 fn one<M: Message>(data: &[u8]) -> Result<Option<M>, Fault> {
@@ -20,6 +20,8 @@ fn orders() -> Vec<Order> {
         Order::Seek(7),
         Order::Read(4096),
         Order::Film { sps: vec![vec![1, 2], vec![3]], pps: vec![vec![]], prefix: 4, width: 64, height: 32 },
+        Order::Packets(vec![0x12, 0x10]),
+        Order::Packet(vec![7; MAX_PACKET]),
         Order::Frame(9),
         Order::Draw(3),
         Order::Forget(3),
@@ -65,6 +67,7 @@ fn what_cannot_be_is_refused() {
         assert!(one::<News>(&bytes(1, &m)).is_err(), "{m:?}");
     }
     assert!(one::<Order>(&bytes(1, &Order::Frame(MAX_FRAME as u32 + 1))).is_err());
+    assert!(one::<Order>(&bytes(1, &Order::Packets(vec![0; 65]))).is_err());
     // Damaged ones are a message or a fault.
     let mut random = Random(77);
     for m in news() {

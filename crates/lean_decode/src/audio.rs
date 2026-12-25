@@ -111,6 +111,12 @@ impl Decoder {
         lock(&self.slot).live.as_ref().map(Live::id)
     }
 
+    /// Whether its process has crashed, or was killed for what it did. Then
+    /// nothing more comes of this file.
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
     /// Does something with the process, which is started again if it has ended
     /// for lack of work. If that fails the file is lost.
     fn with<T>(&mut self, work: impl FnOnce(&mut Live, &dyn Source) -> Option<T>) -> Option<T> {

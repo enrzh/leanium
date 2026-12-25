@@ -17,7 +17,10 @@ const MAX_AREA: u64 = 1 << 28;
 /// `None` for files of other types, pictures of more than `most` pixels, if it
 /// crashes the decoder or takes too long, and on systems other than macOS.
 /// Damaged picture data may come out clear.
-pub fn decode_avif(data: &[u8], width: u32, height: u32, most: u64) -> Option<PageVec<u8>> {
+///
+/// `site` names whose picture it is, and on whose page. Only pictures with the same
+/// one are decoded in the same process; one without gets a process of its own.
+pub fn decode_avif(data: &[u8], width: u32, height: u32, most: u64, site: Option<&str>) -> Option<PageVec<u8>> {
     let area = u64::from(width).checked_mul(u64::from(height))?;
     if area == 0 || area > most.min(MAX_AREA) || data.is_empty() || data.len() > MAX_PICTURE {
         return None;
@@ -31,9 +34,9 @@ pub fn decode_avif(data: &[u8], width: u32, height: u32, most: u64) -> Option<Pa
         Some(drawn)
     };
     // What an earlier picture has left behind must not cost this one.
-    let drawn = match spare().and_then(&mut try_in) {
+    let drawn = match site.and_then(spare).and_then(&mut try_in) {
         Some(drawn) => drawn,
-        None => try_in(Live::start(Decodes::Pictures)?)?,
+        None => try_in(Live::start(Decodes::Pictures)?.of_site(site))?,
     };
     drawn.then_some(out)
 }

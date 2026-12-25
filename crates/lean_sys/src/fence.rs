@@ -23,8 +23,10 @@ pub enum Decodes {
     /// where the decoder runs in a process of the system, and IOSurface, in
     /// which the pictures come back. No other driver, so nothing of the GPU.
     Films,
-    /// Sound files, by AudioToolbox: `com.apple.audio.AudioComponentRegistrar`,
-    /// which names the codecs. No device: the sound is played elsewhere.
+    /// Sound files, and AAC packet by packet, by AudioToolbox:
+    /// `com.apple.audio.AudioComponentRegistrar`, which names the codecs. An
+    /// `AudioConverter` needs no more than a file (tried with AAC-LC of 2 and 6
+    /// channels, HE-AAC and HE-AAC v2). No device: the sound is played elsewhere.
     Sound,
 }
 
@@ -78,7 +80,7 @@ pub fn confine_decoder(what: Decodes) -> io::Result<()> {
     let loaded = match what {
         Decodes::Pictures => crate::reads_avif(),
         Decodes::Films => crate::video::load(),
-        Decodes::Sound => crate::audio::load(),
+        Decodes::Sound => crate::audio::load() && crate::aac::load(),
     };
     if !loaded {
         return Err(io::Error::other("the system has no such decoder"));

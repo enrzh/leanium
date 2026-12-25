@@ -2,6 +2,9 @@
 //! are in a [`Stock`] and may not have come yet, where [`media`](crate::media)
 //! has a file. The clock is that of the sound, or one of its own without it.
 //! It stops where samples are missing and goes on when they come.
+//!
+//! What script gives is decoded by `lean_decode`, in fenced processes. If one is
+//! lost, or there is none, that is an error of the element.
 
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
@@ -9,10 +12,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_js::{MediaFailure, MediaId, MediaReadiness, MediaUpdate};
-use lean_sys::aac;
-use lean_sys::audio::{Samples, Speaker};
+use lean_decode::aac;
 use lean_decode::video::{Decoder, Picture};
+use lean_js::{MediaFailure, MediaId, MediaReadiness, MediaUpdate};
+use lean_sys::aac::Config as Aac;
+use lean_sys::audio::{Samples, Speaker};
 
 use crate::film::{self, Frame};
 use crate::media::{Command, Link, FILM_TICK, SOUND, TICK};
@@ -49,9 +53,11 @@ struct Voice {
     /// Decoded, and how much of it has been given out.
     ready: Vec<i16>,
     used: usize,
+    /// There is no decoder for what comes next.
+    stuck: bool,
 }
 
-fn sound(config: &Config) -> Option<&aac::Config> {
+fn sound(config: &Config) -> Option<&Aac> {
     match config {
         Config::Audio(config) => Some(config),
         Config::Video(_) => None,
@@ -59,16 +65,21 @@ fn sound(config: &Config) -> Option<&aac::Config> {
 }
 
 impl Voice {
-    fn open(stock: &Arc<Stock>, at: i64) -> Option<Voice> {
+    /// `None` if there is no sound. An error is what cannot be decoded.
+    fn open(stock: &Arc<Stock>, at: i64) -> Result<Option<Voice>, ()> {
         let after = stock
             .sound_before(at)
             .map_or(Bound::Unbounded, Bound::Excluded);
-        let (_, first) = stock.next(AUDIO, after)?;
-        let own = sound(&first.config)?;
-        Some(Voice {
+        let Some((_, first)) = stock.next(AUDIO, after) else {
+            return Ok(None);
+        };
+        let Some(own) = sound(&first.config) else {
+            return Ok(None);
+        };
+        Ok(Some(Voice {
             stock: stock.clone(),
             after,
-            decoder: aac::Decoder::open(own)?,
+            decoder: aac::Decoder::open(own).ok_or(())?,
             rate: own.rate(),
             channels: own.channels(),
             config: first.config.clone(),
@@ -76,7 +87,13 @@ impl Voice {
             given: 0,
             ready: Vec::new(),
             used: 0,
-        })
+            stuck: false,
+        }))
+    }
+
+    /// Whether nothing more can be decoded.
+    fn is_lost(&self) -> bool {
+        self.stuck || self.decoder.is_lost()
     }
 
     /// The time of the next frame.
@@ -95,6 +112,9 @@ impl Voice {
     fn refill(&mut self) -> bool {
         self.ready.clear();
         self.used = 0;
+        if self.is_lost() {
+            return false;
+        }
         let Some((key, unit)) = self.stock.next(AUDIO, self.after) else {
             return false;
         };
@@ -106,6 +126,7 @@ impl Voice {
                 return false;
             }
             let Some(decoder) = aac::Decoder::open(own) else {
+                self.stuck = true;
                 return false;
             };
             (self.decoder, self.config) = (decoder, unit.config.clone());
@@ -120,6 +141,10 @@ impl Voice {
         }
         self.after = Bound::Excluded(key);
         self.decoder.decode(&unit.data, &mut self.ready);
+        if self.is_lost() {
+            self.ready.clear();
+            return false;
+        }
         if late < -NEAR {
             self.used = self.samples(late.saturating_neg()).min(self.ready.len());
         }
@@ -226,6 +251,9 @@ impl Screen {
                 self.prune(time);
             }
         }
+        if self.is_lost() {
+            return Err(());
+        }
         let due = self.waiting.iter().filter(|w| w.0 <= time);
         let Some((shown, picture)) = due.max_by_key(|w| w.0) else {
             return Ok(None);
@@ -234,7 +262,7 @@ impl Screen {
             return Ok(None);
         }
         let Some((width, height, pixels)) = picture.rgba() else {
-            return Ok(None);
+            return if self.is_lost() { Err(()) } else { Ok(None) };
         };
         self.given = Some(*shown);
         Ok(Some(Frame {
@@ -242,6 +270,10 @@ impl Screen {
             height,
             pixels,
         }))
+    }
+
+    fn is_lost(&self) -> bool {
+        self.decoder.as_ref().is_some_and(|d| d.1.is_lost())
     }
 
     /// As the file says, of what is decoded now.
@@ -341,10 +373,15 @@ impl Show {
         (self.output, self.since) = (None, None);
     }
 
-    fn begin(&mut self, info: &Info) {
+    /// `false` if the sound cannot be decoded.
+    fn begin(&mut self, info: &Info) -> bool {
         let heard = info.has_audio && !self.mute && self.volume > 0.0;
         if heard && SOUND.load(Ordering::Relaxed) {
-            self.output = Voice::open(&self.stock, micros(self.at)).and_then(|mut voice| {
+            let Ok(voice) = Voice::open(&self.stock, micros(self.at)) else {
+                return false;
+            };
+            // Without a device the clock stands in.
+            self.output = voice.and_then(|mut voice| {
                 let mut speaker = Speaker::open(f64::from(voice.rate), voice.channels)?;
                 speaker.set_volume(self.volume);
                 speaker.set_rate(self.rate, self.keeps_pitch);
@@ -354,6 +391,7 @@ impl Show {
         }
         let now = Instant::now();
         (self.since, self.mark) = (Some(now), (0, now));
+        true
     }
 
     fn fail(&mut self) {
@@ -431,6 +469,9 @@ impl Show {
 
         if self.runs() {
             self.run(&info);
+            if self.broken {
+                return;
+            }
             at = self.position();
         }
         if here {
@@ -440,9 +481,14 @@ impl Show {
 
     fn run(&mut self, info: &Info) {
         if self.since.is_none() {
-            self.begin(info);
+            if !self.begin(info) {
+                return self.fail();
+            }
         } else if let Some((speaker, voice)) = &mut self.output {
             speaker.fill(voice);
+        }
+        if self.output.as_ref().is_some_and(|o| o.1.is_lost()) {
+            return self.fail();
         }
         // The output has run dry although there is something ahead: the sound is
         // over before the pictures, or of another kind from here on.
@@ -581,6 +627,7 @@ pub(crate) fn play(
     }
 }
 
+/// These need the program `leanium-decode`: `cargo build -p lean_decode` first.
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -620,9 +667,28 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_decoder_is_an_error() {
+        let end = |process: Option<u32>| {
+            let process = process.unwrap().to_string();
+            assert!(std::process::Command::new("/bin/kill").args(["-9", &process]).status().unwrap().success());
+        };
+        let mut screen = Screen::new(stock());
+        assert!(screen.frame_at(0).unwrap().is_some());
+        end(screen.decoder.as_ref().unwrap().1.process());
+        assert!(screen.frame_at(720_000).is_err());
+        let mut voice = Voice::open(&stock(), 0).unwrap().unwrap();
+        let mut out = vec![0; 4096];
+        assert!(voice.read(&mut out) > 0 && !voice.is_lost());
+        end(voice.decoder.process());
+        // Something may be left of the packet before.
+        while voice.read(&mut out) > 0 {}
+        assert!(voice.is_lost());
+    }
+
+    #[test]
     fn sound_from_any_place() {
         for at in [0, 10_000, 300_000] {
-            let mut voice = Voice::open(&stock(), at).unwrap();
+            let mut voice = Voice::open(&stock(), at).unwrap().unwrap();
             let mut out = vec![0; 4096];
             assert_eq!(voice.read(&mut out), 4096);
             // A sine is not silent.

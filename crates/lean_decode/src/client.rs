@@ -10,7 +10,7 @@ use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PRO
 use lean_ipc::helper::Helper;
 use lean_ipc::media::{News, Order, BUILD, MAX_DATA};
 use lean_ipc::{Port, Receiver, SendError};
-use lean_sys::Decodes;
+use lean_sys::{current_job, Decodes};
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-decode";
@@ -26,9 +26,9 @@ const IDLE: Duration = Duration::from_secs(10);
 const CROWDED: Duration = Duration::from_secs(1);
 /// How often the thread looks that ends them.
 const LOOK: Duration = Duration::from_secs(5);
-/// Processes for pictures that wait for the next one, and how many pictures each
-/// gets: one that was taken over sees no more than these.
-const SPARE: usize = 2;
+/// Processes for pictures that wait for the next one of the same site, and how
+/// many pictures each gets: one that was taken over sees no more than these.
+const SPARE: usize = 4;
 const PICTURES: u32 = 16;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,8 +60,46 @@ impl Drop for Seat {
     }
 }
 
+/// The processes that are there, each with the job ([`lean_sys::Job`]) that it
+/// works for.
+static WORK: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// An entry in [`WORK`].
+struct Listed(u32);
+
+impl Listed {
+    fn new(process: u32) -> Listed {
+        lock(&WORK).push((process, current_job()));
+        Listed(process)
+    }
+
+    /// It works for the current job from now on.
+    fn take_over(&self) {
+        let job = current_job();
+        lock(&WORK).iter_mut().filter(|w| w.0 == self.0).for_each(|w| w.1 = job);
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&WORK).retain(|w| w.0 != self.0);
+    }
+}
+
+/// Bytes that the processes hold which work for the job of the current thread,
+/// that is, for one page. What the services of the system hold for them is not
+/// known.
+pub fn memory() -> usize {
+    let job = current_job();
+    let own: Vec<u32> = lock(&WORK).iter().filter(|w| w.1 == job).map(|w| w.0).collect();
+    let bytes: u64 = own.into_iter().filter_map(lean_sys::footprint_of).fold(0, u64::saturating_add);
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
 /// A process that is ready. Dropping it kills it.
 pub(crate) struct Live {
+    // Before the process, whose number may be given to another one afterwards.
+    listed: Listed,
     helper: Helper,
     port: Port,
     from: Receiver,
@@ -69,6 +107,8 @@ pub(crate) struct Live {
     number: u64,
     /// Pictures that it has drawn.
     drawn: u32,
+    /// Whose they are. Without one it gets a single picture.
+    site: Option<String>,
     // After the process.
     _seat: Seat,
 }
@@ -123,7 +163,12 @@ impl Live {
         let instance = NUMBER.fetch_add(1, Ordering::Relaxed);
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Media, instance };
         greet(&port, &mut from, &welcome, GREETING).map_err(|e| e.to_string())?;
-        Ok(Live { helper, port, from, number: 0, drawn: 0, _seat: seat })
+        Ok(Live { listed: Listed::new(helper.id()), helper, port, from, number: 0, drawn: 0, site: None, _seat: seat })
+    }
+
+    /// For the pictures of a site.
+    pub fn of_site(self, site: Option<&str>) -> Live {
+        Live { site: site.map(str::to_owned), ..self }
     }
 
     pub fn id(&self) -> u32 {
@@ -273,20 +318,30 @@ pub(crate) fn mind(slot: &Arc<Mutex<Slot>>) {
     all.mind();
 }
 
-/// A process that waits for a picture, if there is one.
-pub(crate) fn spare() -> Option<Live> {
-    lock(&ALL).pictures.pop().map(|(live, _)| live)
+/// A process that waits for a picture of this site, if there is one.
+pub(crate) fn spare(site: &str) -> Option<Live> {
+    let live = {
+        let mut all = lock(&ALL);
+        let at = all.pictures.iter().position(|(live, _)| live.site.as_deref() == Some(site))?;
+        all.pictures.remove(at).0
+    };
+    live.listed.take_over();
+    Some(live)
 }
 
-/// Keeps it for the next picture. Only for one that has done what it should.
+/// Keeps it for the next picture of its site. Only for one that has done what it
+/// should.
 pub(crate) fn keep(mut live: Live) {
     live.drawn += 1;
-    if live.drawn >= PICTURES {
+    if live.drawn >= PICTURES || live.site.is_none() {
         return;
     }
     let mut all = lock(&ALL);
-    if all.pictures.len() < SPARE {
-        all.pictures.push((live, Instant::now()));
-        all.mind();
-    }
+    // The one that has waited longest makes room: its page may be gone.
+    let old = (all.pictures.len() >= SPARE).then(|| all.pictures.remove(0));
+    all.pictures.push((live, Instant::now()));
+    all.mind();
+    drop(all);
+    // Waits for the end of the process.
+    drop(old);
 }

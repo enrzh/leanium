@@ -11,7 +11,7 @@ use lean_ipc::control::{begin, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::media::{News, Order, BUILD, MAX_DATA, MAX_WANT};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_sys::audio::{self, Source};
-use lean_sys::{video, Decodes};
+use lean_sys::{aac, video, Decodes};
 
 use crate::client::{lock, name, WIDE};
 
@@ -107,6 +107,10 @@ pub fn serve(what: Option<&str>) -> Result<(), String> {
             }
         }
         (Decodes::Sound, Order::Sound(length)) => sound(link, length),
+        (Decodes::Sound, Order::Packets(config)) => match aac::Config::parse(&config).and_then(|c| aac::Decoder::open(&c)) {
+            Some(decoder) => packets(link, decoder),
+            None => finish(&link),
+        },
         _ => Err("not an order to begin with".into()),
     }
 }
@@ -162,6 +166,21 @@ fn film(mut link: Link, mut decoder: video::Decoder) -> Result<(), String> {
             Order::Forget(number) => drop(kept.remove(&number)),
             _ => return Err("not an order about a film".into()),
         }
+    }
+    Ok(())
+}
+
+fn packets(mut link: Link, mut decoder: aac::Decoder) -> Result<(), String> {
+    let mut samples = Vec::new();
+    link.say(News::Done)?;
+    while let Some(order) = link.next()? {
+        let Order::Packet(packet) = order else { return Err("not a packet of a sound".into()) };
+        samples.clear();
+        // Always as many as a packet has.
+        link.say(match decoder.decode(&packet, &mut samples) {
+            true => News::Samples(samples.iter().flat_map(|s| s.to_le_bytes()).collect()),
+            false => News::Nothing,
+        })?;
     }
     Ok(())
 }

@@ -77,6 +77,11 @@ impl Film {
         (self.track.width, self.track.height)
     }
 
+    /// Whether the process that decodes it is gone for good.
+    pub fn is_lost(&self) -> bool {
+        self.decoder.is_lost()
+    }
+
     /// The picture that is due at `time`, if it is another one than before.
     pub fn frame_at(&mut self, time: f64) -> Option<Frame> {
         let time = time.max(0.0) + NEAR;

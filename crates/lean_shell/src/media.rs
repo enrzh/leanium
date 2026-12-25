@@ -330,10 +330,11 @@ impl PageMedia {
         let failed = link.clone();
         let spawned = std::thread::Builder::new()
             .name("media".into())
-            .spawn(move || match stock {
+            // Its decoders are those of the page.
+            .spawn(lean_sys::same_job(move || match stock {
                 Some(stock) => crate::mse_play::play(&commands, link, stock, film, id),
                 None => play(&commands, Player::new(link, film), id),
-            });
+            }));
         if spawned.is_err() {
             return failed.tell(
                 id,
@@ -742,13 +743,26 @@ impl Player {
             && self.has_content()
     }
 
+    /// Whether the process of the sound or of the film is lost, which is the end:
+    /// the element has an `error` then.
+    fn lost(&mut self, id: MediaId) -> bool {
+        let lost = self.clip.as_ref().is_some_and(Decoder::is_lost) || self.film.as_ref().is_some_and(Film::is_lost);
+        if lost && !self.broken {
+            self.halt();
+            (self.broken, self.buffering) = (true, false);
+            let why = "the media cannot be decoded".to_owned();
+            self.link.tell(id, MediaUpdate::Failed(MediaFailure::Decode, why));
+        }
+        lost
+    }
+
     /// Stops for bytes that are not here yet, goes on when they are, and tells
     /// what of the file is here.
     fn mind(&mut self, id: MediaId) {
         let Some(stream) = self.stream.clone() else {
             return;
         };
-        if self.broken {
+        if self.broken || self.lost(id) {
             return;
         }
         if stream.failed() {
@@ -843,6 +857,10 @@ impl Player {
         } else if let (Some(speaker), Some(clip)) = (&mut self.speaker, &mut self.clip) {
             speaker.fill(clip);
         }
+        // Else it would only have ended.
+        if self.lost(id) {
+            return;
+        }
         let mut done = match &self.speaker {
             Some(speaker) => speaker.is_empty(),
             None => self.position() >= self.duration(),
@@ -858,6 +876,9 @@ impl Player {
             done = false;
         }
         self.draw();
+        if self.lost(id) {
+            return;
+        }
         if done {
             self.halt();
             self.at = self.duration();

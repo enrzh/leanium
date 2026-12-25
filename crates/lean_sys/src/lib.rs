@@ -15,7 +15,7 @@
 //! - [`decode_avif`] lets the system read an AVIF picture; only on macOS.
 //! - [`confine_page`] fences in a process that works on a page (provisional).
 //! - [`confine_decoder`] does so for one that runs a decoder of the system. Only such
-//!   a process may give bytes of a page to [`audio`], [`video`] and [`decode_avif`];
+//!   a process may give bytes of a page to the decoders of [`aac`], [`audio`] and [`video`] and to [`decode_avif`];
 //!   all others go through `lean_decode`.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
@@ -250,7 +250,7 @@ fn release_platform() -> bool {
 pub fn memory() -> ProcessMemory {
     let peak_resident_bytes = peak_resident();
     #[cfg(target_os = "macos")]
-    if let Some(u) = rusage_v4() {
+    if let Some(u) = rusage_v4(std::process::id()) {
         return ProcessMemory {
             resident_bytes: u.ri_resident_size,
             peak_resident_bytes,
@@ -269,7 +269,7 @@ pub fn memory() -> ProcessMemory {
 pub fn peak_footprint_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        rusage_v4().map(|u| u.ri_lifetime_max_phys_footprint)
+        rusage_v4(std::process::id()).map(|u| u.ri_lifetime_max_phys_footprint)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -277,16 +277,31 @@ pub fn peak_footprint_bytes() -> Option<u64> {
     }
 }
 
+/// The physical footprint of another process of the same user, such as one
+/// that this one has started; `None` if it is gone, and off macOS.
+pub fn footprint_of(process: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        rusage_v4(process).map(|u| u.ri_phys_footprint)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = process;
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn rusage_v4() -> Option<libc::rusage_info_v4> {
+fn rusage_v4(process: u32) -> Option<libc::rusage_info_v4> {
+    let process = libc::pid_t::try_from(process).ok()?;
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: `info` is a writable buffer of exactly the size of the
     // `rusage_info_v4` struct that flavor `RUSAGE_INFO_V4` fills in (the
-    // struct is all `u64`/`u8`, so zeroed is a valid value). `getpid` has no
-    // preconditions. On a non-zero return the buffer is ignored.
+    // struct is all `u64`/`u8`, so zeroed is a valid value). Any number may be
+    // asked for. On a non-zero return the buffer is ignored.
     unsafe {
         let rc = libc::proc_pid_rusage(
-            libc::getpid(),
+            process,
             libc::RUSAGE_INFO_V4,
             info.as_mut_ptr().cast(),
         );

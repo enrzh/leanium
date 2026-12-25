@@ -4,15 +4,17 @@
 //! Elsewhere nothing can be opened.
 //!
 //! What a page says about its sound is read here first ([`Config::parse`]) and
-//! only what is known goes on to the system, in a description made here.
+//! only what is known goes on to the system, in a description made here. Any
+//! process may do that; a [`Decoder`] is only for one behind
+//! [`confine_decoder`](crate::confine_decoder), all others use `lean_decode`.
 
 #[cfg(target_os = "macos")]
 pub use mac::Decoder;
 #[cfg(not(target_os = "macos"))]
 pub use none::Decoder;
 
-/// The longest description, and packet, that is looked at.
-const MAX_CONFIG: usize = 64;
+/// The longest description that is looked at.
+pub const MAX_CONFIG: usize = 64;
 /// A packet has at most 6144 bits for each of its channels.
 pub const MAX_PACKET: usize = 8192;
 
@@ -122,6 +124,11 @@ impl Config {
         })
     }
 
+    /// The description as it came.
+    pub fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
     /// Samples per second.
     pub fn rate(&self) -> u32 {
         self.rate
@@ -181,6 +188,12 @@ fn mix(from: &[i16], channels: usize, to: &mut Vec<i16>) {
         };
         to.extend([side(1, 3), side(2, 4)]);
     }
+}
+
+/// Loads the framework, for a process that is about to be fenced in.
+#[cfg(target_os = "macos")]
+pub(crate) fn load() -> bool {
+    mac::loaded()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -277,6 +290,10 @@ mod mac {
     fn api() -> Option<&'static Api> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
         API.get_or_init(load).as_ref()
+    }
+
+    pub(super) fn loaded() -> bool {
+        api().is_some()
     }
 
     fn load() -> Option<Api> {

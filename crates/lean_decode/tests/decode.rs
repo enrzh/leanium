@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lean_decode::audio::Decoder;
-use lean_decode::{decode_avif, end_idle};
+use lean_decode::{aac, decode_avif, end_idle, memory};
 use lean_ipc::control::{greet, Role, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::media::BUILD;
@@ -47,18 +47,18 @@ fn end(process: u32) {
 #[test]
 fn a_picture() {
     let _alone = alone();
-    // The second one gets the process of the first.
+    // The second one gets the process of the first, which is of the same site.
     for _ in 0..2 {
-        let p = decode_avif(RED_BLUE, 33, 17, 33 * 17 * 4).expect("decodes");
+        let p = decode_avif(RED_BLUE, 33, 17, 33 * 17 * 4, Some("a.test")).expect("decodes");
         assert_eq!(p.len(), 33 * 17 * 4);
         assert!(p[0] > 250 && p[2] < 5 && p[3] == 255, "{:?}", &p[..4]);
     }
-    assert!(decode_avif(b"no picture at all", 4, 4, 1 << 20).is_none());
-    assert!(decode_avif(RED_BLUE, 0, 17, 1 << 20).is_none());
+    assert!(decode_avif(b"no picture at all", 4, 4, 1 << 20, Some("a.test")).is_none());
+    assert!(decode_avif(RED_BLUE, 0, 17, 1 << 20, Some("a.test")).is_none());
     // Larger than allowed.
-    assert!(decode_avif(RED_BLUE, 4, 4, 16).is_none());
+    assert!(decode_avif(RED_BLUE, 4, 4, 16, Some("a.test")).is_none());
     end_idle();
-    assert!(decode_avif(RED_BLUE, 33, 17, 1 << 20).is_some());
+    assert!(decode_avif(RED_BLUE, 33, 17, 1 << 20, Some("a.test")).is_some());
 }
 
 #[test]
@@ -89,11 +89,55 @@ fn a_crash_costs_one_medium() {
     assert_ne!(lost.process(), other.process());
     end(lost.process().unwrap());
     let mut some = [0; 100];
+    assert!(!lost.is_lost());
     assert_eq!(lost.read(&mut some), 0);
+    assert!(lost.is_lost() && !other.is_lost());
     assert!(!lost.seek(0));
     assert_eq!(lost.process(), None);
     assert_eq!(other.read(&mut some), 100);
-    assert!(decode_avif(RED_BLUE, 33, 17, 1 << 20).is_some());
+    assert!(decode_avif(RED_BLUE, 33, 17, 1 << 20, Some("a.test")).is_some());
+}
+
+/// Only a process that has a site waits for another picture. Two sites never
+/// share one, so the second one adds a process.
+#[test]
+fn sites_do_not_share_processes() {
+    let _alone = alone();
+    let picture = |site| assert!(decode_avif(RED_BLUE, 33, 17, 1 << 20, site).is_some());
+    end_idle();
+    picture(None);
+    assert_eq!(memory(), 0);
+    picture(Some("a.test"));
+    let one = memory();
+    assert!(one > 0);
+    picture(Some("a.test"));
+    assert!(memory() < one * 3 / 2, "{one} {}", memory());
+    picture(Some("a.test|b.test"));
+    assert!(memory() > one * 3 / 2, "{one} {}", memory());
+    // That of another page is not counted here.
+    let _job = lean_sys::Job::begin(7);
+    assert_eq!(memory(), 0);
+    end_idle();
+}
+
+#[test]
+fn packets_and_their_loss() {
+    let _alone = alone();
+    let config = lean_sys::aac::Config::parse(&[0x12, 0x10]).unwrap();
+    let mut sound = aac::Decoder::open(&config).expect("opens");
+    let mut out = Vec::new();
+    // Damage is silence of the right length, and no harm.
+    assert!(!sound.decode(&[], &mut out));
+    for i in 0..32u8 {
+        sound.decode(&vec![i.wrapping_mul(37); 1 + usize::from(i)], &mut out);
+    }
+    assert!(!sound.is_lost());
+    assert_eq!(out.len(), 33 * 2048);
+    assert!(!sound.decode(&vec![0; lean_sys::aac::MAX_PACKET + 1], &mut out));
+    end(sound.process().unwrap());
+    assert!(!sound.decode(&[1], &mut out));
+    assert!(sound.is_lost());
+    assert_eq!(out.len(), 35 * 2048);
 }
 
 #[test]

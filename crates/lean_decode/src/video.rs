@@ -65,6 +65,11 @@ impl Decoder {
         lock(&self.process).as_ref().map(Live::id)
     }
 
+    /// Whether its process has crashed, or was killed for what it did.
+    pub fn is_lost(&self) -> bool {
+        lock(&self.process).is_none()
+    }
+
     /// The picture of one frame, `None` if it is damaged or the film is lost.
     pub fn decode(&mut self, frame: &[u8]) -> Option<Picture> {
         if frame.is_empty() || frame.len() > MAX_FRAME {
