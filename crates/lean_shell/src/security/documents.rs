@@ -181,16 +181,17 @@ impl Documents {
 
     /// Who leads somewhere. An unknown document is a stranger: it has no address
     /// that anybody hears of, and gets the cookies of a stranger.
+    ///
+    /// So is the document around a far frame, whatever the process of the frame says:
+    /// it is of another site. When that one leads the frame, its own process asks.
+    /// Its number only chooses under whose rules the frame is.
     fn initiator(&self, number: u32, form: bool) -> Option<Initiator> {
-        if number == UNKNOWN {
+        if number >= EMBEDDER {
             let (nowhere, first) = (Url::parse("data:,").ok()?, self.first());
             let again = Initiator::again(nowhere, first.security.space());
             return Some(Initiator { sandbox: first.security.tab().clone(), may_save: false, ..again });
         }
-        let by = match number.checked_sub(EMBEDDER) {
-            Some(frame) => Arc::new(self.lock().around.get(&frame)?.judge.clone()),
-            None => self.get(number)?,
-        };
+        let by = self.get(number)?;
         Some(if form { by.security.as_form_initiator() } else { by.security.as_initiator() })
     }
 
@@ -400,6 +401,57 @@ mod tests {
         assert!(stranger.origin.is_opaque() && stranger.url.as_str() == "data:,");
         assert!(all.navigation(UNKNOWN, "https://b.test/", None, false, true).is_none());
         assert!(all.navigation(7, "https://b.test/", None, false, false).is_none());
+    }
+
+    /// The process of a far frame says that the page around it leads the frame to
+    /// that site, or a frame in the frame: with the cookies and the origin of the page
+    /// that would be a request in its name.
+    #[test]
+    fn a_far_frame_does_not_speak_for_the_page_around_it() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bank = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let request = |_| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut from = BufReader::new(stream.try_clone().unwrap());
+                let lines = from.by_ref().lines().map_while(Result::ok);
+                let head: Vec<String> = lines.take_while(|l| !l.is_empty()).map(|l| l.to_ascii_lowercase()).collect();
+                from.read_exact(&mut [0]).unwrap();
+                stream.write_all(b"HTTP/1.1 204 X\r\nconnection: close\r\n\r\n").unwrap();
+                head
+            };
+            [0, 1].map(request)
+        });
+        let client = Arc::new(lean_net::Client::new(lean_net::ClientConfig::default()));
+        let judge = |url: &str| {
+            let security = PageSecurity::new(&Url::parse(url).unwrap(), &[], Some(lean_net::AddressSpace::Loopback));
+            Judge { security, client: client.clone() }
+        };
+        let frames = Documents::new(judge("http://evil.test/"));
+        frames.embed(7, Embedder { judge: judge(&format!("{bank}/page")), sandbox: Vec::new() });
+        let page = EMBEDDER | 7;
+        for form in [false, true] {
+            let by = frames.initiator(page, form).unwrap();
+            assert!(by.origin.is_opaque() && by.url.as_str() == "data:,");
+        }
+        for document in [page, FIRST] {
+            let sent = Want {
+                document,
+                method: "POST".into(),
+                url: format!("{bank}/transfer"),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: b"a".to_vec(),
+                frame: Some(Framed { led_by: page, form: true, ..Framed::default() }),
+                ..Want::default()
+            };
+            // The frame stays as it is, and the one in it stays empty.
+            assert_eq!(frames.fetch(sent).is_ok(), document == page);
+        }
+        for head in server.join().unwrap() {
+            assert!(head[0].starts_with("post /transfer"), "{head:?}");
+            assert!(head.contains(&"origin: null".to_owned()) && !head.iter().any(|l| l.starts_with("referer")), "{head:?}");
+        }
     }
 
     #[test]

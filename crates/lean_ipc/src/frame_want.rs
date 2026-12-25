@@ -20,7 +20,9 @@ pub const UNKNOWN: u32 = u32::MAX;
 /// other. It says the same if the document could not be had.
 pub const FAR: u8 = u8::MAX;
 /// With the number that a far frame has in its own process: the document around
-/// it, which is in another process. Only the browser knows that one.
+/// it, which is in another process. Only the browser knows that one. As
+/// [`Want::document`](crate::want::Want::document) it says that the frame goes on;
+/// nothing is done in the name of that document, see [`Framed::led_by`].
 pub const EMBEDDER: u32 = 1 << 31;
 /// Most sandboxes around the document of a frame, and the longest of them.
 pub const MAX_SANDBOXES: usize = 64;
@@ -34,7 +36,8 @@ const MAX_URL: usize = 64 << 10;
 pub struct Framed {
     /// What the frame and those around it take away: what each allows.
     pub sandbox: Vec<String>,
-    /// The document that leads there.
+    /// The document that leads there. Only one of this process counts; any other is
+    /// taken for [`UNKNOWN`].
     pub led_by: u32,
     /// By a form.
     pub form: bool,
