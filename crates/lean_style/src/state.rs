@@ -48,7 +48,10 @@ impl ElementState {
     /// [`ElementStates::set`] for a host and for elements below the topmost.
     pub const FULLSCREEN: Self = Self(1 << 12);
 
-    pub(crate) const COUNT: usize = 13;
+    /// `:indeterminate`: a checkbox that script has set so.
+    pub const INDETERMINATE: Self = Self(1 << 13);
+
+    pub(crate) const COUNT: usize = 14;
 
     /// Whether all states in `other` are set.
     pub fn contains(self, other: Self) -> bool {

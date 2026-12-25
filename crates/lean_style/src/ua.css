@@ -109,6 +109,11 @@ input[type=checkbox i], input[type=radio i] {
   box-sizing: border-box; width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border-width: 1px; border-style: solid; cursor: default
 }
 input[type=radio i] { margin: 3px 3px 0 5px; border-radius: 50% }
+/* A dash, drawn by the style: painting knows nothing of the state. */
+input[type=checkbox i]:indeterminate {
+  appearance: none; border-color: #0075ff; border-radius: 2.5px;
+  background: linear-gradient(white, white) center / 7px 2px no-repeat #0075ff
+}
 input[type=image i] { padding: 0; border: 0; background: none; cursor: pointer }
 input[type=file i] { border: 0; background: none; padding: 3px 0; width: 19em }
 input[type=range i] { width: 129px; height: 16px; margin: 2px; padding: 0; border: 0; background: none }

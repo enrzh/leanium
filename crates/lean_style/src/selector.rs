@@ -336,7 +336,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         const UNTRACKED: &[&str] = &[
             "visited",
             "target-within",
-            "indeterminate",
             "default",
             "required",
             "optional",
@@ -373,6 +372,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("user-invalid") => PseudoClass::Is(ElementState::USER_INVALID),
             _ if is("target") => PseudoClass::Is(ElementState::TARGET),
             _ if is("checked") => PseudoClass::Checked,
+            _ if is("indeterminate") => PseudoClass::Is(ElementState::INDETERMINATE),
             _ if is("disabled") => PseudoClass::Disabled(true),
             _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
