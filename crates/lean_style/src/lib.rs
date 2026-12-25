@@ -72,8 +72,8 @@ mod wpt_values;
 mod zoom;
 
 pub use anchor::{
-    AnchorFn, AnchorPart, AnchorScope, AreaSpan, Lines, PositionAnchor, PositionArea, PositionTry,
-    TryFlip, TryOption,
+    AnchorFn, AnchorPart, AnchorRoom, AnchorScope, AreaSpan, Lines, PositionAnchor, PositionArea,
+    PositionTry, TryFlip, TryOption,
 };
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,

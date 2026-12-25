@@ -609,12 +609,28 @@ fn with_anchors<T>(cx: &Cx, which: Anchors, run: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The same for a margin or an inset.
+fn side(input: &mut Parser, cx: &Cx, which: Anchors) -> Res<LengthOrAuto> {
+    match with_anchors(cx, which, || length_or_auto(input, cx))? {
+        LengthOrAuto::Length(l) if !crate::anchor::is_small(&l) => err(),
+        v => Ok(v),
+    }
+}
+
+/// The same for a width or a height.
+fn size_with_anchors(input: &mut Parser, cx: &Cx, kind: SizeKind) -> Res<Size> {
+    match with_anchors(cx, Anchors::Size, || length_size(input, cx, kind))? {
+        Size::Length(l) if !crate::anchor::is_small(&l) => err(),
+        v => Ok(v),
+    }
+}
+
 pub(crate) fn margin(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
-    with_anchors(cx, Anchors::Size, || length_or_auto(input, cx))
+    side(input, cx, Anchors::Size)
 }
 
 pub(crate) fn inset(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
-    with_anchors(cx, Anchors::All, || length_or_auto(input, cx))
+    side(input, cx, Anchors::All)
 }
 
 fn intrinsic(s: &str) -> Option<Size> {
@@ -721,9 +737,7 @@ pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    with_anchors(cx, Anchors::Size, || {
-        length_size(input, cx, SizeKind::Plain)
-    })
+    size_with_anchors(input, cx, SizeKind::Plain)
 }
 
 pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
@@ -736,7 +750,7 @@ pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    with_anchors(cx, Anchors::Size, || length_size(input, cx, SizeKind::Max))
+    size_with_anchors(input, cx, SizeKind::Max)
 }
 
 pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {

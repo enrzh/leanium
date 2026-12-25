@@ -5218,10 +5218,12 @@ fn anchors_and_areas() {
         assert_eq!(computed(&css, "position-area"), own, "{value}");
     }
     let many = vec!["--a"; 1000].join(",");
+    let long = format!("--{}", "a".repeat(2000));
     for (property, value) in [
         ("anchor-name", "foo"),
         ("anchor-name", "--foo --bar"),
-        ("anchor-name", &many),
+        ("anchor-name", many.as_str()),
+        ("anchor-name", long.as_str()),
         ("anchor-scope", "none, --a"),
         ("position-anchor", "--a, --b"),
         ("position-area", "none none"),
@@ -5308,6 +5310,12 @@ fn functions_about_anchors() {
         assert_eq!(check(property, value), want, "{property}: {value}");
     }
     let deep = format!("{}1px{}", "anchor(top, ".repeat(5000), ")".repeat(5000));
+    // Each box works it out for itself.
+    let row = |n: usize| format!("min({})", vec!["min(1%, 2px)"; n].join(","));
+    let long = |n: usize| format!("calc(anchor(top) + max({}))", vec![row(100); n].join(","));
+    let valid = |v: &str| check("top", v) != DeclarationCheck::Invalid;
+    assert!(valid(&long(2)) && !valid(&long(100)));
+    assert!(valid(&long(100).replace("anchor(top)", "1px")));
     for (property, value) in [
         ("top", "anchor()"),
         ("top", "anchor(--a)"),
@@ -5339,7 +5347,7 @@ fn answers_about_anchors() {
     let with = |css: &str| {
         let s = inline(css);
         assert!(s.has_anchor_functions(), "{css}");
-        s.with_anchors(&mut |id, f| match (f.name.as_deref(), f.part) {
+        let answer = &mut |id: PropertyId, f: &AnchorFn| match (f.name.as_deref(), f.part) {
             (Some("--none"), _) => None,
             (_, AnchorPart::Side(AnchorSide::Top)) => {
                 Some(if id == PropertyId::Top { 7.0 } else { 0.0 })
@@ -5347,7 +5355,8 @@ fn answers_about_anchors() {
             (_, AnchorPart::Share(v)) => Some(v * 100.0),
             (_, AnchorPart::Size(_)) => Some(-20.0),
             _ => None,
-        })
+        };
+        s.with_anchors(None, &mut 1000, answer)
     };
     for (css, want) in [
         ("top: anchor(top)", px(7.0)),
@@ -5379,8 +5388,28 @@ fn answers_about_anchors() {
     let zoomed = p.map.zoomed(&p.doc).unwrap();
     let s = zoomed.get(p.node("x")).unwrap();
     assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
-    let s = s.with_anchors(&mut |_, _| Some(8.0));
+    let s = s.with_anchors(None, &mut 1000, &mut |_, _| Some(8.0));
     assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
+
+    // With something that percentages are of, nothing of the calculation is
+    // left, but it costs as much as it is long.
+    let css = "top: calc(anchor(top) + 10%); left: calc(anchor(--none top, 5px) + 10%);\
+         margin-top: calc(anchor-size(width) + 10%); width: calc(anchor-size() + 10%)";
+    let room = AnchorRoom {
+        width: 100.0,
+        height: 200.0,
+        margin: 300.0,
+    };
+    let mut left = 1000;
+    let s = inline(css).with_anchors(Some(room), &mut left, &mut |_, f| {
+        f.name.is_none().then_some(1.0)
+    });
+    assert_eq!((&s.layout.top, &s.layout.left), (&px(21.0), &px(15.0)));
+    assert_eq!(s.layout.margin_top, px(31.0));
+    assert_eq!(s.layout.width, Size::Length(LengthPercentage::Px(11.0)));
+    assert!(left < 1000);
+    let s = inline(css).with_anchors(Some(room), &mut 0, &mut |_, _| Some(1.0));
+    assert_eq!(s.layout.top, LengthOrAuto::Auto);
 }
 
 #[test]
