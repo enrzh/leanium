@@ -142,7 +142,7 @@ impl Dialogs {
 /// How a dialog names who asks.
 pub(crate) fn named(origin: &Origin) -> String {
     match origin {
-        Origin::Tuple { scheme, host, port } => match (scheme.as_str(), port) {
+        Origin::Tuple { scheme, host, port } => match (scheme.as_str(), *port) {
             ("http", 80) | ("https", 443) => host.clone(),
             _ => format!("{host}:{port}"),
         },
