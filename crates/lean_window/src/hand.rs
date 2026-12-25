@@ -147,12 +147,12 @@ pub fn tell(update: Update) -> Option<Tell> {
             if to.download.is_some() || to.url.len() > MAX_URL {
                 return None;
             }
+            let by = led_by(&to);
             let post = match to.post {
                 Some(body) if !body.files.is_empty() || body.bytes.len() > MAX_PASTE || body.kind.len() > MAX_TITLE => return None,
                 body => body.map(|b| (b.kind, b.bytes)),
             };
             let form = to.initiator.as_ref().is_some_and(|by| by.form.is_some());
-            let by = led_by(&to);
             Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0, by }
         }
         Update::Reload(_) => Tell::Reload,
