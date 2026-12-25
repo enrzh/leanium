@@ -29,7 +29,7 @@ const TAB_MAX: f32 = 220.0;
 const NEW_TAB: f32 = 34.0;
 /// Width of a button of the toolbar.
 pub(crate) const BUTTON: f32 = 32.0;
-const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
+pub(crate) const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
 
 const STRIP: Color = Color::rgb(222, 225, 230);
 const SURFACE: Color = Color::rgb(255, 255, 255);

@@ -30,7 +30,8 @@ usage: leanium-window [OPTIONS] [URL]
 
   --size WxH          window size in CSS px (default 1280x800)
   --scale N           device pixels per CSS px instead of the display's factor
-  --search-url URL    search engine; %s stands for the search term
+  --search-url URL    search engine; %s stands for the search term, instead of
+                      the one in the settings
   --http-cache-mb N   size of the HTTP cache (default 8, 0 turns it off)
   --no-images         do not load images
   --local-only        contact this machine only; no other host is found (for
@@ -53,6 +54,10 @@ usage: leanium-window [OPTIONS] [URL]
   --recover PROGRAM   with --script: after a crash, PROGRAM is started with the
                       tabs. Without --script the window itself is; private ones
                       too, as the tabs are only kept in memory
+
+In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
+about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
+bookmarks file, about:settings shows the settings.
 
 Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
 
@@ -125,6 +130,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--search-url" => {
                 a.options.search_url = value()?;
+                a.options.search_given = true;
                 if !a.options.search_url.contains("%s") {
                     return Err("--search-url needs %s in it".into());
                 }
@@ -426,8 +432,7 @@ impl App {
             browser.set_reduced_motion(lean_sys::reduces_motion());
         }
         match &self.args.url {
-            // There are the tabs from before a crash.
-            _ if browser.tab_count().0 > 0 => {}
+            // It comes on top of tabs that are there again.
             Some(input) => {
                 let search = &self.args.options.search_url;
                 // A relative path is a file if there is one.
@@ -440,7 +445,12 @@ impl App {
                 let url = url.or_else(|| lean_window::urlbar::interpret(input, search));
                 browser.open_tab(url.as_deref().unwrap_or("about:newtab"), false, now);
             }
-            None if !scripted => browser.open_tab("about:newtab", false, now),
+            // There are the tabs from before.
+            None if browser.tab_count().0 > 0 => {}
+            None if !scripted => {
+                let start = browser.start_page();
+                browser.open_tab(start.as_deref().unwrap_or("about:newtab"), false, now);
+            }
             None => {}
         }
         self.open = Some(Open {

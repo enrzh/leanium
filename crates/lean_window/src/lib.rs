@@ -13,6 +13,8 @@
 //! * [`page`] runs each page, a [`lean_shell::session::PageSession`], on a
 //!   thread of its own and records display lists into a [`scene`]. However busy
 //!   its scripts are, scrolling goes on: [`raster`] threads paint the tiles.
+//! * Bookmarks, settings and the tabs to open again are kept in the profile
+//!   (`settings`, `bookmarks`, `import`).
 //! * [`tiles`], [`scroll`], [`history`], [`urlbar`] and [`ui`] are
 //!   the parts, testable without a window.
 //! * Tabs in the background give up what they hold in steps; see [`TabState`].
@@ -25,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bookmarks;
 pub mod browser;
 mod clipboard;
 pub mod downloads;
@@ -32,6 +35,7 @@ mod fixed;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod history;
+mod import;
 pub mod input;
 mod keep;
 mod lifecycle;
@@ -45,6 +49,7 @@ pub mod scene;
 pub mod script;
 pub mod sealed;
 pub mod scroll;
+mod settings;
 pub mod stats;
 pub mod threads;
 pub mod tiles;

@@ -1,0 +1,143 @@
+//! What the user keeps in the profile: settings, bookmarks, and the tabs to
+//! open again.
+
+use lean_net::Profile;
+use lean_shell::session::Navigation;
+
+use crate::bookmarks::{self, Bookmarks};
+use crate::pages::{data_url, escape, STYLE};
+use crate::recover::Saved;
+
+const HEAD: &str = "leanium-settings 1";
+const MAX_FILE: usize = 64 << 10;
+/// Bytes of the list of tabs, more than [`Saved::to_bytes`] ever makes.
+const MAX_SESSION: usize = 4 << 20;
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Settings {
+    /// Search engine; `%s` stands for the search term.
+    pub search: Option<String>,
+    /// Opened when the window starts without anything else to show.
+    pub start_page: Option<String>,
+    pub restore_tabs: bool,
+}
+
+impl Settings {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = format!("{HEAD}\n");
+        for (key, value) in [("search", &self.search), ("start-page", &self.start_page)] {
+            if let Some(v) = value {
+                out.push_str(&format!("{key} {v}\n"));
+            }
+        }
+        if self.restore_tabs {
+            out.push_str("restore-tabs on\n");
+        }
+        out.into_bytes()
+    }
+
+    fn parse(bytes: &[u8]) -> Settings {
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines = text.lines();
+        let mut s = Settings::default();
+        if lines.next() != Some(HEAD) {
+            return s;
+        }
+        for (key, value) in lines.filter_map(|l| l.split_once(' ')) {
+            match key {
+                "search" => s.search = Some(value.to_owned()).filter(|v| v.contains("%s")),
+                "start-page" => s.start_page = Some(value.to_owned()),
+                "restore-tabs" => s.restore_tabs = value == "on",
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Store {
+    pub settings: Settings,
+    pub bookmarks: Bookmarks,
+}
+
+impl Store {
+    pub fn load(profile: &Profile) -> Store {
+        let settings = profile.read_own("settings", MAX_FILE).map(|b| Settings::parse(&b));
+        let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
+        Store { settings: settings.unwrap_or_default(), bookmarks: marks.unwrap_or_default() }
+    }
+
+    /// False if nothing is kept beyond this window.
+    pub fn keep_settings(&self, profile: &Profile) -> bool {
+        if !self.settings.restore_tabs {
+            let _ = profile.remove_own("session");
+        }
+        profile.write_own("settings", &self.settings.to_bytes()).is_ok()
+    }
+
+    /// The same for the bookmarks.
+    pub fn keep_bookmarks(&self, profile: &Profile) -> bool {
+        profile.write_own("bookmarks", &self.bookmarks.to_bytes()).is_ok()
+    }
+
+    /// The tabs to open again, if the user wants that.
+    pub fn session(&self, profile: &Profile) -> Option<Saved> {
+        if !self.settings.restore_tabs {
+            return None;
+        }
+        let bytes = profile.read_own("session", MAX_SESSION)?;
+        let mut saved = Saved::receive(&bytes[..]);
+        // What was crashes then does not count now, and a tab without an
+        // address has nothing to come back with.
+        saved.crashes.clear();
+        let before = saved.tabs.iter().take(saved.active).filter(|t| t.url.is_empty()).count();
+        saved.tabs.retain(|t| !t.url.is_empty());
+        saved.active = saved.active.saturating_sub(before).min(saved.tabs.len().saturating_sub(1));
+        Some(saved)
+    }
+
+    /// The pages that this makes. Only the user opens them: what a page leads
+    /// to has an initiator, and stays empty.
+    pub fn page(&self, to: &Navigation) -> Option<String> {
+        if to.initiator.is_some() {
+            None
+        } else if to.url.eq_ignore_ascii_case("about:bookmarks") {
+            Some(self.bookmarks.page())
+        } else if to.url.eq_ignore_ascii_case("about:settings") {
+            Some(self.settings_page())
+        } else {
+            None
+        }
+    }
+
+    fn settings_page(&self) -> String {
+        let s = &self.settings;
+        let row = |name: &str, value: &str, how: &str| {
+            format!("<p><b>{name}</b>: {}<br><small>about:settings?{how}</small></p>", escape(value))
+        };
+        data_url(&format!(
+            "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
+             <p>To change one, type the line under it in the address bar.</p>{}{}{}",
+            row("Search engine", s.search.as_deref().unwrap_or("default"), "search=https://host/?q=%s"),
+            row("Start page", s.start_page.as_deref().unwrap_or("new tab"), "start-page=https://host/"),
+            row("Open the last tabs again", if s.restore_tabs { "on" } else { "off" }, "restore-tabs=on"),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_come_back() {
+        let s = Settings {
+            search: Some("https://s.test/?q=%s".into()),
+            start_page: Some("https://a.test/".into()),
+            restore_tabs: true,
+        };
+        assert_eq!(Settings::parse(&s.to_bytes()), s);
+        assert_eq!(Settings::parse(b"garbage\nrestore-tabs on"), Settings::default());
+    }
+}
