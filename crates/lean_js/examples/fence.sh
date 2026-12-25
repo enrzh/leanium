@@ -74,11 +74,15 @@ codesign --force --sign - --options runtime --entitlements "$dir/app.plist" "$di
 codesign --force --sign - "$dir/Fence.app"
 
 mkdir "$dir/files"
+# Of the program, not of `tee`: 0 is good, 1 shows a missing fence or nothing at
+# all, 2 has a kind that does not work.
+set -o pipefail
+code=0
 "$dir/Fence.app/Contents/MacOS/fence" run --dir "$dir/files" --regions \
-    --exe "hard=none=$dir/hard" \
+    --exe "hard=hardened=$dir/hard" \
     --exe "hard+own=own=$dir/hard" \
     --exe "app=app=$dir/Page.app/Contents/MacOS/fence" \
-    --service $service "$@" 2>&1 | tee "$dir/report.txt"
+    --service $service "$@" 2>&1 | tee "$dir/report.txt" || code=$?
 
 {
     echo
@@ -89,3 +93,4 @@ mkdir "$dir/files"
         done
     done
 } | tee -a "$dir/report.txt"
+exit $code

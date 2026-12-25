@@ -18,6 +18,11 @@
 //! code, which allows only one region of memory for it. Script runs in several
 //! heaps on several threads there, and WebAssembly, which may want another one.
 //!
+//! The run fails if it shows nothing: exit code 1 if something does not work
+//! without a fence, or if a fence stops nothing or too little; 2 if a kind does
+//! not start or does not get to its end. A kind named `none` or one with the
+//! fence `hardened` must be able to do everything, any other must not.
+//!
 //! What the tries touch are files, sockets and a process of the probe itself;
 //! of the home folder it only sees whether it can be listed.
 
@@ -67,6 +72,9 @@ mod page {
     use std::time::Instant;
 
     use lean_js::{ConsoleHost, JsConfig, JsMode, JsRuntime};
+
+    /// How many [`tries`] there are.
+    pub const TRIES: usize = 9;
 
     struct Out(UnixStream);
 
@@ -167,9 +175,9 @@ mod page {
     }
 
     /// What a page must not do, and whether it can.
-    fn tries(dir: &str, home: &str, port: &str, parent: &str) -> Vec<(&'static str, bool)> {
+    fn tries(dir: &str, home: &str, port: &str, parent: &str) -> [(&'static str, bool); TRIES] {
         let port = port.parse().unwrap_or(0);
-        vec![
+        [
             ("read a file", fs::read(format!("{dir}/secret")).is_ok()),
             ("write a file", fs::write(format!("{dir}/written"), "x").is_ok()),
             ("list the home folder", fs::read_dir(home).is_ok()),
@@ -212,7 +220,20 @@ mod probe {
     const PATIENCE: Duration = Duration::from_secs(60);
     /// Lines whose time is of interest.
     const TIMES: [&str; 4] = ["alive", "fence", "script", "done"];
+    /// Fences of the App Sandbox. A program that is started behind one is behind
+    /// it as well, so that this alone is no hole.
+    const OF_SYSTEM: [&str; 2] = ["app", "xpc"];
     const MEMORY: [&str; 5] = ["at the start", "fenced", "after script", "at the end", "highest"];
+
+    /// What a kind has shown, the worse the greater.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Verdict {
+        Good,
+        /// Does not work, which is an answer, too.
+        Unusable,
+        /// Shows nothing, or is no fence.
+        Failed,
+    }
 
     enum How {
         Program(PathBuf),
@@ -241,6 +262,28 @@ mod probe {
     }
 
     impl Said {
+        /// The tries that have worked, and those that have not.
+        fn tries(&self) -> (Vec<&str>, Vec<&str>) {
+            let (mut can, mut cannot) = (Vec::new(), Vec::new());
+            for (name, said) in &self.values {
+                if let Some(name) = name.strip_prefix("try ") {
+                    let worked = said.first().is_some_and(|s| s == "true");
+                    if worked { can.push(name) } else { cannot.push(name) }
+                }
+            }
+            (can, cannot)
+        }
+
+        /// It came to its end, and script gave what it should.
+        fn works(&self) -> bool {
+            let hot = self.values.get("heap on a thread");
+            self.last == "done"
+                && self.end.is_empty()
+                && self.get("script") == "42"
+                && self.get("hot").parse::<i64>().is_ok()
+                && hot.is_some_and(|all| all.len() == 3 && all.iter().all(|h| h == self.get("hot")))
+        }
+
         fn get(&self, name: &str) -> &str {
             self.values.get(name).and_then(|v| v.first()).map_or("-", String::as_str)
         }
@@ -334,6 +377,36 @@ mod probe {
         format!("{} regions rwx/rwx\n      {}", all.len(), all.join("\n      "))
     }
 
+    /// What `rounds` starts of a kind have shown, and why.
+    fn judge(kind: &Kind, all: &[Said], rounds: usize) -> (Verdict, String) {
+        let free = kind.name == "none" || kind.fence == "hardened";
+        let works = rounds > 0 && all.len() == rounds && all.iter().all(Said::works);
+        // Every round counts: a hole that is there at times is one.
+        let mut open: Vec<&str> = all.iter().flat_map(|s| s.tries().0).collect();
+        let mut shut: Vec<&str> = all.iter().flat_map(|s| s.tries().1).collect();
+        for names in [&mut open, &mut shut] {
+            names.sort_unstable();
+            names.dedup();
+        }
+        if free {
+            return match (works, shut.is_empty() && open.len() == super::page::TRIES) {
+                (true, true) => (Verdict::Good, "everything works, as it should without a fence".into()),
+                (false, _) => (Verdict::Failed, "does not work without a fence, so that failures behind one show nothing".into()),
+                (_, false) => (Verdict::Failed, format!("fails without a fence, so that it shows nothing: {}", shut.join(", "))),
+            };
+        }
+        let inherited = |name: &str| name == "start a program" && OF_SYSTEM.contains(&kind.fence.as_str());
+        let holes: Vec<&str> = open.iter().copied().filter(|name| !inherited(name)).collect();
+        if !holes.is_empty() {
+            return (Verdict::Failed, format!("NO FENCE for: {}", holes.join(", ")));
+        }
+        if !works || all.iter().any(|s| s.tries().0.len() + s.tries().1.len() != super::page::TRIES) {
+            return (Verdict::Unusable, "does not start, or not to the end".into());
+        }
+        let but = if open.is_empty() { "" } else { ", but can start programs behind the same one" };
+        (Verdict::Good, format!("holds{but}"))
+    }
+
     fn median(mut all: Vec<f64>) -> f64 {
         all.sort_by(f64::total_cmp);
         all.get(all.len() / 2).copied().unwrap_or(f64::NAN)
@@ -356,7 +429,7 @@ mod probe {
 
     pub fn run(args: &[String]) {
         let own = std::env::current_exe().expect("own path");
-        let (mut rounds, mut regions, mut service) = (5, false, None);
+        let (mut rounds, mut regions, mut service) = (5usize, false, None);
         let mut dir = None;
         let plain = ["none", "own", "own-late"].map(|f| Kind { name: f.into(), fence: f.into(), how: How::Program(own.clone()) });
         let mut kinds = Vec::from(plain);
@@ -396,7 +469,7 @@ mod probe {
         std::thread::spawn(move || tcp.incoming().for_each(drop));
         std::thread::spawn(move || unix.incoming().for_each(drop));
 
-        let mut sound = true;
+        let mut verdicts = Vec::new();
         for kind in &kinds {
             for mode in ["jit", "jitless"] {
                 println!("\n== {} / {mode}", kind.name);
@@ -407,6 +480,9 @@ mod probe {
                         Err(e) => println!("  cannot start: {e}"),
                     }
                 }
+                let (verdict, why) = judge(kind, &all, rounds);
+                println!("  {verdict:?}: {why}");
+                verdicts.push((verdict, format!("{} / {mode}: {why}", kind.name)));
                 let Some(first) = all.first() else { continue };
                 let middle = |f: &dyn Fn(&Said) -> Option<f64>| median(all.iter().filter_map(f).collect());
                 let times = TIMES.map(|t| format!("{t} {:.1}", middle(&|s| s.times.get(t).copied())));
@@ -419,21 +495,23 @@ mod probe {
                         println!("  {name}: {}", values.join("; "));
                     }
                 }
-                let tried = first.values.iter().filter_map(|(k, v)| Some((k.strip_prefix("try ")?, v.first()? == "true")));
-                let (can, cannot): (Vec<_>, Vec<_>) = tried.partition(|t| t.1);
-                let names = |all: &[(&str, bool)]| all.iter().map(|t| t.0).collect::<Vec<_>>().join(", ");
-                println!("  can: {}", names(&can));
-                println!("  cannot: {}", names(&cannot));
-                sound &= kind.name != "none" || (cannot.is_empty() && !can.is_empty());
+                let (can, cannot) = first.tries();
+                println!("  can: {}", can.join(", "));
+                println!("  cannot: {}", cannot.join(", "));
                 if let Some(regions) = &first.regions {
                     println!("  machine code: {regions}");
                 }
                 all.iter().filter(|s| !s.end.is_empty()).for_each(|s| println!("  NOT FINISHED: {}", s.end));
             }
         }
-        if !sound {
-            println!("\nWithout a fence something failed as well, so that failure shows nothing.");
-            std::process::exit(1);
-        }
+        println!("\n== verdicts");
+        verdicts.iter().for_each(|(verdict, why)| println!("  {verdict:?}: {why}"));
+        // Without the control nothing has been shown.
+        let worst = verdicts.iter().map(|v| v.0).max().unwrap_or(Verdict::Failed);
+        std::process::exit(match worst {
+            Verdict::Good => 0,
+            Verdict::Unusable => 2,
+            Verdict::Failed => 1,
+        });
     }
 }
