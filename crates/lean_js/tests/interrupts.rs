@@ -144,6 +144,42 @@ fn nothing_is_left_at_work() {
     }
 }
 
+/// A heap fills in script that other script has called through the engine. All of
+/// it ends, though only the innermost is told, and the next task is like any.
+#[test]
+fn a_heap_fills_in_a_nested_call() {
+    for (name, before, call) in [
+        ("listener", "d.addEventListener('x', fill); d.addEventListener('x', () => ran += 'second')", "d.dispatchEvent(new Event('x'))"),
+        ("click", "d.onclick = fill; document.body.onclick = () => ran += 'second'", "d.click()"),
+        ("listener in a listener", "d.addEventListener('y', fill); d.addEventListener('x', () => { try { d.dispatchEvent(new Event('y')) } finally { ran += 'inner' } })", "d.dispatchEvent(new Event('x'))"),
+        ("node filter", "w = document.createTreeWalker(document, 1, () => { fill(); return 1 })", "w.nextNode()"),
+        ("reaction", "customElements.define('x-n', class extends HTMLElement { connectedCallback() { fill() } })", "d.append(document.createElement('x-n'))"),
+        ("upgrade", "customElements.define('x-m', class extends HTMLElement { constructor() { super(); fill() } })", "d.innerHTML = '<x-m></x-m><x-m></x-m>'"),
+        ("default policy", "trustedTypes.createPolicy('default', { createScript(x) { fill(); return x } })", "document.createElement('script').text = 'x'"),
+        ("written script", "0", "document.write('<script>fill()</script>')"),
+        ("getter", "o = { get capture() { fill() } }", "d.addEventListener('z', () => {}, o)"),
+        ("frame", "frames[0].document.body.onclick = fill", "frames[0].document.body.click()"),
+        ("frame that calls back", "frames[0].fill = fill; frames[0].eval('call = () => { try { fill() } finally { parent.ran += \"inner\" } }')", "frames[0].call()"),
+    ] {
+        let types = if name == "default policy" { Required } else { Free };
+        let (mut js, _) = page(types, JsConfig { max_old_space: Some(24 << 20), ..JsConfig::default() });
+        run(&mut js, "stop = true; a = []; fill = () => { ran += 'full'; if (stop) for (;;) a.push(new Array(1e4).fill({})) }; 0");
+        assert_eq!(run(&mut js, &format!("{before}; ran = ''; 0")), "0", "{name}");
+        // Twice, as what is left of the first may only show then.
+        for round in 0..2 {
+            let said = run(&mut js, &format!("ran = ''; setTimeout(() => ran += 'timer'); try {{ {call} }} catch {{ ran += 'caught' }} finally {{ ran += 'finally' }} ran += 'after'; 0"));
+            assert_eq!(said, "!script exceeded the heap limit", "{name} {round}");
+            assert_eq!(run(&mut js, "a = []; ran"), "full", "{name} {round}");
+            js.run_until_idle(Duration::from_secs(1));
+            assert_eq!(run(&mut js, "ran"), "fulltimer", "{name} {round}");
+            assert_eq!(run(&mut js, "ran = ''; e = new Event('n'); d.addEventListener('n', () => ran += e.eventPhase, { once: true }); d.dispatchEvent(e); ran + e.eventPhase + window.event"), "20undefined", "{name} {round}");
+        }
+        // The same call goes through once there is room.
+        let said = run(&mut js, &format!("stop = false; ran = ''; try {{ {call} }} catch (e) {{ ran += 'caught ' + e }} finally {{ ran += 'finally' }} ran"));
+        assert!(said.starts_with("full") && said.ends_with("finally") && !said.contains("caught"), "{name}: {said}");
+    }
+}
+
 /// The getters of a value that is stored.
 #[test]
 fn a_transaction_goes_on() {
