@@ -1354,7 +1354,7 @@ impl<'a> Engine<'a> {
                     true => self.least_width(id, w, e),
                     false => e.x(),
                 };
-                let v = self.sized(id, &l.min_width, own, w, &e, 0);
+                let v = self.sized(id, &l.min_width, own, w, e, 0);
                 Some(if content_box { v - e.x() } else { v }.max(0.0))
             }
         };
@@ -1368,7 +1368,7 @@ impl<'a> Engine<'a> {
                     }
                     false => e.y(),
                 };
-                let v = self.sized(id, &l.min_height, own, h, &e, 1);
+                let v = self.sized(id, &l.min_height, own, h, e, 1);
                 Some(if content_box { v - e.y() } else { v }.max(0.0))
             }
         };

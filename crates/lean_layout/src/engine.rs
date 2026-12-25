@@ -332,6 +332,8 @@ pub mod rare {
     pub const SHIFTS: u8 = 32;
     /// `justify-self` or `justify-items`.
     pub const SIDES: u8 = 64;
+    /// A padding that depends on the width of the containing block.
+    pub const PARTS: u8 = 128;
 
     #[cold]
     pub fn of(st: &ComputedStyle) -> u8 {
@@ -342,6 +344,10 @@ pub mod rare {
             basis || crate::sized::has_height(st) || sizes.iter().any(|s| s.calc_size().is_some());
         let given = |a: Align| !matches!(a, Align::Auto | Align::Normal);
         let sides = given(st.rare.justify_self) || given(st.rare.justify_items);
+        let p = st.padding();
+        let parts = [p.top, p.right, p.bottom, p.left]
+            .iter()
+            .any(|v| v.has_percent());
         let bit = |on: bool, bit: u8| if on { bit } else { 0 };
         KNOWN
             | bit(calculated, CALCULATED)
@@ -350,6 +356,7 @@ pub mod rare {
             | bit(crate::update::has_columns(st), COLUMNS)
             | bit(crate::build::content_shift(st).is_some(), SHIFTS)
             | bit(sides, SIDES)
+            | bit(parts, PARTS)
     }
 }
 
@@ -667,6 +674,10 @@ impl<'a> Engine<'a> {
         e: &Edges,
     ) -> f32 {
         let l = &self.st(id).layout;
+        let none = |s: &Dim| matches!(s, Dim::Auto | Dim::None);
+        if none(&l.min_width) && none(&l.max_width) {
+            return w.max(0.0).max(e.x());
+        }
         // `fit-content()` stays between the content sizes even if its argument
         // refers to nothing yet.
         let fits = |s: &Dim| matches!(s.within(), Some((Within::FitContent, _)));
@@ -1235,6 +1246,9 @@ impl<'a> Engine<'a> {
             self.forget(id);
             return v;
         }
+        if self.rare(id) & rare::PARTS == 0 {
+            return (min, max);
+        }
         let p = self.st(id).padding();
         if !(p.left.has_percent() || p.right.has_percent()) {
             return (min, max);
@@ -1537,10 +1551,7 @@ impl<'a> Engine<'a> {
             Kind::Flex | Kind::Grid | Kind::Table | Kind::Control
         ) || b.has(PCT_H | BUTTON)
             || self.rare(id) & (rare::SHIFTS | rare::COLUMNS | rare::CLAMPS) != 0;
-        let p = self.st(id).padding();
-        let relative = [p.top, p.right, p.bottom, p.left]
-            .iter()
-            .any(|v| v.has_percent());
+        let relative = self.rare(id) & rare::PARTS != 0;
         let turned = crate::build::turned_content(&b, self.styles);
         let key = Key {
             w,
