@@ -112,7 +112,7 @@ with this state. The lists are those known on 25 December 2026, not a full audit
 |---|---|
 | A page can end the process: V8 aborts when one call makes an array of more than 2^27 - 1 elements, as `split` does with a string of 134 MB (`lean_js/src/limits.rs`) | none; process isolation confines it |
 | While a heap limit is lowered V8 has no callback for a moment; a full heap ends the process then | `wave25-js-heaps` |
-| Each callback of a batch has a time budget of its own, so 2,000 hold a page for minutes | `wave25-js-heaps` |
+| Each callback of a batch has a time budget of its own, so 2,000 hold a page for minutes | `wave25-js-r3` |
 | Grid templates with more tracks than `taffy` counts end the process | `wave31-limits` |
 | Layout: time that doubles with each level of nested grids and flex containers; gigabytes for repeated line names, nested grids, balanced flex lines and text from style; billions of steps for `rowspan` | `wave31-limits` |
 | SVG: definitions that use each other, selectors inside of a drawing, and patterns, masks and filters have no limit on work or memory | `wave31-svg` |
