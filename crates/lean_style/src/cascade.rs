@@ -3,17 +3,20 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::attr::{self, Attributes};
+use crate::color::Exact;
 use crate::containers::{Question, UNITS};
-use crate::declarations::{Block, Decl, Late, Wide};
+use crate::declarations::{Block, Custom, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
-use crate::parse::{font_units, is_monospace, Cx};
+use crate::parse::Blanks;
+use crate::parse::{font_units, is_monospace, line_of, Cx};
 use crate::properties::*;
-use crate::rules::{Origin, PageMap};
+use crate::rules::{Origin, PageMap, PageSet};
 use crate::scope::OWN_CONTEXT;
 use crate::shorthands::{parse_property, Flow, Property, Shorthand};
 use crate::values::*;
-use crate::vars::{self, CustomProperties, Names};
+use crate::vars::{self, Asked, CustomProperties, CustomValue, Names, Ties, Typing, Values};
 use PropertyId as P;
 
 /// A block that applies to the element.
@@ -24,6 +27,25 @@ struct Matched<'s> {
     context: u32,
     layer: u32,
     block: &'s Block,
+}
+
+/// Those with important declarations, the strongest last.
+fn by_importance<'s>(matched: &[Matched<'s>]) -> Vec<Matched<'s>> {
+    let mut important: Vec<Matched> = matched
+        .iter()
+        .filter(|m| !m.block.important().is_empty())
+        .copied()
+        .collect();
+    // Importance reverses the order of origins, contexts and layers.
+    important.sort_by_key(|m| {
+        (
+            m.origin == Origin::UserAgent,
+            u32::MAX - m.context,
+            m.origin == Origin::Inline,
+            u32::MAX - m.layer,
+        )
+    });
+    important
 }
 
 impl Matched<'_> {
@@ -77,6 +99,10 @@ impl Styler {
         list: &[u32],
         with: With,
     ) -> Computed {
+        let (inline, attributes) = self.with_attributes(inline);
+        if let Some(a) = attributes {
+            a.restart();
+        }
         let is_root = parent == NONE;
         let parent_style = match is_root {
             true => &self.initial,
@@ -147,10 +173,17 @@ impl Styler {
             mode: parent_style.text.writing_mode,
             direction: parent_style.text.direction,
         };
-        let mut cascade = Cascade::new(self, &matched, guess, extra.is_some());
+        let mut cascade = Cascade::new(self, &matched, guess, extra.is_some(), attributes);
         let turns = |id: P| cascade.winner(id).is_some();
         if turns(P::WritingMode) || cascade.has_flow && turns(P::Direction) {
-            let vars = cascade.variables(parent_style);
+            let vars = match cascade.has_types() {
+                false => cascade.variables(parent_style),
+                true => {
+                    let cx = Resolver::new(&cascade, parent_style, &None, is_root).values;
+                    let none = PageSet::default();
+                    cascade.typed(parent_style, &cx, is_root, &none).0
+                }
+            };
             let mut resolver = Resolver::new(&cascade, parent_style, &vars, is_root);
             let own = Flow {
                 direction: match resolver.settle(P::Direction) {
@@ -166,18 +199,36 @@ impl Styler {
             };
             names.add_all(&cascade.names.get());
             if own != guess {
-                cascade = Cascade::new(self, &matched, own, extra.is_some());
+                cascade = Cascade::new(self, &matched, own, extra.is_some(), attributes);
             }
         }
+        let typed = cascade.has_types();
+        let mut banned = PageSet::default();
+        let mut ties = Ties::default();
         let mut style = ComputedStyle {
             text: parent_style.text.clone(),
-            custom: cascade.variables(parent_style),
+            custom: match typed {
+                false => cascade.variables(parent_style),
+                // The font size may refer to some.
+                true => {
+                    let cx = Resolver::new(&cascade, parent_style, &None, is_root).values;
+                    let (set, found) = cascade.typed(parent_style, &cx, is_root, &banned);
+                    ties = found;
+                    set
+                }
+            },
             ..self.initial.clone()
         };
+        if let Some((_, Decl::Late(_, l))) = cascade.winner(P::FontSize).filter(|_| typed) {
+            let r = Resolver::new(&cascade, parent_style, &style.custom, is_root);
+            banned = ties.cycle(&l.text, false, &mut Known::new(&r));
+        }
 
         // The family decides which default size keywords refer to, and the
         // size must be known before other relative lengths.
         let mut font = Resolver::new(&cascade, parent_style, &style.custom, is_root);
+        // For the font, a line is one of the parent.
+        font.own_line = true;
         font.explicit = Some(&explicit);
         font.apply(P::FontFamily, &mut style);
         let mono = is_monospace(&style.text.font_family);
@@ -194,6 +245,7 @@ impl Styler {
         font.values.size_keyword.set(false);
         font.values.size_relative.set(false);
         let (size, keyword) = match font.settle(P::FontSize) {
+            _ if !banned.is_empty() => (inherited, parent_text.size_from_keyword),
             None | Some(Settled::Inherit) => (inherited, parent_text.size_from_keyword),
             Some(Settled::Initial) => (font.values.medium, true),
             Some(Settled::Value(Value::FontSize(v))) => {
@@ -217,25 +269,33 @@ impl Styler {
             rest.apply(P::ColorScheme, &mut style);
         }
         rest.values.dark = style.fine().color_scheme.is_dark(self.dark);
-        // Lengths can depend on this, too.
-        if cascade.winner(P::LineHeight).is_some() {
-            match cascade.is_font_shorthand(P::LineHeight) {
-                true => font.apply(P::LineHeight, &mut style),
-                false => {
-                    rest.apply(P::LineHeight, &mut style);
-                    rest.late.clear();
+        if typed {
+            let cx = &rest.values;
+            let (mut set, ties) = cascade.typed(parent_style, cx, is_root, &banned);
+            if cx.uses_line.get() {
+                // Now that is needed too, and it may refer to some itself.
+                if let Some((_, Decl::Late(_, l))) = cascade.winner(P::LineHeight) {
+                    let r = Resolver::new(&cascade, parent_style, &set, is_root);
+                    let more = ties.cycle(&l.text, true, &mut Known::new(&r));
+                    rest.no_line = !more.is_empty();
+                    banned.extend(more);
                 }
+                rest.vars = set;
+                rest.find_line();
+                set = cascade
+                    .typed(parent_style, &rest.values, is_root, &banned)
+                    .0;
+                rest.late.clear();
             }
-        }
-        rest.values.line.0 = line(&style);
-        if is_root {
-            rest.values.line.1 = rest.values.line.0;
+            rest.vars = set.clone();
+            style.custom = set;
         }
         let mut parts = false;
         for &id in &cascade.touched {
             match id {
-                P::LineHeight | P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
-                P::BackgroundPositionX | P::BackgroundPositionY => parts = true,
+                P::LineHeight if rest.no_line => {}
+                P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
+                P::BackgroundPositionX | P::BackgroundPositionY | P::BaselineShift => parts = true,
                 // The `font` shorthand is relative to the parent as a whole.
                 _ if cascade.is_font_shorthand(id) => font.apply(id, &mut style),
                 _ => rest.apply(id, &mut style),
@@ -245,6 +305,7 @@ impl Styler {
             // They change what the whole has set.
             rest.apply(P::BackgroundPositionX, &mut style);
             rest.apply(P::BackgroundPositionY, &mut style);
+            rest.apply(P::BaselineShift, &mut style);
         }
         cascade.fix_line_widths(&mut style);
         adjust(&mut style, is_root, parent_style);
@@ -295,9 +356,23 @@ impl Styler {
     }
 }
 
+/// Whether units of the font are those of the parent for this property, as the
+/// font is not known without it.
+fn is_of_font(id: PropertyId) -> bool {
+    matches!(
+        id,
+        P::FontWeight
+            | P::FontStyle
+            | P::FontStretch
+            | P::FontSizeAdjust
+            | P::FontFeatureSettings
+            | P::FontVariationSettings
+    )
+}
+
 /// See [`Cx::line`].
 pub(crate) fn line(s: &ComputedStyle) -> f32 {
-    s.text.line_height.px(s.text.font_size)
+    line_of(s.text.line_height, s.text.font_size)
 }
 
 const PROPERTY_COUNT: usize = PropertyId::ALL.len();
@@ -310,17 +385,21 @@ struct Cascade<'s> {
     flow: Flow,
     /// There is a logical property.
     has_flow: bool,
+    /// Some custom properties depend on more than the others.
+    own: bool,
     /// By property: which match won, and its declaration.
     /// The position in `won` and `touched` plus one; 0 is none.
     winners: [u16; PROPERTY_COUNT],
     won: Vec<(Matched<'s>, &'s Decl)>,
     touched: Vec<PropertyId>,
     /// Declarations with custom properties among them, weakest first.
-    custom: Vec<&'s [Decl]>,
+    custom: Vec<(Matched<'s>, &'s [Decl])>,
     /// See [`Computed::names`].
     names: Cell<Names>,
     /// There is a block that will not stay where it is.
     fresh: bool,
+    /// Those that `attr()` asks for.
+    attributes: Option<&'s Rc<Attributes>>,
 }
 
 /// The property a declaration sets, and whether it depended on the flow.
@@ -345,37 +424,31 @@ impl<'s> Cascade<'s> {
         self.won.get(at.wrapping_sub(1)).copied()
     }
 
-    fn new(styler: &'s Styler, matched: &[Matched<'s>], flow: Flow, fresh: bool) -> Self {
+    fn new(
+        styler: &'s Styler,
+        matched: &[Matched<'s>],
+        flow: Flow,
+        fresh: bool,
+        attributes: Option<&'s Rc<Attributes>>,
+    ) -> Self {
         let mut c = Cascade {
             styler,
             matched: matched.to_vec(),
             flow,
             has_flow: false,
+            own: false,
             winners: [0; PROPERTY_COUNT],
             won: Vec::with_capacity(SOME),
             touched: Vec::with_capacity(SOME),
             custom: Vec::new(),
             names: Cell::default(),
             fresh,
+            attributes,
         };
         for m in matched {
             c.take(m, m.block.normal());
         }
-        let mut important: Vec<Matched> = matched
-            .iter()
-            .filter(|m| !m.block.important().is_empty())
-            .copied()
-            .collect();
-        // Importance reverses the order of origins, contexts and layers.
-        important.sort_by_key(|m| {
-            (
-                m.origin == Origin::UserAgent,
-                u32::MAX - m.context,
-                m.origin == Origin::Inline,
-                u32::MAX - m.layer,
-            )
-        });
-        for m in &important {
+        for m in &by_importance(matched) {
             c.take(m, m.block.important());
         }
         c
@@ -387,9 +460,10 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
-                    if matches!(id, P::FontRest | P::BackgroundPosition) {
+                    if matches!(id, P::FontRest | P::BackgroundPosition | P::VerticalAlign) {
                         let covered: &[P] = match id {
                             P::FontRest => Shorthand::font_rest(),
+                            P::VerticalAlign => &[P::BaselineShift],
                             _ => &[P::BackgroundPositionX, P::BackgroundPositionY],
                         };
                         // Those that were set before lose; the others follow
@@ -413,11 +487,12 @@ impl<'s> Cascade<'s> {
                 }
                 None => {
                     custom = true;
+                    self.own |= matches!(d, Decl::Custom(c) if matches!(c.1, CustomValue::Own(_)));
                 }
             }
         }
         if custom {
-            self.custom.push(decls);
+            self.custom.push((*m, decls));
         }
     }
 
@@ -429,7 +504,7 @@ impl<'s> Cascade<'s> {
             // Many elements have the same rules for them, and little else in
             // common.
             let inherited = parent.custom.as_ref();
-            let from = self.custom.iter().map(|d| d.as_ptr() as usize);
+            let from = self.custom.iter().map(|d| d.1.as_ptr() as usize);
             let key: Box<[usize]> =
                 std::iter::once(inherited.map_or(0, |c| Rc::as_ptr(c) as usize))
                     .chain(from)
@@ -439,15 +514,9 @@ impl<'s> Cascade<'s> {
                 known.remove(&key);
             }
             let (_, set, names) = known.entry(key.clone()).or_insert_with(|| {
-                let mut declared = PageMap::default();
-                for d in self.custom.iter().flat_map(|d| d.iter()) {
-                    if let Decl::Custom(c) = d {
-                        declared.insert(&*c.0, &**c);
-                    }
-                }
                 let mut names = Names::default();
                 let registry = &self.styler.registry;
-                let set = vars::resolve(inherited, &declared, registry, &mut names);
+                let set = vars::resolve(inherited, &self.declared(), registry, &mut names, None);
                 (inherited.cloned(), set, names)
             });
             let mut all = self.names.get();
@@ -461,14 +530,148 @@ impl<'s> Cascade<'s> {
         }
     }
 
+    /// Whether one of the element's custom properties is registered with a
+    /// type, or depends on the element in another way.
+    fn has_types(&self) -> bool {
+        if self.own {
+            return true;
+        }
+        let registry = &self.styler.registry;
+        let mut all = self.custom.iter().flat_map(|d| d.1.iter());
+        !self.custom.is_empty()
+            && registry.has_types()
+            && all.any(|d| matches!(d, Decl::Custom(c) if registry.typed(&c.0).is_some()))
+    }
+
+    /// The same for one where [`has_types`](Self::has_types) says so. The
+    /// values depend on more than the declarations then.
+    fn typed(
+        &self,
+        parent: &ComputedStyle,
+        cx: &Cx,
+        is_root: bool,
+        banned: &PageSet<Rc<str>>,
+    ) -> (Option<Rc<CustomProperties>>, Ties) {
+        let declared = self.declared();
+        let mut names = self.names.get();
+        let mut typing = Typing {
+            cx,
+            styler: self.styler,
+            attributes: self.attributes,
+            is_root,
+            banned,
+            ties: Ties::default(),
+        };
+        let registry = &self.styler.registry;
+        let inherited = parent.custom.as_ref();
+        let set = vars::resolve(
+            inherited,
+            &declared,
+            registry,
+            &mut names,
+            Some(&mut typing),
+        );
+        self.names.set(names);
+        (set, typing.ties)
+    }
+
+    /// The custom properties that are declared, by name.
+    fn declared(&self) -> PageMap<&'s str, &'s Custom> {
+        let mut declared = PageMap::default();
+        let mut back = false;
+        for d in self.custom.iter().flat_map(|d| d.1.iter()) {
+            if let Decl::Custom(c) = d {
+                back |= matches!(c.1, CustomValue::Back(_));
+                declared.insert(&*c.0, &**c);
+            }
+        }
+        if back {
+            declared.retain(|name, c| match c.1 {
+                CustomValue::Back(_) => {
+                    let below = self.below(name);
+                    below.inspect(|b| *c = b).is_some()
+                }
+                _ => true,
+            });
+        }
+        declared
+    }
+
+    /// The declaration that a custom property goes back to.
+    fn below(&self, name: &str) -> Option<&'s Custom> {
+        let find = |decls: &'s [Decl]| {
+            decls.iter().rev().find_map(|d| match d {
+                Decl::Custom(c) if *c.0 == *name => Some(&**c),
+                _ => None,
+            })
+        };
+        let mut all = self.custom.iter().rev();
+        let (mut own, mut found) = all.find_map(|(m, d)| Some((m, find(d)?)))?;
+        // Each round moves to a weaker one.
+        while let CustomValue::Back(wide) = found.1 {
+            (own, found) = all.find_map(|(m, d)| {
+                let is_normal = std::ptr::eq(m.block.normal(), *d);
+                let fits = match wide {
+                    Wide::RevertRule => !std::ptr::eq(m.block, own.block),
+                    Wide::RevertLayer => is_normal && m.layer_order() < own.layer_order(),
+                    _ => is_normal && m.origin == Origin::UserAgent,
+                };
+                Some((m, find(d).filter(|_| fits)?))
+            })?;
+        }
+        Some(found)
+    }
+
+    /// The next weaker declaration, important or not, in another rule.
+    fn rollback_rule(
+        &self,
+        id: PropertyId,
+        from: &Matched,
+        decl: &Decl,
+    ) -> Option<(Matched<'s>, &'s Decl)> {
+        let is_it = |d: &Decl| std::ptr::eq(d, decl);
+        let place = self
+            .matched
+            .iter()
+            .position(|m| std::ptr::eq(m.block, from.block));
+        if !from.block.important().iter().any(is_it) {
+            let weaker = self.matched.get(..place?)?;
+            return self.last_of(weaker.iter().rev(), id, Block::normal);
+        }
+        let important = by_importance(&self.matched);
+        let own = important
+            .iter()
+            .position(|m| std::ptr::eq(m.block, from.block))?;
+        let weaker = important.get(..own)?.iter().rev();
+        self.last_of(weaker, id, Block::important).or_else(|| {
+            let others = self.matched.iter().rev();
+            let others = others.filter(|m| !std::ptr::eq(m.block, from.block));
+            self.last_of(others, id, Block::normal)
+        })
+    }
+
     /// The strongest normal declaration among weaker matches.
     fn rollback(
         &self,
         id: PropertyId,
         keep: impl Fn(&Matched) -> bool,
     ) -> Option<(Matched<'s>, &'s Decl)> {
-        self.matched.iter().rev().filter(|m| keep(m)).find_map(|m| {
-            let mut decls = m.block.normal().iter().rev();
+        let weaker = self.matched.iter().rev().filter(|m| keep(m));
+        self.last_of(weaker, id, Block::normal)
+    }
+
+    /// The first of these matches that says something, and its last word.
+    fn last_of<'m>(
+        &self,
+        mut matches: impl Iterator<Item = &'m Matched<'s>>,
+        id: PropertyId,
+        part: fn(&Block) -> &[Decl],
+    ) -> Option<(Matched<'s>, &'s Decl)>
+    where
+        's: 'm,
+    {
+        matches.find_map(|m| {
+            let mut decls = part(m.block).iter().rev();
             let whole = match Shorthand::font_rest().contains(&id) {
                 true => Some(P::FontRest),
                 false => id.whole(),
@@ -484,7 +687,8 @@ impl<'s> Cascade<'s> {
 
     fn is_font_shorthand(&self, id: PropertyId) -> bool {
         matches!(self.winner(id),
-            Some((_, Decl::Late(_, l))) if l.property == Property::Short(Shorthand::Font))
+            Some((_, Decl::Late(_, l))) if l.property == Property::Short(Shorthand::Font)
+                || is_of_font(id))
     }
 
     /// Line widths are 0 without a line. The initial width is `medium`, but
@@ -550,6 +754,9 @@ enum Settled {
     Initial,
 }
 
+/// Colours that change through Oklab, if there are any in a declaration.
+type Modern = Option<Rc<[Exact]>>;
+
 /// The outcome of parsing a [`Late`] declaration for this element.
 enum LateResult {
     Values(Vec<Value>),
@@ -564,11 +771,15 @@ struct Resolver<'c, 's> {
     vars: Option<Rc<CustomProperties>>,
     values: Cx<'c>,
     /// Results by declaration, since a shorthand is asked once per longhand.
-    late: Vec<(*const Late, LateResult, bool)>,
+    late: Vec<(*const Late, LateResult, Modern)>,
     /// Gets the properties that do not inherit by themselves and do here.
     explicit: Option<&'c Cell<IdSet>>,
     /// The last value has a colour that changes through Oklab.
-    modern: bool,
+    modern: Modern,
+    /// `values.line` is the line height of the element and not the parent's.
+    own_line: bool,
+    /// `line-height` refers to itself.
+    no_line: bool,
 }
 
 impl<'c, 's> Resolver<'c, 's> {
@@ -588,10 +799,7 @@ impl<'c, 's> Resolver<'c, 's> {
             } else {
                 styler.root_font_size
             },
-            line: match line(parent) {
-                own if is_root => (own, own),
-                own => (own, styler.root_line),
-            },
+            line: (line(parent), (!is_root).then_some(styler.root_line)),
             viewport: styler.viewport,
             container: styler
                 .containers
@@ -600,6 +808,7 @@ impl<'c, 's> Resolver<'c, 's> {
             dark: styler.dark,
             body_color: styler.body_color,
             vertical: cascade.flow.mode != WritingMode::HorizontalTb,
+            siblings: Some(cascade.attributes.map_or((1, 1), |a| a.siblings())),
             ..Cx::probe(&styler.attr_env, &parent.text)
         };
         Resolver {
@@ -609,8 +818,25 @@ impl<'c, 's> Resolver<'c, 's> {
             values,
             late: Vec::new(),
             explicit: None,
-            modern: false,
+            modern: None,
+            own_line: false,
+            no_line: false,
         }
+    }
+
+    /// Finds out about the line height of the element, for units of it.
+    fn find_line(&mut self) {
+        self.own_line = true;
+        let settled = match self.no_line {
+            true => None,
+            false => self.settle(P::LineHeight),
+        };
+        let height = match settled {
+            None | Some(Settled::Inherit) => self.parent.text.line_height,
+            Some(Settled::Value(Value::LineHeight(v))) => v,
+            Some(_) => LineHeight::Normal,
+        };
+        self.values.line.0 = line_of(height, self.values.em);
     }
 
     /// What `font` resets, if nothing is declared for it itself.
@@ -630,10 +856,12 @@ impl<'c, 's> Resolver<'c, 's> {
         if id == P::FontRest {
             return self.reset_font(style);
         }
-        // Next to all of them; no copy is needed for these.
+        // Next to all of them; no copy is needed for these. A value may also be
+        // the one of a whole that this is a part of.
         if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
-            if !matches!(v, Value::FontRest(_) | Value::BackgroundPosition(_)) {
-                self.modern = false;
+            if v.id() == id {
+                self.modern = None;
+                crate::color::forget(style, id);
                 return style.set(v);
             }
         }
@@ -644,14 +872,18 @@ impl<'c, 's> Resolver<'c, 's> {
                 style.copy(id, &self.cascade.styler.initial)
             }
             // It is a part of this.
-            Some(Settled::Value(Value::BackgroundPosition(v))) if id.whole().is_some() => {
+            Some(Settled::Value(v)) if id.whole() == Some(v.id()) => {
                 let mut from = ComputedStyle::default();
-                from.set(&Value::BackgroundPosition(v));
+                from.set(&v);
                 style.copy(id, &from);
             }
             Some(Settled::Value(v)) => {
+                crate::color::forget(style, id);
                 style.set(&v);
-                if let Some(bit) = modern_bit(id).filter(|_| self.modern) {
+                if let Some(all) = &self.modern {
+                    crate::color::keep(style, &v, all);
+                }
+                if let Some(bit) = modern_bit(id).filter(|_| self.modern.is_some()) {
                     style.set(&Value::ModernColors(style.rare.modern_colors | bit));
                 }
             }
@@ -661,9 +893,13 @@ impl<'c, 's> Resolver<'c, 's> {
                     all.add(id.whole().unwrap_or(id));
                     e.set(all);
                 }
-                style.copy(id, self.parent)
+                style.copy(id, self.parent);
+                crate::color::inherit(style, id, self.parent);
             }
-            Some(Settled::Initial) => style.copy(id, &self.cascade.styler.initial),
+            Some(Settled::Initial) => {
+                crate::color::forget(style, id);
+                style.copy(id, &self.cascade.styler.initial)
+            }
         }
     }
 
@@ -674,7 +910,7 @@ impl<'c, 's> Resolver<'c, 's> {
         } else {
             Settled::Initial
         };
-        self.modern = false;
+        self.modern = None;
         let mut winner = self.cascade.winner(id)?;
         // Each round moves to a strictly weaker match.
         loop {
@@ -685,7 +921,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 Decl::Wide(_, w, _) => *w,
                 Decl::Late(own, late) => match self.parse_late(late) {
                     (LateResult::Values(v), modern) => {
-                        let modern = *modern;
+                        let modern = modern.clone();
                         let value = Some(match v.iter().find(|v| v.id() == *own) {
                             Some(v) => Settled::Value(v.clone().moved(id)),
                             None => unset,
@@ -707,6 +943,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 Wide::RevertLayer => self
                     .cascade
                     .rollback(id, |o| o.layer_order() < m.layer_order()),
+                Wide::RevertRule => self.cascade.rollback_rule(id, &m, decl),
             };
             match next {
                 Some(w) => winner = w,
@@ -715,12 +952,17 @@ impl<'c, 's> Resolver<'c, 's> {
         }
     }
 
-    fn parse_late(&mut self, late: &Rc<Late>) -> (&LateResult, &bool) {
+    fn parse_late(&mut self, late: &Rc<Late>) -> (&LateResult, &Modern) {
         let key = Rc::as_ptr(late);
         let i = match self.late.iter().position(|l| l.0 == key) {
             Some(i) => i,
             None => {
-                let (r, modern) = self.evaluate(late);
+                let (mut r, mut modern) = self.evaluate(late);
+                let is_line = late.property == Property::Long(P::LineHeight);
+                if self.values.uses_line.replace(false) && !self.own_line && !is_line {
+                    self.find_line();
+                    (r, modern) = self.evaluate(late);
+                }
                 self.late.push((key, r, modern));
                 self.late.len() - 1
             }
@@ -730,25 +972,21 @@ impl<'c, 's> Resolver<'c, 's> {
     }
 
     /// With whether there is a colour that changes through Oklab.
-    fn evaluate(&self, late: &Late) -> (LateResult, bool) {
+    fn evaluate(&self, late: &Late) -> (LateResult, Modern) {
         let replaced;
         let mut text = &*late.text;
         if late.has_var {
-            let vars = self.vars.as_ref();
-            let mut names = self.cascade.names.get();
-            let mut value = |n: &str| {
-                names.add(n);
-                vars.and_then(|v| v.get(n)).cloned()
-            };
-            let text_now = vars::substitute(text, &mut value);
-            self.cascade.names.set(names);
+            let mut values = Known::new(self);
+            let text_now = vars::substitute(text, &mut values);
+            self.cascade.names.set(values.names);
             match text_now {
-                Some(s) => replaced = s,
-                None => return (LateResult::Invalid, false),
+                Some(s) if !attr::is_marked(&s) => replaced = s,
+                Some(s) if attr::allows(&s) => replaced = attr::strip(&s),
+                _ => return (LateResult::Invalid, None),
             }
-            text = replaced.trim();
+            text = replaced.css_trim();
             if let Some(w) = Wide::from_keyword(text) {
-                return (LateResult::Wide(w), false);
+                return (LateResult::Wide(w), None);
             }
         }
         let cx = Cx {
@@ -761,6 +999,9 @@ impl<'c, 's> Resolver<'c, 's> {
         if cx.measures.get() {
             self.values.measures.set(true);
         }
+        if cx.uses_line.get() {
+            self.values.uses_line.set(true);
+        }
         if cx.sees_viewport.get() {
             self.values.sees_viewport.set(true);
         }
@@ -772,9 +1013,47 @@ impl<'c, 's> Resolver<'c, 's> {
             self.values.size_relative.set(true);
         }
         match result {
-            Ok(()) => (LateResult::Values(values), cx.modern.get()),
-            Err(_) => (LateResult::Invalid, false),
+            Ok(()) => {
+                let modern = cx.modern.get().then(|| cx.exact.take().into());
+                (LateResult::Values(values), modern)
+            }
+            Err(_) => (LateResult::Invalid, None),
         }
+    }
+}
+
+/// The custom properties of an element, for the values of its others.
+struct Known<'r, 'c, 's> {
+    resolver: &'r Resolver<'c, 's>,
+    /// All names that were looked up.
+    names: Names,
+}
+
+impl<'r, 'c, 's> Known<'r, 'c, 's> {
+    fn new(resolver: &'r Resolver<'c, 's>) -> Self {
+        Known {
+            resolver,
+            names: resolver.cascade.names.get(),
+        }
+    }
+}
+
+impl Values for Known<'_, '_, '_> {
+    fn var(&mut self, name: &str) -> Option<Rc<str>> {
+        self.names.add(name);
+        self.resolver.vars.as_ref()?.get(name).cloned()
+    }
+
+    fn asked(&self) -> Option<Asked<'_>> {
+        Some(Asked {
+            cx: &self.resolver.values,
+            inherited: self.resolver.parent.custom.as_deref(),
+            styler: self.resolver.cascade.styler,
+        })
+    }
+
+    fn attributes(&self) -> Option<Rc<Attributes>> {
+        self.resolver.cascade.attributes.cloned()
     }
 }
 

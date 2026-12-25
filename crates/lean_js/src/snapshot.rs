@@ -305,6 +305,21 @@ pub(crate) fn compile_prelude<'s>(
 struct Stage;
 
 impl crate::JsHost for Stage {
+    // No page runs while a snapshot is made.
+    fn trusted_types(&mut self) -> crate::TrustedTypes {
+        crate::TrustedTypes::Free
+    }
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        true
+    }
+    fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<crate::TrustedTypes> {
+        None
+    }
+    fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+    fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool {
+        true
+    }
     fn log(&mut self, _: crate::LogLevel, _: &str) {}
     fn observes_layout(&mut self) -> bool {
         true

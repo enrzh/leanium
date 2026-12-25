@@ -12,7 +12,7 @@
 (function (native, window) {
   'use strict';
   const { apply, ownKeys } = Reflect;
-  const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
+  const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor } = Object;
   const objectPrototype = Object.prototype;
   // For V8, an object that has been a prototype has one shape of its own, and
   // not one more for each of its properties, all of which stay.
@@ -25,7 +25,7 @@
   // decision that it must not change, may go through them: not through a method
   // of an array, a string or a regular expression, and neither through `...` or
   // a pattern like `[a, b]`, which ask the array for its iterator.
-  const { startsWith, includes, indexOf, slice: cut } = String.prototype;
+  const { startsWith, includes, indexOf, toLowerCase, slice: cut } = String.prototype;
   const { slice } = Array.prototype;
   const { stringify } = JSON;
   const asText = String;
@@ -39,7 +39,7 @@
   const keepOwn = (Base) => {
     const Own = class extends Base {};
     for (const key of ownKeys(Base.prototype)) {
-      if (key !== 'constructor') defineProperty(Own.prototype, key, Object.getOwnPropertyDescriptor(Base.prototype, key));
+      if (key !== 'constructor') defineProperty(Own.prototype, key, getOwnPropertyDescriptor(Base.prototype, key));
     }
     setPrototypeOf(Own.prototype, null);
     return Own;
@@ -85,7 +85,7 @@
   const copied = (text) => ownKeys({ [text]: 0 })[0];
   const define = (target, members) => {
     for (const key of ownKeys(members)) {
-      const d = Object.getOwnPropertyDescriptor(members, key);
+      const d = getOwnPropertyDescriptor(members, key);
       d.enumerable = typeof key === 'string';
       defineProperty(target, key, d);
     }
@@ -107,7 +107,7 @@
       for (let i = 0; i < names.length; i++) {
         const key = names[i];
         if (key === 'constructor' || key === 'prototype' || key === 'length' && target === cls || key === 'name' && target === cls) continue;
-        const d = Object.getOwnPropertyDescriptor(target, key);
+        const d = getOwnPropertyDescriptor(target, key);
         if (d.enumerable || !d.configurable) continue;
         defineProperty(target, key, { enumerable: true });
       }
@@ -153,7 +153,7 @@
     #target = null; #current = null; #phase = 0; #path = null;
     #prevented = false; #stop = false; #stopNow = false; #passive = false;
     #trusted = false; #time = native.now();
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       this.#type = `${type}`;
       this.#bubbles = !!init?.bubbles;
@@ -371,9 +371,7 @@
   // handler is an entry of the listener list, so it keeps its place there.
   let handlers = new WeakMap();
   // Events that `<body onload=...>` hears on behalf of the window.
-  const windowEvents = new Set(('load error blur focus resize scroll afterprint beforeprint '
-    + 'beforeunload hashchange languagechange message messageerror offline online pagehide '
-    + 'pagereveal pageswap pageshow popstate rejectionhandled storage unhandledrejection unload').split(' '));
+  const windowEvents = new Set(native.handlerNames(1).split(' '));
 
   // The types that someone listens to, for the browser: 1 if none of them can
   // prevent anything, else 2.
@@ -401,7 +399,20 @@
     }
     return name;
   };
-  const { getAttribute } = Element.prototype;
+  // One without a namespace, whatever else has such a name.
+  const getAttribute = Element.prototype['own attribute'];
+  const setOwn = Element.prototype['set own attribute'];
+  delete Element.prototype['own attribute'];
+  delete Element.prototype['set own attribute'];
+  // What an element does goes by these, and not by what a page has put in the
+  // place of the methods.
+  const ownAttr = (element, name) => apply(getAttribute, element, [name]);
+  const putAttr = (element, name, value) => { apply(setOwn, element, [name, value]); };
+  const dropAttr = (element, name) => { if (ownAttr(element, name) !== null) native.attributeNS(element, null, name, 2); };
+  const flipAttr = (element, name, on) => {
+    if (!on) dropAttr(element, name);
+    else if (ownAttr(element, name) === null) putAttr(element, name, '');
+  };
   // Whether a handler for the window belongs to an element: 1 if the window has
   // it, 2 if nobody does, as the document has no window.
   onName.standsFor = (target, type) => {
@@ -437,10 +448,12 @@
     if (target === window) {
       if (!windowEvents.has(type)) return null;
       const told = onName.told[type];
-      return told === undefined ? document.body?.getAttribute(onName(type)) ?? null : told;
+      if (told !== undefined) return told;
+      const { body } = document;
+      return body ? apply(getAttribute, body, [onName(type)]) : null;
     }
     if (!(target instanceof Element)) return null;
-    const source = target.getAttribute(onName(type));
+    const source = apply(getAttribute, target, [onName(type)]);
     return source !== null && onName.standsFor(target, type) > 0 ? null : source;
   };
   // The last that script has set such an attribute of a `<body>` to, be it in
@@ -530,6 +543,9 @@
     if (rest.length) lists[type] = rest;
     else delete lists[type];
   };
+
+  // What to forget when script was stopped, as no `finally` runs then.
+  const whenStopped = [];
 
   // A function of the page that is called later, in the name of the document
   // that has asked for it if that is not evident: see `asker`. What is asked
@@ -628,7 +644,7 @@
   };
 
   define(EventTarget.prototype, {
-    addEventListener(type, callback, options) {
+    addEventListener(type, callback, options = undefined) {
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
@@ -652,7 +668,7 @@
         signal.addEventListener('abort', () => l.removed || unlisten(target, type, l), { once: true });
       }
     },
-    removeEventListener(type, callback, options) {
+    removeEventListener(type, callback, options = undefined) {
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
@@ -698,21 +714,12 @@
   };
   {
     // In a block of its own, so that the list goes.
-    const handlerNames = ('webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend abort animationcancel animationend animationiteration animationstart '
-      + 'auxclick command beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close '
-      + 'contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
-      + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
-      + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '
-      + 'mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing '
-      + 'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover '
-      + 'pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked '
-      + 'seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate '
-      + 'toggle touchcancel touchend touchmove touchstart transitioncancel transitionend '
-      + 'transitionrun transitionstart volumechange waiting wheel').split(' ');
+    const handlerNames = native.handlerNames().split(' ');
     defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
     defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
   }
-  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'fullscreenchange']);
+  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange']);
+  defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror']);
 
   section('AbortSignal AbortController', () => {
     const signalKey = {};
@@ -788,6 +795,14 @@
   const guard = (key) => {
     if (key !== only) throw new TypeError('Illegal constructor');
   };
+  // What the constructor of a parent gets instead. A page can put a function of
+  // its own in the place of a parent, so `only` never goes through `super()`,
+  // nor to a class without a constructor. Whoever knows `heir` can make empty
+  // objects of parents, and nothing else may depend on it.
+  const heir = {};
+  const guardHeir = (key) => {
+    if (key !== heir) guard(key);
+  };
 
   const A = Array.prototype;
   define(NodeList.prototype, {
@@ -856,9 +871,9 @@
     };
     class DOMTokenList {
       #element;
-      constructor(...[key, element]) { guard(key); this.#element = element; }
-      get value() { return this.#element.getAttribute('class') ?? ''; }
-      set value(v) { this.#element.setAttribute('class', v); }
+      constructor(key = undefined, element = undefined) { guard(key); this.#element = element; }
+      get value() { return ownAttr(this.#element, 'class') ?? ''; }
+      set value(v) { putAttr(this.#element, 'class', v); }
       supports(token) { need(arguments, 1); throw new TypeError('no tokens are known to be supported'); }
       #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
       get length() { return this.#tokens().length; }
@@ -915,7 +930,7 @@
       }
       return list;
     },
-    set classList(v) { this.setAttribute('class', v); },
+    set classList(v) { putAttr(this, 'class', v); },
     toggleAttribute(name, force) {
       const had = this.hasAttribute(name);
       const want = force === undefined ? !had : !!force;
@@ -962,6 +977,22 @@
     splitUrl();
     return true;
   };
+  // Goes to another fragment of this document, for a script or the user.
+  // Returns whether it did.
+  const goToFragment = (url, replace, options = undefined) => {
+    replace = replace || url === href;
+    const type = replace ? 'replace' : 'push';
+    const asked = internals.navigation;
+    if (asked !== undefined && !asked.ask(type, url, { __proto__: null, ...options, same: true, hash: true })) return false;
+    const old = href;
+    const from = steps.list[steps.at];
+    if (!moveTo(url)) return false;
+    enter(url, replace, null, asked?.state(), true);
+    asked?.entered(type, from);
+    dispatch(window, new (the('PopStateEvent'))('popstate', { state: null }), true);
+    if (old !== url) native.task(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true));
+    return true;
+  };
   // `kind`: 0 for a new entry in the history, 1 for none.
   // The rights and the base of references are those of the script that calls,
   // which may belong to another document.
@@ -974,18 +1005,10 @@
     if (url !== null && begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
+    if (here) return void goToFragment(url, kind === 1);
     const asked = internals.navigation;
     if (asked !== undefined && url !== null
-      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: here, hash: here })) return;
-    if (here) {
-      const old = href;
-      const from = steps.list[steps.at];
-      moveTo(url);
-      enter(url, kind === 1, null, asked?.state());
-      asked?.entered(kind === 1 ? 'replace' : 'push', from);
-      setTimeout(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true), 0);
-      return;
-    }
+      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: false, hash: false })) return;
     if (url === null || !native.navigate(ownFrame, url, kind)) {
       native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
     }
@@ -1042,7 +1065,7 @@
   forgetSteps();
   // There is another entry with what `history.state` is now, or instead of this
   // one.
-  const enter = (url, replace, state, own) => {
+  const enter = (url, replace, state, own, fragment = false) => {
     const { list } = steps;
     const entry = { n: ++steps.last, url, state: own };
     if (replace) {
@@ -1056,7 +1079,7 @@
     }
     list[steps.at] = entry;
     historyState = state;
-    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain);
+    rare(8).historyPush(url, replace, work().pack([state, entry.n], []).plain, fragment);
   };
   // The host went to another entry of this document.
   const restored = (packed, url) => {
@@ -1342,7 +1365,7 @@
   let stores = {};
   // Another document of this origin has changed an area.
   internals.stored = (name, key, oldValue, newValue, url) => {
-    if (!heard.storage && !document.body?.hasAttribute('onstorage')) return;
+    if (!heard.storage && !(document.body && ownAttr(document.body, 'onstorage') !== null)) return;
     native.task(() => dispatch(window, new (the('StorageEvent'))('storage',
       { key, oldValue, newValue, url, storageArea: the(name) }), true));
   };
@@ -1404,7 +1427,7 @@
       ownKeys: (target) => [...new Set([...areas.get(target).items.keys(), ...ownKeys(target)])],
       getOwnPropertyDescriptor: (target, key) => (isItem(target, key)
         ? { value: areas.get(target).items.get(key), writable: true, enumerable: true, configurable: true }
-        : Reflect.getOwnPropertyDescriptor(target, key)),
+        : getOwnPropertyDescriptor(target, key)),
       defineProperty(target, key, d) {
         if (typeof key === 'symbol' || key in target || !('value' in d)) return Reflect.defineProperty(target, key, d);
         areas.get(target).storage.setItem(key, d.value);

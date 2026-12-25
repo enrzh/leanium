@@ -78,7 +78,7 @@ fn split_attr<'a>(doc: &'a Document, a: &AttrRef<'a>, uri: &str) -> (Option<&'a 
         Namespace::XLink => (Some("xlink"), name),
         Namespace::Xml => (Some("xml"), name),
         Namespace::XmlNs if a.name != atoms::XMLNS => (Some("xmlns"), name),
-        Namespace::None if !uri.is_empty() => match name.split_once(':') {
+        Namespace::Other if !uri.is_empty() => match name.split_once(':') {
             Some((p, l)) => (Some(p), l),
             None => (None, name),
         },

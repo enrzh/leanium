@@ -1,5 +1,6 @@
 //! `document.open`, `write` and `close` without a parser of the embedder.
 
+#[macro_use]
 mod common;
 
 use std::cell::RefCell;
@@ -18,6 +19,7 @@ struct Host {
 }
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: lean_js::LogLevel, message: &str) {
         self.log.borrow_mut().push(message.to_owned());
     }

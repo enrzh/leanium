@@ -76,6 +76,18 @@ impl JsHost for Relay {
         self.0.borrow_mut().trusted_types_violated(sink, text)
     }
 
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        self.0.borrow_mut().worker_trusted_types(worker, url)
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        self.0.borrow_mut().worker_types_violated(worker, sink, text)
+    }
+
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.0.borrow_mut().worker_allows_policy(worker, name, again)
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.0.borrow_mut().element_nonce(node, nonce)
     }
@@ -212,6 +224,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().css_value(property, value)
     }
 
+    fn register_property(&mut self, name: &str, syntax: &str, inherits: bool, initial: Option<&str>) -> bool {
+        self.0.borrow_mut().register_property(name, syntax, inherits, initial)
+    }
+
     fn animates(&mut self) -> bool {
         self.0.borrow_mut().animates()
     }
@@ -272,8 +288,12 @@ impl JsHost for Relay {
         self.0.borrow_mut().load_image(view, request)
     }
 
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
-        self.0.borrow_mut().image_state(node)
+    fn image_state(&mut self, view: &DomView, node: NodeId) -> Option<ImageState> {
+        self.0.borrow_mut().image_state(view, node)
+    }
+
+    fn image_source(&mut self, node: NodeId) -> Option<String> {
+        self.0.borrow_mut().image_source(node)
     }
 
     fn frame_source_set(&mut self, view: &DomView, element: NodeId) {
@@ -414,6 +434,10 @@ impl JsHost for Relay {
 
     fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
         self.0.borrow_mut().push_history(url, replace, state)
+    }
+
+    fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.0.borrow_mut().push_fragment(url, replace, state)
     }
 
     fn history_length(&mut self) -> Option<u32> {

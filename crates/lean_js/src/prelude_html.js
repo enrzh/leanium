@@ -14,23 +14,23 @@
     for (const name of list.split(' ')) {
       accessor(proto, name,
         function get() {
-          const n = realOf(this.getAttribute(name));
+          const n = realOf(ownAttr(this, name));
           return n > floor ? n : fallback;
         },
         function set(v) {
           v = +v;
           if (v - v !== 0) throw new TypeError('the number is not finite');
-          if (v > floor) this.setAttribute(name, v);
+          if (v > floor) putAttr(this, name, v);
         });
     }
   };
   // The attribute, or the URL of the document if it is empty or not there.
   const actionOf = (proto, name) => accessor(proto, name,
     function get() {
-      const v = this.getAttribute(name.toLowerCase());
+      const v = ownAttr(this, name.toLowerCase());
       return v ? native.resolve(v) ?? v : document.URL;
     },
-    function set(v) { this.setAttribute(name.toLowerCase(), v); });
+    function set(v) { putAttr(this, name.toLowerCase(), v); });
   // ----- validation -----
 
   // Made for the first page that asks for it.
@@ -95,18 +95,18 @@
       if (!/^(?:input|select|textarea|button)$/.test(localName) || isDisabled(e) || e.closest('datalist') !== null) return false;
       if (localName === 'button') return e.type === 'submit';
       if (localName === 'select') return true;
-      return !(localName === 'input' && /^(?:hidden|reset|button)$/.test(e.type)) && !(e.hasAttribute('readonly') && (localName === 'textarea' || !/^(?:checkbox|radio|file|submit|image|range|color)$/.test(e.type)));
+      return !(localName === 'input' && /^(?:hidden|reset|button)$/.test(e.type)) && !(ownAttr(e, 'readonly') !== null && (localName === 'textarea' || !/^(?:checkbox|radio|file|submit|image|range|color)$/.test(e.type)));
     };
     const missing = (e, type, value) => {
       if (type === 'radio') {
-        const name = e.getAttribute('name');
-        if (!name) return e.hasAttribute('required') && !e.checked;
+        const name = ownAttr(e, 'name');
+        if (!name) return ownAttr(e, 'required') !== null && !e.checked;
         const { form } = e;
-        const group = [...(form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]')].filter((x) => x.getAttribute('name') === name && x.form === form);
+        const group = [...(form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]')].filter((x) => ownAttr(x, 'name') === name && x.form === form);
         if (!group.includes(e)) group.push(e);
-        return group.some((x) => x.hasAttribute('required')) && !group.some((x) => x.checked);
+        return group.some((x) => ownAttr(x, 'required') !== null) && !group.some((x) => x.checked);
       }
-      if (!e.hasAttribute('required')) return false;
+      if (ownAttr(e, 'required') === null) return false;
       if (type === 'checkbox') return !e.checked;
       if (type === 'file') return e.files.length === 0;
       if (type === 'select') {
@@ -115,7 +115,7 @@
         const placeholder = !e.multiple && e.size <= 1 && first !== undefined && first.value === '' && first.parentNode === e ? first : null;
         return ![...e.selectedOptions].some((o) => o !== placeholder && !o.disabled);
       }
-      return !noEmptiness.test(type) && !e.hasAttribute('readonly') && value === '';
+      return !noEmptiness.test(type) && ownAttr(e, 'readonly') === null && value === '';
     };
     const problemsOf = (e) => {
       const { localName } = e;
@@ -126,10 +126,10 @@
       out.valueMissing = !isDisabled(e) && missing(e, type, value);
       if (localName !== 'input' || value === '') return out;
       const text = /^(?:text|search|tel|url|email|password)$/.test(type);
-      const values = type === 'email' && e.hasAttribute('multiple') ? value.split(',').map((v) => v.trim()) : [value];
+      const values = type === 'email' && ownAttr(e, 'multiple') !== null ? value.split(',').map((v) => v.trim()) : [value];
       if (type === 'email') out.typeMismatch = !values.every((v) => EMAIL.test(v));
       else if (type === 'url') out.typeMismatch = native.url(value) === null;
-      const pattern = text ? e.getAttribute('pattern') : null;
+      const pattern = text ? ownAttr(e, 'pattern') : null;
       if (pattern !== null) {
         try {
           new RegExp(pattern, 'v');
@@ -141,7 +141,7 @@
       if (read === undefined) return out;
       const n = read(value);
       if (Number.isNaN(n)) return out;
-      const limit = (name) => read((e.getAttribute(name) ?? '').trim());
+      const limit = (name) => read((ownAttr(e, name) ?? '').trim());
       const [min, max] = [limit('min'), limit('max')];
       const least = type === 'range' && Number.isNaN(min) ? 0 : min;
       const most = type === 'range' && Number.isNaN(max) ? Math.max(100, least) : max;
@@ -150,23 +150,30 @@
         out.rangeUnderflow = n < least;
         out.rangeOverflow = n > most;
       }
-      const step = (e.getAttribute('step') ?? '').trim();
+      const step = (ownAttr(e, 'step') ?? '').trim();
       if (/^any$/i.test(step)) return out;
       const [usual, scale, start] = stepsOf[type];
       const own = numbersOf.number(step);
       const size = (own > 0 ? own : usual) * scale;
-      const initialValue = read(e.getAttribute('value') ?? '');
+      const initialValue = read(ownAttr(e, 'value') ?? '');
       const base = Number.isNaN(min) ? (type === 'number' && !Number.isNaN(initialValue) && initialValue !== n ? initialValue : start) : min;
       const steps = (n - base) / size;
       out.stepMismatch = Math.abs(steps - Math.round(steps)) > 1e-7 * Math.max(1, Math.abs(steps) * 1e-3);
       return out;
     };
     const isRight = (e) => validityOf(e, () => problemsOf(e)).valid;
-    // Tells the control; `show` for what the user is to see.
-    const examine = (e, show = false) => {
-      if (!isCandidate(e) || isRight(e)) return true;
-      if (dispatch(e, new Event('invalid', { cancelable: true }), true) && show && native.focused(0) === null) e.focus();
-      return false;
+    // Tells each control that is wrong. With `show`, the user gets to the first
+    // of them that the page does not handle.
+    const examine = (controls, show = false) => {
+      let right = true;
+      let first = null;
+      for (const e of controls) {
+        if (internals.isValid(e) !== false) continue;
+        right = false;
+        if (dispatch(e, new Event('invalid', { cancelable: true }), true)) first ??= e;
+      }
+      if (show) first?.focus();
+      return right;
     };
     // Texts for each problem, the first of which counts.
     const messages = {
@@ -176,6 +183,7 @@
     };
     return { complaints, isCandidate, isRight, examine, problemsOf, messages, showPicker };
   })();
+  internals.examine = (controls, show) => validation().examine(controls, show);
   internals.isValid = (e) => {
     if (internalsOf.has(e)) {
       const it = internalsOf.get(e);
@@ -194,8 +202,8 @@
       for (const name in messages) if (now[name]) return messages[name];
       return '';
     },
-    checkValidity() { return validation().examine(this); },
-    reportValidity() { return validation().examine(this, true); },
+    checkValidity() { return validation().examine([this]); },
+    reportValidity() { return validation().examine([this], true); },
     setCustomValidity(message) {
       need(arguments, 1);
       message = `${message}`.replace(/\r\n?/g, '\n');
@@ -205,7 +213,7 @@
   };
   const formOf = {
     get form() {
-      const id = this.getAttribute('form');
+      const id = ownAttr(this, 'form');
       return id ? this.getRootNode().getElementById?.(id) ?? null : this.closest('form');
     },
     get labels() {
@@ -221,7 +229,7 @@
     const id = form.id;
     const all = [];
     for (const e of form.querySelectorAll(kinds.join())) {
-      if (!e.hasAttribute('form') || e.getAttribute('form') === id) all.push(e);
+      if (ownAttr(e, 'form') === null || ownAttr(e, 'form') === id) all.push(e);
     }
     if (id === '' || !form.isConnected) return all;
     const others = [...form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`)]
@@ -231,7 +239,7 @@
   };
   // One, a list of several, or undefined.
   const controlNamed = (all, name) => {
-    const found = all.filter((e) => e.id === name || e.getAttribute('name') === name);
+    const found = all.filter((e) => e.id === name || ownAttr(e, 'name') === name);
     return found.length < 2 ? found[0] : asList('RadioNodeList', found);
   };
   internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
@@ -291,7 +299,7 @@
         function get() { return native.url(this.href)?.[URL_PARTS.indexOf(name)] ?? (name === 'protocol' ? ':' : ''); },
         function set(v) {
           const changed = native.urlSet(this.href, name, `${v}`);
-          if (changed) this.setAttribute('href', changed[0]);
+          if (changed) putAttr(this, 'href', changed[0]);
         });
     }
   };
@@ -308,16 +316,16 @@
   // 1 if it loads, 0 if nobody knows, see `ImageState`.
   const pictureState = (image) => mediaParts?.pictureState(image) ?? rare(8).player(0, image);
   const requestImage = (image) => {
-    if (pictureState(image) === 1) return;
-    // The host does not say when it has the picture. Script that waits for one
-    // goes on as if it had arrived.
-    later(() => { if (image.getAttribute('src')) dispatch(image, new Event('load'), true); });
+    if (pictureState(image) !== 0) return;
+    // The host loads no pictures. Script that waits for one goes on as if it
+    // had arrived.
+    later(() => { if (ownAttr(image, 'src')) dispatch(image, new Event('load'), true); });
   };
 
   // Handlers that an element has on behalf of the window, with its accessors.
   const forWindow = (p) => {
     for (const type of windowEvents) {
-      if (!('on' + type in p)) defineProperty(p, 'on' + type, Object.getOwnPropertyDescriptor(window, 'on' + type));
+      if (!('on' + type in p)) defineProperty(p, 'on' + type, getOwnPropertyDescriptor(window, 'on' + type));
     }
   };
 
@@ -373,13 +381,13 @@
       // Scripts made by script are async unless told otherwise.
       const ordered = new WeakSet();
       define(p, {
-        get async() { return this.hasAttribute('async') || (!ordered.has(this) && !this.isConnected); },
+        get async() { return ownAttr(this, 'async') !== null || (!ordered.has(this) && !this.isConnected); },
         set async(v) {
           if (!v) ordered.add(this);
-          this.toggleAttribute('async', !!v);
+          flipAttr(this, 'async', !!v);
         },
         get text() { return this.textContent; },
-        set text(v) { this.textContent = v; },
+        set text(v) { rare(8).setScriptText(this, v, 'HTMLScriptElement text'); },
       });
     },
     HTMLTitleElement(p) {
@@ -414,26 +422,31 @@
       bool(p, 'isMap');
       const size = (name, axis) => accessor(p, name,
         function get() {
-          const r = native.rect(this);
-          if (r) return Math.round(r[axis + 2]);
-          return parseInt(this.getAttribute(name), 10) || (rare(8).imageSize(this)?.[axis] ?? 0);
+          if (native.rect(this)) return native.offsetSize(this, axis === 1, true);
+          return parseInt(ownAttr(this, name), 10) || (rare(8).imageSize(this)?.[axis] ?? 0);
         },
-        function set(v) { v >>>= 0; this.setAttribute(name, v > 0x7fffffff ? 0 : v); });
+        function set(v) { v >>>= 0; putAttr(this, name, v > 0x7fffffff ? 0 : v); });
       size('width', 0);
       size('height', 1);
       const natural = (image, axis) => rare(8).imageSize(image)?.[axis]
-        ?? (pictureState(image) === 0 && parseInt(image.getAttribute(['width', 'height'][axis]), 10) || 0);
+        ?? (pictureState(image) === 0 && parseInt(ownAttr(image, ['width', 'height'][axis]), 10) || 0);
       define(p, {
         get src() {
-          const v = this.getAttribute('src');
+          const v = ownAttr(this, 'src');
           return v === null ? '' : native.resolve(v) ?? v;
         },
         set src(v) {
-          this.setAttribute('src', v);
+          putAttr(this, 'src', v);
           requestImage(this);
         },
-        get currentSrc() { return this.src; },
-        get complete() { return pictureState(this) !== 1; },
+        get currentSrc() {
+          const chosen = rare(8).imageSource(this) ?? this.src;
+          // One that is no URL is told as it is written.
+          return chosen || (ownAttr(this, 'srcset') === null && ownAttr(this, 'src') || '');
+        },
+        get complete() {
+          return pictureState(this) !== 1 || !ownAttr(this, 'src') && ownAttr(this, 'srcset') === null;
+        },
         get naturalWidth() { return natural(this, 0); },
         get naturalHeight() { return natural(this, 1); },
         get x() { return boxOf(this).left; },
@@ -489,14 +502,14 @@
       for (const [name, fallback] of [['width', 300], ['height', 150]]) {
         accessor(p, name,
           function get() {
-            const n = reflect.integerOf(this.getAttribute(name));
+            const n = reflect.integerOf(ownAttr(this, name));
             return n >= 0 && n <= 0x7fffffff ? n : fallback;
           },
           function set(v) {
             v = `${v >>> 0 <= 0x7fffffff ? v >>> 0 : fallback}`;
             // The same size clears it, too.
-            if (this.getAttribute(name) === v) canvasParts?.resized(this);
-            else this.setAttribute(name, v);
+            if (ownAttr(this, name) === v) canvasParts?.resized(this);
+            else putAttr(this, name, v);
           });
       }
       define(p, {
@@ -521,7 +534,7 @@
         get elements() {
           const all = controlsOf(this);
           for (const e of all) {
-            for (const name of [e.getAttribute('name'), e.id]) {
+            for (const name of [ownAttr(e, 'name'), e.id]) {
               if (name && !(name in all)) defineProperty(all, name, { value: controlNamed(all, name), configurable: true });
             }
           }
@@ -551,10 +564,10 @@
         },
         // Each of them hears about it.
         checkValidity() {
-          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).checkValidity() : validation().examine(e))).every(Boolean);
+          return validation().examine([...this.elements]);
         },
         reportValidity() {
-          return [...this.elements].map((e) => (internalsOf.has(e) ? internals.isValid(e) === null || internalsOf.get(e).reportValidity() : validation().examine(e, true))).every(Boolean);
+          return validation().examine([...this.elements], true);
         },
       });
     },
@@ -591,30 +604,30 @@
             const list = filesOf(this);
             return list.length ? `C:\\fakepath\\${list[0].name}` : '';
           }
-          return this.getAttribute('value') ?? (/^(checkbox|radio)$/.test(this.type) ? 'on' : '');
+          return ownAttr(this, 'value') ?? (/^(checkbox|radio)$/.test(this.type) ? 'on' : '');
         },
         set value(v) {
           if (this.type === 'file') {
             if (v !== null && `${v}` !== '') throw new DOMException('only the user can choose a file', 'InvalidStateError');
             return setFiles(this, Object.freeze(asList('FileList', [])));
           }
-          keep(this, 'value', this.getAttribute('value') ?? '');
+          keep(this, 'value', ownAttr(this, 'value') ?? '');
           v = v === null ? '' : `${v}`;
-          if (this.getAttribute('value') !== v && (v !== '' || this.hasAttribute('value'))) this.setAttribute('value', v);
+          if (ownAttr(this, 'value') !== v && (v !== '' || ownAttr(this, 'value') !== null)) putAttr(this, 'value', v);
         },
-        get defaultValue() { return initial.get(this)?.value ?? this.getAttribute('value') ?? ''; },
-        set defaultValue(v) { this.setAttribute('value', v); },
-        get checked() { return this.hasAttribute('checked'); },
+        get defaultValue() { return initial.get(this)?.value ?? ownAttr(this, 'value') ?? ''; },
+        set defaultValue(v) { putAttr(this, 'value', v); },
+        get checked() { return ownAttr(this, 'checked') !== null; },
         set checked(v) {
-          keep(this, 'checked', this.hasAttribute('checked'));
+          keep(this, 'checked', ownAttr(this, 'checked') !== null);
           if (v && this.type === 'radio' && this.name) {
             const group = (this.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(this.name)}"][checked]`);
-            for (const other of group) if (other !== this) other.removeAttribute('checked');
+            for (const other of group) if (other !== this) dropAttr(other, 'checked');
           }
-          if (this.hasAttribute('checked') !== !!v) this.toggleAttribute('checked', !!v);
+          if ((ownAttr(this, 'checked') !== null) !== !!v) flipAttr(this, 'checked', !!v);
         },
-        get defaultChecked() { return initial.get(this)?.checked ?? this.hasAttribute('checked'); },
-        set defaultChecked(v) { this.toggleAttribute('checked', !!v); },
+        get defaultChecked() { return initial.get(this)?.checked ?? ownAttr(this, 'checked') !== null; },
+        set defaultChecked(v) { flipAttr(this, 'checked', !!v); },
         get indeterminate() { return mixed.has(this); },
         set indeterminate(v) { if (v) mixed.add(this); else mixed.delete(this); },
         get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
@@ -627,7 +640,7 @@
           if (!isA('FileList', list) && !(other && list instanceof other)) throw new TypeError('the value is not a FileList');
           if (this.type === 'file') setFiles(this, list);
         },
-        get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },
+        get list() { return document.getElementById(ownAttr(this, 'list') ?? '') ?? null; },
         stepUp(n = 1) { this.value = Number(this.value) + n * (Number(this.step) || 1); },
         stepDown(n = 1) { this.stepUp(-n); },
         showPicker() {
@@ -695,7 +708,7 @@
         get length() { return optionsOf(this).length; },
         set length(n) { for (const o of optionsOf(this).slice(n)) o.remove(); },
         get selectedOptions() {
-          const chosen = optionsOf(this).filter((o) => o.hasAttribute('selected'));
+          const chosen = optionsOf(this).filter((o) => ownAttr(o, 'selected') !== null);
           if (this.multiple) return chosen;
           const one = chosen.at(-1) ?? optionsOf(this).find((o) => !o.disabled);
           return one && !unselected.has(this) ? [one] : [];
@@ -705,7 +718,7 @@
           return o ? optionsOf(this).indexOf(o) : -1;
         },
         set selectedIndex(v) {
-          optionsOf(this).forEach((o, i) => o.toggleAttribute('selected', i === v));
+          optionsOf(this).forEach((o, i) => flipAttr(o, 'selected', i === v));
           if (v < 0) unselected.add(this);
           else unselected.delete(this);
         },
@@ -730,20 +743,20 @@
       define(p, {
         get text() { return this.textContent.trim().replace(/\s+/g, ' '); },
         set text(v) { this.textContent = v; },
-        get value() { return this.getAttribute('value') ?? this.text; },
-        set value(v) { this.setAttribute('value', v); },
-        get label() { return this.getAttribute('label') ?? this.text; },
-        set label(v) { this.setAttribute('label', v); },
+        get value() { return ownAttr(this, 'value') ?? this.text; },
+        set value(v) { putAttr(this, 'value', v); },
+        get label() { return ownAttr(this, 'label') ?? this.text; },
+        set label(v) { putAttr(this, 'label', v); },
         get index() { return Math.max(0, optionsOf(this.closest('select') ?? this).indexOf(this)); },
         get form() { return this.closest('form'); },
         get selected() {
           const select = this.closest('select');
-          return select ? select.selectedOptions.includes(this) : this.hasAttribute('selected');
+          return select ? select.selectedOptions.includes(this) : ownAttr(this, 'selected') !== null;
         },
         set selected(v) {
           const select = this.closest('select');
           if (v && select && !select.multiple) select.selectedIndex = this.index;
-          else this.toggleAttribute('selected', !!v);
+          else flipAttr(this, 'selected', !!v);
         },
       });
     },
@@ -762,13 +775,13 @@
     HTMLProgressElement(p) {
       real(p, 'max', 1, 0);
       define(p, {
-        get value() { return Math.min(Math.max(realOf(this.getAttribute('value')) || 0, 0), this.max); },
+        get value() { return Math.min(Math.max(realOf(ownAttr(this, 'value')) || 0, 0), this.max); },
         set value(v) {
           v = +v;
           if (v - v !== 0) throw new TypeError('the number is not finite');
-          this.setAttribute('value', v);
+          putAttr(this, 'value', v);
         },
-        get position() { return this.hasAttribute('value') ? Math.min(1, this.value / this.max) : -1; },
+        get position() { return ownAttr(this, 'value') !== null ? Math.min(1, this.value / this.max) : -1; },
       });
     },
     HTMLMeterElement(p) { real(p, 'value min low high optimum'); real(p, 'max', 1); },
@@ -893,9 +906,9 @@
   factory('Option', 'option', 'HTMLOptionElement', (e, text = '', value, isDefault, selected) => {
     e.textContent = text;
     if (value !== undefined) e.value = value;
-    if (isDefault || selected) e.setAttribute('selected', '');
+    if (isDefault || selected) putAttr(e, 'selected', '');
   });
   factory('Audio', 'audio', 'HTMLAudioElement', (e, src) => {
-    e.setAttribute('preload', 'auto');
+    putAttr(e, 'preload', 'auto');
     if (src !== undefined) e.src = src;
   });

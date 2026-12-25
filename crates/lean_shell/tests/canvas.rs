@@ -164,12 +164,12 @@ fn pictures_of_every_kind_can_be_drawn() {
 }
 
 #[test]
-fn pages_without_a_canvas_load_no_more_than_before() {
+fn pages_without_a_canvas_load_pictures_too() {
     let s = shot(
         "<p></p><script>const i = new Image(); i.onload = () => document.querySelector('p').textContent = 'loaded'; i.src = '/a.png';</script>",
         vec![("/a.png", PNG, png(2, 2, [0, 0, 0]))],
     );
-    assert_eq!((s.text().as_str(), s.hits("/a.png")), ("loaded", 0));
+    assert_eq!((s.text().as_str(), s.hits("/a.png")), ("loaded", 1));
 }
 
 #[test]

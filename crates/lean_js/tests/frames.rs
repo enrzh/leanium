@@ -1,6 +1,7 @@
 //! Frames: documents of their own in one runtime. The hostile tests try to get
 //! from one origin to the other by every way script has.
 
+#[macro_use]
 mod common;
 
 use std::cell::RefCell;
@@ -519,7 +520,7 @@ fn a_sandbox_without_scripts() {
         let script = elements(js, "script")[0];
         assert!(js.run_script(script, "1", HOME).is_err());
         assert!(js.eval("1", "x").is_err());
-        assert!(!js.run_javascript_url("javascript:1"));
+        assert!(!js.run_javascript_url(FrameId::MAIN, "javascript:1"));
         js.fire_load();
         assert!(!js.has_context());
     });
@@ -564,6 +565,7 @@ fn sandboxes_only_get_tighter() {
 struct Navigator(Rc<RefCell<Vec<String>>>);
 
 impl JsHost for Navigator {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn navigate(&mut self, r: &NavigationRequest) -> bool {
         let line = format!("{} {:?} by {}{}", r.url, r.kind, r.initiator_url, if r.needs_activation { " if active" } else { "" });

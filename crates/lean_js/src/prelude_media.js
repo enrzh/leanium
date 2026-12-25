@@ -14,8 +14,8 @@
     const BROKEN = 3;
     // 0 if nobody knows.
     const pictureState = (image) => {
-      const own = pictures.get(image)?.state;
-      return own === LOADING ? own : rare(8).player(0, image) || own || 0;
+      // One that is at hand counts as loaded before its event has come.
+      return rare(8).player(0, image) || pictures.get(image)?.state || 0;
     };
     const awaitPicture = (image) => {
       for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
@@ -27,7 +27,9 @@
     const badPicture = () => new DOMException('the picture cannot be decoded', 'EncodingError');
     const decodePicture = (image) => new Promise((yes, no) => {
       const state = pictureState(image);
-      if (state === BROKEN) no(badPicture());
+      const asks = ownAttr(image, 'src') || ownAttr(image, 'srcset') || state !== 0;
+      // A document that nobody shows loads nothing.
+      if (state === BROKEN || !asks || image.ownerDocument.defaultView === null) no(badPicture());
       else if (state !== LOADING) yes();
       else {
         let entry = pictures.get(image);
@@ -72,11 +74,11 @@
           turn: 0, network: EMPTY, ready: 0, id: 0, error: null, src: '', object: null,
           paused: true, plays: false, autoplaying: true, ended: false, seeking: false, selecting: false, position: 0,
           startAt: 0, duration: NaN, rate: 1, defaultRate: 1, pitch: true, volume: 1,
-          muted: el.hasAttribute('muted'), width: 0, height: 0, buffered: [], seekable: null, played: [],
+          muted: ownAttr(el, 'muted') !== null, width: 0, height: 0, buffered: [], seekable: null, played: [],
           promises: [], due: new Set(), hasData: false, source: null, ticked: -Infinity, inside: false,
         };
         states.set(el, s);
-        if (untouched && (el.hasAttribute('src') || firstSource(el.firstElementChild) !== null)) select(el, s);
+        if (untouched && (ownAttr(el, 'src') !== null || firstSource(el.firstElementChild) !== null)) select(el, s);
       }
       return s;
     };
@@ -132,7 +134,7 @@
         await undefined;
         if (s.turn !== turn) return;
         s.selecting = false;
-        const src = el.getAttribute('src');
+        const src = ownAttr(el, 'src');
         const first = firstSource(el.firstElementChild);
         s.source = null;
         if (s.object === null && src === null && first === null) {
@@ -151,7 +153,7 @@
     };
     const open = (el, s, url, type) => {
       s.src = url;
-      const preload = el.hasAttribute('autoplay') || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
+      const preload = ownAttr(el, 'autoplay') !== null || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
       const blob = s.object === null ? undefined : internals.blobBytes(s.object);
       s.id = rare(8).player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
       if (s.id === 0) return false;
@@ -163,8 +165,8 @@
     const trySources = (el, s, n) => {
       for (; n !== null; n = firstSource(n.nextElementSibling)) {
         s.source = n;
-        const src = n.getAttribute('src');
-        const type = n.getAttribute('type') ?? '';
+        const src = ownAttr(n, 'src');
+        const type = ownAttr(n, 'type') ?? '';
         const url = src ? native.resolve(src) : null;
         if (url !== null && (type === '' || rare(8).player(2, type) > 0) && open(el, s, url, type)) return;
         const failed = n;
@@ -282,7 +284,7 @@
       }
       if (ready < 4) return;
       event(el, s, 'canplaythrough');
-      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && rare(8).player(3, el, s.muted || s.volume === 0)) {
+      if (s.autoplaying && s.paused && ownAttr(el, 'autoplay') !== null && rare(8).player(3, el, s.muted || s.volume === 0)) {
         begin(el, s);
         notifyPlaying(el, s);
         tell(s, PLAY);
@@ -355,7 +357,7 @@
       function ended(el, s) {
         if (s.ended || s.seeking || s.ready === 0) return;
         if (Number.isFinite(s.duration)) updates[2](el, s, s.duration);
-        if (el.hasAttribute('loop')) return seek(el, s, 0);
+        if (ownAttr(el, 'loop') !== null) return seek(el, s, 0);
         s.ended = true;
         event(el, s, 'timeupdate');
         queue(s, () => {
@@ -471,10 +473,10 @@
         return ranges(s.seekable ?? (s.ready > 0 && Number.isFinite(s.duration) ? [[0, s.duration]] : []));
       },
       get preload() {
-        const v = this.getAttribute('preload')?.toLowerCase();
+        const v = ownAttr(this, 'preload')?.toLowerCase();
         return v === 'none' || v === 'auto' ? v : v === '' ? 'auto' : 'metadata';
       },
-      set preload(v) { this.setAttribute('preload', v); },
+      set preload(v) { putAttr(this, 'preload', v); },
       canPlayType(type) { return ['', 'maybe', 'probably'][rare(8).player(2, `${type}`)]; },
       load() { load(this, stateOf(this, false)); },
       play() {

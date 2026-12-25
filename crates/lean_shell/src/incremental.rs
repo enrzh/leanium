@@ -374,7 +374,7 @@ impl Look {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lean_js::{JsConfig, JsHost, JsRuntime, LogLevel};
+    use lean_js::{JsConfig, JsHost, JsRuntime, LogLevel, TrustedTypes};
     use lean_layout::{layout_document, LayoutResult, NoImages, Size};
     use lean_paint::FontContext;
     use lean_style::{collect_sheets, Adopted, LoadedCss, ScopedSheets};
@@ -559,6 +559,26 @@ mod tests {
     }
 
     impl JsHost for Check {
+        fn trusted_types(&mut self) -> TrustedTypes {
+            TrustedTypes::Free
+        }
+
+        fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+            true
+        }
+
+        fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+
+        fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+            None
+        }
+
+        fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+
+        fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool {
+            false
+        }
+
         fn log(&mut self, _: LogLevel, _: &str) {}
 
         fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {

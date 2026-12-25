@@ -28,7 +28,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
 use lean_js::{
     DomView, FrameId, FrameInit, FrameOrigin, HostArg, JsError, JsHost, JsRuntime, JsValue, LogLevel, NavigationKind,
-    NavigationRequest, Waker,
+    NavigationRequest, TrustedTypes, Waker,
 };
 
 use super::blank::{self, blank};
@@ -196,6 +196,27 @@ struct StandIn {
 }
 
 impl JsHost for StandIn {
+    // No script runs in it.
+    fn trusted_types(&mut self) -> TrustedTypes {
+        TrustedTypes::Required
+    }
+
+    fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
+        false
+    }
+
+    fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+
+    fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<TrustedTypes> {
+        Some(TrustedTypes::Required)
+    }
+
+    fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+
+    fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool {
+        false
+    }
+
     /// `frames.js` has a letter for the document that this stands for.
     fn told(&mut self, _: &DomView, name: &str, values: &[HostArg]) -> JsValue {
         let texts = values.iter().filter_map(|v| match v {
@@ -396,6 +417,24 @@ impl Windows {
         self.desk.borrow_mut().reals.insert(id);
         self.version = None;
         Ok(frame)
+    }
+
+    /// The document of a frame if it is in this engine itself, with its own
+    /// policies. There may be a stand-in for others, of which only the origin is
+    /// known.
+    pub fn document(&self, js: &mut JsRuntime, id: u32) -> Option<FrameId> {
+        if id == self.me {
+            return self.home();
+        }
+        if self.is_real(id) {
+            return self.known.get(&id).map(|k| k.frame);
+        }
+        let around = self.group.around(id).filter(|a| *a != id && self.is_real(*a))?;
+        let parent = if around == self.me { self.home() } else { self.known.get(&around).map(|k| k.frame) }?;
+        let element = self.own.get(&around)?.iter().find(|o| o.1 == id)?.0;
+        // An empty one that has the policies of the one around it.
+        self.desk.borrow().find_blank(around, id, element)?.legacy.upgrade()?;
+        js.frame_of(parent, element)
     }
 
     /// The policies of the empty document in an element of the document `me`, if

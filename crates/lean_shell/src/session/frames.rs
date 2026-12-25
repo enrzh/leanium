@@ -52,6 +52,7 @@ impl PageSession<'_> {
         }
         if let Engine::Live(l) = &mut self.engine {
             l.sync_windows();
+            l.run_frame_code();
         }
         if let Engine::Live(l) = &self.engine {
             crate::frames::adopt_filled(&self.services, l.js());
@@ -183,6 +184,8 @@ impl PageSession<'_> {
                 self.input.files_frame = Some((ask, node));
                 self.updates.push(Update::Files { ask, multiple });
             }
+            News::Fullscreen(document, ask) => self.frame_screen(node, document, ask),
+            News::FullscreenName(name) => self.frame_screen_name(node, name),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
             News::Out(back) => {
@@ -259,9 +262,9 @@ impl PageSession<'_> {
     }
 
     /// The same for text that is being composed.
-    pub(super) fn compose_in_frame(&mut self, text: &str, caret: Option<usize>, done: bool) -> bool {
+    pub(super) fn compose_in_frame(&mut self, text: &str, caret: Option<usize>, done: bool, acts: bool) -> bool {
         let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
-        self.order(node, Order::Command(Command::Compose { text: text.to_owned(), caret, done }));
+        self.order(node, Order::Command(Command::Compose { text: text.to_owned(), caret, done, acts }));
         true
     }
 
@@ -303,6 +306,26 @@ impl PageSession<'_> {
             lead.and_then(|l| services.frames.lead(l))
         };
         self.updates.extend(own.map(|(to, _)| Update::Navigate { to, new_tab: false, replace: false }));
+    }
+
+    /// Runs the script in an address that this document has, in the document that
+    /// it leads to. The engine asks the policies of both, and whether they are of
+    /// one origin.
+    pub(super) fn run_code(&mut self, code: &Url, target: &str) {
+        let goal = self.services.borrow().frames.known_goal(target);
+        let id = match goal {
+            Some(Goal::Here) => None,
+            Some(Goal::Window(id)) => Some(id),
+            // Nothing would be there that it could run in.
+            Some(Goal::NewTab) | None => return,
+        };
+        if id.is_some_and(|id| !Asker::of(&self.services.borrow()).may_lead(Whom::Window(id), false)) {
+            return;
+        }
+        if let Engine::Live(l) = &mut self.engine {
+            l.run_code(id, code);
+            self.after_script();
+        }
     }
 
     pub(super) fn navigation(&self, to: Url, post: Option<FormBody>, referrer: Option<ReferrerPolicy>, form: bool) -> Navigation {

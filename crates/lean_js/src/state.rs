@@ -67,6 +67,10 @@ pub(crate) struct Shared {
     pub context: RefCell<Option<v8::Global<v8::Context>>>,
     /// Whether the page has frames with script, see `frames.rs`.
     pub multi: Cell<bool>,
+    /// How many native functions are at work on this document, see
+    /// [`Shared::working`], and whether its ids stay unused meanwhile.
+    pub working: Cell<u32>,
+    pub holds_ids: Cell<bool>,
     /// What the document is in the tree of frames.
     pub place: Place,
     /// `now()` when the document was loaded.
@@ -110,12 +114,47 @@ pub(crate) struct Heap {
     pub limit_raised: Cell<Option<usize>>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
+    /// Whether script was stopped and may have left something undone, see
+    /// `event_loop::tidy`.
+    pub stopped: Cell<bool>,
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,
 }
 
 impl Shared {
+    /// Runs a native function on this document. It may hold the ids of nodes
+    /// while it calls script, as to read an argument, and script may have
+    /// another frame take these nodes. So the ids of nodes that go meanwhile
+    /// are given out again only when no function is at work any more: an old
+    /// one names its node or none.
+    #[inline(always)]
+    pub fn working<R>(&self, f: impl FnOnce() -> R) -> R {
+        let depth = self.working.get();
+        self.working.set(depth + 1);
+        // Without other documents, nodes do not go away.
+        if depth > 0 && self.multi.get() && !self.holds_ids.get() {
+            self.hold_ids(&mut self.state.borrow_mut());
+        }
+        let result = f();
+        self.working.set(depth);
+        if depth == 0 && self.holds_ids.get() {
+            self.holds_ids.set(false);
+            self.state.borrow_mut().doc.hold_ids(false);
+        }
+        result
+    }
+
+    /// Keeps the ids of nodes that go from now on, if a native function is at
+    /// work. To be called before script can make any go.
+    #[cold]
+    pub fn hold_ids(&self, state: &mut State) {
+        if self.working.get() > 0 {
+            state.doc.hold_ids(true);
+            self.holds_ids.set(true);
+        }
+    }
+
     /// Milliseconds on the clock that all of the page's times come from.
     pub fn now(&self) -> f64 {
         let now = match self.place.main() {
@@ -176,6 +215,9 @@ pub(crate) struct State {
     pub requests: Vec<ResourceRequest>,
     /// Nodes the embedder still has a request for; they must not be freed.
     pub pinned: HashSet<NodeId>,
+    /// The text of inline modules that script inserted, until the embedder has
+    /// dealt with them.
+    pub module_texts: HashMap<NodeId, Box<str>>,
     /// Nodes the embedder asked to keep, see `JsRuntime::pin_node`.
     pub kept: HashSet<NodeId>,
     /// What the embedder's parser may still refer to, while it is not done.
@@ -199,7 +241,8 @@ pub(crate) struct State {
     pub names: RefCell<Option<((u64, u64), std::collections::HashSet<String>)>>,
     /// Counts changes of names and ids.
     pub name_version: u64,
-    pub inert: crate::fastmap::FastMap<NodeId, bool>,
+    /// Documents without a window: fragments that look like documents.
+    pub inert: crate::fastmap::FastMap<NodeId, Inert>,
     /// Which of those the roots of detached trees belong to.
     pub made: crate::fastmap::FastMap<NodeId, NodeId>,
     /// Functions the prelude hands back to native code.
@@ -225,6 +268,25 @@ pub(crate) struct State {
     pub source_bytes: usize,
     /// An empty list, kept for its memory.
     pub scratch: Vec<NodeId>,
+}
+
+/// A document without a window.
+pub(crate) struct Inert {
+    /// Its content type, one that `DOMParser` takes.
+    pub mime: &'static str,
+    pub url: Box<str>,
+}
+
+pub(crate) const HTML: &str = "text/html";
+
+impl Inert {
+    pub fn new(mime: &str, url: &str) -> Inert {
+        let known = [HTML, "text/xml", "application/xhtml+xml", "image/svg+xml"];
+        Inert {
+            mime: known.into_iter().find(|&k| k == mime).unwrap_or("application/xml"),
+            url: url.into(),
+        }
+    }
 }
 
 /// Detached wrappers tolerated before a collection pass is considered. A pass
@@ -349,6 +411,7 @@ impl State {
             made_as: HashMap::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),
+            module_texts: HashMap::new(),
             kept: HashSet::new(),
             parsing: None,
             inherited_base: None,

@@ -103,7 +103,6 @@ fn mutation() {
             ("document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient').tagName", "linearGradient"),
             ("while (l.firstChild) l.removeChild(l.firstChild); l.append('a', 'b'); const kids = l.childNodes; while (kids.length) l.removeChild(kids[0]); l.childNodes.length", "0"),
             ("const deep = mk('div', ''); deep.setAttribute('k', 'v'); deep.append(mk('p', 'x')); const k = deep.cloneNode(true); [k.outerHTML, deep.cloneNode().outerHTML, k.firstChild === deep.firstChild].join()", "<div k=\"v\"><p>x</p></div>,<div k=\"v\"></div>,false"),
-            ("document.cloneNode(true)", "!Uncaught NotSupportedError: documents cannot be cloned"),
         ],
     );
 }

@@ -105,6 +105,20 @@ impl Live {
         self.d.sync_windows();
     }
 
+    /// See [`Driver::run_code`].
+    pub fn run_code(&mut self, id: Option<u32>, code: &Url) {
+        self.renew();
+        self.d.run_code(id, code);
+    }
+
+    /// See [`Driver::run_frame_code`].
+    pub fn run_frame_code(&mut self) {
+        if self.d.services.borrow().frames.has_code() {
+            self.renew();
+            self.d.run_frame_code();
+        }
+    }
+
     pub fn has_other_windows(&self) -> bool {
         self.d.js.windows().borrow().is_stale()
     }
@@ -196,6 +210,15 @@ impl Live {
         }
     }
 
+    /// Finds out what `<img>` elements ask for and who is to hear of it. The
+    /// session calls this once it knows the URL that script has given the page.
+    pub fn mind_pictures(&mut self) {
+        if self.d.services.borrow().pictures.has_news() {
+            self.d.mind_pictures();
+            self.stirred = true;
+        }
+    }
+
     /// The images and fonts to be sent for since the last call.
     pub fn take_assets(&mut self) -> Vec<(Asset, Job)> {
         self.d.loading.as_mut().map(|l| std::mem::take(&mut l.assets)).unwrap_or_default()
@@ -209,6 +232,11 @@ impl Live {
             self.d.prime_if_seen();
             self.d.collect();
             // What script of others has done here may have led to more.
+            self.stirred = true;
+        }
+        if self.d.security.has_violations() {
+            // Of a picture, say, which is not sent for here.
+            self.d.collect();
             self.stirred = true;
         }
         if self.d.guest {
@@ -320,7 +348,7 @@ impl Live {
             None => !self.loaded && !self.d.pending_before_load(),
         };
         let posted = self.d.services.borrow().frames.has_post();
-        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() {
+        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() || self.d.security.has_violations() || self.d.services.borrow().pictures.has_news() {
             Some(self.rest.unwrap_or(now))
         } else {
             self.timer

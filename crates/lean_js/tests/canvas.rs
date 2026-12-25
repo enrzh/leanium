@@ -1,5 +1,6 @@
 //! Canvas 2D, with a host that notes the commands and has pixels for filled
 //! rectangles without transforms.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -40,6 +41,7 @@ struct Canvases {
 struct Painter(Rc<RefCell<Canvases>>);
 
 impl JsHost for Painter {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn uncaught(&mut self, error: &JsError) {
         self.0.borrow_mut().errors.push(error.message.clone());

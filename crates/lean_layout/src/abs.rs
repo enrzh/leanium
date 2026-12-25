@@ -1,14 +1,13 @@
 //! Absolutely positioned boxes (CSS 2.2 sections 10.3.7 and 10.6.4).
 
-use lean_style::{
-    Align, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto, Position, Size as Dim,
-};
+use lean_style::{Align, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto, Position};
 
 use lean_paint::{Affine, Rect};
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Engine};
 use crate::finish::page_transform;
+use crate::sized::is_auto;
 use crate::turn::{around_middle, is_inner};
 
 /// A containing block: its corner relative to the border box of the frame of
@@ -425,11 +424,12 @@ impl Engine<'_> {
         let fills_y = between_y.is_none() && (!own_size || aself == Align::Stretch);
         let (jx, jy) = self.static_alignment(id, area, overlay);
 
-        let auto_h = st.layout.height == Dim::Auto;
+        let auto_h = is_auto(&st.layout.height);
         let mut fixed = match (t, bottom) {
             (Some(t), Some(q)) if auto_h && fills_y => {
                 let h = (area.h - t - q - m[0] - m[2]).max(0.0);
                 let (_, min, max) = self.heights(id, Some(area.h), &e);
+                let h = self.sized(id, &st.layout.height, h, Some(area.h), &e, 1);
                 Some(h.min(max).max(min))
             }
             _ => None,
@@ -438,7 +438,7 @@ impl Engine<'_> {
         // that comes from the insets. Otherwise the height decides.
         let mut known = None;
         if st.rare.aspect_ratio.ratio.is_some() {
-            if st.layout.width != Dim::Auto || auto_h && l.is_some() && r.is_some() {
+            if !is_auto(&st.layout.width) || auto_h && l.is_some() && r.is_some() {
                 fixed = None;
             } else {
                 known = fixed.or(self.heights(id, Some(area.h), &e).0);
@@ -448,12 +448,13 @@ impl Engine<'_> {
 
         let w = match (l, r) {
             _ if by_ratio.is_some() => by_ratio.unwrap_or(0.0),
-            (Some(l), Some(r)) if st.layout.width == Dim::Auto && fills_x => {
+            (Some(l), Some(r)) if is_auto(&st.layout.width) && fills_x => {
                 let mut w = area.w - l - r - m[1] - m[3];
                 if b.kind == Kind::Table {
                     w = w.max(self.content_sizes_in(id, &e).0);
                 }
-                self.clamp_width(id, w.max(0.0), Some(area.w), w, &e)
+                let used = self.sized(id, &st.layout.width, w.max(0.0), Some(area.w), &e, 0);
+                self.clamp_width(id, used, Some(area.w), w, &e)
             }
             _ => {
                 let room = match (l, r) {

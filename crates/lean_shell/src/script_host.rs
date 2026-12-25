@@ -17,14 +17,14 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, TopLayerKind, UserState, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
 use lean_style::{Adopted, ElementState, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
 
-use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
+use crate::canvas::{self, CanvasFonts, Canvases, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
@@ -42,6 +42,7 @@ use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::page::ResourceError;
 use crate::past::Past;
+use crate::pictures::{self, Asks, Pictures};
 use crate::pool::{fetch_one, Wake};
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
@@ -197,6 +198,8 @@ pub(crate) struct Services {
     pub sockets: Vec<SocketOrder>,
     /// Scripts that workers need.
     pub worker_scripts: Vec<WorkerRequest>,
+    /// What came with the scripts of workers from the network.
+    pub worker_pages: HashMap<u32, PageSecurity>,
     pub bell: Bell,
     /// Workers made so far.
     pub workers: usize,
@@ -288,6 +291,74 @@ impl Services {
         let desk = &mut *self.frames.desk.borrow_mut();
         self.files.tidy(view);
         self.files.set(&mut desk.lent, self.page.security.origin(), control, files);
+    }
+
+    /// Looks what some `<img>` elements ask for, and those that the parser has
+    /// made since the last time.
+    pub fn look_at_pictures(&mut self, doc: &Document, cx: &StyleContext<'static>, page: &PageSecurity, mut nodes: Vec<NodeId>) {
+        nodes.splice(0..0, std::mem::take(&mut self.pictures.found));
+        let known = std::cell::OnceCell::new();
+        let at = Asks { doc, cx, base: &|| known.get_or_init(|| page.base(doc)).clone(), src: None };
+        for node in nodes {
+            if doc.is_alive(node) && doc.tag(node) == Some(lean_dom::atoms::IMG) {
+                self.pictures.look(&at, node);
+            }
+        }
+    }
+
+    /// Notes which elements may ask for another picture after a change.
+    pub fn follow_pictures(&mut self, doc: &Document, news: &lean_js::Mutations) {
+        use lean_dom::atoms as a;
+        if !self.pictures.is_on() {
+            return;
+        }
+        let mut nodes = std::mem::take(&mut self.pictures.found);
+        let mut seen = HashSet::new();
+        if news.overflowed {
+            pictures::within(doc, doc.root(), &mut seen, &mut nodes);
+        }
+        for record in &news.records {
+            let before = nodes.len();
+            // Whether they load anew if they have it already.
+            let mut again = true;
+            let node = match *record {
+                lean_js::MutationRecord::ChildInserted { child: node, .. } if doc.is_alive(node) => {
+                    pictures::within(doc, node, &mut seen, &mut nodes);
+                    let new = nodes.split_off(before);
+                    nodes.extend(new.into_iter().filter(|&n| !self.pictures.stays(doc, n)));
+                    again = nodes.get(before) == Some(&node);
+                    pictures::beside(doc, node, &mut nodes);
+                    again |= doc.tag(node) == Some(a::SOURCE);
+                    node
+                }
+                // A `<source>` may be gone, or what it was for.
+                lean_js::MutationRecord::ChildRemoved { parent, child } if doc.is_alive(parent) && doc.tag(parent) == Some(a::PICTURE) => {
+                    if !doc.is_alive(child) || doc.tag(child) == Some(a::SOURCE) {
+                        // Nobody knows any more whether it was before them.
+                        again = false;
+                        nodes.extend(doc.children(parent).filter(|&n| doc.tag(n) == Some(a::IMG)));
+                        parent
+                    } else {
+                        nodes.extend((doc.tag(child) == Some(a::IMG)).then_some(child));
+                        child
+                    }
+                }
+                lean_js::MutationRecord::Attribute { element: node, name } if doc.is_alive(node) && pictures::counts(doc, node, name) => {
+                    again = matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "media" | "type");
+                    pictures::beside(doc, node, &mut nodes);
+                    nodes.extend((doc.tag(node) == Some(a::IMG)).then_some(node));
+                    node
+                }
+                _ => continue,
+            };
+            if again {
+                nodes[before..].iter().for_each(|&n| self.pictures.load_again(n));
+            }
+            if nodes.len() > before && pictures::is_inert(doc, node) {
+                nodes.truncate(before);
+            }
+        }
+        self.pictures.found = nodes;
     }
 
     /// Drops what is known about nodes that are gone, as others get their names.
@@ -435,6 +506,7 @@ impl Services {
             aborted: Vec::new(),
             sockets: Vec::new(),
             worker_scripts: Vec::new(),
+            worker_pages: HashMap::new(),
             bell: Bell::default(),
             workers: 0,
             group: BroadcastGroup::default(),
@@ -772,8 +844,8 @@ impl Services {
                 if l.display == lean_style::Display::None || sides + usize::from(has_ratio && sides > 0) >= 2 || lazy {
                     return false;
                 }
-                images::shown(doc, node, &base, cx).is_some_and(|(url, _)| {
-                    url.scheme() != "blob" && !self.tried.urls.contains(url.as_str()) && !self.pictures.by_url.contains_key(url.as_str())
+                pictures::shown(doc, node, &base, cx).is_some_and(|key| {
+                    !key.starts_with("blob:") && !self.tried.urls.contains(&key) && !self.pictures.by_url.contains_key(&key)
                 })
             });
         }
@@ -783,6 +855,9 @@ impl Services {
         opts.overall_deadline = opts.overall_deadline.min(DRAW_WAIT);
         opts.font_deadline = opts.font_deadline.min(DRAW_WAIT);
         let page = self.page.security.clone();
+        self.tried.goes_on = true;
+        self.tried.urls.extend(self.pictures.failed());
+        let budget = loader.budget.clone();
         let loaded = images::load_images(
             &loader.client,
             &page,
@@ -801,6 +876,10 @@ impl Services {
         let has_fonts = !loaded.fonts.borrow().is_empty();
         loaded.register_fonts(&origin, self.fonts.get_or_insert_with(FontContext::new));
         self.pictures.by_url = loaded.by_url;
+        budget.with_early(|early| {
+            let under_way = |key: &str| early.as_ref().is_some_and(|e| e.images.iter().any(|i| i == key));
+            self.pictures.settle(under_way);
+        });
         if has_fonts {
             // They change every line.
             self.boxes.layout = None;
@@ -810,8 +889,8 @@ impl Services {
         }
         let without = std::mem::take(&mut *self.without.borrow_mut());
         let (here, still): (HashSet<_>, HashSet<_>) = without.into_iter().partition(|&node| {
-            let shown = images::shown(doc, node, &base, cx).filter(|_| crate::shadow::is_connected(doc, node));
-            shown.is_some_and(|(url, _)| self.pictures.by_url.contains_key(url.as_str()) || self.pictures.by_url.contains_key(&canvas::key(url.as_str(), true)))
+            let shown = pictures::shown(doc, node, &base, cx).filter(|_| crate::shadow::is_connected(doc, node));
+            shown.is_some_and(|key| self.pictures.by_url.contains_key(&key))
         });
         *self.without.borrow_mut() = still;
         here.iter().for_each(|node| self.boxes.arrived(*node));
@@ -878,6 +957,12 @@ impl ShellHost {
 
     fn security(&self) -> Ref<'_, PageSecurity> {
         Ref::map(self.services.borrow(), |s| &*s.page.security)
+    }
+
+    /// What says whether a worker needs trusted types: what came with its script
+    /// if it is from the network, else the page.
+    fn of_worker(&self, worker: u32) -> Ref<'_, PageSecurity> {
+        Ref::map(self.services.borrow(), |s| s.worker_pages.get(&worker).unwrap_or(&s.page.security))
     }
 
     fn update_layout(&mut self, view: &DomView) {
@@ -987,8 +1072,8 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
     fn element_image(&self, doc: &Document, node: NodeId) -> Option<lean_layout::ResolvedImage> {
         self.pictures.loader.as_ref()?;
         let (url, density) = images::shown(doc, node, &self.base, self.cx)?;
-        let known = &self.pictures.by_url;
-        let image = known.get(url.as_str()).or_else(|| known.get(&canvas::key(url.as_str(), true)));
+        let key = pictures::key(url.as_str(), doc.attr(node, lean_dom::atoms::CROSSORIGIN).is_some());
+        let image = self.pictures.by_url.get(&key);
         if image.is_none() {
             self.without.borrow_mut().insert(node);
         }
@@ -1066,7 +1151,30 @@ pub(crate) fn user_state(s: ElementState) -> UserState {
         user_valid: s.contains(ElementState::USER_VALID),
         user_invalid: s.contains(ElementState::USER_INVALID),
         target: s.contains(ElementState::TARGET),
-        fullscreen: false,
+        fullscreen: s.contains(ElementState::FULLSCREEN),
+    }
+}
+
+impl ShellHost {
+    /// See [`JsHost::load_image`]; `page` has the URL that the document has now.
+    pub(crate) fn load_picture(&mut self, view: &DomView, request: ImageRequest, page: &PageSecurity) -> bool {
+        let services = &mut *self.services.borrow_mut();
+        let (doc, node) = (view.document, request.element);
+        let at = Asks { doc, cx: &self.cx, base: &|| page.base(doc), src: pictures::plain(doc, node, &request.url) };
+        // One that is forbidden is as if it were broken.
+        let blob = request.blob.filter(|_| Url::parse(&request.url).is_ok_and(|u| page.allows_blob(&u)));
+        let blob = blob.map(|b| images::Body { bytes: b.bytes, readable: true });
+        services.pictures.load(&at, node, blob, &self.canvases.borrow().images)
+    }
+
+    /// See [`JsHost::image_state`].
+    pub(crate) fn picture_state(&mut self, view: &DomView, node: NodeId, page: &PageSecurity) -> Option<ImageState> {
+        let services = &mut *self.services.borrow_mut();
+        if services.pictures.state(node).is_none() && !pictures::is_inert(view.document, node) {
+            // The parser has made it, or a part of it, just now.
+            services.look_at_pictures(view.document, &self.cx, page, vec![node]);
+        }
+        services.pictures.state(node)
     }
 }
 
@@ -1188,6 +1296,35 @@ impl JsHost for ShellHost {
         self.security().allows_content(check)
     }
 
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.security().trusted_types()
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.security().allows_trusted_policy(name, again)
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        self.security().trusted_types_violated(sink, text)
+    }
+
+    fn worker_trusted_types(&mut self, worker: u32, _: &str) -> Option<TrustedTypes> {
+        Some(self.of_worker(worker).trusted_types())
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        // The event is for the worker, and not from here.
+        self.of_worker(worker).silent().trusted_types_violated(sink, text)
+    }
+
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.of_worker(worker).silent().allows_trusted_policy(name, again)
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.security().allows_fullscreen()
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         self.security().set_nonce(node, nonce);
     }
@@ -1235,7 +1372,7 @@ impl JsHost for ShellHost {
             services.fetch_fonts(&font, &text);
         }
         let (fonts, pictures) = (services.fonts.get_or_insert_with(FontContext::new), &services.pictures);
-        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.here(n).map(|i| i.id));
+        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.drawn(n).map(|i| i.id));
     }
 
     fn canvas_close(&mut self, id: CanvasId) {
@@ -1265,33 +1402,21 @@ impl JsHost for ShellHost {
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
-        let services = &mut *self.services.borrow_mut();
-        let canvases = self.canvases.borrow();
-        services.pictures.get(node, &canvases, &services.page.security).map(|i| (i.width, i.height))
+        self.services.borrow().pictures.size(node)
     }
 
     fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
-        let services = &mut *self.services.borrow_mut();
-        let (doc, node) = (view.document, request.element);
-        let url = if doc.attr(node, lean_dom::atoms::SRCSET).is_some() {
-            let base = services.page.security.base(doc);
-            let href = crate::images::pick_image_source(doc, node, &self.cx);
-            href.and_then(|h| crate::urls::resolve_url(Some(&base), &h)).map(String::from).unwrap_or_default()
-        } else {
-            request.url.clone()
-        };
-        let mut request = request;
-        if let Some(blob) = &mut request.blob {
-            // One that is forbidden is as if it were broken.
-            if !Url::parse(&url).is_ok_and(|u| services.page.security.allows_blob(&u)) {
-                blob.bytes.clear();
-            }
-        }
-        services.pictures.load(doc, request, url, &self.canvases.borrow())
+        let page = self.services.borrow().page.security.clone();
+        self.load_picture(view, request, &page)
     }
 
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
-        self.services.borrow().pictures.state(node)
+    fn image_state(&mut self, view: &DomView, node: NodeId) -> Option<ImageState> {
+        let page = self.services.borrow().page.security.clone();
+        self.picture_state(view, node, &page)
+    }
+
+    fn image_source(&mut self, node: NodeId) -> Option<String> {
+        self.services.borrow().pictures.source(node).map(str::to_owned)
     }
 
     fn frame_source_set(&mut self, _: &DomView, element: NodeId) {

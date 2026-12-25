@@ -10,7 +10,7 @@ use lean_style::Cursor;
 
 use lean_paint::{DisplayList, Point, RasterAssets};
 
-use super::child::Handed;
+use super::child::{Handed, Outcome};
 use super::group::Group;
 use lean_js::BlobData;
 use lean_style::Url;
@@ -19,7 +19,7 @@ use crate::bars::Bar;
 use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::Embedding;
-use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
+use crate::session::{Cancel, Command, FullscreenAsk, FullscreenName, Key, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
@@ -90,6 +90,11 @@ pub(crate) enum News {
     /// It wants files from the user: the number of the question, and whether it
     /// may be several.
     Files(u64, bool),
+    /// The document with this number wants to fill the screen, or does not any
+    /// more.
+    Fullscreen(u64, Option<FullscreenAsk>),
+    /// Another document in it does.
+    FullscreenName(FullscreenName),
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),
@@ -107,6 +112,8 @@ pub(crate) enum News {
 pub(crate) struct Status {
     /// Documents that were loaded so far, those that failed included.
     pub loads: u32,
+    /// What it was to show first came to nothing, so nobody waits for it.
+    pub settled: bool,
     /// Something may still change soon.
     pub busy: bool,
     pub scroll: (f32, f32),
@@ -143,8 +150,17 @@ struct Box_ {
     blank: bool,
     handed: Option<Box<Handed>>,
     near: bool,
+    /// The number of the document that is there; no two in the process have the
+    /// same. 0 for none.
+    document: u64,
     /// Of the document that is under way.
     request: Option<CancelHandle>,
+    /// The number of the last request that was sent beside a document, and
+    /// whether its thread still runs.
+    asked: u64,
+    asking: bool,
+    /// What became of it.
+    answer: Option<Outcome>,
 }
 
 /// What there is from a frame.
@@ -215,13 +231,16 @@ impl Mailbox {
         }
         if s.orders.len() >= MAX_ORDERS {
             // Of the others, there are only a few.
-            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_));
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
             if let Some(i) = s.orders.iter().position(input) {
                 s.orders.remove(i);
             }
         }
-        if let (Order::Go(_), Some(request)) = (&order, &s.request) {
-            request.cancel();
+        if matches!(order, Order::Go(_)) {
+            if let Some(request) = &s.request {
+                request.cancel();
+            }
+            s.status.settled = false;
         }
         s.orders.push_back(order);
         s.status.busy = true;
@@ -231,16 +250,16 @@ impl Mailbox {
 
     /// Ends the frame.
     pub fn end(&self) {
-        let handed = {
+        let rest = {
             let mut s = self.lock();
             s.ended = true;
             if let Some(request) = &s.request {
                 request.cancel();
             }
-            s.handed.take()
+            (s.handed.take(), s.answer.take())
         };
-        // It holds this mailbox.
-        drop(handed);
+        // The first holds this mailbox.
+        drop(rest);
         self.cancel.cancel();
         self.wake.notify_all();
     }
@@ -279,7 +298,18 @@ impl Mailbox {
         self.lock().status
     }
 
+    /// The number of the document in the frame, 0 without one.
+    pub fn document(&self) -> u64 {
+        let s = self.lock();
+        if s.ended { 0 } else { s.document }
+    }
+
     // ----- the frame -----
+
+    /// Another document is there from now on, or none.
+    pub fn set_document(&self, number: u64) {
+        self.lock().document = number;
+    }
 
     fn tell(&self, f: impl FnOnce(&mut Box_)) {
         f(&mut self.lock());
@@ -328,13 +358,78 @@ impl Mailbox {
     /// For the request of the next document. Ends if the frame is told to show
     /// something else.
     pub fn begin_request(&self) -> CancelHandle {
+        self.begin(&mut self.lock())
+    }
+
+    fn begin(&self, s: &mut Box_) -> CancelHandle {
         let request = CancelHandle::new();
-        let mut s = self.lock();
         if s.ended || s.orders.iter().any(|o| matches!(o, Order::Go(_))) {
             request.cancel();
         }
         s.request = Some(request.clone());
         request
+    }
+
+    /// The answer is there: what still comes of it belongs to a document or a
+    /// file, and goes on when the frame is led elsewhere.
+    pub fn end_request(&self) {
+        self.lock().request = None;
+    }
+
+    /// For a request that somebody else waits for, while the frame goes on with
+    /// what it shows. `None` as long as the one before has not come back. Who
+    /// asks has to [`answer`](Self::answer), whatever happens.
+    pub fn ask(&self) -> Option<(u64, CancelHandle)> {
+        let (old, asked) = {
+            let s = &mut *self.lock();
+            if s.asking {
+                return None;
+            }
+            s.asked += 1;
+            s.asking = true;
+            let request = self.begin(s);
+            (s.answer.take(), (s.asked, request))
+        };
+        drop(old);
+        Some(asked)
+    }
+
+    /// Nobody waits for the answer any more.
+    pub fn give_up(&self) {
+        let old = {
+            let mut s = self.lock();
+            if let Some(request) = s.request.take() {
+                request.cancel();
+            }
+            s.asked += 1;
+            s.answer.take()
+        };
+        drop(old);
+    }
+
+    /// The answer to the request with a number.
+    pub fn answer(&self, number: u64, answer: Outcome) {
+        let late = {
+            let mut s = self.lock();
+            s.asking = false;
+            if s.ended || s.asked != number {
+                Some(answer)
+            } else {
+                s.request = None;
+                s.answer.replace(answer)
+            }
+        };
+        drop(late);
+        self.poke();
+    }
+
+    /// Takes the answer, unless the frame is to show something else by now.
+    pub fn take_answer(&self) -> Option<Outcome> {
+        let mut s = self.lock();
+        if s.ended || s.orders.iter().any(|o| matches!(o, Order::Go(_))) {
+            return None;
+        }
+        s.answer.take()
     }
 
     /// Whether the frame is to show something else.
@@ -377,22 +472,25 @@ impl Mailbox {
 
     pub fn news(&self, news: News) {
         self.tell(|s| {
-            if s.news.len() < MAX_NEWS {
+            // Few, and the page would wait for them.
+            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(..) | News::FullscreenName(_)) {
                 s.news.push(news);
             }
         });
     }
 
     pub fn set_status(&self, mut status: Status) {
-        let differs = {
-            let s = self.lock();
+        {
+            let mut s = self.lock();
             // It has not looked at them yet.
             status.busy |= !s.orders.is_empty();
-            s.status != status
-        };
-        if differs {
-            self.tell(|s| s.status = status);
+            status.settled &= !s.orders.iter().any(|o| matches!(o, Order::Go(_)));
+            if s.status == status {
+                return;
+            }
+            s.status = status;
         }
+        self.tell(|_| {});
     }
 
     pub fn set_bars(&self, bars: Vec<Bar>) {
@@ -458,5 +556,37 @@ mod tests {
         let led: Vec<&str> = orders.iter().filter_map(|o| if let Order::Go(t) = o { Some(t.to.url.as_str()) } else { None }).collect();
         assert_eq!(led, ["http://a.test/2"]);
         assert!(!mail.begin_request().is_cancelled());
+    }
+
+    /// There is one request at a time beside a document, and only its answer
+    /// counts.
+    #[test]
+    fn answers_that_nobody_waits_for() {
+        let mail = Mailbox::new(Arc::default(), 0);
+        let page = crate::security::PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None);
+        let go = || {
+            let embedding = Embedding::new(&page, None);
+            mail.order(Order::Go(Box::new(Target { to: Navigation::to("http://a.test/"), inline: None, step: Step::New, embedding })));
+        };
+        let nothing = || Ok(crate::session::Reply::Nothing);
+        let (first, request) = mail.ask().unwrap();
+        assert!(mail.ask().is_none() && !request.is_cancelled());
+        // A document that is in the page takes its place.
+        mail.give_up();
+        assert!(request.is_cancelled() && mail.ask().is_none());
+        mail.answer(first, nothing());
+        assert!(mail.take_answer().is_none() && mail.is_waiting());
+        let (second, request) = mail.ask().unwrap();
+        mail.answer(second, nothing());
+        // Led elsewhere in the meantime; what has arrived is not cut off.
+        go();
+        assert!(mail.take_answer().is_none() && !request.is_cancelled());
+        assert!(matches!(mail.next(), Some(Order::Go(_))));
+        let (third, request) = mail.ask().unwrap();
+        assert!(mail.take_answer().is_none(), "the second is not the third");
+        mail.end();
+        assert!(request.is_cancelled());
+        mail.answer(third, nothing());
+        assert!(mail.take_answer().is_none());
     }
 }

@@ -9,13 +9,13 @@ use std::rc::Rc;
 use cssparser::{Parser, Token};
 
 use crate::calc;
+use crate::declarations::is_replaced;
 use crate::declarations::BlockBuilder;
 use crate::media;
+use crate::parse::Blanks;
 use crate::parse::{self, Cx, Env};
 use crate::serialize;
 use crate::shorthands::Property;
-use crate::values::Color;
-use crate::vars::has_substitution;
 
 /// What [`check_declaration`] says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub fn check_declaration(name: &str, value: &str) -> DeclarationCheck {
     if !builder.add(name, value) || builder.is_important() {
         return DeclarationCheck::Invalid;
     }
-    let Some(property) = property.filter(|_| !has_substitution(value)) else {
+    let Some(property) = property.filter(|p| !is_replaced(*p, value)) else {
         return DeclarationCheck::Valid(value.into());
     };
     if parse::is_css_wide(value) {
@@ -84,7 +84,7 @@ pub fn condition_text(rule: &str, text: &str) -> String {
         let mut out = String::new();
         return match condition(&mut input, 0, Asked::Container, &mut out) {
             Some(()) => out,
-            None => text.trim().into(),
+            None => text.css_trim().into(),
         };
     }
     if input.is_exhausted() {
@@ -94,7 +94,7 @@ pub fn condition_text(rule: &str, text: &str) -> String {
         let start = i.state();
         let is_fine = media::is_media_query(i);
         while i.next().is_ok() {}
-        let whole = i.slice_from(start.position()).trim().to_owned();
+        let whole = i.slice_from(start.position()).css_trim().to_owned();
         i.reset(&start);
         let mut out = String::new();
         let shown = match is_fine {
@@ -138,7 +138,7 @@ fn supports_text(input: &mut Parser, text: &str) -> String {
     }
     let rest = text.len() - input.slice_from(copied).len();
     out.push_str(&text[rest..]);
-    out.trim().into()
+    out.css_trim().into()
 }
 
 /// What features are about.
@@ -258,7 +258,7 @@ fn feature(input: &mut Parser, is_style: bool) -> Option<String> {
     if leads && input.try_parse(|i| i.expect_colon()).is_ok() {
         let value = input.position();
         while input.next().is_ok() {}
-        let value = input.slice_from(value).trim();
+        let value = input.slice_from(value).css_trim();
         if first.starts_with("--") {
             return Some(format!("{}: {value}", serialize::ident(first)));
         }
@@ -297,7 +297,7 @@ fn feature(input: &mut Parser, is_style: bool) -> Option<String> {
             };
             break (Some(op), state.position());
         };
-        let side = input.slice(from..to).trim();
+        let side = input.slice(from..to).css_trim();
         if side.eq_ignore_ascii_case(&name) {
             out.push_str(&serialize::ident(&name));
         } else {
@@ -459,15 +459,24 @@ impl Writer<'_> {
                     };
                     let own = || format!("{shown}({})", join(&inner));
                     match &*name {
-                        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
+                        name if crate::color::is_function(name) => {
                             self.color(start, end).unwrap_or_else(own)
+                        }
+                        "calc-size" => {
+                            let text = self.text.get(start..end).unwrap_or("");
+                            let mut again = Parser::new(text);
+                            let shown = match again.next().is_ok() {
+                                true => calc_size(&mut again),
+                                false => None,
+                            };
+                            shown.unwrap_or_else(own)
                         }
                         name if calc::is_math(name) => {
                             // From the function on: its token has been read.
                             let text = self.text.get(start..end).unwrap_or("");
                             let mut again = Parser::new(text);
                             let shown = match again.next().is_ok() {
-                                true => calc::text(name, &mut again),
+                                true => calc::text(name, &mut again, self.name == "opacity"),
                                 false => None,
                             };
                             shown.unwrap_or_else(own)
@@ -505,13 +514,7 @@ impl Writer<'_> {
     }
 
     fn color(&self, start: usize, end: usize) -> Option<String> {
-        let text = self.text.get(start..end)?;
-        let (env, style) = (Env::default(), Default::default());
-        let cx = Cx::probe(&env, &style);
-        match parse::color(&mut Parser::new(text), &cx).ok()? {
-            Color::Rgba(c) if !cx.dependent.get() => Some(serialize::color(c)),
-            _ => None,
-        }
+        crate::color::specified(self.text.get(start..end)?)
     }
 
     /// A zero gets a unit where it stands for a length or an angle.
@@ -700,4 +703,27 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
         return format!("{grow} {shrink} {basis}");
     }
     join(&parts)
+}
+
+/// The text of a `calc-size()` whose token was consumed. It is valid, so it is
+/// not too deep.
+fn calc_size(input: &mut Parser) -> Option<String> {
+    let inside = |i: &mut Parser| -> Result<String, cssparser::ParseError<()>> {
+        let bad = || cssparser::ParseError::custom(());
+        let own = |i: &mut Parser| {
+            i.expect_function_matching("calc-size")?;
+            calc_size(i).ok_or(cssparser::ParseError::<()>::custom(()))
+        };
+        let basis = if let Ok(s) = i.try_parse(own) {
+            s
+        } else if let Ok(word) = i.try_parse(|i| i.expect_ident_cloned()) {
+            word.to_ascii_lowercase()
+        } else {
+            calc::bare_text(i).ok_or_else(bad)?
+        };
+        i.expect_comma()?;
+        let value = calc::bare_text(i).ok_or_else(bad)?;
+        Ok(format!("calc-size({basis}, {value})"))
+    };
+    input.parse_nested_block(inside).ok()
 }

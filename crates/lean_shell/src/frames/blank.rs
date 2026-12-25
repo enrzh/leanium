@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
-    NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
+    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, ImageRequest, ImageState, InputFile, JsHost, LogLevel,
+    NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView, TrustedTypes,
 };
 use lean_style::StyleContext;
 
@@ -161,6 +161,38 @@ impl JsHost for Blank {
         self.shell().is_some_and(|s| s.allows(check))
     }
 
+    fn trusted_types(&mut self) -> TrustedTypes {
+        self.shell().map_or(TrustedTypes::Required, |s| s.trusted_types())
+    }
+
+    fn allows_trusted_policy(&mut self, name: &str, again: bool) -> bool {
+        self.shell().is_some_and(|s| s.allows_trusted_policy(name, again))
+    }
+
+    fn trusted_types_violated(&mut self, sink: &str, text: &str) {
+        if let Some(shell) = self.shell() {
+            shell.trusted_types_violated(sink, text);
+        }
+    }
+
+    fn worker_trusted_types(&mut self, worker: u32, url: &str) -> Option<TrustedTypes> {
+        Some(self.shell().and_then(|s| s.worker_trusted_types(worker, url)).unwrap_or(TrustedTypes::Required))
+    }
+
+    fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
+        if let Some(shell) = self.shell() {
+            shell.worker_types_violated(worker, sink, text);
+        }
+    }
+
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.shell().is_some_and(|s| s.worker_allows_policy(worker, name, again))
+    }
+
+    fn allows_fullscreen(&mut self) -> bool {
+        self.shell().is_some_and(|s| s.allows_fullscreen())
+    }
+
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         if let Some(shell) = self.shell() {
             shell.element_nonce(node, nonce);
@@ -179,6 +211,18 @@ impl JsHost for Blank {
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
         self.shell()?.layout_rect(view, node)
+    }
+
+    /// The session that adopts the document looks at all that are in it, and
+    /// tells them. A document with an element in it is adopted.
+    fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
+        self.legacy.is_some() && crate::shadow::is_connected(view.document, request.element)
+    }
+
+    fn image_state(&mut self, view: &DomView, node: NodeId) -> Option<ImageState> {
+        let doc = view.document;
+        let asks = doc.attr(node, lean_dom::atoms::SRC).is_some() || doc.attr(node, lean_dom::atoms::SRCSET).is_some();
+        (asks && self.legacy.is_some() && crate::shadow::is_connected(doc, node)).then_some(ImageState::Loading)
     }
 
     fn observes_layout(&mut self) -> bool {

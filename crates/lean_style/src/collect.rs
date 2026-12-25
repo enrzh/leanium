@@ -12,6 +12,7 @@ use crate::counter_style::CounterStyle;
 use crate::media::MediaQueryList;
 use crate::parse::Env;
 use crate::stylesheet::{FontFace, Keyframes, LayerPath, Stylesheet, ANONYMOUS};
+use crate::vars::Registered;
 use crate::StyleContext;
 
 /// Bounds for `@import`.
@@ -30,6 +31,8 @@ pub struct SheetSet {
     pub(crate) base: Option<Rc<Url>>,
     /// The media queries that decided about whole sheets, and the answers.
     pub(crate) asked: Asked,
+    /// See [`register`](Self::register).
+    pub(crate) registered: Rc<[Registered]>,
 }
 
 /// Media queries that decided about whole sheets, and the answers.
@@ -442,6 +445,14 @@ impl SheetSet {
             && self.entries.iter().zip(&other.entries).all(same)
             && self.layers.ranks() == other.layers.ranks()
             && self.base == other.base
+            && self.registered == other.registered
+    }
+
+    /// The custom properties that scripts have registered; they count more than
+    /// `@property` rules. Sets are made without them, so this is for each new
+    /// one.
+    pub fn register(&mut self, all: Rc<[Registered]>) {
+        self.registered = all;
     }
 
     /// Whether collecting again for this context would give the same sheets, if

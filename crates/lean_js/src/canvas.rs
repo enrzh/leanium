@@ -911,8 +911,8 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     let Ok(owner) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    let node = node_arg(scope, args.get(1));
     let size = [2, 3].map(|i| args.get(i).number_value(scope).unwrap_or(0.0));
+    let node = node_arg(scope, args.get(1));
     let size = allowed(scope, 0, size);
     let shared = ffi::shared(scope);
     if shared.state.borrow().canvases.list.len() >= shared.limits.canvases {

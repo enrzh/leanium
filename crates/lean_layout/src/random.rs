@@ -63,6 +63,9 @@ pub const PROPS: &[&str] = &[
     "position:fixed",
     "overflow:hidden",
     "overflow:visible clip",
+    "height:calc-size(auto, size * 1.5 + 3px)",
+    "width:calc-size(fit-content, size * .7);min-height:calc-size(min-content, size + 9px)",
+    "min-width:calc-size(auto, size + 7px);flex-basis:calc-size(auto, size + 5px)",
     "width:50%",
     "width:120px",
     "width:min-content",
@@ -443,7 +446,7 @@ pub struct Live {
     scoped: lean_style::ScopedSheets,
     pub styles: lean_style::StyleMap,
     pub page: LayoutResult,
-    size: Size,
+    pub size: Size,
     /// Interrupts the layout, if there is one.
     stops: Option<Random>,
     states: ElementStates,

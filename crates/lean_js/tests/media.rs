@@ -1,6 +1,7 @@
 //! Pictures that script loads, audio and video, what the page says it plays,
 //! storage that frames share, and functions in the startup snapshot.
 
+#[macro_use]
 mod common;
 
 use std::cell::RefCell;
@@ -34,6 +35,7 @@ struct Told {
 struct Host(Rc<RefCell<Told>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
         let mut told = self.0.borrow_mut();
@@ -56,7 +58,7 @@ impl JsHost for Host {
         told.images.push(request);
         !told.refuses
     }
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+    fn image_state(&mut self, _: &DomView, node: NodeId) -> Option<ImageState> {
         let told = self.0.borrow();
         told.states.iter().find(|s| s.0 == node).map(|s| s.1)
     }
@@ -434,7 +436,7 @@ fn what_the_page_says_it_plays() {
 fn frames_of_one_origin_share_storage() {
     let (mut js, _) = open("<iframe></iframe><iframe></iframe>");
     let elements: Vec<_> = js.with_document(|d| d.descendants(d.root()).filter(|&n| d.tag_name(n) == Some("iframe")).collect());
-    let mut frame = |js: &mut JsRuntime, i: usize, url: &str| {
+    let frame = |js: &mut JsRuntime, i: usize, url: &str| {
         let init = FrameInit::new(Box::new(Host::default()), lean_dom::parse_html(b"", None), url);
         js.create_frame(FrameId::MAIN, elements[i], init).unwrap()
     };

@@ -1,4 +1,8 @@
 //! Code caches: made after a run, used by the next, refused when damaged.
+#[macro_use]
+#[path = "common/free.rs"]
+mod free;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -18,6 +22,7 @@ struct Disk {
 struct Host(Rc<RefCell<Disk>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn keeps_code_cache(&mut self) -> bool {
         true

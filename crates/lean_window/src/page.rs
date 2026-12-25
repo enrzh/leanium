@@ -706,6 +706,11 @@ impl Worker<'_, '_> {
                 self.frame_at = if next > now { next } else { now + FRAME };
                 self.framed = true;
                 self.session.animate();
+                if self.is_ahead() {
+                    // Else it would show what a script has measured in this
+                    // frame, and wait for more of the document.
+                    self.session.hurry();
+                }
                 self.session.refresh_until(now + RESIZING);
                 self.spent = now.elapsed();
                 self.show_frame();

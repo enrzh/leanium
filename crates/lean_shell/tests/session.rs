@@ -1661,3 +1661,226 @@ fn many_margins_are_told_in_time() {
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     });
 }
+
+const COVERED: &str = "<style>[hidden=until-found i] { content-visibility: hidden; display: block }</style>
+    <div style=height:3000px></div>
+    <details id=d name=n><summary id=s><i id=in>more</i></summary><div id=o hidden=until-found>a<div id=i hidden=Until-Found>b<p id=t>text</p></div></div></details>
+    <details id=e name=n open><summary>x</summary>y</details>";
+
+/// A fragment leads to something that is closed or `hidden=until-found`.
+#[test]
+fn fragments_uncover_what_they_are_for() {
+    let html = format!("{COVERED}{LOG}<script>
+        for (const type of ['beforematch', 'toggle']) document.addEventListener(type, (e) => note(type, e.target.id, e.isTrusted, e.target.hidden), true);</script>");
+    let all = "beforematch:i:true:until-found|beforematch:o:true:until-found|toggle:e:true:false|toggle:d:true:false";
+    with(&html, |p| {
+        assert_eq!(p.eval("d.open + ' ' + log.join('|')"), "false ");
+        p.eval("location.hash = '#t'; 1");
+        assert_eq!(p.eval("log.join('|')"), all);
+        assert_eq!(p.eval("[d.open, e.open, o.hidden, i.hidden, o.hasAttribute('hidden')].join()"), "true,false,false,false,false");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 2600.0)));
+        // What is in the summary is seen already.
+        p.eval("d.open = false; log.length = 0; location.hash = '#in'; 1");
+        assert_eq!(p.eval("d.open + ' ' + log.filter((l) => l.startsWith('before')).join()"), "false ");
+    });
+    // Listeners may do anything.
+    for (js, want) in [
+        ("o.remove()", "- false"),
+        ("i.removeAttribute('hidden')", "o:until-found false,true"),
+        ("i.setAttribute('hidden', '')", "o:until-found true,true"),
+        ("document.body.textContent = ''", "-"),
+    ] {
+        with(&html, |p| {
+            p.eval(&format!("const kept = [o, i, d]; let n = 0; i.addEventListener('beforematch', () => {{ {js}; n++ }}); location.hash = '#t'; 1"));
+            assert_eq!(p.eval("n"), "1", "{js}");
+            let got = p.eval("kept[0].hidden + ',' + kept[1].hidden + ',' + kept[2].open");
+            let want = match want {
+                "- false" => "until-found,until-found,false",
+                "o:until-found false,true" => "false,false,true",
+                "o:until-found true,true" => "false,true,true",
+                _ => "until-found,until-found,false",
+            };
+            assert_eq!(got, want, "{js}");
+        });
+    }
+}
+
+/// The same for a document that is opened with one, with script and without.
+#[test]
+fn documents_open_at_what_is_covered() {
+    for script in ["", "<script>1</script>"] {
+        let client = Arc::new(Client::new(Default::default()));
+        let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }} #t {{ margin-top: 500px }}</style>{COVERED}{script}");
+        let to = Navigation::to(data(&html) + "#t");
+        let mut arrived = Arrived::fetch(&client, &to, options()).unwrap();
+        let s = PageSession::open(&mut arrived, Some("t"), None, true, &Cancel::default()).unwrap();
+        let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+        p.settle();
+        let y = p.s.anchor().unwrap();
+        assert!(y > 3500.0 && y < 3700.0, "{script} {y}");
+        // Only once: the user may close it again.
+        if !script.is_empty() {
+            p.eval("d.open = false; 1");
+            assert_eq!(p.eval("d.open"), "false");
+        }
+    }
+}
+
+impl Page<'_> {
+    /// What the last answer about a search says: how many, more, which one.
+    fn found(&mut self, c: Command) -> (usize, bool, Option<usize>) {
+        self.send(c);
+        let last = self.updates.iter().rev().find_map(|u| match u {
+            Update::Found(f) => Some((f.count, f.more, f.at)),
+            _ => None,
+        });
+        last.expect("an answer")
+    }
+
+    fn find(&mut self, what: &str) -> (usize, bool, Option<usize>) {
+        self.found(Command::Find(what.into()))
+    }
+
+    fn next(&mut self, back: bool) -> (usize, bool, Option<usize>) {
+        self.found(Command::FindNext { back })
+    }
+}
+
+/// What the user looks for may go across elements, but not across lines.
+#[test]
+fn text_is_found_across_elements() {
+    let html = "<title>needle</title><style>.n { display: none } .v { visibility: hidden } .c { content-visibility: hidden }</style>
+        <p>One ne<b>ed</b>le,  <i>two</i>
+          Needles</p><div>nee</div><div>dle</div><p class=n>needle</p><p class=v>needle</p><p class=c>needle</p>
+        <p style='content-visibility:auto;margin-top:5000px'>far <b>aw</b>ay</p><p>Stra\u{df}e \u{130}x nee\u{ad}dle don\u{2019}t</p><textarea>needle</textarea><div id=h></div>
+        <script>h.attachShadow({ mode: 'open' }).innerHTML = '<p>in the nee<u>dle</u> tree</p>'</script>";
+    with(html, |p| {
+        for (what, count) in [
+            ("needle", 4),
+            ("NEEDLE", 4),
+            ("needle, two needles", 1),
+            ("two  \n needles", 1),
+            ("stra\u{df}e", 1),
+            ("x needle", 1),
+            ("don't", 1),
+            ("far away", 1),
+            ("the needle tree", 1),
+            ("nothing", 0),
+        ] {
+            assert_eq!(p.find(what), (count, false, None), "{what}");
+        }
+        assert_eq!(p.find(""), (0, false, None));
+        let o = p.s.overlay();
+        assert!(o.found.is_empty() && o.found_now.is_empty());
+    });
+}
+
+/// The marks are where the text is, and next and previous go around.
+#[test]
+fn matches_are_marked_and_gone_to() {
+    let html = "<style>body { margin: 0; font: 16px/20px monospace } p { margin: 0 0 980px }</style><p>a cat</p><p>ca<b>t</b> b</p><p>cat</p><script>1</script>";
+    with(html, |p| {
+        assert_eq!(p.find("cat"), (3, false, None));
+        let o = p.s.overlay();
+        assert!(o.found_now.is_empty());
+        assert!(o.found.iter().any(|r| r.x > 10.0 && r.y < 20.0 && r.width > 20.0), "{:?}", o.found);
+        assert_eq!(p.next(false), (3, false, Some(0)));
+        p.updates.clear();
+        assert_eq!(p.next(false), (3, false, Some(1)));
+        let to = p.updates.iter().rev().find_map(|u| if let Update::ScrollTo(_, y) = u { Some(*y) } else { None });
+        assert!(to.is_some_and(|y| (500.0..1000.0).contains(&y)), "{to:?}");
+        let now = p.s.overlay().found_now;
+        assert!(!now.is_empty() && now.iter().all(|r| r.y >= 1000.0 && r.bottom() <= 1020.0), "{now:?}");
+        // Typing on stays there if it can.
+        assert_eq!(p.find("cat b"), (1, false, Some(0)));
+        assert_eq!(p.find("cat"), (3, false, Some(1)));
+        assert_eq!(p.next(false).2, Some(2));
+        assert_eq!(p.next(false).2, Some(0));
+        assert_eq!(p.next(true).2, Some(2));
+        // The page changes.
+        p.updates.clear();
+        p.eval("document.querySelector('p').remove(); 1");
+        let end = Instant::now() + Duration::from_secs(20);
+        while !p.updates.iter().any(|u| matches!(u, Update::Found(f) if f.count == 2)) {
+            assert!(Instant::now() < end, "it is not searched again");
+            std::thread::sleep(Duration::from_millis(20));
+            p.settle();
+        }
+        assert_eq!(p.next(true), (2, false, Some(0)));
+        p.eval("document.body.textContent = ''; 1");
+        assert_eq!(p.next(false), (0, false, None));
+        assert!(p.s.overlay().found_now.is_empty());
+    });
+}
+
+/// What is typed is nobody's business. Going to a match opens what it is in.
+#[test]
+fn a_page_learns_only_where_the_user_goes() {
+    let html = format!("{COVERED}{LOG}<script>
+        for (const type of ['beforematch', 'toggle', 'scroll', 'keydown', 'input', 'selectionchange', 'focusin', 'blur'])
+            addEventListener(type, (e) => note(type, e.target.id), true);
+        new MutationObserver((all) => note('changed')).observe(document, {{ subtree: true, childList: true, attributes: true, characterData: true }});
+        </script>");
+    with(&html, |p| {
+        p.eval("log.length = 0; 1");
+        for what in ["t", "te", "text"] {
+            p.find(what);
+        }
+        assert_eq!(p.find("text"), (1, false, None));
+        assert_eq!(p.eval("[log.join('|'), d.open, i.hidden, scrollY, getSelection().toString()].join()"), ",false,until-found,0,");
+        assert_eq!(p.next(false), (1, false, Some(0)));
+        assert_eq!(p.eval("[d.open, e.open, o.hidden, i.hidden].join()"), "true,false,false,false");
+        assert_eq!(p.eval("log.filter((l) => l.startsWith('before')).join('|')"), "beforematch:i|beforematch:o");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 2600.0)));
+        assert!(!p.s.overlay().found_now.is_empty());
+    });
+    // A listener may remove what was found.
+    with(&html, |p| {
+        p.eval("i.addEventListener('beforematch', () => document.body.textContent = ''); 1");
+        assert_eq!(p.find("text").0, 1);
+        assert_eq!(p.next(false), (0, false, None));
+    });
+}
+
+/// The text of a frame belongs to somebody else.
+#[test]
+fn a_search_does_not_look_into_frames() {
+    with("<p>needle</p><iframe srcdoc='needle needle'></iframe><iframe sandbox srcdoc='needle'></iframe>", |p| {
+        assert_eq!(p.find("needle").0, 1);
+    });
+}
+
+/// Many matches in a long page.
+#[test]
+fn searching_a_long_page_takes_steps_by_its_length() {
+    let time = |n: usize| {
+        let html = format!("<style>p {{ margin: 0 }}</style>{}", "<p>some <b>nee</b>dle here</p>".repeat(n));
+        let mut took = Duration::MAX;
+        with(&html, |p| {
+            p.find("some");
+            for what in ["needle", "needle h", "needle"] {
+                let start = Instant::now();
+                assert_eq!(p.find(what), (n, false, None));
+                assert!(!p.s.overlay().found.is_empty());
+                took = took.min(start.elapsed());
+            }
+            let start = Instant::now();
+            for i in 0..20 {
+                assert_eq!(p.next(false).2, Some(i));
+                p.s.overlay();
+            }
+            println!("{n}: search {took:?}, next {:?}", start.elapsed() / 20);
+        });
+        took
+    };
+    // One element with all the lines, and the user is in the middle of it.
+    with(&format!("<pre>{}</pre>", "some needle here\n".repeat(5_000)), |p| {
+        p.send(Command::Scroll(0.0, 40_000.0));
+        p.find("needle");
+        let o = p.s.overlay();
+        assert!(o.found.iter().any(|r| r.bottom() > 40_000.0 && r.y < 40_400.0), "{:?}", o.found.first());
+    });
+    let (few, many) = (time(1_000), time(8_000));
+    assert!(many < few * 30 + Duration::from_millis(50), "{few:?} {many:?}");
+    with(&"<p>ab ab</p>".repeat(6_000), |p| assert_eq!(p.find("ab"), (10_000, true, None)));
+}

@@ -23,10 +23,10 @@
 
 use super::*;
 use crate::arrive::{Incoming, Text};
-use crate::canvas::Loader;
 use crate::css::{import_request, imports_of, sheets_of};
 use crate::feed::{Edits, Feed, Stop};
 use crate::images::Asset;
+use crate::pictures::Loader;
 use crate::pool::Wake;
 use crate::scan::Scan;
 use crate::warm::{self, Early, Warm};
@@ -134,7 +134,6 @@ impl Orders {
             Tag::Inserted(_) => "resource",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",
-            Tag::Picture(..) => "picture",
         };
         let flight = Flight { url: job.request.url.clone(), what, sent: Instant::now(), patience };
         self.flights.insert(self.last, flight);
@@ -327,8 +326,8 @@ pub(crate) struct Loading {
     warm: Warm,
     /// Requests for images and fonts to be sent by the owner...
     pub assets: Vec<(Asset, Job)>,
-    /// ...or, if it has no use for the results until later, sent from here.
-    early: Option<Early>,
+    /// ...or, if it has no use for the results until later, sent from here and
+    /// kept in the budget.
     keeps_assets: bool,
     /// The first scripts, until there is a driver.
     pub(super) first: Vec<Script>,
@@ -367,6 +366,7 @@ impl Loading {
         let base = services.borrow().page.security.base(&Document::new());
         let (feed, document) = Feed::new(scripting, incoming.kind);
         services.borrow_mut().feed = Some(Box::new(feed));
+        services.borrow_mut().pictures.live = interactive;
         services.borrow_mut().pictures.loader =
             (opts.load_images || opts.load_fonts).then(|| Loader { client: client.clone(), budget: budget.clone(), opts: (*opts).clone() });
         let wake = incoming.wake().clone();
@@ -393,7 +393,6 @@ impl Loading {
             wake,
             warm: Warm::default(),
             assets: Vec::new(),
-            early: None,
             keeps_assets: !interactive,
             first: Vec::new(),
             import_maps: Vec::new(),
@@ -521,7 +520,7 @@ impl Loading {
                 Stop::Script(node) => {
                     self.look(doc);
                     let security = self.security();
-                    match role(doc, node, &self.base, &security) {
+                    match role(doc, node, &self.base, &security, false) {
                         Role::None => {}
                         Role::ImportMap(map) => self.import_maps.push(map),
                         Role::Run(script, nonce) => {
@@ -614,9 +613,6 @@ impl Loading {
         if let Some(error) = self.malformed.take() {
             self.note(error);
         }
-        if let Some(early) = self.early.take() {
-            self.budget.keep_early(Some(early));
-        }
     }
 
     /// Looks at the nodes that the parser has made and sends for what they
@@ -643,10 +639,14 @@ impl Loading {
             known && crate::shadow::is_connected(doc, *n)
         };
         if self.interactive && self.scripting && !self.handlers {
-            let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on"));
+            let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on") || crate::urls::is_code(a.value));
             self.handlers = news.iter().any(|n| doc.is_element(*n) && is_handler(n));
         }
         news.retain(relevant);
+        if self.scripting && self.opts.load_images {
+            let pictures = news.iter().copied().filter(|&n| doc.tag(n) == Some(a::IMG));
+            self.services.borrow_mut().pictures.found.extend(pictures);
+        }
         if news.is_empty() {
             return true;
         }
@@ -679,9 +679,16 @@ impl Loading {
         let jobs = warm::look(&mut self.warm, &self.client, &page, doc, news.iter().copied(), at, cx, &self.opts);
         if self.keeps_assets && !jobs.is_empty() {
             let (client, budget, wake) = (&self.client, &self.budget, &self.wake);
-            let early = self.early.get_or_insert_with(|| Early::new(client, &page, budget, wake));
-            early.fetcher.set_page(&page);
-            jobs.into_iter().for_each(|(asset, job)| early.send(asset, job));
+            let pictures = &mut self.services.borrow_mut().pictures;
+            budget.with_early(|early| {
+                let early = early.get_or_insert_with(|| Early::new(client, &page, budget, wake));
+                early.fetcher.set_page(&page);
+                for (asset, job) in jobs {
+                    if !matches!(&asset, Asset::Image(key) if !pictures.begin(key)) {
+                        early.send(asset, job);
+                    }
+                }
+            });
         } else {
             self.assets.extend(jobs);
         }
@@ -726,7 +733,7 @@ impl Loading {
                     }
                 }
                 Some(a::SCRIPT) if doc.attr(n, a::SRC).is_some() => {
-                    if let Role::Run(script, _) = role(&doc, n, &base, &page) {
+                    if let Role::Run(script, _) = role(&doc, n, &base, &page, false) {
                         if let Some(request) = script.request {
                             orders.guess(script.module, request, &self.opts, &page);
                         }
@@ -845,13 +852,15 @@ impl Loading {
 
 /// The URL of a script, if the page may have it.
 fn script_url(base: &Url, href: &str) -> Option<Url> {
-    let href = href.trim();
+    let href = crate::urls::bare(href);
     let url = (!href.is_empty()).then(|| base.join(href).ok())?;
     url.filter(|u| allowed(base, u))
 }
 
 /// Finds out what to do with a `<script>` of the document, and its nonce.
-fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity) -> Role {
+/// `touched` says that script has given it text that was no trusted type; what
+/// that means for other scripts than import maps is up to the engine.
+fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity, touched: bool) -> Role {
     if !doc.is_html_element(node) || doc.tag(node) != Some(a::SCRIPT) {
         return Role::None;
     }
@@ -861,6 +870,12 @@ fn role(doc: &Document, node: NodeId, base: &Url, security: &PageSecurity) -> Ro
         ScriptKind::Data => return Role::None,
         ScriptKind::ImportMap => {
             let text = doc.text_content(node);
+            if touched && security.trusted_types() != TrustedTypes::Free {
+                security.trusted_types_violated("HTMLScriptElement text", &text);
+                if security.trusted_types() == TrustedTypes::Required {
+                    return Role::None;
+                }
+            }
             let allowed = security.allows_inline(CspUse::Script, &nonce, &text, "an import map");
             return if allowed { Role::ImportMap(text) } else { Role::None };
         }
@@ -958,7 +973,8 @@ impl Driver {
     /// Deals with a `<script>` that the parser has completed.
     fn found(&mut self, course: &mut Course, loading: &mut Loading, node: NodeId) {
         let page = self.services.borrow().page.security.clone();
-        match self.js.with_document(|doc| role(doc, node, &loading.base, &page)) {
+        let touched = self.js.is_script_touched(node);
+        match self.js.with_document(|doc| role(doc, node, &loading.base, &page, touched)) {
             Role::None => {}
             Role::ImportMap(map) => self.enter(|js| js.set_import_map(&map)),
             Role::Run(script, nonce) => {
@@ -985,7 +1001,7 @@ impl Driver {
     /// to that, so it is watched like a script.
     fn parse(&mut self, until: Option<Instant>) -> Stop {
         let services = self.services.clone();
-        self.js.watchdog().arm(Instant::now() + self.opts.scripts.budget / 2);
+        self.js.watchdog().arm(self.opts.scripts.budget / 2);
         let stop = self.js.run_parser(|doc| {
             let services = &mut *services.borrow_mut();
             match &mut services.feed {
@@ -993,7 +1009,7 @@ impl Driver {
                 None => Stop::End,
             }
         });
-        if self.js.watchdog().disarm() {
+        if self.js.watchdog().disarm().interrupted {
             self.js.clear_interrupt();
         }
         self.collect();
@@ -1122,7 +1138,9 @@ impl Driver {
             js.fire_dom_content_loaded();
             Ok(())
         });
-        self.want_pictures();
+        if !self.services.borrow().pictures.live {
+            self.mind_pictures();
+        }
         Step::Done
     }
 }

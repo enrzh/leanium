@@ -512,3 +512,118 @@ fn one_direction_can_be_clipped_alone() {
     // And it can be scrolled to.
     assert_eq!(p.out.content.height, 900.0);
 }
+
+#[test]
+fn the_room_beside_a_block_belongs_to_the_link_around_it() {
+    let p = page(
+        "<style>body{margin:0}</style><div id=o style='padding:0 9px;width:200px'><a id=a href=x>\
+         <div id=x style='width:50px;height:20px;margin:30px'></div></a>\
+         <div id=y style='width:50px;height:20px'></div></div>\
+         <div id=s><a id=b href=y><p id=z style='position:relative;z-index:-1;margin:0;height:20px'></p></a></div>",
+    );
+    for (x, y, want) in [
+        (50.0, 40.0, "x"),
+        (150.0, 40.0, "a"),
+        (12.0, 40.0, "a"),
+        (4.0, 40.0, "o"),
+        (150.0, 90.0, "o"),
+        (150.0, 110.0, "b"),
+    ] {
+        assert_eq!(id_at(&p, x, y), want, "{x} {y}");
+    }
+    assert!(hit(&p, 150.0, 40.0).link_href_node.is_some());
+}
+
+/// All places of `what` in the text that a page shows.
+fn places(p: &Page, what: &str) -> Vec<(TextPosition, TextPosition)> {
+    let mut out = Vec::new();
+    for n in p.doc.descendants(p.doc.root()) {
+        let hidden = p.doc.parent(n).and_then(|e| p.doc.tag_name(e)) == Some("style");
+        let text = p.doc.text(n).filter(|_| !hidden).unwrap_or("");
+        for (at, _) in text.match_indices(what) {
+            let to = |offset| TextPosition { node: n, offset };
+            out.push((to(at), to(at + what.len())));
+        }
+    }
+    out
+}
+
+#[test]
+fn many_pieces_of_text_have_rectangles_at_once() {
+    let p = page(
+        "<style>body{margin:0;font:16px/20px sans-serif}</style>\
+         <p style='width:90px'>one  two one two\n one <b>two</b> one</p>\
+         <div dir=rtl>one &#1488;&#1489;one two</div><pre>one\n\none two</pre>\
+         <table><tr><td>one<td>two one</table><div style='height:30px;overflow:auto'>one<br>one<br>one</div>\
+         <div style='writing-mode:vertical-rl'>one two one</div>",
+    );
+    for what in ["one", "two", "o", "one two"] {
+        let all = places(&p, what);
+        assert!(!all.is_empty(), "{what}");
+        let got = p.out.text_rects(&p.doc, &fonts(), &all, None);
+        for ((from, to), got) in all.iter().zip(&got) {
+            let want = p.out.selection_rects(&p.doc, &fonts(), *from, *to);
+            assert_eq!(*got, want, "{what} at {from:?}");
+        }
+    }
+    // From one node to another, over others, and with others inside.
+    let all = places(&p, "o");
+    let mut long = Vec::new();
+    for i in (0..all.len() - 9).step_by(3) {
+        long.push((all[i].0, all[i + 9].1));
+    }
+    let got = p.out.text_rects(&p.doc, &fonts(), &long, None);
+    for ((from, to), got) in long.iter().zip(&got) {
+        assert_eq!(
+            *got,
+            p.out.selection_rects(&p.doc, &fonts(), *from, *to),
+            "{from:?} {to:?}"
+        );
+    }
+    // Backwards, only the start is shown, and nothing panics.
+    let back = [(all[9].0, all[0].1), (all[0].1, all[0].0)];
+    assert_eq!(p.out.text_rects(&p.doc, &fonts(), &back, None).len(), 2);
+}
+
+/// The marks of a search are there at once.
+#[test]
+fn ten_thousand_matches_on_a_long_page() {
+    let mut html = String::from("<style>body{margin:0;font:16px/20px sans-serif}</style>");
+    for i in 0..5_000 {
+        html.push_str(&format!("<p>word {i} and <b>another</b> word</p>"));
+    }
+    let p = page(&html);
+    let all = places(&p, "word");
+    assert_eq!(all.len(), 10_000);
+    let start = std::time::Instant::now();
+    let rects = p.out.text_rects(&p.doc, &fonts(), &all, None);
+    let whole = start.elapsed();
+    assert!(rects.iter().all(|r| r.len() == 1));
+    let middle = rects[5_000][0];
+    let seen = Rect::new(0.0, middle.y, 800.0, 600.0);
+    let start = std::time::Instant::now();
+    let near = p.out.text_rects(&p.doc, &fonts(), &all, Some(seen));
+    println!("all {whole:?}, near {:?}", start.elapsed());
+    for (all, near) in rects.iter().zip(&near) {
+        let there = all[0].bottom() >= seen.y && all[0].y <= seen.bottom();
+        assert_eq!(near.len(), usize::from(there));
+    }
+    // One at a time takes minutes for these.
+    assert!(whole.as_secs() < 20, "{whole:?}");
+}
+
+#[test]
+fn selections_in_text_to_the_left() {
+    let p = page("<div dir=rtl id=a>&#1488;&#1489;&#1490;&#1491;</div>");
+    let node = p.doc.children(find(&p, "a")).next().unwrap();
+    let of = |a, b| {
+        let to = |offset| TextPosition { node, offset };
+        let all = p.out.selection_rects(&p.doc, &fonts(), to(a), to(b));
+        assert_eq!(all.len(), 1);
+        (all[0].x, all[0].right())
+    };
+    let (whole, first, last) = (of(0, 8), of(0, 2), of(2, 8));
+    assert_eq!(whole.1, 800.0);
+    assert_eq!((first.1, last.0), (800.0, whole.0));
+    assert!((first.0 - last.1).abs() < 0.01 && first.0 < 799.0);
+}

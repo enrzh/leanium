@@ -1,5 +1,9 @@
 //! Workers, message ports and broadcast channels.
 
+#[macro_use]
+#[path = "common/free.rs"]
+mod free;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -38,6 +42,7 @@ struct Record {
 struct Host(Rc<RefCell<Record>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
         if self.0.borrow().refuse {
             return Err("not allowed".to_owned());

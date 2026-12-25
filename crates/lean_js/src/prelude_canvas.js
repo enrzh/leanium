@@ -595,8 +595,8 @@
     class CanvasRenderingContext2D {
       #c;
       constructor(key, canvas, options) {
-        illegalKey(key);
-        const element = canvas instanceof Element ? canvas : null;
+        guardHeir(key);
+        const element = key === only && canvas instanceof Element ? canvas : null;
         const id = lent.canvasOpen(this, element, canvas.width, canvas.height);
         this.#c = { id, canvas, element, s: newState(), stack: [], dirty: 0, options };
       }
@@ -882,7 +882,12 @@
       }
     });
     tag(CanvasRenderingContext2D);
-    class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
+    class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {
+      constructor(key = undefined, canvas = undefined, options = undefined) {
+        guard(key);
+        super(heir, canvas, options);
+      }
+    }
     tag(OffscreenCanvasRenderingContext2D);
 
     // ----- canvases -----

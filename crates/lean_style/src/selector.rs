@@ -834,7 +834,7 @@ impl<'a> Tree<'a> {
     /// Whether an element is in the top layer.
     #[inline]
     pub fn is_on_top(&self, id: NodeId) -> bool {
-        self.states.is_some_and(|s| s.top_layer().contains(&id))
+        self.states.is_some_and(|s| s.is_on_top(id))
     }
 
     /// `FLAT` can only be false if [`Tree::flat`] is.
@@ -1031,7 +1031,7 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
         // The URL of a namespace that [`Namespace`] does not have. The names
         // of such attributes are kept with the prefix.
         let rare = |a: &AttrRef| match a.namespace {
-            Namespace::None => doc.attr_namespace_uri(self.id, a.namespace, a.name),
+            Namespace::Other => doc.attr_namespace_uri(self.id, a.namespace, a.name),
             _ => None,
         };
         let is_local = |a: Atom| {

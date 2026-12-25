@@ -22,7 +22,7 @@ use lean_js::{
 };
 
 use crate::frames::windows::{Left, Windows};
-use crate::scripts::Watchdog;
+use crate::watchdog::Watchdog;
 
 /// What the documents of an engine share.
 struct Shared {
@@ -44,7 +44,7 @@ pub(crate) struct Js {
 impl Js {
     /// The document that the engine was made for.
     pub fn new(js: JsRuntime, windows: Windows) -> Js {
-        let watchdog = Watchdog::new(js.interrupt_handle());
+        let watchdog = Watchdog::of(js.interrupt_handle());
         let left = windows.left.clone();
         let shared = Shared { js: RefCell::new(js), watchdog, windows: RefCell::new(windows), left, ran: Cell::new(0) };
         Js { page: Rc::new(shared), frame: FrameId::MAIN }
@@ -194,6 +194,7 @@ pass! { on_or_default:
     blob(url: &str) -> Option<BlobData>;
     is_module_ready(script: &ModuleScript) -> bool;
     mark_script_started(node: NodeId);
+    is_script_touched(node: NodeId) -> bool;
     hide_unslotted();
     begin_parsing();
     end_parsing();

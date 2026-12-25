@@ -49,6 +49,8 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::Client;
 use lean_style::Url;
 
+use crate::urls::bare;
+
 pub(crate) use group::{Group, Letter, TOP};
 pub(crate) use blank::{blank, Origin as BlankOrigin};
 pub(crate) use lead::{Asker, Lead, Whom};
@@ -176,6 +178,8 @@ pub(crate) struct Frames {
     told: Vec<NodeId>,
     /// The task after which the empty documents were looked at.
     looked: Option<u64>,
+    /// Frames whose address is a script that has not run yet.
+    code: Vec<(u32, Url)>,
 }
 
 impl Drop for Frames {
@@ -191,6 +195,12 @@ impl Drop for Frames {
 
 fn is_frame(doc: &Document, node: NodeId) -> bool {
     doc.tag(node) == Some(a::IFRAME) && doc.is_html_element(node)
+}
+
+/// The script that a frame has for its address.
+fn code_of(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
+    let src = doc.attr(node, a::SRC).filter(|_| doc.attr_by_name(node, "srcdoc").is_none())?;
+    crate::session::code_in(base, src)
 }
 
 fn source_of(doc: &Document, node: NodeId) -> u64 {
@@ -321,6 +331,16 @@ impl Frames {
         }
         for node in wanted {
             let Some(index) = self.list.iter().position(|f| f.node == node) else { continue };
+            if let Some(code) = code_of(doc, node, base) {
+                let f = &mut self.list[index];
+                self.code.retain(|c| c.0 != f.id);
+                self.code.push((f.id, code));
+                f.waiting = None;
+                // It runs in what is there.
+                if f.mail.is_some() {
+                    continue;
+                }
+            }
             match self.wish_of(doc, node, base, page) {
                 Some(wish) if self.list[index].lazy && self.list[index].mail.is_none() => self.list[index].waiting = Some(wish),
                 Some(wish) => {
@@ -347,8 +367,22 @@ impl Frames {
         changed
     }
 
+    pub fn has_code(&self) -> bool {
+        !self.code.is_empty()
+    }
+
+    /// Takes the scripts that frames have for their addresses.
+    pub fn take_code(&mut self) -> Vec<(u32, Url)> {
+        std::mem::take(&mut self.code)
+    }
+
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
-        Embedding::new(page, doc.attr_by_name(node, "sandbox"))
+        let attr = |name| doc.attr_by_name(node, name);
+        let src = || {
+            let src = attr("src").filter(|_| attr("srcdoc").is_none())?;
+            page.base(doc).join(src).ok()
+        };
+        Embedding::new(page, attr("sandbox")).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
     }
 
     fn set_at(&self, node: NodeId) -> Option<u64> {
@@ -375,7 +409,7 @@ impl Frames {
     pub fn lacking_blobs(&self, doc: &Document) -> Vec<String> {
         let new = |n: &NodeId| self.list.iter().find(|f| f.node == *n).is_none_or(|f| f.source != source_of(doc, *n));
         let frames = below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).filter(new);
-        let url = |n| doc.attr(n, a::SRC).map(str::trim).filter(|s| s.starts_with("blob:"));
+        let url = |n| doc.attr(n, a::SRC).map(bare).filter(|s| s.starts_with("blob:"));
         frames.filter_map(url).map(|u| u.split('#').next().unwrap_or("").to_owned()).collect()
     }
 
@@ -388,7 +422,7 @@ impl Frames {
         let (url, inline) = match doc.attr_by_name(node, "srcdoc") {
             Some(text) => (page.url().clone(), Some(Inline::Srcdoc(text.to_owned(), base.clone()))),
             None => {
-                let src = doc.attr(node, a::SRC).map(str::trim).filter(|s| !s.is_empty())?;
+                let src = doc.attr(node, a::SRC).map(bare).filter(|s| !s.is_empty())?;
                 let url = base.join(src).ok().filter(|u| !matches!(u.scheme(), "about" | "javascript"))?;
                 let blob = if url.scheme() == "blob" { self.blob(&url) } else { None };
                 (url, blob)
@@ -562,7 +596,8 @@ impl Frames {
             (Ok(near), Some(i)) => self.list[i].near = Some(Box::new(near)),
             (Ok(near), None) => self.dying.push(near),
             (Err(Leave { birth, state, next: Some(next) }), Some(i)) if !birth.mail.is_ended() => {
-                self.show(i, birth, state, next);
+                birth.mail.set_near(false);
+                self.spawn(i, move || child::live_on(birth, state, next));
             }
             (Err(_), Some(i)) => {
                 // There is nothing to wait for.
@@ -634,17 +669,23 @@ impl Frames {
         }
     }
 
-    /// Which window a `target` means. A name that nobody has means this one.
+    /// Which window a `target` means. A name that nobody has means this one, though
+    /// by the standard it is that of a new tab.
     pub fn goal(&self, name: &str) -> Goal {
+        self.known_goal(name).unwrap_or(Goal::Here)
+    }
+
+    /// The same; `None` for a name that nobody has.
+    pub fn known_goal(&self, name: &str) -> Option<Goal> {
         let seat = &self.seat;
         let window = |id: u32| if id == seat.me { Goal::Here } else { Goal::Window(id) };
-        match name.trim().to_ascii_lowercase().as_str() {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "" | "_self" => Goal::Here,
             "_blank" => Goal::NewTab,
             "_top" => window(TOP),
             "_parent" => window(seat.group.around(seat.me).unwrap_or(seat.me)),
-            _ => seat.group.find(seat.me, name.trim()).map_or(Goal::Here, window),
-        }
+            _ => window(seat.group.find(seat.me, name.trim())?),
+        })
     }
 
     // ----- what frames send -----
@@ -691,7 +732,8 @@ impl Frames {
             }
         }
         for (index, handed) in late {
-            self.spawn(index, move || child::live_after(*handed));
+            let (birth, state, here) = handed.split();
+            self.spawn(index, move || child::live_on(birth, state, here));
         }
         any
     }
@@ -716,7 +758,8 @@ impl Frames {
     /// Whether `load` of the document has to wait for a frame.
     pub fn is_loading(&self) -> bool {
         !self.loads.is_empty() || self.list.iter().any(|f| {
-                f.mail.as_ref().is_some_and(|m| m.status().loads == 0 || m.status().loads != f.status.loads)
+                let status = f.mail.as_ref().map(|m| m.status());
+                status.is_some_and(|s| s.loads == 0 && !s.settled || s.loads != f.status.loads)
             })
     }
 
@@ -740,6 +783,12 @@ impl Frames {
     /// How the frame of an element is, if it has a document.
     pub fn status(&self, node: NodeId) -> Option<Status> {
         self.list.iter().find(|f| f.node == node && f.mail.is_some()).map(|f| f.status)
+    }
+
+    /// The number of the document in a frame, if there is one.
+    pub fn document(&self, node: NodeId) -> Option<u64> {
+        let mail = self.list.iter().find(|f| f.node == node)?.mail.as_ref()?;
+        Some(mail.document()).filter(|d| *d != 0)
     }
 
     /// The scrollbars seen in frames.

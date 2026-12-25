@@ -6,11 +6,12 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
 use crate::motion::{
     self as m, AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite,
-    Time, TransitionBehavior, TransitionProperty,
+    RangeEdge, Time, TransitionBehavior, TransitionProperty,
 };
 use crate::parse::{self as p, Cx, Res};
 use crate::space::{matrix, matrix_text, Matrix4, Transforms};
@@ -116,6 +117,11 @@ macro_rules! longhands {
         impl Value {
             pub fn id(&self) -> PropertyId {
                 match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $($(Value::$NId(_) => PropertyId::$NId,)*)* $(Value::$PId(_) => PropertyId::$PId,)* }
+            }
+
+            /// Bytes besides its own.
+            pub fn heap(&self) -> usize {
+                match self { $($(Value::$Id(v) => v.heap(),)*)* $($(Value::$NId(v) => v.heap(),)*)* $(Value::$PId(_) => 0,)* }
             }
         }
 
@@ -259,8 +265,6 @@ longhands! {
         "image-rendering" image_rendering: ImageRendering = ImageRendering::Auto, ImageRendering, p::image_rendering;
         /// Colour of checked and filled form controls; `None` is `auto`.
         "accent-color" accent_color: Option<Color> = None, AccentColor, p::auto_color;
-        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
-        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Where underlines go.
         "text-underline-position" text_underline_position: UnderlinePosition = UnderlinePosition::Auto, TextUnderlinePosition, p::underline_position;
         /// Whether the element can be hit by the pointer.
@@ -621,6 +625,10 @@ longhands! {
     /// Text and fonts in detail, and other inherited properties that few
     /// pages set. See [`ComputedStyle::fine`].
     fine: FineStyle in text, inherited = true {
+        /// What scripts read of inherited colours that are more than `Rgba`.
+        "-lean-exact-text" exact_text: List<ExactColor> = List::EMPTY, ExactText, internal;
+        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
+        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
         /// Light, dark or both; form controls, scrollbars and `light-dark()` go by it.
         "color-scheme" color_scheme: ColorSchemes = ColorSchemes::NORMAL, ColorScheme, x::color_scheme;
         /// The bar where text is typed; `None` is `auto`, the text colour.
@@ -702,6 +710,8 @@ longhands! {
     ;
     /// What few pages set and does not inherit. See [`ComputedStyle::extra`].
     extra: ExtraStyle in rare, inherited = false {
+        /// What scripts read of the other colours that are more than `Rgba`.
+        "-lean-exact-colors" exact_colors: List<ExactColor> = List::EMPTY, ExactColors, internal;
         /// Whether the user can change the size.
         "resize" resize: Resize = Resize::None, Resize, p::resize;
         /// What fingers do without the page.
@@ -765,6 +775,8 @@ longhands! {
         "offset-rotate" offset_rotate: OffsetRotate = OffsetRotate { auto: true, angle: 0.0 }, OffsetRotate, x::offset_rotate;
         /// The point of the box that is on the path; `None` is `transform-origin`.
         "offset-anchor" offset_anchor: Option<Position2D> = None, OffsetAnchor, x::auto_position;
+        /// How much shorter the lines at the text are than the text.
+        "text-decoration-inset" text_decoration_inset: DecorationInset = DecorationInset::By(LengthPercentage::ZERO, LengthPercentage::ZERO), TextDecorationInset, x::decoration_inset;
         /// Where rays start.
         "offset-position" offset_position: OffsetPosition = OffsetPosition::Normal, OffsetPosition, x::offset_position;
         /// Lines of SVGs that keep their width.
@@ -849,6 +861,11 @@ longhands! {
         "animation-fill-mode" animation_fill_mode: List<AnimationFill> = List::EMPTY, AnimationFillMode, m::fills;
         /// Initially `replace`.
         "animation-composition" animation_composition: List<Composite> = List::EMPTY, AnimationComposition, m::composites;
+        /// Initially `normal`. Only for timelines that are not the clock,
+        /// which there are none of yet.
+        "animation-range-start" animation_range_start: List<RangeEdge> = List::EMPTY, AnimationRangeStart, |i: &mut Parser, c: &Cx| m::range_edges(i, c, 0.0);
+        /// Initially `normal`.
+        "animation-range-end" animation_range_end: List<RangeEdge> = List::EMPTY, AnimationRangeEnd, |i: &mut Parser, c: &Cx| m::range_edges(i, c, 1.0);
         /// Empty is `all`.
         "transition-property" transition_property: List<TransitionProperty> = List::EMPTY, TransitionProperty, m::transition_property;
         /// Initially 0.
@@ -863,6 +880,7 @@ longhands! {
 
     @ parts {
         "background-position-x" BackgroundPositionX: List<LengthPercentage> = |s: &_| axis(s, |p| &p.x), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.x), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_x);
+        "baseline-shift" BaselineShift: VerticalAlign = |s: &ComputedStyle| s.layout.vertical_align.shift(), |s: &mut ComputedStyle, v: &VerticalAlign| set_shift(s, v), p::baseline_shift;
         "background-position-y" BackgroundPositionY: List<LengthPercentage> = |s: &_| axis(s, |p| &p.y), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.y), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_y);
     }
 }
@@ -984,12 +1002,22 @@ fn set_axis(
     }
 }
 
+/// `vertical-align` has one value for both of its parts: a shift takes the
+/// place of an alignment, and none leaves it.
+fn set_shift(s: &mut ComputedStyle, v: &VerticalAlign) {
+    let is_none = matches!(v, VerticalAlign::Length(l) if *l == LengthPercentage::ZERO);
+    if !is_none || s.layout.vertical_align.is_shift() {
+        s.set(&Value::VerticalAlign(v.clone()));
+    }
+}
+
 impl PropertyId {
     /// The longhand that this one is only a part of.
     pub(crate) fn whole(self) -> Option<PropertyId> {
         use PropertyId as P;
         match self {
             P::BackgroundPositionX | P::BackgroundPositionY => Some(P::BackgroundPosition),
+            P::BaselineShift => Some(P::VerticalAlign),
             _ => None,
         }
     }
@@ -1037,7 +1065,8 @@ impl ComputedStyle {
 
     /// The value of a custom property (`--name`, with the dashes).
     pub fn custom_property(&self, name: &str) -> Option<&str> {
-        self.custom.as_ref()?.get(name).map(|v| &**v)
+        let value = self.custom.as_ref()?.get(name);
+        value.map(|v| crate::attr::plain(v))
     }
 
     /// Whether all custom properties have equal values.

@@ -85,11 +85,26 @@ fn is_settled(shared: &Shared) -> bool {
     state.pinned.iter().all(|n| writing.before.contains(n))
 }
 
-/// `mayOpen()`: whether `document.open` has an effect, and the URL that the
+/// Whether the first argument is the document that the current state is of; an
+/// exception if not. These functions change the whole document, so they are
+/// told which one, and the check of a text is that of the same document.
+pub(crate) fn is_told(scope: &mut v8::PinScope, args: &Args) -> bool {
+    let told = crate::bindings::node_arg(scope, args.get(0));
+    let right = told == Some(ffi::shared(scope).state.borrow().doc.root());
+    if !right {
+        crate::bindings::throw_type_error(scope, "Illegal invocation");
+    }
+    right
+}
+
+/// `mayOpen(document)`: whether `document.open` has an effect, and the URL that the
 /// document gets then: that of the document whose script calls. `null` while a
 /// parser waits for the running script.
-fn may_open(scope: Scope, _args: Args, mut rv: Ret) {
+fn may_open(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_null();
+    if !is_told(scope, &args) {
+        return;
+    }
     let shared = ffi::shared(scope);
     {
         let state = shared.state.borrow();
@@ -131,9 +146,9 @@ fn heard_nodes(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &found).into());
 }
 
-/// `openDocument(url)`: empties the document and gets a parser ready.
+/// `openDocument(document, url)`: empties the document and gets a parser ready.
 fn open_document(scope: Scope, args: Args, _rv: Ret) {
-    let Some(url) = to_text(scope, args.get(0)) else {
+    let Some(url) = to_text(scope, args.get(1)).filter(|_| is_told(scope, &args)) else {
         return;
     };
     let shared = ffi::shared(scope);
@@ -181,9 +196,12 @@ fn open_document(scope: Scope, args: Args, _rv: Ret) {
     settle(scope);
 }
 
-/// `writeKind()`: what `document.write` has to do: 0 to go on with the parser
+/// `writeKind(document)`: what `document.write` has to do: 0 to go on with the parser
 /// there is, 1 to open the document first, 2 nothing.
-fn write_kind(scope: Scope, _args: Args, mut rv: Ret) {
+fn write_kind(scope: Scope, args: Args, mut rv: Ret) {
+    if !is_told(scope, &args) {
+        return;
+    }
     let shared = ffi::shared(scope);
     let state = shared.state.borrow();
     let blank = !shared.place.is_main() && state.current_script.is_none() && {
@@ -234,8 +252,11 @@ pub(crate) fn write(scope: &mut v8::PinScope, text: &str) -> bool {
     true
 }
 
-/// `closeDocument()`: `document.close`.
-fn close_document(scope: Scope, _args: Args, _rv: Ret) {
+/// `closeDocument(document)`: `document.close`.
+fn close_document(scope: Scope, args: Args, _rv: Ret) {
+    if !is_told(scope, &args) {
+        return;
+    }
     let shared = ffi::shared(scope);
     match &mut shared.written.borrow_mut().writer {
         Some(writer) => writer.closing = true,

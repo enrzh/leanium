@@ -62,6 +62,56 @@ fn endless_scripts_can_be_stopped() {
     }
 }
 
+/// An interrupt ends all script that waits for the one that hung, and the host
+/// hears of it once.
+#[test]
+fn an_interrupt_goes_through_all_levels() {
+    let hangs = [
+        "document.body.click()",
+        "document.body.append(document.createElement('x-h'))",
+        "document.body.innerHTML = '<x-h></x-h>'",
+        "document.body.dispatchEvent(new Event('click'))",
+        "document.createTreeWalker(document, 1, () => { for (;;) {} }).nextNode()",
+        "[1].forEach(() => document.body.click())",
+        "document.body.title = { toString() { document.body.click(); return '' } }",
+    ];
+    for hang in hangs {
+        let (mut js, host) = page("<body>");
+        run(&mut js, "on = 0; customElements.define('x-h', class extends HTMLElement { connectedCallback() { for (;;) {} } }); document.body.onclick = () => { for (;;) {} }");
+        let thread = stop_soon(&js);
+        let result = js.eval(&format!("{hang}; on = 1; for (let i = 0; i < 1e6; i++) on++"), "page.js");
+        thread.join().unwrap();
+        assert!(matches!(&result, Err(e) if e.kind == JsErrorKind::Terminated), "{hang}: {result:?}");
+        assert_eq!(host.0.borrow().errors.len(), 0, "{hang}");
+        check(&mut js, &[("on", "0"), ("1 + 1", "2")]);
+        // From the loop there is nobody to tell but the host.
+        run(&mut js, &format!("setTimeout(() => {{ {hang}; on = 1 }})"));
+        host.0.borrow_mut().now += 10.0;
+        let thread = stop_soon(&js);
+        js.run_until_idle(Duration::from_secs(10));
+        thread.join().unwrap();
+        let kinds: Vec<_> = host.0.borrow().errors.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [JsErrorKind::Terminated], "{hang}");
+        check(&mut js, &[("on", "0")]);
+        // Nothing that was under way counts as such any more.
+        check(&mut js, &[
+            ("document.body.onclick = () => on++; document.body.click(); on + String(window.event)", "1undefined"),
+            ("customElements.define('x-n', class extends HTMLElement {}); new (customElements.get('x-n'))().localName", "x-n"),
+        ]);
+    }
+}
+
+/// An upgrade that hangs leaves no element behind for another constructor.
+#[test]
+fn a_stopped_constructor() {
+    let (mut js, _) = page("<body><x-a id=a></x-a>");
+    let thread = stop_soon(&js);
+    let result = js.eval("customElements.define('x-a', class extends HTMLElement { constructor() { for (;;) {} } })", "t.js");
+    thread.join().unwrap();
+    assert!(matches!(result, Err(e) if e.kind == JsErrorKind::Terminated));
+    check(&mut js, &[("customElements.define('x-b', class extends HTMLElement {}); b = new (customElements.get('x-b'))(); (b === a) + b.localName", "falsex-b")]);
+}
+
 #[test]
 fn memory_bombs_hit_the_limit() {
     let sources = [

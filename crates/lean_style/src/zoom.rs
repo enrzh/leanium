@@ -203,6 +203,14 @@ impl Zoom for CalcNode {
             }
             CalcNode::Scale(_, n) => n.zoom(z),
             CalcNode::Within(_, l) => l.zoom(z),
+            CalcNode::Sized(c) => {
+                let (basis, value) = c.parts_mut();
+                value.zoom(z);
+                if let SizeBasis::Size(s) = basis {
+                    s.zoom(z);
+                }
+            }
+            CalcNode::Basis => {}
             // Lengths may be multiplied or divided in there, so it is the
             // whole that grows, for a basis that has not.
             CalcNode::Math(_) if z > 0.0 => {

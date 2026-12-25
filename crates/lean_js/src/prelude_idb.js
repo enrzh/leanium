@@ -132,7 +132,7 @@
     class IDBRequest extends EventTarget {
       #source; #tx; #ready = false; #result; #error = null; #name; #wanted;
       constructor(key, source, tx, name, wanted) {
-        guard(key);
+        guardHeir(key);
         super();
         this.#source = source;
         this.#tx = tx;
@@ -657,7 +657,7 @@
         const flags = flagsOf(direction);
         const [start, end] = bounds(query, true);
         const request = new IDBRequest(only, source, tx);
-        const cursor = new (values ? IDBCursorWithValue : IDBCursor)(only, source, request, store, index, start, end, flags, values);
+        const cursor = new (values ? IDBCursorWithValue : IDBCursor)(heir, source, request, store, index, start, end, flags, values);
         C.go(cursor, 1);
         return request;
       },
@@ -914,7 +914,7 @@
       // Whether it is at a record, and nothing is on its way.
       #here = false;
       constructor(key, source, request, store, index, start, end, flags, values) {
-        guard(key);
+        guardHeir(key);
         this.#source = source;
         this.#request = request;
         this.#store = store;
@@ -1036,7 +1036,7 @@
     // ----- the factory -----
 
     const start = (name, version, wanted) => {
-      const r = new IDBOpenDBRequest(only, null, null, name, wanted);
+      const r = new IDBOpenDBRequest(heir, null, null, name, wanted);
       let id;
       try {
         id = lent.idbOpen(version, name);

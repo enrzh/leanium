@@ -36,6 +36,9 @@ pub(super) struct Minder {
     calm: Option<Instant>,
 }
 
+/// See [`Driver::awaits_pictures`].
+const PICTURE_WAIT: Duration = Duration::from_millis(1500);
+
 impl Driver {
     /// Sends for the scripts that workers have asked for.
     pub(super) fn send_for_workers(&mut self) {
@@ -47,7 +50,12 @@ impl Driver {
                 continue;
             };
             let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
-            let rules = self.minder.rules.get(&request.worker).map_or(&self.security, |r| &r.imports).clone();
+            let rules = match self.minder.rules.get(&request.worker) {
+                Some(rules) => rules.imports.clone(),
+                // The page starts it.
+                None if first => self.security.clone(),
+                None => Arc::new(self.security.silent()),
+            };
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
         }
     }
@@ -62,7 +70,7 @@ impl Driver {
             return rules.requests.clone();
         }
         if !worker.is_opaque() || self.security.origin().is_opaque() {
-            return self.security.clone();
+            return Arc::new(self.security.silent());
         }
         let own = Arc::new(self.security.of_opaque_worker());
         self.minder.rules.insert(worker.id, Rules { imports: own.clone(), requests: own.clone() });
@@ -85,14 +93,16 @@ impl Driver {
         if first {
             let running: HashSet<u32> = self.js.workers().iter().map(|w| w.id()).collect();
             self.minder.rules.retain(|id, _| running.contains(id));
+            self.services.borrow_mut().worker_pages.retain(|id, _| running.contains(id));
             self.minder.stopped.retain(|id| running.contains(id));
             let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
             if let Some(url) = url {
-                let own = PageSecurity::new(&url, &response.headers, None);
+                let own = PageSecurity::new(&url, &response.headers, None).beside(&self.security);
                 allow_eval = own.allows_eval() && own.allows_wasm();
                 let imports = Arc::new(self.security.for_worker(&url, &response.headers));
                 let requests = Arc::new(self.security.of_worker(&url, &response.headers));
                 self.minder.rules.insert(worker, Rules { imports, requests });
+                self.services.borrow_mut().worker_pages.insert(worker, own);
             }
         }
         // Scripts of workers are always UTF-8.
@@ -102,7 +112,14 @@ impl Driver {
 
     /// Whether the page is not finished because of a request or a worker.
     pub(super) fn awaits(&mut self) -> bool {
-        self.orders.awaited() > 0 || self.sockets.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+        self.awaits_pictures() || self.orders.awaited() > 0 || self.sockets.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+    }
+
+    /// Before `load` a page waits for all pictures, later only a while: pages
+    /// tell others what the user does by asking for one.
+    fn awaits_pictures(&self) -> bool {
+        let services = self.services.borrow();
+        if services.is_loaded { services.pictures.is_waiting_since(PICTURE_WAIT) } else { services.pictures.is_waiting() }
     }
 
     /// Whether a worker starts, computes, or has a message to deal with, or the

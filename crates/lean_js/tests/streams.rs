@@ -1,4 +1,5 @@
 //! Answers that arrive bit by bit, `EventSource`, beacons, and `performance`.
+#[macro_use]
 mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +24,7 @@ struct Net {
 struct Host(Rc<RefCell<Net>>);
 
 impl JsHost for Host {
+    no_trusted_types!();
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn now(&mut self) -> f64 {
         self.0.borrow().now

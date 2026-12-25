@@ -40,7 +40,7 @@
           } else {
             const seen = new Map();
             for (const k of Reflect.ownKeys(init)) {
-              if (Object.getOwnPropertyDescriptor(init, k)?.enumerable) seen.set(text(k), text(init[k]));
+              if (getOwnPropertyDescriptor(init, k)?.enumerable) seen.set(text(k), text(init[k]));
             }
             this.#list = [...seen];
           }
@@ -135,6 +135,17 @@
     return { URLSearchParams };
   });
 
+  // Not with methods of a page: a URL it could choose would stand for one
+  // that has been admitted.
+  const newUuid = () => {
+    const bytes = rare(8).random(16);
+    let out = '';
+    for (let i = 0; i < 16; i++) {
+      const b = i === 6 ? (bytes[i] & 0x0f) | 0x40 : i === 8 ? (bytes[i] & 0x3f) | 0x80 : bytes[i];
+      out += (i === 4 || i === 6 || i === 8 || i === 10 ? '-' : '') + '0123456789abcdef'[b >> 4] + '0123456789abcdef'[b & 15];
+    }
+    return out;
+  };
   const objectUrls = new Map();
   // The workers that made some of them.
   const blobOwners = new Map();
@@ -156,7 +167,7 @@
         return URL.canParse(url, base) ? new URL(url, base) : null;
       }
       static createObjectURL(blob) {
-        const url = `blob:${ownOrigin}/${the('crypto').randomUUID()}`;
+        const url = `blob:${ownOrigin}/${newUuid()}`;
         objectUrls.set(url, blob);
         // The page has to know it too, and forgets it when the worker ends.
         if (inWorker && internals.isBlob(blob)) rare(6).shareBlob(url, blob.type, internals.blobBytes(blob));
@@ -239,7 +250,7 @@
         return { read, written: bytes.length };
       }
     }
-    const typeOf = Object.getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+    const typeOf = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
     tag(TextEncoder);
     class TextDecoder {
       // `part` is the number of the decoder that waits for more, or 0.
@@ -290,11 +301,7 @@
         return array;
       }
       randomUUID() {
-        const b = rare(8).random(16);
-        b[6] = (b[6] & 0x0f) | 0x40;
-        b[8] = (b[8] & 0x3f) | 0x80;
-        const hex = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        return newUuid();
       }
     }
     tag(Crypto);
@@ -344,6 +351,7 @@
       for (const c of chunks) out.push(internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
       return out;
     };
+    let fillBlob;
     class Blob {
       // Either the bytes, or `[id, start, size]` of a file that the user has
       // chosen, which is read each time.
@@ -368,11 +376,18 @@
         this.#type = type;
       }
       static {
+        // For a `File`, whose parent the page may have replaced.
+        fillBlob = (b, { bytes, file, type }) => {
+          b.#bytes = bytes;
+          b.#file = file;
+          b.#type = type;
+        };
         internals.ownBytes = (b) => b.#all();
         internals.ownBlob = (b) => #bytes in b;
       }
       #part(from, size) {
-        const [id, start] = this.#file;
+        const id = this.#file[0];
+        const start = this.#file[1];
         const bytes = new Uint8Array(size);
         if (!rare(6).readFile(id, start + from, bytes)) throw new DOMException('the file cannot be read', 'NotReadableError');
         return bytes;
@@ -388,7 +403,8 @@
         const to = Math.max(at(end), from);
         type = typeOf(type);
         if (!this.#file) return new Blob(only, { bytes: this.#bytes.slice(from, to), type });
-        const [id, first] = this.#file;
+        const id = this.#file[0];
+        const first = this.#file[1];
         return new Blob(only, { file: [id, first + from, to - from], type });
       }
       async text() { return native.decode(this.#all(), 0, false).replace(/^\ufeff/, ''); }
@@ -412,8 +428,11 @@
           name = `${name}`.toWellFormed();
           read = optionsOf(options, true);
         }
-        super(read ? ready : only, read ? [chunks, read] : options);
-        if (!read) this.#id = options.file?.[0];
+        super(ready, read ? [chunks, read] : [[], optionsOf(undefined, true)]);
+        if (!read) {
+          fillBlob(this, options);
+          this.#id = options.file?.[0];
+        }
         this.#name = `${name}`;
         this.#modified = (read ? read.time : options.lastModified) ?? Math.floor(Date.now());
       }
@@ -526,8 +545,8 @@
         for (const e of form.elements) {
           if (e.localName.includes('-')) {
             const value = internalsOf.has(e) ? internals.formValue(internalsOf.get(e)) : null;
-            const name = e.getAttribute('name');
-            if (value === null || e.hasAttribute('disabled')) continue;
+            const name = ownAttr(e, 'name');
+            if (value === null || ownAttr(e, 'disabled') !== null) continue;
             if (value instanceof FormData) for (const [k, v] of value) this.append(k, v);
             else if (name) this.append(name, value);
             continue;
@@ -573,7 +592,6 @@
 
   // ----- fetch -----
 
-  const withoutFragment = (url) => url.split('#')[0];
   const pending = new Map();
   // What else is made with those interfaces.
   const net = () => values.fetchParts ?? (the('Request'), values.fetchParts);
@@ -697,7 +715,7 @@
     };
     class Body {
       #body; #used = false;
-      constructor(key, body) { guard(key); this.#body = body; }
+      constructor(key, body) { guardHeir(key); this.#body = body; }
       static {
         internals.bodyOf = (b) => b.#body;
         internals.cloneBody = (b) => {
@@ -755,6 +773,7 @@
     };
     // Set while `clone()` runs: only that leaves the body of the original alone.
     let cloning = false;
+    whenStopped.push(() => { cloning = false; });
     class Request extends Body {
       #url; #method; #headers; #options;
       constructor(input, init) {
@@ -763,7 +782,7 @@
         const from = typeof input === 'object' && input !== null && #url in input ? input : null;
         const hasBody = init.body !== undefined && init.body !== null;
         const body = !hasBody && from ? internals.cloneBody(from) : makeBody(init.body);
-        super(only, body);
+        super(heir, body);
         const url = from ? from.#url : native.resolve(`${input}`);
         if (url === null) throw new TypeError(`Failed to parse URL from ${input}`);
         const [, , user, password] = native.url(url);
@@ -841,7 +860,7 @@
       // `made` is for the engine: a finished body, headers and the rest.
       constructor(body, init, key, made) {
         if (key === only) {
-          super(only, body);
+          super(heir, body);
           this.#status = made.status;
           this.#statusText = made.statusText ?? '';
           this.#url = made.url;
@@ -852,7 +871,7 @@
         }
         init = init ?? {};
         const content = makeBody(body);
-        super(only, content);
+        super(heir, content);
         const status = init.status === undefined ? 200 : Math.trunc(Number(init.status)) & 65535;
         if (status < 200 || status > 599) throw new RangeError('the status is out of range');
         if (body !== undefined && body !== null && noBody.includes(status)) {
@@ -907,7 +926,7 @@
 
     // `options` are those of a Request, or the part of them that matters.
     const send = (url, method, headers, bytes, options, callbacks) => {
-      const blob = objectUrls.get(withoutFragment(url));
+      const blob = objectUrls.get(beforeHash(url));
       if (blob !== undefined) {
         const h = new Headers({ 'content-type': blob.type, 'content-length': blob.size });
         later(() => {
@@ -1000,7 +1019,7 @@
       if (error !== null) return callbacks.failed(error);
       const h = new Headers();
       for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
-      const done = (data) => callbacks.done(status, withoutFragment(url), h, data, type, redirected, id);
+      const done = (data) => callbacks.done(status, beforeHash(url), h, data, type, redirected, id);
       // Whoever does not know what to do with a part gets the whole.
       if (body !== true || callbacks.parts) return done(body ?? new Uint8Array());
       const chunks = [];
@@ -1030,7 +1049,7 @@
             // Nothing of an opaque response is here to begin with.
             if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false));
             else if (type === 'opaqueredirect') {
-              resolve(internals.received(0, withoutFragment(request.url), headers, null, type, false));
+              resolve(internals.received(0, beforeHash(request.url), headers, null, type, false));
             } else resolve(internals.received(status, url, headers, data, type, redirected));
           },
           failed: (why) => reject(new TypeError(`Failed to fetch: ${why}`)),
@@ -1086,6 +1105,8 @@
       get responseURL() { return this.#finalUrl; }
       get responseType() { return this.#type; }
       set responseType(v) {
+        // A `document` is no sink of trusted types: its markup comes from a
+        // URL, even if that is a blob of script's own text.
         if (['', 'arraybuffer', 'blob', 'json', 'text'].includes(v) || (v === 'document' && !inWorker)) this.#type = v;
       }
       #event(type, loaded = 0) {

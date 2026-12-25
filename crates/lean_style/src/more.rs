@@ -275,6 +275,36 @@ pub(crate) fn underline_offset(input: &mut Parser, cx: &Cx) -> Res<Option<Length
     length_percentage(input, cx).map(Some)
 }
 
+/// `text-decoration-inset`: how much shorter lines are than the text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecorationInset {
+    /// `auto`: so much that those of neighbours do not touch.
+    Auto,
+    /// At the start and at the end; percentages refer to the length of the
+    /// line, and negative values make it longer.
+    By(LengthPercentage, LengthPercentage),
+}
+
+impl Field for DecorationInset {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        if let DecorationInset::By(a, b) = self {
+            a.feed(h);
+            b.feed(h);
+        }
+    }
+}
+
+pub(crate) fn decoration_inset(input: &mut Parser, cx: &Cx) -> Res<DecorationInset> {
+    if try_word(input, "auto") {
+        return Ok(DecorationInset::Auto);
+    }
+    let start = length_percentage(input, cx)?;
+    let end = input.try_parse(|i| length_percentage(i, cx));
+    let end = end.unwrap_or_else(|_| start.clone());
+    Ok(DecorationInset::By(start, end))
+}
+
 /// `text-box-edge`: what the upper and the lower edge of the text are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextBoxEdge {
@@ -1055,6 +1085,11 @@ show! {
         (true, 0.0) => "auto".into(),
         (true, a) => format!("auto {}", with_unit(a, "deg")),
         (false, a) => with_unit(a, "deg"),
+    };
+    DecorationInset: |v, _c| match v {
+        DecorationInset::Auto => "auto".into(),
+        DecorationInset::By(a, b) if a == b => crate::serialize::length(a),
+        DecorationInset::By(a, b) => [a, b].map(crate::serialize::length).join(" "),
     };
     OffsetPosition: |v, _c| match v {
         OffsetPosition::Normal => "normal".into(),
