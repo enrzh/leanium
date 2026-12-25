@@ -81,9 +81,8 @@ impl Judge {
             request.method = want.method;
             request.headers = want.headers;
             request.body = want.body;
-        }
-        // A player asks for a file in parts, and for nothing else.
-        if destination == Destination::Media {
+        } else if destination == Destination::Media {
+            // A player asks for a file in parts, and for nothing else.
             let part = want.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range"));
             request.headers = part.and_then(|(_, range)| one_range(range)).map(|r| ("Range".to_owned(), r)).into_iter().collect();
         }

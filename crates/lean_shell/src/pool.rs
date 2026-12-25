@@ -69,7 +69,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
     where
         R: From<SubresourceResponse>,
     {
-        Self::with(client, page, budget, workers, wake, |_, response| Ok(response.into()))
+        Self::with(client, page, budget, workers, wake, |_, _, response| Ok(response.into()))
     }
 
     /// The same, with work to do on each response before it is handed over.
