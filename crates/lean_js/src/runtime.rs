@@ -1242,7 +1242,7 @@ impl JsRuntime {
         }
         let state = self.shared.state.borrow();
         let doc = &state.doc;
-        let Some(name) = doc.atom(&format!("on{name}")) else {
+        let Some(name) = doc.peek_atom(&format!("on{name}")) else {
             return false;
         };
         let body = doc.document_element().and_then(|e| {

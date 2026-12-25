@@ -223,7 +223,7 @@ pub(crate) fn class_name(q: Quick) -> Answer {
 #[inline(always)]
 fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
     let node = q.node()?;
-    let name = state.strings.known_atom(&q, q.arg(0)?)?;
+    let name = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
     let value = state.doc.attr(node, name);
     // Another may have this name too, and outside HTML also one with a prefix.
     let sure = !state.doc.has_rare_names(node) && (value.is_some() || state.doc.is_html_element(node));
@@ -233,7 +233,7 @@ fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
 /// The same for one without a namespace.
 #[inline(always)]
 fn own<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
-    let name = state.strings.known_atom(&q, q.arg(0)?)?;
+    let name = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
     Some(state.doc.attr(q.node()?, name))
 }
 
@@ -285,7 +285,7 @@ fn set_same(q: Quick, state: &State, old: &str) -> Answer {
         return None;
     }
     // What an element loads is loaded again.
-    let name = state.strings.known_atom(&q, q.arg(0)?)?;
+    let name = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
     (!crate::media::is_source(state.doc.tag(q.node()?), name)).then_some(())
 }
 
@@ -300,7 +300,7 @@ pub(crate) fn has_attribute(q: Quick) -> Answer {
 pub(crate) fn get_element_by_id(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
-    let id = state.strings.known_atom(&q, q.arg(0)?)?;
+    let id = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
     if node != state.doc.root() || id == Atom::EMPTY {
         return None;
     }
@@ -349,7 +349,7 @@ pub(crate) fn class_token(q: Quick) -> Answer {
     }
     let state = q.shared().state.try_borrow().ok()?;
     let node = q.node_arg(&state, 0)?;
-    let class = state.strings.known_atom(&q, q.arg(1)?)?;
+    let class = state.strings.known_atom(&q, &state.doc, q.arg(1)?)?;
     q.set_bool(state.doc.has_class(node, class));
     Some(())
 }

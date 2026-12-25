@@ -158,12 +158,24 @@ impl ValueEntry {
     }
 }
 
+/// An entry of [`StringCaches::names`].
+struct KnownName {
+    string: Slot<v8::String>,
+    atom: Atom,
+    /// Counts other string objects with the same contents.
+    others: u8,
+    /// Whether the document keeps the atom for good. If not, it is good until
+    /// names are forgotten, and not for a new attribute or element.
+    kept: bool,
+}
+
 /// Caches that let repeated DOM calls skip hashing, copying and allocation.
 /// All are bounded and only hold strings.
 pub(crate) struct StringCaches {
-    /// Name string -> atom, indexed by V8's string hash. The number counts
-    /// other string objects with the same contents.
-    names: Vec<Option<(Slot<v8::String>, Atom, u8)>>,
+    /// Name string -> atom, indexed by V8's string hash.
+    names: Vec<Option<KnownName>>,
+    /// How often the document had forgotten names when `names` was looked over.
+    sweeps: u32,
     /// The address of a name string -> its slot in `names`. Only a hint: the
     /// garbage collector moves strings, so the slot has to be compared.
     known: Vec<u16>,
@@ -190,6 +202,7 @@ impl StringCaches {
     pub fn new() -> Self {
         StringCaches {
             names: std::iter::repeat_with(|| None).take(NAME_SLOTS).collect(),
+            sweeps: 0,
             known: vec![0; 256],
             values: std::iter::repeat_with(ValueEntry::default)
                 .take(VALUE_SLOTS)
@@ -204,7 +217,7 @@ impl StringCaches {
 
     pub fn clear(&mut self, isolate: &mut v8::Isolate) {
         let old = std::mem::replace(self, Self::new());
-        let names = old.names.into_iter().flatten().map(|(name, ..)| name);
+        let names = old.names.into_iter().flatten().map(|name| name.string);
         let values = old.values.into_iter().filter_map(|v| v.value);
         for slot in names.chain(values).chain(old.tags.into_values()) {
             slot.release(isolate);
@@ -214,10 +227,21 @@ impl StringCaches {
     /// The atom of a string object that [`StringCaches::atom`] has seen. It
     /// has no capitals.
     #[inline(always)]
-    pub fn known_atom<'q>(&self, q: &Quick<'q>, name: Word<'q>) -> Option<Atom> {
+    pub fn known_atom<'q>(&self, q: &Quick<'q>, doc: &Document, name: Word<'q>) -> Option<Atom> {
         let at = self.known[known_slot(name.address())] as usize;
-        let (cached, atom, _) = self.names[at % NAME_SLOTS].as_ref()?;
-        (cached.word(q) == name).then_some(*atom)
+        let known = self.names[at % NAME_SLOTS].as_ref()?;
+        (known.string.word(q) == name && self.sweeps == doc.name_sweeps()).then_some(known.atom)
+    }
+
+    /// The document has forgotten names.
+    #[cold]
+    fn look_over(&mut self, isolate: &mut v8::Isolate, sweeps: u32) {
+        self.sweeps = sweeps;
+        for entry in &mut self.names {
+            if let Some(old) = entry.take_if(|name| !name.kept) {
+                old.string.release(isolate);
+            }
+        }
     }
 
     /// The V8 string for a text, if there is one.
@@ -241,7 +265,8 @@ impl StringCaches {
     }
 
     /// The atom for a name given by script, ASCII-lowercased if `lower`.
-    /// With `create` unset, `None` means the document does not know the name.
+    /// With `create` unset, `None` means the document does not know the name, and
+    /// the atom is only for use before the next change.
     #[inline]
     pub fn atom(
         &mut self,
@@ -253,22 +278,25 @@ impl StringCaches {
     ) -> Option<Atom> {
         let key: v8::Local<v8::Name> = name.into();
         let slot = key.get_identity_hash().get() as u32 as usize % NAME_SLOTS;
-        if let Some((cached, atom, _)) = &self.names[slot] {
-            if cached.is(name) {
+        if self.sweeps != doc.name_sweeps() {
+            self.look_over(scope, doc.name_sweeps());
+        }
+        if let Some(known) = &self.names[slot] {
+            if known.string.is(name) && (known.kept || !create) {
                 self.known[known_slot(ffi::address(name))] = slot as u16;
-                return Some(*atom);
+                return Some(known.atom);
             }
         }
-        let mut entry = self.names[slot].as_mut();
+        let mut entry = self.names[slot].as_mut().filter(|known| known.kept || !create);
         let absent = &mut self.absent;
-        let (atom, cacheable) = with_str(scope, name, |s| {
+        let (atom, kept, cacheable) = with_str(scope, name, |s| {
             // The same name as a different string object, such as one made
             // by concatenation: the slot's atom answers without hashing. If
             // that happens often, this object may be the one that is in use.
-            if let Some((_, known, others)) = &mut entry {
-                if doc.atom_str(*known) == s {
-                    *others = others.wrapping_add(1) % 16;
-                    return (Some(*known), *others == 0);
+            if let Some(known) = &mut entry {
+                if doc.atom_str(known.atom) == s {
+                    known.others = known.others.wrapping_add(1) % 16;
+                    return (Some(known.atom), known.kept, known.others == 0);
                 }
             }
             let upper = s.bytes().any(|b| b.is_ascii_uppercase());
@@ -279,25 +307,32 @@ impl StringCaches {
             } else {
                 s
             };
+            let mut kept = create;
             let mut atom = if create {
                 Some(doc.intern(s))
             } else {
-                doc.atom(s)
+                doc.peek_atom(s)
             };
             if atom.is_none() && *absent < MAX_ABSENT && s.len() <= MAX_ABSENT_LEN {
                 *absent += 1;
                 atom = Some(doc.intern(s));
+                kept = true;
             }
             // Names with capitals mean different atoms with and without
             // `lower`, so they stay out of the cache.
-            (atom, !upper && s.len() <= MAX_CACHED_VALUE)
+            (atom, kept, !upper && s.len() <= MAX_CACHED_VALUE)
         });
         let atom = atom?;
         if cacheable {
             self.known[known_slot(ffi::address(name))] = slot as u16;
-            let old = self.names[slot].replace((Slot::new(scope, name), atom, 0));
-            if let Some((old, ..)) = old {
-                old.release(scope);
+            let new = KnownName {
+                string: Slot::new(scope, name),
+                atom,
+                others: 0,
+                kept,
+            };
+            if let Some(old) = self.names[slot].replace(new) {
+                old.string.release(scope);
             }
         }
         Some(atom)

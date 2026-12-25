@@ -340,12 +340,13 @@ fn custom_elements(scope: Scope, args: Args, mut rv: Ret) {
         _ => None,
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let name = name.map(|name| state.doc.intern(&name));
+    // One that the document does not know is the name of nothing.
+    let name = name.map(|name| state.doc.peek_atom(&name));
     let mut found = Vec::new();
     let (doc, custom) = (&state.doc, &state.index.custom);
     each(doc, root, false, |n, _| {
         let hit = doc.tag(n).is_some_and(|tag| match name {
-            Some(name) => tag == name,
+            Some(name) => Some(tag) == name,
             None => custom.contains(&tag),
         });
         if hit && doc.is_html_element(n) {

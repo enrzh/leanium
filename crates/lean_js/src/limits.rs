@@ -18,6 +18,11 @@
 use crate::bindings::throw_dom;
 use crate::ffi;
 use crate::state::State;
+use crate::strings::with_str;
+
+/// What a name of a document takes beside its text, see
+/// `lean_dom::Document::name_bytes`.
+pub(crate) const NAME_COST: usize = 16;
 
 /// Limits of a page. All are far above what real pages need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +36,11 @@ pub struct JsLimits {
     /// DOM nodes in existence, in the document or not, and those that are gone
     /// but whose place cannot be used again yet.
     pub nodes: usize,
+    /// Bytes of different names of elements and attributes, of ids and classes,
+    /// and of what live collections were asked for. Script gets no new names
+    /// beyond that. The document forgets ids and classes that are not in use
+    /// before, but no other names.
+    pub names: usize,
     /// Length of one string that script hands to the engine, in UTF-16 units. Those
     /// up to 1024 always pass.
     pub string: usize,
@@ -79,6 +89,7 @@ impl Default for JsLimits {
             fetches: 1_000,
             nodes_per_task: 2_000_000,
             nodes: 8_000_000,
+            names: 256 << 20,
             string: 64 << 20,
             script_source: 256 << 20,
             workers: 16,
@@ -115,16 +126,75 @@ impl State {
 
     /// Whether markup may be parsed: not if that makes too many nodes, or
     /// takes too long, as nothing can stop the parser.
+    /// Nor if there are too many names already, as it may bring more.
     /// Returns how many were counted.
     pub fn may_parse(&mut self, html: &str) -> Option<usize> {
+        if self.name_room() == 0 {
+            return None;
+        }
         let most = self.limits.nodes_per_task;
         crate::markup::estimate(html, most).filter(|&nodes| self.may_create(nodes))
     }
+
+    /// Bytes that new names may still take.
+    #[inline]
+    pub fn name_room(&self) -> usize {
+        let used = self.doc.name_bytes().saturating_add(self.collections.arg_bytes());
+        self.limits.names.saturating_sub(used)
+    }
+
+    /// Whether the document may get these names, which it then keeps. It may if
+    /// it has them.
+    pub fn may_name(&self, names: &[&str]) -> bool {
+        let size = |name: &&str| name.len() + NAME_COST;
+        let room = self.name_room();
+        names.iter().map(size).sum::<usize>() <= room || {
+            let new = names.iter().filter(|name| self.doc.peek_atom(name).is_none());
+            new.map(size).sum::<usize>() <= room
+        }
+    }
 }
 
-/// Throws because [`State::may_create`] said no.
+/// The exception if [`State::may_name`] says no.
+pub(crate) const TOO_MANY_NAMES: (&str, &str) = ("QuotaExceededError", "the document has too many names");
+
+#[cold]
+pub(crate) fn throw_too_many_names(scope: &mut v8::PinScope) {
+    throw_dom(scope, TOO_MANY_NAMES.0, TOO_MANY_NAMES.1);
+}
+
+/// [`State::may_name`] for a string of script; throws if not. `lower` tells
+/// whether the name will be in lower case.
+#[inline]
+pub(crate) fn may_name(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::String>,
+    lower: impl FnOnce(&State) -> bool,
+) -> bool {
+    let ok = {
+        let state = &*ffi::shared(scope).state.borrow();
+        // A unit of UTF-16 is at most three bytes.
+        name.length() * 3 + NAME_COST <= state.name_room() || {
+            let lower = lower(state);
+            with_str(scope, name, |name| match lower {
+                true => state.may_name(&[&name.to_ascii_lowercase()]),
+                false => state.may_name(&[name]),
+            })
+        }
+    };
+    if !ok {
+        throw_too_many_names(scope);
+    }
+    ok
+}
+
+/// Throws because [`State::may_create`] or [`State::may_parse`] said no.
 #[cold]
 pub(crate) fn throw_too_many_nodes(scope: &mut v8::PinScope) {
+    let names = ffi::shared(scope).state.try_borrow().is_ok_and(|s| s.name_room() == 0);
+    if names {
+        return throw_too_many_names(scope);
+    }
     throw_dom(scope, "QuotaExceededError", "too many DOM nodes");
 }
 

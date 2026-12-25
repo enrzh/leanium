@@ -8,7 +8,7 @@ use crate::bindings::{
     check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::ffi;
 use crate::host::WriteOutcome;
-use crate::limits::throw_too_many_nodes;
+use crate::limits::{throw_too_many_names, throw_too_many_nodes};
 use crate::mutation::ShadowChange;
 use crate::observer::Change;
 use crate::parsing::MAX_WRITE_DEPTH;
@@ -1118,10 +1118,20 @@ fn observe(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(1)) else {
         return;
     };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let filter: Option<Vec<Atom>> =
-        names.map(|names| names.iter().map(|n| state.doc.intern(n)).collect());
-    state.observers.observe(id, node, options, filter);
+    let done = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let all: Vec<&str> = names.iter().flatten().map(String::as_str).collect();
+        let ok = state.may_name(&all);
+        if ok {
+            let filter: Option<Vec<Atom>> =
+                names.map(|names| names.iter().map(|n| state.doc.intern(n)).collect());
+            state.observers.observe(id, node, options, filter);
+        }
+        ok
+    };
+    if !done {
+        return throw_too_many_names(scope);
+    }
     rv.set_bool(true);
 }
 
@@ -1204,6 +1214,9 @@ fn define_element(scope: Scope, args: Args, _rv: Ret) {
     let Some(name) = to_text(scope, args.get(0)) else {
         return;
     };
+    if !ffi::shared(scope).state.borrow().may_name(&[&name]) {
+        return throw_too_many_names(scope);
+    }
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let name = state.doc.intern(&name);
     // Connectedness must be known before changes are judged by it.

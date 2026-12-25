@@ -1192,7 +1192,7 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
     }
     let mut nodes = Vec::new();
     crate::node::subtree(&source.doc, node, &mut nodes);
-    if !target.may_create(nodes.len()) {
+    if target.name_room() == 0 || !target.may_create(nodes.len()) {
         return None;
     }
     // A native function of the source that waits for script may know them.

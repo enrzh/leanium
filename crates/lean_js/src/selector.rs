@@ -18,6 +18,7 @@ use lean_dom::{Atom, Document, Namespace, NodeId, QuirksMode};
 use crate::events::Live;
 use crate::fastmap::FastSet;
 use crate::memo::{Memo, NEAR};
+use crate::names::{Name, Seen};
 use crate::states;
 
 /// Nesting limit for `:not(:is(...))`.
@@ -30,7 +31,7 @@ const MAX_LONG: usize = 512;
 /// How much there may be in one selector with all lists inside.
 const MAX_ALL: usize = 4096;
 
-/// A parsed selector list. Its atoms belong to one document.
+/// A parsed selector list, for one document.
 #[derive(Debug)]
 pub(crate) struct SelectorList {
     all: Vec<Complex>,
@@ -41,6 +42,8 @@ pub(crate) struct SelectorList {
     pub volatile: bool,
     /// Where script has asked for all matches before, or for one in vain.
     pub asked: Cell<Option<NodeId>>,
+    /// When the names were looked up, those of the lists inside, too.
+    seen: Seen,
 }
 
 /// Numbers for the parts of selectors that [`Memo`] has answers for.
@@ -79,9 +82,9 @@ enum Combinator {
 #[derive(Debug)]
 enum Simple {
     /// The name as written, and lowercased for HTML elements.
-    Type(Atom, Atom),
-    Id(Atom),
-    Class(Atom),
+    Type(Name, Name),
+    Id(Name),
+    Class(Name),
     Attr(Box<AttrTest>),
     Root,
     Scope,
@@ -175,8 +178,8 @@ enum LiveState {
 
 #[derive(Debug)]
 struct AttrTest {
-    name: Atom,
-    lower: Atom,
+    name: Name,
+    lower: Name,
     op: AttrOp,
     value: String,
     ignore_case: bool,
@@ -200,7 +203,6 @@ enum AttrOp {
 struct Parser<'a, 'd> {
     src: &'a str,
     pos: usize,
-    doc: &'d mut Document,
     custom: &'d FastSet<Atom>,
     live: &'d Rc<Live>,
     volatile: bool,
@@ -212,6 +214,11 @@ struct Parser<'a, 'd> {
     long: usize,
     /// A limit was passed. Also a forgiving list does not forgive that.
     too_much: bool,
+}
+
+/// A name as written, and lowercased.
+fn names(name: &str) -> (Name, Name) {
+    (Name::new(name), Name::new(&name.to_ascii_lowercase()))
 }
 
 /// Takes the comments out. Inside of brackets they part two words.
@@ -242,12 +249,12 @@ fn without_comments(src: &str) -> String {
     out
 }
 
-/// Parses a selector list, interning its names in `doc`. `custom` has the names
+/// Parses a selector list and looks up its names in `doc`. `custom` has the names
 /// of the defined custom elements; if one is added, a list with `:defined` in
 /// it has to be parsed again.
 pub(crate) fn parse(
     src: &str,
-    doc: &mut Document,
+    doc: &Document,
     custom: &FastSet<Atom>,
     live: &Rc<Live>,
 ) -> Result<SelectorList, String> {
@@ -260,7 +267,6 @@ pub(crate) fn parse(
     let mut p = Parser {
         src,
         pos: 0,
-        doc,
         custom,
         live,
         volatile: false,
@@ -270,7 +276,10 @@ pub(crate) fn parse(
         too_much: false,
     };
     match p.list(0) {
-        Some(list) if p.pos == src.len() && !p.too_much => Ok(list),
+        Some(list) if p.pos == src.len() && !p.too_much => {
+            list.look_up(doc);
+            Ok(list)
+        }
         _ if p.too_much => Err("the selector is too long".into()),
         _ => Err(format!("'{src}' is not a valid or supported selector")),
     }
@@ -381,6 +390,7 @@ impl Parser<'_, '_> {
             // of no matter: only the whole one is asked.
             volatile: self.volatile,
             asked: Cell::new(None),
+            seen: Seen::default(),
         }
     }
 
@@ -447,7 +457,7 @@ impl Parser<'_, '_> {
         }
         if !universal && self.at_ident() {
             let name = self.ident()?;
-            let (exact, lower) = self.names(&name);
+            let (exact, lower) = names(&name);
             out.push(Simple::Type(exact, lower));
         }
         if universal || !out.is_empty() {
@@ -462,12 +472,12 @@ impl Parser<'_, '_> {
                 Some(b'#') => {
                     self.pos += 1;
                     let id = self.name()?;
-                    out.push(Simple::Id(self.doc.intern(&id)));
+                    out.push(Simple::Id(Name::new(&id)));
                 }
                 Some(b'.') => {
                     self.pos += 1;
                     let class = self.ident()?;
-                    out.push(Simple::Class(self.doc.intern(&class)));
+                    out.push(Simple::Class(Name::new(&class)));
                 }
                 Some(b'[') => {
                     self.pos += 1;
@@ -725,7 +735,7 @@ impl Parser<'_, '_> {
             self.eat(b'|');
         }
         let name = self.ident()?;
-        let (name, lower) = self.names(&name);
+        let (name, lower) = names(&name);
         self.space();
         let mut test = AttrTest {
             name,
@@ -769,16 +779,6 @@ impl Parser<'_, '_> {
             self.space();
         }
         self.close(b']').then(|| Simple::Attr(Box::new(test)))
-    }
-
-    fn names(&mut self, name: &str) -> (Atom, Atom) {
-        let exact = self.doc.intern(name);
-        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.doc.intern(&name.to_ascii_lowercase())
-        } else {
-            exact
-        };
-        (exact, lower)
     }
 
     fn at_ident(&self) -> bool {
@@ -1137,27 +1137,60 @@ enum Outcome {
 }
 
 impl SelectorList {
-    /// The id, if the whole selector is a single `#id`.
+    /// Finds the atoms of the names, if they may be others than the last time.
+    /// To be called before each use, unless the document is the same.
+    #[inline]
+    pub fn look_up(&self, doc: &Document) {
+        if !self.seen.is_current(doc) {
+            self.seen.look_up(doc, |f| self.each_name(f));
+        }
+    }
+
+    #[cold]
+    fn each_name(&self, f: &mut dyn FnMut(&Name)) {
+        for simple in self.all.iter().flat_map(|c| &c.compounds).flatten() {
+            match simple {
+                Simple::Type(exact, lower) => {
+                    f(exact);
+                    f(lower);
+                }
+                Simple::Id(name) | Simple::Class(name) => f(name),
+                Simple::Attr(test) => {
+                    f(&test.name);
+                    f(&test.lower);
+                }
+                Simple::Not(list) | Simple::Is(list) | Simple::NthOf(_, list, _) => list.each_name(f),
+                Simple::Has(lists) => lists.iter().for_each(|(_, list)| list.each_name(f)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The id, if the whole selector is a single `#id`. It is empty if nothing
+    /// in the document has it.
     pub fn as_id(&self) -> Option<Atom> {
         match self.all.as_slice() {
             [c] if c.compounds.len() == 1 => match c.compounds[0].as_slice() {
-                [Simple::Id(id)] => Some(*id),
+                [Simple::Id(id)] => Some(id.atom()),
                 _ => None,
             },
             _ => None,
         }
     }
 
-    /// The name, if the whole selector is one class or one type.
-    pub fn as_name(&self) -> Option<(crate::collections::Kind, Atom)> {
+    /// The name, if the whole selector is one class or one type, and if it means
+    /// the same to a collection, which may be of several classes.
+    pub fn as_name(&self) -> Option<(crate::collections::Kind, &str)> {
         use crate::collections::Kind;
         let [c] = self.all.as_slice() else {
             return None;
         };
         match c.compounds.as_slice() {
             [compound] => match compound.as_slice() {
-                [Simple::Class(class)] => Some((Kind::Class, *class)),
-                [Simple::Type(exact, _)] => Some((Kind::Type, *exact)),
+                [Simple::Class(class)] if !class.text().contains(|c: char| c.is_ascii_whitespace()) => {
+                    Some((Kind::Class, class.text()))
+                }
+                [Simple::Type(exact, _)] => Some((Kind::Type, exact.text())),
                 _ => None,
             },
             _ => None,
@@ -1196,7 +1229,7 @@ impl SelectorList {
         if let [c] = self.all.as_slice() {
             if let ([compound], true) = (c.compounds.as_slice(), c.combinators.is_empty()) {
                 if let [Simple::Type(exact, lower)] = compound.as_slice() {
-                    let (exact, lower) = (*exact, *lower);
+                    let (exact, lower) = (exact.atom(), lower.atom());
                     // Two loops, as this one is worth it.
                     if exact == lower {
                         walk(doc, root, |n| doc.tag(n) != Some(lower) || found(n));
@@ -1319,7 +1352,7 @@ impl Complex {
             }
             for simple in compound {
                 let Simple::Id(id) = simple else { continue };
-                match ids(*id) {
+                match ids(id.atom()) {
                     Lookup::Nobody => return Area::Nowhere,
                     Lookup::Only(e) if matches!(place, Area::Anywhere) && inside => {
                         place = if i + 1 == self.compounds.len() {
@@ -1466,16 +1499,16 @@ fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
             } else {
                 exact
             };
-            doc.tag(el) == Some(*name)
+            name.is(doc.tag(el))
         }
         Simple::Id(id) => {
-            doc.id(el) == Some(*id)
+            id.is(doc.id(el))
                 || (doc.quirks_mode() == QuirksMode::Quirks
                     && doc
                         .id(el)
-                        .is_some_and(|a| doc.atom_str(a).eq_ignore_ascii_case(doc.atom_str(*id))))
+                        .is_some_and(|a| doc.atom_str(a).eq_ignore_ascii_case(id.text())))
         }
-        Simple::Class(class) => has_class(doc, el, *class),
+        Simple::Class(class) => has_class(doc, el, class),
         Simple::Attr(test) => test.matches(doc, el),
         Simple::Root => doc.is_root_element(el),
         Simple::Scope => el == scope || (scope == doc.root() && doc.is_root_element(el)),
@@ -1539,19 +1572,23 @@ pub(crate) fn is_defined(doc: &Document, el: NodeId, custom: &FastSet<Atom>) -> 
     is.is_none_or(|is| custom.iter().any(|&name| doc.atom_str(name) == is.value))
 }
 
-pub(crate) fn has_class(doc: &Document, el: NodeId, class: Atom) -> bool {
-    doc.has_class(el, class)
+pub(crate) fn has_class(doc: &Document, el: NodeId, class: &Name) -> bool {
+    // No element has the empty class.
+    doc.has_class(el, class.atom())
         || (doc.quirks_mode() == QuirksMode::Quirks
-            && doc.has_class_ignore_case(el, doc.atom_str(class)))
+            && doc.has_class_ignore_case(el, class.text()))
 }
 
 impl AttrTest {
     fn matches(&self, doc: &Document, el: NodeId) -> bool {
         let name = if doc.is_html_element(el) {
-            self.lower
+            self.lower.atom()
         } else {
-            self.name
+            self.name.atom()
         };
+        if name == Atom::EMPTY {
+            return false;
+        }
         if self.any_namespace {
             let mut attrs = doc.attrs(el).filter(|a| a.name == name);
             return attrs.any(|a| self.holds(a.value));
@@ -1594,8 +1631,8 @@ mod tests {
     use super::*;
 
     fn count(html: &str, selector: &str) -> usize {
-        let mut doc = lean_dom::parse_html(html.as_bytes(), None);
-        let list = parse(selector, &mut doc, &FastSet::default(), &Rc::default()).unwrap();
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let list = parse(selector, &doc, &FastSet::default(), &Rc::default()).unwrap();
         let all = |list: &SelectorList, ids: &dyn Fn(Atom) -> Lookup| {
             let mut found = Vec::new();
             list.search(&doc, &Memo::default(), doc.root(), ids, |n| {
@@ -1681,7 +1718,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_and_malformed() {
-        let mut doc = Document::new();
+        let doc = Document::new();
         for bad in [
             "",
             " ",
@@ -1706,7 +1743,7 @@ mod tests {
             ":nth-child(x)",
             "\\",
         ] {
-            assert!(parse(bad, &mut doc, &FastSet::default(), &Rc::default()).is_err(), "{bad}");
+            assert!(parse(bad, &doc, &FastSet::default(), &Rc::default()).is_err(), "{bad}");
         }
     }
 
@@ -1722,7 +1759,7 @@ mod tests {
         }
         let list = parse(
             "p div div div div div div div div div div",
-            &mut doc,
+            &doc,
             &FastSet::default(),
             &Rc::default(),
         )

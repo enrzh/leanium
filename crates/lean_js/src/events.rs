@@ -529,7 +529,7 @@ fn is_within(doc: &Document, node: Option<NodeId>, element: NodeId) -> bool {
 
 /// Whether an element takes text, so that the focus always shows there.
 fn takes_text(doc: &Document, element: NodeId) -> bool {
-    let attribute = |name| doc.atom(name).and_then(|name| doc.attr(element, name));
+    let attribute = |name| doc.peek_atom(name).and_then(|name| doc.attr(element, name));
     match doc.tag_name(element) {
         Some("textarea") => true,
         Some("input") => !attribute("type").is_some_and(|kind| {
@@ -1447,7 +1447,7 @@ impl JsRuntime {
     pub fn activate(&mut self, element: NodeId) -> bool {
         let is_one = self.with_document(|doc| {
             let attribute = |name| {
-                let name = doc.atom(name)?;
+                let name = doc.peek_atom(name)?;
                 doc.attr(element, name)
             };
             attribute("popovertarget").is_some() || attribute("commandfor").is_some()
