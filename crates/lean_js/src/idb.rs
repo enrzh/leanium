@@ -14,11 +14,11 @@
 //! No key is the beginning of another one, so two of them can follow each
 //! other, as in the entries of an index.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::bindings::{add_native, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
-use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction};
+use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction, ENTRY};
 use crate::ffi;
 use crate::messages;
 use crate::state::Shared;
@@ -389,26 +389,38 @@ fn bytes_from_js(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u8> {
 }
 
 /// `idbKey(0, value, multi)`: the key of a value; `undefined` if it is none. If
-/// `multi` and the value is an array, a list of the keys in it, each once.
+/// `multi` and the value is an array, a list of the keys in it, each once. They
+/// are all to be stored in one transaction, so there are not more than fit.
 fn key<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
     let value = args.get(1);
     let mut out = Vec::new();
     let array = v8::Local::<v8::Array>::try_from(value);
     if let Some(array) = array.ok().filter(|_| args.get(2).is_true()) {
-        let mut all = Vec::new();
+        let mut all = BTreeSet::new();
+        let mut room = ffi::shared(scope).limits.transaction;
         for i in 0..array.length() {
+            // It may have billions of holes.
+            v8::scope!(let scope, scope);
+            if scope.is_execution_terminating() {
+                return;
+            }
             let Some(item) = array.get_index(scope, i) else {
                 return;
             };
             out.clear();
             match encode(scope, item, &mut out, &mut Vec::new()) {
-                Ok(()) => all.push(out.clone()),
+                Ok(()) if all.contains(&out) => {}
+                Ok(()) => {
+                    let Some(left) = room.checked_sub(out.len() + ENTRY) else {
+                        return throw(scope, Fail::Full);
+                    };
+                    room = left;
+                    all.insert(out.clone());
+                }
                 Err(Bad::Thrown) => return,
                 Err(Bad::Invalid) => {}
             }
         }
-        all.sort_unstable();
-        all.dedup();
         let all: Vec<_> = all.iter().map(|k| bytes_to_js(scope, k)).collect();
         return rv.set(v8::Array::new_with_elements(scope, &all).into());
     }

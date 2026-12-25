@@ -1342,6 +1342,30 @@ fn forged_keys_are_not_deeper_than_real_ones() {
     ));
 }
 
+/// A value whose parts are one string many times has more keys for an index than
+/// there is memory.
+#[test]
+fn keys_of_one_value_are_bounded() {
+    let limits = JsLimits {
+        transaction: 200_000,
+        ..JsLimits::default()
+    };
+    Page::with(None, limits, PAGE).check(
+        r#"
+        const db = await open('m', 1, (db) => {
+          db.createObjectStore('s').createIndex('i', 'tags', { multiEntry: true });
+        });
+        const store = () => db.transaction('s', 'readwrite').objectStore('s');
+        const text = 'x'.repeat(5000);
+        same(nameOf(() => store().put({ tags: Array.from({ length: 100 }, (_, i) => i + text) }, 1)), 'QuotaExceededError');
+        // Those that are the same count once.
+        const s = store();
+        await ask(s.put({ tags: [...Array(100).fill(text), , {}, 2, 1] }, 1));
+        same(await ask(s.index('i').count()), 3);
+        "#,
+    );
+}
+
 /// Many random operations, compared with a simple model in script.
 #[test]
 fn agrees_with_a_model() {
