@@ -1200,8 +1200,10 @@ impl Engine<'_> {
                 l.fits(cw)
                     && (l.left, l.ch) == (cx - px, ch)
                     && fl.floats.for_lines().shape(cx, fl.here(), l.h) == l.floats
+                    && self.fits(l.depth)
             };
             if let Some(l) = self.memory.lines(id).filter(same).copied() {
+                self.reuse(l.depth);
                 fl.settle();
                 for b in [l.first, l.last].into_iter().flatten() {
                     fl.baseline(fl.y + b);
@@ -1273,6 +1275,7 @@ impl Engine<'_> {
                         true => range,
                         false => (f32::INFINITY, 0.0),
                     },
+                    depth: self.depth(),
                 };
                 self.memory.set_lines(id, lines);
             }

@@ -2148,7 +2148,7 @@ impl<'a> Update<'a> {
             std::slice::from_ref(&old)
         });
 
-        let (widths, o, n) = self.with_engine(|en| {
+        let (widths, o, n, deep) = self.with_engine(|en| {
             en.collapse_borders(mark.boxes as u32);
             let mut widths = None;
             if exact {
@@ -2159,7 +2159,8 @@ impl<'a> Update<'a> {
                 widths = Some((size(en, old), size(en, new)));
             }
             let o = exact.then(|| probe(en, a, &was, NONE, head));
-            (widths, o, probe(en, a, &is, new, head))
+            let n = probe(en, a, &is, new, head);
+            (widths, o, n, en.is_too_deep(p))
         });
         let mut memory = std::mem::take(&mut self.index().memory);
         saved.restore(&mut self.r.tree, &mut memory);
@@ -2174,6 +2175,10 @@ impl<'a> Update<'a> {
         if n.beside || !true_to_life(&is, &n) || o.as_ref().is_some_and(|o| !true_to_life(&was, o))
         {
             return climb("trial differs");
+        }
+        // The trial does not know what is around the container.
+        if deep {
+            return climb("too many containers that are laid out twice");
         }
 
         // From positions in the trial to positions in the container.

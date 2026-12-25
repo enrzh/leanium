@@ -14,6 +14,7 @@ use lean_sys::PageVec;
 
 use crate::box_map::BoxMap;
 use crate::boxes::*;
+use crate::flex::MAX_TWICE;
 use crate::flow::{Flow, Partial, Strut};
 use crate::sized::{waits, Waits};
 use crate::text::{FontInfo, TextCache};
@@ -79,6 +80,28 @@ pub struct Key {
     basis: f32,
     /// What percentage heights inside refer to if `h` does not say.
     pub through: Option<f32>,
+    /// Only of results: see [`Depth`].
+    depth: Depth,
+}
+
+impl Key {
+    /// Whether both are the same apart from the depth.
+    fn asks(&self, other: &Key) -> bool {
+        let depth = self.depth;
+        *self == Key { depth, ..*other }
+    }
+}
+
+/// For how many containers around that are laid out twice something is true.
+/// Inside of too many they are laid out once, see
+/// [`MAX_TWICE`](crate::flex::MAX_TWICE).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Depth {
+    /// If there were too many: only for one less than this. Otherwise 0.
+    at: u8,
+    /// As long as there are not too many together with those inside, of which
+    /// this many are in each other.
+    inside: u8,
 }
 
 /// The latest results for a box, at most [`MEMOS`].
@@ -128,6 +151,7 @@ pub struct Lined {
     pub last: Option<f32>,
     /// The lines are the same at all widths from the first to the second one.
     pub range: (f32, f32),
+    pub depth: Depth,
 }
 
 impl Lined {
@@ -159,6 +183,7 @@ pub struct Flowed {
     pub y: f32,
     pub first: Option<f32>,
     pub last: Option<f32>,
+    pub depth: Depth,
 }
 
 pub type Inside = (Option<Key>, Option<Lined>, Option<Flowed>);
@@ -420,8 +445,13 @@ pub struct Engine<'a> {
     pub balanced: RefCell<(HashMap<u32, bool>, usize)>,
     /// The lines that subgrids have.
     pub lines: crate::subgrid::Given,
-    /// What is known about containers and those around them.
-    pub nested: HashMap<u32, crate::flex::Nested>,
+    /// Tracks and names of grids together with those around them.
+    pub nested: HashMap<u32, usize>,
+    /// How many of the containers around are being laid out twice.
+    pub twice: u8,
+    /// The most of them in each other so far, with those further inside; more
+    /// than [`MAX_TWICE`](crate::flex::MAX_TWICE) if one was laid out once.
+    pub reach: u8,
     pub pace: Option<Pace<'a>>,
     /// The block around that shows only some of its lines.
     pub clamp: Option<crate::clamp::Clamp>,
@@ -491,6 +521,8 @@ impl<'a> Engine<'a> {
             balanced: Default::default(),
             lines: Default::default(),
             nested: HashMap::new(),
+            twice: 0,
+            reach: 0,
             pace: None,
             clamp: None,
             stopped: false,
@@ -506,6 +538,48 @@ impl<'a> Engine<'a> {
             }
         }
         self.stopped
+    }
+
+    /// From here on `reach` is only about what follows. Returns what it was.
+    pub fn enter(&mut self) -> u8 {
+        std::mem::replace(&mut self.reach, self.twice)
+    }
+
+    /// What was found out since [`enter`](Self::enter) is true for this.
+    pub fn depth(&self) -> Depth {
+        match self.reach > MAX_TWICE {
+            true => Depth {
+                at: self.twice + 1,
+                inside: 0,
+            },
+            false => Depth {
+                at: 0,
+                inside: self.reach - self.twice,
+            },
+        }
+    }
+
+    pub fn leave(&mut self, outer: u8) -> Depth {
+        let depth = self.depth();
+        self.reach = self.reach.max(outer);
+        depth
+    }
+
+    /// Whether something that was remembered is also true here.
+    pub fn fits(&self, d: Depth) -> bool {
+        match d.at {
+            0 => self.twice + d.inside <= MAX_TWICE,
+            at => at == self.twice + 1,
+        }
+    }
+
+    /// It is used instead of laying out what is inside.
+    pub fn reuse(&mut self, d: Depth) {
+        let reach = match d.at {
+            0 => self.twice + d.inside,
+            _ => MAX_TWICE + 1,
+        };
+        self.reach = self.reach.max(reach);
     }
 
     /// Something was laid out that will not have to be again.
@@ -1239,7 +1313,11 @@ impl<'a> Engine<'a> {
             return (0.0, 0.0);
         }
         let (tried, asked) = (self.tried, self.asked);
+        // They are the same wherever the box is asked for them.
+        let around = (self.twice, self.reach);
+        (self.twice, self.reach) = (0, 0);
         let v = deep(|| self.compute_content_sizes(id));
+        (self.twice, self.reach) = around;
         if self.tried != tried {
             // Boxes inside are not where they were placed.
             self.forget(id);
@@ -1610,6 +1688,7 @@ impl<'a> Engine<'a> {
                 None if b.has(PCT_H) => self.height_through(id, cb.h),
                 _ => None,
             },
+            depth: Depth::default(),
         };
         // Vertical lines are laid out more than once for each time that what is
         // around them is.
@@ -1618,11 +1697,18 @@ impl<'a> Engine<'a> {
             .memory
             .memo
             .get(id)
-            .filter(|m| !full || m.placed == Some(key))
-            .and_then(|m| self.memo_of(m, |s| s.key == key))
-            .map(|i| self.memory.memos[i as usize].laid);
+            .filter(|m| !full || m.placed.is_some_and(|p| p.asks(&key)))
+            .and_then(|m| {
+                self.memo_of(m, |s| {
+                    s.key.asks(&key) && self.fits(s.key.depth) && (!full || m.placed == Some(s.key))
+                })
+            })
+            .map(|i| self.memory.memos[i as usize]);
         let laid = match known {
-            Some(laid) => laid,
+            Some(known) => {
+                self.reuse(known.key.depth);
+                known.laid
+            }
             None => {
                 if self.pause() {
                     return Laid::default();
@@ -1635,7 +1721,9 @@ impl<'a> Engine<'a> {
                     true => self.clamp.take(),
                     false => None,
                 };
+                let reach = self.enter();
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
+                let depth = self.leave(reach);
                 self.across = outer;
                 if clamp.is_some() || self.clamp.is_some() {
                     self.clamp = clamp;
@@ -1648,7 +1736,7 @@ impl<'a> Engine<'a> {
                     return Laid::default();
                 }
                 if keep {
-                    self.remember(id, key, laid, full);
+                    self.remember(id, Key { depth, ..key }, laid, full);
                 }
                 laid
             }

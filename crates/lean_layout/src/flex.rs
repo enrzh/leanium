@@ -62,7 +62,7 @@ const FEW_TRACKS: usize = 1_000;
 /// second time needs. What is inside gets another size each time, so nothing
 /// that is remembered helps, and the time doubles with each of them inside of
 /// another. Further inside than this many they are laid out once.
-const MAX_TWICE: u32 = 8;
+pub const MAX_TWICE: u8 = 8;
 /// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
 /// each item times each line, which are at most 36 MB then.
 const MAX_BALANCED: usize = 3_000;
@@ -558,15 +558,6 @@ fn track(t: &TrackSize, basis: Option<f32>) -> TrackSizingFunction {
             },
         },
     }
-}
-
-/// A flex or grid container together with all those around it.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Nested {
-    /// Tracks and names, or a little more than there really are.
-    tracks: usize,
-    /// Containers that are laid out twice, or would be without a height.
-    twice: u32,
 }
 
 /// The most tracks and names that a template can have.
@@ -1894,13 +1885,13 @@ impl<'a> Engine<'a> {
             + (spans + items.len()).min(MAX_ROWS as usize)
     }
 
-    /// Adds up what is in [`Nested`] for a container and those around it. This
-    /// is the same however layout got there.
-    fn nested(&mut self, id: u32) -> Nested {
-        let (mut way, mut at, mut sum) = (Vec::new(), id, Nested::default());
+    /// Adds up the tracks and names of a grid and those around it. This is the
+    /// same however layout got there.
+    fn nested(&mut self, id: u32) -> usize {
+        let (mut way, mut at, mut sum) = (Vec::new(), id, 0);
         while at != NONE {
             let b = self.t.b(at);
-            if matches!(b.kind, Kind::Flex | Kind::Grid) {
+            if b.kind == Kind::Grid {
                 if let Some(known) = self.nested.get(&at) {
                     sum = *known;
                     break;
@@ -1910,30 +1901,45 @@ impl<'a> Engine<'a> {
             at = b.parent;
         }
         for c in way.into_iter().rev() {
-            let twice = match self.t.b(c).kind {
-                Kind::Grid => {
-                    sum.tracks += self.tracks_of(c, &self.flex_items(c));
-                    parts_of_height(self.st(c)) || thin_rows(self.st(c))
-                }
-                _ => self.flex_items(c).iter().any(|k| self.collapsed(*k)),
-            };
-            sum.twice += u32::from(twice);
+            sum += self.tracks_of(c, &self.flex_items(c));
             self.nested.insert(c, sum);
         }
         sum
     }
 
-    /// Whether a container that is laid out twice is inside of too many others.
+    /// Whether a container may be laid out twice. It has to count itself in
+    /// `twice` as long as that takes.
     #[cold]
-    fn too_often(&mut self, id: u32) -> bool {
-        self.nested(id).twice > MAX_TWICE
+    fn may_repeat(&mut self) -> bool {
+        self.reach = self.reach.max(self.twice + 1);
+        self.twice < MAX_TWICE
+    }
+
+    /// Whether what was laid out alone in the box `id` could be different with
+    /// all that is around it.
+    pub fn is_too_deep(&self, id: u32) -> bool {
+        if self.reach == 0 {
+            return false;
+        }
+        // Those that are laid out twice or would be without a height.
+        let (mut around, mut at) = (0, id);
+        while at != NONE {
+            let b = self.t.b(at);
+            let twice = match b.kind {
+                Kind::Grid => parts_of_height(self.st(at)) || thin_rows(self.st(at)),
+                Kind::Flex => self.flex_items(at).iter().any(|c| self.collapsed(*c)),
+                _ => false,
+            };
+            around += u32::from(twice);
+            at = b.parent;
+        }
+        around + u32::from(self.reach) > u32::from(MAX_TWICE)
     }
 
     /// Whether a grid cannot be laid out as one: `taffy` cannot number its
     /// tracks, or they are too many together with those around.
     fn no_grid(&mut self, id: u32, items: &[u32]) -> bool {
-        self.huge(items)
-            || self.tracks_of(id, items) >= FEW_TRACKS && self.nested(id).tracks > MAX_NESTED
+        self.huge(items) || self.tracks_of(id, items) >= FEW_TRACKS && self.nested(id) > MAX_NESTED
     }
 
     /// Lays out the content of a flex or grid container of width `w`.
@@ -1946,27 +1952,32 @@ impl<'a> Engine<'a> {
         basis: f32,
         full: bool,
     ) -> Laid {
+        let around = self.twice;
         let sized = h.is_some() || self.loose || self.t.b(id).kind != Kind::Grid;
         if !sized && parts_of_height(self.st(id)) {
             // Such rows are as high as their content first, and then refer to
             // the height that comes from that.
             self.open = true;
-            if self.too_often(id) {
+            if !self.may_repeat() {
                 // The rows stay as high as their content.
                 return self.layout_flex_once(id, w, None, limits, basis, full);
             }
+            self.twice += 1;
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
         }
         if h.is_none()
             && self.t.b(id).kind == Kind::Grid
             && thin_rows(self.st(id))
-            && !self.too_often(id)
+            && self.may_repeat()
         {
             // Fractions that are less than one together refer to the height
             // that comes from them.
+            self.twice += 1;
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
         }
-        self.layout_flex_once(id, w, h, limits, basis, full)
+        let laid = self.layout_flex_once(id, w, h, limits, basis, full);
+        self.twice = around;
+        laid
     }
 
     fn layout_flex_once(
@@ -1979,6 +1990,7 @@ impl<'a> Engine<'a> {
         full: bool,
     ) -> Laid {
         let whole = std::mem::take(&mut self.whole);
+        let around = self.twice;
         let e = self.edges(id, basis);
         let cw = (w - e.x()).max(0.0);
         let ch = h.map(|h| (h - e.y()).max(0.0));
@@ -1994,7 +2006,8 @@ impl<'a> Engine<'a> {
         // they have before they collapse.
         let mut struts: Vec<(u32, f32, f32)> = Vec::new();
         // Too far inside they are like others.
-        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) && !self.too_often(id) {
+        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) && self.may_repeat() {
+            self.twice += 1;
             self.whole = true;
             let laid = self.layout_flex_once(id, w, h, limits, basis, false);
             let gone = list.iter().filter(|c| self.collapsed(**c));
@@ -2169,6 +2182,7 @@ impl<'a> Engine<'a> {
                 self.offset_relative(c, cb);
             }
         }
+        self.twice = around;
         Laid {
             h: finite(out.size.height),
             first,
