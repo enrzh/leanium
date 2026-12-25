@@ -27,7 +27,7 @@ use crate::effects::Filter;
 use crate::fonts::FontContext;
 use crate::geometry::{div255, Affine, Color, DeviceRect, IRect, Rect};
 use crate::images::{premultiply, serial, ImageId, ImageStore, Images, Pixels};
-use crate::raster::{blur, blur_boxes, run_filters, MAX_SIGMA};
+use crate::raster::{blur, blur_boxes, filter_cost, run_filters, MAX_SIGMA};
 use crate::scan::{Rule, Scanner, SpanMask};
 use crate::svg::Request;
 use draw::{is_unbounded, Item, Raster, Shape, Tools};
@@ -43,6 +43,9 @@ const MAX_SIDE: u32 = 32_767;
 const MAX_PIXELS: u64 = 1 << 26;
 /// Saved states.
 const MAX_SAVED: usize = 1 << 16;
+/// Work of the filters for one item, in pixels times [`filter_cost`]: eight
+/// blurs of the largest canvas, or 500 of a megapixel.
+const MAX_FILTERED: u64 = 1 << 33;
 /// Verbs of one path.
 const MAX_VERBS: usize = 1 << 21;
 
@@ -812,7 +815,7 @@ impl CanvasSurface {
             .filter
             .iter()
             .map(|f| (f.reach().min(MAX_SIGMA * 6.0)).ceil() as i32)
-            .sum::<i32>();
+            .fold(0i32, i32::saturating_add);
         // Where paint can end up.
         let painted = bounds.inflate(filter_reach);
         let shadow = shadow.map(|s| {
@@ -896,7 +899,10 @@ impl CanvasSurface {
                 return;
             };
             let (w, h) = (area.width() as usize, area.height() as usize);
-            run_filters(&mut px, w, h, &state.filter, &Affine::IDENTITY);
+            // Without them if they would take too long.
+            if filter_cost(&state.filter).saturating_mul(px.len() as u64) <= MAX_FILTERED {
+                run_filters(&mut px, w, h, &state.filter, &Affine::IDENTITY);
+            }
             item = Item::Layer(px, area);
         }
         if let (Some((s, reach)), Some(needs)) = (shadow, shadow_needs) {
@@ -1194,6 +1200,28 @@ fn halve(p: &Pixels, area: &IRect, factor: u32) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_have_a_limit() {
+        let fonts = FontContext::without_system_fonts(crate::FontBudget::default());
+        let images = ImageStore::default();
+        let res = CanvasResources {
+            fonts: &fonts,
+            images: &images,
+        };
+        let drawn = |blurs: usize| {
+            let mut surface = CanvasSurface::new(64, 64);
+            let commands = [
+                CanvasCommand::Filter(vec![Filter::Invert(1.0); blurs]),
+                CanvasCommand::FillRect([0.0, 0.0, 64.0, 64.0]),
+            ];
+            surface.replay(&commands, &res);
+            surface.read([9, 9, 1, 1]).unwrap()
+        };
+        assert_eq!(drawn(1), [255, 255, 255, 255]);
+        // Black as without a filter; these would be 10^10 pixels.
+        assert_eq!(drawn(2_000_001), [0, 0, 0, 255]);
+    }
 
     /// The edges of a batch are in memory at the same time.
     #[test]

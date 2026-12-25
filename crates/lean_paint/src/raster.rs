@@ -1969,6 +1969,16 @@ impl Painter<'_> {
     }
 }
 
+/// What filters cost for each pixel, where 1 is about a nanosecond.
+pub(crate) fn filter_cost(filters: &[Filter]) -> u64 {
+    let one = |f: &Filter| match f {
+        Filter::Blur(_) => 16,
+        Filter::DropShadow { .. } => 8,
+        _ => 2,
+    };
+    filters.iter().map(one).fold(0, u64::saturating_add)
+}
+
 /// Runs `w` x `h` pixels through filters, whose lengths are mapped by `ts`.
 pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &[Filter], ts: &Affine) {
     let (across, down) = ts.spreads();
