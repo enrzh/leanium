@@ -173,7 +173,7 @@ impl Engine<'_> {
     /// The items of lanes that are at the end of a track: only they have to do
     /// with the last baseline.
     fn ends_of_lanes(&self, id: u32, list: &[u32]) -> Vec<u32> {
-        let tracks = self.t.grids.get(&id).map(|t| &**t);
+        let tracks = self.t.grids.get(&id).map(|t| &*t.0);
         let Some(crate::boxes::Tracks::Lanes(info)) = tracks else {
             return list.to_vec();
         };
