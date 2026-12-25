@@ -1650,7 +1650,8 @@ fn legends_sit_on_the_border() {
 
 #[test]
 fn columns_are_balanced() {
-    let block = |id: &str| format!("<div id={id} style='height:40px'></div>");
+    // Empty blocks could be cut anywhere, which is for another test.
+    let block = |id: &str| format!("<div id={id} style='height:40px;break-inside:avoid'></div>");
     let all: String = ["a", "b", "c", "d", "e"].map(block).concat();
     let p = page(&format!(
         "<div id=m style='column-count:3;column-gap:10px;width:320px'>{all}</div><p id=n style='margin:0'>x"

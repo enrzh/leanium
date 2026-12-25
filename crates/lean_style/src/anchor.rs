@@ -996,9 +996,16 @@ impl ComputedStyle {
 
 impl StyleMap {
     /// Whether any box may be placed or sized by another one that is its
-    /// anchor. Looks at each style once.
+    /// anchor. Styles that no element has anymore are kept for a while; they
+    /// do not count, which is looked into only if any style asks.
     pub fn has_anchors(&self) -> bool {
+        let asks = |i: &u32| {
+            let style = self.styles.get(*i as usize);
+            style.is_some_and(|s| s.asks_anchors())
+        };
         self.styles().iter().any(|s| s.asks_anchors())
+            && (self.index.iter().any(asks)
+                || self.pseudo.iter().any(|p| p.styles.iter().any(asks)))
     }
 }
 

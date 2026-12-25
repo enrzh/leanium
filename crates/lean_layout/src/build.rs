@@ -42,7 +42,7 @@ const MAX_TEXT: usize = u32::MAX as usize / 2;
 const MAX_COUNTERS: usize = 10_000;
 /// The most counters that are looked at for all elements together. Later ones
 /// neither count nor show anything but 0.
-const MAX_LOOKED: usize = if cfg!(test) { 1_000_000 } else { 200_000_000 };
+const MAX_LOOKED: usize = if cfg!(test) { 4_000_000 } else { 200_000_000 };
 /// Stands for an atomic inline in the text.
 const OBJECT: &str = "\u{FFFC}";
 
@@ -2365,7 +2365,7 @@ impl<'a> Builder<'a> {
                 self.show(t)
             }
             ContentItem::Counters(name, sep, kind) => {
-                let looks = self.look(1);
+                let looks = self.look(1, self.counters.len());
                 let all = self.counters.iter().filter(|c| looks && c.name == *name);
                 let (mut t, mut any) = (String::new(), false);
                 for c in all {
@@ -2454,14 +2454,28 @@ impl<'a> Builder<'a> {
             return;
         }
         self.shown.counting.push(node.index() as u32);
-        let r = &st.rare;
-        let changes = r.counter_reset.len() + r.counter_increment.len() + r.counter_set.len();
-        if !self.look(changes) {
+        if self.looked > MAX_LOOKED {
             return;
         }
         let depth = self.frames.len();
         let fence = self.frames.last().map_or(0, |f| f.fence);
         let fence = fence.min(self.counters.len());
+        // A reset looks at the counters of this depth only, the others at
+        // those inside the fence.
+        let r = &st.rare;
+        let resets = r.counter_reset.len();
+        let here = match resets {
+            0 => 0,
+            _ => {
+                let all = self.counters.iter().rev();
+                all.take_while(|x| x.depth == depth).count()
+            }
+        };
+        let others = r.counter_increment.len() + r.counter_set.len();
+        let inside = self.counters.len() - fence + resets;
+        if !self.look(resets, here) || !self.look(others, inside) {
+            return;
+        }
         for c in st.rare.counter_reset.iter() {
             let full = self.counters.len() >= MAX_COUNTERS;
             match self
@@ -2508,16 +2522,16 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether all counters may be looked at so many times more.
-    fn look(&mut self, times: usize) -> bool {
+    /// Whether `among` counters may be looked at so many times more.
+    fn look(&mut self, times: usize, among: usize) -> bool {
         // A list can add as many as it has.
-        let all = (self.counters.len() + times).min(MAX_COUNTERS);
+        let all = (among + times).min(MAX_COUNTERS);
         self.looked = self.looked.saturating_add(times * all);
         self.looked <= MAX_LOOKED
     }
 
     fn counter(&mut self, name: &str) -> Option<i32> {
-        if !self.look(1) {
+        if !self.look(1, self.counters.len()) {
             return None;
         }
         self.counters

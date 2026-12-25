@@ -590,12 +590,22 @@ fn most_tracks(list: &[GridTrack]) -> usize {
     tracks.min(MAX_TRACKS) + names.min(MAX_NAMES)
 }
 
-/// Adds names to those of a line, as long as there are some `left`.
+/// Adds names to those of a line, as long as there are some `left`. A line has
+/// a name once, however often it is written: `taffy` would count each.
 pub fn add_names(line: &mut Vec<Name>, new: &[Name], left: &mut usize) {
-    let before = line.len();
-    let new = new.iter().filter(|n| n.len() <= MAX_NAME);
-    line.extend(new.take(*left).cloned());
-    *left -= line.len() - before;
+    if new.is_empty() {
+        return;
+    }
+    let mut has: std::collections::HashSet<Name> = line.iter().cloned().collect();
+    for n in new.iter().filter(|n| n.len() <= MAX_NAME) {
+        if *left == 0 {
+            break;
+        }
+        if has.insert(n.clone()) {
+            line.push(n.clone());
+            *left -= 1;
+        }
+    }
 }
 
 /// Leaves `most` names of lines, the first ones. Returns how many there are.

@@ -379,6 +379,8 @@ impl<'d> Plan<'d> {
             plan.enter(t, styles, at, n, &mut named);
             let inner = match at {
                 0 => kids.next(),
+                // In texts `first` says where their letters are.
+                _ if t.b(at).kind == Kind::Text => None,
                 _ => some(t.b(at).first),
             };
             if let Some(inner) = inner {

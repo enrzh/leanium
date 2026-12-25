@@ -606,8 +606,9 @@ fn many_staircases_of_rowspans() {
     let steps = "<tr><td rowspan=0>".repeat(899);
     let table =
         |id: &str| format!("<table cellspacing=0 cellpadding=0>{steps}<tr><td id={id}></table>");
+    // Wide enough for the columns, which shrink otherwise.
     let html = format!(
-        "<style>tr{{height:1px}}td{{padding:0;width:1px}}</style>{}{}{}",
+        "<style>table{{width:900px}}tr{{height:1px}}td{{padding:0;width:1px}}</style>{}{}{}",
         table("a"),
         table("b"),
         table("c")
@@ -779,7 +780,8 @@ fn very_many_lines_of_subgrids() {
         "<div style='display:grid;width:4000px;gap:0 1px;\
          grid-template-columns:repeat(1000,1px 1px 1px 1px)'>{}{}{}</div>",
         sub("a", "<b id=x style='grid-column:-2'></b>"),
-        sub("", "").repeat(500),
+        // An empty `id=` would take the style for its value.
+        sub("e", "").repeat(500),
         sub(
             "z",
             "<b id=y style='grid-column:3'></b><b id=v style='grid-column:-2'></b>"
