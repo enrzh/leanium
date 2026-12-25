@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -93,11 +94,11 @@ impl Name {
     #[inline]
     fn bind(&self, tree: &Tree) -> u32 {
         let bound = self.0.bound.load(Ordering::Relaxed);
-        if (bound >> 32) as u32 == tree.session {
+        if (bound >> 32) as u32 == tree.session.0 {
             return bound as u32;
         }
         let atom = tree.doc.atom(&self.0.text).map_or(u32::MAX, Atom::index);
-        let bound = (tree.session as u64) << 32 | atom as u64;
+        let bound = (tree.session.0 as u64) << 32 | atom as u64;
         self.0.bound.store(bound, Ordering::Relaxed);
         atom
     }
@@ -910,10 +911,80 @@ pub(crate) fn asks_for_scope(s: &Selector<Selectors>) -> bool {
 
 // ----- matching -----
 
+/// Answers that are kept at least, before those about other elements go.
+const MIN_ANSWERS: usize = 1 << 15;
+
+/// What was found out about an element while a document is matched, by element
+/// and question. Many elements and many rules can ask the same.
+struct Answers<Q> {
+    /// That of the [`Tree`].
+    session: u32,
+    all: HashMap<(NodeId, Q), bool>,
+    /// How many there can be until some have to go.
+    room: usize,
+}
+
+impl<Q> Default for Answers<Q> {
+    fn default() -> Self {
+        Answers {
+            session: 0,
+            all: HashMap::new(),
+            room: MIN_ANSWERS,
+        }
+    }
+}
+
+impl<Q: Copy + Eq + Hash> Answers<Q> {
+    fn get(&self, session: u32, key: (NodeId, Q)) -> Option<bool> {
+        let all = Some(&self.all).filter(|_| self.session == session)?;
+        all.get(&key).copied()
+    }
+
+    fn add(&mut self, session: u32, key: (NodeId, Q), answer: bool) {
+        if self.session != session {
+            *self = Answers {
+                session,
+                ..Answers::default()
+            };
+        }
+        if self.all.len() >= self.room {
+            // Those about this one are asked for again right now. If all of
+            // them are, there are just as many questions.
+            self.all.retain(|k, _| k.0 == key.0);
+            self.room = MIN_ANSWERS.max(2 * self.all.len());
+        }
+        self.all.insert(key, answer);
+    }
+
+    /// Gives the memory back if it is of this session.
+    fn end(&mut self, session: u32) {
+        if self.session == session {
+            *self = Answers::default();
+        }
+    }
+}
+
+thread_local! {
+    /// Whether something in the shadow tree of a host matches a list, which
+    /// is known by its address.
+    static ANSWERS: RefCell<Answers<usize>> = RefCell::default();
+}
+
+/// With the end of this, what the thread has found out in a session goes.
+/// Other threads end before.
+struct Session(u32);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // There is nothing to do if the thread is ending.
+        let _ = ANSWERS.try_with(|a| a.borrow_mut().end(self.0));
+    }
+}
+
 /// A document prepared for matching.
 pub(crate) struct Tree<'a> {
     pub doc: &'a Document,
-    session: u32,
+    session: Session,
     root: Option<NodeId>,
     /// Shadow trees are styled as well, and what is styled is the flat tree.
     pub flat: bool,
@@ -933,7 +1004,7 @@ impl<'a> Tree<'a> {
         }
         Tree {
             doc,
-            session,
+            session: Session(session),
             root: doc.document_element(),
             states,
             undefined: None,
@@ -1080,22 +1151,13 @@ impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
         list: &SelectorList<Selectors>,
         cx: &mut MatchingContext<Selectors>,
     ) -> bool {
-        thread_local! {
-            /// Every element of a tree can ask the same: what was found for
-            /// a host and a list, while a document is matched.
-            static FOUND: RefCell<(u32, HashMap<(NodeId, usize), bool>)> = RefCell::default();
-        }
         let doc = self.tree.doc;
         let Some(root) = doc.shadow_root(self.id) else {
             return false;
         };
         let key = (self.id, list.slice().as_ptr() as usize);
-        let session = self.tree.session;
-        let known = FOUND.with_borrow(|f| match f.0 == session {
-            true => f.1.get(&key).copied(),
-            false => None,
-        });
-        if let Some(known) = known {
+        let session = self.tree.session.0;
+        if let Some(known) = ANSWERS.with_borrow(|a| a.get(session, key)) {
             return known;
         }
         let mut below = doc.descendants(root).filter(|n| doc.is_element(*n));
@@ -1104,12 +1166,7 @@ impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
             let mut all = list.slice().iter();
             all.any(|s| matches_selector(s, 0, None, e, cx))
         });
-        FOUND.with_borrow_mut(|f| {
-            if f.0 != session {
-                *f = (session, HashMap::new());
-            }
-            f.1.insert(key, found);
-        });
+        ANSWERS.with_borrow_mut(|a| a.add(session, key, found));
         found
     }
 
@@ -1531,4 +1588,52 @@ fn element_hashes(doc: &Document, id: NodeId, f: &mut dyn FnMut(u32)) {
         add(i)
     }
     doc.classes(id).iter().for_each(|c| add(*c));
+}
+
+#[cfg(test)]
+mod tests {
+    use lean_dom::parse_html;
+
+    use super::*;
+
+    #[test]
+    fn answers_are_bounded_and_given_back() {
+        let doc = parse_html(b"<p><p><p>", None);
+        let all: Vec<NodeId> = doc.descendants(doc.root()).collect();
+        let (a, b) = (all[0], all[1]);
+        let mut answers = Answers::default();
+        for q in 0..MIN_ANSWERS {
+            answers.add(1, (a, q), q % 2 == 0);
+        }
+        assert_eq!(answers.get(1, (a, 1)), Some(false));
+        assert_eq!(answers.get(2, (a, 1)), None);
+        // Another one has no room next to it.
+        answers.add(1, (b, 0), true);
+        assert_eq!((answers.all.len(), answers.get(1, (a, 1))), (1, None));
+        // But one can ask as much as it wants.
+        for q in 0..3 * MIN_ANSWERS {
+            answers.add(1, (b, q), true);
+        }
+        assert_eq!(answers.all.len(), 3 * MIN_ANSWERS);
+        answers.end(2);
+        assert_eq!(answers.get(1, (b, 1)), Some(true));
+        answers.add(2, (b, 1), false);
+        assert_eq!(answers.all.len(), 1);
+        answers.end(2);
+        assert_eq!(answers.all.capacity(), 0);
+    }
+
+    #[test]
+    fn nothing_is_kept_after_matching() {
+        let doc = parse_html(b"<p>", None);
+        let node = doc.document_element().unwrap();
+        let count = || ANSWERS.with_borrow(|a| a.all.capacity());
+        let tree = Tree::new(&doc, None);
+        ANSWERS.with_borrow_mut(|a| a.add(tree.session.0, (node, 1), true));
+        assert!(count() > 0);
+        drop(Tree::new(&doc, None));
+        assert!(count() > 0, "that was another one");
+        drop(tree);
+        assert_eq!(count(), 0);
+    }
 }
