@@ -10,12 +10,15 @@
 
 use std::sync::OnceLock;
 
+use lean_ipc::frame_want::{Framed, MAX_SANDBOX, MAX_SANDBOXES, UNKNOWN};
 use lean_js::{FetchCache, FetchRedirect};
 use lean_net::Response;
 use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT, MAX_SMALL, MAX_URL};
 
 use super::*;
+use crate::security::frame::Embedding;
 use crate::security::Judge;
+use crate::session::Navigation;
 
 /// Longest a request may take.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -49,15 +52,15 @@ fn of<T: Copy>(all: &[T], code: u8) -> Result<T, String> {
 /// Asks the browser, and waits for what it says: the head and the body.
 type Ask = Box<dyn Fn(Want) -> Result<(Got, Vec<u8>), String> + Send + Sync>;
 
-/// One process shows one document.
-static BROKER: OnceLock<(Origin, Ask)> = OnceLock::new();
+/// One process has one browser.
+static BROKER: OnceLock<Ask> = OnceLock::new();
 
 impl Judge {
     /// For a process without a network: the requests of this document, and of
-    /// what has the same origin, go to `ask` from now on.
+    /// those in it, go to `ask` from now on.
     pub fn fetch_through(&self, ask: impl Fn(Want) -> Result<(Got, Vec<u8>), String> + Send + Sync + 'static) {
         // The first one stays.
-        let _ = BROKER.set((self.security.origin.clone(), Box::new(ask)));
+        let _ = BROKER.set(Box::new(ask));
     }
 
     /// In the browser: fetches what the page process of this document wants,
@@ -132,6 +135,7 @@ impl Judge {
             redirected,
             exposed,
             length: response.body.len() as u32,
+            shown: None,
         };
         Ok((got, response.body))
     }
@@ -199,7 +203,47 @@ pub(super) fn installed() -> bool {
 /// In the page process: the number by which the browser knows a document, `None`
 /// if it knows none that may speak for it.
 pub(crate) fn document_of(page: &PageSecurity) -> Option<u32> {
-    BROKER.get().filter(|(origin, _)| *origin == page.origin).map(|_| 0)
+    BROKER.get().and(page.document)
+}
+
+/// In a page process: has the browser fetch the document of a frame, if that is
+/// on the web. What the page around it says is asked here once more, as the
+/// page hears of it here and `<meta>` policies count.
+pub(crate) fn ask_for_frame(client: &Client, frame: &Embedding, url: &Url, to: &Navigation) -> Option<Result<(Got, Vec<u8>), String>> {
+    let ask = BROKER.get().filter(|_| matches!(url.scheme(), "http" | "https"))?;
+    let answer = || -> Result<(Got, Vec<u8>), String> {
+        let led = to.initiator.as_ref();
+        // Where others lead the frame is not for the page around it to know.
+        let quiet = !led.is_some_and(|by| !by.rewritten && frame.is_led_by(&by.origin));
+        let mut url = url.clone();
+        if quiet { frame.silent().admit(client.profile(), &mut url, None)? } else { frame.admit(client.profile(), &mut url, None)? }
+        let rules = led.and_then(|by| by.form.as_ref());
+        if rules.is_some_and(|r| !r.policies.iter().all(|p| p.allows_form_action(&url, &r.origin, false))) {
+            return Err("the content security policy of the page forbids sending the form there (form-action)".into());
+        }
+        let around = frame.document_around().ok_or("a document in the page with an origin like no other cannot have frames yet")?;
+        let sandbox = frame.sandbox_words();
+        let post = to.post.as_ref();
+        let long = url.as_str().len() > MAX_URL
+            || sandbox.len() > MAX_SANDBOXES
+            || sandbox.iter().any(|words| words.len() > MAX_SANDBOX)
+            || post.is_some_and(|body| !body.files.is_empty() || body.bytes.len() > MAX_SENT || body.kind.len() > MAX_SMALL);
+        if long {
+            return Err("the request is too large to be sent from here".into());
+        }
+        let led_by = led.map_or(around, |by| by.document.unwrap_or(UNKNOWN));
+        ask(Want {
+            url: url.into(),
+            method: if post.is_some() { "POST" } else { "GET" }.into(),
+            headers: post.map(|body| ("Content-Type".to_owned(), body.kind.clone())).into_iter().collect(),
+            body: post.map(|body| body.bytes.clone()).unwrap_or_default(),
+            document: around,
+            frame: Some(Framed { sandbox, led_by, form: rules.is_some() }),
+            ..Want::default()
+        })
+    };
+    // The page hears of it as of any frame that stays empty.
+    Some(answer())
 }
 
 /// Has the browser make a request. The rules that only the page process knows,
@@ -215,12 +259,12 @@ pub(super) fn through(
     (timeout, max_bytes): (Duration, usize),
     sink: Option<&mut dyn FnMut(Part) -> bool>,
 ) -> Result<SubresourceResponse, Failure> {
-    let Some((origin, ask)) = BROKER.get() else { return refuse("there is no network") };
-    // The browser judges by the document of the tab. A frame with another
-    // origin must not borrow it.
-    if page.origin != *origin {
-        return refuse("frames of another origin cannot load yet");
-    }
+    let Some(ask) = BROKER.get() else { return refuse("there is no network") };
+    // The browser judges by the document that it knows. One with another origin
+    // must not borrow that.
+    let Some(document) = page.document else {
+        return refuse("a document in the page with an origin like no other cannot load yet");
+    };
     // A `<meta>` can want requests upgraded, which the browser does not know.
     // The client here has no profile, so it does not know which hosts want it.
     let mut url = request.url.clone();
@@ -260,6 +304,8 @@ pub(super) fn through(
         redirect: code(&REDIRECTS, &options.redirect),
         timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
         max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
+        document,
+        frame: None,
     };
     let (got, body) = ask(want).map_err(Failure::Network)?;
     let tainting = of(&TAINTINGS, got.tainting).map_err(Failure::Network)?;

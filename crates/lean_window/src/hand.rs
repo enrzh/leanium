@@ -2,6 +2,7 @@
 //! the messages to a page process. Both processes use this.
 
 use lean_ipc::act::{Act, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
+use lean_ipc::frame_want::{FIRST, UNKNOWN};
 use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Update};
 
 /// The pointers, in the order of [`Cursor`].
@@ -146,7 +147,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 body => body.map(|b| (b.kind, b.bytes)),
             };
             let form = to.initiator.as_ref().is_some_and(|by| by.form.is_some());
-            Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0 }
+            let by = to.initiator.as_ref().map_or(FIRST, |by| by.document.unwrap_or(UNKNOWN));
+            Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0, by }
         }
         Update::Reload(_) => Tell::Reload,
         Update::Travel(delta) => Tell::Travel(delta),

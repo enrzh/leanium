@@ -18,6 +18,7 @@
 //! - [`act`]: input on its way to a page, and what the page wants.
 //! - [`want`]: what a page without a network asks the browser for.
 //! - [`socket`]: its WebSockets.
+//! - [`frame_want`]: the documents of its frames.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
 //! - [`helper`]: starts and ends the process.
@@ -35,6 +36,7 @@ pub mod act;
 pub mod control;
 pub mod devices;
 pub mod frame;
+pub mod frame_want;
 pub mod helper;
 pub mod link;
 pub mod media;

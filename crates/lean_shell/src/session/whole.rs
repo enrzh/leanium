@@ -6,6 +6,26 @@ use super::*;
 /// Headers of a response that restrict the page.
 const RESTRICTING: [&str; 3] = ["content-security-policy", "content-security-policy-report-only", "referrer-policy"];
 
+/// See [`Whole::kind`].
+fn number_of(kind: Kind) -> u8 {
+    match kind {
+        Kind::Html => 0,
+        Kind::Srcdoc => 1,
+        Kind::Xml => 2,
+        Kind::Text => 3,
+    }
+}
+
+/// The other way around.
+pub(super) fn kind_of(number: u8) -> Kind {
+    match number {
+        0 => Kind::Html,
+        1 => Kind::Srcdoc,
+        2 => Kind::Xml,
+        _ => Kind::Text,
+    }
+}
+
 /// A document that is all there.
 #[derive(Debug)]
 pub struct Whole {
@@ -44,12 +64,7 @@ impl Arrived {
         if let Some(Err(why)) = incoming.end() {
             return Err(why.clone());
         }
-        let kind = match incoming.kind {
-            Kind::Html => 0,
-            Kind::Srcdoc => 1,
-            Kind::Xml => 2,
-            Kind::Text => 3,
-        };
+        let kind = number_of(incoming.kind);
         let mut headers = std::mem::take(&mut self.headers);
         headers.retain(|(name, _)| RESTRICTING.iter().any(|r| name.eq_ignore_ascii_case(r)));
         let sandbox = self.security.tab().words();
@@ -60,16 +75,11 @@ impl Arrived {
     /// it came from, so it counts as public and has no referrer.
     pub fn from_whole(client: &Arc<Client>, whole: Whole, options: SessionOptions) -> Result<Arrived, String> {
         let url = Url::parse(&whole.url).map_err(|e| e.to_string())?;
-        let kind = match whole.kind {
-            0 => Kind::Html,
-            1 => Kind::Srcdoc,
-            2 => Kind::Xml,
-            _ => Kind::Text,
-        };
+        let kind = kind_of(whole.kind);
         let mut security = PageSecurity::new(&url, &whole.headers, Some(AddressSpace::Public));
         security.confine_tab(&crate::security::Confinement::from_words(&whole.sandbox));
         Ok(Arrived {
-            security,
+            security: security.numbered(lean_ipc::frame_want::FIRST),
             url,
             status: 200,
             body: Some((Incoming::of(whole.bytes, kind), whole.charset)),

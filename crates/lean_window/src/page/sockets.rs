@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use lean_ipc::socket::{SocketAct, SocketNews, EACH, MAX_MESSAGE, MAX_PART, WINDOW};
 use lean_ipc::still::Down;
 use lean_net::{WebSocket, WsEvent};
-use lean_shell::security::Judge;
+use lean_shell::security::Documents;
 
 /// Most sockets of a page at once.
 const MOST: usize = 64;
@@ -58,7 +58,7 @@ impl Bell {
 
 /// The sockets of a page. When this is dropped they are closed.
 pub(super) struct Sockets {
-    judge: Arc<Judge>,
+    documents: Arc<Documents>,
     bell: Arc<Bell>,
     all: Arc<Mutex<All>>,
     /// Until the thread has begun.
@@ -164,8 +164,8 @@ impl Socket {
 }
 
 impl Sockets {
-    pub fn new(judge: Arc<Judge>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Sockets {
-        Sockets { judge, bell: Arc::default(), all: Arc::default(), tell: Some(Box::new(tell)) }
+    pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Sockets {
+        Sockets { documents, bell: Arc::default(), all: Arc::default(), tell: Some(Box::new(tell)) }
     }
 
     /// Does what the page wants. After an error the page process is not to be
@@ -206,19 +206,16 @@ impl Sockets {
         if lock(&self.all).contains_key(&id) {
             return Err("a socket that there is already".into());
         }
-        if document != 0 {
-            return Err("a socket of a document that there is not".into());
-        }
         if let Some(tell) = self.tell.take() {
             let (all, bell) = (self.all.clone(), self.bell.clone());
             let thread = std::thread::Builder::new().name("page-sockets".into()).stack_size(128 << 10);
             thread.spawn(move || pump(&all, &bell, &tell)).map_err(|e| e.to_string())?;
         }
-        let net = if lock(&self.all).len() >= MOST {
-            Err("too many sockets at once".into())
-        } else {
-            let bell = self.bell.clone();
-            self.judge.socket(url, protocols, Arc::new(move || bell.ring()))
+        let bell = self.bell.clone();
+        let net = match self.documents.get(document) {
+            _ if lock(&self.all).len() >= MOST => Err("too many sockets at once".into()),
+            None => Err("the document is gone".into()),
+            Some(judge) => judge.socket(url, protocols, Arc::new(move || bell.ring())),
         };
         lock(&self.all).insert(id, Socket::new(net));
         self.bell.ring();

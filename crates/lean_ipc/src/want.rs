@@ -5,6 +5,7 @@
 //!
 //! Codes are those of `lean_shell::security`, which reads them.
 
+use crate::frame_want::{Framed, Shown, MAX_SANDBOX, MAX_SANDBOXES};
 use crate::wire::{Fault, Reader, Writer};
 
 /// Longest address.
@@ -17,18 +18,20 @@ pub const MAX_BODY_BACK: usize = 16 << 20;
 pub const MAX_PIECE: usize = 64 << 10;
 /// Longest reason for a refusal.
 pub const MAX_REASON: usize = 1024;
-const MAX_HEADERS: usize = 128;
-const MAX_HEADER: usize = 8 << 10;
+/// Most headers.
+pub const MAX_HEADERS: usize = 128;
+/// Longest name and value of a header.
+pub const MAX_HEADER: usize = 8 << 10;
 /// All headers together.
-const MAX_HEAD: usize = 64 << 10;
+pub const MAX_HEAD: usize = 64 << 10;
 /// Longest of the other texts.
 pub const MAX_SMALL: usize = 4096;
 const MAX_INTEGRITY: usize = 8;
 
 /// Longest body of a [`Want`] and of a [`Got`].
-pub const MAX_WANT: usize = MAX_SENT + MAX_HEAD + 2 * MAX_URL + (64 << 10);
+pub const MAX_WANT: usize = MAX_SENT + MAX_HEAD + 2 * MAX_URL + MAX_SANDBOXES * (MAX_SANDBOX + 4) + (64 << 10);
 /// See [`MAX_WANT`].
-pub const MAX_GOT: usize = 2 * MAX_HEAD + MAX_URL + (64 << 10);
+pub const MAX_GOT: usize = 2 * MAX_HEAD + 2 * MAX_URL + (64 << 10);
 
 /// Something that a page wants to load.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,6 +55,10 @@ pub struct Want {
     pub redirect: u8,
     pub timeout_ms: u32,
     pub max_bytes: u32,
+    /// The document that wants it, see [`crate::frame_want`].
+    pub document: u32,
+    /// It is the document of a frame in that one.
+    pub frame: Option<Framed>,
 }
 
 /// What came of a [`Want`], without the body.
@@ -68,6 +75,8 @@ pub struct Got {
     pub exposed: Vec<String>,
     /// Bytes of the body that follow.
     pub length: u32,
+    /// It is the document of a frame.
+    pub shown: Option<Shown>,
 }
 
 fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
@@ -112,6 +121,8 @@ impl Want {
         to.u8(self.redirect);
         to.u32(self.timeout_ms);
         to.u32(self.max_bytes);
+        to.u32(self.document);
+        to.option(self.frame.as_ref(), |to, frame| frame.write(to));
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Want, Fault> {
@@ -133,6 +144,8 @@ impl Want {
             redirect: from.u8()?,
             timeout_ms: from.u32()?,
             max_bytes: from.u32()?,
+            document: from.u32()?,
+            frame: from.option(Framed::read)?,
         })
     }
 }
@@ -149,6 +162,7 @@ impl Got {
         let exposed: Vec<_> = self.exposed.iter().filter(|e| e.len() <= 256).take(MAX_HEADERS).collect();
         to.list(&exposed, |to, e| to.text(e));
         to.u32(self.length);
+        to.option(self.shown.as_ref(), |to, shown| shown.write(to));
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Got, Fault> {
@@ -162,6 +176,7 @@ impl Got {
             redirected: from.bool()?,
             exposed: from.list(MAX_HEADERS, "exposed", |from| text(from, 256))?,
             length: from.u32()?,
+            shown: from.option(Shown::read)?,
         })
     }
 }

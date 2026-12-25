@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_shell::far::{Decoders, Speakers};
-use lean_shell::security::Judge;
+use lean_shell::security::Documents;
 
 use super::sockets::Sockets;
 
@@ -18,10 +18,10 @@ pub(super) struct Help {
 }
 
 impl Help {
-    /// For the page of this document. `tell` sends to its process and waits for
+    /// For the page with these documents. `tell` sends to its process and waits for
     /// room; it returns `false` if that is gone.
-    pub fn new(judge: Arc<Judge>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
-        Help { sockets: Sockets::new(judge, tell.clone()), decoders: Decoders::new(tell.clone()), speakers: Speakers::new(tell) }
+    pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+        Help { sockets: Sockets::new(documents, tell.clone()), decoders: Decoders::new(tell.clone()), speakers: Speakers::new(tell) }
     }
 
     /// Does what is for here; anything else is returned. After an error the page

@@ -29,6 +29,7 @@ mod edit;
 mod find;
 pub(crate) mod files;
 pub(crate) mod forms;
+mod framed;
 mod frames;
 mod freeze;
 mod glide;
@@ -570,6 +571,9 @@ impl Arrived {
         options.refreshes = to.refreshes;
         if to.cache_mode != CacheMode::Default {
             options.load.cache_mode = to.cache_mode;
+        }
+        if let Some(reply) = frame.and_then(|frame| Self::fetch_framed(client, to, &url, &options, frame)) {
+            return reply;
         }
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };

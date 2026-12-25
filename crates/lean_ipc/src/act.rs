@@ -97,6 +97,8 @@ pub enum Tell {
         replace: bool,
         /// By `<meta http-equiv=refresh>`.
         refresh: bool,
+        /// The document that leads there, see [`crate::frame_want`].
+        by: u32,
     },
     /// Load the page again.
     Reload,
@@ -274,7 +276,7 @@ impl Tell {
             }
             // Addresses and bodies that are too long are not sent at all; see
             // `lean_window::hand`.
-            Tell::Navigate { url, post, form, new_tab, replace, refresh } => {
+            Tell::Navigate { url, post, form, new_tab, replace, refresh, by } => {
                 to.u8(10);
                 to.text(url);
                 to.option(post.as_ref(), |to, (kind, body)| {
@@ -285,6 +287,7 @@ impl Tell {
                 to.bool(*new_tab);
                 to.bool(*replace);
                 to.bool(*refresh);
+                to.u32(*by);
             }
             Tell::Reload => to.u8(11),
             Tell::Travel(delta) => {
@@ -326,6 +329,7 @@ impl Tell {
                 new_tab: from.bool()?,
                 replace: from.bool()?,
                 refresh: from.bool()?,
+                by: from.u32()?,
             },
             11 => Tell::Reload,
             12 => Tell::Travel(from.i32()?),

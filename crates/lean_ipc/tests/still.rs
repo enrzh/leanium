@@ -1,6 +1,7 @@
 //! The messages of a page as still pictures.
 
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
+use lean_ipc::frame_want::{Framed, Shown, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
@@ -36,6 +37,12 @@ fn messages_arrive_as_sent() {
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
+    // The document of a frame.
+    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true };
+    there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
+    there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into() }), ..Got::default() }));
+    let much = Framed { sandbox: vec![String::new(); MAX_SANDBOXES + 1], ..Framed::default() };
+    assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));
     there_and_back(Down::Piece(vec![7]));
     there_and_back(Down::Refused("no".into()));
 }

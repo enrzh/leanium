@@ -22,7 +22,7 @@ use super::page::{element_nonce, short, PageSecurity};
 
 mod broker;
 
-pub(crate) use broker::document_of;
+pub(crate) use broker::{ask_for_frame, document_of};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
 /// longest one accepted.

@@ -45,6 +45,9 @@ pub struct PageSecurity {
     pub(super) fullscreen: Fullscreen,
     /// `content` of the `<meta>` policies already in `policies`.
     seen_meta: Vec<String>,
+    /// In the process of a page: the number by which the browser knows the
+    /// document, and with that what is in it and has its origin.
+    pub(super) document: Option<u32>,
     shared: Arc<Shared>,
 }
 
@@ -115,6 +118,7 @@ impl PageSecurity {
             inner: None,
             tab: Confinement::default(),
             seen_meta: Vec::new(),
+            document: None,
             shared: Arc::default(),
         }
     }
@@ -182,7 +186,7 @@ impl PageSecurity {
 
     /// For a worker of the page, whose notes are among those of the page.
     pub(crate) fn beside(self, page: &PageSecurity) -> PageSecurity {
-        PageSecurity { shared: page.shared.clone(), silent: true, ..self }
+        PageSecurity { shared: page.shared.clone(), silent: true, document: page.document, ..self }
     }
 
     /// The same rules, but the page does not hear of what they refuse.
@@ -217,7 +221,7 @@ impl PageSecurity {
     /// For a worker made from a `data:` URL: it has an origin of its own, which
     /// is nobody's, and the policies of the page.
     pub(crate) fn of_opaque_worker(&self) -> PageSecurity {
-        PageSecurity { origin: Origin::opaque(), url: Url::parse("data:,").unwrap_or(self.url.clone()), ..self.silent() }
+        PageSecurity { origin: Origin::opaque(), document: None, url: Url::parse("data:,").unwrap_or(self.url.clone()), ..self.silent() }
     }
 
     /// Has the requests of the page use the cache like this from now on.
@@ -516,7 +520,7 @@ impl PageSecurity {
 
     /// For a load that a link or script of this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator { url: self.url.clone(), origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads"), rewritten: false }
+        Initiator { url: self.url.clone(), origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads"), rewritten: false, document: self.document }
     }
 
     /// For a load that a form of this page starts. The policies of the page

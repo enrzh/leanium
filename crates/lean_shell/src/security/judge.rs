@@ -9,7 +9,6 @@ use lean_net::{AddressSpace, Client, WebSocket, WsFlushed};
 use lean_style::Url;
 
 use super::PageSecurity;
-use crate::session::{FormBody, Navigation};
 
 /// A document, as the browser knows it.
 pub struct Judge {
@@ -26,18 +25,6 @@ impl Judge {
     /// The network that it came from.
     pub fn space(&self) -> AddressSpace {
         self.security.space()
-    }
-
-    /// Where the page wants to go, with the document as the one that leads
-    /// there. `None` for an address that a page does not lead to.
-    pub fn navigation(&self, url: &str, post: Option<(String, Vec<u8>)>, form: bool) -> Option<Navigation> {
-        let to = Url::parse(url).ok()?;
-        if !matches!(to.scheme(), "http" | "https") && to.as_str() != "about:blank" {
-            return None;
-        }
-        let initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
-        let post = post.map(|(kind, bytes)| FormBody { kind, bytes, files: Vec::new() });
-        Some(Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() })
     }
 
     /// Whether the document may call itself by this address, as with
