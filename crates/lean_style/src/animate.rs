@@ -1730,8 +1730,16 @@ fn fold(
 ) -> Val {
     let one = |(n, k): &(u32, u32)| {
         let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
-        let iteration = if a.timing.accumulate { a.moment.iteration } else { 0.0 };
-        Some((a.tracks.as_ref()?.get(*k as usize)?, a.moment.progress?, iteration))
+        let iteration = if a.timing.accumulate {
+            a.moment.iteration
+        } else {
+            0.0
+        };
+        Some((
+            a.tracks.as_ref()?.get(*k as usize)?,
+            a.moment.progress?,
+            iteration,
+        ))
     };
     // What is below a whole value does not matter.
     let covers = |by: &(u32, u32)| one(by).is_some_and(|(track, p, _)| track.covers(p));
