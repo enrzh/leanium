@@ -131,6 +131,27 @@ word_sets! {
     }
 }
 
+impl PositionVisibility {
+    /// `anchor-visible`.
+    pub(crate) const INITIAL: Self = PositionVisibility(1 << 1);
+
+    /// `anchor-valid`: the box does not show if it asks for its usual anchor
+    /// and there is none.
+    pub fn needs_valid_anchor(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// `anchor-visible`: it does not show where that is not seen.
+    pub fn needs_visible_anchor(self) -> bool {
+        self.0 & 1 << 1 != 0
+    }
+
+    /// `no-overflow`: it does not show if it fits nowhere.
+    pub fn needs_room(self) -> bool {
+        self.0 & 1 << 2 != 0
+    }
+}
+
 // ----- colour schemes -----
 
 /// `color-scheme`; empty is `normal`.

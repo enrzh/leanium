@@ -503,6 +503,8 @@ fn is_shape(text: &str) -> bool {
 
 /// Properties that scripts can read and animate, but that nobody lays out or
 /// paints yet. A page that asks first gets to know, so that it can do without.
+/// Anchors (`anchor-*`, `position-*`) are here until windows tell the layout how
+/// far a page is scrolled, and update it when it wants that.
 const AWAITED: &[&str] = &[
     "anchor-name",
     "anchor-scope",

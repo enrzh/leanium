@@ -807,7 +807,7 @@ longhands! {
         /// Where around the anchor the box goes.
         "position-area" position_area: PositionArea = PositionArea::NONE, PositionArea, a::position_area;
         /// When the box does not show, because of its anchor or of its size.
-        "position-visibility" position_visibility: PositionVisibility = PositionVisibility::NONE, PositionVisibility, x::position_visibility;
+        "position-visibility" position_visibility: PositionVisibility = PositionVisibility::INITIAL, PositionVisibility, x::position_visibility;
         /// Which of the places that are tried comes first.
         "position-try-order" position_try_order: PositionTryOrder = PositionTryOrder::Normal, PositionTryOrder, a::position_try_order;
         /// Other places to try if the box does not fit.

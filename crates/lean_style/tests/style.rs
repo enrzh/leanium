@@ -4858,6 +4858,7 @@ fn anchors_and_areas() {
         ("anchor-scope", "none"),
         ("position-anchor", "normal"),
         ("position-area", "none"),
+        ("position-visibility", "anchor-visible"),
     ] {
         assert_eq!(computed("", property), initial);
         valid(property, initial, initial);
