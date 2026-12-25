@@ -79,7 +79,9 @@ impl Bench {
         let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, sent, _alone: alone };
         t.b.navigate(&format!("{at}{}", pages[0].0), Instant::now());
         t.step();
-        t.until("the page", |t| t.b.complete() && !t.b.loading());
+        // With its frames: what is for one that has no document yet is lost, as in one
+        // process.
+        t.until("the page", |t| t.b.complete() && t.b.settled());
         t
     }
 
@@ -138,7 +140,7 @@ impl Bench {
 const PAINTED: Pages = &[
     ("/", "", "<body style='background:#00f'><div style='height:50px'></div>
         <iframe src='FAR/red' width=300 height=200 style='margin-left:20px'></iframe>
-        <div style='position:absolute;left:100px;top:100px;width:50px;height:50px;background:#0f0'></div>"),
+        <div style='position:absolute;left:100px;top:100px;width:50px;height:50px;background:#0f0'></div><script>0</script>"),
     ("/red", "", "<body style='background:#f00'>"),
 ];
 
@@ -324,17 +326,18 @@ fn a_far_frame_has_far_frames() {
     t.colored((20, 20), 0xff_ff00);
     t.colored((200, 100), 0xff_0000);
     t.colored((70, 70), 0x00_ff00);
-    t.eval("ask(); 0");
-    t.titled("right true true true");
+    // Script knows what is deeper in frames only once that has written, in one process, too.
     t.click(150.0, 80.0);
     t.titled("click 100,30");
+    t.eval("ask(); 0");
+    t.titled("right true true true");
     t.click(100.0, 165.0);
     t.titled("click 50,115");
     t.key("a");
     t.titled("via a true true");
     assert_eq!(
         t.eval("heard.join('; ')"),
-        "inner near right true true true; inner near click 100,30; inner near click 50,115; middle far via a true true"
+        "inner near click 100,30; inner near right true true true; inner near click 50,115; middle far via a true true"
     );
     // It is of the site of the page, but below another one.
     let sent = t.sent.lock().unwrap().clone();
@@ -481,14 +484,21 @@ const ASKS: Pages = &[
         <iframe src='FAR/boxed' sandbox='allow-scripts' width=200 height=100></iframe><script>
         onmessage = (e) => document.title = e.data</script>"),
     // Nothing of this comes to anything before there is a click.
-    ("/asks", "", "<input id=i type=file style='display:none'><a id=a download='made.txt'></a><script>
-        const save = (text) => { a.href = URL.createObjectURL(new Blob([text])); a.click() };
+    ("/asks", "", "<input id=i type=file style='display:none'><script>
+        // A link of its own for each: where one leads is read after the script.
+        const save = (text) => {
+            const a = document.createElement('a');
+            a.download = 'made.txt';
+            a.href = URL.createObjectURL(new Blob([text]));
+            document.body.append(a);
+            a.click();
+        };
         save('unasked');
         const ask = confirm('unasked');
         parent.postMessage('begins ' + ask, '*');
         i.onchange = async () => parent.postMessage(i.files[0].name + ' ' + await i.files[0].text(), '*');
         onclick = (e) => {
-            if (e.target === a || e.target === i) return;
+            if (e.target.download || e.target === i) return;
             if (e.clientY < 50) parent.postMessage('said ' + confirm('really?'), '*');
             else if (e.clientY < 100) i.click();
             else { save('asked'); save('too much') }
@@ -499,7 +509,7 @@ const ASKS: Pages = &[
 #[test]
 fn a_far_frame_asks_only_after_a_click_in_it() {
     let dir = std::env::temp_dir().join(format!("lean_window-far-asks-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("saved")).unwrap();
     let chosen = dir.join("chosen.txt");
     std::fs::write(&chosen, "content").unwrap();
     let options = Options {
@@ -509,12 +519,11 @@ fn a_far_frame_asks_only_after_a_click_in_it() {
     };
     let mut t = Bench::with(ASKS, options);
     t.titled("begins false");
+    // A dialog not even then: no frame of another origin than the page has any, in
+    // whatever process it is.
     t.click(20.0, 20.0);
-    t.until("the dialog", |t| t.b.dialog().is_some());
-    let (who, what) = t.b.dialog().map(|d| (d.0.to_owned(), d.1.to_owned())).unwrap();
-    assert!(who.starts_with("localhost:") && what == "really?", "{who} {what}");
-    assert!(t.b.answer_dialog(true, false));
-    t.titled("said true");
+    t.titled("said false");
+    assert!(t.b.dialog().is_none());
     t.click(20.0, 70.0);
     t.titled("chosen.txt content");
     t.click(20.0, 150.0);
@@ -533,18 +542,20 @@ const MARKED: Pages = &[
     ("/long", "", "<body style='background:#fff'><video controls style='position:absolute;left:0;top:60px;width:200px;height:60px'></video><div style='height:2000px'>"),
 ];
 
+const BAR: u32 = 0x06_0707;
+
 #[test]
 fn the_window_draws_scrollbars_and_players_in_frames() {
     let mut t = Bench::open(MARKED);
-    // The bar of the controls, over white.
-    t.colored((2, 90), 0x33_3333);
-    t.colored((2, 230), 0x33_3333);
+    // The bar of the controls, over the dark ground of an empty player.
+    t.colored((2, 90), BAR);
+    t.colored((2, 230), BAR);
     t.colored((290, 60), 0xff_ffff);
     t.b.pointer_moved(250.0, 50.0 + HEIGHT);
     t.step();
     t.b.scroll_pixels(0.0, 40.0, Instant::now());
     // It moves with the frame, and the end of that has a scrollbar.
-    t.colored((2, 50), 0x33_3333);
+    t.colored((2, 50), BAR);
     let seen = |t: &mut Bench| (0..140).flat_map(|y| (286..300).map(move |x| (x, y))).any(|(x, y)| t.pixels[((y + HEIGHT as u32) * SIZE.0 + x) as usize] & 0xff_ffff != 0xff_ffff);
     t.until("the scrollbar", seen);
 }
