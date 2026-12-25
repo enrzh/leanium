@@ -377,9 +377,11 @@ impl Frames {
                 None => {
                     // Script of the page has called one of the frame after that,
                     // which leads it on: the later word counts. As long as the
-                    // document is there, that is; so it stays until then.
+                    // document is there, that is; so it stays until then. The
+                    // session of a guest may have passed that on already.
                     let f = &mut self.list[index];
-                    if f.mail.as_ref().is_some_and(|m| self.desk.borrow().is_led(f.id, m.document(), f.asked)) {
+                    let document = f.mail.as_ref().map_or(0, |m| m.document());
+                    if document != 0 && (self.desk.borrow().is_led(f.id, document, f.asked) || group.is_led(f.id, document, f.asked)) {
                         f.waiting = None;
                         continue;
                     }

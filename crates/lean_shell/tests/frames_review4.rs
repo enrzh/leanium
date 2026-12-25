@@ -572,6 +572,23 @@ fn the_last_word_about_a_frame_counts() {
     }
 }
 
+/// The same if another frame has called the function of the page that does it.
+/// Its session may pass on where the first is led before the page looks at that.
+#[test]
+fn the_last_word_counts_whoever_calls() {
+    for first in ["f.src = 'about:blank'", "f.removeAttribute('src')", "f.src = '/other'"] {
+        let (client, _) = serve(&framed("src=http://a.test/old"));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.eval("{ const d = f.contentDocument, s = d.createElement('script'); s.textContent = \"function go() { location = '/own' }\"; d.body.append(s) } 0");
+            p.eval("var g = document.createElement('iframe'); g.src = '/guest'; document.body.append(g); 0");
+            p.until("heard.at(-1)", "http://a.test /guest here");
+            p.eval(&format!("window.both = () => {{ {first}; f.contentWindow.go() }}; g.contentWindow.postMessage('parent.both()', '*'); 0"));
+            p.until("heard.at(-1)", "http://a.test /own here");
+        });
+    }
+}
+
 /// The document that is shown can be loaded again, whatever its size.
 #[test]
 fn a_large_blob_is_loaded_again() {

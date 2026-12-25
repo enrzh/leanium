@@ -438,6 +438,12 @@ impl Group {
         }
     }
 
+    /// Whether a document, by its number, has led its own frame elsewhere since
+    /// `at`, and the document around it has not seen to that yet.
+    pub fn is_led(&self, id: u32, document: u64, at: u64) -> bool {
+        self.lock().members.get(&id).is_some_and(|m| m.wishes.iter().any(|w| w.by == Some(document) && w.at > at))
+    }
+
     /// Whether a frame in the document `around` is to be led elsewhere.
     pub fn is_asking(&self, around: u32) -> bool {
         self.lock().members.values().any(|m| !m.wishes.is_empty() && m.around == Some(around))
@@ -619,11 +625,14 @@ mod tests {
         let asks = |by| g.ask(a, Wish { to: Navigation::default(), inline: None, maker: None, step: super::super::Step::New, at: g.tick(), by });
         let left = || g.wishes(TOP).iter().map(|w| w.1.by).collect::<Vec<_>>();
         assert_eq!((g.inside(a, 5, a), g.inside(inner, 6, a), g.inside(TOP, 0, a), g.inside(a, 5, inner)), (Some(5), Some(5), None, None));
+        let before = g.tick();
         asks(None);
+        assert!(!g.is_led(a, 5, before), "others have");
         asks(Some(5));
-        assert!(g.is_asking(TOP));
+        assert!(g.is_asking(TOP) && g.is_led(a, 5, before));
+        assert!(!g.is_led(a, 5, g.tick()) && !g.is_led(a, 7, before) && !g.is_led(inner, 6, before));
         assert_eq!(left(), [None, Some(5)]);
-        assert!(!g.is_asking(TOP));
+        assert!(!g.is_asking(TOP) && !g.is_led(a, 5, before));
         // The next document of the same frame.
         first.set_document(7);
         assert_eq!((g.inside(a, 7, a), g.inside(a, 5, a), g.inside(inner, 6, a), g.inside(inner, 6, inner)), (Some(7), Some(0), Some(0), Some(6)));
