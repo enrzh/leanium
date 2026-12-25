@@ -805,6 +805,53 @@ fn room_for_keyframes_is_given_back() {
 }
 
 #[test]
+fn who_waits_for_room_gets_it_without_being_touched() {
+    let mut html = format!("<style>{}</style>", heavy_rule());
+    for i in 0..64 {
+        html += &format!("<p id=e{i} style='font-size: {}px'>x", i + 1);
+    }
+    let mut p = Page::new(&html);
+    let moves = |p: &Page, i: i32| p.get(&format!("e{i}"), "left") != "auto";
+    // Nobody is tried again and again: at some time there is no next frame.
+    let settle = |p: &mut Page| {
+        let ends = (0..100).any(|i| {
+            p.tick(f64::from(i));
+            p.next().is_none()
+        });
+        assert!(ends, "it goes on for ever");
+    };
+    let full = (0..60).find(|i| {
+        p.set(&format!("e{i}"), "class", "on");
+        !moves(&p, *i)
+    });
+    let full = full.expect("the limit is reached");
+    assert!(full > 2, "{full}");
+    p.set(&format!("e{}", full + 1), "class", "on");
+    let waiting = [full, full + 1];
+    let count = |p: &Page| waiting.iter().filter(|i| moves(p, **i)).count();
+    settle(&mut p);
+    assert_eq!(count(&p), 0);
+    // Room for one of them.
+    p.set("e1", "class", "");
+    settle(&mut p);
+    assert_eq!(count(&p), 1);
+    for i in 2..full {
+        p.set(&format!("e{i}"), "class", "");
+    }
+    settle(&mut p);
+    assert_eq!(count(&p), 2);
+    // One that is gone does not wait.
+    for i in 1..full {
+        p.set(&format!("e{i}"), "class", "on");
+    }
+    for i in 1..full + 2 {
+        p.set(&format!("e{i}"), "style", "display: none");
+    }
+    settle(&mut p);
+    assert!(moves(&p, 0) && count(&p) == 0);
+}
+
+#[test]
 fn animations_one_after_another_take_room_once() {
     let css = heavy_rule();
     let mut p = Page::new(&format!("<style>{css}</style><p id=a>x"));

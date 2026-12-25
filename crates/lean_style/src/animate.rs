@@ -60,6 +60,11 @@ const MAX_BYTES: usize = 32 << 20;
 /// How much of that has to be given back before keyframes that there was no
 /// room for are tried again, so that this happens only a few times.
 const ROOM_STEP: usize = MAX_BYTES / 32;
+/// Elements that wait for such room. More of them get it only with their next
+/// style.
+const MAX_CROWDED: usize = 4096;
+/// How many of those are tried again in one frame.
+const MAX_RETRIES: usize = 16;
 /// Among how many keyframes of a rule to look for equal ones.
 const MAX_ALIKE: usize = 8;
 
@@ -1163,6 +1168,10 @@ pub(crate) struct Animations {
     events: Vec<AnimationEvent>,
     /// Have to be styled again.
     dirty: HashSet<Key>,
+    /// Those with keyframes that there was no room for, and what others took
+    /// then. It is less each time that one is tried again in vain, so that
+    /// this comes to an end.
+    crowded: FastMap<Key, usize>,
     /// The styles under animations and what they would be if nothing moved.
     rest: FastMap<u32, u32>,
     /// The own styles of animated elements; with whether another style was
@@ -1318,6 +1327,43 @@ impl Animations {
         Some(gone)
     }
 
+    /// Notes whether an element waits for room for keyframes.
+    fn note_crowded(&mut self, key: Key, list: &[u32]) {
+        let refused = |i: &u32| self.at(*i)?.tracks.as_ref()?.refused;
+        // With nothing from others there will never be more.
+        match list.iter().filter_map(refused).max().filter(|n| *n > 0) {
+            Some(others) => {
+                if self.crowded.len() < MAX_CROWDED || self.crowded.contains_key(&key) {
+                    self.crowded.insert(key, others);
+                }
+            }
+            None if self.crowded.is_empty() => {}
+            None => drop(self.crowded.remove(&key)),
+        }
+    }
+
+    /// Whether one of those that wait may have room now.
+    fn has_room_again(&self) -> bool {
+        let mut all = self.crowded.values();
+        all.any(|others| self.budget.has_room_since(*others))
+    }
+
+    /// Has some of them styled again. They wait again if that fails.
+    fn retry_crowded(&mut self) {
+        if self.crowded.is_empty() {
+            return;
+        }
+        let all = self.crowded.iter();
+        let some = all.filter(|(_, others)| self.budget.has_room_since(**others));
+        let some: Vec<Key> = some.map(|(key, _)| *key).take(MAX_RETRIES).collect();
+        for key in some {
+            self.crowded.remove(&key);
+            if self.targets.contains_key(&key) {
+                self.dirty.insert(key);
+            }
+        }
+    }
+
     /// Brings the events of an animation up to date.
     fn advance(&mut self, index: u32, now: f64) {
         let Some(a) = self.all.get_mut(index as usize).and_then(Option::as_mut) else {
@@ -1470,6 +1516,7 @@ impl Animations {
                 self.remove(i);
             }
             self.dirty.remove(&key);
+            self.crowded.remove(&key);
         }
     }
 
@@ -1542,6 +1589,7 @@ impl Animations {
         self.all.capacity() * size_of::<Option<Animation>>()
             + self.targets.capacity() * (size_of::<Target>() + 8)
             + self.budget.0.get()
+            + self.crowded.capacity() * 17
             + (self.rest.capacity() + self.owned.capacity()) * 9
     }
 
@@ -1846,6 +1894,7 @@ impl Styler {
             }
             Some(_) => {
                 all.targets.remove(&place);
+                all.crowded.remove(&place);
             }
             None => {}
         }
@@ -2494,6 +2543,7 @@ impl Styler {
                 });
             }
         }
+        all.note_crowded(place, &indices);
         if !indices
             .iter()
             .any(|i| all.at(*i).is_some_and(|a| a.matters(now)))
@@ -2659,6 +2709,7 @@ impl StyleMap {
         }
         if let Some(mut all) = self.animations.take() {
             self.move_targets(doc, cx, &mut all, now, is_seen, out);
+            all.retry_crowded();
             self.animations = Some(all);
         }
         let dirty = self
@@ -2951,7 +3002,8 @@ impl StyleMap {
     ) -> Option<f64> {
         let now = cx.now?;
         let all = self.animations.as_deref()?;
-        if all.waiting || !all.events.is_empty() || !all.dirty.is_empty() {
+        let is_due = all.waiting || !all.events.is_empty() || !all.dirty.is_empty();
+        if is_due || all.has_room_again() {
             return Some(now);
         }
         let mut next: Option<f64> = None;
@@ -3184,6 +3236,7 @@ impl StyleMap {
         for key in gone {
             all.cancel_css(key, now);
             all.dirty.remove(&key);
+            all.crowded.remove(&key);
             let alive = key.id().is_some_and(|n| doc.is_alive(n));
             if !alive {
                 let left = all.targets.get(&key).map(|t| t.animations.clone());
