@@ -58,6 +58,11 @@ const MAX_NESTED: usize = if cfg!(test) { 100_000 } else { 1_000_000 };
 /// Grids with fewer tracks do not count: there are no more than 512 in each
 /// other.
 const FEW_TRACKS: usize = 1_000;
+/// Some containers are laid out twice, the first time only for a size that the
+/// second time needs. What is inside gets another size each time, so nothing
+/// that is remembered helps, and the time doubles with each of them inside of
+/// another. Further inside than this many they are laid out once.
+const MAX_TWICE: u32 = 8;
 /// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
 /// each item times each line, which are at most 36 MB then.
 const MAX_BALANCED: usize = 3_000;
@@ -553,6 +558,8 @@ fn track(t: &TrackSize, basis: Option<f32>) -> TrackSizingFunction {
 pub struct Nested {
     /// Tracks and names, or a little more than there really are.
     tracks: usize,
+    /// Containers that are laid out twice, or would be without a height.
+    twice: u32,
 }
 
 /// The most tracks and names that a template can have.
@@ -1878,12 +1885,23 @@ impl<'a> Engine<'a> {
             at = b.parent;
         }
         for c in way.into_iter().rev() {
-            if self.t.b(c).kind == Kind::Grid {
-                sum.tracks += self.tracks_of(c, &self.flex_items(c));
-            }
+            let twice = match self.t.b(c).kind {
+                Kind::Grid => {
+                    sum.tracks += self.tracks_of(c, &self.flex_items(c));
+                    parts_of_height(self.st(c)) || thin_rows(self.st(c))
+                }
+                _ => self.flex_items(c).iter().any(|k| self.collapsed(*k)),
+            };
+            sum.twice += u32::from(twice);
             self.nested.insert(c, sum);
         }
         sum
+    }
+
+    /// Whether a container that is laid out twice is inside of too many others.
+    #[cold]
+    fn too_often(&mut self, id: u32) -> bool {
+        self.nested(id).twice > MAX_TWICE
     }
 
     /// Whether a grid cannot be laid out as one: `taffy` cannot number its
@@ -1908,9 +1926,17 @@ impl<'a> Engine<'a> {
             // Such rows are as high as their content first, and then refer to
             // the height that comes from that.
             self.open = true;
+            if self.too_often(id) {
+                // The rows stay as high as their content.
+                return self.layout_flex_once(id, w, None, limits, basis, full);
+            }
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
         }
-        if h.is_none() && self.t.b(id).kind == Kind::Grid && thin_rows(self.st(id)) {
+        if h.is_none()
+            && self.t.b(id).kind == Kind::Grid
+            && thin_rows(self.st(id))
+            && !self.too_often(id)
+        {
             // Fractions that are less than one together refer to the height
             // that comes from them.
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
@@ -1942,7 +1968,8 @@ impl<'a> Engine<'a> {
         // Struts (CSS Flexbox 1 section 4.4): collapsed items with the size
         // they have before they collapse.
         let mut struts: Vec<(u32, f32, f32)> = Vec::new();
-        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) {
+        // Too far inside they are like others.
+        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) && !self.too_often(id) {
             self.whole = true;
             let laid = self.layout_flex_once(id, w, h, limits, basis, false);
             let gone = list.iter().filter(|c| self.collapsed(**c));

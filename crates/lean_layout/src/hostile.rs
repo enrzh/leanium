@@ -644,3 +644,55 @@ fn very_many_tracks_in_nested_grids() {
     // Few tracks do not count.
     assert_eq!(nest(200, "grid-template-columns:repeat(500,auto)"), 200);
 }
+
+/// What is around a box may give it more than one size. If each of those led to
+/// several sizes of the box inside, time would grow by a factor per level, and
+/// remembered results would not help. The sizes here are all different, as the
+/// padding and the part do not commute.
+#[test]
+fn nested_containers_are_not_laid_out_exponentially_often() {
+    let count = |style: &str, before: &str, n: usize| {
+        let open = format!("<div style='{style}'>{before}").repeat(n);
+        let close = "</div>".repeat(n);
+        crate::engine::LAID.with(|n| n.set(0));
+        page(&format!(
+            "<div style='display:grid;align-items:start;width:1000000px;height:1000000px'>\
+             {open}<b style='width:5px;height:5px'></b>{close}</div>"
+        ));
+        crate::engine::LAID.with(|n| n.get())
+    };
+    let gone = "<i style='visibility:collapse;flex:1'></i>";
+    let mut slow = Vec::new();
+    for (style, before) in [
+        // Twice for the rows, with a height that comes from the least one.
+        ("display:grid;align-items:start;min-height:99%;grid-template-rows:99%;padding:1px", ""),
+        ("display:grid;align-items:start;min-height:99%;grid-template-rows:.9fr;padding:1px", ""),
+        ("display:grid;align-items:start;min-height:99%;row-gap:9%;padding:1px", "<i></i>"),
+        // Twice for the struts.
+        ("display:flex;flex:1;padding:1px", gone),
+        ("display:flex;flex:1;flex-direction:column;height:99%;padding:1px", gone),
+        ("display:flex;flex:1;flex-wrap:wrap;padding:1px", gone),
+        // Only `taffy` decides how often.
+        ("display:grid;grid-template-rows:99%;padding:1px", ""),
+        ("display:grid;height:99%;grid-template-rows:99%;padding:1px", ""),
+        ("display:grid;height:99%;grid-template:1fr/1fr;padding:1px", ""),
+        ("display:grid;height:99%;grid-template:minmax(9%,1fr)/minmax(9%,1fr);padding:1px", ""),
+        ("display:grid;justify-items:start;grid-template-columns:99%;padding:1px", ""),
+        ("display:grid;justify-items:start;width:99%;grid-template-columns:99%;padding:1px", ""),
+        ("display:grid;height:99%;aspect-ratio:1;padding:1px", ""),
+        ("display:grid;justify-items:start;height:99%;aspect-ratio:1;grid-template:99%/auto;padding:1px", ""),
+        ("display:flex;flex:1;flex-direction:column;min-height:99%;padding:1px", ""),
+        ("display:flex;flex-wrap:wrap;height:99%;padding:1px", ""),
+        ("display:flex;height:99%;aspect-ratio:1;padding:1px", ""),
+        ("display:grid;align-items:baseline;min-height:99%;grid-template-rows:99%;padding:1px", "a"),
+        ("display:grid-lanes;height:99%;grid-template-columns:99%;padding:1px", ""),
+    ] {
+        let all = [4, 8, 16].map(|n| count(style, before, n));
+        // 65,536 is what doubling leads to. With 8 of them there are 256 for
+        // each of the others, and some more.
+        if all[2] > 20_000 {
+            slow.push(format!("{all:?} {style}"));
+        }
+    }
+    assert!(slow.is_empty(), "{}", slow.join("\n"));
+}

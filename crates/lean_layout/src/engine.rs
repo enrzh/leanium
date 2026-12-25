@@ -422,6 +422,12 @@ pub struct Engine<'a> {
     pub stopped: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the inside of a box was laid out on its own.
+    pub static LAID: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Runs `f` with enough stack. Nesting is capped at build time, so this only
 /// moves the last part of very deep trees to another stack segment.
 pub fn deep<R>(f: impl FnOnce() -> R) -> R {
@@ -1597,6 +1603,8 @@ impl<'a> Engine<'a> {
                 if self.pause() {
                     return Laid::default();
                 }
+                #[cfg(test)]
+                LAID.with(|n| n.set(n.get() + 1));
                 let outer = self.across.take();
                 // Rare, and large to move.
                 let clamp = match self.clamp.is_some() {
