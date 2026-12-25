@@ -986,21 +986,38 @@ impl Document {
     /// A clonable shadow root is copied with all that is in it, also without
     /// `deep`.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
-        let tracking = std::mem::replace(&mut self.tracking, false);
-        let mut stack = Vec::new();
         let top = self.clone_one(id);
+        self.clone_inside(id, top, deep, |_, _| true);
+        top
+    }
+
+    /// The part of [`Document::clone_node`] after the node itself: `top` is its
+    /// copy. Asks `go_on` before each further node and ends when that says no.
+    pub(crate) fn clone_inside(
+        &mut self,
+        id: NodeId,
+        top: NodeId,
+        deep: bool,
+        mut go_on: impl FnMut(&Document, NodeId) -> bool,
+    ) {
+        let tracking = std::mem::replace(&mut self.tracking, false);
+        // Each is to be copied with all its next siblings.
+        let mut stack = Vec::new();
         self.push_shadow_clone_work(id, top, &mut stack);
         if deep {
             self.push_clone_work(id, top, &mut stack);
         }
         while let Some((src, dst_parent)) = stack.pop() {
+            if !go_on(self, src) {
+                break;
+            }
             let c = self.clone_one(src);
             self.link(dst_parent, c, None);
+            stack.extend(self.next_sibling(src).map(|n| (n, dst_parent)));
             self.push_shadow_clone_work(src, c, &mut stack);
             self.push_clone_work(src, c, &mut stack);
         }
         self.tracking = tracking;
-        top
     }
 
     /// Gives `dst` a copy of the shadow root of `src` if that is clonable, and
@@ -1016,19 +1033,20 @@ impl Document {
             return;
         };
         let copy = self.new_shadow_root(dst, info.init, info.declarative);
-        stack.extend(self.children(root).rev().map(|c| (c, copy)));
+        stack.extend(self.first_child(root).map(|c| (c, copy)));
     }
 
     /// Queues the children of `src` (and template contents) to be copied
-    /// below `dst`, last first so that they pop in order.
+    /// below `dst`.
     fn push_clone_work(&self, src: NodeId, dst: NodeId, stack: &mut Vec<(NodeId, NodeId)>) {
-        stack.extend(self.children(src).rev().map(|c| (c, dst)));
+        stack.extend(self.first_child(src).map(|c| (c, dst)));
         if let (Some(from), Some(to)) = (self.template_contents(src), self.template_contents(dst)) {
-            stack.extend(self.children(from).rev().map(|c| (c, to)));
+            stack.extend(self.first_child(from).map(|c| (c, to)));
         }
     }
 
-    fn clone_one(&mut self, src: NodeId) -> NodeId {
+    /// Copies one node without its children.
+    pub(crate) fn clone_one(&mut self, src: NodeId) -> NodeId {
         let n = *self.node(src);
         match n.kind {
             Some(NodeKind::Element) => {
@@ -1037,14 +1055,12 @@ impl Document {
                     .attrs(src)
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
                     .collect();
-                for (ns, name, value) in attrs {
-                    if value.len() <= SHARE_LIMIT {
-                        // Where there is one copy there are often many.
-                        self.interner.intern(&value);
-                    }
-                    // Cannot fail: `copy` is a live element.
-                    let _ = self.put_attr(copy, ns, name, &value);
+                for (.., value) in attrs.iter().filter(|a| a.2.len() <= SHARE_LIMIT) {
+                    // Where there is one copy there are often many.
+                    self.interner.intern(value);
                 }
+                let all = attrs.iter().map(|(ns, name, value)| (*ns, *name, &value[..]));
+                self.init_attrs(copy, all, |_, name| name);
                 self.copy_names(None, src, copy);
                 copy
             }

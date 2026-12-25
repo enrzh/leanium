@@ -56,7 +56,6 @@ pub(crate) struct Guard {
     /// Whether the context element is a `<select>`, in which `<input>` is
     /// ignored.
     pub select_context: bool,
-    budget: Cell<u64>,
     stopped: Cell<Option<LimitHit>>,
     limits: ParseLimits,
     cancel: Option<Arc<AtomicBool>>,
@@ -76,7 +75,6 @@ impl Guard {
             closed: RefCell::default(),
             flattened: Cell::new(false),
             select_context: false,
-            budget: Cell::new(0),
             stopped: Cell::new(None),
             limits,
             cancel: None,
@@ -97,21 +95,36 @@ impl Guard {
     pub fn stop(&self, why: LimitHit) {
         if self.stopped.get().is_none() {
             self.stopped.set(Some(why));
+            // The options that are still open are not complete.
+            self.builder.sink.selected_content.set(false);
         }
     }
 
-    fn used(&self) -> u64 {
-        self.builder.sink.work.get()
+    /// Stops the parse because the budget is used up.
+    fn stop_over_budget(&self) {
+        self.stop(if self.builder.sink.too_many_nodes() {
+            LimitHit::Nodes
+        } else {
+            LimitHit::Work
+        });
+    }
+
+    /// Called at the very end: closing the last elements can still pass a
+    /// limit, and no token comes after that.
+    pub fn check_end(&self) {
+        if self.builder.sink.cut.get() {
+            self.stop_over_budget();
+        }
     }
 
     /// Work done so far.
     pub fn work(&self) -> u64 {
-        self.used() & !TOO_MANY_NODES
+        self.builder.sink.work.get() & !TOO_MANY_NODES
     }
 
     /// Sets the budget for an input of `total` bytes so far.
     pub fn allow_bytes(&self, total: usize) {
-        self.budget.set(work_budget(&self.limits, total));
+        self.builder.sink.budget.set(work_budget(&self.limits, total));
     }
 
     /// Stops the parse if its time is up or it was cancelled.
@@ -298,12 +311,8 @@ impl TokenSink for Guard {
     type Handle = Handle;
 
     fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Handle> {
-        if self.used() > self.budget.get() {
-            self.stop(if self.builder.sink.too_many_nodes() {
-                LimitHit::Nodes
-            } else {
-                LimitHit::Work
-            });
+        if self.builder.sink.is_over() {
+            self.stop_over_budget();
         }
         if self.stopped.get().is_some() {
             // The end of the file still creates `<html>` and `<body>`.

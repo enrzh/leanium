@@ -224,6 +224,60 @@ fn each_limit_cuts_and_says_so() {
     assert!(d.memory_usage().total() < 300 << 20);
 }
 
+/// Options that are open at the end of the input are all closed at once, and
+/// each is copied with all that is in it, including the options after it.
+fn open_options(options: usize, content: &str) -> String {
+    let options = "<option selected><div>".repeat(options);
+    format!("<select><button><selectedcontent></selectedcontent></button>{options}{content}")
+}
+
+#[test]
+fn copies_of_open_options_have_limits() {
+    let all = ParseLimits::default();
+    let page = |options, content: &str| format!("<!DOCTYPE html>{}", open_options(options, content));
+
+    // Without limits: 15 nodes, and copies of 2, 4 and 6.
+    let d = limited(&page(3, "<br>"), all);
+    assert_eq!((d.node_count(), d.parse_report().stopped), (27, None));
+
+    // Many nodes, many times.
+    let many = "<br>".repeat(20_000);
+    let d = limited(&page(100, &many), ParseLimits { max_nodes: 100_000, ..all });
+    assert_eq!(d.parse_report().stopped, Some(LimitHit::Nodes));
+    assert!((99_000..100_010).contains(&d.node_count()), "{}", d.node_count());
+
+    // One copy, which ends in the middle.
+    let d = limited(&page(1, &many), ParseLimits { max_nodes: 30_000, ..all });
+    assert_eq!(d.parse_report().stopped, Some(LimitHit::Nodes));
+    assert!((29_000..30_010).contains(&d.node_count()), "{}", d.node_count());
+
+    // Few nodes, but a long text.
+    let long = "x".repeat(1_000_000);
+    let d = limited(&page(100, &long), all);
+    assert_eq!(d.parse_report().stopped, Some(LimitHit::Work));
+    assert!(d.memory_usage().total() < 32 << 20, "{:?}", d.memory_usage());
+
+    // The same for `innerHTML`.
+    let mut d = Document::new();
+    let div = d.create_element("div");
+    let limits = ParseLimits { max_nodes: 100_000, ..all };
+    let f = d.parse_fragment_limited(div, &open_options(100, &many), &limits);
+    assert_eq!(f.report.stopped, Some(LimitHit::Nodes));
+    assert!(d.node_count() < 100_010, "{}", d.node_count());
+    let f = d.parse_fragment_limited(div, &open_options(100, &long), &all);
+    assert_eq!(f.report.stopped, Some(LimitHit::Work));
+}
+
+#[test]
+fn a_long_select_next_to_a_selected_content_is_no_work() {
+    let options = "<option>x</option>".repeat(5_000);
+    let d = limited(&format!("{}</div></option></select><select>{options}", open_options(1, "y")), ParseLimits::default());
+    let report = d.parse_report();
+    assert_eq!(report.stopped, None);
+    // With a walk through the list for each option it would be 25 million more.
+    assert!(report.work < 5_000_000, "{}", report.work);
+}
+
 #[test]
 fn fragments_have_limits_too() {
     let mut d = Document::new();
