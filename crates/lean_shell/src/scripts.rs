@@ -1655,7 +1655,7 @@ impl Driver {
                 return;
             }
             let Some(styles) = &services.boxes.styles else { return };
-            let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref().zip(services.fonts.as_ref()), &base, cx, &opts);
             jobs.retain(|j| match &j.0 {
                 images::Asset::Image(key) => !services.tried.urls.contains(key) && services.pictures.begin(key),
                 _ => !services.tried.urls.contains(j.1.request.url.as_str()),

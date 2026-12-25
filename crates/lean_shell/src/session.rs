@@ -81,12 +81,13 @@ use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
 use crate::fonts;
 use crate::canvas::SharedCanvases;
-use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher, Body};
+use crate::images::{self, asset_fetcher, font_job, image_job, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::pictures;
+use crate::places::Scrolls;
 use crate::pool::Wake;
 use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
@@ -3078,22 +3079,17 @@ impl<'a> PageSession<'a> {
         let mut jobs = Vec::new();
         {
             let v = &mut *self.view.borrow_mut();
-            let height = v.viewport().height;
-            let bottom = v.scroll.1 + height * (1.0 + opts.lazy_margin);
-            let (scroll, index, images) = (v.scroll, v.index.get_mut(), &mut v.images);
-            let (Some(layout), Some(fonts)) = (&v.layout, &v.fonts) else { return };
             let assets = &mut self.assets;
             let pictures = &mut self.services.borrow_mut().pictures;
             self.engine.doc(|doc| {
-                assets.lazy.retain(|(node, request)| {
-                    if !connected(doc, *node) {
-                        return false;
-                    }
-                    let is_near = is_above(doc, layout, *node, bottom) || {
-                        // It may stick to the lower edge.
-                        let by = crate::places::stuck(layout, fonts, index, scroll, *node).1;
-                        by < 0.0 && is_above(doc, layout, *node, bottom - by)
-                    };
+                let near = v.look(doc, |p| {
+                    let near = |l: &(NodeId, SubresourceRequest)| connected(doc, l.0).then(|| p.is_near(l.0, opts.lazy_margin));
+                    assets.lazy.iter().map(near).collect::<Vec<_>>()
+                });
+                let Some(near) = near else { return };
+                let (mut near, images) = (near.into_iter(), &mut v.images);
+                assets.lazy.retain(|(_, request)| {
+                    let Some(is_near) = near.next().flatten() else { return false };
                     if !is_near {
                         return true;
                     }

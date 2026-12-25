@@ -201,6 +201,32 @@ impl Places<'_> {
         Some(ClipArea { area: area.map(f64::from), scrolls: self.scroller(node).is_some() })
     }
 
+    /// Whether an element is so close to what is seen that a picture in it has to
+    /// be there soon: at most `margin` windows from the window, and as far from
+    /// each box around it that cuts off or scrolls what is in it. Above the
+    /// window, any distance counts as close. One without a box is where the
+    /// closest around it is; without any, it could appear anywhere.
+    pub fn is_near(&self, node: NodeId, margin: f32) -> bool {
+        let size = self.layout.viewport();
+        let (dx, dy) = (size.width * margin, size.height * margin);
+        let mut all = std::iter::once(node).chain(around(self.doc, node));
+        let Some((of, r)) = all.find_map(|n| Some((n, self.rect(n)?))) else { return true };
+        if r.y > size.height + dy || r.x > size.width + dx || r.right() < -dx {
+            return false;
+        }
+        let mut next = self.clipping_ancestor(of);
+        while let Some(by) = next {
+            if let Some(ClipArea { area, .. }) = self.clip_area(by) {
+                let [x, y, width, height] = area.map(|v| v as f32);
+                if r.x > x + width + dx || r.right() < x - dx || r.y > y + height + dy || r.bottom() < y - dy {
+                    return false;
+                }
+            }
+            next = self.clipping_ancestor(by);
+        }
+        true
+    }
+
     /// See [`JsHost::elements_at`](lean_js::JsHost::elements_at): the one on
     /// top as for the pointer of the user, and what else is there in the order
     /// of the document, the last one first.

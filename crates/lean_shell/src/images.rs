@@ -20,6 +20,7 @@ use crate::fonts::{self, walk_displayed};
 use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
 use crate::pictures::{is_lazy, key_of, url_of};
+use crate::places::Places;
 use crate::pool::{Fetcher, Job, Wake};
 use crate::security::{Credentials, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use crate::shadow::{around, below};
@@ -358,7 +359,7 @@ pub(crate) fn has_lazy(doc: &Document) -> bool {
 pub(crate) fn ahead(
     doc: &Document,
     styles: &StyleMap,
-    layout: Option<&LayoutResult>,
+    layout: Option<(&LayoutResult, &FontContext)>,
     base: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
@@ -372,10 +373,9 @@ pub(crate) fn ahead(
     }
     if opts.load_images {
         let found = find(doc, styles, base, cx, &[doc.root()]);
-        let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
+        let near = layout.map(|(l, fonts)| near(doc, styles, l, fonts, opts.lazy_margin));
         for element in found.elements {
-            let near = || layout.is_some_and(|l| is_above(doc, l, element.node, bottom));
-            if !element.lazy || !opts.lazy_margin.is_finite() || near() {
+            if !element.lazy || !opts.lazy_margin.is_finite() || near.as_ref().is_some_and(|near| near(element.node)) {
                 jobs.extend(element.request.ok().map(|r| image_job(r, opts)));
             }
         }
@@ -385,13 +385,14 @@ pub(crate) fn ahead(
     jobs
 }
 
-/// Whether an element, or for one without a box the closest around it, is
-/// above `bottom`. Without any, it could appear anywhere.
-pub(crate) fn is_above(doc: &Document, layout: &LayoutResult, node: NodeId, bottom: f32) -> bool {
-    std::iter::once(node)
-        .chain(around(doc, node))
-        .find_map(|n| layout.node_rect(n))
-        .is_none_or(|r| r.y <= bottom)
+/// Which elements are near what is seen when nothing is scrolled, see
+/// [`Places::is_near`].
+fn near<'a>(doc: &'a Document, styles: &'a StyleMap, layout: &'a LayoutResult, fonts: &'a FontContext, margin: f32) -> impl Fn(NodeId) -> bool + 'a {
+    let (index, scrolls) = (RefCell::default(), HashMap::new());
+    move |node| {
+        let start = lean_paint::Point::new(0.0, 0.0);
+        Places { doc, styles, layout, fonts, index: &index, scroll: (0.0, 0.0), start, scrolls: &scrolls }.is_near(node, margin)
+    }
 }
 
 /// The picture that an element shows, if it does not wait for being near the
@@ -543,9 +544,10 @@ pub(crate) fn load_images(
             let context = context.get_or_insert_with(FontContext::new);
             own.insert(layout_document(doc, styles, context, &NoImages, size))
         });
-        let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
+        let fonts = context.get_or_insert_with(FontContext::new);
+        let near = near(doc, styles, layout, fonts, opts.lazy_margin);
         for (node, request) in later {
-            if is_above(doc, layout, node, bottom) && seen.insert(key_of(&request)) {
+            if near(node) && seen.insert(key_of(&request)) {
                 let (asset, job) = image_job(request, opts);
                 submit(&fetcher, asset, job, &mut in_flight, &mut early_in_flight);
             }
