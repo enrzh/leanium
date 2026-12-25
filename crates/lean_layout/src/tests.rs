@@ -2646,6 +2646,26 @@ fn tables_grow_beyond_their_height() {
     assert_eq!((rect("c"), rect("d")), ((80.0, 220.0), (300.0, 20.0)));
 }
 
+/// The rows of a table that its container makes higher leave room for the
+/// captions.
+#[test]
+fn stretched_tables_have_room_for_captions() {
+    let p = page(
+        "<style>body{margin:0;font:16px/20px sans-serif} div{display:flex;height:200px}</style>
+         <div><table id=a cellspacing=0 cellpadding=0><caption>c<tr><td id=b>x</table>
+         <table id=c cellspacing=0 cellpadding=0><caption style='caption-side:bottom'>c<caption>d
+         <tr><td id=d>x</table></div>",
+    );
+    let rect = |id: &str| {
+        let mut all = p.doc.descendants(p.doc.root());
+        let node = all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id));
+        let r = p.out.node_rect(node.unwrap()).unwrap();
+        (r.y, r.height)
+    };
+    assert_eq!((rect("a"), rect("b")), ((0.0, 200.0), (20.0, 180.0)));
+    assert_eq!((rect("c"), rect("d")), ((0.0, 200.0), (20.0, 160.0)));
+}
+
 #[test]
 fn containers_settle() {
     let html = "<!doctype html><style>

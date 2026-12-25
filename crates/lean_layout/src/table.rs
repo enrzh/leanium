@@ -416,6 +416,14 @@ impl Engine<'_> {
         };
         caption(CaptionSide::Top, &mut y, self);
         let area_y = y;
+        // The style is about the height without the captions. One that comes
+        // from outside, as for a stretched item, is that of all together.
+        let mut h = h;
+        if h.is_some() && !g.captions.is_empty() && self.st(id).layout.height == Dim::Auto {
+            let mut under = 0.0;
+            caption(CaptionSide::Bottom, &mut under, self);
+            h = h.map(|h| (h - area_y - under).max(0.0));
+        }
 
         // Row heights.
         let mut heights: Vec<f32> = Vec::with_capacity(g.rows.len());
