@@ -3,8 +3,8 @@
 //! the next task or frame, so that none is lost and none takes its time again.
 #[macro_use]
 mod common;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::ops::{Deref, DerefMut};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
 use common::run;
@@ -14,11 +14,16 @@ use lean_js::{
     ModuleSource,
 };
 
-struct Host;
+/// Says of each script that is about to hang that it does.
+struct Host(Sender<()>);
 
 impl JsHost for Host {
     no_trusted_types!();
-    fn log(&mut self, _: LogLevel, _: &str) {}
+    fn log(&mut self, _: LogLevel, message: &str) {
+        if message == "hangs" {
+            self.0.send(()).unwrap();
+        }
+    }
     fn observes_layout(&mut self) -> bool {
         true
     }
@@ -30,42 +35,68 @@ impl JsHost for Host {
 
 const HTML: &str = "<!DOCTYPE html><head></head><body><div id=d></div><iframe></iframe></body>";
 
+struct Page {
+    js: JsRuntime,
+    hangs: Receiver<()>,
+}
+
+impl Deref for Page {
+    type Target = JsRuntime;
+    fn deref(&self) -> &JsRuntime {
+        &self.js
+    }
+}
+
+impl DerefMut for Page {
+    fn deref_mut(&mut self) -> &mut JsRuntime {
+        &mut self.js
+    }
+}
+
 /// A page with a frame. `wait(i)` does not return for the first `bad` numbers,
 /// and notes the others in `ran`.
-fn page(bad: usize) -> JsRuntime {
+fn page(bad: usize) -> Page {
+    let (hang, hangs) = channel();
+    let host = || Box::new(Host(hang.clone()));
     let doc = || lean_dom::parse_html(HTML.as_bytes(), None);
-    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host), doc(), "https://example.com/").unwrap();
+    let mut js = JsRuntime::new(JsConfig::default(), host(), doc(), "https://example.com/").unwrap();
     let element = find(&js, "iframe");
-    js.create_frame(FrameId::MAIN, element, FrameInit::new(Box::new(Host), doc(), "https://example.com/in")).unwrap();
-    run(&mut js, &format!("ran = []; d = document.getElementById('d'); wait = (i) => {{ if (i < {bad}) for (;;); ran.push(i) }}; 0"));
-    js
+    js.create_frame(FrameId::MAIN, element, FrameInit::new(host(), doc(), "https://example.com/in")).unwrap();
+    run(&mut js, &format!("ran = []; d = document.getElementById('d'); wait = (i) => {{ if (i < {bad}) {{ console.log('hangs'); for (;;); }} ran.push(i) }}; 0"));
+    Page { js, hangs }
 }
 
 fn find(js: &JsRuntime, tag: &str) -> NodeId {
     js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some(tag))).unwrap()
 }
 
-/// Interrupts what takes longer than 100 ms, and again after 50 ms each. Returns
-/// how often it had to.
-fn watched(js: &mut JsRuntime, f: impl FnOnce(&mut JsRuntime)) -> u32 {
+/// Interrupts each script that hangs, 30 ms after it has begun to. What is only
+/// slow, as on a busy machine, is left alone. Returns how many there were.
+fn watched(page: &mut Page, f: impl FnOnce(&mut JsRuntime)) -> u32 {
+    let Page { js, hangs } = page;
     let handle = js.interrupt_handle();
-    let (done, wait) = channel::<()>();
-    let count = AtomicU32::new(0);
-    std::thread::scope(|scope| {
-        let count = &count;
-        scope.spawn(move || {
-            let mut time = Duration::from_millis(100);
-            while wait.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
-                handle.interrupt();
-                count.fetch_add(1, Ordering::Relaxed);
-                time = Duration::from_millis(50);
+    let (done, ended) = channel::<()>();
+    let count = std::thread::scope(|scope| {
+        let watch = scope.spawn(move || {
+            let mut count = 0;
+            loop {
+                if hangs.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    std::thread::sleep(Duration::from_millis(30));
+                    handle.interrupt();
+                    count += 1;
+                } else if ended.try_recv() != Err(TryRecvError::Empty) {
+                    return count;
+                }
             }
         });
+        // Dropped if `f` panics too, or the thread would never end.
+        let done = done;
         f(js);
-        done.send(()).unwrap();
+        drop(done);
+        watch.join().unwrap()
     });
     js.clear_interrupt();
-    count.into_inner()
+    count
 }
 
 /// What the embedder does in a turn: a frame, then tasks.
@@ -81,7 +112,7 @@ const STARTS: [Start; 9] = [
     ("frames", "for (let i = 0; i < n; i++) requestAnimationFrame(() => wait(i))", |_, _| ()),
     ("rejections", "onunhandledrejection = (e) => wait(e.reason); for (let i = 0; i < n; i++) Promise.reject(i)", |_, _| ()),
     ("observers", "for (let i = 0; i < n; i++) new MutationObserver(() => wait(i)).observe(d, { attributes: true }); d.id = 'x'", |_, _| ()),
-    ("slots", "for (let i = 0; i < n; i++) { const h = document.createElement('div'); h.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'; h.shadowRoot.firstChild.onslotchange = () => wait(i); document.body.append(h); h.append('x') }", |_, _| ()),
+    ("slots", "const h = document.createElement('div'), root = h.attachShadow({ mode: 'open' }); document.body.append(h); for (let i = 0; i < n; i++) { const s = document.createElement('slot'), x = document.createElement('i'); s.name = x.slot = i; s.onslotchange = () => wait(i); root.append(s); h.append(x) }", |_, _| ()),
     ("sizes", "for (let i = 0; i < n; i++) new ResizeObserver(() => wait(i)).observe(d)", |_, _| ()),
     ("sights", "for (let i = 0; i < n; i++) new IntersectionObserver(() => wait(i)).observe(d)", |_, _| ()),
     ("elements", "customElements.define('x-y', class extends HTMLElement { connectedCallback() { wait(+this.id) } })", |js, n| {
@@ -143,8 +174,9 @@ fn many_that_do_not_return_take_no_longer_than_one() {
             });
             assert!(of_frame <= 3 && of_layout <= 3 && of_tasks <= 3, "{name}: {of_frame} {of_layout} {of_tasks}");
         }
-        // It is an ordinary page still.
-        assert_eq!(run(&mut js, "1 + 1"), "2", "{name}");
+        // It is an ordinary page still. Nobody watches now, so the callbacks
+        // that are left have to return.
+        assert_eq!(run(&mut js, "wait = () => 0; 1 + 1"), "2", "{name}");
     }
 }
 
