@@ -4955,3 +4955,114 @@ fn areas_on_the_screen() {
         assert_eq!(area.spans(container, own), want, "{value}");
     }
 }
+
+#[test]
+fn functions_about_anchors() {
+    let check = |property: &str, value: &str| check_declaration(property, value);
+    for (property, value, want) in [
+        ("top", "anchor(top)", "anchor(top)"),
+        ("top", "anchor(self-end --Foo)", "anchor(--Foo self-end)"),
+        ("left", "ANCHOR(--a 50%, 0)", "anchor(--a 50%, 0px)"),
+        ("left", "anchor(min(50%, 100%))", "anchor(calc(50%))"),
+        (
+            "top",
+            "calc((anchor(--a top) + anchor(--b bottom)) / 2)",
+            "calc(0.5 * (anchor(--a top) + anchor(--b bottom)))",
+        ),
+        (
+            "bottom",
+            "calc(anchor(--a left, 1px) + 10%)",
+            "calc(10% + anchor(--a left, 1px))",
+        ),
+        (
+            "top",
+            "anchor(--a top, anchor-size(width, calc(5px + 1%)))",
+            "anchor(--a top, anchor-size(width, calc(1% + 5px)))",
+        ),
+        ("width", "anchor-size()", "anchor-size()"),
+        ("width", "anchor-size(10px)", "anchor-size(10px)"),
+        ("margin-left", "anchor-size(--a)", "anchor-size(--a)"),
+        (
+            "max-height",
+            "anchor-size(self-inline --a, calc(1px + 5%))",
+            "anchor-size(--a self-inline, calc(5% + 1px))",
+        ),
+    ] {
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(check(property, value), want, "{property}: {value}");
+    }
+    let deep = format!("{}1px{}", "anchor(top, ".repeat(5000), ")".repeat(5000));
+    for (property, value) in [
+        ("top", "anchor()"),
+        ("top", "anchor(--a)"),
+        ("top", "anchor(foo top)"),
+        ("top", "anchor(--a width)"),
+        ("top", "anchor(--a top 1px)"),
+        ("top", "anchor(--a top, 1)"),
+        ("top", "anchor(--a top, auto)"),
+        ("top", "anchor(--a calc(50% + 1px))"),
+        ("top", "anchor(--a 2 * 20%)"),
+        ("top", deep.as_str()),
+        ("width", "anchor(--a top)"),
+        ("margin-top", "anchor(--a top)"),
+        ("width", "anchor-size(, 10px)"),
+        ("width", "anchor-size(--a,)"),
+        ("width", "anchor-size(--a, width)"),
+        ("padding-left", "anchor-size(--a width)"),
+        ("flex-basis", "anchor-size(--a width)"),
+    ] {
+        let short = &value[..value.len().min(60)];
+        let has = check(property, value);
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}: {short}");
+    }
+}
+
+#[test]
+fn answers_about_anchors() {
+    let px = |v| LengthOrAuto::Length(LengthPercentage::Px(v));
+    let with = |css: &str| {
+        let s = inline(css);
+        assert!(s.has_anchor_functions(), "{css}");
+        s.with_anchors(&mut |id, f| match (f.name.as_deref(), f.part) {
+            (Some("--none"), _) => None,
+            (_, AnchorPart::Side(AnchorSide::Top)) => {
+                Some(if id == PropertyId::Top { 7.0 } else { 0.0 })
+            }
+            (_, AnchorPart::Share(v)) => Some(v * 100.0),
+            (_, AnchorPart::Size(_)) => Some(-20.0),
+            _ => None,
+        })
+    };
+    for (css, want) in [
+        ("top: anchor(top)", px(7.0)),
+        ("top: anchor(25%)", px(25.0)),
+        ("top: calc(2 * anchor(top) + 1px)", px(15.0)),
+        ("top: anchor(--none top)", LengthOrAuto::Auto),
+        ("top: calc(1px + anchor(--none top))", LengthOrAuto::Auto),
+        ("top: anchor(--none top, anchor(top))", px(7.0)),
+        ("top: max(anchor(--none top, 3px), 2px)", px(3.0)),
+        (
+            "top: anchor(--none top, 10%)",
+            LengthOrAuto::Length(LengthPercentage::Percent(0.1)),
+        ),
+    ] {
+        assert_eq!(with(css).layout.top, want, "{css}");
+    }
+    let s = with(
+        "width: anchor-size(); max-width: anchor-size(--none); margin-left: anchor-size(--none)",
+    );
+    assert_eq!(s.layout.width, Size::Length(LengthPercentage::Px(0.0)));
+    assert_eq!(s.layout.max_width, Size::None);
+    assert_eq!(s.layout.margin_left, px(0.0));
+    assert!(!inline("top: 1px").has_anchor_functions());
+
+    // Before there is an answer, and with `zoom`.
+    let s = inline("top: calc(anchor(top, 10px) + 1px)");
+    assert_eq!(s.layout.top.resolve(0.0), Some(11.0));
+    let p = Page::new("<div id=x style='zoom: 2; top: calc(hypot(3px, anchor(top, 4px)))'>");
+    let zoomed = p.map.zoomed(&p.doc).unwrap();
+    let s = zoomed.get(p.node("x")).unwrap();
+    assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
+    let s = s.with_anchors(&mut |_, _| Some(8.0));
+    assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
+}

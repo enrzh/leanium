@@ -328,13 +328,13 @@ longhands! {
         /// Maximum height; `Size::None` for no limit.
         "max-height" max_height: Size = Size::None, MaxHeight, p::max_size;
         /// Margin.
-        "margin-top" margin_top: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginTop, p::length_or_auto;
+        "margin-top" margin_top: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginTop, p::margin;
         /// Margin.
-        "margin-right" margin_right: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginRight, p::length_or_auto;
+        "margin-right" margin_right: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginRight, p::margin;
         /// Margin.
-        "margin-bottom" margin_bottom: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginBottom, p::length_or_auto;
+        "margin-bottom" margin_bottom: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginBottom, p::margin;
         /// Margin.
-        "margin-left" margin_left: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginLeft, p::length_or_auto;
+        "margin-left" margin_left: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginLeft, p::margin;
         /// Padding.
         "padding-top" padding_top: LengthPercentage = LengthPercentage::ZERO, PaddingTop, p::positive;
         /// Padding.
@@ -344,13 +344,13 @@ longhands! {
         /// Padding.
         "padding-left" padding_left: LengthPercentage = LengthPercentage::ZERO, PaddingLeft, p::positive;
         /// Inset.
-        "top" top: LengthOrAuto = LengthOrAuto::Auto, Top, p::length_or_auto;
+        "top" top: LengthOrAuto = LengthOrAuto::Auto, Top, p::inset;
         /// Inset.
-        "right" right: LengthOrAuto = LengthOrAuto::Auto, Right, p::length_or_auto;
+        "right" right: LengthOrAuto = LengthOrAuto::Auto, Right, p::inset;
         /// Inset.
-        "bottom" bottom: LengthOrAuto = LengthOrAuto::Auto, Bottom, p::length_or_auto;
+        "bottom" bottom: LengthOrAuto = LengthOrAuto::Auto, Bottom, p::inset;
         /// Inset.
-        "left" left: LengthOrAuto = LengthOrAuto::Auto, Left, p::length_or_auto;
+        "left" left: LengthOrAuto = LengthOrAuto::Auto, Left, p::inset;
         /// Horizontal overflow. `Visible`/`Clip` never pair with a scrolling value.
         "overflow-x" overflow_x: Overflow = Overflow::Visible, OverflowX, p::overflow;
         /// Vertical overflow.

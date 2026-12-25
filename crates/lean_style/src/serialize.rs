@@ -68,6 +68,7 @@ fn calc(node: &CalcNode) -> String {
         CalcNode::Within(Within::FitContent, l) => format!("fit-content({})", length(l)),
         CalcNode::Within(Within::Stretch, l) => format!("stretch({})", length(l)),
         CalcNode::Math(m) => m.text(&calc),
+        CalcNode::Anchor(f) => f.to_css(),
     }
 }
 
@@ -79,7 +80,8 @@ pub(crate) fn length(l: &LengthPercentage) -> String {
             n @ (CalcNode::Min(_)
             | CalcNode::Max(_)
             | CalcNode::Within(..)
-            | CalcNode::Sized(_)) => calc(n),
+            | CalcNode::Sized(_)
+            | CalcNode::Anchor(_)) => calc(n),
             n @ CalcNode::Math(m) if m.is_function() => calc(n),
             // A percentage of nothing is only kept between two values.
             CalcNode::Linear { px, percent: 0.0 } => {

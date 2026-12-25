@@ -6,7 +6,9 @@ use std::mem::{discriminant, size_of};
 use std::ops::Deref;
 use std::rc::Rc;
 
+use crate::anchor::AnchorFn;
 use crate::calc::{self, Func};
+use crate::zoom::Zoom;
 
 /// What a style field needs so that equal groups can be shared: a hash that
 /// agrees with `==`, and the heap bytes it holds.
@@ -207,6 +209,16 @@ keywords! {
     PrintColorAdjust { Economy = "economy", Exact = "exact", }
     /// `forced-color-adjust`.
     ForcedColorAdjust { Auto = "auto", None = "none", PreserveParentColor = "preserve-parent-color", }
+    /// A side in `anchor()`.
+    AnchorSide {
+        Inside = "inside", Outside = "outside", Top = "top", Left = "left", Right = "right", Bottom = "bottom",
+        Start = "start", End = "end", SelfStart = "self-start", SelfEnd = "self-end", Center = "center",
+    }
+    /// A size in `anchor-size()`.
+    AnchorSize {
+        Width = "width", Height = "height", Block = "block", Inline = "inline",
+        SelfBlock = "self-block", SelfInline = "self-inline",
+    }
     /// `interpolate-size`.
     InterpolateSize { NumericOnly = "numeric-only", AllowKeywords = "allow-keywords", }
     /// An edge of `text-box-edge`.
@@ -568,6 +580,10 @@ pub enum CalcNode {
     Basis,
     /// Any other function or product of things with percentages.
     Math(Box<MathNode>),
+    /// `anchor()` or `anchor-size()`, which only layout knows. Until it says
+    /// so with [`with_anchors`](crate::ComputedStyle::with_anchors), this is
+    /// what stands in for it.
+    Anchor(Box<AnchorFn>),
 }
 
 /// A calculation that is not a sum of parts of the basis; see
@@ -753,6 +769,13 @@ impl CalcNode {
                 }
                 CalcNode::Math(m)
             }
+            CalcNode::Anchor(f) => {
+                let mut f = f.clone();
+                if let Some(LengthPercentage::Calc(n)) = &mut f.fallback {
+                    *n = Rc::new(n.with_basis(by));
+                }
+                CalcNode::Anchor(f)
+            }
             CalcNode::Linear { .. } | CalcNode::Within(..) | CalcNode::Sized(_) => self.clone(),
         }
     }
@@ -781,6 +804,14 @@ impl CalcNode {
                 }
             }
             CalcNode::Math(m) => m.parts_mut().into_iter().for_each(|n| n.widen(by)),
+            // It has grown, too, but not what stands in for it.
+            CalcNode::Anchor(f) => {
+                if let Some(l) = &mut f.fallback {
+                    l.zoom(1.0 / by);
+                }
+                let own = std::mem::replace(self, CalcNode::Basis);
+                *self = CalcNode::Scale(by, Box::new(own));
+            }
         }
     }
 }
@@ -822,7 +853,7 @@ impl MathNode {
         }
     }
 
-    fn parts_mut(&mut self) -> Vec<&mut CalcNode> {
+    pub(crate) fn parts_mut(&mut self) -> Vec<&mut CalcNode> {
         match &mut self.0 {
             Math::Times(a, b) | Math::Over(a, b) => vec![a, b],
             Math::Function(_, args) => args.iter_mut().collect(),
@@ -870,6 +901,7 @@ impl CalcNode {
             CalcNode::Sized(c) => c.resolve(0.0, basis),
             CalcNode::Basis => 0.0,
             CalcNode::Math(m) => calc::settle(m.of(basis.into())),
+            CalcNode::Anchor(f) => f.fallback.as_ref().map_or(0.0, |l| l.resolve(basis)),
         }
     }
 
@@ -885,7 +917,7 @@ impl CalcNode {
                 let min = matches!(self, CalcNode::Min(_));
                 calc::apply(if min { Func::Min } else { Func::Max }, &v)
             }
-            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis => {
+            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis | CalcNode::Anchor(_) => {
                 self.resolve(basis as f32).into()
             }
         }
@@ -909,6 +941,7 @@ impl CalcNode {
                 CalcNode::Scale(_, n) => n.bytes(),
                 CalcNode::Math(m) => m.parts().into_iter().map(CalcNode::bytes).sum(),
                 CalcNode::Within(_, l) => l.heap(),
+                CalcNode::Anchor(f) => size_of::<AnchorFn>() + f.fallback.heap(),
             }
     }
 
@@ -921,7 +954,9 @@ impl CalcNode {
             }
             CalcNode::Scale(_, n) => n.is_relative(),
             CalcNode::Math(m) => m.parts().into_iter().all(CalcNode::is_relative),
-            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis => false,
+            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis | CalcNode::Anchor(_) => {
+                false
+            }
         }
     }
 }

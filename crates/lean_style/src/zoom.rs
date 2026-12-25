@@ -147,7 +147,7 @@ impl Groups {
 }
 
 /// Something with lengths in it.
-trait Zoom {
+pub(crate) trait Zoom {
     fn zoom(&mut self, z: f32);
 }
 
@@ -211,6 +211,11 @@ impl Zoom for CalcNode {
                 }
             }
             CalcNode::Basis => {}
+            CalcNode::Anchor(f) => {
+                if let Some(l) = &mut f.fallback {
+                    l.zoom(z);
+                }
+            }
             // Lengths may be multiplied or divided in there, so it is the
             // whole that grows, for a basis that has not.
             CalcNode::Math(_) if z > 0.0 => {

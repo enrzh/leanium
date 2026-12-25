@@ -6,9 +6,15 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
-use crate::parse::{err, try_ident, try_word, Cx, Res};
+use crate::calc::linear;
+use crate::map::StyleMap;
+use crate::parse::{err, finite, to_lp, try_ident, try_word, Cx, Res};
+use crate::properties::{ComputedStyle, PropertyId};
 use crate::serialize::ident;
-use crate::values::{Direction, Field, List, WritingMode};
+use crate::values::{
+    AnchorSide, AnchorSize, CalcNode, Direction, Field, LengthOrAuto, LengthPercentage, List, Size,
+    SizeBasis, WritingMode,
+};
 
 /// Names in one `anchor-name` or `anchor-scope`; nobody has as many.
 const MAX_NAMES: usize = 64;
@@ -405,4 +411,245 @@ pub(crate) fn position_area(input: &mut Parser, _: &Cx) -> Res<PositionArea> {
 pub(crate) fn area_text(text: &str) -> Option<String> {
     let area = specified_area(&mut Parser::new(text)).ok()?;
     Some(area.to_css())
+}
+
+// ----- the functions -----
+
+/// `anchor()` or `anchor-size()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorFn {
+    /// The anchor, if it is not the one of `position-anchor`.
+    pub name: Option<Rc<str>>,
+    /// What of it is asked for.
+    pub part: AnchorPart,
+    /// What it is without that anchor, or where there is no answer.
+    pub(crate) fallback: Option<LengthPercentage>,
+}
+
+/// What an [`AnchorFn`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorPart {
+    /// `anchor()` with a word.
+    Side(AnchorSide),
+    /// `anchor()` with a percentage as a fraction, from the start on.
+    Share(f32),
+    /// `anchor-size()`. Without a word it is the size in the axis of the
+    /// property.
+    Size(Option<AnchorSize>),
+}
+
+impl AnchorFn {
+    pub(crate) fn to_css(&self) -> String {
+        let (function, part) = match self.part {
+            AnchorPart::Side(side) => ("anchor", Some(side.as_str().to_owned())),
+            AnchorPart::Share(v) => {
+                let part = crate::serialize::length(&LengthPercentage::Percent(v));
+                ("anchor", Some(part))
+            }
+            AnchorPart::Size(size) => ("anchor-size", size.map(|s| s.as_str().to_owned())),
+        };
+        let fallback = self.fallback.as_ref().map(crate::serialize::length);
+        function_text(function, self.name.as_deref(), part, fallback)
+    }
+}
+
+/// A function with the texts of what is in it.
+pub(crate) fn function_text(
+    function: &str,
+    name: Option<&str>,
+    part: Option<String>,
+    fallback: Option<String>,
+) -> String {
+    let first: Vec<String> = name.map(ident).into_iter().chain(part).collect();
+    let mut all = Vec::new();
+    if !first.is_empty() {
+        all.push(first.join(" "));
+    }
+    all.extend(fallback);
+    format!("{function}({})", all.join(", "))
+}
+
+/// Whether there is such a function anywhere in it.
+fn asks(n: &CalcNode) -> bool {
+    match n {
+        CalcNode::Anchor(_) => true,
+        CalcNode::Linear { .. } | CalcNode::Basis => false,
+        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => v.iter().any(asks),
+        CalcNode::Scale(_, n) => asks(n),
+        CalcNode::Math(m) => m.parts().into_iter().any(asks),
+        CalcNode::Within(_, l) => length_asks(l),
+        CalcNode::Sized(c) => {
+            let (basis, value) = c.parts();
+            asks(value) || matches!(basis, SizeBasis::Size(s) if size_asks(s))
+        }
+    }
+}
+
+#[inline]
+fn length_asks(l: &LengthPercentage) -> bool {
+    matches!(l, LengthPercentage::Calc(n) if asks(n))
+}
+
+#[inline]
+fn size_asks(s: &Size) -> bool {
+    matches!(s, Size::Length(l) if length_asks(l))
+}
+
+#[inline]
+fn side_asks(l: &LengthOrAuto) -> bool {
+    matches!(l, LengthOrAuto::Length(l) if length_asks(l))
+}
+
+/// The answers to the functions in one property.
+type Find<'a> = &'a mut dyn FnMut(&AnchorFn) -> Option<f32>;
+
+/// Puts the answers in, or what stands in for them. False if there is a
+/// function with neither: then the whole value is that of no declaration.
+fn answer(n: &mut CalcNode, find: Find) -> bool {
+    let new = match n {
+        CalcNode::Linear { .. } | CalcNode::Basis => return true,
+        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+            return v.iter_mut().all(|n| answer(n, find));
+        }
+        CalcNode::Scale(_, n) => return answer(n, find),
+        CalcNode::Math(m) => return m.parts_mut().into_iter().all(|n| answer(n, find)),
+        CalcNode::Within(_, l) => return answer_length(l, find),
+        CalcNode::Sized(c) => {
+            let (basis, value) = c.parts_mut();
+            return answer(value, find)
+                && match basis {
+                    SizeBasis::Size(Size::Length(l)) => answer_length(l, find),
+                    _ => true,
+                };
+        }
+        CalcNode::Anchor(f) => match find(f) {
+            Some(v) => linear(finite(v), 0.0),
+            None => {
+                let Some(l) = &mut f.fallback else {
+                    return false;
+                };
+                if !answer_length(l, find) {
+                    return false;
+                }
+                l.node()
+            }
+        },
+    };
+    *n = new;
+    true
+}
+
+fn answer_length(l: &mut LengthPercentage, find: Find) -> bool {
+    let LengthPercentage::Calc(n) = l else {
+        return true;
+    };
+    let mut own = (**n).clone();
+    if !answer(&mut own, find) {
+        return false;
+    }
+    // Without a percentage left it is as good as a plain length.
+    *l = match is_plain(&own) {
+        true => LengthPercentage::Px(finite(own.resolve(0.0))),
+        false => to_lp(own),
+    };
+    true
+}
+
+fn is_plain(n: &CalcNode) -> bool {
+    match n {
+        CalcNode::Linear { percent, .. } => *percent == 0.0,
+        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => v.iter().all(is_plain),
+        CalcNode::Scale(_, n) => is_plain(n),
+        CalcNode::Math(m) => m.parts().into_iter().all(is_plain),
+        CalcNode::Basis | CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Anchor(_) => false,
+    }
+}
+
+impl ComputedStyle {
+    /// Whether a size, a margin or an inset has `anchor()` or `anchor-size()`
+    /// in it.
+    pub fn has_anchor_functions(&self) -> bool {
+        let b = &*self.layout;
+        [&b.top, &b.right, &b.bottom, &b.left]
+            .into_iter()
+            .any(side_asks)
+            || [&b.width, &b.height, &b.min_width, &b.min_height]
+                .into_iter()
+                .any(size_asks)
+            || [&b.max_width, &b.max_height].into_iter().any(size_asks)
+            || [
+                &b.margin_top,
+                &b.margin_right,
+                &b.margin_bottom,
+                &b.margin_left,
+            ]
+            .into_iter()
+            .any(side_asks)
+    }
+
+    /// The style with a length in the place of each such function. `find`
+    /// gives it in px, or `None` if there is no such anchor or it has no such
+    /// side; then it is what stands in for it. Without that the property has
+    /// its initial value.
+    pub fn with_anchors(
+        &self,
+        find: &mut dyn FnMut(PropertyId, &AnchorFn) -> Option<f32>,
+    ) -> ComputedStyle {
+        let mut out = self.clone();
+        if !self.has_anchor_functions() {
+            return out;
+        }
+        let b = Rc::make_mut(&mut out.layout);
+        for (l, id) in [
+            (&mut b.top, PropertyId::Top),
+            (&mut b.right, PropertyId::Right),
+            (&mut b.bottom, PropertyId::Bottom),
+            (&mut b.left, PropertyId::Left),
+        ] {
+            if let LengthOrAuto::Length(v) = l {
+                if !answer_length(v, &mut |f| find(id, f)) {
+                    *l = LengthOrAuto::Auto;
+                }
+            }
+        }
+        for (l, id) in [
+            (&mut b.margin_top, PropertyId::MarginTop),
+            (&mut b.margin_right, PropertyId::MarginRight),
+            (&mut b.margin_bottom, PropertyId::MarginBottom),
+            (&mut b.margin_left, PropertyId::MarginLeft),
+        ] {
+            if let LengthOrAuto::Length(v) = l {
+                if !answer_length(v, &mut |f| find(id, f)) {
+                    *v = LengthPercentage::ZERO;
+                }
+            }
+        }
+        for (s, id, initial) in [
+            (&mut b.width, PropertyId::Width, Size::Auto),
+            (&mut b.height, PropertyId::Height, Size::Auto),
+            (&mut b.min_width, PropertyId::MinWidth, Size::Auto),
+            (&mut b.min_height, PropertyId::MinHeight, Size::Auto),
+            (&mut b.max_width, PropertyId::MaxWidth, Size::None),
+            (&mut b.max_height, PropertyId::MaxHeight, Size::None),
+        ] {
+            if let Size::Length(v) = s {
+                if !answer_length(v, &mut |f| find(id, f)) {
+                    *s = initial;
+                } else if let LengthPercentage::Px(v) = v {
+                    *v = v.max(0.0);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl StyleMap {
+    /// Whether any box may be placed or sized by another one that is its
+    /// anchor. Looks at each style once.
+    pub fn has_anchors(&self) -> bool {
+        self.styles()
+            .iter()
+            .any(|s| !s.extra().position_area.is_none() || s.has_anchor_functions())
+    }
 }
