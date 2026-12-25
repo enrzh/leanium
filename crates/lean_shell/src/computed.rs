@@ -5,7 +5,8 @@
 
 use lean_paint::Affine;
 use lean_style::{
-    ComputedStyle, Display, LengthOrAuto, LengthPercentage, LineHeight, Position, TransformOp,
+    ComputedStyle, Direction, Display, LengthOrAuto, LengthPercentage, LineHeight, Position,
+    TransformOp, WritingMode,
 };
 
 /// What layout has made of an element, as far as it is known.
@@ -70,13 +71,96 @@ fn insets(s: &ComputedStyle) -> [&LengthOrAuto; 4] {
     [&l.top, &l.right, &l.bottom, &l.left]
 }
 
-/// Whether the inset of a side is a part of something with a known size. The
-/// height around a box that is not taken out of the flow may depend on it.
+/// The sides that an inset property is about, also by a logical name: one, start
+/// and end, or all four.
+fn inset_sides(s: &ComputedStyle, property: &str) -> Option<Vec<usize>> {
+    if let Some(i) = side_of(property, "") {
+        return Some(vec![i]);
+    }
+    let name = property.strip_prefix("inset")?;
+    let rtl = s.text.direction == Direction::Rtl;
+    let (block, inline) = match s.text.writing_mode {
+        WritingMode::HorizontalTb => (0, 3),
+        WritingMode::VerticalRl | WritingMode::SidewaysRl => (1, 0),
+        WritingMode::VerticalLr => (3, 0),
+        WritingMode::SidewaysLr => (3, 2),
+    };
+    let inline = if rtl { across(inline) } else { inline };
+    Some(match name {
+        "" => vec![0, 1, 2, 3],
+        "-block" => vec![block, across(block)],
+        "-block-start" => vec![block],
+        "-block-end" => vec![across(block)],
+        "-inline" => vec![inline, across(inline)],
+        "-inline-start" => vec![inline],
+        "-inline-end" => vec![across(inline)],
+        _ => return None,
+    })
+}
+
+/// The opposite side.
+fn across(side: usize) -> usize {
+    (side + 2) % 4
+}
+
+fn is_out_of_flow(s: &ComputedStyle) -> bool {
+    matches!(s.layout.position, Position::Absolute | Position::Fixed)
+}
+
+/// Whether what an inset in percent refers to is known. The height around a box
+/// in the flow may depend on what is in it, and then the percentage counts as
+/// `auto`; nobody says so here.
 fn has_basis(s: &ComputedStyle, side: usize) -> bool {
-    match s.layout.position {
-        Position::Absolute | Position::Fixed => true,
-        Position::Relative | Position::Sticky => side % 2 == 1,
-        _ => false,
+    is_out_of_flow(s) || s.layout.position != Position::Static && side % 2 == 1
+}
+
+/// Whether the resolved value of an inset is not just what is written.
+fn is_inset_sized(s: &ComputedStyle, side: usize) -> bool {
+    if matches!(s.layout.display, Display::None | Display::Contents) {
+        return false;
+    }
+    let (own, other) = (insets(s)[side], insets(s)[across(side)]);
+    match own {
+        LengthOrAuto::Length(l) => is_relative(l) && has_basis(s, side),
+        LengthOrAuto::Auto => match s.layout.position {
+            Position::Relative => true,
+            // Without both, it is where it would be in the flow, see `used_inset`.
+            Position::Absolute | Position::Fixed => *other != LengthOrAuto::Auto,
+            _ => false,
+        },
+    }
+}
+
+/// The used value of an inset, which is its resolved one (CSSOM section 9).
+/// `None` if the computed one is: without a box, for `auto` in the flow, and for
+/// what is not known here.
+///
+/// SEAM: an absolutely positioned box with `auto` on both sides is at its static
+/// position. Only layout knows where that is in the containing block.
+fn used_inset(s: &ComputedStyle, side: usize, used: Used) -> Option<f32> {
+    let (own, other) = (insets(s)[side], insets(s)[across(side)]);
+    let along = |v: (f32, f32)| if side % 2 == 1 { v.0 } else { v.1 };
+    let value = |l: &LengthPercentage| match l {
+        LengthPercentage::Px(v) => Some(*v),
+        _ => used.around.filter(|_| has_basis(s, side)).map(|a| l.resolve(along(a))),
+    };
+    match (own, other) {
+        // Also if there are too many: then it is as computed, but for percentages.
+        (LengthOrAuto::Length(l), _) => value(l),
+        (_, other) if s.layout.position == Position::Relative => {
+            used.size?;
+            match other {
+                LengthOrAuto::Auto => Some(0.0),
+                LengthOrAuto::Length(l) => value(l).map(|v| -v),
+            }
+        }
+        (_, LengthOrAuto::Length(l)) if is_out_of_flow(s) => {
+            let (around, size) = (used.around?, used.size?);
+            // Margins that are `auto` are zero then, and percentages are of the width.
+            let margin = |i: usize| margins(s)[i].resolve(around.0).unwrap_or(0.0);
+            Some(along(around) - value(l)? - along(size) - margin(side) - margin(across(side)))
+        }
+        _ => None,
     }
 }
 
@@ -104,7 +188,7 @@ pub(crate) fn is_sized(s: &ComputedStyle, property: &str) -> bool {
         _ => {
             side_of(property, "padding-").is_some_and(|i| is_relative(paddings(s)[i]))
                 || side_of(property, "margin-").is_some_and(|i| depends(margins(s)[i]))
-                || side_of(property, "").is_some_and(|i| has_basis(s, i) && depends(insets(s)[i]))
+                || inset_sides(s, property).is_some_and(|all| all.into_iter().any(|i| is_inset_sized(s, i)))
         }
     }
 }
@@ -142,12 +226,11 @@ fn used_value(s: &ComputedStyle, property: &str, used: Used, moves: bool) -> Opt
         _ => used.padding.map(|p| px(p[i])),
     };
     // Vertical margins refer to the width as well.
-    let resolved = |l: &LengthOrAuto, basis: fn((f32, f32)) -> f32| match l {
+    let margin = |i: usize| match margins(s)[i] {
         LengthOrAuto::Auto => Some("auto".into()),
         LengthOrAuto::Length(LengthPercentage::Px(v)) => Some(px(*v)),
-        LengthOrAuto::Length(l) => used.around.map(|a| px(l.resolve(basis(a)))),
+        LengthOrAuto::Length(l) => used.around.map(|a| px(l.resolve(a.0))),
     };
-    let margin = |i: usize| resolved(margins(s)[i], |a| a.0);
     let all = |of: &dyn Fn(usize) -> Option<String>| Some(sides([of(0)?, of(1)?, of(2)?, of(3)?]));
     Some(match property {
         "width" => return used_size(true),
@@ -185,8 +268,16 @@ fn used_value(s: &ComputedStyle, property: &str, used: Used, moves: bool) -> Opt
             if let Some(i) = side_of(property, "margin-") {
                 return margin(i);
             }
-            let i = side_of(property, "").filter(|i| has_basis(s, *i))?;
-            return resolved(insets(s)[i], if i % 2 == 1 { |a| a.0 } else { |a| a.1 });
+            let sides_of = inset_sides(s, property)?;
+            let inset = |i: usize| used_inset(s, i, used).map(px).or_else(|| lean_style::property_value(s, SIDES[i]));
+            match sides_of[..] {
+                [i] => return inset(i),
+                [start, end] => {
+                    let (start, end) = (inset(start)?, inset(end)?);
+                    if start == end { start } else { format!("{start} {end}") }
+                }
+                _ => return all(&inset),
+            }
         }
     })
 }
@@ -244,5 +335,112 @@ mod tests {
             assert_eq!(got.unwrap_or_default(), want, "{property}");
         }
         assert_eq!(computed_value(s, "width", Used::default(), false).as_deref(), Some("50%"));
+    }
+
+    /// In a box of 400 by 200 there is one of 50 by 20. Each line: its style, the
+    /// properties, and their values.
+    fn resolves(cases: &[(&str, &str, &str)], used: Used) {
+        for (style, properties, want) in cases {
+            let doc = lean_dom::parse_html(format!("<p style='margin:0;{style}'>").as_bytes(), None);
+            let p = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(lean_dom::atoms::P)).unwrap();
+            let styles = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+            let s = styles.get(p).unwrap();
+            let got: Vec<_> = properties.split(' ').map(|n| computed_value(s, n, used, false).unwrap_or_default()).collect();
+            assert_eq!(got.join(" | "), *want, "{style}: {properties}");
+        }
+    }
+
+    const BOX: Used = Used { size: Some((50.0, 20.0)), padding: None, around: Some((400.0, 200.0)) };
+    const ALL: &str = "top right bottom left";
+
+    #[test]
+    fn insets_out_of_the_flow() {
+        for position in ["absolute", "fixed"] {
+            let style = |rest: &str| format!("position:{position};{rest}");
+            for (rest, want) in [
+                ("top:1px;right:4px;bottom:3px;left:2px", "1px | 4px | 3px | 2px"),
+                ("top:10%;right:75%;bottom:50%;left:25%", "20px | 300px | 100px | 100px"),
+                ("top:calc(10% - 1px);right:75%;bottom:50%;left:25%", "19px | 300px | 100px | 100px"),
+                // Too many: as computed.
+                ("inset:100%;width:0;height:0", "200px | 400px | 200px | 400px"),
+                // One side follows from the other.
+                ("top:1px;left:2px", "1px | 348px | 179px | 2px"),
+                ("bottom:3px;right:4px", "177px | 4px | 3px | 346px"),
+                ("bottom:10%;right:10%", "160px | 40px | 20px | 310px"),
+                ("top:-5px;left:500px", "-5px | -150px | 185px | 500px"),
+                ("top:0;left:0;margin:5px 10% 7px auto", "0px | 310px | 168px | 0px"),
+                // Only layout knows these.
+                ("", "auto | auto | auto | auto"),
+                ("top:0", "0px | auto | 180px | auto"),
+                ("top:0;left:0;direction:rtl;writing-mode:vertical-rl", "0px | 350px | 180px | 0px"),
+            ] {
+                resolves(&[(style(rest).as_str(), ALL, want)], BOX);
+            }
+        }
+    }
+
+    #[test]
+    fn insets_in_the_flow() {
+        let cases = [
+            ("position:relative", ALL, "0px | 0px | 0px | 0px"),
+            ("position:relative;top:1px;left:2px", ALL, "1px | -2px | -1px | 2px"),
+            ("position:relative;bottom:3px;right:4px", ALL, "-3px | 4px | 3px | -4px"),
+            ("position:relative;top:1px;right:4px;bottom:3px;left:2px;direction:rtl", ALL, "1px | 4px | 3px | 2px"),
+            ("position:relative;display:inline;left:75%", "left right", "300px | -300px"),
+            // The height may depend on what is in it.
+            ("position:relative;top:10%", "top bottom", "10% | auto"),
+            ("position:sticky;top:1px;left:25%", ALL, "1px | auto | auto | 100px"),
+            ("position:static;top:1px;left:25%", ALL, "1px | auto | auto | 25%"),
+        ];
+        resolves(&cases, BOX);
+    }
+
+    #[test]
+    fn insets_without_a_box() {
+        for position in ["absolute", "fixed", "relative", "sticky", "static"] {
+            let style = format!("position:{position};top:1px;left:25%");
+            resolves(&[(style.as_str(), ALL, "1px | auto | auto | 25%")], Used::default());
+        }
+    }
+
+    #[test]
+    fn insets_by_logical_names() {
+        const NAMES: &str = "inset-block-start inset-block-end inset-inline-start inset-inline-end";
+        let of = |rest: &str| format!("position:absolute;top:1px;left:2px;{rest}");
+        for (rest, want) in [
+            ("", "1px | 179px | 2px | 348px"),
+            ("direction:rtl", "1px | 179px | 348px | 2px"),
+            ("writing-mode:vertical-lr", "2px | 348px | 1px | 179px"),
+            ("writing-mode:vertical-rl;direction:rtl", "348px | 2px | 179px | 1px"),
+            ("writing-mode:sideways-lr", "2px | 348px | 179px | 1px"),
+        ] {
+            resolves(&[(of(rest).as_str(), NAMES, want)], BOX);
+        }
+        resolves(&[(of("").as_str(), "inset inset-block inset-inline", "1px 348px 179px 2px | 1px 179px | 2px 348px")], BOX);
+        resolves(&[("position:relative", "inset inset-block", "0px | 0px")], BOX);
+    }
+
+    /// Layout is asked only where it has something to say.
+    #[test]
+    fn which_insets_need_a_layout() {
+        for (style, property, want) in [
+            ("position:absolute;top:1px", "top", false),
+            ("position:absolute;top:1px", "bottom", true),
+            ("position:absolute;top:1px", "left", false),
+            ("position:absolute;top:1px", "inset", true),
+            ("position:absolute;top:1%", "inset-block-start", true),
+            ("position:relative", "top", true),
+            ("position:relative;top:1%", "top", false),
+            ("position:sticky;left:1%", "left", true),
+            ("position:sticky", "left", false),
+            ("top:1%", "top", false),
+            ("position:relative;display:none", "top", false),
+            ("position:absolute;left:1%;display:contents", "left", false),
+        ] {
+            let doc = lean_dom::parse_html(format!("<p style='{style}'>").as_bytes(), None);
+            let p = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(lean_dom::atoms::P)).unwrap();
+            let styles = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+            assert_eq!(is_sized(styles.get(p).unwrap(), property), want, "{style}: {property}");
+        }
     }
 }

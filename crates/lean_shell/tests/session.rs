@@ -1852,6 +1852,25 @@ fn a_page_learns_only_where_the_user_goes() {
     });
 }
 
+/// `top`, `right`, `bottom` and `left` as scripts see them, for one layout.
+#[test]
+fn insets_are_what_layout_makes_of_them() {
+    let html = "<style>#o { position: relative; width: 400px; height: 200px; padding: 5px; border: 3px solid } #o * { margin: 0 }</style>
+        <div id=o><p id=a style='position:absolute;width:50px;height:20px;padding:1px;border:2px solid;margin:4px;bottom:3px;left:10%'></p>
+        <p id=r style='position:relative;left:25%'>x</p><span id=i style='position:relative;top:7px'>x</span>
+        <p id=n style='position:relative;display:none;left:25%'></p><p id=s style='position:sticky;top:2px'>x</p></div><script>1</script>";
+    with(html, |p| {
+        p.eval("const of = (e) => ['top', 'right', 'bottom', 'left'].map((n) => getComputedStyle(e)[n]).join(' '); 1");
+        let before = p.s.generation();
+        // The area for `a` is 410 by 210, with 66 + 8 by 26 + 8 for `a` itself.
+        let got = p.eval("a.style.width = '60px'; [a, r, i, n, s].map(of).join('|')");
+        assert_eq!(got, "173px 295px 3px 41px|0px -100px 0px 100px|7px 0px -7px 0px|auto auto auto 25%|2px auto auto auto");
+        assert!(p.s.generation() <= before + 1);
+        // Without a document around it there is nothing.
+        assert_eq!(p.eval("of(document.createElement('p')).trim()"), "");
+    });
+}
+
 /// What is skipped as it is far away stays so while the user types.
 #[test]
 fn a_search_does_not_show_what_is_skipped() {
