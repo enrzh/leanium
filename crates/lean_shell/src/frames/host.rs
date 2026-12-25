@@ -233,5 +233,7 @@ impl Drop for FarPage {
     fn drop(&mut self) {
         // Its thread ends by itself, also out of a script.
         self.mail.end();
+        // Group and mailbox hold each other.
+        self.group.remove(self.me);
     }
 }

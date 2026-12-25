@@ -210,8 +210,10 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// What the wheel moves, and whether that is the frame itself.
     gesture: Option<(u32, Instant, bool)>,
-    /// For the window.
+    /// For the window, and movements of the wheel that no frame wants, with their
+    /// numbers.
     out: Vec<Update>,
+    unused: Vec<(u64, Update)>,
     /// Frames that look different.
     changed: BTreeSet<u32>,
 }
@@ -249,6 +251,7 @@ impl Far {
             scroll: (0.0, 0.0),
             gesture: None,
             out: Vec::new(),
+            unused: Vec::new(),
             changed: BTreeSet::new(),
         }
     }
@@ -529,6 +532,8 @@ impl Far {
             match process {
                 Ok(mut process) => {
                     process.loading = self.loading.clone();
+                    // One that does not read must not hold the page up.
+                    process.patience = Duration::ZERO;
                     // Else nobody needs it any more.
                     if let Some(site) = self.sites.iter_mut().find(|s| s.number == number) {
                         site.port = Some(process.port.clone());
@@ -713,7 +718,7 @@ impl Far {
                     at.elapsed() < PASSED_ON && matches!(c, Command::Wheel { point, .. } if place(point).is_some())
                 };
                 let Some(at) = self.recent.iter().position(same) else { return };
-                let Some((_, _, Command::Wheel { point, delta, mods, notched })) = self.recent.remove(at) else { return };
+                let Some((turn, _, Command::Wheel { point, delta, mods, notched })) = self.recent.remove(at) else { return };
                 let Some((point, _)) = place(&point) else { return };
                 let state = frame.state;
                 let moves = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
@@ -723,7 +728,7 @@ impl Far {
                 let inside = going.unwrap_or(able || state.wheel);
                 self.gesture = Some((number, Instant::now(), inside));
                 if !inside {
-                    return self.out.push(Update::WheelDefault { delta, notched });
+                    return self.unused.push((turn | LATE, Update::WheelDefault { delta, notched }));
                 }
                 Command::Wheel { point, delta, mods, notched }
             }
@@ -988,6 +993,9 @@ impl Remote<'_> {
     /// Looks after the far frames of the page.
     pub(super) fn attend(&mut self, post: &Post) {
         self.far.step();
+        for (about, update) in std::mem::take(&mut self.far.unused) {
+            post.send(PageEvent::Update(about, update));
+        }
         if !self.far.out.is_empty() {
             // The keyboard goes past the page, so its last number is too old.
             let about = self.process.mailbox.lock().done.max(self.passed);

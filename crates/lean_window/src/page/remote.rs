@@ -177,6 +177,8 @@ struct Process {
     /// Killed when this is dropped.
     _helper: Helper,
     port: Port,
+    /// How long [`Process::send`] waits for it to read.
+    patience: Duration,
     from: mpsc::Receiver<(u64, Up)>,
     /// What came while something else was waited for.
     backlog: VecDeque<(u64, Up)>,
@@ -233,6 +235,7 @@ impl Process {
         Ok(Process {
             _helper: helper,
             port,
+            patience: GREETING,
             from: queue,
             backlog: VecDeque::new(),
             mailbox: mailbox.clone(),
@@ -251,7 +254,7 @@ impl Process {
     /// page is dropped.
     fn send(&self, about: u64, message: Down) -> Result<(), String> {
         let message: FromBrowser<Down> = Sent::Own(message);
-        let end = Instant::now() + GREETING;
+        let end = Instant::now() + self.patience;
         loop {
             match self.port.send(about, &message) {
                 Err(SendError::Full) if Instant::now() < end && !self.mailbox.lock().quit => {

@@ -74,6 +74,9 @@ const PICTURES: usize = 16 << 20;
 const AHEAD: u32 = 4;
 /// A page whose next timer is at least this far away counts as quiet.
 const QUIET: Duration = Duration::from_millis(50);
+/// In the number of an update: it may come after the page was done with that command.
+pub(crate) const LATE: u64 = 1 << 63;
+
 /// Counting the memory of a page takes about a millisecond, so it is not done
 /// more often than this,
 const REPORTS: Duration = Duration::from_secs(1);

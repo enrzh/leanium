@@ -2402,8 +2402,13 @@ impl Browser {
             Update::WheelDefault { delta, notched } => {
                 // The answer may come too late.
                 if let Some(s) = t.shown.as_mut().filter(|_| !from_loading) {
-                    if let Some(i) = s.wheel.iter().position(|w| w.0 == command) {
+                    let (number, late) = (command & !crate::page::LATE, command & crate::page::LATE != 0);
+                    let waits = s.wheel.iter().position(|w| w.0 == number);
+                    if let Some(i) = waits {
                         s.wheel.remove(i);
+                    }
+                    // A far frame leaves it to the page when that is done with it.
+                    if waits.is_some() || late && number <= s.heard {
                         if active {
                             self.scroll_now(delta, notched, now);
                         }
