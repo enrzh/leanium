@@ -587,7 +587,8 @@ fn most_tracks(list: &[GridTrack]) -> usize {
             }
         }
     }
-    tracks.min(MAX_TRACKS) + names.min(MAX_NAMES)
+    // A name takes about an eighth of what a track does.
+    tracks.min(MAX_TRACKS) + names.min(MAX_NAMES) / 8
 }
 
 /// Adds names to those of a line, as long as there are some `left`. A line has
