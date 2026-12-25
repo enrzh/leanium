@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
+use lean_ipc::far_frame::Word;
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
@@ -23,11 +24,13 @@ use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
-use lean_paint::{Color, DecodedImages, DeviceRect, RasterAssets, Rasterizer, Rect};
+use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, RasterAssets, Rasterizer, Rect};
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
+use lean_shell::security::Judge;
 use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
 use lean_shell::Viewport;
+use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
 use lean_window::hand;
 use lean_window::scene::{row_area, Geometry};
@@ -226,6 +229,8 @@ fn serve() -> Result<(), String> {
     });
     let open = match messages.recv() {
         Ok(Heard::Browser(_, Down::Open(open))) => open,
+        // It is for frames of pages in other processes.
+        Ok(Heard::Browser(about, first @ Down::Far(_))) => return show_far((about, first), &port, (&messages, bell), dialogs, requests),
         Ok(Heard::End) => return Ok(()),
         Ok(_) => return Err("no document to begin with".into()),
         Err(_) => return Ok(()),
@@ -250,6 +255,46 @@ fn viewport(window: Window) -> Viewport {
     Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale }
 }
 
+/// Has what the documents of the process need asked of the browser.
+fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
+    let asks = port.clone();
+    judge.fetch_through(move |want| requests.ask(&asks, want));
+    let tells = port.clone();
+    judge.tell_policies(move |document, meta| {
+        // If it cannot be said, the connection is over, and with it all requests.
+        let _ = send(&tells, 0, Up::Meta(document, meta));
+    });
+    let line = port.clone();
+    far::connect(move |about, message| send(&line, about, message).is_ok());
+}
+
+/// Shows frames of pages in other processes until the browser ends this one. They
+/// have threads of their own.
+fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
+    let client = Arc::new(Client::new(ClientConfig::default()));
+    connect(&Judge::of_nobody(&client)?, port, requests);
+    let rung = Arc::new(AtomicBool::new(false));
+    let ringing = rung.clone();
+    let ring = Arc::new(move || {
+        if !ringing.swap(true, Ordering::AcqRel) {
+            let _ = bell.send(Heard::Bell);
+        }
+    });
+    let says = port.clone();
+    let say = Arc::new(move |about, message| send(&says, about, message));
+    let rasterizer = Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES));
+    let mut rooms = Rooms::new(client, dialogs, rasterizer, ring, say);
+    rooms.hear(first.0, first.1)?;
+    loop {
+        rooms.tell()?;
+        match messages.recv() {
+            Ok(Heard::Browser(about, message)) => rooms.hear(about, message)?,
+            Ok(Heard::Bell) => rung.store(false, Ordering::Release),
+            Ok(Heard::End) | Err(_) => return Ok(()),
+        }
+    }
+}
+
 fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
@@ -263,16 +308,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     let fragment = open.url.split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
-    let asks = port.clone();
-    let judge = arrived.judge();
-    judge.fetch_through(move |want| requests.ask(&asks, want));
-    let tells = port.clone();
-    judge.tell_policies(move |document, meta| {
-        // If it cannot be said, the connection is over, and with it all requests.
-        let _ = send(&tells, 0, Up::Meta(document, meta));
-    });
-    let line = port.clone();
-    far::connect(move |about, message| send(&line, about, message).is_ok());
+    connect(&arrived.judge(), port, requests);
+    far::write_acts(hand::act);
     let cancel = Cancel::default();
     let mut session = PageSession::open(&mut arrived, fragment.as_deref(), None, true, &cancel).ok_or("cancelled")?;
     // One ring is enough until the page has heard it.
@@ -290,6 +327,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         window,
         rasterizer: Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES)),
         laid: None,
+        places: Vec::new(),
         marks: Marks::default(),
         generation: 0,
         unsent: true,
@@ -352,6 +390,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
             Some((_, Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
+            // About a frame that is gone.
+            Some((_, Down::Far(_))) => {}
             Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_))) => {}
             None => {}
         }
@@ -369,6 +409,8 @@ struct Page<'a, 'p> {
     rasterizer: Rasterizer,
     /// The layout that was sent last.
     laid: Option<Laid>,
+    /// Where frames were then that other processes show.
+    places: Vec<(u32, [f32; 4])>,
     /// What was sent last of what is drawn over the page.
     marks: Marks,
     /// The one of the session that it is of.
@@ -422,6 +464,11 @@ impl Page<'_, '_> {
             let laid = measure(&self.session, self.window);
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
+            let places: Vec<_> = self.session.far_frames().into_iter().map(|(n, r)| (n, [r.x, r.y, r.width, r.height])).collect();
+            if places != self.places {
+                send(self.port, 0, Up::Far(Word::Places(places.clone())))?;
+                self.places = places;
+            }
             send(self.port, 0, Up::Laid(laid.clone()))?;
             self.laid = Some(laid);
         }
@@ -511,21 +558,37 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, lai
     let recorded = (height > 0).then(|| {
         let area = row_area(&geometry, row);
         let view = View { viewport: Rect::new(0.0, 0.0, window.width, window.height), clip: area, fixed: false };
+        let has_far = session.far_frames().iter().any(|(_, r)| r.y < area.bottom() && r.bottom() > area.y);
         session.paint(|result, fonts, images| {
             let mut list = result.display_view(fonts, &view);
+            let white = has_far.then(|| {
+                let mut list = result.display_view(fonts, &view);
+                session.nest_frames_on_white(&mut list);
+                let assets = RasterAssets::new(&list, fonts, images);
+                (list, assets)
+            });
             session.nest_frames(&mut list);
             let assets = RasterAssets::new(&list, fonts, images);
-            (list, assets)
+            (list, assets, white)
         })
     });
     let [_, r, g, b] = laid.background.to_be_bytes();
-    let pixmap = recorded.flatten().and_then(|(list, assets)| {
+    let render = |list: &DisplayList, assets: &RasterAssets| {
         let region = DeviceRect { x: 0, y: 0, width, height };
-        rasterizer.render_region(&list, &assets, window.scale, Color::rgb(r, g, b), region).ok()
+        let pixmap = rasterizer.render_region(list, assets, window.scale, Color::rgb(r, g, b), region).ok()?;
+        Some(pixmap.data().to_vec())
+    };
+    let pixels = recorded.flatten().and_then(|(list, assets, white)| {
+        let mut pixels = render(&list, &assets)?;
+        if let Some((list, assets)) = white {
+            // The browser has the rest of the picture.
+            cover(&mut pixels, &render(&list, &assets)?);
+        }
+        Some(pixels)
     });
-    let Some(pixmap) = pixmap else { return send(port, about, Up::Picture(News::Nothing)) };
+    let Some(pixels) = pixels else { return send(port, about, Up::Picture(News::Nothing)) };
     send(port, about, Up::Picture(News::Head(Head { size: (width, height), pixels: Pixels::Plain })))?;
-    for piece in pixmap.data().chunks(MAX_PIECE) {
+    for piece in pixels.chunks(MAX_PIECE) {
         send(port, about, Up::Picture(News::Piece(piece.to_vec())))?;
     }
     Ok(())

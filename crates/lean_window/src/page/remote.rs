@@ -21,22 +21,24 @@
 //! nothing and loads nothing. In a frame, a form with files cannot be sent to
 //! that frame, and an answer that is a file is not saved.
 //!
-//! Frames of the site of the page live in its process. One of another site
-//! stays empty, which is noted on `stderr` once for a page: its bytes never get
-//! into that process, and there is no other one for it yet. That one would be
-//! started here by `Documents`, with a `Process` of its own; what is missing is
+//! Frames of the site of the page live in its process. One of another site gets a
+//! process of its own, one for each site and page: neither its bytes nor its
+//! pixels get into that of the page. See `remote/far.rs`. What such a frame does
+//! not do yet:
 //!
-//! * where the frame is in the page, and what covers it, with each layout, so
-//!   that its rows go over those of the page and clicks to the right process;
-//! * the focus, scrolling that goes on in the page around it, and its size;
-//! * letters (`postMessage`) between the processes, on which the browser writes
-//!   the origin, and `window.length`, `parent`, `top` and names across them;
-//! * leading such a frame elsewhere, or the page from it.
+//! * have frames of other sites itself: these stay empty, which is noted on
+//!   `stderr` once for each process;
+//! * be seen through, turned or scaled by the page: it is white behind its
+//!   document, and drawn where its box would be without `transform`;
+//! * show scrollbars, take files, have something saved, or fill the screen;
+//! * be searched, or printed with the page;
+//! * go back in its own history to a document of another site, and lead other
+//!   frames of the page than itself elsewhere.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
-//! | input, scroll, visible | passed on, see `lean_ipc::act`              |
+//! | input, scroll, visible | passed on, see `lean_ipc::act`; keys may be for a far frame |
 //! | lists, files           | see `remote/desk.rs`                        |
 //! | find, print            | the same                                    |
 //! | `FindLink`             | answered with "none"                        |
@@ -52,6 +54,7 @@
 //! Nothing that the other process sends is believed beyond its size. What it
 //! asks for is measured against what the browser has sent it.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
@@ -77,6 +80,7 @@ use super::*;
 use crate::hand;
 
 mod desk;
+mod far;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -190,12 +194,21 @@ struct Process {
     documents: Arc<Documents>,
     /// How many of those there are.
     loading: Arc<AtomicUsize>,
+    /// How many sockets the page and all its frames have.
+    sockets: Arc<AtomicUsize>,
     /// What the page has asked the user for.
     desk: desk::Desk,
 }
 
 impl Process {
-    fn start(program: Option<&Path>, instance: u32, mailbox: &Arc<Mailbox>, dialogs: &Dialogs, judge: Judge) -> Result<Process, String> {
+    fn start(
+        program: Option<&Path>,
+        instance: u32,
+        mailbox: &Arc<Mailbox>,
+        dialogs: &Dialogs,
+        documents: Arc<Documents>,
+        sockets: Arc<AtomicUsize>,
+    ) -> Result<Process, String> {
         let program = match program {
             Some(program) => program.to_owned(),
             None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
@@ -212,9 +225,8 @@ impl Process {
         greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
         let (to, queue) = mpsc::sync_channel(QUEUE);
         let theirs = mailbox.clone();
-        let documents = Arc::new(Documents::new(judge));
         let tells = port.clone();
-        let help = Help::new(documents.clone(), move |about, message| send(&tells, about, message).is_ok());
+        let help = Help::new(documents.clone(), sockets.clone(), move |about, message| send(&tells, about, message).is_ok());
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(128 << 10);
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
@@ -230,6 +242,7 @@ impl Process {
             asking: Arc::default(),
             documents,
             loading: Arc::default(),
+            sockets,
             desk: desk::Desk::default(),
         })
     }
@@ -421,6 +434,11 @@ struct Remote<'a> {
     pressed: Option<Instant>,
     /// Pages that have led here by themselves.
     refreshes: u32,
+    /// Its frames of other sites.
+    far: far::Far,
+    /// The rows of the scene that show some of these, as the page has painted them:
+    /// seen through where the frame is.
+    raw: BTreeMap<u32, Vec<u8>>,
 }
 
 /// The size of everything, cut to what is kept in memory.
@@ -446,9 +464,20 @@ impl Remote<'_> {
             return Ok(false);
         }
         let (width, height) = (g.content.0, g.content.1.saturating_sub(row * TILE).min(TILE));
-        let Some(mut rgba) = self.process.row(row, width, height)? else { return Ok(false) };
-        // There is nothing below a page.
-        rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        let Some(rgba) = self.process.row(row, width, height)? else { return Ok(false) };
+        if rgba.chunks_exact(4).all(|p| p[3] == 255) {
+            self.put(scene, row, rgba)?;
+        } else {
+            self.raw.insert(row, rgba);
+            self.compose(scene, row)?;
+        }
+        Ok(true)
+    }
+
+    /// Puts the pixels of a row into the scene.
+    fn put(&mut self, scene: &Scene, row: u32, rgba: Vec<u8>) -> Result<(), String> {
+        let g = scene.geometry();
+        let (width, height) = (g.content.0, g.content.1.saturating_sub(row * TILE).min(TILE));
         let id = self.images.add_rgba(width, height, rgba).map_err(told)?;
         let mut list = DisplayList::new();
         let css = |px: u32| px as f32 / g.scale;
@@ -457,7 +486,7 @@ impl Remote<'_> {
         // The assets keep it; the next one gets another number.
         self.images.remove(id);
         scene.put(row, Band { list: Arc::new(list), assets, scale: g.scale, page: current_job() });
-        Ok(true)
+        Ok(())
     }
 
     /// Makes a scene of a layout, with the rows that are seen, and returns what
@@ -469,6 +498,7 @@ impl Remote<'_> {
         let geometry = geometry(laid, viewport.device_pixel_ratio);
         let scene = Arc::new(Scene::after(&self.scene, geometry));
         scene.put_layers(&[], None);
+        self.raw.clear();
         for row in view_rows(viewport, self.scroll.1) {
             self.record(&scene, row)?;
         }
@@ -518,8 +548,11 @@ impl Remote<'_> {
                     post.send(event);
                 }
             }
+            Up::Far(word) => self.far.from_page(about, word),
             Up::Tell(tell) => {
-                if let Some(update) = self.weigh(about, tell) {
+                let hovers = matches!(tell, Tell::Hover { .. });
+                // Over a frame, that has the word.
+                if let Some(update) = self.weigh(about, tell).filter(|u| !hovers || self.far.hover(u)) {
                     post.send(PageEvent::Update(about, update));
                 }
             }
@@ -594,7 +627,7 @@ impl Remote<'_> {
         match command {
             Command::Scroll(x, y) => self.scroll = (*x, *y),
             Command::Key { key, mods, down: true, .. } => {
-                if mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c") || t.eq_ignore_ascii_case("x")) {
+                if far::is_copy(key, *mods) {
                     self.copies = true;
                 }
                 if self.keys.len() >= RECENT {
@@ -623,7 +656,10 @@ impl Remote<'_> {
                 self.viewport = *to;
                 self.process.send(number, Down::Resize(window(*to)))?;
             }
+            // The page does not see what is typed into a frame of another site.
+            other if self.far.takes(other) => return Ok(false),
             other => {
+                self.far.note(number, other);
                 let message = match self.deed(other) {
                     Some(deed) => Down::Deed(deed),
                     None => match hand::act(other) {
@@ -640,7 +676,7 @@ impl Remote<'_> {
     }
 
     fn quiet(&self) -> bool {
-        self.idle && self.passed == self.echoed && self.process.loading.load(Ordering::Acquire) == 0
+        self.idle && self.passed == self.echoed && self.process.loading.load(Ordering::Acquire) == 0 && self.far.is_quiet()
     }
 }
 
@@ -670,7 +706,8 @@ pub(super) fn show(
         whole.url = format!("{}#{fragment}", whole.url);
     }
     let url = whole.url.clone();
-    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, judge)?;
+    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, Arc::new(Documents::new(judge)), Arc::default())?;
+    let far = far::Far::new(shared.page_program.as_deref(), post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
@@ -710,6 +747,8 @@ pub(super) fn show(
         finding: false,
         pressed: None,
         refreshes: to.refreshes,
+        far,
+        raw: BTreeMap::new(),
     };
     let laid = remote.process.laid()?;
     let event = remote.show_layout(&laid, started.elapsed())?;
@@ -741,6 +780,7 @@ pub(super) fn show(
             }
         }
         if let Some(r) = remote.as_mut() {
+            r.attend(post);
             r.saved().into_iter().for_each(|save| post.send(PageEvent::Update(r.passed, Update::Save(save))));
         }
         let (request, rows) = {

@@ -157,6 +157,11 @@ impl Documents {
         self.lock().around.remove(&frame);
     }
 
+    /// Whether an origin, as text, is one of the site of this process.
+    pub fn is_origin_of_home(&self, origin: &str) -> bool {
+        Url::parse(origin).is_ok_and(|url| self.is_home(&url))
+    }
+
     /// Whether the document is of the site of this process.
     pub fn is_of_home(&self, judge: &Judge) -> bool {
         self.is_home(judge.security.url())

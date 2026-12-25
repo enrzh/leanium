@@ -6,6 +6,7 @@
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
 //! after that is judged by them, as are the requests that are made after it.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
@@ -23,9 +24,10 @@ pub(super) struct Help {
 
 impl Help {
     /// For the page with these documents. `tell` sends to its process and waits for
-    /// room; it returns `false` if that is gone.
-    pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
-        let sockets = Sockets::new(documents.clone(), tell.clone());
+    /// room; it returns `false` if that is gone. `sockets` counts those of the page and
+    /// of its frames in other processes.
+    pub fn new(documents: Arc<Documents>, sockets: Arc<AtomicUsize>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+        let sockets = Sockets::new(documents.clone(), sockets, tell.clone());
         Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(tell) }
     }
 

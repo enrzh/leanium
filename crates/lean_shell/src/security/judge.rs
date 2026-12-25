@@ -35,6 +35,30 @@ impl Judge {
         !self.security.is_sandboxed("allow-modals")
     }
 
+    /// Its origin as script knows it, `null` for one like no other.
+    pub fn origin(&self) -> String {
+        let origin = self.security.origin();
+        if origin.is_opaque() { "null".into() } else { origin.to_string() }
+    }
+
+    /// Whether the document of a frame may lead the whole page elsewhere. `touched`
+    /// is whether the user has just done something in it.
+    pub fn may_leave_page(&self, touched: bool) -> bool {
+        self.security.may_leave_page(touched)
+    }
+
+    /// Whether it may open tabs.
+    pub fn may_open_tabs(&self) -> bool {
+        !self.security.is_sandboxed("allow-popups")
+    }
+
+    /// For a process that shows only frames of others: what has to be set for all of
+    /// it is set with this, see [`fetch_through`](Self::fetch_through).
+    pub fn of_nobody(client: &Arc<Client>) -> Result<Judge, String> {
+        let nowhere = Url::parse("data:,").map_err(|e| e.to_string())?;
+        Ok(Judge { security: PageSecurity::new(&nowhere, &[], None), client: client.clone() })
+    }
+
     /// The network that it came from.
     pub fn space(&self) -> AddressSpace {
         self.security.space()

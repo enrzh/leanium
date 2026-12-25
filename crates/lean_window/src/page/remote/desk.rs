@@ -106,6 +106,11 @@ impl Desk {
         Ok(())
     }
 
+    /// Drops the files that have arrived.
+    pub(super) fn forget(&mut self) {
+        self.made.clear();
+    }
+
     /// Takes files that the user has chosen, and says what the page may know.
     fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool) -> Vec<Picked> {
         let most = if multiple { MAX_FILES } else { 1 };
@@ -139,7 +144,7 @@ impl Desk {
 }
 
 /// A list as the window shows it. It covers nothing above or left of the page.
-fn popup(list: List) -> Popup {
+pub(super) fn popup(list: List) -> Popup {
     let [x, y, width, height] = list.area;
     Popup {
         rect: Rect::new(x.max(0.0), y.max(0.0), width, height),

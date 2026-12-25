@@ -87,7 +87,7 @@ pub use fetch::{
     fetch_subresource, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 pub use integrity::integrity_matches;
-pub use documents::Documents;
+pub use documents::{Away, Documents, Embedder, Landed};
 pub use judge::Judge;
 pub use navigate::{Confinement, FormRules, Initiator};
 pub(crate) use csp::declared_type;

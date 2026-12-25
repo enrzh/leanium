@@ -1,0 +1,316 @@
+//! Frames of another site than the page around them, in a process of their own:
+//! what `leanium-page` does if its first message is about one, see
+//! `lean_ipc::far_frame`. The browser's side is `page::remote::far`.
+//!
+//! Also how the picture of such a frame comes below what covers it. The process
+//! of the page never has that picture. It paints twice, with black and with white
+//! where the frame is ([`cover`]); from the two follows how much of each pixel is
+//! the frame. The browser puts the picture there ([`Under::lay`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use lean_ipc::far_frame::{Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS};
+use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
+use lean_net::Client;
+use lean_paint::{Color, DeviceRect, Rasterizer};
+use lean_shell::dialogs::Dialogs;
+use lean_shell::far::{FarNews, FarPage};
+use lean_shell::session::{SessionOptions, Update};
+
+use crate::favors::{self, Outgoing};
+use crate::hand;
+
+/// Words that wait for a document that is still arriving.
+const MAX_EARLY: usize = 1000;
+
+/// Turns the picture `black` of a part of a page, with black where far frames are,
+/// into one without them: what is over them stays, premultiplied. `white` is the
+/// same part with white there. Both are RGBA.
+pub fn cover(black: &mut [u8], white: &[u8]) {
+    for (b, w) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+        let through = (0..3).map(|i| w[i].saturating_sub(b[i])).max().unwrap_or(0);
+        b[3] = 255 - through;
+    }
+}
+
+/// A picture that belongs below a part of a page. In device pixels of that part.
+#[derive(Clone, Copy)]
+pub struct Under<'a> {
+    /// Where the frame is: left, top, width and height.
+    pub area: [i64; 4],
+    /// Width, height and pixels (RGBA) of what it shows, from its top left corner.
+    /// Without one it is grey.
+    pub picture: Option<(u32, u32, &'a [u8])>,
+}
+
+impl Under<'_> {
+    /// Puts the frame below the part `over`, `width` pixels wide, which has less than
+    /// full alpha where the frame is seen.
+    pub fn lay(&self, over: &mut [u8], width: u32) {
+        let [left, top, wide, high] = self.area;
+        let row = width as usize * 4;
+        if row == 0 {
+            return;
+        }
+        for (y, line) in over.chunks_exact_mut(row).enumerate() {
+            let down = (y as i64).saturating_sub(top);
+            if !(0..high).contains(&down) {
+                continue;
+            }
+            for (x, to) in line.chunks_exact_mut(4).enumerate() {
+                let right = (x as i64).saturating_sub(left);
+                let through = 255 - u32::from(to[3]);
+                if through == 0 || !(0..wide).contains(&right) {
+                    continue;
+                }
+                let color = match self.picture {
+                    // A frame that has just grown is white until its next picture.
+                    Some((w, h, pixels)) if right < i64::from(w) && down < i64::from(h) => {
+                        let at = (down as usize * w as usize + right as usize) * 4;
+                        pixels.get(at..at + 3).map_or([255; 3], |p| [p[0], p[1], p[2]])
+                    }
+                    Some(_) => [255; 3],
+                    None => [0xe0; 3],
+                };
+                for (to, under) in to.iter_mut().zip(color) {
+                    *to = to.saturating_add(((u32::from(under) * through + 127) / 255) as u8);
+                }
+                to[3] = 255;
+            }
+        }
+    }
+}
+
+/// Sends to the browser and waits for room.
+type Send = Arc<dyn Fn(u64, Up) -> Result<(), String> + std::marker::Send + Sync>;
+
+/// One frame.
+struct Room {
+    /// Its document while that arrives.
+    opening: Option<(Opened, Vec<u8>)>,
+    early: Vec<Word>,
+    page: Option<FarPage>,
+    window: Window,
+    /// The browser has not taken in the last picture.
+    awaiting: bool,
+    /// The last state that the page has told, and what the browser knows.
+    state: State,
+    told: Option<State>,
+}
+
+/// All frames that this process shows, by the numbers that the browser gave them.
+pub struct Rooms {
+    all: BTreeMap<u32, Room>,
+    client: Arc<Client>,
+    dialogs: Dialogs,
+    ring: Arc<dyn Fn() + std::marker::Send + Sync>,
+    send: Send,
+    rasterizer: Rasterizer,
+}
+
+impl Rooms {
+    /// `ring` is called on any thread when there is something to
+    /// [`tell`](Self::tell).
+    pub fn new(client: Arc<Client>, dialogs: Dialogs, rasterizer: Rasterizer, ring: Arc<dyn Fn() + std::marker::Send + Sync>, send: Send) -> Rooms {
+        Rooms { all: BTreeMap::new(), client, dialogs, ring, send, rasterizer }
+    }
+
+    /// Takes in what the browser says.
+    pub fn hear(&mut self, about: u64, message: Down) -> Result<(), String> {
+        let Down::Far(word) = message else { return Err("something about a page, of which there is none".into()) };
+        let number = u32::try_from(about).map_err(|_| "a frame that cannot be")?;
+        match word {
+            Word::Open(opened) => {
+                if self.all.contains_key(&number) || self.all.len() >= MAX_FRAMES {
+                    return Err("a second document for a frame".into());
+                }
+                if opened.length as usize > MAX_DOCUMENT {
+                    return Err("the document is too large".into());
+                }
+                let window = opened.window;
+                let state = State { busy: true, ..State::default() };
+                let room = Room { opening: Some((*opened, Vec::new())), early: Vec::new(), page: None, window, awaiting: false, state, told: None };
+                self.all.insert(number, room);
+                self.begin(number)
+            }
+            Word::Bytes(bytes) => {
+                if let Some((opened, all)) = self.all.get_mut(&number).and_then(|r| r.opening.as_mut()) {
+                    if all.len() + bytes.len() > opened.length as usize {
+                        return Err("not the bytes of the document".into());
+                    }
+                    all.extend(bytes);
+                    return self.begin(number);
+                }
+                Ok(())
+            }
+            Word::Close => {
+                self.all.remove(&number);
+                Ok(())
+            }
+            other => {
+                // It may be closed by now.
+                let Some(room) = self.all.get_mut(&number) else { return Ok(()) };
+                match other {
+                    Word::Taken => room.awaiting = false,
+                    word => {
+                        if let Word::Size(window) = &word {
+                            room.window = *window;
+                        }
+                        room.told = None;
+                        match &mut room.page {
+                            Some(page) => obey(page, word),
+                            None if room.early.len() < MAX_EARLY => room.early.push(word),
+                            None => {}
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Shows the document of a frame if all of it is here.
+    fn begin(&mut self, number: u32) -> Result<(), String> {
+        let Some(room) = self.all.get_mut(&number) else { return Ok(()) };
+        let whole = |(opened, bytes): &mut (Opened, Vec<u8>)| bytes.len() >= opened.length as usize;
+        let Some((opened, bytes)) = room.opening.take_if(whole) else { return Ok(()) };
+        let mut options = SessionOptions::default();
+        options.load.dialogs = self.dialogs.clone();
+        let send = self.send.clone();
+        let write = move |letter| send(u64::from(number), Up::Far(Word::Letter(Box::new(letter)))).is_ok();
+        match FarPage::open(&self.client, options, number, opened, bytes, self.ring.clone(), write) {
+            Ok(mut page) => {
+                room.early.drain(..).for_each(|word| obey(&mut page, word));
+                room.page = Some(page);
+            }
+            Err(why) => {
+                eprintln!("leanium-page: a frame stays empty: {why}");
+                room.state = State { loads: 1, settled: true, ..State::default() };
+            }
+        }
+        Ok(())
+    }
+
+    /// Says what is new of the frames, and sends their pictures.
+    pub fn tell(&mut self) -> Result<(), String> {
+        for (&number, room) in &mut self.all {
+            let say = |word| (self.send)(u64::from(number), Up::Far(word));
+            if let Some(page) = &mut room.page {
+                for news in page.look() {
+                    match news {
+                        FarNews::Word(Word::State(state)) => room.state = state,
+                        FarNews::Word(word) => say(word)?,
+                        FarNews::Unused(command) => {
+                            if let Some(act) = hand::act(&command) {
+                                say(Word::Act(act))?;
+                            }
+                        }
+                        FarNews::Update(update) => {
+                            if let Some(word) = word(update) {
+                                say(word)?;
+                            }
+                        }
+                    }
+                }
+                if !room.awaiting {
+                    if let Some(picture) = page.picture() {
+                        let picture = picture.and_then(|(list, assets, at)| {
+                            let (width, height) = size(room.window)?;
+                            let scale = room.window.scale;
+                            let px = |v: f32| (v * scale).round() as i32;
+                            let region = DeviceRect { x: px(at.x), y: px(at.y), width, height };
+                            let white = Color::rgb(255, 255, 255);
+                            let pixmap = self.rasterizer.render_region(&list, &assets, scale, white, region).ok()?;
+                            Some((width, height, pixmap.data().to_vec()))
+                        });
+                        let (width, height, pixels) = picture.unwrap_or((1, 1, vec![255; 4]));
+                        say(Word::Picture(width, height))?;
+                        for piece in pixels.chunks(MAX_CHUNK) {
+                            say(Word::Pixels(piece.to_vec()))?;
+                        }
+                        room.awaiting = true;
+                    }
+                }
+            }
+            // It is not at rest before the browser has what there is to see.
+            let state = State { busy: room.state.busy || room.awaiting, ..room.state };
+            if room.told != Some(state) {
+                say(Word::State(state))?;
+                room.told = Some(state);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The size of the picture of a frame, if it is not too large for one.
+fn size(window: Window) -> Option<(u32, u32)> {
+    let px = |v: f32| ((v * window.scale).round() as u32).max(1);
+    let (width, height) = (px(window.width), px(window.height));
+    (u64::from(width) * u64::from(height) <= u64::from(MAX_PIXELS)).then_some((width, height))
+}
+
+fn obey(page: &mut FarPage, word: Word) {
+    match word {
+        Word::Act(act) => page.command(hand::command(act)),
+        other => page.hear(other),
+    }
+}
+
+/// How an update is told, if the browser does anything about it for a far frame.
+fn word(update: Update) -> Option<Word> {
+    match update {
+        Update::Popup(_) => match favors::outgoing(update) {
+            Outgoing::Favor(lean_ipc::favor::Favor::List(list)) => Some(Word::List(list)),
+            _ => None,
+        },
+        update => hand::tell(update).map(Word::Tell),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `color` with `alpha` over what is below, as a page paints it.
+    fn over(below: u8, color: u8, alpha: u32) -> u8 {
+        ((u32::from(color) * alpha + u32::from(below) * (255 - alpha) + 127) / 255) as u8
+    }
+
+    #[test]
+    fn what_covers_a_frame_stays_on_top() {
+        // Four pixels: beside the frame, only the frame, half covered with red, and
+        // covered with red.
+        let covers = [(200, 255), (0, 0), (255, 128), (255, 255)];
+        let paint = |below: u8| covers.iter().flat_map(|&(red, a)| [over(below, red, a), over(below, 0, a), over(below, 0, a), 255]).collect::<Vec<u8>>();
+        let (mut row, white) = (paint(0), paint(255));
+        cover(&mut row, &white);
+        assert_eq!(row.chunks(4).map(|p| p[3]).collect::<Vec<_>>(), [255, 0, 128, 255]);
+        let blue: Vec<u8> = [0, 0, 255, 255].repeat(4);
+        Under { area: [1, 0, 3, 1], picture: Some((4, 1, &blue)) }.lay(&mut row, 4);
+        assert_eq!(&row[..8], [200, 0, 0, 255, 0, 0, 255, 255]);
+        assert_eq!((&row[8..11], &row[12..]), (&[128, 0, 127][..], &[255, 0, 0, 255][..]));
+    }
+
+    #[test]
+    fn a_frame_is_seen_only_where_it_is() {
+        let mut part = vec![0; 4 * 4 * 2];
+        let red = [255, 0, 0, 255];
+        // It begins above and left of the part, and its picture is still too small.
+        Under { area: [-1, -1, 4, 2], picture: Some((3, 2, &red.repeat(6))) }.lay(&mut part, 4);
+        let px = |i: usize| [part[i * 4], part[i * 4 + 1], part[i * 4 + 2], part[i * 4 + 3]];
+        assert_eq!([px(0), px(1), px(2), px(3), px(4)], [red, red, [255; 4], [0; 4], [0; 4]]);
+        Under { area: [i64::MIN, i64::MIN, i64::MAX, i64::MAX], picture: None }.lay(&mut part, 4);
+        Under { area: [0, 0, 4, 2], picture: None }.lay(&mut part, 0);
+        assert_eq!(&part[12..16], [0; 4]);
+        Under { area: [0, 0, 4, 2], picture: None }.lay(&mut part, 4);
+        assert_eq!(&part[12..16], [0xe0, 0xe0, 0xe0, 255]);
+    }
+
+    #[test]
+    fn a_frame_that_is_too_large_has_no_picture() {
+        assert_eq!(size(Window { width: 300.0, height: 150.0, scale: 2.0 }), Some((600, 300)));
+        assert_eq!(size(Window { width: 32_768.0, height: 32_768.0, scale: 8.0 }), None);
+    }
+}
