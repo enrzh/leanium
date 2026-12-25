@@ -2078,8 +2078,16 @@ impl Document {
             return true;
         }
         let r = self.node(root);
-        if r.first.is_none() && r.flags & (TEMPLATE | HOST) == 0 {
-            return false;
+        if r.first.is_none() {
+            if r.flags & (TEMPLATE | HOST) == 0 {
+                return false;
+            }
+            // Nothing is in what it holds either, as with each new
+            // `<template>`: no need to walk up from `node`.
+            let held = [self.template_contents(root), self.shadow_root(root)];
+            if held.iter().flatten().all(|&f| self.node(f).first.is_none()) {
+                return held.contains(&Some(node));
+            }
         }
         let up = |&n: &NodeId| {
             let host = || self.template_host(n).or_else(|| self.shadow_host(n));
