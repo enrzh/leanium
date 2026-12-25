@@ -149,8 +149,9 @@ fn urgent_ones_pass_the_others() {
 #[test]
 fn processes_end() {
     let start = |program: &str, args: &[&str]| Helper::start(Path::new(program), args, Stdio::null()).unwrap();
-    // One that is gone is heard of.
+    // One that is gone is heard of, also if it was before anybody listened.
     let (helper, socket) = start("/usr/bin/true", &[]);
+    thread::sleep(Duration::from_millis(300));
     let (_port, mut from) = connect(socket, PATIENCE).unwrap();
     assert!(from.next::<Up>().unwrap().is_none());
     assert!(helper.end(PATIENCE).unwrap().success());

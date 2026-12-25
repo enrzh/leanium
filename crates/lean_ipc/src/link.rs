@@ -270,7 +270,7 @@ pub struct Receiver {
 /// nothing for `patience` while there is something to send, it ends.
 pub fn connect(socket: UnixStream, patience: Duration) -> io::Result<(Port, Receiver)> {
     socket.set_nonblocking(false)?;
-    socket.set_write_timeout(Some(patience))?;
+    unless_gone(socket.set_write_timeout(Some(patience)))?;
     let receiver = Receiver {
         socket: socket.try_clone()?,
         frames: Frames::default(),
@@ -282,6 +282,12 @@ pub fn connect(socket: UnixStream, patience: Duration) -> io::Result<(Port, Rece
     let thread = std::thread::Builder::new().name("ipc".into()).stack_size(64 << 10);
     thread.spawn(move || shared.write())?;
     Ok((port, receiver))
+}
+
+/// macOS refuses to change a socket whose other end is closed. Nothing waits on
+/// such a one, and what was sent before can still be read.
+fn unless_gone(set: io::Result<()>) -> io::Result<()> {
+    set.or_else(|e| if e.kind() == io::ErrorKind::InvalidInput { Ok(()) } else { Err(e) })
 }
 
 impl Receiver {
@@ -304,7 +310,7 @@ impl Receiver {
                 if left.is_some_and(|left| left.is_zero()) {
                     return Err(LinkError::Late);
                 }
-                self.socket.set_read_timeout(left)?;
+                unless_gone(self.socket.set_read_timeout(left))?;
                 self.limited = left.is_some();
             }
             let mut handles = Vec::new();
