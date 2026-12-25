@@ -99,6 +99,7 @@ mod shrink;
 mod svg;
 mod svg_depth;
 mod svg_text;
+mod svg_work;
 mod tilestore;
 mod vp8;
 mod webfont;
