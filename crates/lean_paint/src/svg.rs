@@ -7,14 +7,15 @@
 use crate::clip_path::has_small_arcs;
 use crate::geometry::Color;
 use crate::images::Pixels;
+use crate::svg_cost::is_modest;
 use crate::svg_depth::is_shallow;
 use crate::svg_text::SvgFonts;
 use crate::svg_work::{measure, Load, MAX_WORK};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use tiny_skia::{Pixmap, Rect, Transform};
+use tiny_skia::{Pixmap, Transform};
 use usvg::roxmltree::{Document, Node, ParsingOptions};
-use usvg::{FontResolver, Group, ImageHrefResolver, ImageKind, Options, Paint, Resolvers, Tree};
+use usvg::{FontResolver, ImageHrefResolver, Options, Resolvers, Tree};
 
 /// Large images are drawn in square pieces of this size, as needed.
 pub(crate) const PIECE: u32 = 1024;
@@ -23,14 +24,6 @@ const MAX_DEPTH: u32 = 128;
 const MAX_NODES: u32 = 500_000;
 /// Nesting of drawings embedded in drawings.
 const MAX_EMBEDDED: u32 = 2;
-/// Pieces that the line of a path may be cut into, and how many if they are
-/// wider than long, so that they overlap.
-const MAX_DASHES: (f32, f32) = (1e5, 1e4);
-/// Pixels of one tile of a pattern; `resvg` always draws all of them.
-const MAX_PATTERN: f32 = (32 << 20) as f32;
-/// Pixels from the first one to the end of a path. From 2e6 on, `tiny-skia`
-/// panics at some paths.
-const MAX_REACH: f32 = 5e5;
 /// Pixels of an embedded photo; `resvg` always decodes all of them.
 const MAX_EMBEDDED_PIXELS: u64 = 64 << 20;
 
@@ -311,74 +304,6 @@ pub(crate) fn tree(doc: &Document, font: &dyn FontResolver) -> Option<Tree> {
     Tree::from_xmltree(doc, &options, &resolvers).ok()
 }
 
-/// Whether `resvg` gets through a drawing: no path reaches so far from the
-/// pixmap that `tiny-skia` loses its place and panics, and no pattern or line
-/// takes all the memory or time there is.
-fn is_modest(group: &Group, ts: Transform) -> bool {
-    group.children().iter().all(|node| {
-        let own = ts.pre_concat(node.abs_transform());
-        if let usvg::Node::Path(path) = node {
-            let far = |r: Rect| {
-                let most = r.left().abs().max(r.right().abs());
-                most.max(r.top().abs()).max(r.bottom().abs()) > MAX_REACH
-            };
-            // As far as the corners of its line may go.
-            let line = path
-                .stroke()
-                .map_or(0.0, |s| s.width().get() * s.miterlimit().get());
-            let area = path
-                .data()
-                .bounds()
-                .outset(line, line)
-                .and_then(|r| r.transform(own));
-            let paints = [
-                path.fill().map(|f| f.paint()),
-                path.stroke().map(|s| s.paint()),
-            ];
-            return !area.is_none_or(far)
-                && path.stroke().is_none_or(|s| has_few_dashes(path.data(), s))
-                && paints.into_iter().flatten().all(|p| match p {
-                    Paint::Pattern(p) => {
-                        // It is drawn on a pixmap of its own.
-                        let (x, y) = own.pre_concat(p.transform()).get_scale();
-                        let pixels = p.rect().width() * x * p.rect().height() * y;
-                        pixels <= MAX_PATTERN && is_modest(p.root(), Transform::from_scale(x, y))
-                    }
-                    _ => true,
-                });
-        }
-        match node {
-            usvg::Node::Group(group) => {
-                let mut clips = std::iter::successors(group.clip_path(), |c| c.clip_path());
-                let mut masks = std::iter::successors(group.mask(), |m| m.mask());
-                is_modest(group, ts)
-                    && clips.all(|c| is_modest(c.root(), own.pre_concat(c.transform())))
-                    && masks.all(|m| is_modest(m.root(), own))
-            }
-            usvg::Node::Text(text) => is_modest(text.flattened(), ts),
-            usvg::Node::Image(image) => match image.kind() {
-                ImageKind::SVG(tree) => is_modest(tree.root(), own),
-                _ => true,
-            },
-            usvg::Node::Path(_) => true,
-        }
-    })
-}
-
-/// Whether the line of a path has not too many dashes. The time that `tiny-skia`
-/// needs grows with their square if they overlap.
-fn has_few_dashes(path: &tiny_skia::Path, stroke: &usvg::Stroke) -> bool {
-    let Some(dashes) = stroke.dasharray() else {
-        return true;
-    };
-    // The way through all points is as long as the line or longer.
-    let way: f32 = path.points().windows(2).map(|p| p[0].distance(p[1])).sum();
-    let round: f32 = dashes.iter().sum();
-    let wide = stroke.width().get() > round;
-    let most = if wide { MAX_DASHES.1 } else { MAX_DASHES.0 };
-    way / round * dashes.len() as f32 <= most
-}
-
 /// Draws one piece of an image that passed [`intrinsic_size`].
 pub(crate) fn rasterize(
     data: &[u8],
@@ -410,7 +335,7 @@ pub(crate) fn rasterize(
     }
     let mut pixmap = Pixmap::new(width, height)?;
     let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, dx - x as f32, dy - y as f32);
-    if !is_modest(tree.root(), ts) {
+    if !is_modest(&tree, ts, (width, height)) {
         return None;
     }
     resvg::render(&tree, ts, &mut pixmap.as_mut());
