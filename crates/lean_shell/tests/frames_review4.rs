@@ -225,7 +225,9 @@ fn a_document_that_was_removed_does_not_come_back() {
                     }
                     p.say(how);
                     p.live(150);
-                    p.eval(&format!("{empty}; 0"));
+                    // What is loaded from now on is not in a sandbox, or the empty
+                    // document would have an origin of its own.
+                    p.eval(&format!("f.removeAttribute('sandbox'); {empty}; 0"));
                     p.until("f.contentDocument ? 'mine' : 'not mine'", "mine");
                     // What was asked for before that may have been sent for.
                     asked.lock().unwrap().clear();
