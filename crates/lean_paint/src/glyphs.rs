@@ -419,7 +419,7 @@ fn flatten(
 
 /// Pixels that the lines of a glyph may cross. A letter with a hundred lines
 /// as high as [`MAX_SIDE`] crosses 100,000.
-const MAX_CROSSED: usize = 1 << 26;
+const MAX_CROSSED: usize = 1 << 22;
 
 struct Accumulator {
     /// Pixels that may still be crossed.
@@ -609,8 +609,8 @@ mod tests {
                 .collect();
             rasterize_path(&polygon(&points))
         };
-        assert!(zigzag(10_000).is_some());
-        assert!(zigzag(100_000).is_none());
+        assert!(zigzag(4000).is_some());
+        assert!(zigzag(5000).is_none());
     }
 
     /// It is asked with the size in the header, before anything is decoded.
