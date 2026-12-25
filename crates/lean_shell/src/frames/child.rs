@@ -213,7 +213,8 @@ impl Near {
         match next {
             Some(Next::Page(target, arrived)) if self.birth.around.takes(arrived.security().origin()) => {
                 (self.arrived, self.adopts, self.until) = (Some((*arrived, target)), false, None);
-                Ok(self)
+                // At once, as nobody rings for it.
+                self.step(js)
             }
             next => Err(Leave { birth: self.birth, state: self.state, next }),
         }
