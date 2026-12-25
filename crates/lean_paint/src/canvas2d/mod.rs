@@ -205,9 +205,10 @@ fn batch_end(commands: &[CanvasCommand]) -> (usize, usize) {
             CanvasCommand::Stroke(path) => batch::cost(path, true),
             CanvasCommand::FillPaint(CanvasPaint::Color(_))
             | CanvasCommand::StrokePaint(CanvasPaint::Color(_))
-            | CanvasCommand::Line(_)
             | CanvasCommand::Alpha(_)
             | CanvasCommand::Transform(_) => 0,
+            // A line can have a million dashes, whatever its path is.
+            CanvasCommand::Line(l) if l.dash.is_empty() => 0,
             _ => return (i, cost),
         };
         if cost > MAX_BATCH {
@@ -381,6 +382,7 @@ impl CanvasSurface {
             && s.shadow.is_none()
             && s.filter.is_empty()
             && s.clip.mask.is_none()
+            && s.line.dash.is_none()
             && !s.clip.rect.is_empty()
             && matches!((&s.fill, &s.stroke), (Ink::Solid(_), Ink::Solid(_)))
     }
@@ -1186,5 +1188,41 @@ fn halve(p: &Pixels, area: &IRect, factor: u32) -> Pixels {
         width,
         height,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The edges of a batch are in memory at the same time.
+    #[test]
+    fn dashed_lines_do_not_wait_in_a_batch() {
+        let path = || CanvasPath {
+            verbs: vec![CanvasVerb::Move, CanvasVerb::Line],
+            points: vec![[0.0, 0.0], [30_000.0, 0.0]],
+        };
+        let line = |dash: &[f32]| {
+            CanvasCommand::Line(CanvasLine {
+                dash: dash.into(),
+                ..CanvasLine::default()
+            })
+        };
+        let list = |dash: &[f32]| [line(dash), CanvasCommand::Stroke(path())];
+        assert_eq!(batch_end(&list(&[])), (2, 4));
+        assert_eq!(batch_end(&list(&[0.02, 0.02])), (0, 0));
+        let mut surface = CanvasSurface::new(4, 4);
+        surface.live = Some(Pixels {
+            cut: None,
+            width: 4,
+            height: 4,
+            data: PageVec::<u8>::zeroed(64),
+        });
+        assert!(surface.can_batch());
+        surface.state.line = Rc::new(super::line(&CanvasLine {
+            dash: [1.0, 1.0].into(),
+            ..CanvasLine::default()
+        }));
+        assert!(!surface.can_batch());
     }
 }
