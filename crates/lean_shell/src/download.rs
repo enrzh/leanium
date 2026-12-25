@@ -88,6 +88,11 @@ impl fmt::Debug for Answer {
 }
 
 impl Answer {
+    /// A picture that the server does not ask to have saved.
+    pub(crate) fn is_picture(&self) -> bool {
+        !lean_net::is_download(self.head.header("content-disposition"), &self.head.mime, |m| m.starts_with("image/"))
+    }
+
     pub(crate) fn new(to: &Navigation, head: Response, total: Option<u64>, request: Request, incoming: Incoming) -> Answer {
         let named = to.download.as_deref().map(str::trim).filter(|n| !n.is_empty());
         // The server has the first word, and none but the origin of the page may

@@ -407,6 +407,9 @@ impl Birth {
     /// Passes on what is no page. Returns whether the frame is empty now.
     fn note(&self, outcome: Outcome) -> bool {
         match outcome {
+            // A frame shows a picture. Leanium draws none there, but does not
+            // offer it as a file either, and the frame has loaded.
+            Ok(Reply::File(file)) if file.is_picture() => return true,
             Ok(Reply::File(file)) => self.mail.news(News::Save(Save::Take(Offer::from(*file)))),
             Ok(_) => {}
             Err(error) => {
