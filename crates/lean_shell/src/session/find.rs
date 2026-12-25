@@ -18,6 +18,10 @@
 //! key has the thread look at the page, longest if its text has changed. So it can
 //! count the keys and learn their rhythm, but not which they are.
 //!
+//! Not measured yet, so perhaps it sees more: an answer that is more than a second
+//! late is looked for until it is there; a step to the next match that waits for an
+//! answer is taken with it; and count and marks are painted once it is taken.
+//!
 //! Memory, for the largest pages: [`TEXT`] bytes are read, which are up to half as
 //! many more in lower case; 12 bytes for each of [`RUNS`] pieces, and 8 for each
 //! text node, of which there are not more than pieces; a byte per node of the
@@ -48,6 +52,7 @@ use lean_sys::{PageString, PageVec};
 use super::view::View;
 use super::{is_until_found, Engine, PageSession, Update};
 use crate::places::{shift, Places, Scrolls};
+use crate::shadow::around;
 
 /// More matches are not counted.
 const MOST: usize = 10_000;
@@ -515,10 +520,16 @@ impl Folded {
         let old = |n: NodeId| self.roles.get(n.index()).copied().unwrap_or(0);
         let other = |n: NodeId| {
             let was = old(n);
-            was != 0 && was != role(doc, styles, n, was & IN_CLOSED != 0, was & IN_SHOWN != 0)
+            if was == 0 {
+                return self.is_to_be_read(doc, styles, n);
+            }
+            was != role(doc, styles, n, was & IN_CLOSED != 0, was & IN_SHOWN != 0)
         };
         // In something that is not read.
-        let unread = |n: NodeId| doc.is_element(n) && (old(n) == 0 || old(n) & (GONE | BREAKS) != 0);
+        let unread = |n: NodeId| {
+            let was = old(n);
+            doc.is_element(n) && if was == 0 { !self.is_to_be_read(doc, styles, n) } else { was & (GONE | BREAKS) != 0 }
+        };
         let alive = |n: NodeId| doc.is_alive(n);
         match *change {
             Change::Style(_, Damage::Invisible) | Change::Named(_) => false,
@@ -534,6 +545,31 @@ impl Folded {
             Change::Removed { parent, .. } if alive(parent) => !unread(parent),
             _ => true,
         }
+    }
+
+    /// Whether an element without a role would be read now. Nobody hears of those
+    /// that come with `display: none`, as menus do, before they are shown.
+    fn is_to_be_read(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
+        let (mut way, mut known) = (vec![node], None);
+        for n in around(doc, node).filter(|n| doc.is_element(*n)) {
+            match self.roles.get(n.index()).copied().unwrap_or(0) {
+                0 => way.push(n),
+                was => {
+                    known = Some(was);
+                    break;
+                }
+            }
+        }
+        let mut at = match known {
+            Some(was) => was,
+            None if doc.is_connected(node) => SHOWN,
+            None => return false,
+        };
+        while at & (GONE | BREAKS) == 0 {
+            let Some(n) = way.pop() else { return true };
+            at = role(doc, styles, n, at & CLOSED != 0, at & SHOWN != 0);
+        }
+        false
     }
 
     /// Something that ends as the text does, as far as [`fold`] cares.
@@ -1906,6 +1942,32 @@ mod tests {
             let texts = state(s).0;
             js(s, "c.textContent = 'needle needle'");
             assert_eq!(state(s).0, texts);
+        });
+    }
+
+    /// Menus and dialogs often come hidden and are shown later.
+    #[test]
+    fn what_came_hidden_is_found_when_it_is_shown() {
+        with("<div id=a>gap</div><script>1</script>", |s| {
+            assert_eq!(find(s, "needle").count, 0);
+            let texts = |s: &PageSession| s.search.as_ref().unwrap().texts;
+            js(s, "a.insertAdjacentHTML('afterend', '<div id=m style=\"display:none\"><p id=i>needle</p><p id=h style=\"display:none\">needle</p></div>')");
+            // Not while something around it is hidden.
+            let before = texts(s);
+            js(s, "i.style.color = 'red'; i.append(' needle'); h.style.display = 'block'; h.style.display = 'none'");
+            assert_eq!(texts(s), before);
+            js(s, "m.style.display = 'block'");
+            assert_eq!(texts(s), before + 1);
+            assert_eq!(find(s, "needle").count, 2);
+            js(s, "h.style.display = 'block'");
+            assert_eq!(find(s, "needle").count, 3);
+        });
+        // By a class, and without a key: it is searched again by itself.
+        with("<style>.m { display: none } .m.on { display: block }</style><p>gap</p><script>1</script>", |s| {
+            find(s, "needle");
+            js(s, "document.body.insertAdjacentHTML('beforeend', '<div id=m class=m><b>nee</b>dle</div>')");
+            js(s, "m.className = 'm on'");
+            until(s, "it is not found", |s| s.search.as_ref().unwrap().all.len() == 1);
         });
     }
 
