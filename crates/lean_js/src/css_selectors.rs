@@ -40,13 +40,18 @@ pub(crate) enum Context {
 /// The selector list in the form of the object model, or `None` if it is
 /// none.
 pub(crate) fn serialize(text: &str, context: Context) -> Option<String> {
-    let mut p = Parser { rest: text };
+    let mut p = Parser {
+        rest: text,
+        too_deep: false,
+    };
     let out = p.list(0, context)?;
-    p.rest.is_empty().then_some(out)
+    (p.rest.is_empty() && !p.too_deep).then_some(out)
 }
 
 struct Parser<'a> {
     rest: &'a str,
+    /// [`MAX_DEPTH`] was passed. Also a forgiving list does not forgive that.
+    too_deep: bool,
 }
 
 impl Parser<'_> {
@@ -80,10 +85,14 @@ impl Parser<'_> {
         }
     }
 
+    /// `None` if that is too deep, which is remembered.
+    fn fits(&mut self, depth: usize) -> Option<()> {
+        self.too_deep |= depth > MAX_DEPTH;
+        (!self.too_deep).then_some(())
+    }
+
     fn list(&mut self, depth: usize, context: Context) -> Option<String> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
+        self.fits(depth)?;
         let mut out = self.complex(depth, context)?;
         while self.eat(',') {
             out.push_str(", ");
@@ -94,14 +103,13 @@ impl Parser<'_> {
 
     /// The list of `:is()`: what is not valid in it is left out.
     fn forgiving(&mut self, depth: usize) -> Option<String> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
+        self.fits(depth)?;
         let mut parts = Vec::new();
         loop {
             let before = self.rest;
             match self.complex(depth, Context::Top) {
                 Some(part) if matches!(self.peek(), None | Some(',' | ')')) => parts.push(part),
+                _ if self.too_deep => return None,
                 _ => {
                     self.rest = before;
                     self.skip();
@@ -181,9 +189,7 @@ impl Parser<'_> {
     /// Returns whether it ends in a pseudo-element, which nothing is in.
     fn compound(&mut self, depth: usize, out: &mut String) -> Option<bool> {
         // Those of `:host()` come here without a list around.
-        if depth > MAX_DEPTH {
-            return None;
-        }
+        self.fits(depth)?;
         let start = out.len();
         let universal = self.element_name(out)?;
         let mut in_element = false;
@@ -360,9 +366,6 @@ impl Parser<'_> {
             }
             (false, "not") => out.push_str(&self.list(depth + 1, Context::Top)?),
             (false, "has") => {
-                if depth > MAX_DEPTH {
-                    return None;
-                }
                 out.push_str(&self.list(depth + 1, Context::Relative)?);
             }
             (false, "host" | "host-context") | (true, "slotted" | "cue") => {
@@ -634,6 +637,8 @@ mod tests {
         }
         let deep = format!("{}a{}", ":not(".repeat(5000), ")".repeat(5000));
         assert_eq!(serialize(&deep, Context::Top), None);
+        let forgiven = format!("{}a{}", ":is(".repeat(100_000), ")".repeat(100_000));
+        assert_eq!(serialize(&forgiven, Context::Top), None);
         let open = ":is(".repeat(100_000);
         assert_eq!(serialize(&open, Context::Top), None);
     }
