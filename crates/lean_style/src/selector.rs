@@ -619,6 +619,17 @@ pub(crate) fn parse_rule_selectors(
         let text = wrap_host(text);
         parser.wrapped = true;
         let mut wrapped = Parser::new(&text);
+        // A `:scope` in there is not seen from outside, so that the parser
+        // would put one in front, which the host cannot be below.
+        let is_implicit = |s: &Selector<Selectors>| {
+            let mut all = s.iter_raw_match_order();
+            all.any(|c| matches!(c, Component::ImplicitScope))
+        };
+        let own_scope = scoped && !list.slice().iter().any(is_implicit);
+        let relative = match own_scope {
+            true => ParseRelative::No,
+            false => relative,
+        };
         list = SelectorList::parse(&parser, &mut wrapped, relative).map_err(rejected)?;
     }
     let Some(parent) = parent else {
