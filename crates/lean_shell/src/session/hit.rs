@@ -7,7 +7,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ScrollAlign, ScrollIntoView};
 use lean_layout::{HitResult, ScrollBox, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{Direction, Display, UserSelect};
+use lean_style::{Display, UserSelect};
 
 use super::glide::REST;
 use super::{around, connected, walk_shown, Key, Mods, MouseKind, PageSession, Update};
@@ -77,8 +77,8 @@ impl PageSession<'_> {
         let user: Vec<ScrollBox> = self.scrollers(node).into_iter().filter(|b| b.scroll_x || b.scroll_y).collect();
         let moves = |b: &ScrollBox| {
             let one = |on: bool, d: f32, at: f32, max: f32| on && (d < 0.0 && at > 0.0 || d > 0.0 && at < max - 0.5);
-            one(b.scroll_x, delta.0, b.offset.x, b.content.width - b.rect.width)
-                || one(b.scroll_y, delta.1, b.offset.y, b.content.height - b.rect.height)
+            one(b.scroll_x, delta.0, b.offset.x - b.start.x, b.content.width - b.rect.width)
+                || one(b.scroll_y, delta.1, b.offset.y - b.start.y, b.content.height - b.rect.height)
         };
         // One movement stays with what it began to scroll, also at its end.
         let held = self.input.gesture.filter(|g| now.saturating_duration_since(g.1) < GESTURE).map(|g| g.0);
@@ -130,7 +130,7 @@ impl PageSession<'_> {
             let most = (b.content.width - b.rect.width, b.content.height - b.rect.height);
             let by = (if b.scroll_x { ways.0 } else { 0.0 }, if b.scroll_y { ways.1 + pages * b.rect.height } else { 0.0 });
             let left = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
-            if !left(by.0, b.offset.x, most.0) && !left(by.1, b.offset.y, most.1) {
+            if !left(by.0, b.offset.x - b.start.x, most.0) && !left(by.1, b.offset.y - b.start.y, most.1) {
                 continue;
             }
             self.input.bars.show(Some(b.node), (by.0 != 0.0, by.1 != 0.0), now);
@@ -171,13 +171,12 @@ impl PageSession<'_> {
         let ((dx, dy), fixed) = self.engine.doc(|d| connected(d, node).then(|| shift(d, styles, &v.scrolls, node)))?;
         let (sx, sy) = if fixed { (0.0, 0.0) } else { v.scroll };
         let (tx, ty) = v.stuck(node);
-        // From right to left, offsets go from 0 to negative values.
-        let back = styles.get(node)?.text.direction == Direction::Rtl;
-        let x = if back { b.offset.x + b.content.width - b.rect.width } else { b.offset.x };
         Some(Scrolled {
             area: Rect::new(b.rect.x - dx - sx + tx, b.rect.y - dy - sy + ty, b.rect.width, b.rect.height),
             content: (b.content.width, b.content.height),
-            offset: (x, b.offset.y),
+            // From right to left and in reversed columns, offsets go from 0
+            // to negative values; bars count from the top left end.
+            offset: (b.offset.x - b.start.x, b.offset.y - b.start.y),
             ways: (b.scroll_x, b.scroll_y),
             dark: bright(node).unwrap_or(false),
         })
@@ -255,13 +254,12 @@ impl PageSession<'_> {
         match to {
             Some((None, (x, y))) => self.updates.push(Update::ScrollTo(x, y)),
             Some((Some(node), (x, y))) => {
-                let back = {
+                let start = {
                     let v = self.view.borrow();
-                    let rtl = v.styles.as_ref().and_then(|s| s.get(node)).is_some_and(|s| s.text.direction == Direction::Rtl);
                     let all = v.layout.as_ref().map(|l| l.scroll_boxes()).unwrap_or_default();
-                    all.iter().find(|b| rtl && b.node == node).map_or(0.0, |b| b.content.width - b.rect.width)
+                    all.iter().find(|b| b.node == node).map_or(Point::new(0.0, 0.0), |b| b.start)
                 };
-                self.scroll_inside(node, Point::new(x - back, y));
+                self.scroll_inside(node, Point::new(x + start.x, y + start.y));
             }
             None => {}
         }

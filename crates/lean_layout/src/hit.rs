@@ -68,6 +68,9 @@ pub struct ScrollBox {
     pub scroll_x: bool,
     /// The same for up and down.
     pub scroll_y: bool,
+    /// The least offset: zero, or less if what is in it begins at the right or
+    /// at the bottom.
+    pub start: Point,
 }
 
 /// The state of looking for what is at a point.
@@ -861,6 +864,8 @@ impl LayoutResult {
             user(st.layout.overflow_y) && h > port.height + 0.5,
         );
         let turn = self.turn_around(id);
+        let first = turn.matrix().apply(Point::new(s.x, s.y));
+        let last = turn.matrix().apply(Point::new(s.w - port.width, s.h - port.height));
         if turn != Turn::None {
             content = Size::new(h, w);
             moves = (moves.1, moves.0);
@@ -870,6 +875,7 @@ impl LayoutResult {
             rect: self.on_page(id, port, false),
             content,
             offset: turn.matrix().apply(self.scroll_of(id)),
+            start: Point::new(first.x.min(last.x).min(0.0), first.y.min(last.y).min(0.0)),
             scroll_x: moves.0,
             scroll_y: moves.1,
         })

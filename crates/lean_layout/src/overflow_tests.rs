@@ -1,0 +1,70 @@
+//! Tests of what boxes can be scrolled to.
+
+use lean_dom::NodeId;
+
+use crate::tests::{page, Page};
+use crate::BoxIndex;
+
+fn find(p: &Page, id: &str) -> NodeId {
+    let mut all = p.doc.descendants(p.doc.root());
+    all.find(|n| p.doc.attr(*n, lean_dom::atoms::ID) == Some(id))
+        .unwrap()
+}
+
+/// `scrollWidth` and `scrollHeight` of `a`, which does not scroll.
+fn size(html: &str) -> (f32, f32) {
+    let p = page(html);
+    let size = p.out.overflow_size(find(&p, "a"), &mut BoxIndex::default());
+    let size = size.unwrap();
+    (size.width, size.height)
+}
+
+#[test]
+fn boxes_that_do_not_scroll_have_their_overflow() {
+    let outer = "<style>#a{width:80px;height:80px;padding:1px 4px 8px 16px;border:solid;\
+        border-width:1px 50px 40px 4px}</style>";
+    let inner = "<div style='margin:-100px;width:300px;height:300px'></div>";
+    assert_eq!(
+        size(&format!("{outer}<div id=a>{inner}</div>")),
+        (216.0, 201.0)
+    );
+    // The padding is after what is in the box itself only.
+    let outer = "<style>#a{width:200px;height:40px;padding:0 40px 50px 0;border:1px solid}</style>";
+    let large = "<div style='width:250px;height:150px'></div>";
+    assert_eq!(
+        size(&format!("{outer}<div id=a>{large}</div>")),
+        (290.0, 200.0)
+    );
+    let deep = format!("{outer}<div id=a><div style='width:60px;height:30px'>{large}</div></div>");
+    assert_eq!(size(&deep), (250.0, 150.0));
+    // Nothing sticks out.
+    let none =
+        "<div id=a style='width:100px;border:2px solid'><div style='height:20px'></div></div>";
+    assert_eq!(size(none), (100.0, 20.0));
+    // Margins do not count there.
+    let margin = "<div id=a style='width:100px;height:50px;display:flex'>\
+        <div style='width:50px;margin-right:950px'></div></div>";
+    assert_eq!(size(margin), (100.0, 50.0));
+}
+
+#[test]
+fn what_scrolls_begins_at_either_end() {
+    let p = page(
+        "<div style='width:100px;height:50px;display:flex;overflow:auto'>\
+         <div style='width:50px;margin-right:950px'></div></div>",
+    );
+    assert_eq!(p.out.scroll_boxes()[0].content.width, 950.0);
+    let p = page(
+        "<div style='box-sizing:border-box;display:flex;flex-direction:column-reverse;\
+         overflow:auto;width:100px;height:206px;padding:100px 0'>\
+         <div style='flex:none;height:38px'></div><div style='flex:none;height:38px'></div></div>",
+    );
+    let s = p.out.scroll_boxes()[0];
+    assert_eq!((s.content.height, s.start.y), (276.0, -70.0));
+    let p = page(
+        "<div style='direction:rtl;width:100px;height:50px;overflow:auto'>\
+         <div style='width:300px;height:10px'></div></div>",
+    );
+    let s = p.out.scroll_boxes()[0];
+    assert_eq!((s.content.width, s.start.x), (300.0, -200.0));
+}
