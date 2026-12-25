@@ -622,3 +622,17 @@ fn names_of_lanes_around_subgrids() {
     let r = at(html);
     assert_eq!((r[1], r[3]), (60.0, 60.0));
 }
+
+/// Scripts see tracks as they are without `zoom`.
+#[test]
+fn tracks_in_what_is_larger() {
+    let html = "<div style='zoom:2'><div id=x style='display:grid;zoom:1.5;\
+                grid-template:fit-content(40px) / 30px 50px'><p style='height:400px;margin:0'>\
+                </p></div></div><div id=y style='display:grid;grid-template-columns:30px'></div>";
+    let p = page(html, 0.0);
+    assert_eq!(p.at("x")[3], 1200.0);
+    assert_eq!(p.template("x", false).as_deref(), Some("30px 50px"));
+    assert_eq!(p.template("x", true).as_deref(), Some("400px"));
+    assert_eq!(p.template("y", false).as_deref(), Some("30px"));
+    assert_eq!((p.zoom_of("x"), p.zoom_of("y")), (3.0, 1.0));
+}

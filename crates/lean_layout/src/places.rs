@@ -79,6 +79,19 @@ impl LayoutResult {
             .collect()
     }
 
+    /// How much larger an element is laid out because of the `zoom` of it and
+    /// of everything around it. What scripts ask for in px, like `offsetWidth`
+    /// or the used `width`, is the size divided by it.
+    pub fn zoom_of(&self, node: NodeId, index: &mut BoxIndex) -> f32 {
+        if !self.zoomed {
+            return 1.0;
+        }
+        let own = self.boxes_of(node, index);
+        own.first().map_or(1.0, |id| {
+            self.styles[self.tree.b(*id).style as usize].extra().zoom
+        })
+    }
+
     /// The used value of `grid-template-columns`, or of `grid-template-rows`
     /// if `rows` is set, as `getComputedStyle` gives it: the size of every
     /// track in px, and the names of the lines. `None` if the element has no
@@ -103,11 +116,13 @@ impl LayoutResult {
             }
         }
         let tracks = self.tree.grids.get(&id)?;
+        // Scripts see lengths as they are without `zoom`.
+        let zoom = st.extra().zoom;
         let text = match (&**tracks, rows) {
-            (Tracks::Grid(t), true) => t.grid_template_rows(1.0),
-            (Tracks::Grid(t), false) => t.grid_template_columns(1.0),
-            (Tracks::Lanes(t), true) => t.grid_template_rows(1.0),
-            (Tracks::Lanes(t), false) => t.grid_template_columns(1.0),
+            (Tracks::Grid(t), true) => t.grid_template_rows(zoom),
+            (Tracks::Grid(t), false) => t.grid_template_columns(zoom),
+            (Tracks::Lanes(t), true) => t.grid_template_rows(zoom),
+            (Tracks::Lanes(t), false) => t.grid_template_columns(zoom),
         };
         if crate::subgrid::reversed_tracks(st) != Some(rows as usize) {
             return Some(text);
