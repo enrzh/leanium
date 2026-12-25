@@ -29,7 +29,7 @@ impl PageSession<'_> {
         let width = size.width.max(1.0);
         let scale = SCALE.min(MOST_ACROSS / width);
         let tall = (width * pdf::SHAPE).floor().max(1.0);
-        let pictures = self.paint(|layout, fonts, images| {
+        let pictures = self.paint(|layout, fonts, images| -> Option<Vec<Vec<u8>>> {
             let long = layout.content_size().height.max(1.0);
             let (mut all, mut bytes) = (Vec::new(), 0usize);
             for i in 0..SHEETS {

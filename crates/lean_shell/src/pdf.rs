@@ -16,7 +16,7 @@ fn parts(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         match head.get(4..)? {
             // 8 bits, red green blue, not interlaced.
             b"IHDR" if chunk.get(8..10) == Some(&[8, 2][..]) && chunk.get(12) == Some(&0) => {
-                let side = |at: usize| Some(u32::from_be_bytes(chunk.get(at..at + 4)?.try_into().ok()?));
+                let side = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(chunk.get(at..at + 4)?.try_into().ok()?)) };
                 size = Some((side(0)?, side(4)?));
             }
             b"IHDR" => return None,
