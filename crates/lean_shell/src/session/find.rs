@@ -47,7 +47,11 @@ const RUNS: usize = 2_000_000;
 /// The answer is taken after this time, and a millisecond more for so many bytes.
 const WAIT: Duration = Duration::from_millis(10);
 const BYTES_PER_MS: usize = 64 << 10;
+/// If it is late, it is taken after two more of these times, then after four more,
+/// and so on, but at the latest after this time. The page thread does the same if
+/// it is not late, for so long at least, or so many of these times.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
+const SURE: (Duration, u32) = (Duration::from_secs(1), 4);
 /// The other thread looks after so many bytes whether it is still wanted.
 const STEP: usize = 1 << 20;
 /// For an [`Area`], so many text nodes are looked at, for so long, and the places
@@ -128,17 +132,40 @@ pub(super) struct Search {
     now: (Vec<Rect>, u64),
     /// Counts questions.
     asked: u64,
+    /// Answers to earlier ones are about other matches, or from before a step.
+    first: u64,
+    /// The last one that has its answer, or does not need one any more.
+    had: u64,
+    /// Matches are not taken before.
+    ripe: Instant,
     finder: Finder,
 }
 
-/// An answer that the other thread owes.
+/// When the page thread looks for an answer. This follows from when it has asked
+/// and from the length of the text alone: whatever the other thread has done
+/// until then changes nothing.
 struct Coming {
-    id: u64,
-    /// When it is taken, ready or not.
+    /// The next time.
     due: Instant,
     wait: Duration,
-    /// It has other matches, not only other marks.
-    news: bool,
+    /// From there to the one after that.
+    step: Duration,
+    /// It goes on at least until then.
+    until: Instant,
+}
+
+impl Coming {
+    fn new(due: Instant, wait: Duration) -> Coming {
+        Coming { due, wait, step: wait * 2, until: due + SURE.0.max(wait * SURE.1) }
+    }
+
+    /// `now` is not before `due`.
+    fn go_on(&mut self, now: Instant) {
+        while self.due <= now {
+            self.due += self.step.min(LONGEST_WAIT);
+            self.step = (self.step * 2).min(LONGEST_WAIT);
+        }
+    }
 }
 
 /// What the other thread is to do.
@@ -165,9 +192,11 @@ struct Answer {
 
 /// The thread that looks for matches. It ends when this is dropped.
 struct Finder {
-    /// Only the last one counts. `None`: let go of the text.
-    jobs: Sender<Option<Job>>,
+    /// Only the last one counts. `None`: let go of the text. With each comes what
+    /// tells that its matches are not wanted any more.
+    jobs: Sender<(Option<Job>, Arc<AtomicBool>)>,
     answer: Arc<Mutex<Option<Answer>>>,
+    /// That of the matches that are wanted now.
     stop: Arc<AtomicBool>,
 }
 
@@ -181,25 +210,31 @@ impl Finder {
     /// `None` if the system has no thread to spare.
     fn start() -> Option<Finder> {
         let (jobs, inbox) = channel();
-        let (answer, stop) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
-        let (theirs, stopped) = (answer.clone(), stop.clone());
-        let work = lean_sys::same_job(move || answer_all(&inbox, &theirs, &stopped));
+        let answer = Arc::new(Mutex::new(None));
+        let theirs = answer.clone();
+        let work = lean_sys::same_job(move || answer_all(&inbox, &theirs));
         std::thread::Builder::new().name("find".into()).spawn(work).ok()?;
-        Some(Finder { jobs, answer, stop })
+        Some(Finder { jobs, answer, stop: Arc::default() })
     }
 
     /// If the thread is gone, there is just no answer.
     fn send(&self, job: Option<Job>) {
-        let _ = self.jobs.send(job);
+        let _ = self.jobs.send((job, self.stop.clone()));
+    }
+
+    /// Other matches are wanted from now on.
+    fn renew(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop = Arc::default();
     }
 }
 
-fn answer_all(inbox: &Receiver<Option<Job>>, slot: &Mutex<Option<Answer>>, stop: &AtomicBool) {
+fn answer_all(inbox: &Receiver<(Option<Job>, Arc<AtomicBool>)>, slot: &Mutex<Option<Answer>>) {
     // The matches that were found last, and in what.
     let mut known: Option<(Arc<Folded>, Arc<str>, Arc<Vec<Span>>, bool)> = None;
-    while let Ok(mut job) = inbox.recv() {
+    while let Ok((mut job, mut stop)) = inbox.recv() {
         while let Ok(later) = inbox.try_recv() {
-            job = later;
+            (job, stop) = later;
         }
         let Some(job) = job else {
             known = None;
@@ -209,12 +244,13 @@ fn answer_all(inbox: &Receiver<Option<Job>>, slot: &Mutex<Option<Answer>>, stop:
         let (all, more) = match same {
             Some((_, _, all, more)) => (all, more),
             None => {
-                let (all, more, _) = job.page.matches(&job.what, stop);
+                let (all, more, _) = job.page.matches(&job.what, &stop);
                 (Arc::new(all), more)
             }
         };
+        // These may not be all, and nobody wants them.
         if stop.load(Ordering::Relaxed) {
-            return;
+            continue;
         }
         let answer = job.answer(all.clone(), more);
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
@@ -787,7 +823,8 @@ impl PageSession<'_> {
         }
         if let Some(s) = &mut self.search {
             // Typing on stays at a match that still is one.
-            (s.what, s.at, s.current, s.unasked) = (what.into(), None, false, true);
+            (s.what, s.at) = (what.into(), None);
+            s.renew();
             s.steps.clear();
         }
         if !self.read_page() {
@@ -877,8 +914,15 @@ impl PageSession<'_> {
         // `at` is where the user is if his match is gone.
         let job = Job { id: s.asked, what: s.what.clone(), page: page.clone(), area: area.clone(), here: s.here, or: s.at };
         s.finder.send(Some(job));
-        let wait = wait_for(if s.current { 0 } else { page.text.len() });
-        s.coming = Some(Coming { id: s.asked, due: Instant::now() + wait, wait, news: !s.current });
+        // This must not depend on whether earlier answers are there: only the first
+        // question about a word or a text waits for matches.
+        let news = s.asked == s.first && !s.current;
+        let (now, wait) = (Instant::now(), wait_for(if news { page.text.len() } else { 0 }));
+        if news {
+            s.ripe = now + wait;
+        }
+        // Not sooner for marks if there are no matches yet.
+        s.coming = Some(Coming::new(s.ripe.max(now + WAIT), wait));
     }
 
     fn tell_found(&mut self) {
@@ -890,42 +934,23 @@ impl PageSession<'_> {
     /// When an answer is to be taken, or the page is to be looked at again.
     pub(super) fn search_at(&self, now: Instant) -> Option<Instant> {
         let s = self.search.as_ref()?;
-        if let Some(c) = &s.coming {
-            return Some(c.due);
-        }
         if s.asleep || s.current && !s.steps.is_empty() || !self.view.borrow().heard.is_empty() {
             return Some(now);
         }
-        [s.pace.due(), self.look_at(now)].into_iter().flatten().min()
+        [s.coming.as_ref().map(|c| c.due), s.pace.due(), self.look_at(now)].into_iter().flatten().min()
     }
 
     /// The page has changed or was scrolled meanwhile, or an answer is due. If its
     /// text is another one, that is searched after a while; if things have moved,
     /// only the marks are made anew. If it just looks different, nothing happens.
+    /// None of that waits for an answer, or comes sooner with one.
     pub(super) fn follow_search(&mut self, now: Instant) {
         if !self.visible {
             return;
         }
         self.hear(now);
+        self.take_answer(now);
         let Some(s) = &mut self.search else { return };
-        if let Some(c) = &mut s.coming {
-            if c.due > now {
-                return;
-            }
-            let answer = s.finder.answer.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let Some(answer) = answer.filter(|a| a.id == c.id) else {
-                c.wait = (c.wait * 2).min(LONGEST_WAIT);
-                c.due = now + c.wait;
-                return;
-            };
-            let news = c.news;
-            s.take(answer);
-            // Else that is told after the steps.
-            if news && s.steps.is_empty() {
-                self.tell_found();
-            }
-            return;
-        }
         if s.asleep || s.pace.due().is_some_and(|at| at <= now) {
             if !s.asleep {
                 s.pace.spare = s.pace.spare.saturating_sub(1);
@@ -937,6 +962,27 @@ impl PageSession<'_> {
         self.ask();
     }
 
+    /// Takes an answer if it is time for that and there is one.
+    fn take_answer(&mut self, now: Instant) {
+        let Some(s) = &mut self.search else { return };
+        let Some(c) = s.coming.as_mut().filter(|c| c.due <= now) else { return };
+        c.go_on(now);
+        let over = c.due > c.until;
+        let answer = s.finder.answer.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mut news = false;
+        if let Some(answer) = answer.filter(|a| a.id >= s.first) {
+            news = !s.current;
+            s.take(answer);
+        }
+        if over && !s.is_owed() {
+            s.coming = None;
+        }
+        // Else that is told after the steps.
+        if news && s.steps.is_empty() {
+            self.tell_found();
+        }
+    }
+
     /// The user goes to the next match, or the one before. The first time it is
     /// the first one in sight or below.
     pub(super) fn find_next(&mut self, back: bool) {
@@ -944,9 +990,7 @@ impl PageSession<'_> {
         if s.steps.len() < STEPS {
             s.steps.push(back);
         }
-        if s.coming.as_ref().is_some_and(|c| c.news) {
-            return;
-        }
+        // Also if there are no matches yet: that is nobody's business.
         if !self.read_page() {
             if let Some(s) = &mut self.search {
                 s.steps.clear();
@@ -996,7 +1040,8 @@ impl PageSession<'_> {
         let geometry = self.place().0;
         self.hear(Instant::now());
         let Some(s) = &mut self.search else { return };
-        (s.now, s.unasked) = ((now, geometry), true);
+        // Answers that are on their way do not know of the step.
+        (s.now, s.unasked, s.first) = ((now, geometry), true, s.asked + 1);
         // The page may have changed everything when it heard of that.
         if s.stale && self.read_page() {
             return self.ask();
@@ -1299,8 +1344,21 @@ impl Search {
             marks: Vec::new(),
             now: (Vec::new(), 0),
             asked: 0,
+            first: 1,
+            had: 0,
+            ripe: now,
             finder,
         }
+    }
+
+    /// There are to be other matches.
+    fn renew(&mut self) {
+        (self.current, self.unasked, self.first, self.had) = (false, true, self.asked + 1, self.asked);
+        self.finder.renew();
+    }
+
+    fn is_owed(&self) -> bool {
+        self.had < self.asked
     }
 
     /// Lets go of the text until the page is seen again.
@@ -1310,13 +1368,14 @@ impl Search {
     }
 
     fn forget(&mut self) {
-        (self.page, self.area, self.coming, self.current, self.unasked) = (None, None, None, false, true);
+        (self.page, self.area, self.coming) = (None, None, None);
+        self.renew();
         self.finder.send(None);
     }
 
     /// These are the matches and marks now.
     fn take(&mut self, answer: Answer) {
-        self.coming = None;
+        self.had = answer.id;
         (self.all, self.more, self.at, self.marks) = (answer.all, answer.more, answer.at, answer.marks);
         let begin = self.at.and_then(|i| self.all.get(i)).map(|m| m.0 as usize);
         let here = begin.zip(self.page.as_ref()).and_then(|(at, p)| p.place(at));
@@ -1431,7 +1490,7 @@ mod tests {
     /// Waits for what the other thread has found.
     fn answer(s: &mut PageSession) -> Found {
         let start = Instant::now();
-        while s.search.as_ref().is_some_and(|s| s.coming.is_some() || !s.steps.is_empty()) {
+        while s.search.as_ref().is_some_and(|s| s.is_owed() || !s.steps.is_empty()) {
             assert!(start.elapsed() < Duration::from_secs(20), "no answer");
             std::thread::sleep(Duration::from_millis(1));
             s.run(Instant::now());
@@ -1530,17 +1589,111 @@ mod tests {
                 s.command(Command::Find(what.into()), Instant::now());
                 let search = s.search.as_ref().unwrap();
                 let c = search.coming.as_ref().expect("nothing is found on the thread of the page");
-                assert!(!search.current && c.news);
+                assert!(!search.current && search.is_owed());
                 all.push((c.wait, search.area.as_ref().unwrap().places.len()));
                 assert_eq!(c.wait, wait_for(search.page.as_ref().unwrap().text.len()));
                 // The answer may be there, but nobody looks.
                 let early = c.due - Duration::from_millis(1);
                 s.follow_search(early);
-                assert!(s.search.as_ref().unwrap().coming.is_some());
+                assert!(s.search.as_ref().unwrap().is_owed());
                 answer(s);
             }
             assert!(all[0].1 > 0 && all.iter().all(|a| *a == all[0]), "{all:?}");
         });
+    }
+
+    /// What the page thread does next does not tell whether the answer was there in
+    /// time, nor does it wait for it.
+    #[test]
+    fn a_late_answer_changes_no_plan() {
+        let run = |late: bool| {
+            let mut plan = Vec::new();
+            with("<p id=a>needle</p><script>1</script>", |s| {
+                s.command(Command::Find("needle".into()), Instant::now());
+                let slot = s.search.as_ref().unwrap().finder.answer.clone();
+                let start = Instant::now();
+                while slot.lock().unwrap().is_none() {
+                    assert!(start.elapsed() < Duration::from_secs(20), "no answer");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let taken = if late { slot.lock().unwrap().take() } else { None };
+                let first = s.search.as_ref().unwrap().coming.as_ref().unwrap().due;
+                while let Some(c) = &s.search.as_ref().unwrap().coming {
+                    let due = c.due;
+                    if due > first + Duration::from_millis(500) {
+                        break;
+                    }
+                    plan.push((due - first, c.wait));
+                    s.follow_search(due);
+                    assert_eq!(s.search.as_ref().unwrap().is_owed(), late);
+                }
+                if !late {
+                    return;
+                }
+                // It is read again when that is planned, and other places have other marks.
+                let page = s.search.as_ref().unwrap().page.clone().unwrap();
+                s.command(Command::Eval("a.textContent = 'a needle'; 1".into()), Instant::now());
+                s.refresh();
+                let now = Instant::now();
+                s.follow_search(now);
+                s.follow_search(now + QUIET);
+                assert!(!Arc::ptr_eq(s.search.as_ref().unwrap().page.as_ref().unwrap(), &page));
+                // The old one comes after all: nobody wants it any more.
+                let (asked, id) = (s.search.as_ref().unwrap().first, taken.as_ref().unwrap().id);
+                assert!(id < asked);
+                assert_eq!(answer(s).count, 1);
+            });
+            plan
+        };
+        let plan = run(false);
+        assert!(plan.len() > 3);
+        assert_eq!(plan, run(true));
+    }
+
+    #[test]
+    fn answers_are_looked_for_less_and_less_often() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut c = Coming::new(start + ms(10), ms(10));
+        let mut all = Vec::new();
+        for _ in 0..9 {
+            all.push((c.due - start).as_millis());
+            c.go_on(c.due);
+        }
+        assert_eq!(all, [10, 30, 70, 150, 310, 630, 1270, 2270, 3270]);
+        // Nobody was there for a while.
+        c.go_on(start + ms(9_000));
+        assert_eq!(c.due - start, ms(9_270));
+        assert_eq!(c.until - start, ms(1_010));
+    }
+
+    /// Another word ends what is looked for so far, and that has no answer.
+    #[test]
+    fn a_new_word_ends_the_search_for_the_last() {
+        let mut finder = Finder::start().unwrap();
+        let page = Arc::new(page_of(&[(1, "one two")]));
+        let job = |id, what: &str| Some(Job { id, what: what.into(), page: page.clone(), area: Arc::default(), here: None, or: None });
+        let old = finder.stop.clone();
+        finder.renew();
+        assert!(old.load(Ordering::Relaxed) && !finder.stop.load(Ordering::Relaxed));
+        let wait = |finder: &Finder| {
+            let start = Instant::now();
+            loop {
+                if let Some(answer) = finder.answer.lock().unwrap().take() {
+                    return answer;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "no answer");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        finder.jobs.send((job(1, "one"), old)).unwrap();
+        finder.send(job(2, "two"));
+        let answer = wait(&finder);
+        assert_eq!((answer.id, &answer.all[..]), (2, &[(4, 7)][..]));
+        // The next word is not taken for one that was given up.
+        finder.renew();
+        finder.send(job(3, "o"));
+        assert_eq!(wait(&finder).all.len(), 2);
     }
 
     /// The text is read once for all keys, and given back.
@@ -1610,9 +1763,9 @@ mod tests {
             find(s, "e n");
             s.command(Command::Scroll(0.0, 5_000.0), Instant::now());
             s.overlay();
-            assert!(s.search.as_ref().unwrap().coming.as_ref().is_some_and(|c| !c.news));
+            assert!(s.search.as_ref().unwrap().current && s.search.as_ref().unwrap().is_owed());
             let start = Instant::now();
-            while s.search.as_ref().unwrap().coming.is_some() {
+            while s.search.as_ref().unwrap().is_owed() {
                 assert!(start.elapsed() < Duration::from_secs(20), "no answer");
                 std::thread::sleep(Duration::from_millis(1));
                 s.run(Instant::now());
