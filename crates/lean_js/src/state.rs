@@ -112,6 +112,13 @@ pub(crate) struct Heap {
     pub buffer_refused: Arc<AtomicBool>,
     /// The heap limit to restore after such a false alarm.
     pub limit_raised: Cell<Option<usize>>,
+    /// The heap limit to go back to, if the present one is higher since more
+    /// than that was in use when the heap was cleaned up.
+    pub limit_above: Cell<Option<usize>>,
+    /// Whether the page holds on to far more than it may have. None of
+    /// its scripts runs then: each could only fill the heap further, until
+    /// there is nothing left of the 4 GB that all heaps of a process share.
+    pub lost: Cell<bool>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
     /// Whether script was stopped and may have left something undone, see
