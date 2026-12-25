@@ -17,6 +17,7 @@
 //! ```
 
 use crate::act::{Act, Tell};
+use crate::favor::{Deed, Favor, MAX_READ};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
 use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
@@ -24,7 +25,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 3;
+pub const BUILD: u64 = 4;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -50,6 +51,10 @@ const ANSWER: u16 = FIRST_OWN + 38;
 const GOT: u16 = FIRST_OWN + 39;
 const PIECE_OF: u16 = FIRST_OWN + 40;
 const REFUSED: u16 = FIRST_OWN + 41;
+// 48 to 55 in both directions belong to `favor`.
+const DEED: u16 = FIRST_OWN + 48;
+const BYTES: u16 = FIRST_OWN + 49;
+const FAVOR: u16 = FIRST_OWN + 48;
 const LAID: u16 = FIRST_OWN + 32;
 const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
@@ -140,6 +145,10 @@ pub enum Down {
     Piece(Vec<u8>),
     /// It cannot be had.
     Refused(String),
+    /// What the user has done about a [`Favor`]; `about` is its number.
+    Deed(Deed),
+    /// The answer to [`Favor::Read`], `None` if the file cannot be read.
+    Bytes(Option<Vec<u8>>),
 }
 
 impl Message for Down {
@@ -155,6 +164,8 @@ impl Message for Down {
             Down::Got(_) => GOT,
             Down::Piece(_) => PIECE_OF,
             Down::Refused(_) => REFUSED,
+            Down::Deed(_) => DEED,
+            Down::Bytes(_) => BYTES,
         }
     }
 
@@ -186,6 +197,8 @@ impl Message for Down {
             Down::Got(got) => got.write(to),
             Down::Piece(bytes) => to.bytes(bytes),
             Down::Refused(why) => to.text(&why[..why.floor_char_boundary(MAX_REASON)]),
+            Down::Deed(deed) => deed.write(to),
+            Down::Bytes(bytes) => to.option(bytes.as_deref(), Writer::bytes),
         }
     }
 
@@ -202,6 +215,8 @@ impl Message for Down {
             GOT => Some(Rule::bulk(MAX_GOT)),
             PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
             REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
+            DEED => Some(Rule::urgent(Deed::MAX)),
+            BYTES => Some(Rule::bulk(MAX_READ + 5)),
             _ => None,
         }
     }
@@ -230,6 +245,8 @@ impl Message for Down {
             GOT => Got::read(from).map(Down::Got),
             PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
             REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
+            DEED => Deed::read(from).map(Down::Deed),
+            BYTES => from.option(|from| from.bytes(MAX_READ, "file").map(<[u8]>::to_vec)).map(Down::Bytes),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -268,6 +285,9 @@ pub enum Up {
     Ask(u32),
     /// Something to load; `about` is a number of the page process.
     Want(Want),
+    /// Something that the user or the browser has to do; `about` is the number
+    /// of the last command, for [`Favor::Read`] one of the page process.
+    Favor(Favor),
 }
 
 impl Message for Up {
@@ -279,6 +299,7 @@ impl Message for Up {
             Up::Tell(_) => TELL,
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
+            Up::Favor(_) => FAVOR,
         }
     }
 
@@ -295,6 +316,7 @@ impl Message for Up {
             Up::Tell(tell) => tell.write(to),
             Up::Ask(number) => to.u32(*number),
             Up::Want(want) => want.write(to),
+            Up::Favor(favor) => favor.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -306,6 +328,7 @@ impl Message for Up {
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(4)),
             WANT => Some(Rule::bulk(MAX_WANT)),
+            FAVOR => Some(Rule::urgent(Favor::MAX)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -327,6 +350,7 @@ impl Message for Up {
             TELL => Tell::read(from).map(Up::Tell),
             ASK => from.u32().map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
+            FAVOR => Favor::read(from).map(Up::Favor),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

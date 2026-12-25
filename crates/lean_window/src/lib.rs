@@ -31,6 +31,7 @@ mod bookmarks;
 pub mod browser;
 mod clipboard;
 pub mod downloads;
+pub mod favors;
 mod fixed;
 #[cfg(feature = "gpu")]
 pub mod gpu;

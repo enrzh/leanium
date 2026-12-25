@@ -29,6 +29,7 @@ mod edit;
 mod find;
 pub(crate) mod files;
 pub(crate) mod forms;
+mod handed;
 mod frames;
 mod freeze;
 mod glide;
@@ -69,6 +70,7 @@ use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleCon
 pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
 pub use files::PickedFile;
+pub use handed::read_handed_through;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
@@ -324,6 +326,14 @@ pub enum Command {
         ask: u64,
         /// Where they are.
         paths: Vec<PathBuf>,
+    },
+    /// The same with files that were looked at before, or that are only known by
+    /// a number, see [`PickedFile::handed`].
+    Handed {
+        /// Its number.
+        ask: u64,
+        /// The files.
+        files: Vec<PickedFile>,
     },
     /// The answer to [`Update::Fullscreen`], or the end of it.
     Fullscreen(FullscreenAnswer),
@@ -2173,7 +2183,8 @@ impl<'a> PageSession<'a> {
                 self.compose(text, caret, done, acts);
             }
             Command::Choose(option) => self.choose(option),
-            Command::Files { ask, paths } => self.take_files(ask, paths),
+            Command::Files { ask, paths } => self.take_files(ask, paths.into_iter().map(PickedFile::new).collect()),
+            Command::Handed { ask, files } => self.take_files(ask, files),
             Command::Fullscreen(answer) => self.answer_screen(answer),
             Command::Scroll(x, y) => self.scrolled(x, y),
             Command::Resize(v) => self.resize(v),

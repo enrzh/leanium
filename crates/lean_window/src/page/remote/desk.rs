@@ -1,0 +1,181 @@
+//! What a page process asks of the user or of the browser, see
+//! [`lean_ipc::favor`], and what became of it.
+//!
+//! | asked for            | only if                                            |
+//! |----------------------|----------------------------------------------------|
+//! | list of a `<select>` | the user has just pressed something in the page    |
+//! | files                | the same, once for each press                      |
+//! | bytes of a file      | the user has chosen that file for this page        |
+//! | a form with files    | the same, for each of them                         |
+//!
+//! Whether the user has pressed something is what the browser has seen, not
+//! what the page says. Paths stay here.
+
+use std::collections::HashMap;
+
+use lean_ipc::favor::{Deed, Favor, List, Picked, Post, MAX_FILES};
+use lean_shell::session::{PickedFile, Popup};
+
+use super::*;
+
+/// Most files that one page may read at a time. No more can be chosen then.
+const MAX_KEPT: usize = 10_000;
+
+/// Files that the page asks the user for.
+struct Asked {
+    /// The browser's number for the question, and the one of the page process.
+    number: u64,
+    theirs: u64,
+    multiple: bool,
+}
+
+/// What is open between a page process and the user.
+#[derive(Default)]
+pub(super) struct Desk {
+    asked: Option<Asked>,
+    /// The files that the user has chosen for this page.
+    files: HashMap<u64, PickedFile>,
+}
+
+impl Desk {
+    /// Takes files that the user has chosen, and says what the page may know.
+    fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool) -> Vec<Picked> {
+        let most = if multiple { MAX_FILES } else { 1 };
+        let room = MAX_KEPT.saturating_sub(self.files.len());
+        let mut told = Vec::new();
+        for path in paths.iter().take(most.min(room)) {
+            let (number, file) = (next_id(), PickedFile::new(path.clone()));
+            told.push(Picked { number, name: file.name(), size: file.size().unwrap_or(0), modified: file.modified_ms() });
+            self.files.insert(number, file);
+        }
+        told
+    }
+
+    /// Bytes of a file, if the page has it and it is still the same.
+    fn bytes(&self, file: u64, start: u64, length: u32) -> Option<Vec<u8>> {
+        let file = self.files.get(&file)?;
+        // Nothing is taken for what is not there.
+        let end = start.checked_add(u64::from(length))?;
+        if file.size().ok()? < end {
+            return None;
+        }
+        let mut bytes = vec![0; length as usize];
+        file.read_at(start, &mut bytes).ok().map(|()| bytes)
+    }
+
+    /// The files of a form in their places; `None` if one of them is not of
+    /// this page. That the places are in order was looked at when it arrived.
+    fn placed(&self, files: &[(u32, u64)]) -> Option<Vec<(usize, PickedFile)>> {
+        files.iter().map(|(at, number)| Some((*at as usize, self.files.get(number)?.clone()))).collect()
+    }
+}
+
+/// A list as the window shows it. It covers nothing above or left of the page.
+fn popup(list: List) -> Popup {
+    let [x, y, width, height] = list.area;
+    Popup {
+        rect: Rect::new(x.max(0.0), y.max(0.0), width, height),
+        fixed: list.fixed,
+        options: list.options,
+        selected: list.selected.map(|s| s as usize),
+    }
+}
+
+impl Process {
+    /// Answers a thread of the page that waits for bytes of a file. The disk may
+    /// be slow, but only this page waits for it.
+    pub(super) fn read_file(&self, about: u64, file: u64, start: u64, length: u32) -> Result<(), String> {
+        self.send(about, Down::Bytes(self.desk.bytes(file, start, length)))
+    }
+}
+
+impl Remote<'_> {
+    /// Whether the user has just pressed something in the page.
+    fn is_pressed(&self) -> bool {
+        self.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    /// Does what the page asks for, or has the window do it.
+    pub(super) fn favor(&mut self, about: u64, favor: Favor) -> Result<Option<PageEvent>, String> {
+        let update = match favor {
+            Favor::List(None) => Update::Popup(None),
+            Favor::List(Some(list)) if self.is_pressed() => Update::Popup(Some(popup(list))),
+            Favor::List(Some(_)) => {
+                self.process.send(self.passed, Down::Deed(Deed::Choose(None)))?;
+                return Ok(None);
+            }
+            Favor::Files { ask, multiple } => {
+                if !self.is_pressed() {
+                    self.process.send(self.passed, Down::Deed(Deed::Files { ask, files: Vec::new() }))?;
+                    return Ok(None);
+                }
+                self.pressed = None;
+                let number = next_id();
+                // The page only waits for the last one.
+                self.process.desk.asked = Some(Asked { number, theirs: ask, multiple });
+                Update::Files { ask: number, multiple }
+            }
+            Favor::Post(post) => {
+                let Some(update) = self.post(post) else { return Ok(None) };
+                update
+            }
+            // Answered where it arrives.
+            Favor::Read { .. } => return Ok(None),
+        };
+        Ok(Some(PageEvent::Update(about, update)))
+    }
+
+    fn post(&mut self, post: Post) -> Option<Update> {
+        let files = self.process.desk.placed(&post.files)?;
+        let mut to = self.process.judge.navigation(&post.url, Some((post.kind, post.body)), true)?;
+        to.post.as_mut()?.files = files;
+        to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+        Some(Update::Navigate { to, new_tab: post.new_tab, replace: post.replace })
+    }
+
+    /// What the page process is told of a command, if it goes this way.
+    pub(super) fn deed(&mut self, command: &Command) -> Option<Deed> {
+        Some(match command {
+            Command::Choose(entry) => Deed::Choose(entry.and_then(|e| u32::try_from(e).ok())),
+            Command::Files { ask, paths } => {
+                let desk = &mut self.process.desk;
+                let asked = desk.asked.take_if(|a| a.number == *ask)?;
+                Deed::Files { ask: asked.theirs, files: desk.take(paths, asked.multiple) }
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_gets_only_the_files_that_were_chosen_for_it() {
+        let dir = std::env::temp_dir().join(format!("lean_window-desk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.txt"), dir.join("b.txt")];
+        paths.iter().for_each(|p| std::fs::write(p, "0123456789").unwrap());
+        let (mut desk, mut other) = (Desk::default(), Desk::default());
+        let told = desk.take(&paths, false);
+        assert_eq!(told.len(), 1, "it has asked for one");
+        assert_eq!((told[0].name.as_str(), told[0].size), ("a.txt", 10));
+        let number = told[0].number;
+        assert_eq!(desk.bytes(number, 2, 3).as_deref(), Some(&b"234"[..]));
+        assert_eq!((desk.bytes(number, 8, 3), desk.bytes(number, u64::MAX, 1), desk.bytes(number + 1, 0, 1)), (None, None, None));
+        // The numbers of one page are nothing in another.
+        assert_eq!(other.take(&paths, true).len(), 2);
+        assert_eq!(other.bytes(number, 0, 1), None);
+        assert!(other.placed(&[(0, number)]).is_none() && desk.placed(&[(0, number), (3, number)]).is_some());
+        std::fs::write(&paths[0], "something else").unwrap();
+        assert_eq!(desk.bytes(number, 0, 1), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_does_not_cover_the_bars_of_the_window() {
+        let list = List { area: [-50.0, -500.0, 10.0, 10.0], fixed: true, options: Vec::new(), selected: None };
+        assert_eq!(popup(list).rect, Rect::new(0.0, 0.0, 10.0, 10.0));
+    }
+}

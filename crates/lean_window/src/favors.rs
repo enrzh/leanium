@@ -1,0 +1,165 @@
+//! The page process's side of [`lean_ipc::favor`]: what the page asks of the
+//! user, between the types of the engine and those of the messages, and files,
+//! whose bytes the browser reads.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use lean_ipc::favor::{Deed, Favor, List, Post, MAX_READ};
+use lean_paint::Rect;
+use lean_shell::session::{Command, PickedFile, Update};
+
+/// What becomes of an update.
+pub enum Outgoing {
+    /// It is for the browser or the user to do.
+    Favor(Favor),
+    /// It cannot be sent from here.
+    Nothing,
+    /// It is none of these; see [`hand::tell`](crate::hand::tell).
+    Other(Update),
+}
+
+fn area(r: &Rect) -> [f32; 4] {
+    [r.x, r.y, r.width, r.height]
+}
+
+/// Sorts an update.
+pub fn outgoing(update: Update) -> Outgoing {
+    let favor = match update {
+        Update::Popup(popup) => Some(Favor::List(popup.map(|p| List {
+            area: area(&p.rect),
+            fixed: p.fixed,
+            selected: p.selected.and_then(|s| u32::try_from(s).ok()),
+            options: p.options,
+        }))),
+        Update::Files { ask, multiple } => Some(Favor::Files { ask, multiple }),
+        Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty()) => {
+            to.post.and_then(|body| {
+                // One that the browser does not know has no number: script has
+                // made it, and it was too large. Then nothing is sent.
+                let file = |(at, file): &(usize, PickedFile)| Some((u32::try_from(*at).ok()?, file.number()?));
+                let files = body.files.iter().map(file).collect::<Option<Vec<_>>>()?;
+                let post = Post { url: to.url, kind: body.kind, body: body.bytes, files, new_tab, replace };
+                post.fits().then_some(Favor::Post(post))
+            })
+        }
+        other => return Outgoing::Other(other),
+    };
+    favor.map_or(Outgoing::Nothing, Outgoing::Favor)
+}
+
+/// The command of what the browser has said.
+pub fn command(deed: Deed) -> Command {
+    match deed {
+        Deed::Choose(entry) => Command::Choose(entry.map(|e| e as usize)),
+        Deed::Files { ask, files } => {
+            let files = files.into_iter().map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect();
+            Command::Handed { ask, files }
+        }
+    }
+}
+
+type Waiting = HashMap<u64, SyncSender<Option<Vec<u8>>>>;
+
+/// Threads of the page that wait for bytes of a file.
+pub struct Reads {
+    /// `None` once the browser is gone.
+    open: Mutex<Option<Waiting>>,
+    last: AtomicU64,
+}
+
+impl Default for Reads {
+    fn default() -> Reads {
+        Reads { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0) }
+    }
+}
+
+impl Reads {
+    fn lock(&self) -> MutexGuard<'_, Option<Waiting>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fills `into` with the bytes of a file from `start` on. `ask` sends a
+    /// question with a number; the thread waits for the answers.
+    pub fn read(&self, file: u64, start: u64, into: &mut [u8], ask: impl Fn(u64, Favor) -> bool) -> bool {
+        let mut at = start;
+        for piece in into.chunks_mut(MAX_READ) {
+            let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+            let (done, answer) = mpsc::sync_channel(1);
+            match self.lock().as_mut() {
+                Some(open) => open.insert(number, done),
+                None => return false,
+            };
+            // No longer than `MAX_READ`.
+            let length = piece.len() as u32;
+            if !ask(number, Favor::Read { file, start: at, length }) {
+                return false;
+            }
+            match answer.recv() {
+                Ok(Some(bytes)) if bytes.len() == piece.len() => piece.copy_from_slice(&bytes),
+                _ => return false,
+            }
+            at = at.saturating_add(u64::from(length));
+        }
+        true
+    }
+
+    /// The browser has answered.
+    pub fn answer(&self, number: u64, bytes: Option<Vec<u8>>) {
+        if let Some(done) = self.lock().as_mut().and_then(|open| open.remove(&number)) {
+            let _ = done.send(bytes);
+        }
+    }
+
+    /// The browser is gone: nobody waits any more.
+    pub fn close(&self) {
+        *self.lock() = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lean_shell::session::{FormBody, Navigation};
+
+    use super::*;
+
+    fn form(files: Vec<(usize, PickedFile)>) -> Update {
+        let post = Some(FormBody { kind: "multipart/form-data; boundary=b".into(), bytes: b"--b".to_vec(), files });
+        let to = Navigation { post, ..Navigation::to("https://a.test/") };
+        Update::Navigate { to, new_tab: false, replace: false }
+    }
+
+    #[test]
+    fn files_of_a_form_go_by_number() {
+        let ours = PickedFile::handed(7, "a".into(), 1, None);
+        match outgoing(form(vec![(2, ours)])) {
+            Outgoing::Favor(Favor::Post(post)) => assert_eq!(post.files, [(2, 7)]),
+            _ => panic!("not sent"),
+        }
+        let path = PickedFile::new("/nowhere".into());
+        assert!(matches!(outgoing(form(vec![(2, path)])), Outgoing::Nothing));
+        assert!(matches!(outgoing(form(Vec::new())), Outgoing::Other(_)));
+    }
+
+    #[test]
+    fn a_thread_gets_its_bytes() {
+        let reads = Reads::default();
+        let mut into = [0; 3];
+        let ask = |number: u64, favor: Favor| {
+            assert_eq!(favor, Favor::Read { file: 7, start: 4, length: 3 });
+            reads.answer(number, Some(vec![1, 2, 3]));
+            true
+        };
+        assert!(reads.read(7, 4, &mut into, ask));
+        assert_eq!(into, [1, 2, 3]);
+        let short = |number: u64, _: Favor| {
+            reads.answer(number, Some(vec![1]));
+            true
+        };
+        assert!(!reads.read(7, 4, &mut into, short));
+        reads.close();
+        assert!(!reads.read(7, 4, &mut into, |_, _| true));
+    }
+}

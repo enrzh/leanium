@@ -1,0 +1,222 @@
+//! What a page in a process of its own asks of the user: lists and files.
+#![cfg(target_os = "macos")]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_window::input::{parse_key, Mods};
+use lean_window::ui::HEIGHT;
+use lean_window::{Browser, Chooser, Options};
+
+const SIZE: (u32, u32) = (600, 400);
+
+type Pages = &'static [(&'static str, &'static str)];
+
+/// The path and the body of each request with POST.
+type Posted = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+fn answer(mut stream: TcpStream, pages: Pages, posted: &Posted) -> std::io::Result<()> {
+    let (mut all, mut buffer) = (Vec::new(), [0u8; 16 << 10]);
+    let head = loop {
+        if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
+        match stream.read(&mut buffer)? {
+            0 => return Ok(()),
+            n => all.extend_from_slice(&buffer[..n]),
+        }
+    };
+    let text = String::from_utf8_lossy(&all[..head]).into_owned();
+    let length = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+    while all.len() < head + length.unwrap_or(0) {
+        match stream.read(&mut buffer)? {
+            0 => return Ok(()),
+            n => all.extend_from_slice(&buffer[..n]),
+        }
+    }
+    let path = text.split(' ').nth(1).unwrap_or("/").to_owned();
+    if text.starts_with("POST") {
+        posted.lock().unwrap().push((path.clone(), all[head..].to_vec()));
+    }
+    let body = pages.iter().find(|p| p.0 == path).map_or("", |p| p.1);
+    let more = if path == "/attached" { "content-disposition: attachment; filename=\"a.bin\"\r\n" } else { "" };
+    let body = if more.is_empty() { format!("<!doctype html><style>*{{margin:0;border:0}}</style>{body}") } else { body.to_owned() };
+    write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n{more}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+}
+
+fn serve(pages: Pages) -> (String, Posted) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    let posted = Posted::default();
+    let theirs = posted.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let posted = theirs.clone();
+            std::thread::spawn(move || answer(stream, pages, &posted));
+        }
+    });
+    (at, posted)
+}
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    dir: PathBuf,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Bench {
+    /// A browser with pages in processes, and a folder of its own that somebody
+    /// chooses the files from which are there.
+    fn new(name: &str) -> Bench {
+        let dir = std::env::temp_dir().join(format!("lean_window-page-ui-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("chosen")).unwrap();
+        std::fs::create_dir_all(dir.join("saved")).unwrap();
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let from = dir.join("chosen");
+        let choose = move |_| {
+            let mut all: Vec<PathBuf> = std::fs::read_dir(&from).unwrap().map(|f| f.unwrap().path()).collect();
+            all.sort();
+            all
+        };
+        let options = Options {
+            page_processes: true,
+            page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()),
+            downloads: Some(dir.join("saved")),
+            chooser: Some(Chooser(Arc::new(choose))),
+            ..Options::default()
+        };
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, dir }
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Browser) -> bool) {
+        let start = Instant::now();
+        while !done(&mut self.b) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?} {:?}", self.b.title(), self.b.dialog());
+            self.step();
+        }
+    }
+
+    fn titled(&mut self, title: &str) {
+        self.until(title, |b| b.title() == title);
+    }
+
+    fn open(&mut self, url: &str) {
+        self.b.navigate(url, Instant::now());
+        self.step();
+        self.until("the page", |b| b.complete() && !b.loading());
+    }
+
+    /// Clicks at a point of the page.
+    fn click(&mut self, x: f32, y: f32) {
+        self.b.pointer_moved(x, y + HEIGHT);
+        self.b.pointer_pressed(Mods::default(), Instant::now());
+        self.b.pointer_released(false, Instant::now());
+    }
+
+    fn key(&mut self, name: &str) {
+        let (k, m) = parse_key(name).unwrap();
+        self.b.key(&k, m, Instant::now());
+        self.b.key_up(&k, m);
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.b.eval(js);
+        let start = Instant::now();
+        loop {
+            if let Some(r) = self.b.take_evaluated() {
+                return r.unwrap_or_else(|e| panic!("{js}: {e}"));
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {js}");
+            self.step();
+        }
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.dir.join("chosen").join(name), bytes).unwrap();
+    }
+}
+
+const LIST: &str = "<title>-</title>
+<select style='display:block;width:200px;height:40px' onchange='document.title = this.value'><option>a<option>b<option>c</select>";
+
+#[test]
+fn a_list_is_shown_by_the_browser() {
+    let (at, _) = serve(&[("/list", LIST)]);
+    let mut t = Bench::new("list");
+    t.open(&format!("{at}/list"));
+    t.click(20.0, 20.0);
+    // The list is there once the page has asked for it; keys before that are
+    // for the page.
+    for _ in 0..40 {
+        t.step();
+    }
+    t.key("Down");
+    t.key("Enter");
+    t.titled("b");
+}
+
+const FILES: &str = "<title>-</title><form method=post action=/sent enctype=multipart/form-data>
+<input type=file name=f multiple style='display:block;width:300px;height:40px' id=f>
+<button style='display:block;width:300px;height:40px'>send</button></form>
+<script>f.onchange = async () => {
+  const texts = await Promise.all([...f.files].map((x) => x.slice(0, 5).text()));
+  document.title = [...f.files].map((x, i) => x.name + ' ' + x.size + ' ' + texts[i]).join('; ');
+};</script>";
+
+#[test]
+fn a_page_reads_and_sends_what_was_chosen() {
+    let (at, posted) = serve(&[("/files", FILES), ("/sent", "<title>sent</title>")]);
+    let mut t = Bench::new("files");
+    // More than is read at once.
+    let big: Vec<u8> = (0..3_000_000).map(|i| (i / 7 % 251) as u8 + 1).collect();
+    t.write("a.txt", b"hello");
+    t.write("b.bin", &big);
+    t.open(&format!("{at}/files"));
+    t.click(20.0, 20.0);
+    t.until("the files", |b| b.title().starts_with("a.txt 5 hello; b.bin 3000000 "));
+    let sum = "(async () => { let n = 0; for (const b of new Uint8Array(await f.files[1].arrayBuffer())) n += b; document.title = 'sum ' + n })(); 0";
+    t.eval(sum);
+    t.titled(&format!("sum {}", big.iter().map(|b| u64::from(*b)).sum::<u64>()));
+    t.click(20.0, 60.0);
+    t.titled("sent");
+    let posted = posted.lock().unwrap();
+    let body = &posted.first().expect("a form").1;
+    let head = String::from_utf8_lossy(&body[..300]).into_owned();
+    assert!(head.contains("filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--"), "{head}");
+    assert!(body.windows(big.len()).any(|w| w == big), "the other one is whole");
+}
+
+#[test]
+fn a_script_alone_gets_no_files() {
+    let (at, _) = serve(&[("/files", FILES)]);
+    let mut t = Bench::new("alone");
+    t.write("a.txt", b"hello");
+    t.open(&format!("{at}/files"));
+    t.eval("f.click(); 0");
+    for _ in 0..40 {
+        t.step();
+    }
+    assert_eq!(t.eval("f.files.length"), "0");
+}

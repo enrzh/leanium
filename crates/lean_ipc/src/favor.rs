@@ -1,0 +1,273 @@
+//! What a page asks of the user by way of the browser ([`Favor`]), and what the
+//! browser says to that ([`Deed`]): lists of `<select>` and files.
+//!
+//! A page process never hears where a file is. It gets a number, a name, a size
+//! and a time, and asks for the bytes with [`Favor::Read`]; the browser reads
+//! them. A form with files names them by number, too.
+
+use crate::act::{MAX_PASTE, MAX_TITLE, MAX_URL};
+use crate::wire::{Fault, Reader, Writer};
+
+/// Most entries of a list.
+pub const MAX_OPTIONS: usize = 10_000;
+/// Longest text of one, and of all together with what each counts on top.
+const MAX_LABEL: usize = 1024;
+const MAX_LIST: usize = 1 << 20;
+/// Most files that are chosen at once, or sent with one form.
+pub const MAX_FILES: usize = 1000;
+/// Longest name of a file.
+pub const MAX_NAME: usize = 1024;
+/// Most bytes of a file that are asked for at once.
+pub const MAX_READ: usize = 1 << 20;
+/// Places are not further out than this.
+const FAR: f32 = 1e8;
+
+/// Left, top, width and height in CSS px.
+pub type Area = [f32; 4];
+
+/// The list of a `<select>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct List {
+    /// The control: in page coordinates, or in those of the window.
+    pub area: Area,
+    /// The control does not scroll with the page.
+    pub fixed: bool,
+    /// The entries, and whether each can be chosen.
+    pub options: Vec<(String, bool)>,
+    /// The current entry, which is one of these.
+    pub selected: Option<u32>,
+}
+
+/// A file that the user has chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picked {
+    /// The browser's number for it.
+    pub number: u64,
+    /// Its name, without the path.
+    pub name: String,
+    /// Bytes; 0 if it cannot be read.
+    pub size: u64,
+    /// When it was changed, in milliseconds since 1970, if that is known.
+    pub modified: Option<u64>,
+}
+
+/// A form that is sent with files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Post {
+    /// Where to.
+    pub url: String,
+    /// Its content type.
+    pub kind: String,
+    /// The body without the files.
+    pub body: Vec<u8>,
+    /// Before which byte of the body each file comes, in order, and its number.
+    pub files: Vec<(u32, u64)>,
+    /// In a new tab.
+    pub new_tab: bool,
+    /// Without an entry in the history.
+    pub replace: bool,
+}
+
+/// What a page wants.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Favor {
+    /// Show or close a list.
+    List(Option<List>),
+    /// Ask the user for files. The answer is [`Deed::Files`].
+    Files {
+        /// A number of the page process.
+        ask: u64,
+        /// It may be more than one.
+        multiple: bool,
+    },
+    /// Bytes of a file. The answer has the same `about`.
+    Read {
+        /// From [`Picked`].
+        file: u64,
+        /// The first byte.
+        start: u64,
+        /// How many, [`MAX_READ`] at most.
+        length: u32,
+    },
+    /// Leave the page with a form that has files.
+    Post(Post),
+}
+
+/// What the browser says to a page process. The number in `about` is that of a
+/// command, as with [`Act`](crate::act::Act).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deed {
+    /// This entry of the list was chosen, or the list was closed.
+    Choose(Option<u32>),
+    /// The files that the user has chosen, or none.
+    Files {
+        /// From [`Favor::Files`].
+        ask: u64,
+        /// The files.
+        files: Vec<Picked>,
+    },
+}
+
+fn cut(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
+    from.text(max, "text").map(str::to_owned)
+}
+
+fn area_out(to: &mut Writer, area: &Area) {
+    area.iter().for_each(|v| to.f32(*v));
+}
+
+/// An area that can be scaled and moved without leaving the numbers.
+fn area_in(from: &mut Reader<'_>) -> Result<Area, Fault> {
+    let mut at = || from.f32().map(|v| v.clamp(-FAR, FAR));
+    let (x, y, width, height) = (at()?, at()?, at()?, at()?);
+    Ok([x, y, width.max(0.0), height.max(0.0)])
+}
+
+impl List {
+    fn write(&self, to: &mut Writer) {
+        area_out(to, &self.area);
+        to.bool(self.fixed);
+        let mut room = MAX_LIST;
+        let fits = |(label, _): &&(String, bool)| {
+            room = room.saturating_sub(cut(label, MAX_LABEL).len() + 5);
+            room > 0
+        };
+        let options: Vec<_> = self.options.iter().take(MAX_OPTIONS).take_while(fits).collect();
+        to.list(&options, |to, (label, usable)| {
+            to.text(cut(label, MAX_LABEL));
+            to.bool(*usable);
+        });
+        to.option(self.selected.filter(|s| (*s as usize) < options.len()), Writer::u32);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<List, Fault> {
+        let (area, fixed) = (area_in(from)?, from.bool()?);
+        let options = from.list(MAX_OPTIONS, "entries", |from| Ok((text(from, MAX_LABEL)?, from.bool()?)))?;
+        let selected = from.option(Reader::u32)?;
+        if selected.is_some_and(|s| s as usize >= options.len()) {
+            return Err(Fault::Value("entry"));
+        }
+        Ok(List { area, fixed, options, selected })
+    }
+}
+
+impl Post {
+    /// Whether all of it can be sent.
+    pub fn fits(&self) -> bool {
+        self.url.len() <= MAX_URL && self.kind.len() <= MAX_TITLE && self.body.len() <= MAX_PASTE && self.files.len() <= MAX_FILES
+    }
+
+    fn write(&self, to: &mut Writer) {
+        to.text(&self.url);
+        to.text(&self.kind);
+        to.bytes(&self.body);
+        to.list(&self.files, |to, (at, number)| {
+            to.u32(*at);
+            to.u64(*number);
+        });
+        to.bool(self.new_tab);
+        to.bool(self.replace);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Post, Fault> {
+        let (url, kind) = (text(from, MAX_URL)?, text(from, MAX_TITLE)?);
+        let body = from.bytes(MAX_PASTE, "form")?.to_vec();
+        let mut last = 0;
+        let files = from.list(MAX_FILES, "files", |from| {
+            let (at, number) = (from.u32()?, from.u64()?);
+            // The body is cut at these places, one after the other.
+            if at < std::mem::replace(&mut last, at) || at as usize > body.len() {
+                return Err(Fault::Value("place of a file"));
+            }
+            Ok((at, number))
+        })?;
+        Ok(Post { url, kind, body, files, new_tab: from.bool()?, replace: from.bool()? })
+    }
+}
+
+impl Favor {
+    /// Longest body.
+    pub const MAX: usize = MAX_PASTE + 2 * MAX_URL;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        match self {
+            Favor::List(list) => {
+                to.u8(0);
+                to.option(list.as_ref(), |to, list| list.write(to));
+            }
+            Favor::Files { ask, multiple } => {
+                to.u8(1);
+                to.u64(*ask);
+                to.bool(*multiple);
+            }
+            Favor::Read { file, start, length } => {
+                to.u8(2);
+                to.u64(*file);
+                to.u64(*start);
+                to.u32(*length);
+            }
+            Favor::Post(post) => {
+                to.u8(3);
+                post.write(to);
+            }
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Favor, Fault> {
+        Ok(match from.u8()? {
+            0 => Favor::List(from.option(List::read)?),
+            1 => Favor::Files { ask: from.u64()?, multiple: from.bool()? },
+            2 => {
+                let (file, start, length) = (from.u64()?, from.u64()?, from.u32()?);
+                if length as usize > MAX_READ {
+                    return Err(Fault::Long("part of a file"));
+                }
+                Favor::Read { file, start, length }
+            }
+            3 => Favor::Post(Post::read(from)?),
+            _ => return Err(Fault::Value("favor")),
+        })
+    }
+}
+
+impl Deed {
+    /// Longest body.
+    pub const MAX: usize = MAX_FILES * (MAX_NAME + 32) + 64;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        match self {
+            Deed::Choose(entry) => {
+                to.u8(0);
+                to.option(*entry, Writer::u32);
+            }
+            Deed::Files { ask, files } => {
+                to.u8(1);
+                to.u64(*ask);
+                to.list(&files[..files.len().min(MAX_FILES)], |to, f| {
+                    to.u64(f.number);
+                    to.text(cut(&f.name, MAX_NAME));
+                    to.u64(f.size);
+                    to.option(f.modified, Writer::u64);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Deed, Fault> {
+        Ok(match from.u8()? {
+            0 => Deed::Choose(from.option(Reader::u32)?),
+            1 => Deed::Files {
+                ask: from.u64()?,
+                files: from.list(MAX_FILES, "files", |from| {
+                    let (number, name) = (from.u64()?, text(from, MAX_NAME)?);
+                    Ok(Picked { number, name, size: from.u64()?, modified: from.option(Reader::u64)? })
+                })?,
+            },
+            _ => return Err(Fault::Value("deed")),
+        })
+    }
+}

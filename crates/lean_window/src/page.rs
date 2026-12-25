@@ -111,6 +111,8 @@ pub struct Shared {
     pub dark: AtomicBool,
     /// Pages of `http` and `https` get a process of their own, see `remote`.
     pub page_processes: bool,
+    /// The program for them, if it is not next to this one.
+    pub page_program: Option<std::path::PathBuf>,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
     /// Bookmarks and settings, for the pages that show them.

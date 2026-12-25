@@ -8,15 +8,16 @@
 //! does the checks with what the browser knows of the document.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, the caret and the selection, lists of `<select>`,
-//! file choosers, full screen, dialogs of scripts, frames that load, web
-//! sockets, answers that arrive in parts, freezing and memory figures.
+//! that are fixed or stick, the caret and the selection, full screen, dialogs of
+//! scripts, frames that load, web sockets, answers that arrive in parts, freezing
+//! and memory figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
 //! | input, scroll, visible | passed on, see `lean_ipc::act`              |
-//! | find, print, files     | dropped                                     |
+//! | lists, files           | see `remote/desk.rs`                        |
+//! | find, print            | dropped                                     |
 //! | `FindLink`             | answered with "none"                        |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
@@ -32,11 +33,13 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE};
 
 use lean_ipc::act::Tell;
+use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{News, Painting, Pixels};
@@ -50,6 +53,8 @@ use lean_shell::session::Mods;
 
 use super::*;
 use crate::hand;
+
+mod desk;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -155,11 +160,16 @@ struct Process {
     /// What the browser knows of the document, and its requests under way.
     judge: Arc<Judge>,
     loading: Arc<AtomicUsize>,
+    /// What the page has asked the user for.
+    desk: desk::Desk,
 }
 
 impl Process {
-    fn start(instance: u32, mailbox: &Arc<Mailbox>, dialogs: &Dialogs, judge: Judge) -> Result<Process, String> {
-        let program = std::env::current_exe().map_err(told)?.with_file_name(PROGRAM);
+    fn start(program: Option<&Path>, instance: u32, mailbox: &Arc<Mailbox>, dialogs: &Dialogs, judge: Judge) -> Result<Process, String> {
+        let program = match program {
+            Some(program) => program.to_owned(),
+            None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
+        };
         let (said, errors) = std::io::pipe().map_err(told)?;
         let none: &[&str] = &[];
         let (helper, socket) = Helper::start(&program, none, Some(errors.as_fd())).map_err(told)?;
@@ -187,6 +197,7 @@ impl Process {
             asking: Arc::default(),
             judge: Arc::new(judge),
             loading: Arc::default(),
+            desk: desk::Desk::default(),
         })
     }
 
@@ -220,6 +231,10 @@ impl Process {
             match self.from.recv_timeout(LOOK) {
                 Ok((_, Up::Ask(number))) => self.consent(number)?,
                 Ok((about, Up::Want(want))) => self.fetch(about, want)?,
+                Ok((about, Up::Favor(Favor::Read { file, start, length }))) => {
+                    self.read_file(about, file, start, length)?;
+                    end = Instant::now() + patience;
+                }
                 Ok(message) => return Ok(message),
                 Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Err("the page process takes too long".into()),
@@ -237,6 +252,7 @@ impl Process {
             match self.from.try_recv() {
                 Ok((_, Up::Ask(number))) => self.consent(number)?,
                 Ok((about, Up::Want(want))) => self.fetch(about, want)?,
+                Ok((about, Up::Favor(Favor::Read { file, start, length }))) => self.read_file(about, file, start, length)?,
                 Ok(message) => return Ok(Some(message)),
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("the page process has ended".into()),
@@ -469,6 +485,11 @@ impl Remote<'_> {
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
             Up::Ask(_) | Up::Want(_) => {}
+            Up::Favor(favor) => {
+                if let Some(event) = self.favor(about, favor)? {
+                    post.send(event);
+                }
+            }
             Up::Tell(tell) => {
                 if let Some(update) = self.weigh(about, tell) {
                     post.send(PageEvent::Update(about, update));
@@ -574,9 +595,15 @@ impl Remote<'_> {
                 self.process.send(number, Down::Resize(window(*to)))?;
             }
             other => {
-                let Some(act) = hand::act(other) else { return Ok(false) };
+                let message = match self.deed(other) {
+                    Some(deed) => Down::Deed(deed),
+                    None => match hand::act(other) {
+                        Some(act) => Down::Act(act),
+                        None => return Ok(false),
+                    },
+                };
                 self.note(number, other);
-                self.process.send(number, Down::Act(act))?;
+                self.process.send(number, message)?;
             }
         }
         self.passed = number;
@@ -614,7 +641,7 @@ pub(super) fn show(
         whole.url = format!("{}#{fragment}", whole.url);
     }
     let url = whole.url.clone();
-    let process = Process::start(post.id as u32, mailbox, dialogs, judge)?;
+    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, judge)?;
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,

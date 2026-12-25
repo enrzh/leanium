@@ -150,6 +150,8 @@ pub struct Options {
     /// A process of its own for each page of `http` and `https`, fenced in. An
     /// experiment: such a page is a still picture; see `page/remote.rs`.
     pub page_processes: bool,
+    /// The program for them; without it `leanium-page` next to this one.
+    pub page_program: Option<PathBuf>,
     /// Come back after a crash.
     pub recovery: Option<Recovery>,
     /// The tabs to begin with: those from before a crash.
@@ -178,6 +180,7 @@ impl Default for Options {
             chooser: None,
             local_only: false,
             page_processes: false,
+            page_program: None,
             recovery: None,
             saved: Saved::default(),
         }
@@ -877,7 +880,7 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), page_processes: options.page_processes, pages: Arc::default(), store: Mutex::new(store) };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
@@ -2870,7 +2873,8 @@ impl Browser {
         let rows = p.options.len().clamp(1, room.min(20));
         let height = rows as f32 * ui::ROW;
         let width = p.rect.width.max(80.0).min(w);
-        let y = if up { top - height } else { top + p.rect.height };
+        // The page says where it is, and never covers the bars.
+        let y = if up { top - height } else { top + p.rect.height }.max(ui::HEIGHT);
         Some((Rect::new(left.clamp(0.0, (w - width).max(0.0)), y, width, height), rows))
     }
 

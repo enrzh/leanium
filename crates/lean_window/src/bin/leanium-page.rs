@@ -26,6 +26,7 @@ use lean_paint::{Color, DecodedImages, DeviceRect, RasterAssets, Rasterizer, Rec
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
 use lean_shell::Viewport;
+use lean_window::favors::{self, Outgoing, Reads};
 use lean_window::hand;
 use lean_window::scene::{row_area, Geometry};
 use lean_window::tiles::TILE;
@@ -59,7 +60,7 @@ fn told<E: std::fmt::Display>(error: E) -> String {
 type Messages = mpsc::Receiver<(u64, Down)>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, requests: Arc<Requests>) {
+fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
@@ -69,6 +70,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, req
             Sent::Own(Down::Got(got)) => requests.got(envelope.about, got),
             Sent::Own(Down::Piece(bytes)) => requests.piece(envelope.about, &bytes),
             Sent::Own(Down::Refused(why)) => requests.end(envelope.about, Err(why)),
+            Sent::Own(Down::Bytes(bytes)) => reads.answer(envelope.about, bytes),
             Sent::Own(message) => {
                 if to.send((envelope.about, message)).is_err() {
                     break;
@@ -78,6 +80,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, req
     }
     dialogs.close();
     requests.close();
+    reads.close();
 }
 
 /// What a request comes to.
@@ -199,7 +202,13 @@ fn serve() -> Result<(), String> {
     });
     let theirs = dialogs.clone();
     let answers = requests.clone();
-    thread.spawn(move || read(from, to, theirs, answers)).map_err(told)?;
+    let reads = Arc::new(Reads::default());
+    let bytes = reads.clone();
+    thread.spawn(move || read(from, to, theirs, answers, bytes)).map_err(told)?;
+    let asks = port.clone();
+    lean_shell::session::read_handed_through(move |file, start, into| {
+        reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
+    });
     let open = match messages.recv() {
         Ok((_, Down::Open(open))) => open,
         Ok(_) => return Err("no document to begin with".into()),
@@ -292,9 +301,14 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
                 };
                 page.session.command(hand::command(act), Instant::now());
             }
+            Some((number, Down::Deed(deed))) => {
+                page.command = number;
+                page.answered = None;
+                page.session.command(favors::command(deed), Instant::now());
+            }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_))) => {}
+            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
             None => {}
         }
         page.run(Instant::now());
@@ -366,8 +380,14 @@ impl Page<'_, '_> {
             self.laid = Some(laid);
         }
         for update in self.session.take_updates() {
-            if let Some(tell) = hand::tell(update) {
-                send(self.port, self.command, Up::Tell(tell))?;
+            match favors::outgoing(update) {
+                Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
+                Outgoing::Nothing => {}
+                Outgoing::Other(update) => {
+                    if let Some(tell) = hand::tell(update) {
+                        send(self.port, self.command, Up::Tell(tell))?;
+                    }
+                }
             }
         }
         let now = Instant::now();

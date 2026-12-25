@@ -22,6 +22,7 @@ use lean_js::{ChosenFile, DomChange, DomView, InputFile};
 use nix::fcntl::OFlag;
 
 use super::forms::{input_type, known_type};
+use super::handed;
 use crate::security::Origin;
 
 /// Bytes of files made by script that the controls of all documents of an
@@ -36,17 +37,20 @@ const SHARED: usize = 4 << 10;
 /// is that one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickedFile {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// `None` if it could not be read then.
-    stamp: Option<Stamp>,
+    pub(super) stamp: Option<Stamp>,
+    /// Another process has it under this number, see `handed.rs`. Then `path` is
+    /// only its name.
+    pub(super) number: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    size: u64,
-    modified: Option<SystemTime>,
+pub(super) struct Stamp {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
     /// Device and inode: another file may have taken its place.
-    place: (u64, u64),
+    pub place: (u64, u64),
 }
 
 impl Stamp {
@@ -60,7 +64,7 @@ impl PickedFile {
     /// The file as it is now.
     pub fn new(path: PathBuf) -> PickedFile {
         let stamp = fs::metadata(&path).ok().and_then(|m| Stamp::of(&m));
-        PickedFile { path, stamp }
+        PickedFile { path, stamp, number: None }
     }
 
     /// Where it is. Not for script.
@@ -68,7 +72,8 @@ impl PickedFile {
         &self.path
     }
 
-    pub(crate) fn name(&self) -> String {
+    /// Its name, without the path.
+    pub fn name(&self) -> String {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
@@ -78,7 +83,10 @@ impl PickedFile {
     }
 
     /// Its size, if it is still the same.
-    pub(crate) fn size(&self) -> io::Result<u64> {
+    pub fn size(&self) -> io::Result<u64> {
+        if let (Some(_), Some(stamp)) = (self.number, self.stamp) {
+            return Ok(stamp.size);
+        }
         Ok(self.check(fs::metadata(&self.path))?.size)
     }
 
@@ -96,7 +104,11 @@ impl PickedFile {
         Ok(file)
     }
 
-    fn read_at(&self, start: u64, into: &mut [u8]) -> io::Result<()> {
+    /// Fills `into` with the bytes from `start` on, if it is still the same.
+    pub fn read_at(&self, start: u64, into: &mut [u8]) -> io::Result<()> {
+        if let Some(number) = self.number {
+            return handed::read(number, start, into);
+        }
         let file = self.open()?;
         file.read_exact_at(into, start)?;
         // Not before: it may change meanwhile.
@@ -105,6 +117,9 @@ impl PickedFile {
 
     /// All of its bytes. Reading fails once it has changed.
     pub(crate) fn reader(&self) -> io::Result<impl Read + Send> {
+        if self.number.is_some() {
+            return Err(io::Error::other("the file is in another process"));
+        }
         let size = self.size()?;
         Ok(Reader { file: self.open()?, picked: self.clone(), left: size })
     }
@@ -241,11 +256,11 @@ impl Chosen {
     }
 
     /// The user has chosen these files.
-    pub fn choose(&mut self, lent: &mut Lent, origin: &Origin, control: NodeId, paths: Vec<PathBuf>) {
+    pub fn choose(&mut self, lent: &mut Lent, origin: &Origin, control: NodeId, picked: Vec<PickedFile>) {
         static IDS: AtomicU64 = AtomicU64::new(1);
         let (mut files, mut told) = (Vec::new(), Vec::new());
-        for path in paths {
-            let (id, file) = (IDS.fetch_add(1, Ordering::Relaxed), PickedFile::new(path));
+        for file in picked {
+            let id = IDS.fetch_add(1, Ordering::Relaxed);
             let (name, stamp) = (file.name(), file.stamp);
             let since = stamp.and_then(|s| s.modified?.duration_since(UNIX_EPOCH).ok());
             told.push(ChosenFile {
@@ -286,7 +301,7 @@ impl Chosen {
                 }
                 InputFile::Made { name, mime, bytes } => match lent.made.put(name.clone(), mime, bytes) {
                     Some(made) => Held::Made(made),
-                    None => Held::Picked(PickedFile { path: name.into(), stamp: None }),
+                    None => Held::Picked(PickedFile { path: name.into(), stamp: None, number: None }),
                 },
             });
         }
@@ -363,7 +378,7 @@ mod tests {
         let path = scratch("a.txt", "0123456789");
         let mut lent = Lent::default();
         let (mut first, mut other, mut foreign) = (Chosen::default(), Chosen::default(), Chosen::default());
-        first.choose(&mut lent, &a, one, vec![path.clone()]);
+        first.choose(&mut lent, &a, one, vec![PickedFile::new(path.clone())]);
         let told = first.told(one).unwrap().remove(0);
         assert_eq!((told.name.as_str(), told.size, told.mime.as_str()), ("a.txt", 10, "text/plain"));
         assert!(told.modified > 1e12);
@@ -389,7 +404,7 @@ mod tests {
         assert_eq!(read(&lent, &a, 0, 1), None);
         // Another time, another number.
         let mut again = Chosen::default();
-        again.choose(&mut lent, &a, one, vec![path]);
+        again.choose(&mut lent, &a, one, vec![PickedFile::new(path)]);
         assert_ne!(again.told(one).unwrap()[0].id, told.id);
     }
 
