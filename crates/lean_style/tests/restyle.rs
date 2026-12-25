@@ -1218,3 +1218,65 @@ fn a_thousand_popovers_one_by_one() {
     assert_eq!(states.top_layer().len(), 999);
     assert_eq!(states.set_top_layer(&[]).len(), 999);
 }
+
+/// What pseudo-classes of forms read, changed one by one.
+#[test]
+fn forms_follow_what_they_are_made_of() {
+    let html = "<style>:invalid { top: 1px } :invalid + p { top: 2px } div:has(:invalid) { top: 3px }
+         :indeterminate { left: 1px } :indeterminate + p { left: 2px } div:has(:indeterminate) { left: 3px }
+         :placeholder-shown { right: 1px } :placeholder-shown + p { right: 2px }</style>
+         <div><select id=s required><option id=o value=''>x<option value=1>y</select><p>x</div>
+         <div><input id=c type=checkbox><p>x</div>
+         <div><textarea id=t placeholder=x required></textarea><p>x</div>";
+    let mut doc = parse_html(html.as_bytes(), None);
+    let by_id = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let [s, o, c, t] = ["s", "o", "c", "t"].map(|id| by_id(&doc, id));
+    let mut states = ElementStates::new();
+    states.set(c, ElementState::INDETERMINATE);
+    let sheets = collect_sheets(&doc, &context());
+    let mut map = compute_styles_with(&doc, &context().with_states(&states), &sheets);
+    let mut after = |doc: &Document, change: StyleChange| {
+        let cx = context().with_states(&states);
+        map.restyle(doc, &cx, &sheets, &[change]);
+        check_resized(doc, &cx, &sheets, &map);
+        let get = |n, name: &str| property_value(map.get(n).unwrap(), name).unwrap();
+        [
+            get(s, "top"),
+            get(c, "left"),
+            get(t, "top"),
+            get(t, "right"),
+        ]
+    };
+    let text = doc.create_text("");
+    doc.append_child(t, text).unwrap();
+    let now = after(&doc, StyleChange::Inserted { node: text });
+    assert_eq!(now, ["1px", "1px", "1px", "1px"]);
+
+    let mut set = |doc: &mut Document, n, name: &str, value: &str| {
+        let change = StyleChange::attribute(doc, n, name);
+        doc.set_attr(n, name, value).unwrap();
+        after(doc, change)
+    };
+    // The first option is a choice as soon as it has a value.
+    assert_eq!(set(&mut doc, o, "value", "x")[0], "auto");
+    assert_eq!(set(&mut doc, o, "value", "")[0], "1px");
+    // Only a checkbox shows that it is neither.
+    assert_eq!(set(&mut doc, c, "type", "text")[1], "auto");
+    assert_eq!(set(&mut doc, c, "type", "checkbox")[1], "1px");
+
+    // Of a textarea only the text right in it counts.
+    let (inner, more) = (doc.create_element("span"), doc.create_text("y"));
+    doc.append_child(t, inner).unwrap();
+    after(&doc, StyleChange::Inserted { node: inner });
+    doc.append_child(inner, more).unwrap();
+    let now = after(&doc, StyleChange::Inserted { node: more });
+    assert_eq!(now[2..], ["1px", "1px"]);
+    let own = doc.create_text("z");
+    doc.append_child(t, own).unwrap();
+    let now = after(&doc, StyleChange::Inserted { node: own });
+    assert_eq!(now[2..], ["auto", "auto"]);
+}

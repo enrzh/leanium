@@ -55,7 +55,7 @@ impl FormState {
             FormState::Required(_) => &["type", "required"],
             FormState::Writable(_) => &["type", "readonly"],
             FormState::PlaceholderShown => &["type", "placeholder", "value"],
-            FormState::Indeterminate => &["value"],
+            FormState::Indeterminate => &["type", "value"],
             FormState::Default => &["type", "checked", "selected"],
             FormState::InRange(_) => &["type", "value", "min", "max", "readonly"],
             FormState::Valid(_) => &[
@@ -297,7 +297,8 @@ fn time(text: &str) -> Option<f64> {
 fn is_empty(doc: &Document, node: NodeId, tag: Option<Atom>) -> bool {
     match tag {
         Some(a::TEXTAREA) => {
-            let mut all = doc.descendants(node);
+            // The text right in it; what scripts put in elements there is none.
+            let mut all = doc.children(node);
             all.all(|n| doc.text(n).is_none_or(str::is_empty))
         }
         _ => doc.attr(node, a::VALUE).is_none_or(str::is_empty),

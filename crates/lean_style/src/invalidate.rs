@@ -15,7 +15,7 @@ use lean_sys::PageVec;
 
 use crate::forms::FormState;
 use crate::map::Bits;
-use crate::rules::{compound_keys, subject_keys, AtomCache, PageMap, Rule, RuleSet};
+use crate::rules::{compound_keys, subject_keys, AtomCache, Key, PageMap, Rule, RuleSet};
 use crate::scope::{ScopeRules, DEFINED, HAS_SLOTTED};
 use crate::selector::{has_auto_direction, parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
@@ -616,6 +616,12 @@ impl Builder<'_> {
                     self.deps.has.extend(d);
                     self.attr("selected", &far);
                     self.state(s.states(), &far);
+                    // Many others have a value that changes.
+                    let option = Path {
+                        own: self.rules.bucket(&Key::Tag("option")),
+                        ..far
+                    };
+                    self.attr("value", &option);
                 }
             }
         }
