@@ -82,7 +82,7 @@ pub fn shadow_page(html: &str) -> Page {
     )))
 }
 
-fn lay_out(doc: Document) -> Page {
+pub(crate) fn lay_out(doc: Document) -> Page {
     let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
     let size = Size::new(800.0, 600.0);
     let out = layout_document(&doc, &styles, &fonts(), &Pictures, size);

@@ -400,7 +400,7 @@ pub(crate) fn lay_out(
         std::mem::take(&mut engine.memory)
     };
     if anchored {
-        memory = anchor::settle(&mut page, fonts, doc.quirks_mode(), memory);
+        memory = anchor::settle(&mut page, doc, fonts, memory);
     }
     page.content = finish::finish(&mut page.tree, &page.styles, page.viewport, false);
     page.complete(false);

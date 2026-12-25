@@ -436,3 +436,97 @@ fn many_anchors() {
     let took = start.elapsed().as_secs();
     assert!(took < 60, "{took} s");
 }
+
+/// All rows count, not only the last ones, and also with the box that asks in
+/// front of its anchor.
+#[test]
+fn an_anchor_behind_the_box_in_many_rows() {
+    let row = |i: usize| {
+        format!(
+            "<div style='position:relative;height:20px'>\
+             <i id=t{i} style='position:absolute;left:anchor(--x right, 1px);top:0'></i>\
+             <b style='anchor-name:--x;display:inline-block;width:30px;height:5px'></b></div>"
+        )
+    };
+    let p = page(&(0..200).map(row).collect::<String>());
+    for i in [0, 100, 135, 199] {
+        assert_eq!(p.rect(&format!("t{i}")).x, 30.0, "row {i}");
+    }
+}
+
+/// A name in a shadow tree means nothing outside of it, and the other way
+/// round.
+#[test]
+fn names_of_shadow_trees() {
+    let doc = crate::random::with_shadow_trees(
+        "<!DOCTYPE html><style>body{margin:0}</style><body>\
+         <p style='anchor-name:--a;width:10px;height:5px;margin:0'></p>\
+         <i id=b style='position:absolute;top:0;left:anchor(--a right, 1px)'></i>\
+         <div><template shadowrootmode=open>\
+         <p style='anchor-name:--a;width:70px;height:5px;margin:0'></p>\
+         <i id=c style='position:absolute;top:0;left:anchor(--a right, 1px)'></i>\
+         <slot></slot></template>\
+         <i id=d style='position:absolute;top:0;left:anchor(--a right, 1px)'></i></div>",
+    );
+    let p = crate::tests::lay_out(doc);
+    let x = |id: &str| p.rect(id).x;
+    assert_eq!([x("b"), x("c"), x("d")], [10.0, 70.0, 10.0]);
+}
+
+fn timed(what: &str, html: &str) {
+    let start = std::time::Instant::now();
+    survives(html);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 5, "{what}: {took:?}");
+}
+
+/// 64 names on each of many boxes, in 64 elements with other names in their
+/// `anchor-scope`.
+#[test]
+fn scopes_times_names() {
+    let names = |w: &str| {
+        (0..64)
+            .map(|i| format!("--{w}{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    timed(
+        "scopes",
+        &format!(
+            "<style>u{{anchor-scope:{}}}b{{anchor-name:{}}}i{{position:absolute;left:anchor(--n0 left, 1px)}}</style>\
+             {}<i></i>{}",
+            names("s"),
+            names("n"),
+            "<u>".repeat(64),
+            "<b></b>".repeat(16_000)
+        ),
+    );
+}
+
+#[test]
+fn long_names() {
+    timed(
+        "long names",
+        &format!(
+            "<style>b{{anchor-name:--{}}}i{{position:absolute;left:anchor(--x left, 1px)}}</style><i></i>{}",
+            "n".repeat(1 << 20),
+            "<b></b>".repeat(20_000)
+        ),
+    );
+}
+
+/// Each box works out a long calculation for itself, but keeps only a length.
+#[test]
+fn long_calculations() {
+    const BOXES: usize = 5000;
+    let row = format!("min({})", vec!["min(1%,2px)"; 15].join(","));
+    let all = format!("min({})", vec![row; 15].join(","));
+    timed(
+        "calculations",
+        &format!(
+            "<style>i{{position:absolute;left:calc(anchor(--a left, 1px) + {all})}}</style>\
+             <p style='anchor-name:--a'></p>{}",
+            "<i></i>".repeat(BOXES)
+        ),
+    );
+}

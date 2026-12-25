@@ -929,7 +929,12 @@ impl<'a> Update<'a> {
                     new.unwrap_or(NONE)
                 }
             };
-            now.push(Top { node, id, behind });
+            now.push(Top {
+                node,
+                id,
+                behind,
+                from: NONE,
+            });
         }
         if changed {
             self.r.tree.collapsed.truncate(mark.collapsed);

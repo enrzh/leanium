@@ -266,8 +266,9 @@ struct Builder<'a> {
     body: u32,
     /// See [`raised`].
     raised: Vec<NodeId>,
-    /// The boxes of those that were built already.
-    lifted: Vec<(NodeId, u32)>,
+    /// The boxes of those that were built already, and the ones that they
+    /// would be in.
+    lifted: Vec<(NodeId, u32, u32)>,
     /// What was open around elements in the top layer that are open, and what
     /// was the first box in the initial containing block.
     stash: Vec<(Vec<Ctx>, u32)>,
@@ -534,7 +535,7 @@ pub fn build(
     }
     b.close_ctx();
     for node in std::mem::take(&mut b.raised) {
-        let Some(&(_, id)) = b.lifted.iter().find(|l| l.0 == node) else {
+        let Some(&(_, id, from)) = b.lifted.iter().find(|l| l.0 == node) else {
             continue;
         };
         let mut behind = NONE;
@@ -544,7 +545,12 @@ pub fn build(
             let style = page_style(&mut b.styles, &mut b.derived, style);
             behind = backdrop(&mut b.tree, &b.styles, style);
         }
-        b.tree.tops.push(Top { node, id, behind });
+        b.tree.tops.push(Top {
+            node,
+            id,
+            behind,
+            from,
+        });
     }
     link_tops(&mut b.tree);
     crate::trims::find_trims(&mut b.tree, &b.styles);
@@ -1009,12 +1015,16 @@ impl<'a> Builder<'a> {
             c.depth = depth;
         }
         let id = self.tree.b(0).first;
+        let mut from = NONE;
         if let Some((ctx, first)) = self.stash.pop() {
+            // An inline box may still wait for its next piece.
+            let box_of = |c: &Ctx| Some(c.id).filter(|id| *id != NONE);
+            from = ctx.iter().rev().find_map(box_of).unwrap_or(NONE);
             self.ctx = ctx;
             self.tree.m(0).first = first;
         }
         if id != NONE && self.tree.b(id).node as usize == node.index() {
-            self.lifted.push((node, id));
+            self.lifted.push((node, id, from));
         }
     }
 
