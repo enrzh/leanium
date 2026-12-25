@@ -1045,6 +1045,35 @@ fn how_far_transforms_reach() {
 }
 
 #[test]
+fn ratios_are_not_added() {
+    for how in ["add", "accumulate"] {
+        // Below, on top, and what is there halfway and at the end.
+        for (below, top, half, end) in [
+            ("3 / 1", "2 / 1", 1.5, 3.0),
+            // One that cannot be combined takes the place of the other.
+            ("auto", "3 / 1", 1.5, 3.0),
+            ("0 / 1", "3 / 1", 1.5, 3.0),
+            ("auto 5 / 1", "3 / 1", 1.5, 3.0),
+        ] {
+            let mut p = Page::new(&format!(
+                "<style>p {{ aspect-ratio: {below}; animation: k 1s linear both }}
+                 @keyframes k {{ from {{ aspect-ratio: 0.75 }}
+                 to {{ aspect-ratio: {top}; animation-composition: {how} }} }}</style><p id=a>x",
+            ));
+            for (now, want) in [(500.0, half), (1000.0, end)] {
+                p.tick(now);
+                let is = p.style("a").rare.aspect_ratio;
+                let ratio = is.ratio.unwrap();
+                assert!(
+                    !is.auto && (ratio - want).abs() < 1e-4,
+                    "{how} {top} to {below} at {now}: {is:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn everything_again_without_a_list_of_changes() {
     let mut p = Page::new(
         "<style>.m { animation: k 1s linear both } @keyframes k { from { left: 0 } to { left: 100px } }
