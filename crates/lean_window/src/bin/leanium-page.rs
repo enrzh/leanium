@@ -24,6 +24,7 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
 use lean_paint::{Color, DecodedImages, DeviceRect, RasterAssets, Rasterizer, Rect};
+use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
@@ -291,6 +292,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         rasterizer: Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES)),
         laid: None,
         marks: Marks::default(),
+        bars: Vec::new(),
         generation: 0,
         unsent: true,
         awaiting: false,
@@ -371,6 +373,8 @@ struct Page<'a, 'p> {
     laid: Option<Laid>,
     /// What was sent last of what is drawn over the page.
     marks: Marks,
+    /// The scrollbars that were sent with them.
+    bars: Vec<Bar>,
     /// The one of the session that it is of.
     generation: u64,
     /// The page has changed since.
@@ -426,10 +430,12 @@ impl Page<'_, '_> {
             self.laid = Some(laid);
         }
         // The search goes on with this, too, whether or not it is sent.
-        let marks = favors::marks(&self.session.overlay());
-        if !self.unsent && marks != self.marks {
-            send(self.port, self.command, Up::Favor(Favor::Marks(marks.clone())))?;
-            self.marks = marks;
+        let overlay = self.session.overlay();
+        let marks = favors::marks(&overlay);
+        if !self.unsent && (marks != self.marks || overlay.bars != self.bars) {
+            let bars = favors::bars(&overlay.bars, Instant::now());
+            send(self.port, self.command, Up::Favor(Favor::Marks(Marks { bars, ..marks.clone() })))?;
+            (self.marks, self.bars) = (marks, overlay.bars);
         }
         for update in self.session.take_updates() {
             match favors::outgoing(update) {

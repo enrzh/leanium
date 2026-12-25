@@ -1,7 +1,7 @@
 //! The messages of a page as still pictures.
 
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
-use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, Post, Question, Reply, Saved};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Shown, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
@@ -78,7 +78,10 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::List(Some(list))));
     there_and_back(Up::Favor(Favor::List(None)));
     let area = [1.0, 2.0, 3.0, 4.0];
-    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new() };
+    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
+    let bar = ScrollMark { area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
+    let player = PlayerMark { area, fixed: false, playing: true, at: 1.5, duration: 60.0, volume: 0.5 };
+    there_and_back(Up::Favor(Favor::Marks(Marks { bars: vec![bar; 2], players: vec![player], ..Marks::default() })));
     there_and_back(Up::Favor(Favor::Marks(marks)));
     there_and_back(Up::Favor(Favor::Found { count: 3, more: true, at: Some(2) }));
     assert!(hostile(&Up::Favor(Favor::Found { count: 3, more: true, at: Some(3) }), |_| {}).is_err());

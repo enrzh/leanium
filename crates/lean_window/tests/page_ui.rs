@@ -383,6 +383,49 @@ fn what_is_too_large_is_on_the_list() {
     assert!(t.b.downloads().rows().iter().filter(|r| r.name == "huge.bin").count() <= 5);
 }
 
+/// A box that scrolls, with a bar that the window draws, and a player.
+const INSIDE: &str = "<title>inside</title><body style='background:#fff' onmousedown='n++'><script>n=0</script>
+<div id=b style='position:absolute;left:0;top:0;width:200px;height:200px;overflow:auto'><div style='height:1000px'></div></div>
+<video id=v controls src=/red.mp4 style='position:absolute;left:300px;top:0;width:250px;height:150px'></video>";
+
+#[test]
+fn boxes_have_scrollbars_and_players_controls() {
+    let (at, _) = serve(&[("/inside", INSIDE)]);
+    let mut t = Bench::new("inside");
+    t.open(&format!("{at}/inside"));
+    let color = |t: &Bench, x: usize, y: usize| t.pixels[(y + HEIGHT as usize) * SIZE.0 as usize + x] & 0xff_ffff;
+    let wait = |t: &mut Bench, what: &str, done: &dyn Fn(&Bench) -> bool| {
+        let start = Instant::now();
+        while !done(t) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}");
+            t.step();
+        }
+    };
+    // The bar of the player is dark, right of the button and left of the line.
+    wait(&mut t, "the controls", &|t| (0x20..0x60).contains(&(color(t, 340, 118) & 0xff)));
+    t.b.pointer_moved(100.0, HEIGHT + 100.0);
+    for _ in 0..40 {
+        t.step();
+    }
+    let there = |t: &Bench| color(t, 195, 20) != 0xffffff;
+    assert!(!there(&t));
+    t.b.scroll_pixels(0.0, 5.0, Instant::now());
+    wait(&mut t, "the scrollbar", &there);
+    assert_eq!(t.eval("b.scrollTop"), "5");
+    wait(&mut t, "fading", &|t| !there(t));
+    t.b.scroll_pixels(0.0, -5.0, Instant::now());
+    wait(&mut t, "the scrollbar again", &there);
+    t.b.pointer_moved(195.0, HEIGHT + 10.0);
+    t.b.pointer_pressed(Mods::default(), Instant::now());
+    t.b.pointer_moved(195.0, HEIGHT + 190.0);
+    t.b.pointer_released(false, Instant::now());
+    let start = Instant::now();
+    while t.eval("b.scrollTop") != "800" {
+        assert!(start.elapsed() < Duration::from_secs(20), "the thumb is not dragged");
+    }
+    assert_eq!(t.eval("n"), "0", "script does not see it");
+}
+
 const NEEDLES: &str = "<title>needles</title><style>p { font: 20px/30px sans-serif; margin-bottom: 700px }</style>
 <p>One needle</p><p>nee<b>dle</b> two</p>";
 

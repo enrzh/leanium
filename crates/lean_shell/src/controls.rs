@@ -86,7 +86,33 @@ struct Places {
     volume: Option<Rect>,
 }
 
+/// The same as plain numbers, for the way between two processes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Playing {
+    /// It plays.
+    pub playing: bool,
+    /// Where it is, in seconds.
+    pub at: f64,
+    /// How long it is; 0 while unknown.
+    pub duration: f64,
+    /// 0 while muted.
+    pub volume: f64,
+}
+
 impl PlayerControls {
+    /// The controls of an element of which only this is known. They can be
+    /// drawn.
+    pub fn of(rect: Rect, fixed: bool, now: Playing) -> PlayerControls {
+        let Playing { playing, at, duration, volume } = now;
+        PlayerControls { rect, fixed, state: State { playing, at, duration, volume } }
+    }
+
+    /// What the player does.
+    pub fn now(&self) -> Playing {
+        let State { playing, at, duration, volume } = self.state;
+        Playing { playing, at, duration, volume }
+    }
+
     fn places(&self) -> Places {
         let r = self.rect;
         let height = r.height.min(BAR);

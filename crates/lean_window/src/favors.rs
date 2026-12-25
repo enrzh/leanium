@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use lean_ipc::act::MAX_PASTE;
-use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Post, Question, MAX_NAME, MAX_READ};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, PlayerMark, Post, Question, ScrollMark, MAX_NAME, MAX_READ};
 use lean_ipc::frame_want::UNKNOWN;
-use lean_paint::Rect;
+use lean_paint::{Rect, Scrollbar};
+use lean_shell::bars::Bar;
+use lean_shell::controls::{PlayerControls, Playing};
 use lean_shell::dialogs::{self, DialogKind};
 use lean_shell::download::Save;
 use lean_shell::session::{Command, Overlay, PickedFile, Update};
@@ -115,7 +118,7 @@ fn long(url: &str, name: String, by: u32) -> Outgoing {
     }
 }
 
-/// What is drawn over the page, but for scrollbars and players.
+/// What is drawn over the page, but for scrollbars, see [`bars`].
 pub fn marks(o: &Overlay) -> Marks {
     let all = |v: &[Rect]| v.iter().map(area).collect();
     Marks {
@@ -128,13 +131,53 @@ pub fn marks(o: &Overlay) -> Marks {
         found: all(&o.found),
         found_now: all(&o.found_now),
         composed: all(&o.composed),
+        players: o.players.iter().map(player).collect(),
+        bars: Vec::new(),
     }
+}
+
+fn player(p: &PlayerControls) -> PlayerMark {
+    let (now, small) = (p.now(), |v: f64| if v.is_finite() { v as f32 } else { 0.0 });
+    let (at, duration, volume) = (small(now.at), small(now.duration), small(now.volume));
+    PlayerMark { area: area(&p.rect), fixed: p.fixed, playing: now.playing, at, duration, volume }
+}
+
+/// The scrollbars of boxes in the page, as they are `now`. They differ with the
+/// time, so the page looks for itself whether there is something to send.
+pub fn bars(all: &[Bar], now: Instant) -> Vec<ScrollMark> {
+    let one = |b: &Bar| ScrollMark {
+        area: area(&b.shape.area),
+        clip: area(&b.clip),
+        content: b.shape.content,
+        offset: b.shape.offset,
+        vertical: b.shape.vertical,
+        both: b.shape.both,
+        wide: b.shape.wide,
+        dark: b.shape.dark,
+        fixed: b.fixed,
+        held: b.held,
+        age: u32::try_from(now.saturating_duration_since(b.since).as_millis()).unwrap_or(u32::MAX),
+    };
+    all.iter().map(one).collect()
+}
+
+fn bar(b: &ScrollMark, now: Instant) -> Bar {
+    let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
+    let mut shape = Scrollbar::new(rect(b.area), b.vertical, b.content, b.offset);
+    (shape.both, shape.wide, shape.dark) = (b.both, b.wide, b.dark);
+    let since = now.checked_sub(Duration::from_millis(b.age.into())).unwrap_or(now);
+    Bar { shape, clip: rect(b.clip), fixed: b.fixed, since, held: b.held }
 }
 
 /// The same back, in the browser.
 pub fn overlay(m: Marks) -> Overlay {
     let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
     let all = |v: Vec<[f32; 4]>| v.into_iter().map(rect).collect();
+    let now = Instant::now();
+    let player = |p: &PlayerMark| {
+        let playing = Playing { playing: p.playing, at: p.at.into(), duration: p.duration.into(), volume: p.volume.into() };
+        PlayerControls::of(rect(p.area), p.fixed, playing)
+    };
     Overlay {
         fixed: m.fixed,
         caret: m.caret.map(rect),
@@ -145,7 +188,8 @@ pub fn overlay(m: Marks) -> Overlay {
         found: all(m.found),
         found_now: all(m.found_now),
         composed: all(m.composed),
-        ..Overlay::default()
+        bars: m.bars.iter().map(|b| bar(b, now)).collect(),
+        players: m.players.iter().map(player).collect(),
     }
 }
 
@@ -284,9 +328,26 @@ mod tests {
             found: vec![r(4.0), r(5.0)],
             found_now: vec![r(6.0)],
             composed: vec![r(7.0)],
-            ..Overlay::default()
+            players: vec![PlayerControls::of(r(8.0), true, Playing { playing: true, at: 1.5, duration: 9.0, volume: 0.5 })],
+            bars: Vec::new(),
         };
         assert_eq!(overlay(marks(&from)), from);
+    }
+
+    #[test]
+    fn scrollbars_keep_their_age() {
+        let now = Instant::now();
+        let shape = Scrollbar { both: true, dark: true, ..Scrollbar::new(Rect::new(1.0, 2.0, 30.0, 40.0), true, 400.0, 12.0) };
+        let old = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
+        let later = now + Duration::from_millis(300);
+        let all = bars(&[old], later);
+        let [sent] = &all[..] else { panic!("one") };
+        assert_eq!(sent.age, 300);
+        // The clock of the other process has its own zero.
+        let there = later + Duration::from_secs(1000);
+        let back = bar(sent, there);
+        assert_eq!(back, Bar { since: there - Duration::from_millis(300), ..old });
+        assert_eq!(back.opacity(there + Duration::from_millis(100)), 1.0);
     }
 
     #[test]
