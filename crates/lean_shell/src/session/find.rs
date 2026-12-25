@@ -19,19 +19,22 @@
 //! link to that place. The same holds for the passages of `#:~:text=`, which are
 //! looked for on the page thread: they are known to who made the link.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::ScrollAlign;
+use lean_js::{ScrollAlign, ScrollBehavior};
 use lean_layout::TextPosition;
-use lean_paint::{FontContext, Rect};
+use lean_paint::{FontContext, Point, Rect};
 use lean_style::{ContentVisibility, Display, StyleMap, Visibility};
 use lean_sys::{PageString, PageVec};
 
+use super::view::View;
 use super::{is_until_found, Engine, PageSession, Update};
+use crate::places::{shift, Places, Scrolls};
 
 /// More matches are not counted.
 const MOST: usize = 10_000;
@@ -229,7 +232,10 @@ struct Area {
     scroll: (f32, f32),
     height: f32,
     /// By the place in [`Folded::text`]; a character may have none or several.
+    /// Only what the boxes around it show of it.
     places: Vec<(u32, Rect)>,
+    /// The characters that these boxes hide, or most of them.
+    hidden: Vec<u32>,
 }
 
 impl Area {
@@ -845,7 +851,7 @@ impl PageSession<'_> {
         // for it that could tell where it is.
         let now = self.in_sight(span).unwrap_or_else(|| {
             self.show_match(goal);
-            self.rects_of(&goal)
+            self.marks_of(&goal)
         });
         let generation = self.generation();
         let outdated = self.is_outdated();
@@ -894,6 +900,10 @@ impl PageSession<'_> {
         let mut seen = page.text.get(span.0 as usize..span.1 as usize)?.char_indices().filter(|c| c.1 != ' ').map(|c| span.0 as usize + c.0);
         let first = seen.next()?;
         let last = seen.next_back().unwrap_or(first);
+        let hidden = area.hidden.partition_point(|h| *h < span.0);
+        if area.hidden.get(hidden).is_some_and(|h| *h < span.1) {
+            return None;
+        }
         let rects = area.rects(span);
         (has(first) && has(last) && rects.iter().all(within)).then_some(rects)
     }
@@ -905,12 +915,16 @@ impl PageSession<'_> {
         let (top, bottom) = (scroll.1 - height, scroll.1 + 2.0 * height);
         let away = |r: &Rect| r.bottom() <= scroll.1 || r.y >= scroll.1 + height;
         let start = Instant::now();
+        self.view.borrow_mut().fonts.get_or_insert_with(FontContext::new);
         // Most pages go from top to bottom.
         let begin = page.nodes.partition_point(|n| self.text_rect(n.1).is_some_and(|(_, r)| r.bottom() <= top));
         let count = page.nodes.len();
         // Pieces of the text, and whether they are out of sight.
         let mut near: Vec<(bool, Span)> = Vec::new();
         let mut long: Vec<Span> = Vec::new();
+        // What the boxes around each text show, from where on it is that.
+        let mut clips: Vec<(u32, Rect)> = Vec::new();
+        let mut known = HashMap::new();
         let mut most = LONG_TEXT;
         for k in 0..count.min(NODES) {
             if k % 64 == 63 && start.elapsed() > AREA_TIME {
@@ -918,10 +932,16 @@ impl PageSession<'_> {
             }
             let i = (begin + k) % count;
             let (from, node) = page.nodes[i];
-            let Some((_, r)) = self.text_rect(node) else { continue };
+            let Some((parent, r)) = self.text_rect(node) else { continue };
             if r.bottom() <= top || r.y >= bottom {
                 continue;
             }
+            let clip = self.clip_of(parent, &mut known);
+            // Text may be larger than the box of its element.
+            if clip.width <= 0.0 || clip.height <= 0.0 || r.bottom() + height <= clip.y || r.y - height >= clip.bottom() {
+                continue;
+            }
+            clips.push((from, clip));
             let from = from as usize;
             let end = page.nodes.get(i + 1).map_or(page.text.len(), |n| n.0 as usize);
             let Some(text) = page.text.get(from..end) else { continue };
@@ -956,9 +976,21 @@ impl PageSession<'_> {
             }
         }
         let all = self.places_of(page, &each, within);
-        let mut places: Vec<(u32, Rect)> = all.into_iter().flat_map(|(span, r)| r.into_iter().map(move |r| (span.0, r))).collect();
+        clips.sort_by_key(|c| c.0);
+        let (mut places, mut hidden) = (Vec::new(), Vec::new());
+        for ((at, _), rects) in all {
+            // The part of the text that it belongs to begins before it.
+            let clip = clips.partition_point(|c| c.0 <= at).checked_sub(1).map_or(EVERYTHING, |i| clips[i].1);
+            for r in rects {
+                if !shows(&clip, &r) {
+                    hidden.push(at);
+                }
+                places.extend(cut(&clip, &r).map(|r| (at, r)));
+            }
+        }
         places.sort_by_key(|p| p.0);
-        Area { generation: self.generation(), scroll, height, places }
+        hidden.sort_unstable();
+        Area { generation: self.generation(), scroll, height, places, hidden }
     }
 
     /// Where pieces of the text are, as far as they are within an area.
@@ -1028,9 +1060,21 @@ impl PageSession<'_> {
             let within = r.x >= at.0 && r.right() <= at.0 + size.0 && r.y >= at.1 && r.bottom() <= at.1 + size.1;
             Some((r, within, at, size))
         };
+        let hidden = |s: &mut Self| {
+            let first = s.rects_of(&goal).first().copied();
+            first.is_some_and(|r| !shows(&s.clip_of(parent, &mut HashMap::new()), &r))
+        };
         // First the boxes around it, which the page knows by element.
-        if !seen(self).is_some_and(|s| s.1) {
+        if !seen(self).is_some_and(|s| s.1) || hidden(self) {
             self.scroll_into_view(parent, ScrollAlign::Center);
+        }
+        // The middle of a long paragraph may be all that they show.
+        if hidden(self) {
+            self.engine.doc(|doc| {
+                let v = &mut *self.view.borrow_mut();
+                v.scroll_how(doc, ScrollBehavior::Auto, |v| show_in_boxes(v, doc, parent, &goal));
+            });
+            self.page_moved();
         }
         // A long paragraph has its middle elsewhere.
         if let Some((r, false, at, size)) = seen(self) {
@@ -1048,7 +1092,24 @@ impl PageSession<'_> {
         self.engine.doc(|doc| end_of(doc, m).map(|to| layout.selection_rects(doc, fonts, m.from, to)).unwrap_or_default())
     }
 
-    /// The box that a text node is in, with the element it is of.
+    /// The same, as far as the boxes around it show it.
+    fn marks_of(&self, m: &Match) -> Vec<Rect> {
+        let rects = self.rects_of(m);
+        let parent = self.engine.doc(|d| d.is_alive(m.from.node).then(|| d.flat_parent_element(m.from.node)).flatten());
+        let Some(parent) = parent.filter(|_| !rects.is_empty()) else { return rects };
+        let clip = self.clip_of(parent, &mut HashMap::new());
+        rects.iter().filter_map(|r| cut(&clip, r)).collect()
+    }
+
+    /// What an element and the boxes around it let see of the text in it. `known`
+    /// has the answers so far.
+    fn clip_of(&self, node: NodeId, known: &mut HashMap<NodeId, Rect>) -> Rect {
+        let v = self.view.borrow();
+        self.engine.doc(|doc| v.look(doc, |p| clip_of(p, node, known))).unwrap_or(EVERYTHING)
+    }
+
+    /// The box that a text node is in, as everything around it is scrolled, with
+    /// the element it is of.
     fn text_rect(&self, node: NodeId) -> Option<(NodeId, Rect)> {
         let v = self.view.borrow();
         let layout = v.layout.as_ref()?;
@@ -1057,9 +1118,12 @@ impl PageSession<'_> {
             let mut at = Some(node).filter(|n| doc.is_alive(*n));
             while let Some(n) = at {
                 at = doc.flat_parent_element(n);
-                if let Some(r) = at.and_then(|p| layout.node_rect_with(p, index)) {
-                    return at.map(|p| (p, r));
-                }
+                let Some((p, r)) = at.and_then(|p| Some((p, layout.node_rect_with(p, index)?))) else { continue };
+                let by = match &v.styles {
+                    Some(styles) if !v.scrolls.is_empty() => shift(doc, styles, &v.scrolls, p).0,
+                    _ => (0.0, 0.0),
+                };
+                return Some((p, Rect::new(r.x - by.0, r.y - by.1, r.width, r.height)));
             }
             None
         })
@@ -1070,7 +1134,7 @@ impl PageSession<'_> {
     pub(super) fn found_marks(&mut self) -> (Vec<Rect>, Vec<Rect>) {
         match &self.search {
             Some(s) => (s.marks.clone(), s.now.0.clone()),
-            None => (Vec::new(), self.passage.map(|m| self.rects_of(&m)).unwrap_or_default()),
+            None => (Vec::new(), self.passage.map(|m| self.marks_of(&m)).unwrap_or_default()),
         }
     }
 }
@@ -1120,6 +1184,75 @@ impl Search {
             self.now = (answer.now, c.generation);
         }
         (self.here, self.generation, self.current) = (here, c.generation, true);
+    }
+}
+
+/// What a text can be seen in without boxes that cut something off.
+const EVERYTHING: Rect = Rect { x: -1e9, y: -1e9, width: 2e9, height: 2e9 };
+
+/// What both have in common, if anything.
+fn cut(a: &Rect, b: &Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let (right, bottom) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
+    // Something without a size stays as it is.
+    let there = (right > x || b.width <= 0.0 && right >= x) && (bottom > y || b.height <= 0.0 && bottom >= y);
+    there.then(|| if (x, y, right, bottom) == (b.x, b.y, b.right(), b.bottom()) { *b } else { Rect::new(x, y, right - x, bottom - y) })
+}
+
+/// Whether most of `r` can be seen. Lines are often a bit higher than the box
+/// that is made for them.
+fn shows(clip: &Rect, r: &Rect) -> bool {
+    cut(clip, r).is_some_and(|c| c.width * c.height >= 0.75 * r.width * r.height)
+}
+
+/// What an element cuts off is outside of this: in page coordinates, as
+/// everything around it is scrolled, but without transforms, as those of text.
+fn own_clip(p: &Places, node: NodeId) -> Option<Rect> {
+    p.styles.get(node).filter(|s| p.clips(node, s))?;
+    let index = &mut *p.index.borrow_mut();
+    let r = p.layout.node_rect_with(node, index)?;
+    let border = p.layout.element_box(p.fonts, node, index)?.border;
+    let ((x, y), _) = shift(p.doc, p.styles, p.scrolls, node);
+    let (width, height) = (r.width - border[1] - border[3], r.height - border[0] - border[2]);
+    Some(Rect::new(r.x + border[3] - x, r.y + border[0] - y, width.max(0.0), height.max(0.0)))
+}
+
+fn clip_of(p: &Places, node: NodeId, known: &mut HashMap<NodeId, Rect>) -> Rect {
+    let (mut way, mut next, mut out) = (Vec::new(), Some(node), EVERYTHING);
+    while let Some(n) = next {
+        if let Some(r) = known.get(&n) {
+            out = *r;
+            break;
+        }
+        way.push(n);
+        next = p.clipping_ancestor(n);
+    }
+    for n in way.into_iter().rev() {
+        if let Some(own) = own_clip(p, n) {
+            out = cut(&own, &out).unwrap_or(Rect::new(own.x, own.y, 0.0, 0.0));
+        }
+        known.insert(n, out);
+    }
+    out
+}
+
+/// Scrolls the boxes around a match, from the innermost on, so that each shows
+/// where it begins.
+fn show_in_boxes(v: &mut View, doc: &Document, inner: NodeId, goal: &Match) {
+    let mut next = Some(inner);
+    while let Some(n) = next {
+        let found = v.look(doc, |p| {
+            let clip = own_clip(p, n);
+            let rect = || Some(p.layout.selection_rects(doc, p.fonts, goal.from, end_of(doc, goal)?).first().copied()?);
+            (p.clipping_ancestor(n), clip.zip(clip.and_then(|_| rect())))
+        });
+        let Some((outer, both)) = found else { return };
+        next = outer;
+        let Some((clip, r)) = both.filter(|(clip, r)| !shows(clip, r)) else { continue };
+        let by = |from: f32, to: f32, a: f32, b: f32| if from >= a && to <= b { 0.0 } else { (from + to - a - b) / 2.0 };
+        let at = v.scrolls.get(&n).copied().unwrap_or_default();
+        let to = Point::new(at.x + by(r.x, r.right(), clip.x, clip.right()), at.y + by(r.y, r.bottom(), clip.y, clip.bottom()));
+        v.scroll_element(n, to);
     }
 }
 
@@ -1367,6 +1500,54 @@ mod tests {
             s.command(Command::FindNext { back: false }, Instant::now());
             assert!(scrolls(s));
         });
+    }
+
+    /// What a box that scrolls does not show is not in sight and has no mark, and
+    /// going there scrolls the box.
+    #[test]
+    fn boxes_cut_off_what_they_do_not_show() {
+        let gap = "<div style='height:300px'></div>";
+        let long = "x<br>".repeat(100);
+        for html in [
+            format!("<div id=b style='height:100px;overflow:auto'>{gap}<p>needle</p>{gap}</div>"),
+            // The middle of the paragraph is elsewhere.
+            format!("<div id=b style='height:100px;overflow:hidden;border:5px solid'><p>{long}needle<br>{long}{long}{long}</p></div>"),
+            format!("<div style='height:200px;overflow:auto'><div id=b style='height:100px;overflow:auto'>{gap}<p>needle</p>{gap}</div>{gap}</div>"),
+        ] {
+            with(&format!("{html}<script>1</script>"), |s| {
+                assert_eq!(find(s, "needle").count, 1);
+                let o = s.overlay();
+                assert!(o.found.is_empty(), "{html}: {:?}", o.found);
+                let span = s.search.as_ref().unwrap().all[0];
+                assert!(s.in_sight(span).is_none());
+                s.command(Command::FindNext { back: false }, Instant::now());
+                s.refresh();
+                assert!(!s.view.borrow().scrolls.is_empty(), "{html}");
+                let now = s.overlay().found_now;
+                assert!(now.len() == 1 && now[0].y >= 0.0 && now[0].bottom() <= 105.0, "{html}: {now:?}");
+            });
+        }
+        // A line that is a bit higher than its box is seen, and half a word is not.
+        with("<div style='height:18px;overflow:hidden'>needle</div><div style='width:20px;overflow:hidden'>beetle</div>", |s| {
+            for (what, seen) in [("needle", true), ("beetle", false)] {
+                find(s, what);
+                let span = s.search.as_ref().unwrap().all[0];
+                assert_eq!(s.in_sight(span).is_some(), seen, "{what}");
+                let marks = s.overlay().found;
+                assert!(marks.len() == 1 && marks[0].right() <= if seen { 100.0 } else { 20.0 }, "{what} {marks:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn places_are_cut_to_what_can_be_seen() {
+        let clip = Rect::new(0.0, 0.0, 100.0, 18.0);
+        let r = Rect::new(10.0, 0.0, 10.0, 20.0);
+        assert!(shows(&EVERYTHING, &r) && shows(&clip, &r));
+        assert_eq!(cut(&EVERYTHING, &r), Some(r));
+        assert_eq!(cut(&clip, &r), Some(Rect::new(10.0, 0.0, 10.0, 18.0)));
+        assert_eq!(cut(&clip, &Rect::new(10.0, 18.0, 10.0, 20.0)), None);
+        assert!(!shows(&clip, &Rect::new(95.0, 0.0, 10.0, 18.0)));
     }
 
     /// How often a page is searched that changes every `step` for `time`.
