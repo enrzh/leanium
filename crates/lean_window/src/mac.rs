@@ -7,13 +7,21 @@ use lean_window::input::{Key, Mods};
 use lean_window::Browser;
 use winit::window::Window;
 
-/// Does what has come in. Returns false if the last tab was closed.
+/// Does what has come in. Returns false if the window is to be closed.
 pub fn serve(browser: &mut Browser, window: &Window, now: Instant) -> bool {
     for event in lean_sys::take_app_events() {
         match event {
             AppEvent::Open(url) => {
                 browser.leave_fullscreen();
                 browser.open_tab(&url, false, now);
+                window.set_minimized(false);
+                window.focus_window();
+            }
+            AppEvent::Quit => {
+                if browser.may_close(now) {
+                    return false;
+                }
+                // A page is asked, and may ask the user.
                 window.set_minimized(false);
                 window.focus_window();
             }
