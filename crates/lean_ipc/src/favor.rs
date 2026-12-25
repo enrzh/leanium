@@ -211,6 +211,8 @@ pub enum Deed {
         /// Before.
         back: bool,
     },
+    /// Make a PDF of the page and send it as [`Saved`].
+    Print,
 }
 
 /// Kinds of dialogs.
@@ -502,6 +504,7 @@ impl Deed {
                 to.u8(3);
                 to.bool(*back);
             }
+            Deed::Print => to.u8(4),
         }
     }
 
@@ -517,6 +520,7 @@ impl Deed {
             },
             2 => Deed::Find(text(from, MAX_WORDS)?),
             3 => Deed::FindNext { back: from.bool()? },
+            4 => Deed::Print,
             _ => return Err(Fault::Value("deed")),
         })
     }

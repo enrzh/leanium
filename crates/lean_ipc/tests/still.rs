@@ -72,6 +72,7 @@ fn favors_and_deeds_arrive_as_sent() {
     assert!(hostile(&Up::Favor(Favor::Found { count: 3, more: true, at: Some(3) }), |_| {}).is_err());
     there_and_back(Down::Deed(Deed::Find("words".into())));
     there_and_back(Down::Deed(Deed::FindNext { back: true }));
+    there_and_back(Down::Deed(Deed::Print));
     there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into() }));
     there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1 }));
     there_and_back(Up::Saved(Saved::Piece(vec![1])));

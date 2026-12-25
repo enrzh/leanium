@@ -1,5 +1,5 @@
 //! What a page in a process of its own asks of the user or the window: lists,
-//! files, dialogs, downloads, find.
+//! files, dialogs, downloads, find, print.
 #![cfg(target_os = "macos")]
 
 use std::io::{Read, Write};
@@ -361,4 +361,15 @@ fn the_user_finds_text() {
     t.until("the second one", |b| b.scroll().0.1 > 300.0);
     t.key("Escape");
     assert_eq!(t.b.found(), None);
+}
+
+#[test]
+fn the_user_saves_a_page_as_pdf() {
+    let (at, _) = serve(&[("/needles", NEEDLES)]);
+    let mut t = Bench::new("print");
+    t.open(&format!("{at}/needles"));
+    t.key("cmd+p");
+    assert!(t.saved("needles.pdf").starts_with(b"%PDF-"));
+    // The page is as it was, and is still there.
+    assert_eq!(t.eval("document.title"), "needles");
 }

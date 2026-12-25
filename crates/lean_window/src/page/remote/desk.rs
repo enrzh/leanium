@@ -9,6 +9,7 @@
 //! | a form with files    | the same, for each of them                         |
 //! | saving an address    | it is of the origin of the page, or `data:`        |
 //! | saving bytes         | no sandbox forbids it, as for the one above        |
+//! | saving a PDF         | the user prints, or as for other bytes             |
 //! | results of a search  | the user searches the page                         |
 //! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
 //! | the one before the page is left | the browser wants to leave it, and the user has used it |
@@ -33,6 +34,8 @@ const MAX_KEPT: usize = 10_000;
 
 /// Most bytes of a file that the user has not asked for: it waits in memory.
 const MAX_UNASKED: usize = 16 << 20;
+/// So long a page may take to print.
+const PRINTING: Duration = Duration::from_secs(120);
 /// Most files that have arrived and are not looked at yet.
 const MAX_DONE: usize = 16;
 
@@ -62,6 +65,8 @@ pub(super) struct Desk {
     /// The file that arrives, and those that have.
     coming: Option<Made>,
     made: Vec<Made>,
+    /// When the user has asked for a PDF of the page that is not here yet.
+    printing: Option<Instant>,
 }
 
 impl Desk {
@@ -239,11 +244,13 @@ impl Remote<'_> {
     pub(super) fn saved(&mut self) -> Vec<Save> {
         let mut out = Vec::new();
         for made in std::mem::take(&mut self.process.desk.made) {
-            if !self.process.judge.may_save() {
+            // The user has asked for this one, not the page.
+            let printed = self.process.desk.printing.take_if(|_| made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
+            if printed.is_none() && !self.process.judge.may_save() {
                 continue;
             }
-            // One for each press, as for links.
-            let touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+            // Else one for each press, as for links.
+            let touched = printed.or_else(|| self.pressed.take().filter(|at| at.elapsed() < ACTIVATION));
             if touched.is_some() || made.bytes.len() <= MAX_UNASKED {
                 out.push(Save::Take(Offer::from(Answer::of(&made.name, &made.mime, made.bytes, touched))));
             }
@@ -270,6 +277,10 @@ impl Remote<'_> {
             }
             Command::Find(words) => Deed::Find(words.clone()),
             Command::FindNext { back } => Deed::FindNext { back: *back },
+            Command::Print => {
+                self.process.desk.printing = Some(Instant::now());
+                Deed::Print
+            }
             _ => return None,
         })
     }

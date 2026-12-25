@@ -8,16 +8,15 @@
 //! does the checks with what the browser knows of the document.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, controls of players, full screen, frames
-//! that load, web sockets, answers that arrive in parts, freezing and memory
-//! figures.
+//! that are fixed or stick, controls of players, full screen, frames that load,
+//! web sockets, answers that arrive in parts, freezing and memory figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
 //! | input, scroll, visible | passed on, see `lean_ipc::act`              |
-//! | lists, files, find     | see `remote/desk.rs`                        |
-//! | print                  | dropped                                     |
+//! | lists, files           | see `remote/desk.rs`                        |
+//! | find, print            | the same                                    |
 //! | `FindLink`             | answered with "none"                        |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
