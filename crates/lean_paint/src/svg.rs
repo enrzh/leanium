@@ -8,6 +8,7 @@ use crate::clip_path::has_small_arcs;
 use crate::geometry::Color;
 use crate::images::Pixels;
 use crate::svg_cost::is_modest;
+use crate::svg_css::sheets_are_whole;
 use crate::svg_depth::is_shallow;
 use crate::svg_text::SvgFonts;
 use crate::svg_work::{measure, Load, MAX_WORK};
@@ -174,7 +175,7 @@ fn harmless(doc: &Document) -> Option<Load> {
     // By their local names: `usvg` takes them with a prefix as well.
     let all = doc.descendants().flat_map(|n| n.attributes());
     let mut paths = all.filter(|a| a.name() == "d");
-    let fine = is_shallow(doc) && paths.all(|a| has_small_arcs(a.value()));
+    let fine = sheets_are_whole(doc) && is_shallow(doc) && paths.all(|a| has_small_arcs(a.value()));
     if fine {
         measure(doc)
     } else {
@@ -245,6 +246,24 @@ fn length(text: &str) -> Option<f32> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
+/// Stack for documents with references. Longest is a chain of about 200
+/// definitions with 128 elements inside of each other, which `measure` lets
+/// through; that is 25,000 elements. Only what is used of it takes memory.
+const STACK: usize = 256 << 20;
+
+/// Runs `f`, which reads or draws a document and drops what it made of it. It
+/// has room for chains that [`is_shallow`] should have refused: that looks at
+/// the text, so it can miss a reference that `usvg` follows.
+pub(crate) fn with_stack<R>(text: &str, f: impl FnOnce() -> R) -> R {
+    // Without references there is only nesting, which is limited, and the
+    // drawings in an image have some of their own.
+    if text.contains('#') || text.contains("data:") {
+        stacker::maybe_grow(STACK / 2, STACK, f)
+    } else {
+        f()
+    }
+}
+
 /// Loads images embedded as `data:` URLs, with limits that `usvg` lacks. Each
 /// may be drawn `repeats` times.
 fn embedded_images(repeats: u64) -> ImageHrefResolver<'static> {
@@ -310,12 +329,17 @@ pub(crate) fn rasterize(
     request: &Request,
     fonts: Option<&SvgFonts>,
 ) -> Option<Pixels> {
+    let text = std::str::from_utf8(data).ok()?;
+    with_stack(text, || draw(text, request, fonts))
+}
+
+fn draw(text: &str, request: &Request, fonts: Option<&SvgFonts>) -> Option<Pixels> {
     let [w, h] = request.size.map(f32::from_bits);
     let [dx, dy] = request.shift.map(f32::from_bits);
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
         return None;
     }
-    let text = with_viewport(std::str::from_utf8(data).ok()?, w, h)?;
+    let text = with_viewport(text, w, h)?;
     let doc = parse(&text)?;
     let none = SvgFonts::default();
     let tree = tree(&doc, fonts.unwrap_or(&none))?;
@@ -501,6 +525,62 @@ mod tests {
                 rasterize(outer.as_bytes(), &Request::whole(9, 9), None).is_some(),
                 "{open}"
             );
+        }
+    }
+
+    /// A chain that [`is_shallow`] refuses, drawn all the same: on a stack of
+    /// the size that raster threads have it would end the process. So this
+    /// happens in a process of its own.
+    #[test]
+    fn a_chain_that_gets_through_does_not_end_the_process() {
+        const CHILD: &str = "LEAN_PAINT_TEST_CHAIN";
+        const DONE: &str = "the chain is drawn";
+        if std::env::var_os(CHILD).is_some() {
+            let (open, close) = ("<g>".repeat(120), "</g>".repeat(120));
+            let one = |i: usize| {
+                format!("<pattern id='a{i}' width='9' height='9' patternUnits='userSpaceOnUse'>{open}<rect width='9' height='9' fill='url(#a{})'/>{close}</pattern>", i + 1)
+            };
+            let body: String = (0..80).map(one).collect();
+            let text = format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{body}<rect width='9' height='9' fill='url(#a0)'/></svg>");
+            assert!(!is_shallow(&parse(&text).unwrap()));
+            let draw = move || {
+                rasterize(text.as_bytes(), &Request::whole(20, 20), None);
+            };
+            let small = std::thread::Builder::new().stack_size(2 << 20);
+            small.spawn(draw).unwrap().join().unwrap();
+            println!("{DONE}");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "svg::tests::a_chain_that_gets_through_does_not_end_the_process",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains(DONE), "{out:?}");
+    }
+
+    /// The two ways around the check of the depth that a review found. Nothing
+    /// is drawn here.
+    #[test]
+    fn hidden_chains_are_refused() {
+        let (open, close) = ("<g>".repeat(120), "</g>".repeat(120));
+        let file = |make: &dyn Fn(usize) -> String| {
+            let body: String = (0..150).map(make).collect();
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{body}</svg>")
+        };
+        let spaces = file(&|i| {
+            format!("<pattern id='a{i} b' width='9' height='9' patternUnits='userSpaceOnUse'>{open}<rect width='9' height='9' fill=\"url('#a{} b')\"/>{close}</pattern>", i + 1)
+        });
+        let twice = file(&|i| {
+            format!("<pattern id='a{i}' width='9' height='9' patternUnits='userSpaceOnUse'>{open}<rect width='9' height='9' fill='url(#a{})'/>{close}</pattern><foo id='a{i}'/>", i + 1)
+        });
+        for bad in [spaces, twice] {
+            assert!(intrinsic_size(bad.as_bytes()).is_none());
         }
     }
 

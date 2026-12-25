@@ -34,6 +34,8 @@ resvg = { version = "0.51", default-features = false, features = ["raster-images
 usvg = { version = "0.51", default-features = false, features = ["text"] }
 # The data of SVG paths; the version `usvg` uses.
 svgtypes = "0.16"
+# More stack for drawings with references; the version `lean_layout` uses.
+stacker = "0.1"
 # WOFF2 table transforms; Brotli comes from the version `lean_net` uses.
 wuff = { version = "0.2.10", default-features = false }
 brotli-decompressor = "5"

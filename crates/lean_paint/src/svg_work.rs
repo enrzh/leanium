@@ -292,20 +292,21 @@ fn suits(property: usize, tag: &str) -> bool {
 
 /// An id up to the first character that ends it in some place. The parsers of
 /// CSS and `url()` differ in which those are.
-fn short(id: &str) -> &str {
+pub(crate) fn short(id: &str) -> &str {
     let end = id.find([
         ')', '(', '"', '\'', ' ', '\t', '\n', '\r', '\x0C', ';', '{', '}', '/', '#',
     ]);
-    &id[..end.unwrap_or(id.len())]
+    // `usvg` trims an id in quotes of all that Unicode calls a space.
+    id[..end.unwrap_or(id.len())].trim_end()
 }
 
 /// Short ids mentioned as `#id`.
-fn ids(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn ids(text: &str) -> impl Iterator<Item = &str> {
     text.split('#').skip(1).map(short)
 }
 
 /// Whether a value may lead to a definition.
-fn refers(value: &str) -> bool {
+pub(crate) fn refers(value: &str) -> bool {
     value.contains('#') || value.contains("inherit") || value.contains("context-")
 }
 
@@ -345,7 +346,7 @@ pub(crate) fn required_name(selector: &str) -> Option<&str> {
 }
 
 /// The selectors of a rule, and its declarations.
-fn rule(text: &str) -> (&str, &str) {
+pub(crate) fn rule(text: &str) -> (&str, &str) {
     let Some((head, body)) = text.rsplit_once('{') else {
         return ("*", text);
     };

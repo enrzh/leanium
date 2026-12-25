@@ -7,11 +7,25 @@
 use crate::svg_work::required_name;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use usvg::roxmltree::Node;
+use usvg::roxmltree::{Document, Node};
 
 /// Comparisons allowed, some seconds. A thousand rules for 100,000 elements
 /// are a fifth of that.
 pub(crate) const MAX_STEPS: u64 = 1 << 29;
+
+/// Whether no comment of the document is in the middle of a selector or a
+/// declaration of a style sheet. `usvg` joins the texts around it, while the
+/// parts of this crate look at each one, and would miss what it tears apart.
+pub(crate) fn sheets_are_whole(doc: &Document) -> bool {
+    let is_style = |n: &Node| n.tag_name().name() == "style";
+    doc.descendants().filter(is_style).all(|sheet| {
+        let texts = sheet.children().filter(Node::is_text);
+        let texts = texts.filter_map(|t| t.text()).map(str::trim_ascii_end);
+        let texts: Vec<&str> = texts.filter(|t| !t.is_empty()).collect();
+        let before = texts.split_last().map_or(&[][..], |(_, before)| before);
+        before.iter().all(|t| t.ends_with(['}', '{', ';']))
+    })
+}
 
 /// An upper bound for the comparisons of selectors with elements. `times` is
 /// how often each element is read.
@@ -168,7 +182,6 @@ fn ways(deepest: u64, names: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use usvg::roxmltree::Document;
 
     fn count(css: &str, body: &str) -> u64 {
         let text =
@@ -180,6 +193,29 @@ mod tests {
 
     fn deep(levels: usize) -> String {
         "<g>".repeat(levels) + "<rect class='a b' id='c'/>" + &"</g>".repeat(levels)
+    }
+
+    #[test]
+    fn comments_that_tear_a_rule_are_found() {
+        let whole = |css: &str| {
+            let text = format!("<svg><style>{css}</style><g/></svg>");
+            sheets_are_whole(&Document::parse(&text).unwrap())
+        };
+        for fine in [
+            "",
+            "a{}",
+            "<!-- a -->a{}<!-- b --> b{x:y;<!-- c -->z:0}",
+            " <![CDATA[a{}]]> ",
+        ] {
+            assert!(whole(fine), "{fine}");
+        }
+        for torn in [
+            "a{mask:url(#m<!-- -->1)}",
+            ".<!-- -->a{x:y}",
+            "x g<!-- --> g{x:y}",
+        ] {
+            assert!(!whole(torn), "{torn}");
+        }
     }
 
     #[test]
