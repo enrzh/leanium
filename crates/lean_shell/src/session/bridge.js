@@ -1,5 +1,5 @@
 // Connects a page to the browser around it: clicks made by script, the
-// selection in controls, navigation, history and forms. Runs before any script
+// caret in controls, navigation, history and forms. Runs before any script
 // of the page.
 //
 // What the browser has to know goes through `tellHost`, which no page sees (see
@@ -20,7 +20,6 @@
   } = window;
   const { defineProperty, getOwnPropertyDescriptor: own, assign, freeze } = Object;
   const { apply } = Reflect;
-  const { min } = Math;
   const method = (target, key, value) =>
     defineProperty(target, key, { __proto__: null, value, writable: true, configurable: true, enumerable: true });
   const getter = (target, key, get, set) =>
@@ -78,28 +77,6 @@
     const event = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
     if (apply(send, this, [event])) tellHost('activate', this);
   });
-
-  // ----- text selection in controls -----
-
-  let range;
-  for (const type of ['HTMLInputElement', 'HTMLTextAreaElement']) {
-    const p = window[type].prototype;
-    range = p.setSelectionRange;
-    const select = function setSelectionRange(start, end, direction = 'none') {
-      const max = this.value.length;
-      end = min(end >>> 0, max);
-      start = min(start >>> 0, end);
-      apply(range, this, [start, end, direction]);
-      tellHost('select', start, end, this);
-    };
-    method(p, 'setSelectionRange', select);
-    method(p, 'select', function () { apply(select, this, [0, this.value.length]); });
-    method(p, 'setRangeText', function setRangeText(text, start = this.selectionStart, end = this.selectionEnd) {
-      const old = this.value;
-      this.value = old.slice(0, start) + text + old.slice(end);
-      apply(select, this, [start + text.length, start + text.length]);
-    });
-  }
 
   // ----- navigation -----
 
@@ -168,7 +145,12 @@
     },
     caret(start, end) {
       const { first: e } = take();
-      if (e) apply(range, e, [start, end]);
+      if (e) internals.setCaret(e, start, end);
+    },
+    // A click of the user ends `indeterminate`, and a cancelled one brings it back.
+    mixed(on) {
+      const { first: e } = take();
+      if (e) internals.setMixed(e, on, true);
     },
     fire(type) { apply(send, window, [new Event(type)]); },
     resized(width, height, ratio) {

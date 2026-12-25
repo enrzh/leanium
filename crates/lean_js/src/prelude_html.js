@@ -37,47 +37,7 @@
   const validation = () => validation.made ??= (() => {
     // What `setCustomValidity()` was told.
     const complaints = new WeakMap();
-    // Times of the controls as numbers: ms since 1970, or months for months.
-    const DAY = 86400000;
-    const timeOfDay = (text) => {
-      const m = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,3}))?)?$/.exec(text);
-      return m === null ? NaN : ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? '0').padEnd(3, '0');
-    };
-    const dayOf = (text) => {
-      const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(text);
-      if (m === null || +m[1] < 1) return NaN;
-      const date = new Date(0);
-      date.setUTCFullYear(+m[1], m[2] - 1, +m[3]);
-      return date.getUTCMonth() === m[2] - 1 && date.getUTCDate() === +m[3] ? date.getTime() : NaN;
-    };
-    const numbersOf = {
-      __proto__: null,
-      number: (text) => (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? +text : NaN),
-      date: dayOf,
-      time: timeOfDay,
-      month: (text) => {
-        const m = /^(\d{4,})-(0[1-9]|1[0-2])$/.exec(text);
-        return m === null || +m[1] < 1 ? NaN : (m[1] - 1970) * 12 + (m[2] - 1);
-      },
-      week: (text) => {
-        const m = /^(\d{4,})-W(\d\d)$/.exec(text);
-        if (m === null || +m[1] < 1 || +m[2] < 1) return NaN;
-        // The fourth of January is in the first week.
-        const mondayOf = (year) => {
-          const day = dayOf(`${`${year}`.padStart(4, '0')}-01-04`);
-          return day - (new Date(day).getUTCDay() + 6) % 7 * DAY;
-        };
-        const at = mondayOf(+m[1]) + (m[2] - 1) * 7 * DAY;
-        return at < mondayOf(+m[1] + 1) ? at : NaN;
-      },
-      'datetime-local': (text) => {
-        const [day, time, ...more] = text.split(/[T ]/);
-        return more.length > 0 ? NaN : dayOf(day) + timeOfDay(time ?? '');
-      },
-    };
-    numbersOf.range = numbersOf.number;
-    // The step, what it is multiplied with, and where steps begin.
-    const stepsOf = { __proto__: null, number: [1, 1, 0], range: [1, 1, 0], date: [1, DAY, 0], time: [60, 1000, 0], month: [1, 1, 0], week: [1, 7 * DAY, -259200000], 'datetime-local': [60, 1000, 0] };
+    const { numbersOf, stepsOf } = inputValues();
     const EMAIL = /^[\w.!#$%&'*+/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i;
     const noEmptiness = /^(?:hidden|range|color|submit|image|reset|button)$/;
     const isDisabled = (e) => matches.call(e, ':disabled');
@@ -244,17 +204,6 @@
   };
   internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
     ?? controlNamed([...form.querySelectorAll('img')], name);
-  const textControl = {
-    select() {},
-    setSelectionRange(start, end, direction = 'none') { selections.set(this, [start, end, direction]); },
-    get selectionStart() { return selections.get(this)?.[0] ?? this.value.length; },
-    set selectionStart(v) { this.setSelectionRange(v, this.selectionEnd); },
-    get selectionEnd() { return selections.get(this)?.[1] ?? this.value.length; },
-    set selectionEnd(v) { this.setSelectionRange(this.selectionStart, v); },
-    get selectionDirection() { return selections.get(this)?.[2] ?? 'none'; },
-    setRangeText(text) { this.value = text; },
-  };
-  const selections = new WeakMap();
   // Those that script has put into a control have no `ids`, the others are
   // the host's.
   const inputFiles = new WeakMap();
@@ -592,23 +541,38 @@
       define(p, formOf);
       define(p, validity);
       define(p, textControl);
-      const mixed = new WeakSet();
+      // The value of the markup, which script has not replaced.
+      const initialText = (e) => initial.get(e)?.value ?? ownAttr(e, 'value') ?? '';
+      // These show the attribute as it is.
+      const plain = /^(?:hidden|submit|image|reset|button|checkbox|radio)$/;
+      const valueAs = (e, n) => { e.value = Number.isNaN(n) ? '' : inputValues().textsOf[e.type](n); };
+      const noNumber = () => { throw new DOMException('the control holds no number', 'InvalidStateError'); };
       define(p, {
         get value() {
-          if (this.type === 'file') {
+          const { type } = this;
+          if (type === 'file') {
             const list = filesOf(this);
             return list.length ? `C:\\fakepath\\${list[0].name}` : '';
           }
-          return ownAttr(this, 'value') ?? (/^(checkbox|radio)$/.test(this.type) ? 'on' : '');
+          if (plain.test(type)) return ownAttr(this, 'value') ?? (type === 'checkbox' || type === 'radio' ? 'on' : '');
+          return inputValues().sanitize(this, type, ownAttr(this, 'value') ?? '', initialText(this));
         },
         set value(v) {
-          if (this.type === 'file') {
+          const { type } = this;
+          if (type === 'file') {
             if (v !== null && `${v}` !== '') throw new DOMException('only the user can choose a file', 'InvalidStateError');
             return setFiles(this, Object.freeze(asList('FileList', [])));
           }
-          keep(this, 'value', ownAttr(this, 'value') ?? '');
           v = v === null ? '' : `${v}`;
+          if (plain.test(type)) {
+            if (ownAttr(this, 'value') !== v) putAttr(this, 'value', v);
+            return;
+          }
+          const old = this.value;
+          keep(this, 'value', ownAttr(this, 'value') ?? '');
+          v = inputValues().sanitize(this, type, v, initialText(this));
           if (ownAttr(this, 'value') !== v && (v !== '' || ownAttr(this, 'value') !== null)) putAttr(this, 'value', v);
+          if (old !== v) caretToEnd(this);
         },
         get defaultValue() { return initial.get(this)?.value ?? ownAttr(this, 'value') ?? ''; },
         set defaultValue(v) { putAttr(this, 'value', v); },
@@ -623,11 +587,35 @@
         },
         get defaultChecked() { return initial.get(this)?.checked ?? ownAttr(this, 'checked') !== null; },
         set defaultChecked(v) { flipAttr(this, 'checked', !!v); },
-        get indeterminate() { return mixed.has(this); },
-        set indeterminate(v) { if (v) mixed.add(this); else mixed.delete(this); },
-        get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
-        set valueAsNumber(v) { this.value = `${v}`; },
-        get valueAsDate() { return this.value ? new Date(this.value) : null; },
+        get indeterminate() { return internals.isMixed(this); },
+        set indeterminate(v) { internals.setMixed(this, v); },
+        get valueAsNumber() {
+          const read = inputValues().numbersOf[this.type];
+          return read === undefined ? NaN : read(this.value);
+        },
+        set valueAsNumber(v) {
+          v = +v;
+          if (v === Infinity || v === -Infinity) throw new TypeError('the number is not finite');
+          if (inputValues().numbersOf[this.type] === undefined) noNumber();
+          valueAs(this, v);
+        },
+        get valueAsDate() {
+          const { type } = this;
+          if (!/^(?:date|month|week|time)$/.test(type)) return null;
+          const n = inputValues().numbersOf[type](this.value);
+          if (Number.isNaN(n)) return null;
+          const date = new Date(type === 'month' ? 0 : n);
+          if (type === 'month') date.setUTCFullYear(1970, n, 1);
+          return date;
+        },
+        set valueAsDate(v) {
+          if (typeof v !== 'object') throw new TypeError('the value is not a Date');
+          const { type } = this;
+          if (!/^(?:date|month|week|time)$/.test(type)) noNumber();
+          let n = v === null ? NaN : Date.prototype.getTime.call(v);
+          if (type === 'month' && !Number.isNaN(n)) n = (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth();
+          valueAs(this, n);
+        },
         get files() { return this.type === 'file' ? filesOf(this) : null; },
         set files(list) {
           if (list === null || list === undefined) return;
@@ -636,8 +624,14 @@
           if (this.type === 'file') setFiles(this, list);
         },
         get list() { return document.getElementById(ownAttr(this, 'list') ?? '') ?? null; },
-        stepUp(n = 1) { this.value = Number(this.value) + n * (Number(this.step) || 1); },
-        stepDown(n = 1) { this.stepUp(-n); },
+        stepUp(n = 1) {
+          const next = inputValues().stepped(this, this.type, n | 0, 1, this.value, initialText(this));
+          if (next !== null) this.value = next;
+        },
+        stepDown(n = 1) {
+          const next = inputValues().stepped(this, this.type, n | 0, -1, this.value, initialText(this));
+          if (next !== null) this.value = next;
+        },
         showPicker() {
           const { type } = this;
           const fixed = this.readOnly && !/^(?:button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(type);
@@ -667,11 +661,13 @@
       define(p, textControl);
       define(p, {
         get type() { return 'textarea'; },
-        get value() { return this.textContent; },
+        get value() { return this.textContent.replace(/\r\n?/g, '\n'); },
         set value(v) {
+          const old = this.value;
           keep(this, 'value', this.textContent);
-          v = v === null ? '' : `${v}`;
+          v = v === null ? '' : `${v}`.replace(/\r\n?/g, '\n');
           if (this.textContent !== v) this.textContent = v;
+          if (old !== v) caretToEnd(this);
         },
         get defaultValue() { return initial.get(this)?.value ?? this.textContent; },
         set defaultValue(v) { this.textContent = v; },

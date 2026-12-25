@@ -638,6 +638,15 @@ impl PageSession<'_> {
         if dead {
             return;
         }
+        // A click makes a checkbox determinate, before the page hears of it.
+        let mixed = match action {
+            Some(Action::Check(n)) if self.is_mixed(n) => Some(n),
+            _ => None,
+        };
+        let mixed = mixed.filter(|&n| self.engine.doc(|d| forms::input_type(d, n).as_deref() == Some("checkbox")));
+        if let Some(n) = mixed {
+            self.click_mixed(n, false);
+        }
         let before = match action {
             Some(Action::Check(n)) => Some(self.toggle(n)),
             _ => None,
@@ -645,6 +654,9 @@ impl PageSession<'_> {
         if !self.fire(target, "click", self.click_fields(0, detail, mods)) {
             for (node, on) in before.into_iter().flatten() {
                 self.set_attr(node, "checked", on.then_some(""));
+            }
+            if let Some(n) = mixed {
+                self.click_mixed(n, true);
             }
             return;
         }
@@ -822,6 +834,26 @@ impl PageSession<'_> {
         } else {
             self.submit(form, by);
         }
+    }
+
+    /// `indeterminate` of a checkbox, which is no attribute.
+    pub(super) fn set_mixed(&mut self, node: NodeId, on: bool) {
+        let change = {
+            let states = &mut self.view.borrow_mut().states;
+            states.set(node, states.get(node).with(ElementState::INDETERMINATE, on))
+        };
+        self.restated(change.into_iter().collect());
+    }
+
+    fn is_mixed(&self, node: NodeId) -> bool {
+        self.view.borrow().states.get(node).contains(ElementState::INDETERMINATE)
+    }
+
+    /// The same, when a click of the user changes it: script hears of it.
+    fn click_mixed(&mut self, node: NodeId, on: bool) {
+        self.set_mixed(node, on);
+        self.point_at(node);
+        self.call(&format!("mixed({on})"));
     }
 
     /// The user has changed these controls or tried to submit them: from now
