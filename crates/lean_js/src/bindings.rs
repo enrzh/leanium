@@ -3744,8 +3744,9 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let inside = ffi::shared(scope).inside.as_ref();
     drop(state);
     let origin = ffi::shared(scope).origin();
+    let feeds = crate::media::feeds(ffi::shared(scope));
     let state = ffi::shared(scope).state.borrow();
-    let values: [v8::Local<v8::Value>; 9] = [
+    let values: [v8::Local<v8::Value>; 10] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.language).into(),
         js_str(scope, &state.url).into(),
@@ -3758,6 +3759,8 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
         }),
         inside.map_or(undefined, |i| js_str(scope, &i.name).into()),
         js_str(scope, origin.text()).into(),
+        // Whether there is a `MediaSource`.
+        v8::Boolean::new(scope, feeds).into(),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }

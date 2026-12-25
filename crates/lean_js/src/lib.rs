@@ -158,9 +158,9 @@ pub use host::{
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
 pub use media::{
-    BlobData, BlobMaker, ImageRequest, ImageState, MediaArtwork, MediaControl, MediaFailure, MediaId,
+    BlobData, BlobMaker, BufferSettings, ImageRequest, ImageState, MediaAppended, MediaArtwork, MediaControl, MediaFailure, MediaId,
     MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
-    MediaUpdate,
+    MediaUpdate, SourceAnswer, SourceOrder,
 };
 pub use messages::{BroadcastGroup, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};

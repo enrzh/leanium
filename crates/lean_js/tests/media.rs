@@ -12,7 +12,7 @@ use lean_dom::NodeId;
 use lean_js::{
     DomView, FrameId, FrameInit, HostArg, ImageRequest, ImageState, JsConfig, JsHost, JsRuntime, JsValue, LogLevel, MediaControl,
     MediaFailure, MediaId, MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
-    MediaUpdate,
+    MediaAppended, MediaUpdate, SourceAnswer, SourceOrder,
 };
 
 const PAGE: &str = "https://example.com/a/b#top";
@@ -82,6 +82,27 @@ impl JsHost for Host {
         let plays = !request.url.ends_with(".bad");
         self.0.borrow_mut().players.push(request);
         plays
+    }
+    fn media_source_supports(&mut self, mime: &str) -> bool {
+        mime.starts_with("video/mp4; codecs=")
+    }
+    // What the first byte says is what comes of it.
+    fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
+        self.tell(id, &format!("{order:?}"));
+        let done = |damaged, duration, end| {
+            SourceAnswer::Appended(MediaAppended { damaged, duration, offset: 0.0, end, has_video: true, has_audio: false })
+        };
+        match order {
+            SourceOrder::Add(_) => SourceAnswer::Buffer(5),
+            SourceOrder::Append { bytes, .. } => match bytes[0] {
+                0 => done(false, Some(10.0), 0.0),
+                1 => SourceAnswer::Full,
+                2 => done(true, None, 0.0),
+                _ => done(false, None, 12.0),
+            },
+            SourceOrder::Buffered(_) => SourceAnswer::Ranges(vec![(0.0, 4.0)]),
+            _ => SourceAnswer::Done,
+        }
     }
     fn media_play(&mut self, id: MediaId) {
         self.tell(id, "play");
@@ -514,4 +535,98 @@ fn selectors_know_what_plays() {
             (state, "false 0,true 1"),
         ],
     );
+}
+
+/// A page whose element has an open `MediaSource` with a buffer `b`.
+fn fed() -> (JsRuntime, Host) {
+    let (mut js, host) = player("<video></video>");
+    run(
+        &mut js,
+        "var hear = (t, types) => types.split(' ').forEach((k) => t.addEventListener(k, () => log.push(k)));
+        var ms = new MediaSource(), type = 'video/mp4; codecs=\"avc1.42E01E\"';
+        hear(ms, 'sourceopen sourceended sourceclose');
+        var tried = (f) => { try { f(); return 'done'; } catch (e) { return e.name; } };
+        v.src = URL.createObjectURL(ms); 0",
+    );
+    check(&mut js, &[("ms.readyState + tried(() => ms.addSourceBuffer(type))", "closedInvalidStateError")]);
+    assert_eq!(log(&mut js), "loadstart,sourceopen");
+    let request = host.0.borrow().players[0].clone();
+    assert!(request.feeds && request.blob.is_none() && request.url.starts_with("blob:"), "{request:?}");
+    run(&mut js, "var b = ms.addSourceBuffer(type); hear(b, 'updatestart update updateend error abort'); 0");
+    (js, host)
+}
+
+#[test]
+fn a_media_source_takes_what_script_appends() {
+    let (mut js, host) = fed();
+    check(
+        &mut js,
+        &[
+            ("[ms.readyState, ms.duration, ms.sourceBuffers.length, ms.sourceBuffers[0] === b, ms.activeSourceBuffers.length].join()", "open,NaN,1,true,0"),
+            ("[MediaSource.isTypeSupported(type), MediaSource.isTypeSupported('video/webm')].join()", "true,false"),
+            ("tried(() => ms.addSourceBuffer('video/webm'))", "NotSupportedError"),
+            ("tried(() => new SourceBuffer())", "TypeError"),
+            ("b.appendBuffer(new Uint8Array([0])); [b.updating, tried(() => b.appendBuffer(new ArrayBuffer(1))), tried(() => ms.endOfStream())].join()", "true,InvalidStateError,InvalidStateError"),
+        ],
+    );
+    assert_eq!(log(&mut js), "updatestart,update,updateend,progress");
+    check(&mut js, &[("[b.updating, ms.duration, ms.activeSourceBuffers[0] === b].join()", "false,10,true")]);
+
+    // The page's duration counts, not that of the host.
+    let id = host.last();
+    js.media_update(id, &MediaUpdate::Metadata { duration: 3.0, size: (320, 200) });
+    assert_eq!(log(&mut js), "durationchange,resize,loadedmetadata");
+    run(&mut js, "b.appendBuffer(new Uint8Array([7, 8]).buffer)");
+    assert_eq!(log(&mut js), "updatestart,update,updateend,durationchange,progress");
+    check(&mut js, &[("[v.duration, b.buffered.end(0), v.buffered.length, v.buffered.end(0), v.seekable.end(0)].join()", "12,4,1,4,12")]);
+    let all = host.commands();
+    assert!(all.contains("Append { buffer: 5, bytes: [7, 8], at: 0.0 }"), "{all}");
+
+    // No room, a call that is taken back, and a part that goes.
+    check(
+        &mut js,
+        &[
+            ("tried(() => b.appendBuffer(new Uint8Array([1]))) + b.updating", "QuotaExceededErrorfalse"),
+            ("tried(() => b.appendBuffer('abc'))", "TypeError"),
+            ("b.appendBuffer(new Uint8Array([7])); b.abort(); b.updating", "false"),
+        ],
+    );
+    assert_eq!(log(&mut js), "abort,updateend");
+    check(&mut js, &[("tried(() => b.remove(2, 1))", "TypeError"), ("b.remove(1, 2); [b.updating, tried(() => b.abort())].join()", "true,InvalidStateError")]);
+    assert_eq!(log(&mut js), "updatestart,update,updateend");
+    let all = host.commands();
+    assert!(all.contains("Reset(5)") && all.contains("Remove { buffer: 5, from: 1.0, to: 2.0 }"), "{all}");
+}
+
+#[test]
+fn a_media_source_ends_opens_again_and_closes() {
+    let (mut js, host) = fed();
+    run(&mut js, "b.appendBuffer(new Uint8Array([0]))");
+    log(&mut js);
+    host.commands();
+    run(&mut js, "ms.endOfStream()");
+    assert_eq!(log(&mut js), "sourceended");
+    check(&mut js, &[("ms.readyState + ms.duration", "ended4"), ("b.timestampOffset = 1.5; b.timestampOffset + ms.readyState", "1.5open")]);
+    assert_eq!(log(&mut js), "sourceopen");
+    let all = host.commands();
+    assert!(all.contains("Ended(true)") && all.contains("Ended(false)") && all.contains("offset: 1.5"), "{all}");
+
+    check(&mut js, &[("b.mode = 'sequence'; b.mode = 'other'; b.mode", "sequence"), ("b.appendWindowEnd = 9; tried(() => { b.appendWindowStart = 9; }) + b.appendWindowEnd", "TypeError9")]);
+    run(&mut js, "ms.removeSourceBuffer(b)");
+    check(&mut js, &[("[ms.sourceBuffers.length, ms.sourceBuffers[0], tried(() => b.buffered), tried(() => ms.removeSourceBuffer(b))].join()", "0,,InvalidStateError,NotFoundError")]);
+    // One source has one element.
+    run(&mut js, "var w = document.createElement('video'); w.onerror = () => log.push('w' + w.error.code); w.srcObject = ms; 0");
+    assert_eq!(log(&mut js), "w4");
+    run(&mut js, "v.removeAttribute('src'); v.load()");
+    assert!(log(&mut js).contains("sourceclose"));
+    check(&mut js, &[("ms.readyState + ms.duration", "closedNaN")]);
+    assert!(host.commands().ends_with("close"));
+}
+
+#[test]
+fn damaged_media_end_a_media_source() {
+    let (mut js, _) = fed();
+    run(&mut js, "b.appendBuffer(new Uint8Array([2]))");
+    assert_eq!(log(&mut js), "updatestart,error,updateend,sourceended,sourceclose,error");
+    check(&mut js, &[("[v.error.code, ms.readyState, tried(() => b.appendBuffer(new Uint8Array([7])))].join()", "4,closed,InvalidStateError")]);
 }
