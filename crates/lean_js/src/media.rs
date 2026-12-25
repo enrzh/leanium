@@ -281,7 +281,10 @@ pub(crate) fn tell_freed(shared: &Shared) {
 /// nothing borrowed.
 pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
     let shared = ffi::shared(scope);
-    let tag = shared.state.borrow().doc.tag(node);
+    let (tag, windowless) = {
+        let state = shared.state.borrow();
+        (state.doc.tag(node), state.is_windowless(node))
+    };
     match tag {
         Some(atoms::IFRAME) => {
             let state = &mut *shared.state.borrow_mut();
@@ -303,7 +306,7 @@ pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
                 blob: url.as_deref().and_then(|url| blob_of(scope, url)),
                 url: url.unwrap_or_default(),
             };
-            let taken = {
+            let taken = !windowless && {
                 let state = &mut *shared.state.borrow_mut();
                 let mut host = shared.host.borrow_mut();
                 host.load_image(&state.view(), request)
@@ -321,7 +324,7 @@ pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
                 crate::events::call_prelude(scope, Call::PictureAsked, &args);
             }
         }
-        Some(atoms::VIDEO | atoms::AUDIO) if name == atoms::SRC => {
+        Some(atoms::VIDEO | atoms::AUDIO) if name == atoms::SRC && !windowless => {
             crate::events::call_prelude(scope, Call::MediaSource, &[Arg::Node(node)]);
         }
         _ => {}
@@ -529,12 +532,14 @@ fn image_state(scope: Scope, args: Args, mut rv: Ret) {
     };
     let shared = ffi::shared(scope);
     tell_freed(shared);
-    let state = {
+    let (state, windowless) = {
         let state = &mut *shared.state.borrow_mut();
         let mut host = shared.host.borrow_mut();
-        host.image_state(&state.view(), node)
+        (host.image_state(&state.view(), node), state.is_windowless(node))
     };
-    if args.get(2).is_true() {
+    // Without a window it never comes, and nobody is to think that it has.
+    let state = state.or(windowless.then_some(ImageState::Loading));
+    if args.get(2).is_true() && !windowless {
         shared.players.borrow_mut().pictures.insert(node);
     }
     rv.set_uint32(state.map_or(0, |s| s as u32));

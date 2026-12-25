@@ -533,12 +533,6 @@ pub(crate) fn counts(doc: &Document, element: NodeId, name: Atom) -> bool {
         && matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "crossorigin" | "referrerpolicy" | "loading" | "media" | "type")
 }
 
-/// Whether a node is in what a `<template>` holds, where nothing loads.
-pub(crate) fn is_inert(doc: &Document, node: NodeId) -> bool {
-    let root = crate::shadow::above(doc, node).last().unwrap_or(node);
-    doc.template_host(root).is_some()
-}
-
 /// Has the page's own rules about addresses, before those of the request.
 pub(crate) fn may_ask(page: &PageSecurity, to: &Url) -> bool {
     match to.scheme() {

@@ -914,3 +914,70 @@ fn freed_pictures_are_forgotten() {
         assert_eq!(p.eval("ok + ' ' + bad + ' ' + [...p.children].filter((i) => i.naturalWidth !== 9).length + ' ' + hold.filter((i) => i.naturalWidth !== 5).length"), "550 0 0 0");
     });
 }
+
+/// Markup in a document without a window is only read: nothing in it loads and
+/// none of its handlers runs, whatever way it came there.
+#[test]
+fn pictures_need_a_window() {
+    const M: &str = "<img src=/evil.png onerror=ran++ onload=ran++>";
+    let ways = [
+        "keep = document.implementation.createHTMLDocument(''); keep.body.innerHTML = M",
+        "keep = document.implementation.createHTMLDocument('').createElement('div'); keep.innerHTML = M",
+        "keep = new DOMParser().parseFromString(M, 'text/html')",
+        "keep = new DOMParser().parseFromString(M, 'text/html'); keep.images[0].complete || keep.images[0].decode().catch(() => 0)",
+        "keep = new DOMParser().parseFromString('<img onerror=ran++>', 'text/html').images[0]; keep.src = '/evil.png'",
+        "keep = new DOMParser().parseFromString('<p>', 'text/html').body.firstChild; keep.remove(); keep.innerHTML = M",
+        "keep = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); keep.documentElement.innerHTML = '<img src=\"/evil.png\" onerror=\"ran++\"/>'",
+        "x = new XMLHttpRequest(); x.open('GET', '/doc.xml'); x.onload = () => { keep = x.responseXML; keep.documentElement.firstChild.setAttribute('src', '/evil.png'); document.title = 'set' }; x.send()",
+        "keep = document.createElement('template'); keep.innerHTML = M; keep.content.firstChild.src = '/evil.png'",
+        "t = document.createElement('template'); t.innerHTML = '<div></div>'; keep = t.content.cloneNode(true); keep.firstChild.innerHTML = M",
+        "t = document.createElement('template'); t.innerHTML = '<div></div>'; keep = t.content.firstChild; keep.remove(); keep.innerHTML = M",
+        "t = new DOMParser().parseFromString(M, 'text/html'); r = t.createRange(); r.selectNodeContents(t.body); keep = r.extractContents()",
+        "t = new DOMParser().parseFromString('<p>', 'text/html'); r = t.createRange(); r.selectNodeContents(t.body); keep = r.createContextualFragment(M)",
+        "t = document.implementation.createHTMLDocument(''); keep = t.importNode(document.createElement('div')); keep.innerHTML = M",
+        "t = document.implementation.createHTMLDocument(''); keep = t.adoptNode(document.createElement('div')); keep.innerHTML = M",
+        "t = document.implementation.createHTMLDocument(''); t.body.innerHTML = M; i = t.images[0]; i.dispatchEvent(new Event('error')); keep = t",
+        "t = document.implementation.createHTMLDocument(''); t.body.innerHTML = M; keep = [t, t.images[0].onerror]; if (keep[1] !== null) ran++",
+        "t = document.implementation.createHTMLDocument(''); t.body.innerHTML = '<audio src=/evil.png onerror=ran++></audio>'; t.body.firstChild.src = '/evil.png'; keep = t",
+    ];
+    for way in ways {
+        let routes = vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var ran = 0, keep, t, r, x, i</script>"), route("/doc.xml", "text/xml", "<a><img xmlns='http://www.w3.org/1999/xhtml' onerror='ran++'/></a>")];
+        let server = Server::start(routes);
+        open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+            p.eval(&format!("const M = '{M}'; {way}; 0"));
+            for _ in 0..40 {
+                p.s.run(Instant::now());
+                p.s.refresh();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((p.eval("ran").as_str(), server.hits("/evil.png")), ("0", 0), "{way}");
+        });
+    }
+}
+
+/// As soon as it gets one, it loads, and its handlers run.
+#[test]
+fn pictures_load_when_they_get_a_window() {
+    let ways = [
+        "const d = new DOMParser().parseFromString(M, 'text/html'); p.append(d.images[0])",
+        "const d = new DOMParser().parseFromString(M, 'text/html'); keep = document.adoptNode(d.images[0])",
+        "const d = new DOMParser().parseFromString(M, 'text/html'); keep = document.importNode(d.images[0])",
+        "const d = new DOMParser().parseFromString(M, 'text/html'); d.images[0].onload; d.images[0].dispatchEvent(new Event('load')); p.append(d.images[0])",
+        "const t = document.createElement('template'); t.innerHTML = M; p.append(t.content)",
+        "const t = document.createElement('template'); t.innerHTML = M; p.append(t.content.cloneNode(true))",
+        "const t = document.createElement('template'); t.innerHTML = M; keep = document.importNode(t.content, true)",
+        "const t = document.createElement('template'); t.innerHTML = M; keep = document.createElement('div'); keep.append(t.content.firstChild)",
+    ];
+    for way in ways {
+        let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var ran = 0, keep</script>"), route("/a.png", "image/png", png(5, 5))]);
+        open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+            p.eval(&format!("const M = '<img src=/a.png onload=ran++>'; {way}; 0"));
+            p.until(way, |p| p.eval("ran") != "0");
+            for _ in 0..10 {
+                p.s.run(Instant::now());
+                p.s.refresh();
+            }
+            assert_eq!((p.eval("ran").as_str(), server.hits("/a.png")), ("1", 1), "{way}");
+        });
+    }
+}

@@ -960,7 +960,7 @@ impl Driver {
         {
             let services = &mut *self.services.borrow_mut();
             services.forget_nodes(&new.freed);
-            self.js.with_document(|doc| services.follow_pictures(doc, &new));
+            self.js.with_view(|view| services.follow_pictures(view, &new));
             if !services.files.is_empty() {
                 self.js.with_view(|view| services.files.tidy(view));
             }
@@ -1194,7 +1194,7 @@ impl Driver {
         let blobs = {
             let services = &mut *self.services.borrow_mut();
             let page = services.page.security.clone();
-            self.js.with_document(|doc| services.look_at_pictures(doc, &self.cx, &page, Vec::new()));
+            self.js.with_view(|view| services.look_at_pictures(view, &self.cx, &page, Vec::new()));
             services.pictures.take_blobs()
         };
         for url in blobs {

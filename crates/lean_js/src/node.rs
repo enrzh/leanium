@@ -320,7 +320,40 @@ pub(crate) fn subtree(doc: &Document, root: NodeId, out: &mut Vec<NodeId>) {
     }
 }
 
+/// What says which nodes belong to a document without a window.
+#[derive(Clone, Copy)]
+pub(crate) struct Apart<'a> {
+    pub inert: &'a crate::fastmap::FastMap<NodeId, crate::state::Inert>,
+    pub made: &'a crate::fastmap::FastMap<NodeId, NodeId>,
+    pub loose: &'a crate::fastmap::FastSet<NodeId>,
+}
+
+impl Apart<'_> {
+    pub fn has(&self, doc: &Document, node: NodeId) -> bool {
+        let root = doc.composed_root_node(node);
+        root != doc.root()
+            && (doc.template_host(root).is_some()
+                || self.inert.contains_key(&root)
+                || self.made.contains_key(&root)
+                || self.loose.contains(&root))
+    }
+}
+
 impl State {
+    /// See [`DomView::is_windowless`](crate::DomView::is_windowless).
+    pub fn is_windowless(&self, node: NodeId) -> bool {
+        Apart { inert: &self.inert, made: &self.made, loose: &self.loose }.has(&self.doc, node)
+    }
+
+    /// Notes that a new detached node belongs to the document of another one.
+    pub fn made_like(&mut self, other: NodeId, node: NodeId) {
+        if let Some((document, _)) = self.inert_document(other) {
+            self.made.insert(node, document);
+        } else if self.is_windowless(other) {
+            self.loose.insert(node);
+        }
+    }
+
     pub fn is_connected(&mut self, node: NodeId) -> bool {
         self.index.ensure(&self.doc, &mut self.wrappers);
         self.index.bit(node)
@@ -505,6 +538,9 @@ impl State {
         if !self.made.is_empty() {
             self.made.remove(&child);
         }
+        if !self.loose.is_empty() {
+            self.loose.remove(&child);
+        }
         if let Some(old) = old {
             // `log.next` was set by `insert`.
             self.record(MutationRecord::ChildRemoved { parent: old, child });
@@ -677,10 +713,14 @@ impl State {
         }
         let document = self.inert_document(child);
         let inside = document.is_some() && self.inert.contains_key(&self.doc.composed_root_node(child));
+        // Those in the document are the most.
+        let loose = document.is_none() && !self.index.bit(child) && self.is_windowless(child);
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
         if let Some((document, _)) = document {
             self.made.insert(child, document);
+        } else if loose {
+            self.loose.insert(child);
         }
         self.child_moved(child, Some(parent), None);
         self.record(MutationRecord::ChildRemoved { parent, child });
@@ -743,8 +783,21 @@ impl State {
             for node in nodes {
                 self.made.remove(node);
                 if self.inert.remove(node).is_some() {
-                    self.made.retain(|_, document| document != node);
+                    // What it has made still has no window.
+                    let loose = &mut self.loose;
+                    self.made.retain(|made, document| {
+                        let stays = document != node;
+                        if !stays {
+                            loose.insert(*made);
+                        }
+                        stays
+                    });
                 }
+            }
+        }
+        if !self.loose.is_empty() {
+            for node in nodes {
+                self.loose.remove(node);
             }
         }
         self.mutations.note_freed(nodes);

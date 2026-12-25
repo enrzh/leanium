@@ -1658,8 +1658,8 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
             true => Err(CloneError::Document),
             false => state.clone_node(node, deep),
         };
-        if let (Ok(copy), Some((document, _))) = (&copy, state.inert_document(node)) {
-            state.made.insert(*copy, document);
+        if let Ok(copy) = copy {
+            state.made_like(node, copy);
         }
         if let Ok(copy) = copy {
             return_node(scope, &mut rv, state, Some(copy));
@@ -3513,7 +3513,8 @@ fn is_handler(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `handler(target, type, source, form)`: compiles an event handler attribute
 /// as the HTML standard says: a function whose scope chain is the element, its
-/// form and the document. `null` if the content security policy forbids it;
+/// form and the document. `null` if the content security policy forbids it,
+/// `undefined` if the document has no window, so that nothing runs in it yet;
 /// throws what the compiler throws.
 fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_null();
@@ -3522,6 +3523,9 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let shared = ffi::shared(scope);
+    if node_arg(scope, args.get(0)).is_some_and(|n| shared.state.borrow().is_windowless(n)) {
+        return rv.set_undefined();
+    }
     if !shared.place.allows_scripts() || !policy::allows(shared, ContentKind::Handler, &source) {
         return;
     }

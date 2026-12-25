@@ -295,23 +295,26 @@ impl Services {
 
     /// Looks what some `<img>` elements ask for, and those that the parser has
     /// made since the last time.
-    pub fn look_at_pictures(&mut self, doc: &Document, cx: &StyleContext<'static>, page: &PageSecurity, mut nodes: Vec<NodeId>) {
+    pub fn look_at_pictures(&mut self, view: &DomView, cx: &StyleContext<'static>, page: &PageSecurity, mut nodes: Vec<NodeId>) {
         nodes.splice(0..0, std::mem::take(&mut self.pictures.found));
+        let doc = view.document;
         let known = std::cell::OnceCell::new();
         let at = Asks { doc, cx, base: &|| known.get_or_init(|| page.base(doc)).clone(), src: None };
         for node in nodes {
-            if doc.is_alive(node) && doc.tag(node) == Some(lean_dom::atoms::IMG) {
+            // In a document without a window nothing loads.
+            if doc.is_alive(node) && doc.tag(node) == Some(lean_dom::atoms::IMG) && !view.is_windowless(node) {
                 self.pictures.look(&at, node);
             }
         }
     }
 
     /// Notes which elements may ask for another picture after a change.
-    pub fn follow_pictures(&mut self, doc: &Document, news: &lean_js::Mutations) {
+    pub fn follow_pictures(&mut self, view: &DomView, news: &lean_js::Mutations) {
         use lean_dom::atoms as a;
         if !self.pictures.is_on() {
             return;
         }
+        let doc = view.document;
         let mut nodes = std::mem::take(&mut self.pictures.found);
         let mut seen = HashSet::new();
         if news.overflowed {
@@ -354,7 +357,7 @@ impl Services {
             if again {
                 nodes[before..].iter().for_each(|&n| self.pictures.load_again(n));
             }
-            if nodes.len() > before && pictures::is_inert(doc, node) {
+            if nodes.len() > before && view.is_windowless(node) {
                 nodes.truncate(before);
             }
         }
@@ -1168,9 +1171,9 @@ impl ShellHost {
     /// See [`JsHost::image_state`].
     pub(crate) fn picture_state(&mut self, view: &DomView, node: NodeId, page: &PageSecurity) -> Option<ImageState> {
         let services = &mut *self.services.borrow_mut();
-        if services.pictures.state(node).is_none() && !pictures::is_inert(view.document, node) {
+        if services.pictures.state(node).is_none() && !view.is_windowless(node) {
             // The parser has made it, or a part of it, just now.
-            services.look_at_pictures(view.document, &self.cx, page, vec![node]);
+            services.look_at_pictures(view, &self.cx, page, vec![node]);
         }
         services.pictures.state(node)
     }

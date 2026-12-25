@@ -1242,6 +1242,10 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
         if let Some(is) = made_as.remove(&old) {
             target.made_as.insert(new, is);
         }
+        if target.doc.tag(new) == Some(atoms::IMG) {
+            // It loads here, also if nobody inserts it.
+            target.record(crate::mutation::MutationRecord::Attribute { element: new, name: atoms::SRC });
+        }
     }
     source.index.invalidate();
     target.index.invalidate();

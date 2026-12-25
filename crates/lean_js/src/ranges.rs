@@ -756,6 +756,9 @@ impl State {
         let at = self.ranges.get(id).ok_or(GONE)?;
         let StaticRange { start, end } = at;
         let fragment = (take != Take::Delete).then(|| self.doc.create_fragment());
+        if let Some(fragment) = fragment {
+            self.made_like(start.node, fragment);
+        }
         if at.collapsed() {
             return Ok(fragment);
         }
