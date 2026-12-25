@@ -783,3 +783,27 @@ fn some_tracks_in_very_many_grids() {
     // There is less room in tests.
     assert!((799_000..=800_000).contains(&all), "{all}");
 }
+
+/// Containers with few enough items one by one.
+#[test]
+fn many_containers_to_balance() {
+    let flex = |id: &str| {
+        let items = "<i style='flex:none;width:30px;height:9px'></i>".repeat(2_496);
+        format!(
+            "<div style='display:flex;flex-wrap:balance;width:100px'>{items}\
+             <i id={id} style='flex:none;width:30px;height:9px'></i></div>"
+        )
+    };
+    // 2,497 are one more than fill lines of three.
+    let few = "<div style='display:flex;flex-wrap:balance;width:100px'>\
+               <b style='width:30px'></b><b style='width:30px'></b>\
+               <b style='width:30px'></b><b id=few style='width:30px'></b></div>";
+    let p = page(&format!("{}{}{few}", flex("a"), flex("b")));
+    let y = |id: &str| p.rect(id).y;
+    // Both have as many lines, but the last one of the second has one item.
+    assert_eq!(y("b") - y("a"), 833.0 * 9.0);
+    assert!(p.rect("a").x > 0.0);
+    assert_eq!(p.rect("b").x, 0.0);
+    // Those with few items always are.
+    assert_eq!(p.rect("few").x, 30.0);
+}

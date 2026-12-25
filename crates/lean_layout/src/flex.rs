@@ -66,6 +66,10 @@ const MAX_TWICE: u32 = 8;
 /// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
 /// each item times each line, which are at most 36 MB then.
 const MAX_BALANCED: usize = 3_000;
+/// The same for the time that all containers of a page take together: the sum
+/// of the squares of their items. Those with few do not count.
+const MAX_BALANCING: usize = if cfg!(test) { 10_000_000 } else { 100_000_000 };
+const FEW_BALANCED: usize = 100;
 
 /// Height of the items that [`settle_rows`] adds: practically nothing.
 const SPECK: f32 = 0.004;
@@ -855,11 +859,22 @@ impl<'a> Engine<'a> {
         self.container_with(id, w, h, e, self.shared(id).map(|s| &**s))
     }
 
-    /// Whether a container has more items than can be balanced.
+    /// Whether a container has more items than can be balanced. The answer
+    /// stays the same.
     #[cold]
     fn many_items(&self, id: u32) -> bool {
         let items = self.t.children(id).filter(|&c| !self.t.b(c).has(ABS));
-        items.take(MAX_BALANCED + 1).count() > MAX_BALANCED
+        let n = items.take(MAX_BALANCED + 1).count();
+        if n <= FEW_BALANCED || n > MAX_BALANCED {
+            return n > MAX_BALANCED;
+        }
+        let mut known = self.balanced.borrow_mut();
+        let (all, used) = &mut *known;
+        *all.entry(id).or_insert_with(|| {
+            let many = *used + n * n > MAX_BALANCING;
+            *used += if many { 0 } else { n * n };
+            many
+        })
     }
 
     /// The style of a container with tracks from outside.

@@ -1,6 +1,6 @@
 //! Shared state of layout, box sizing and independent formatting contexts.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -412,6 +412,9 @@ pub struct Engine<'a> {
     /// What cells with a `rowspan` have cost in all tables so far: slots that
     /// were passed, and rows.
     pub spanned: (usize, usize),
+    /// Whether flex containers with many items are too much to balance, and
+    /// what the others cost.
+    pub balanced: RefCell<(HashMap<u32, bool>, usize)>,
     /// The lines that subgrids have.
     pub lines: crate::subgrid::Given,
     /// What is known about containers and those around them.
@@ -481,6 +484,7 @@ impl<'a> Engine<'a> {
             scratch: Vec::new(),
             grids: HashMap::new(),
             spanned: (0, 0),
+            balanced: Default::default(),
             lines: Default::default(),
             nested: HashMap::new(),
             pace: None,
