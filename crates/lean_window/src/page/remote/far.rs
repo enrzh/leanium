@@ -285,6 +285,9 @@ pub(super) struct Far {
     hover: Option<Update>,
     /// Clicks and movements of the wheel that the page was sent.
     recent: VecDeque<(u64, Instant, Command)>,
+    /// The number of a press beside the frame with the keyboard. Until the page has
+    /// dealt with it, nobody knows who gets the next key, but not that frame.
+    beside: Option<u64>,
     pointer: ((f32, f32), Mods),
     scroll: (f32, f32),
     /// What the wheel moves, and whether that is the frame itself.
@@ -330,6 +333,7 @@ impl Far {
             list: None,
             hover: None,
             recent: VecDeque::new(),
+            beside: None,
             pointer: ((0.0, 0.0), Mods::default()),
             scroll: (0.0, 0.0),
             gesture: None,
@@ -768,6 +772,11 @@ impl Far {
                 if !matches!(kind, MouseKind::Down(_) | MouseKind::Up(_)) {
                     return;
                 }
+                let at = (point.0 + self.scroll.0, point.1 + self.scroll.1);
+                let is_in = |n| self.whole(n).is_some_and(|w| w.place(at).1);
+                if matches!(kind, MouseKind::Down(_)) && self.focus.is_some_and(|n| !is_in(n)) {
+                    self.beside = Some(number);
+                }
             }
             Command::Wheel { point, mods, .. } => self.pointer = (*point, *mods),
             Command::Scroll(x, y) => return self.scroll = (*x, *y),
@@ -895,6 +904,9 @@ impl Far {
             return self.hand(*ask, paths);
         }
         let Some(number) = self.focus else { return false };
+        if self.beside.is_some_and(|press| self.mailbox.lock().done < press) {
+            return false;
+        }
         let Some(frame) = self.frames.get_mut(&number).filter(|f| f.open) else { return false };
         match command {
             Command::Key { key, mods, down, .. } => {
@@ -1107,6 +1119,8 @@ impl Remote<'_> {
             post.send(PageEvent::Overlay(self.marks()));
         }
         if self.compose_again() {
+            // Nothing else has the window draw once the new tiles are there.
+            self.scene.fall_behind();
             self.scene.announce();
             (post.waker)();
         }
