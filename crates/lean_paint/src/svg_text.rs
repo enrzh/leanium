@@ -5,7 +5,7 @@
 //! for fonts are kept with the image.
 
 use crate::fonts::{FontBytes, FontContext, FontFamily, FontId, FontRequest, Inner};
-use crate::svg::{parse, tree};
+use crate::svg::{parse, tree, with_stack};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use usvg::{Font, FontData, FontKey, FontResolver, FontStyle};
@@ -55,7 +55,7 @@ impl SvgFonts {
         }
         let mut inner = fonts.inner.borrow_mut();
         let finder = Finder(Mutex::new((&mut *inner, Self::default())));
-        tree(&doc, &finder)?;
+        with_stack(text, || tree(&doc, &finder).map(drop))?;
         let found = finder
             .0
             .into_inner()

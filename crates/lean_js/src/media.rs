@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use lean_dom::{atoms, Atom, NodeId};
 
-use crate::bindings::{add_native, node_arg, Args, Ret, Scope, Natives};
+use crate::bindings::{add_native, list_length, node_arg, Args, Ret, Scope, Natives};
 use crate::events::{Arg, Call};
 use crate::ffi;
 use crate::host::{FetchWorker, HostArg};
@@ -849,7 +849,7 @@ fn session(scope: Scope, args: Args, _rv: Ret) {
         let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(i)) else {
             return Vec::new();
         };
-        let items = (0..list.length()).filter_map(|i| list.get_index(scope, i));
+        let items = (0..list_length(list)).filter_map(|i| list.get_index(scope, i));
         items
             .collect::<Vec<_>>()
             .into_iter()

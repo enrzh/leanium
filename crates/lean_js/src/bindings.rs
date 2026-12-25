@@ -1154,6 +1154,16 @@ pub(crate) fn this(args: &Args) -> Option<NodeId> {
     ffi::wrapper_node(args.this())
 }
 
+/// The longest list that natives take from the prelude.
+const MAX_LIST: u32 = 1 << 20;
+
+/// How many items of a list from the prelude count. It makes them with methods
+/// that script can replace, so one may have 2^32 holes, for which there is no
+/// memory.
+pub(crate) fn list_length(list: v8::Local<v8::Array>) -> u32 {
+    list.length().min(MAX_LIST)
+}
+
 /// The node an arbitrary value wraps.
 pub(crate) fn node_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<NodeId> {
     let object = v8::Local::<v8::Object>::try_from(value).ok()?;
@@ -2772,7 +2782,7 @@ fn node_list(scope: Scope, args: Args, rv: Ret) {
     ) else {
         return;
     };
-    let nodes: Vec<_> = (0..nodes.length())
+    let nodes: Vec<_> = (0..list_length(nodes))
         .filter_map(|i| {
             let node = nodes.get_index(scope, i)?;
             node_arg(scope, node)
@@ -3423,7 +3433,7 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     }
     let mut headers = Vec::new();
     let flat = list(args.get(2));
-    for i in 0..flat.map_or(0, |f| f.length() / 2) {
+    for i in 0..flat.map_or(0, |f| list_length(f) / 2) {
         let pair = (text(scope, flat, i * 2), text(scope, flat, i * 2 + 1));
         if let (Some(name), Some(value)) = pair {
             headers.push((name, value));

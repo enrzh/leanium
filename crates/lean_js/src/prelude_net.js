@@ -1431,21 +1431,24 @@
       #take(piece) {
         if (this.#state !== 1) return;
         if (piece === null || typeof piece === 'string') return this.#again();
-        this.#text += this.#decoder.decode(piece, { stream: true });
+        // Only what is new is searched: a line can be long, and come in many pieces.
+        const text = this.#decoder.decode(piece, { stream: true });
         let from = 0;
         // The other half of the last line end.
-        if (this.#half && this.#text !== '') {
+        if (this.#half && text !== '') {
           this.#half = false;
-          if (this.#text[0] === '\n') from = 1;
+          if (text[0] === '\n') from = 1;
         }
         const end = /\r\n|\n|\r/g;
         end.lastIndex = from;
-        for (let m; (m = end.exec(this.#text)) !== null; from = end.lastIndex) {
-          if (m[0] === '\r' && end.lastIndex === this.#text.length) this.#half = true;
-          this.#line(this.#text.slice(from, m.index));
+        for (let m; (m = end.exec(text)) !== null; from = end.lastIndex) {
+          if (m[0] === '\r' && end.lastIndex === text.length) this.#half = true;
+          const line = this.#text + text.slice(from, m.index);
+          this.#text = '';
+          this.#line(line);
           if (this.#state !== 1) return;
         }
-        this.#text = this.#text.slice(from);
+        this.#text += text.slice(from);
         if (this.#text.length + this.#size > 1 << 26) {
           forgetFetch(this.#id);
           this.#fail();

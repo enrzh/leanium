@@ -261,6 +261,24 @@ fn event_source() {
     assert_eq!(p.settle(), "open|x,,https://a.example|error 0");
 }
 
+/// The time for a line must not grow with the square of its length.
+#[test]
+fn a_long_line_of_an_event_source_in_many_pieces() {
+    let mut p = Page::new();
+    p.run("var s = new EventSource('/s'); s.onmessage = (e) => log.push(e.data.length)");
+    let id = p.last();
+    p.begin(id, "text/event-stream", "data:");
+    let piece = "x".repeat(4096);
+    let begun = Instant::now();
+    for _ in 0..4096 {
+        p.0.response_data(id, piece.as_bytes().to_vec());
+        p.0.run_until_idle(Duration::from_millis(1));
+    }
+    assert_eq!(p.more(id, "\n\n"), "16777216");
+    // About 34 GB to look at, if each piece means the whole line again.
+    assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+}
+
 #[test]
 fn workers_read_streams() {
     let mut p = Page::new();

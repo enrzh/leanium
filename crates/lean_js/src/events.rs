@@ -696,7 +696,7 @@ impl Answer {
             .filter(|_| lists)
         {
             let mut out = Vec::new();
-            for i in 0..list.length() {
+            for i in 0..crate::bindings::list_length(list) {
                 let Some(item) = list.get_index(scope, i) else {
                     break;
                 };

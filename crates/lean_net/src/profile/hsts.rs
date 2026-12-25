@@ -6,13 +6,14 @@
 //! ignored as a whole), `includeSubDomains` is optional, unknown directives are ignored,
 //! only the first header field counts, and `max-age=0` removes the host. The lifetime is
 //! capped at two years. Public suffixes (`com`, `co.uk`) are never recorded, so one site cannot
-//! force https on a whole suffix. There is no preload list: the first visit to a host is
+//! force https on a whole suffix. One site (registrable domain) has a limited number of hosts,
+//! and a full table drops one of the site with the most, so no site can push out the others. There is no preload list: the first visit to a host is
 //! unprotected.
 
 use std::collections::HashMap;
 
 use super::bin::{seal, unseal, Rd, Wr};
-use crate::is_public_suffix;
+use crate::{is_public_suffix, registrable_domain};
 
 const MAGIC: &[u8; 4] = b"LNHS";
 const VERSION: u32 = 1;
@@ -20,6 +21,8 @@ const VERSION: u32 = 1;
 pub(crate) const MAX_AGE_CAP: u64 = 63_072_000;
 /// Longest host name recorded.
 const MAX_HOST: usize = 253;
+/// Most hosts recorded for one registrable domain.
+const MAX_PER_SITE: usize = 64;
 
 /// What a valid header says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,8 @@ struct Entry {
 /// The hosts that must be reached over https.
 pub(crate) struct HstsStore {
     map: HashMap<String, Entry>,
+    /// How many hosts of each registrable domain are in `map`.
+    sites: HashMap<String, usize>,
     max_hosts: usize,
     /// Changed since the last write to disk.
     pub dirty: bool,
@@ -81,7 +86,7 @@ pub(crate) struct HstsStore {
 
 impl HstsStore {
     pub(crate) fn new(max_hosts: usize) -> HstsStore {
-        HstsStore { map: HashMap::new(), max_hosts, dirty: false }
+        HstsStore { map: HashMap::new(), sites: HashMap::new(), max_hosts, dirty: false }
     }
 
     #[cfg(test)]
@@ -96,20 +101,65 @@ impl HstsStore {
             return;
         }
         if p.max_age == 0 {
-            self.dirty |= self.map.remove(&host).is_some();
+            self.dirty |= self.remove(&host);
             return;
         }
-        if self.map.len() >= self.max_hosts && !self.map.contains_key(&host) {
-            self.map.retain(|_, e| e.expires > now);
-            if self.map.len() >= self.max_hosts {
-                let victim = self.map.iter().min_by_key(|(_, e)| e.expires).map(|(k, _)| k.clone());
-                if let Some(v) = victim {
-                    self.map.remove(&v);
-                }
+        self.insert(host, Entry { expires: now.saturating_add(p.max_age), include_subdomains: p.include_subdomains }, now);
+        self.dirty = true;
+    }
+
+    /// Adds or replaces a host. Makes room for a new one first.
+    fn insert(&mut self, host: String, entry: Entry, now: u64) {
+        if let Some(e) = self.map.get_mut(&host) {
+            *e = entry;
+            return;
+        }
+        let site = site_of(&host).to_string();
+        if self.sites.get(&site).is_some_and(|n| *n >= MAX_PER_SITE) {
+            let below = format!(".{site}");
+            if let Some(v) = self.soonest(|h| h == site || h.ends_with(&below), true) {
+                self.remove(&v);
             }
         }
-        self.map.insert(host, Entry { expires: now.saturating_add(p.max_age), include_subdomains: p.include_subdomains });
-        self.dirty = true;
+        if self.map.len() >= self.max_hosts {
+            self.retain(|_, e| e.expires > now);
+        }
+        if self.map.len() >= self.max_hosts {
+            let most = self.sites.values().copied().max().unwrap_or(0);
+            if let Some(v) = self.soonest(|h| self.sites.get(site_of(h)) == Some(&most), most > 1) {
+                self.remove(&v);
+            }
+        }
+        *self.sites.entry(site).or_default() += 1;
+        self.map.insert(host, entry);
+    }
+
+    /// The host that expires first among some. With `spare`, one that is a whole site only if there
+    /// is no other: it may cover all of its subdomains.
+    fn soonest(&self, among: impl Fn(&str) -> bool, spare: bool) -> Option<String> {
+        let key = |h: &str, e: &Entry| (spare && site_of(h) == h, e.expires);
+        self.map.iter().filter(|(h, _)| among(h)).min_by_key(|(h, e)| key(h, e)).map(|(h, _)| h.clone())
+    }
+
+    fn remove(&mut self, host: &str) -> bool {
+        if self.map.remove(host).is_none() {
+            return false;
+        }
+        let site = site_of(host);
+        match self.sites.get_mut(site) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                self.sites.remove(site);
+            }
+        }
+        true
+    }
+
+    fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
+        let gone: Vec<String> = self.map.iter().filter(|(h, e)| !keep(h, e)).map(|(h, _)| h.clone()).collect();
+        for h in gone {
+            self.remove(&h);
+        }
     }
 
     /// Whether `host` (or a parent with `includeSubDomains`) is known at `now`.
@@ -138,8 +188,14 @@ impl HstsStore {
     pub(crate) fn clear(&mut self, site: Option<&str>) {
         let before = self.map.len();
         match site {
-            None => self.map.clear(),
-            Some(s) => self.map.retain(|h, _| !(h == s || h.ends_with(&format!(".{s}")))),
+            None => {
+                self.map.clear();
+                self.sites.clear();
+            }
+            Some(s) => {
+                let below = format!(".{s}");
+                self.retain(|h, _| !(h == s || h.ends_with(&below)));
+            }
         }
         self.dirty |= before != self.map.len();
     }
@@ -165,15 +221,20 @@ impl HstsStore {
         for _ in 0..n.min(max_hosts as u64) {
             let (Some(h), Some(expires), Some(inc)) = (r.str(MAX_HOST), r.u64(), r.u8()) else { break };
             if expires > now && expires <= now.saturating_add(MAX_AGE_CAP) {
-                s.map.insert(h, Entry { expires, include_subdomains: inc == 1 });
+                s.insert(h, Entry { expires, include_subdomains: inc == 1 }, now);
             }
         }
         s
     }
 
     pub(crate) fn memory_bytes(&self) -> usize {
-        self.map.keys().map(|k| k.len() + 64).sum()
+        self.map.keys().chain(self.sites.keys()).map(|k| k.len() + 64).sum()
     }
+}
+
+/// The part of a host that one party owns, or the host if there is none.
+fn site_of(host: &str) -> &str {
+    registrable_domain(host).unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -237,6 +298,42 @@ mod tests {
         s.record("c.example", p(100, false), 0);
         assert!(!s.is_known("a.example", 1));
         assert!(s.is_known("b.example", 1) && s.is_known("c.example", 1));
+    }
+
+    /// A site with a certificate for all of its subdomains, and the longest lifetime.
+    #[test]
+    fn one_site_cannot_push_out_the_others() {
+        let mut s = HstsStore::new(200);
+        for i in 0..150 {
+            s.record(&format!("bank{i}.example"), p(1000, false), 0);
+        }
+        s.record("evil.test", p(10, true), 0);
+        for i in 0..5000 {
+            s.record(&format!("a{i}.evil.test"), p(MAX_AGE_CAP, false), 0);
+        }
+        assert!((0..150).all(|i| s.is_known(&format!("bank{i}.example"), 1)));
+        assert!(s.is_known("evil.test", 1), "the site itself is not one of the hosts that make room");
+        assert_eq!(s.len(), 200);
+        // Another site gets a place, at the cost of the one with the most.
+        s.record("new.example", p(5, false), 0);
+        assert!(s.is_known("new.example", 1) && s.len() == 200);
+        assert!((0..150).all(|i| s.is_known(&format!("bank{i}.example"), 1)));
+        // Without a full table there is a limit as well, and the counts stay right.
+        let mut s = HstsStore::new(4096);
+        for round in 0..3 {
+            for i in 0..200 {
+                s.record(&format!("a{i}.evil.test"), p(100, false), round);
+            }
+            assert_eq!(s.len(), MAX_PER_SITE);
+            let t = HstsStore::decode(&s.encode(round), 4096, round);
+            assert_eq!((t.len(), &t.sites), (MAX_PER_SITE, &s.sites));
+            s.clear(Some("evil.test"));
+            assert!(s.len() == 0 && s.sites.is_empty());
+        }
+        s.record("a.evil.test", p(100, false), 0);
+        s.record("a.evil.test", p(50, false), 0);
+        s.record("a.evil.test", p(0, false), 0);
+        assert!(s.sites.is_empty());
     }
 
     #[test]

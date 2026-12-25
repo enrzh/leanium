@@ -8,7 +8,7 @@
 
 use lean_dom::NodeId;
 
-use crate::bindings::{add_native, coarse, node_arg, wrap, Args, Ret, Scope, Natives};
+use crate::bindings::{add_native, coarse, list_length, node_arg, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop::{self, Call};
 use crate::events::{self, Arg, Listening};
 use crate::ffi;
@@ -449,7 +449,7 @@ fn items<'s>(
     let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
         return Vec::new();
     };
-    (0..array.length())
+    (0..list_length(array))
         .filter_map(|i| array.get_index(scope, i))
         .collect()
 }

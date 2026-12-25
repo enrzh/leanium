@@ -586,7 +586,7 @@ fn buffers_in<'s>(
     let Ok(list) = v8::Local::<v8::Array>::try_from(list) else {
         return Some(found);
     };
-    for i in 0..list.length() {
+    for i in 0..crate::bindings::list_length(list) {
         let item = list.get_index(scope, i)?;
         let buffer = v8::Local::<v8::ArrayBuffer>::try_from(item).ok();
         match buffer.filter(|b| b.is_detachable() && !b.was_detached()) {
@@ -642,7 +642,7 @@ pub(crate) fn pack(
     let buffers = buffers_in(scope, buffers)?;
     let mut ids = Vec::new();
     if let Ok(list) = v8::Local::<v8::Array>::try_from(ports) {
-        for i in 0..list.length() {
+        for i in 0..crate::bindings::list_length(list) {
             ids.push(list.get_index(scope, i)?.uint32_value(scope)?);
         }
     }

@@ -1011,10 +1011,12 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
     }
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
+    let mut searched = 0;
     let end = loop {
-        if let Some(p) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p;
+        if let Some(p) = head[searched..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break searched + p;
         }
+        searched = head.len().saturating_sub(3);
         if head.len() > MAX_HEAD {
             return Err(proto("response head is too large"));
         }
@@ -1208,12 +1210,18 @@ impl Inflater {
                 return Err(InflateError::TooBig);
             }
             if out.capacity() - out.len() < 1024 {
-                out.reserve_exact((max + 1 - out.len()).clamp(1024, 64 * 1024));
+                // Doubled, so that the copying stays in proportion to the message.
+                out.reserve_exact((max + 1 - out.len()).clamp(1024, out.len().max(64 * 1024)));
             }
             let (before_in, before_out) = (d.total_in(), d.total_out());
             let room = out.capacity() - out.len();
             match d.decompress_vec(rest, &mut out, flate2::FlushDecompress::Sync) {
-                Ok(flate2::Status::StreamEnd) => break,
+                Ok(flate2::Status::StreamEnd) => {
+                    // The sender made this block the last one of its stream (RFC 7692 7.2.3.5).
+                    // Used again, the inflater would find nothing in all later messages.
+                    self.d = None;
+                    break;
+                }
                 Ok(_) => {}
                 Err(_) => return Err(InflateError::Corrupt),
             }
@@ -1583,6 +1591,10 @@ async fn frames<R: AsyncRead + Unpin>(inner: &Arc<Inner>, rx: &mut Rx<R>, inflat
         if !rx.need(2, inner, true, None).await? {
             continue;
         }
+        // `need` does not look at the time if the server never pauses.
+        if lock(&inner.close_deadline).is_some_and(|d| tokio::time::Instant::now() >= d) {
+            return Err(Fail::Timeout);
+        }
         let frame_deadline = tokio::time::Instant::now() + lim.frame_timeout;
         // The header: at most 14 bytes; ask for more as the first two say.
         let head = loop {
@@ -1810,6 +1822,11 @@ mod tests {
         // With context takeover a second message may refer to the first.
         let mut i = Inflater::new(true);
         assert_eq!(i.inflate(&deflate_message(b"abcabcabcabc").unwrap(), 100).ok().unwrap(), b"abcabcabcabc");
+        // A last block in one message is not the end of the next ones.
+        let hello = [0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+        for _ in 0..3 {
+            assert_eq!(i.inflate(&hello, 100).ok().unwrap(), b"Hello");
+        }
     }
 
     #[test]

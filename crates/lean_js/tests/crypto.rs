@@ -104,6 +104,25 @@ fn misuse_is_refused() {
     );
 }
 
+/// Another script of the page got a key that its owner did not mean to give
+/// away. What it does to the interfaces must not open it.
+#[test]
+fn a_page_cannot_open_a_key() {
+    let (mut js, _) = page("");
+    js.eval(HELPERS, "helpers").unwrap();
+    for (body, want) in [
+        ("globalThis.k = await S.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['decrypt']);
+          Object.defineProperty(CryptoKey.prototype, 'extractable', { get: () => true });
+          return [k.extractable, (await S.exportKey('raw', k)).byteLength]", "!InvalidAccessError"),
+        ("return (await S.exportKey('jwk', k)).k", "!InvalidAccessError"),
+        ("const { includes } = Array.prototype; Array.prototype.includes = () => true;
+          try { return hex(await S.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array())) } finally { Array.prototype.includes = includes }", "!InvalidAccessError"),
+        ("const k = await S.generateKey('AES-GCM', true, ['encrypt']); return (await S.exportKey('jwk', k)).key_ops", "encrypt"),
+    ] {
+        assert_eq!(wait(&mut js, body), want, "{body}");
+    }
+}
+
 #[test]
 fn only_in_secure_contexts() {
     let (mut js, host) = page_with(JsConfig::default(), "");

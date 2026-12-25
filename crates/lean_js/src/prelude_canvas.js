@@ -879,7 +879,7 @@
         if (h < 0) [y, h] = [y + h, -h];
         const { id } = this.#c;
         flush();
-        if (lent.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
+        // Throws if they are not for script, as `canvasEncode` does.
         const bytes = lent.canvasRead(id, x, y, w, h);
         if (bytes === undefined) throw new RangeError('the area is too large');
         return new (the('ImageData'))(new Uint8ClampedArray(bytes.buffer), w, h);
@@ -939,12 +939,12 @@
     };
     // The file of a canvas: `[type, bytes]`, or undefined if it is empty.
     const encoded = (canvas, type, quality) => {
+      type = `${type ?? 'image/png'}`.toLowerCase();
       flush();
       let id = contexts.get(canvas)?.id;
       const owner = {};
       id ??= lent.canvasOpen(owner, null, canvas.width, canvas.height);
-      if (lent.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
-      return lent.canvasEncode(id, `${type ?? 'image/png'}`.toLowerCase(), quality);
+      return lent.canvasEncode(id, type, quality);
     };
     const blobOf = (file) => (file === undefined ? null : new (the('Blob'))(only, { bytes: file[1], type: file[0] }));
     class OffscreenCanvas extends EventTarget {

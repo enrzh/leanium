@@ -130,7 +130,7 @@ fn read_list(scope: Scope, list: v8::Local<v8::Value>) -> Option<Vec<InputFile>>
     let list = v8::Local::<v8::Array>::try_from(list).ok()?;
     let mut files = Vec::new();
     let mut at = 0;
-    while at < list.length() {
+    while at < crate::bindings::list_length(list) {
         let first = list.get_index(scope, at)?;
         if first.is_number() {
             files.push(InputFile::Chosen(first.number_value(scope)? as u64));

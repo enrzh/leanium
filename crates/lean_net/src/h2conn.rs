@@ -483,6 +483,12 @@ impl H2Manager {
         self.env.clone()
     }
 
+    /// How many origins the table has; `None`: it was never needed.
+    #[cfg(test)]
+    pub(crate) fn origins(&self) -> Option<usize> {
+        self.inner.get()?.as_ref().map(|i| lock(&i.state).origins.len())
+    }
+
     /// Whether the origin has an open connection.
     #[cfg(feature = "http3")]
     pub(crate) fn live(&self, key: &str) -> bool {
@@ -681,6 +687,9 @@ struct Fail {
     kill: bool,
     goaway: bool,
 }
+
+/// Heads of a response before the final one, such as `103 Early Hints`.
+const MAX_INTERIM: u8 = 32;
 
 /// Forget an origin that has nothing in it (no session, no attempt, nobody waiting), so the table
 /// does not grow with every origin ever visited.
@@ -895,18 +904,18 @@ impl Inner {
         crate::conn::dial(&d, &t.key, &t.uri, policy)
     }
 
+    /// An attempt has ended without a session: who waited for it.
+    fn give_up(&self, key: &str) -> Vec<ReqCmd> {
+        let mut st = lock(&self.state);
+        let Some(o) = st.origins.get_mut(key) else { return Vec::new() };
+        o.connecting = false;
+        let queue = std::mem::take(&mut o.queue);
+        prune(&mut st, key);
+        queue
+    }
+
     fn connection_failed(self: &Arc<Self>, key: &str, err: NetError) {
-        let queue = {
-            let mut st = lock(&self.state);
-            match st.origins.get_mut(key) {
-                Some(o) => {
-                    o.connecting = false;
-                    std::mem::take(&mut o.queue)
-                }
-                None => Vec::new(),
-            }
-        };
-        for c in queue {
+        for c in self.give_up(key) {
             // Refused for the request that started the attempt, not for one that may go anywhere.
             if matches!(err, NetError::Blocked(_)) && c.req.policy == AddressPolicy::Any {
                 self.submit(c);
@@ -940,17 +949,7 @@ impl Inner {
                         (self.env.park)(t.key.clone(), std, conn, permit);
                     }
                 }
-                let queue = {
-                    let mut st = lock(&self.state);
-                    match st.origins.get_mut(&t.key) {
-                        Some(o) => {
-                            o.connecting = false;
-                            std::mem::take(&mut o.queue)
-                        }
-                        None => Vec::new(),
-                    }
-                };
-                for c in queue {
+                for c in self.give_up(&t.key) {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }
@@ -1161,15 +1160,16 @@ impl Inner {
         let mut hinted = 0u8;
         let mut poll_head = |cx: &mut std::task::Context<'_>| {
             // `103 Early Hints` (and other interim heads) come before the final one.
-            if let Some(h) = &cmd.hints {
-                while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
-                    if info.status().as_u16() == 103 && hinted < 8 {
-                        hinted += 1;
-                        (h.0)(&header_list(info.headers(), 64));
-                    }
+            while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
+                hinted += 1;
+                if hinted > MAX_INTERIM {
+                    return Poll::Ready(Err(Fail::never(NetError::Protocol("HTTP/2: too many interim responses".into()))));
+                }
+                if let (Some(h), 103, true) = (&cmd.hints, info.status().as_u16(), hinted <= 8) {
+                    (h.0)(&header_list(info.headers(), 64));
                 }
             }
-            std::pin::Pin::new(&mut resp).poll(cx)
+            std::pin::Pin::new(&mut resp).poll(cx).map_err(|e| Fail::after_send(&e))
         };
         let mut early = None;
         if has_body {
@@ -1205,7 +1205,7 @@ impl Inner {
             Some(r) => r,
             None => poll_fn(poll_head).await,
         };
-        let resp = resp.map_err(|e| Fail::after_send(&e))?;
+        let resp = resp?;
         // Kept open for as long as the response is read: dropping it earlier would reset the
         // stream if the body was not sent in full.
         let _out = out;
