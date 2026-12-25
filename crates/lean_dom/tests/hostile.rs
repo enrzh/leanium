@@ -238,6 +238,17 @@ fn names_that_are_kept_make_new_ones_dearer() {
     assert_eq!(limited(&tags(""), all).parse_report().stopped, Some(LimitHit::Work));
 }
 
+#[test]
+fn a_fragment_with_too_many_nodes_does_not_make_them_first() {
+    let mut d = Document::new();
+    let div = d.create_element("div");
+    let limits = ParseLimits { max_nodes: 1_000, ..ParseLimits::default() };
+    let f = d.parse_fragment_limited(div, &"<br>".repeat(50_000), &limits);
+    assert_eq!(f.report.stopped, Some(LimitHit::Nodes));
+    // Places of nodes that are gone stay until `shrink_to_fit`.
+    assert!(d.node_capacity() < 3_000, "{}", d.node_capacity());
+}
+
 /// Options that are open at the end of the input are all closed at once, and
 /// each is copied with all that is in it, including the options after it.
 fn open_options(options: usize, content: &str) -> String {
