@@ -4,6 +4,7 @@ use lean_dom::{Document, NodeId};
 use lean_paint::{Command, Point, Rect};
 use lean_style::{ElementState, ElementStates, StyleChange, StyleContext, StyleMap};
 
+use crate::boxes::NONE;
 use crate::tests::{fonts, Pictures};
 use crate::*;
 
@@ -294,4 +295,45 @@ fn on_vertical_pages() {
     assert_eq!(list(&p), []);
     p.set(&["a"]);
     assert_eq!(list(&p), [Rect::new(300.0, 250.0, 200.0, 100.0)]);
+}
+
+/// The box of a popover is in the initial containing block, but its element is
+/// still inside of those with an `anchor-scope`, also of one in a popover that
+/// was opened later.
+#[test]
+fn popover_in_a_scope() {
+    let row = |i: usize| {
+        format!(
+            "<div style='anchor-scope:--x'><p style='anchor-name:--x;margin:0;width:{}px;height:5px'></p>\
+             <div id=t{i} popover style='position-anchor:--x;margin:0;inset:auto;left:anchor(right, 1px)'></div></div>",
+            10 * (i + 1)
+        )
+    };
+    let p = Page::new(&(row(0) + &row(1)), &["t0"]);
+    let x = |p: &Page, i: usize| p.out.tree.offset_to(p.out.tree.tops[i].id, NONE).0;
+    assert_eq!(x(&p, 0), 10.0);
+
+    let around = "<div style='position:fixed;margin:0;inset:auto;left:0' id=u popover>";
+    let html = format!("{around}{}</div>{}", row(2), row(4));
+    let p = Page::new(&html, &["t2", "u"]);
+    assert_eq!(x(&p, 0), 1.0, "its anchor comes later");
+    let p = Page::new(&html, &["u", "t2"]);
+    assert_eq!(x(&p, 1), 30.0);
+}
+
+#[test]
+fn popover_levels() {
+    let n = 2000;
+    let tops: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+    let mut html: String = tops
+        .iter()
+        .map(|t| format!("<div id={t} popover></div>"))
+        .collect();
+    html += &"<div style='position:absolute'>".repeat(60);
+    html += "<b style='position:fixed;anchor-name:--a'></b>";
+    html += &"<i style='position:fixed;left:anchor(--a right, 1px)'></i>".repeat(5000);
+    let ids: Vec<&str> = tops.iter().map(|t| t.as_str()).collect();
+    let start = std::time::Instant::now();
+    Page::new(&html, &ids);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }

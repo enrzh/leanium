@@ -374,6 +374,10 @@ pub struct Top {
     pub id: u32,
     /// `NONE` if there is no box for the backdrop.
     pub behind: u32,
+    /// The box that the element is in, which has nothing to do with where its
+    /// own one is. Only pages with anchors need it: `NONE` after an update,
+    /// which those never get.
+    pub from: u32,
 }
 
 /// A box whose content can be scrolled, and the size of that content.

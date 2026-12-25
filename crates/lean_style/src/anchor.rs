@@ -906,12 +906,14 @@ impl StyleMap {
 }
 
 impl ComputedStyle {
-    /// Whether anything in the style is about an anchor of the box itself.
+    /// Whether anything in the style is about an anchor of the box itself, or
+    /// about other places for it.
     pub fn asks_anchors(&self) -> bool {
-        let r = &*self.rare;
+        let (r, x) = (&*self.rare, self.extra());
         r.justify_self == Align::AnchorCenter
             || r.align_self == Align::AnchorCenter
-            || !self.extra().position_area.is_none()
+            || !x.position_area.is_none()
+            || !x.position_try_fallbacks.is_empty()
             || self.has_anchor_functions()
     }
 }

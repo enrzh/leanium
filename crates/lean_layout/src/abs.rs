@@ -17,6 +17,7 @@ use crate::turn::{around_middle, is_inner};
 
 /// A containing block: its corner relative to the border box of the frame of
 /// the positioned box, and its size.
+#[derive(Clone)]
 pub struct Area {
     x: f32,
     y: f32,
@@ -38,6 +39,11 @@ pub struct Area {
 impl Area {
     pub fn room(&self) -> Rect {
         Rect::new(self.x, self.y, self.w, self.h)
+    }
+
+    /// Whether `start` is on the right in it.
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
     }
 
     /// Leaves the parts of both axes that `spans` stands for, with an anchor at
