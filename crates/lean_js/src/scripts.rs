@@ -106,6 +106,7 @@ pub(crate) fn settle(scope: &mut v8::PinScope) {
 
 fn settle_now(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
+    let batch = event_loop::Batch::begin(scope);
     loop {
         let mut idle = true;
         loop {
@@ -114,8 +115,8 @@ fn settle_now(scope: &mut v8::PinScope) {
             let Some(reaction) = next else { break };
             idle = false;
             react(scope, reaction);
-            if scope.is_execution_terminating() {
-                return;
+            if batch.is_cut(scope) {
+                return settle_later(scope);
             }
         }
         let arrived = std::mem::take(&mut shared.state.borrow_mut().index.arrived);
@@ -130,18 +131,41 @@ fn settle_now(scope: &mut v8::PinScope) {
         {
             policy::meta_changed(scope);
         }
-        for node in arrived {
+        let mut arrived = arrived.into_iter();
+        while let Some(node) = arrived.next() {
             if shared.state.borrow().doc.tag(node) == Some(atoms::IFRAME) {
                 crate::writing::frame_arrived(scope, node);
-                continue;
-            }
-            if let Some(source) = prepare(scope, node) {
+            } else if let Some(source) = prepare(scope, node) {
                 run_inline(scope, node, &source);
             }
+            if batch.is_cut(scope) {
+                {
+                    let state = &mut *shared.state.borrow_mut();
+                    let left: Vec<_> = arrived.filter(|&n| state.doc.is_alive(n)).collect();
+                    state.index.arrived.splice(0..0, left);
+                }
+                return settle_later(scope);
+            }
         }
-        if scope.is_execution_terminating() {
-            return;
-        }
+    }
+}
+
+/// An interrupt has cut [`settle`] off. What is left is done by the next native
+/// function that changes the tree, or in a task of its own. Only a policy counts
+/// from now on.
+fn settle_later(scope: &mut v8::PinScope) {
+    let shared = ffi::shared(scope);
+    let (left, policy) = {
+        let state = shared.state.borrow();
+        let index = &state.index;
+        let policy = index.arrived.iter().any(|&n| policy::may_be_set_by(&state.doc, n));
+        (!index.arrived.is_empty() || !index.reactions.is_empty(), policy)
+    };
+    if policy {
+        policy::meta_changed(scope);
+    }
+    if left {
+        event_loop::put_off(scope);
     }
 }
 

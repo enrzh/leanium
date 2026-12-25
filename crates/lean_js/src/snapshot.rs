@@ -403,10 +403,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
         Box::new(crate::ConsoleHost),
         lean_dom::Document::new(),
         "about:snapshot",
-        Rc::new(Heap {
-            buffer_refused: refused,
-            ..Heap::default()
-        }),
+        Rc::new(Heap::new(refused)),
         None,
         Default::default(),
     );

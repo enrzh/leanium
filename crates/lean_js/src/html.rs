@@ -14,6 +14,7 @@ use lean_dom::{atoms as a, Atom};
 
 use crate::bindings::{Args, Ret, Scope, Templates};
 use crate::ffi;
+use crate::state::Shared;
 use crate::strings::js_name;
 
 /// Interface names and the elements that have them. The parent is
@@ -339,10 +340,25 @@ fn constructor<'s>(
             let proto = function.get(scope, key.into())?;
             let name = js_name(scope, name_of(row));
             let this = v8::undefined(scope).into();
-            decorate.call(scope, this, &[name.into(), proto]);
+            if decorate.call(scope, this, &[name.into(), proto]).is_none() && scope.is_execution_terminating() {
+                // Later once more, from the start.
+                if let Some(made) = shared.interfaces.borrow_mut().made[row].as_mut() {
+                    made.decorated = false;
+                }
+                decorate_later(shared, row);
+                shared.heap.unfinished.set(true);
+            }
         }
     }
     Some(function)
+}
+
+fn decorate_later(shared: &Shared, row: usize) {
+    let pending = &mut shared.interfaces.borrow_mut().pending;
+    if !pending.contains(&row) {
+        pending.push(row);
+    }
+    shared.undecorated.set(true);
 }
 
 /// The prototype of an interface that has been used.
@@ -398,11 +414,7 @@ fn template_of<'s>(
 ) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
     let shared = ffi::shared(scope);
     if ensure(scope, shared.templates.get()?, row) {
-        let pending = &mut shared.interfaces.borrow_mut().pending;
-        if !pending.contains(&row) {
-            pending.push(row);
-        }
-        shared.undecorated.set(true);
+        decorate_later(shared, row);
     }
     let interfaces = shared.interfaces.borrow();
     Some(v8::Local::new(
@@ -435,7 +447,11 @@ fn complete_now(scope: &mut v8::PinScope) {
         } else {
             "ProcessingInstruction"
         };
-        dress(tc, &object, name);
+        if dress(tc, &object, name).is_none() && tc.is_execution_terminating() {
+            shared.interfaces.borrow_mut().undressed.push((object, cdata));
+            shared.undecorated.set(true);
+            shared.heap.unfinished.set(true);
+        }
     }
     let decorate = decorate_hook(scope);
     for row in rows {

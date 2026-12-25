@@ -39,7 +39,7 @@ use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
-use crate::host::{JsHost, LogLevel, NavigationKind, NavigationRequest};
+use crate::host::{JsHost, LogLevel, NavigationKind, NavigationRequest, TrustedTypes};
 use crate::messages::{self, Mail, Packet, Waker};
 use crate::remotes::{self, Remote, Remotes, WindowMessage};
 use crate::runtime::JsConfig;
@@ -323,6 +323,9 @@ pub(crate) struct Frames {
     last: Cell<u32>,
     /// The frame that ran a task last, so that each has its turn.
     turn: Cell<u32>,
+    /// The frame that was interrupted as each had its turn in a frame of
+    /// animation or layout, see `JsRuntime::each_in_turn`.
+    pub cut_in: Cell<Option<u32>>,
     dead: RefCell<Option<Rc<Shared>>>,
     config: JsConfig,
     /// The frame of each script by the number that V8 gives it, see
@@ -342,6 +345,7 @@ impl Frames {
             all: RefCell::new(BTreeMap::from([(0, main.clone())])),
             last: Cell::new(0),
             turn: Cell::new(0),
+            cut_in: Cell::new(None),
             dead: RefCell::default(),
             config: config.clone(),
             scripts: RefCell::default(),
@@ -1592,14 +1596,10 @@ fn kin(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// The other documents of this origin that `wanted` picks.
-pub(crate) fn kin_with(scope: &v8::PinScope, wanted: impl Fn(&Shared) -> bool) -> Vec<Rc<Shared>> {
-    let Some((frames, home)) = here(scope).filter(|(frames, _)| frames.len() > 1) else {
-        return Vec::new();
-    };
-    let mut all = frames.list(true);
-    all.retain(|s| !Rc::ptr_eq(s, &home) && s.same_origin(&home) && wanted(s));
-    all
+/// The most that a document of the page requires of text that becomes script.
+pub(crate) fn strictest(scope: &v8::PinScope) -> TrustedTypes {
+    let all = ffi::shared(scope).place.frames.get().map_or_else(Vec::new, |f| f.list(true));
+    all.iter().map(|s| s.trusted.get()).max_by_key(|t| *t as u8).unwrap_or(TrustedTypes::Required)
 }
 
 /// `kinOf(0, object)`: that of the document an object was made in, if it is
@@ -1804,12 +1804,17 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
     if leads_to_files(&home, &url) {
         return rv.set_bool(true);
     }
+    let mut blob = None;
+    if kind != NavigationKind::Reload && url.starts_with("blob:") {
+        blob = enter_task(scope, &home, |scope| crate::media::blob_of(scope, &url));
+    }
     let request = NavigationRequest {
         url: &url,
         kind,
         initiator: FrameId(home.place.id),
         initiator_url: &home.state.borrow().url.clone(),
         needs_activation,
+        blob: blob.as_ref(),
     };
     rv.set_bool(match target {
         Some(target) => target.host.borrow_mut().navigate(&request),
@@ -1903,8 +1908,8 @@ fn history_go(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(shared.host.borrow_mut().history_go(delta));
 }
 
-/// `historyPush(url, replace, state, fragment)`: tells the host of a new entry,
-/// which for a fragment is a place to scroll to.
+/// `historyPush(url, replace, state, fragment, directive)`: tells the host of a
+/// new entry, which for a fragment is a place to scroll to.
 fn history_push(scope: Scope, args: Args, _rv: Ret) {
     let Some(url) = to_text(scope, args.get(0)) else {
         return;
@@ -1913,9 +1918,13 @@ fn history_push(scope: Scope, args: Args, _rv: Ret) {
         return;
     };
     let replace = args.get(1).is_true();
+    let directive = to_text(scope, args.get(4)).filter(|_| args.get(4).is_string());
     let shared = ffi::shared(scope);
     let mut host = shared.host.borrow_mut();
     if args.get(3).is_true() {
+        if let Some(directive) = directive {
+            host.fragment_directive(&directive);
+        }
         host.push_fragment(&url, replace, &state);
     } else {
         host.push_history(&url, replace, &state);

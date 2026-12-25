@@ -157,12 +157,12 @@ pub use host::{
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
 pub use media::{
-    BlobData, ImageRequest, ImageState, MediaArtwork, MediaControl, MediaFailure, MediaId,
+    BlobData, BlobMaker, ImageRequest, ImageState, MediaArtwork, MediaControl, MediaFailure, MediaId,
     MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
     MediaUpdate,
 };
 pub use messages::{BroadcastGroup, Waker};
-pub use modules::ModuleScript;
+pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};
 pub use platform::{use_lean_malloc, JsMode};
 pub use remotes::WindowMessage;

@@ -24,7 +24,9 @@ use crate::host::{
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest,
     FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, TrustedTypes,
 };
+use crate::media::{BlobData, BlobMaker};
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
+use crate::modules::{ModuleRequest, ModuleSource, ModuleType};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
 use crate::sockets::{self, SocketEvent, SocketMessage, SocketOrder, SocketRequest, Ticket};
 use crate::state::Shared;
@@ -41,6 +43,8 @@ pub enum WorkerScriptKind {
     Import,
     /// A module that a module of the worker imports.
     ModuleImport,
+    /// The same of the type `json`: `connect-src` decides about it.
+    JsonImport,
 }
 
 /// A script that a worker needs, see [`JsHost::worker_script`].
@@ -72,6 +76,10 @@ pub struct WorkerRequest {
 pub struct WorkerSource {
     /// The URL after redirects.
     pub url: String,
+    /// The `Content-Type`. Looked at for
+    /// [`JsonImport`](WorkerScriptKind::JsonImport) only; for scripts the host
+    /// has to look.
+    pub mime: String,
     /// The text.
     pub source: String,
     /// Whether the content policy that came with the worker's script allows
@@ -129,7 +137,7 @@ pub(crate) enum Order {
         cache: Cached,
     },
     Module {
-        url: String,
+        module: ModuleRequest,
         result: Result<WorkerSource, String>,
         cache: Cached,
     },
@@ -256,6 +264,8 @@ struct Worker {
     /// The inner end of its implicit port, until it starts.
     port: Option<Endpoint>,
     thread: Option<JoinHandle<()>>,
+    /// Known once its script is there.
+    who: Option<FetchWorker>,
 }
 
 /// Whom the answer to a request is for.
@@ -470,6 +480,7 @@ pub(crate) fn create(
         credentials,
         port: Some(inner),
         thread: None,
+        who: None,
     };
     shared.workers.borrow_mut().running.insert(id, worker);
     if let Some(source) = source {
@@ -479,6 +490,7 @@ pub(crate) fn create(
                 .all(|&kind| crate::policy::allows(shared, kind, ""));
         let source = WorkerSource {
             url: url.to_owned(),
+            mime: String::new(),
             source,
             allow_eval,
         };
@@ -505,6 +517,7 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
     );
     // The page is asked now: a worker could not wait for the answer.
     let cache = match &result {
+        Ok(_) if kind == WorkerScriptKind::JsonImport => None,
         Ok(script) => codecache::ask_for_worker(shared, &script.source, module),
         Err(_) => None,
     };
@@ -513,8 +526,13 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
             let order = Order::Imported { url, result, cache };
             workers.send(worker, order);
         }
-        WorkerScriptKind::ModuleImport => {
-            let order = Order::Module { url, result, cache };
+        WorkerScriptKind::ModuleImport | WorkerScriptKind::JsonImport => {
+            let kind = match kind {
+                WorkerScriptKind::JsonImport => ModuleType::Json,
+                _ => ModuleType::JavaScript,
+            };
+            let module = ModuleRequest { url, kind };
+            let order = Order::Module { module, result, cache };
             workers.send(worker, order);
         }
         WorkerScriptKind::Classic | WorkerScriptKind::Module => {
@@ -575,6 +593,7 @@ fn start(
             ports.group.insert(given.unwrap_or_default()).clone()
         }
     };
+    worker.who = Some(who(id, &source.url));
     let luggage = Luggage {
         handle: worker.handle.clone(),
         page: shared.mail.clone(),
@@ -687,9 +706,10 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             match (answer, blob) {
                 (Ok(()), None) => {}
                 (Ok(()), Some(blob)) => {
-                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|(_, bytes)| {
-                        let text = String::from_utf8_lossy(&bytes);
+                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|blob| {
+                        let text = String::from_utf8_lossy(&blob.bytes);
                         WorkerSource {
+                            mime: blob.mime,
                             url: request.url.clone(),
                             source: text.trim_start_matches('\u{feff}').to_owned(),
                             allow_eval: false,
@@ -785,7 +805,7 @@ fn guard(
     }
     let allowed = response.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("access-control-allow-origin")
-            && matches!(value.trim(), "*" | "null")
+            && matches!(value.trim_matches([' ', '\t']), "*" | "null")
     });
     if !allowed {
         return Err("the server does not allow it for a worker without an origin".to_owned());
@@ -795,8 +815,9 @@ fn guard(
 }
 
 /// Asks the prelude for a blob of the page.
-pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, Vec<u8>)> {
-    let hook = ffi::shared(scope).state.borrow().hooks.blob.clone()?;
+pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<BlobData> {
+    let shared = ffi::shared(scope);
+    let hook = shared.state.borrow().hooks.blob.clone()?;
     v8::tc_scope!(let tc, scope);
     let hook = v8::Local::new(tc, hook);
     let this = v8::undefined(tc).into();
@@ -808,7 +829,15 @@ pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, 
     let view = v8::Local::<v8::ArrayBufferView>::try_from(view).ok()?;
     let mut bytes = vec![0; view.byte_length()];
     view.copy_contents(&mut bytes);
-    Some((mime, bytes))
+    let owner = found.get_index(tc, 2)?;
+    let maker = if owner.is_undefined() {
+        BlobMaker::Document
+    } else {
+        let id = owner.uint32_value(tc)?;
+        let workers = shared.workers.borrow();
+        BlobMaker::Worker(workers.running.get(&id)?.who.clone()?)
+    };
+    Some(BlobData { mime, bytes, maker })
 }
 
 /// Tells the prelude of a blob of a worker, see
@@ -845,7 +874,7 @@ fn fetch_blob(
     if shared.workers.borrow().running.get(&worker).is_none() {
         return Err(NO_BLOB.to_owned());
     }
-    let (mime, body) = find_blob(scope, &request.url).ok_or(NO_BLOB)?;
+    let BlobData { mime, bytes: body, .. } = find_blob(scope, &request.url).ok_or(NO_BLOB)?;
     let response = FetchResponse {
         status: 200,
         url: request.url.clone(),
@@ -979,12 +1008,17 @@ struct WorkerHost {
 
 impl WorkerHost {
     fn worker(&self) -> FetchWorker {
-        let origin = url::Url::parse(&self.url).map(|url| url.origin().ascii_serialization());
-        FetchWorker {
-            id: self.inside.handle.id(),
-            url: self.url.clone(),
-            origin: origin.unwrap_or_else(|_| "null".to_owned()),
-        }
+        who(self.inside.handle.id(), &self.url)
+    }
+}
+
+/// A worker by the URL of its script after redirects.
+fn who(id: u32, url: &str) -> FetchWorker {
+    let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
+    FetchWorker {
+        id,
+        url: url.to_owned(),
+        origin: origin.unwrap_or_else(|_| "null".to_owned()),
     }
 }
 
@@ -1141,6 +1175,8 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         url,
         source,
         allow_eval,
+        // The embedder has seen to it that this is a script.
+        mime: _,
     } = luggage.source;
     let host = WorkerHost {
         inside: inside.clone(),
@@ -1188,8 +1224,11 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
     let mut tidy = false;
     let began = Instant::now();
     while !ended() {
-        for url in js.take_module_requests() {
-            let kind = WorkerScriptKind::ModuleImport;
+        for ModuleRequest { url, kind } in js.take_module_requests() {
+            let kind = match kind {
+                ModuleType::Json => WorkerScriptKind::JsonImport,
+                _ => WorkerScriptKind::ModuleImport,
+            };
             inside.report(Report::Need { kind, url });
         }
         if let Some(script) = module.take_if(|script| js.is_module_ready(script)) {
@@ -1265,6 +1304,7 @@ pub(crate) fn import_script(scope: &mut v8::PinScope, url: &str, known: Option<S
     let answer = match known {
         Some(source) => Some(Ok(WorkerSource {
             url: url.to_owned(),
+            mime: String::new(),
             source,
             allow_eval: true,
         })),
@@ -1317,12 +1357,16 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
     match order {
         // Nobody waits for it any more.
         Order::Imported { .. } | Order::Policy(_) => {}
-        Order::Module { url, result, cache } => {
+        Order::Module { module, result, cache } => {
             if let Some(inside) = &ffi::shared(scope).inside {
                 inside.expect(cache);
             }
-            let result = result.map(|s| (s.url, s.source));
-            crate::modules::complete(scope, &url, result);
+            let result = result.map(|s| ModuleSource {
+                url: s.url,
+                mime: s.mime,
+                text: s.source,
+            });
+            crate::modules::complete(scope, &module, result);
             event_loop::checkpoint(scope);
         }
         Order::Fetched(answer) => {

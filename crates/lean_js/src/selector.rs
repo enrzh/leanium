@@ -23,6 +23,13 @@ use crate::states;
 /// Nesting limit for `:not(:is(...))`.
 const MAX_DEPTH: usize = 16;
 
+/// How long a selector may be, with the longest one of each list inside, and so
+/// on: matching needs a stack frame for each combinator on that way. Combinators
+/// count as well as simple selectors. `lean_style` has the same two limits.
+const MAX_LONG: usize = 512;
+/// How much there may be in one selector with all lists inside.
+const MAX_ALL: usize = 4096;
+
 /// A parsed selector list. Its atoms belong to one document.
 #[derive(Debug)]
 pub(crate) struct SelectorList {
@@ -199,6 +206,12 @@ struct Parser<'a, 'd> {
     volatile: bool,
     /// The last compound ends in a pseudo-element, so nothing may follow.
     ended: bool,
+    /// What there is so far of the selector of the outermost list.
+    all: usize,
+    /// The longest one inside of the one that is being read, see [`MAX_LONG`].
+    long: usize,
+    /// A limit was passed. Also a forgiving list does not forgive that.
+    too_much: bool,
 }
 
 /// Takes the comments out. Inside of brackets they part two words.
@@ -252,9 +265,13 @@ pub(crate) fn parse(
         live,
         volatile: false,
         ended: false,
+        all: 0,
+        long: 0,
+        too_much: false,
     };
     match p.list(0) {
-        Some(list) if p.pos == src.len() => Ok(list),
+        Some(list) if p.pos == src.len() && !p.too_much => Ok(list),
+        _ if p.too_much => Err("the selector is too long".into()),
         _ => Err(format!("'{src}' is not a valid or supported selector")),
     }
 }
@@ -290,6 +307,9 @@ impl Parser<'_, '_> {
         }
         let mut list = Vec::new();
         loop {
+            if depth == 0 {
+                self.all = 0;
+            }
             self.space();
             list.push(self.complex(depth)?);
             if !self.eat(b',') {
@@ -306,13 +326,14 @@ impl Parser<'_, '_> {
         let mut list = Vec::new();
         loop {
             self.space();
-            let start = self.pos;
+            let (start, all, long) = (self.pos, self.all, self.long);
             match self.complex(depth) {
                 Some(complex) if matches!(self.peek(), None | Some(b',' | b')')) => {
                     list.push(complex);
                 }
+                _ if self.too_much => return None,
                 _ => {
-                    self.pos = start;
+                    (self.pos, self.all, self.long) = (start, all, long);
                     self.skip();
                 }
             }
@@ -365,7 +386,10 @@ impl Parser<'_, '_> {
 
     fn complex(&mut self, depth: usize) -> Option<Complex> {
         self.ended = false;
-        let mut compounds = vec![self.compound(depth)?];
+        // Those inside of this one count from here.
+        let beside = std::mem::take(&mut self.long);
+        let mut own = 0;
+        let mut compounds = vec![self.compound(depth, &mut own)?];
         let mut combinators = Vec::new();
         loop {
             let spaced = self.space();
@@ -383,7 +407,13 @@ impl Parser<'_, '_> {
                 self.space();
             }
             combinators.push(combinator);
-            compounds.push(self.compound(depth)?);
+            self.count(&mut own)?;
+            compounds.push(self.compound(depth, &mut own)?);
+        }
+        self.long = beside.max(own + self.long);
+        if self.long > MAX_LONG {
+            self.too_much = true;
+            return None;
         }
         Some(Complex {
             number: numbers(compounds.len()),
@@ -392,10 +422,19 @@ impl Parser<'_, '_> {
         })
     }
 
-    fn compound(&mut self, depth: usize) -> Option<Vec<Simple>> {
+    /// Counts a simple selector or a combinator of the selector that has `own`.
+    fn count(&mut self, own: &mut usize) -> Option<()> {
+        *own += 1;
+        self.all += 1;
+        self.too_much |= self.all > MAX_ALL || *own + self.long > MAX_LONG;
+        (!self.too_much).then_some(())
+    }
+
+    fn compound(&mut self, depth: usize, own: &mut usize) -> Option<Vec<Simple>> {
         let mut out = Vec::new();
         let mut universal = self.eat(b'*');
         if self.eat(b'|') {
+            self.count(own)?;
             // Of any namespace, as without this, or of none. No prefix is
             // declared.
             if !universal {
@@ -411,7 +450,13 @@ impl Parser<'_, '_> {
             let (exact, lower) = self.names(&name);
             out.push(Simple::Type(exact, lower));
         }
+        if universal || !out.is_empty() {
+            self.count(own)?;
+        }
         loop {
+            if matches!(self.peek(), Some(b'#' | b'.' | b'[' | b':')) {
+                self.count(own)?;
+            }
             match self.peek() {
                 Some(b'#' | b'.' | b'[') if self.ended => return None,
                 Some(b'#') => {
@@ -620,7 +665,10 @@ impl Parser<'_, '_> {
             return None;
         }
         self.space();
-        self.compound(depth + 1)?;
+        let beside = std::mem::take(&mut self.long);
+        let mut own = 0;
+        self.compound(depth + 1, &mut own)?;
+        self.long = beside.max(own + self.long);
         (!self.ended).then_some(())
     }
 

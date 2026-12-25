@@ -747,7 +747,7 @@ pub(crate) enum Call {
     BodyHandler = 25,
     TrustedSink = 26,
     TrustedAttribute = 27,
-    Stopped = 28,
+    StyleSheet = 28,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -895,6 +895,20 @@ pub(crate) fn call_prelude(scope: &mut v8::PinScope, call: Call, args: &[Arg]) -
             Answer::Nothing
         }
     }
+}
+
+/// The same for what makes an object, or `None` with an exception pending.
+pub(crate) fn made_by_prelude<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    call: Call,
+    texts: &[v8::Local<'s, v8::String>],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let hook = ffi::shared(scope).state.borrow().hooks.host.clone()?;
+    let mut list = vec![v8::Integer::new(scope, call as i32).into()];
+    list.extend(texts.iter().map(|&t| v8::Local::<v8::Value>::from(t)));
+    crate::html::complete(scope);
+    let this = v8::undefined(scope).into();
+    v8::Local::new(scope, &hook).call(scope, this, &list)
 }
 
 impl JsRuntime {

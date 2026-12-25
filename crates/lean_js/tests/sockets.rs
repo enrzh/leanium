@@ -360,6 +360,7 @@ fn workers_have_them_too() {
         run(js, &format!("var seen = []; var w = new Worker({url:?}); w.onmessage = (e) => seen.push(e.data)"));
         let request = host.0.borrow_mut().scripts.pop().unwrap();
         let source = WorkerSource {
+            mime: String::new(),
             url: request.url.clone(),
             source: source.replace("/in", "wss://a.example/in"),
             allow_eval: true,

@@ -6,7 +6,7 @@
 //! those with news reach the JavaScript heap. An observation does not keep its
 //! target alive.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use lean_dom::{Document, NodeId};
 
@@ -18,7 +18,7 @@ use crate::ffi;
 use crate::host::{
     ClipArea, DomView, ElementLayout, JsHost, ScrollAlign, ScrollBehavior, ScrollIntoView,
 };
-use crate::state::State;
+use crate::state::{Shared, State};
 
 /// Observations a page may have; one more throws.
 const MAX_TARGETS: usize = 1_000_000;
@@ -117,6 +117,27 @@ impl LayoutObservers {
 
     pub fn due(&self) -> bool {
         self.due && self.active()
+    }
+
+    /// Has the host deliver once more, though nothing has changed.
+    pub fn ask_again(&mut self) {
+        self.due = true;
+    }
+
+    /// As if nothing had been reported of these targets, as script was
+    /// interrupted before it heard of them.
+    fn forget_reports(&mut self, id: u32, nodes: &HashSet<NodeId>) {
+        let Some(observer) = self.list.get_mut(&id) else {
+            return;
+        };
+        for target in &mut observer.targets {
+            if target.node.is_some_and(|n| nodes.contains(&n)) {
+                match &mut target.last {
+                    Last::Size(_, last) => *last = [f64::NAN; 2],
+                    Last::Reached(last) => *last = None,
+                }
+            }
+        }
     }
 
     fn add(&mut self, id: u32, what: impl FnOnce() -> What, node: NodeId, last: Last) {
@@ -499,6 +520,15 @@ fn tell<T>(
     checkpoint(scope);
 }
 
+/// An interrupt came: the observers that are left are told the next time.
+fn tell_later(shared: &Shared, left: impl Iterator<Item = (u32, HashSet<NodeId>)>) {
+    if !shared.heap.is_full() {
+        let layout = &mut shared.state.borrow_mut().layout;
+        left.for_each(|(id, nodes)| layout.forget_reports(id, &nodes));
+        layout.ask_again();
+    }
+}
+
 /// See [`JsRuntime::deliver_layout`](crate::JsRuntime::deliver_layout).
 pub(crate) fn deliver(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
@@ -506,6 +536,7 @@ pub(crate) fn deliver(scope: &mut v8::PinScope) {
         return;
     }
     shared.state.borrow_mut().layout.due = false;
+    let batch = event_loop::Batch::begin(scope);
     let mut below = 0;
     for round in 0.. {
         let (news, least, skipped) =
@@ -528,7 +559,8 @@ pub(crate) fn deliver(scope: &mut v8::PinScope) {
             break;
         }
         below = least;
-        for (id, entries) in news {
+        let mut news = news.into_iter();
+        while let Some((id, entries)) = news.next() {
             tell(scope, id, &entries, |e| {
                 let l = &e.layout;
                 let mut numbers = l.content.to_vec();
@@ -536,16 +568,17 @@ pub(crate) fn deliver(scope: &mut v8::PinScope) {
                 numbers.push(l.vertical.into());
                 (e.node, numbers)
             });
-        }
-        if scope.is_execution_terminating() {
-            return;
+            if batch.is_cut(scope) {
+                return tell_later(shared, news.map(|(id, list)| (id, list.iter().map(|e| e.node).collect())));
+            }
         }
     }
     let time = coarse(event_loop::now(scope) - shared.time_origin.get());
     let news = with_boxes(scope, |observers, boxes, _| {
         look_for_intersections(observers, boxes)
     });
-    for (id, entries) in news {
+    let mut news = news.into_iter();
+    while let Some((id, entries)) = news.next() {
         tell(scope, id, &entries, |e| {
             let mut numbers = vec![time, e.intersects.into(), e.ratio];
             for rect in [e.bounds, e.part, e.root] {
@@ -553,6 +586,9 @@ pub(crate) fn deliver(scope: &mut v8::PinScope) {
             }
             (e.node, numbers)
         });
+        if batch.is_cut(scope) {
+            return tell_later(shared, news.map(|(id, list)| (id, list.iter().map(|e| e.node).collect())));
+        }
     }
 }
 

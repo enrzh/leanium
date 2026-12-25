@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lean_dom::NodeId;
 
-use crate::state::{Heap, Shared, State};
+use crate::state::{Alarm, Heap, Shared, State};
 
 /// Isolate data slot holding `*const Shared`.
 const SHARED_SLOT: u32 = 0;
@@ -142,6 +142,8 @@ pub(crate) fn isolate_key(isolate: &v8::Isolate) -> usize {
 /// of a process abort.
 pub(crate) fn watch_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
     let heap = Rc::as_ptr(&shared.heap);
+    // V8 asks the last one. The first is there while `lower_limit` works.
+    isolate.add_near_heap_limit_callback(near_heap_limit_meanwhile, heap as *mut c_void);
     isolate.add_near_heap_limit_callback(near_heap_limit, heap as *mut c_void);
 }
 
@@ -182,7 +184,7 @@ fn code_may_fill(isolate: &mut v8::Isolate, limit: usize) -> bool {
 
 unsafe extern "C" fn after_gc(
     mut isolate: v8::UnsafeRawIsolatePtr,
-    _: v8::GCType,
+    kind: v8::GCType,
     _: v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
@@ -194,6 +196,12 @@ unsafe extern "C" fn after_gc(
             &*(data as *const Heap),
         )
     };
+    let whole = kind == v8::GCType::kGCTypeMarkSweepCompact;
+    if whole && heap.out_of_memory.get().is_none() && heap.limit_raised.get().is_none() {
+        if let Some(limit) = heap.limit_above.get() {
+            lower_limit(isolate, heap, limit);
+        }
+    }
     let limit = heap.limit_raised.get().unwrap_or(isolate.get_heap_statistics().heap_size_limit());
     if heap.out_of_memory.get().is_some() || heap.code_checked.get() || !code_may_fill(isolate, limit) {
         return;
@@ -225,16 +233,50 @@ unsafe extern "C" fn check_code(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut
     heap.code_checked.set(false);
 }
 
-/// Puts the heap limit back after [`near_heap_limit`] raised it.
+/// Puts the heap limit back after [`near_heap_limit`] raised it, when the heap
+/// was just cleaned up.
 pub(crate) fn reset_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>, limit: usize) {
-    isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
-    watch_heap_limit(isolate, shared);
+    lower_limit(isolate, &shared.heap, limit);
+    // One large array may well be more than a small limit.
+    const MORE: usize = 512 << 20;
+    let used = isolate.get_heap_statistics().used_heap_size();
+    shared.heap.lost.set(used > limit.saturating_add(limit.max(MORE)));
 }
 
+/// Sets the heap limit to `limit`, or as near to it as V8 does: a quarter more
+/// than what is in use. What is left to do then is done after a later
+/// collection, or a page could fill the heap and empty it time and again, and
+/// have a higher limit each time.
+fn lower_limit(isolate: &mut v8::Isolate, heap: &Heap, limit: usize) {
+    let data = std::ptr::from_ref(heap) as *mut c_void;
+    // V8 lowers the limit only as it lets go of a callback. If none were left
+    // for that moment, a heap that is over the new limit would end the process.
+    isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+    isolate.add_near_heap_limit_callback(near_heap_limit, data);
+    let used = isolate.get_heap_statistics().used_heap_size();
+    heap.limit_above.set((used + used / 4 > limit).then_some(limit));
+}
+
+/// Stops script before it starts if the heap is [lost](Heap::lost). Returns
+/// whether it is.
+pub(crate) fn stop_if_lost(isolate: &v8::Isolate, heap: &Heap) -> bool {
+    let lost = heap.limit_above.get().filter(|_| heap.lost.get());
+    if lost.is_some() {
+        heap.out_of_memory.set(lost);
+        isolate.terminate_execution();
+    }
+    lost.is_some()
+}
+
+/// V8 calls it on whatever thread runs into the limit, so it makes no handles and
+/// touches nothing but the [`Alarm`]. That is not enough for it to be called
+/// elsewhere than on the thread of the isolate: V8 opens a scope for handles
+/// around it, which is that thread's. `platform` keeps other threads away.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
     // SAFETY: `data` is the `Heap` passed in `watch_heap_limit`. The `Shared`
-    // it belongs to outlives the isolate and never lets go of it.
-    let heap = unsafe { &*(data as *const Heap) };
+    // it belongs to outlives the isolate and never lets go of it. Only the part
+    // that may be shared between threads is borrowed.
+    let heap: &Alarm = unsafe { &(*(data as *const Heap)).alarm };
     // Perhaps not the heap but an array buffer hit its limit, and script gets
     // an exception for that. The refusal may also be an old one, so the heap is
     // looked at before script goes on.
@@ -259,6 +301,14 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     (current + current / 4 + LARGEST).min(MOST).max(current)
 }
 
+/// The same while `lower_limit` has taken [`near_heap_limit`] away. V8 ends the
+/// process if both are at one address, and equal functions may be merged, so they
+/// have to differ in what they do: this one always gives a little more.
+unsafe extern "C" fn near_heap_limit_meanwhile(data: *mut c_void, current: usize, initial: usize) -> usize {
+    // SAFETY: V8 passes what it would pass to the other.
+    unsafe { near_heap_limit(data, current, initial) }.max(current + 1)
+}
+
 /// Runs in the script that was refused an array buffer: puts the heap limit
 /// back, or ends the script if its heap was over the limit anyway.
 unsafe extern "C" fn after_refusal(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
@@ -277,8 +327,7 @@ unsafe extern "C" fn after_refusal(mut isolate: v8::UnsafeRawIsolatePtr, data: *
         heap.out_of_memory.set(Some(limit));
         isolate.terminate_execution();
     } else {
-        isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
-        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        lower_limit(isolate, heap, limit);
     }
 }
 
@@ -296,14 +345,25 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
 pub(crate) fn resolve_module<'s>(
     context: v8::Local<'s, v8::Context>,
     specifier: v8::Local<'s, v8::String>,
-    _attributes: v8::Local<'s, v8::FixedArray>,
+    attributes: v8::Local<'s, v8::FixedArray>,
     referrer: v8::Local<'s, v8::Module>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     // SAFETY: V8 passes the current context, valid for the whole callback.
     v8::callback_scope!(unsafe scope, context);
     crate::frames::at_home(scope, |scope| {
-        crate::modules::on_resolve(scope, specifier, referrer)
+        crate::modules::on_resolve(scope, specifier, attributes, referrer)
     })
+}
+
+/// V8 evaluates a module that is a value and no script.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn evaluate_value<'s>(
+    context: v8::Local<'s, v8::Context>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    // SAFETY: as in `resolve_module`.
+    v8::callback_scope!(unsafe scope, context);
+    crate::frames::at_home(scope, |scope| crate::modules::on_evaluate(scope, module))
 }
 
 /// V8 asks for the contents of `import.meta`.

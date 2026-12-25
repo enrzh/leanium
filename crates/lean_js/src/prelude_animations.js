@@ -470,10 +470,13 @@
       a.id = 0;
     };
 
+    // A difference of two times on the clock without what only comes from how
+    // large those are: whole nanoseconds, as the styles calculate.
+    const exact = (ms) => (Math.abs(ms) < 1e9 ? Math.round(ms * 1e6) / 1e6 + 0 : ms);
     const currentOf = (a, hold = a.hold) => {
       if (hold !== null) return hold;
       const now = nowOf(a);
-      return now === null || a.start === null ? null : (now - a.start) * a.rate;
+      return now === null || a.start === null ? null : exact((now - a.start) * a.rate);
     };
     const timeOf = (a) => currentOf(a);
     const endTimeOf = (a) => (a.effect === null ? 0 : endOf(a.effect.timing));
@@ -654,13 +657,13 @@
           a.start = a.rate === 0 ? now : now - a.hold / a.rate;
           if (a.rate !== 0) a.hold = null;
         } else if (a.start !== null && a.nextRate !== null) {
-          const time = (now - a.start) * a.rate;
+          const time = exact((now - a.start) * a.rate);
           takeRate(a);
           if (a.rate === 0) a.hold = time;
           a.start = a.rate === 0 ? now : now - time / a.rate;
         }
       } else {
-        if (a.start !== null && a.hold === null) a.hold = (now - a.start) * a.rate;
+        if (a.start !== null && a.hold === null) a.hold = exact((now - a.start) * a.rate);
         takeRate(a);
         a.start = null;
       }

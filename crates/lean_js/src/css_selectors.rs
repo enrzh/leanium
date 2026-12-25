@@ -180,6 +180,10 @@ impl Parser<'_> {
 
     /// Returns whether it ends in a pseudo-element, which nothing is in.
     fn compound(&mut self, depth: usize, out: &mut String) -> Option<bool> {
+        // Those of `:host()` come here without a list around.
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let start = out.len();
         let universal = self.element_name(out)?;
         let mut in_element = false;

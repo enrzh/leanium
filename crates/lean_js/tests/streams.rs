@@ -268,6 +268,7 @@ fn workers_read_streams() {
     let request = p.1 .0.borrow_mut().scripts.pop().unwrap();
     let source = "const c = new AbortController(); fetch('https://a.example/s', { signal: c.signal }).then(async (r) => { const d = new TextDecoder(); postMessage(r.status); for await (const x of r.body) postMessage(d.decode(x)); }).catch((e) => postMessage(e.name)); onmessage = () => c.abort()";
     let source = WorkerSource {
+        mime: String::new(),
         url: request.url,
         source: source.into(),
         allow_eval: true,

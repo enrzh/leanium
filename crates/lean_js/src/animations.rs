@@ -274,6 +274,9 @@ impl DomView<'_> {
     }
 }
 
+/// So many events wait for the next frame at most.
+const MAX_LATE: usize = 10_000;
+
 impl JsRuntime {
     /// Tells script what happened to animations and transitions, in this order:
     /// fires `transitionend`, `animationstart` and so on at the elements, starts
@@ -285,14 +288,29 @@ impl JsRuntime {
     /// [`run_animation_frame`](JsRuntime::run_animation_frame), and also with
     /// no events. `time` is on the clock of [`JsHost::now`](crate::JsHost::now).
     /// It costs nothing if there is nothing to tell. The frame that follows has
-    /// the same time.
+    /// the same time. If script is interrupted, the events that are left come with
+    /// the next one.
     pub fn deliver_animations(&mut self, time: f64, events: &[AnimationEvent]) {
         if self.is_bare() {
             return;
         }
+        let late = std::mem::take(&mut self.shared().state.borrow_mut().late_animations);
+        let events: Vec<&AnimationEvent> = late.iter().chain(events).collect();
+        let cuts = self.shared().heap.cuts.get();
         let ours = self.shared().state.borrow().animates;
         let mut told = Vec::new();
-        for event in events {
+        for (at, event) in events.iter().enumerate() {
+            if self.shared().heap.cuts.get() != cuts {
+                if self.shared().heap.lost.get() {
+                    return;
+                }
+                // With what script has not been told of before.
+                let (before, left) = events.split_at(at);
+                let before = before.iter().filter(|e| e.kind.names().is_none());
+                let late = before.chain(left).take(MAX_LATE).map(|&e| e.clone()).collect();
+                self.shared().state.borrow_mut().late_animations = late;
+                return;
+            }
             let Some((name, old)) = event.kind.names() else {
                 let sign = if event.kind == AnimationEventKind::Remove { -1.0 } else { 1.0 };
                 told.push(Arg::Number(sign * event.animation as f64));

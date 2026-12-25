@@ -84,3 +84,78 @@ fn counting_only_some_is_linear() {
         const time = Date.now() - start; [counts, time < 5000 || time].join()";
     assert_eq!(js.eval(source, "test").unwrap().to_string(), "10000,1,true");
 }
+
+/// Matching goes one stack frame deeper with each combinator, so there is a limit
+/// for what is in one selector, wherever it is. The style engine has the same.
+#[test]
+fn long_selectors_are_refused() {
+    let (mut js, _) = page("<style></style><div id=d></div>");
+    js.eval(
+        "const chain = (n, by) => Array(n).fill('p').join(by);
+         document.body.append(...Array.from({ length: 600 }, () => document.createElement('p')));
+         let deep = document.getElementById('d');
+         for (let i = 0; i < 600; i++) deep = deep.appendChild(document.createElement('p'));
+         const last = document.body.lastChild;
+         const ask = (s) => [() => document.querySelector(s), () => document.querySelectorAll(s), () => last.matches(s), () => deep.closest(s)]
+           .map((f) => { try { f(); return 1 } catch (e) { return e.name === 'SyntaxError' ? 0 : e } }).join('')",
+        "test",
+    )
+    .unwrap();
+    let around = [
+        ("", ""),
+        (":is(", ")"),
+        (":where(a, ", ")"),
+        ("p:not(", ")"),
+        ("p:has(", ")"),
+        (":nth-child(1 of ", ")"),
+        (":not(:is(", "))"),
+        ("i ~ p:is(b, :not(", "))"),
+        // Never matches, and goes on with each candidate.
+        ("u ~ ", ""),
+        ("u ", ""),
+    ];
+    for by in [" ", ">", "+", "~"] {
+        for (open, close) in around {
+            let mut ask = |n: usize| js.eval(&format!("ask({open:?} + chain({n}, {by:?}) + {close:?})"), "").unwrap().to_string();
+            assert_eq!(ask(200), "1111", "{open}{by}");
+            assert_eq!(ask(300), "0000", "{open}{by}");
+            assert_eq!(ask(100_000), "0000", "{open}{by}");
+        }
+    }
+    check(
+        &mut js,
+        &[
+            // One in the other counts as one, those beside each other do not.
+            ("ask(`:is(${chain(150, '~')}, ${chain(150, ' ')})`)", "1111"),
+            ("ask(`${chain(150, '~')}:is(${chain(150, ' ')})`)", "0000"),
+            ("ask(Array(300).fill(chain(20, ' ')).join())", "1111"),
+            // Nor does it matter how many there are, up to a point.
+            ("ask(`:is(${Array(3000).fill('a').join()})`)", "1111"),
+            ("ask(`:is(${Array(5000).fill('a').join()})`)", "0000"),
+            ("ask(Array(20000).fill('a').join())", "1111"),
+            ("ask('.a'.repeat(500)) + ask('.a'.repeat(100000))", "11110000"),
+            ("ask(':host(' + '.a'.repeat(200) + ')') + ask(':host(' + '.a'.repeat(100000) + ')')", "11110000"),
+            // What is not valid in a forgiving list is of no matter still.
+            ("ask(`:is(${chain(200, '~')} 5, a)`)", "1111"),
+        ],
+    );
+}
+
+/// Neither do many selectors in each other need much of the stack, nor those for
+/// `insertRule`, also if script has used up most of it.
+#[test]
+fn deep_selectors_are_refused() {
+    let (mut js, _) = page("<style></style>");
+    let source = "const sheet = document.querySelector('style').sheet, long = Array(250).fill('p').join('~'), said = new Set();
+        document.body.append(...Array.from({ length: 600 }, () => document.createElement('p')));
+        const ways = [(s) => document.querySelector(s), (s) => sheet.insertRule(s + '{}'), (s) => { sheet.insertRule('a {}'); sheet.cssRules[0].selectorText = s; return sheet.cssRules[0].selectorText === 'a' ? 'kept' : 'set' }];
+        const all = () => { for (const name of [':is', ':not', ':has', ':where', ':host', ':host-context', ':nth-child', '::slotted', '::cue'])
+          for (const end of [')', '', '~a)']) for (const way of ways) {
+            const open = name + (name === ':nth-child' ? '(1 of ' : '(');
+            try { said.add(way(open.repeat(100000) + 'a' + end.repeat(100000))) } catch (e) { said.add(e.name) } } };
+        all();
+        const down = () => { try { down() } catch { try { document.querySelectorAll(long + ',' + `:not(${long})`) } catch (e) { said.add(e.name) } } };
+        down(); [...said].filter((s) => !['SyntaxError', 'RangeError', 'kept', null, 0].includes(s)).join()";
+    assert_eq!(js.eval(source, "test").unwrap().to_string(), "");
+    assert_eq!(js.eval("1 + 1", "").unwrap().to_string(), "2");
+}
