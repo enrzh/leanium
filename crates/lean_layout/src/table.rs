@@ -14,8 +14,8 @@ use crate::engine::{finite, Cb, Edges, Engine, Laid};
 
 /// Columns made by `colspan` alone.
 const MAX_COLUMNS: u32 = 1000;
-/// The most slots of a table that are looked at because of `rowspan`, and the
-/// most rows that all its cells with one have together. Without a limit both
+/// The most slots of all tables that are looked at because of `rowspan`, and
+/// the most rows that all cells with one have together. Without a limit both
 /// grow with the square of the number of cells. A thousand cells over fifty
 /// thousand rows are within it.
 const MAX_SPANNED: usize = if cfg!(test) { 500_000 } else { 50_000_000 };
@@ -90,7 +90,7 @@ impl Engine<'_> {
         (finite(s.x).max(0.0), finite(s.y).max(0.0))
     }
 
-    fn slots(&self, id: u32) -> Grid {
+    fn slots(&mut self, id: u32) -> Grid {
         let mut g = Grid::default();
         // Header rows come first and footer rows last, wherever they are.
         let mut groups: [Vec<u32>; 3] = Default::default();
@@ -133,7 +133,7 @@ impl Engine<'_> {
         let mut busy: Vec<u32> = Vec::new();
         let mut spans: Vec<usize> = Vec::new();
         // Slots that were taken, and whether some cell has several rows.
-        let (mut taken, mut spanned) = (0, false);
+        let (mut taken, mut spanned) = (self.spanned.0, false);
         for c in groups.iter().flatten().copied() {
             let grouped = self.t.b(c).kind == Kind::RowGroup;
             let mut row = if grouped { self.t.b(c).first } else { c };
@@ -201,14 +201,16 @@ impl Engine<'_> {
         }
         let end = g.rows.len() as u32;
         end_spans(&mut g.cells, &mut spans, end);
+        self.spanned.0 = taken;
         if spanned {
-            let mut left = MAX_SPANNED;
+            let mut left = MAX_SPANNED - self.spanned.1;
             for c in g.cells.iter_mut().filter(|c| c.rows > 1) {
                 match left.checked_sub(c.rows as usize) {
                     Some(n) => left = n,
                     None => c.rows = 1,
                 }
             }
+            self.spanned.1 = MAX_SPANNED - left;
         }
         let count = count.max(column.min(MAX_COLUMNS));
         g.columns = vec![Column::default(); count as usize];

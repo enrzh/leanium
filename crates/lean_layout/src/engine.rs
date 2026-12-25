@@ -409,6 +409,9 @@ pub struct Engine<'a> {
     #[allow(clippy::vec_box)]
     pub scratch: Vec<Box<crate::inline::Scratch>>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
+    /// What cells with a `rowspan` have cost in all tables so far: slots that
+    /// were passed, and rows.
+    pub spanned: (usize, usize),
     pub pace: Option<Pace<'a>>,
     /// The block around that shows only some of its lines.
     pub clamp: Option<crate::clamp::Clamp>,
@@ -467,6 +470,7 @@ impl<'a> Engine<'a> {
             rare: vec![Cell::new(0); styles.len()],
             scratch: Vec::new(),
             grids: HashMap::new(),
+            spanned: (0, 0),
             pace: None,
             clamp: None,
             stopped: false,

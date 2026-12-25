@@ -599,3 +599,22 @@ fn many_collapsed_items() {
     let r = page(&html).rect("x");
     assert_eq!((r.x, r.height), (500.0, 3.0));
 }
+
+/// Tables that are small enough one by one.
+#[test]
+fn many_staircases_of_rowspans() {
+    let steps = "<tr><td rowspan=0>".repeat(899);
+    let table =
+        |id: &str| format!("<table cellspacing=0 cellpadding=0>{steps}<tr><td id={id}></table>");
+    let html = format!(
+        "<style>tr{{height:1px}}td{{padding:0;width:1px}}</style>{}{}{}",
+        table("a"),
+        table("b"),
+        table("c")
+    );
+    let p = page(&html);
+    assert_eq!(p.rect("a").x, 899.0);
+    // The second one is cut on its way, and the third one is none.
+    assert_eq!((p.rect("b").x, p.rect("c").x), (0.0, 0.0));
+    assert_eq!(p.rect("c").y, 2_699.0);
+}
