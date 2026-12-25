@@ -463,7 +463,7 @@ impl Marks {
 }
 
 impl List {
-    fn write(&self, to: &mut Writer) {
+    pub(crate) fn write(&self, to: &mut Writer) {
         area_out(to, &self.area);
         to.bool(self.fixed);
         let mut room = MAX_LIST;
@@ -479,7 +479,7 @@ impl List {
         to.option(self.selected.filter(|s| (*s as usize) < options.len()), Writer::u32);
     }
 
-    fn read(from: &mut Reader<'_>) -> Result<List, Fault> {
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<List, Fault> {
         let (area, fixed) = (area_in(from)?, from.bool()?);
         let options = from.list(MAX_OPTIONS, "entries", |from| Ok((text(from, MAX_LABEL)?, from.bool()?)))?;
         let selected = from.option(Reader::u32)?;

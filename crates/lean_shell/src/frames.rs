@@ -32,6 +32,7 @@
 mod blank;
 mod child;
 mod group;
+pub(crate) mod host;
 mod lead;
 mod mail;
 mod relay;
@@ -52,12 +53,12 @@ use lean_style::Url;
 
 use crate::urls::bare;
 
-pub(crate) use group::{Group, Letter, TOP};
+pub(crate) use group::{Group, Letter, Spot, TOP};
 pub(crate) use blank::{blank, Origin as BlankOrigin};
 pub(crate) use lead::{Asker, Lead, Whom};
 pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Step, Target, Wish};
 
-pub(crate) use child::LINE;
+pub(crate) use child::{hear, write_acts, LINE};
 use child::{Around, Birth, Leave, Near, State};
 use lead::Made;
 use windows::Desk;
@@ -261,6 +262,7 @@ impl Frames {
     pub fn enter(&mut self, page: &PageSecurity, bell: &Bell) {
         let origin = (!page.origin().is_opaque()).then(|| page.origin().to_string());
         self.seat.group.enter(self.seat.me, self.seat.document, origin, bell.clone());
+        self.seat.group.number(self.seat.me, page.document_number());
         // Sandboxed or not is decided, and does not change.
         self.origin = Some(page.origin().clone());
     }
@@ -782,6 +784,11 @@ impl Frames {
             "_parent" => window(seat.group.around(seat.me).unwrap_or(seat.me)),
             _ => window(seat.group.find(seat.me, name.trim())?),
         })
+    }
+
+    /// The elements whose frame another process shows, and the numbers of these.
+    pub fn far(&self) -> Vec<(NodeId, u32)> {
+        self.list.iter().filter_map(|f| Some((f.node, f.mail.as_ref()?.far()?))).collect()
     }
 
     // ----- what frames send -----

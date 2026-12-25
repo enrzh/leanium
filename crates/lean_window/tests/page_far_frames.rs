@@ -1,0 +1,281 @@
+//! Frames of another site than the page, which have a process of their own
+//! (`--page-processes`). The page is at `127.0.0.1`, the frames at `localhost`.
+#![cfg(target_os = "macos")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use lean_window::input::{parse_key, Mods};
+use lean_window::ui::HEIGHT;
+use lean_window::{Browser, Options};
+
+const SIZE: (u32, u32) = (600, 400);
+
+/// Path, more headers and body. `NEAR` and `FAR` are the server by its two names.
+type Pages = &'static [(&'static str, &'static str, &'static str)];
+
+fn serve(pages: Pages) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (near, far) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+    let at = near.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (near, far) = (near.clone(), far.clone());
+            // A connection may be made ahead of time and say nothing.
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let first = lines.next().unwrap_or_default();
+                let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let (status, more, body) = pages.iter().find(|p| p.0 == path).map_or(("404 X", "", ""), |p| ("200 OK", p.1, p.2));
+                let body = body.replace("NEAR", &near).replace("FAR", &far);
+                let body = format!("<!doctype html><style>*{{margin:0;border:0}} iframe{{display:block}}</style>{body}");
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: text/html; charset=utf-8\r\n{more}");
+                let _ = write!(stream, "{head}content-length: {}\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    at
+}
+
+/// One at a time: a test ends the process that was started last.
+static ALONE: Mutex<()> = Mutex::new(());
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    /// After the browser.
+    _alone: MutexGuard<'static, ()>,
+}
+
+impl Bench {
+    /// Opens the first page.
+    fn open(pages: Pages) -> Bench {
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = serve(pages);
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..Options::default() };
+        let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, _alone: alone };
+        t.b.navigate(&format!("{at}{}", pages[0].0), Instant::now());
+        t.step();
+        t.until("the page", |t| t.b.complete() && !t.b.loading());
+        t
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}", self.b.title());
+            self.step();
+        }
+    }
+
+    fn titled(&mut self, title: &str) {
+        self.until(title, |t| t.b.title() == title);
+    }
+
+    /// Waits for a color, without what is above, at a point of the page.
+    fn colored(&mut self, (x, y): (u32, u32), color: u32) {
+        let at = ((y + HEIGHT as u32) * SIZE.0 + x) as usize;
+        self.until(&format!("{color:06x} at {x},{y}"), |t| t.pixels[at] & 0xff_ffff == color);
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.b.pointer_moved(x, y + HEIGHT);
+        self.b.pointer_pressed(Mods::default(), Instant::now());
+        self.b.pointer_released(false, Instant::now());
+    }
+
+    fn key(&mut self, name: &str) {
+        let (k, m) = parse_key(name).unwrap();
+        self.b.key(&k, m, Instant::now());
+        self.b.key_up(&k, m);
+    }
+
+    /// Has the page run something.
+    fn eval(&mut self, js: &str) -> String {
+        self.b.eval(js);
+        let start = Instant::now();
+        loop {
+            if let Some(r) = self.b.take_evaluated() {
+                return r.unwrap_or_else(|e| panic!("{js}: {e}"));
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {js}");
+            self.step();
+        }
+    }
+}
+
+const PAINTED: Pages = &[
+    ("/", "", "<body style='background:#00f'><div style='height:50px'></div>
+        <iframe src='FAR/red' width=300 height=200 style='margin-left:20px'></iframe>
+        <div style='position:absolute;left:100px;top:100px;width:50px;height:50px;background:#0f0'></div>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_far_frame_is_seen_below_what_covers_it() {
+    let mut t = Bench::open(PAINTED);
+    t.colored((40, 60), 0xff_0000);
+    t.colored((10, 60), 0x00_00ff);
+    t.colored((325, 60), 0x00_00ff);
+    t.colored((120, 120), 0x00_ff00);
+    // It moves with the page around it.
+    t.eval("document.querySelector('div').style.height = '0'; 0");
+    t.colored((40, 10), 0xff_0000);
+    t.colored((40, 210), 0x00_00ff);
+}
+
+const INPUT: Pages = &[
+    ("/", "", "<title>-</title><div style='height:50px'></div><iframe id=f src='FAR/field' width=300 height=200></iframe>
+        <script>onkeydown = () => document.title = 'heard'; onmessage = (e) => document.title = e.data</script>"),
+    ("/field", "", "<input id=i style='position:absolute;left:10px;top:10px;width:200px;height:30px'><div style='height:2000px'></div><script>
+        i.oninput = () => parent.postMessage('typed ' + i.value, '*');
+        onclick = (e) => parent.postMessage(`click ${e.clientX},${e.clientY}`, '*');
+        onscroll = () => parent.postMessage(scrollY > 0 ? 'scrolled' : 'top', '*')</script>"),
+];
+
+#[test]
+fn input_goes_to_the_frame_that_it_is_for() {
+    let mut t = Bench::open(INPUT);
+    t.colored((250, 150), 0xff_ffff);
+    t.click(20.0, 70.0);
+    t.titled("click 20,20");
+    t.key("a");
+    t.titled("typed a");
+    t.key("b");
+    // The page has not heard any of that.
+    t.titled("typed ab");
+    t.b.pointer_moved(100.0, 150.0 + HEIGHT);
+    for _ in 0..20 {
+        t.step();
+    }
+    t.b.scroll_pixels(0.0, 100.0, Instant::now());
+    t.titled("scrolled");
+    // A press beside the frame takes the keyboard away from it.
+    t.click(500.0, 300.0);
+    t.key("c");
+    t.titled("heard");
+}
+
+const LETTERS: Pages = &[
+    ("/", "", "<title>-</title><iframe name=one src='FAR/letters'></iframe><iframe name=two src='FAR/letters'></iframe><script>
+        const heard = [];
+        const far = 'FAR', near = 'NEAR';
+        onmessage = (e) => {
+            heard.push(`${e.source === frames[0] ? 'one' : e.source === frames[1] ? 'two' : '?'} ${e.origin === far} ${e.data}`);
+            document.title = heard.length;
+        };
+        const ask = () => {
+            frames[0].postMessage('wrong', near);
+            frames[0].postMessage('right', far);
+        };</script>"),
+    ("/letters", "", "<iframe></iframe><script>
+        onmessage = (e) => {
+            if (e.source !== parent) return parent.postMessage('sibling ' + e.data + ' ' + (e.origin === 'FAR'), 'NEAR');
+            let closed = 'open';
+            try { if (parent.document) closed = 'readable' } catch {}
+            parent.postMessage([e.data, e.origin === 'NEAR', closed, parent === top, parent.length, self.length].join(' '), 'NEAR');
+            parent.postMessage('lost', 'FAR');
+            parent.frames[1].postMessage('hello', 'FAR');
+        }</script>"),
+];
+
+#[test]
+fn letters_have_the_origin_that_the_browser_knows() {
+    let mut t = Bench::open(LETTERS);
+    t.eval("ask(); 0");
+    t.titled("2");
+    assert_eq!(t.eval("heard.sort().join('; ')"), "one true right true open true 2 1; two true sibling hello true");
+    let own = "[frames.length, frames[0].length, frames[0].closed, (() => { try { return frames[0].document ? 'readable' : 'shut' } catch { return 'shut' } })()].join()";
+    assert_eq!(t.eval(own), "2,1,false,shut");
+}
+
+const TRAVEL: Pages = &[
+    ("/", "", "<title>-</title><iframe id=f src='FAR/go' width=300 height=200></iframe><script>
+        onmessage = (e) => document.title = e.data + ' ' + (e.origin === location.origin)</script>"),
+    ("/go", "", "<body style='background:#f00'><script>
+        parent.postMessage('there', '*');
+        onclick = () => location = 'NEAR/home'</script>"),
+    ("/home", "", "<body style='background:#0f0'><script>
+        parent.postMessage('home', '*');
+        onclick = () => location = 'FAR/go'</script>"),
+];
+
+#[test]
+fn a_frame_goes_to_another_site_and_back() {
+    let mut t = Bench::open(TRAVEL);
+    t.titled("there false");
+    t.colored((250, 150), 0xff_0000);
+    t.click(50.0, 50.0);
+    t.titled("home true");
+    t.colored((250, 150), 0x00_ff00);
+    assert_eq!(t.eval("f.contentDocument.body.style.background !== ''"), "true");
+    t.click(50.0, 50.0);
+    t.titled("there false");
+    t.colored((250, 150), 0xff_0000);
+    // The page may lead it, too, and take it away.
+    t.eval("frames[0].location = '/home'; 0");
+    t.titled("home true");
+    t.eval("f.src = 'http://localhost:' + location.port + '/go'; 0");
+    t.titled("there false");
+    t.colored((250, 150), 0xff_0000);
+    t.eval("f.remove(); 0");
+    t.colored((250, 150), 0xff_ffff);
+}
+
+const LOST: Pages = &[
+    ("/", "", "<title>-</title><iframe id=f src='FAR/red' width=300 height=200></iframe><script>
+        onclick = () => document.title = 'alive'</script>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_page_outlives_the_process_of_its_frame() {
+    let mut t = Bench::open(LOST);
+    t.colored((250, 150), 0xff_0000);
+    // The process of the page was there before that of the frame.
+    let own = std::process::id().to_string();
+    let lost = Command::new("/usr/bin/pgrep").args(["-n", "-P", &own, "leanium-page"]).output().unwrap();
+    let lost = String::from_utf8_lossy(&lost.stdout).trim().to_owned();
+    assert!(!lost.is_empty());
+    assert!(Command::new("/bin/kill").args(["-9", &lost]).status().unwrap().success());
+    t.colored((250, 150), 0xe0_e0e0);
+    t.click(500.0, 300.0);
+    t.titled("alive");
+}
+
+const RULES: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/denied'></iframe><iframe src='FAR/ancestors'></iframe>
+        <iframe src='FAR/boxed' sandbox='allow-scripts'></iframe><script>
+        const heard = [];
+        onmessage = (e) => heard.push(e.data + ' ' + e.origin);
+        onload = () => setTimeout(() => document.title = heard.join() || 'nothing', 1000)</script>"),
+    ("/denied", "x-frame-options: DENY\r\n", "<script>parent.postMessage('denied', '*')</script>"),
+    ("/ancestors", "content-security-policy: frame-ancestors 'self'\r\n", "<script>parent.postMessage('ancestors', '*')</script>"),
+    ("/boxed", "", "<script>parent.postMessage('boxed', '*'); try { top.location = 'about:blank' } catch {}</script>"),
+];
+
+#[test]
+fn the_browser_judges_what_may_be_framed() {
+    let mut t = Bench::open(RULES);
+    // Those that are refused count as loaded, and the one in the sandbox is nobody.
+    t.titled("boxed null");
+}

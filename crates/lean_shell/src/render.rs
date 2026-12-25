@@ -130,7 +130,7 @@ pub fn layout_renderer(
         }
     };
     let mut list = result.display_list(fonts, part);
-    page.images.canvases.borrow().nest_frames(&mut list);
+    page.images.canvases.borrow().nest_frames(&mut list, false);
     RenderOutput { list, content_height: content.height, content_width: content.width }
 }
 

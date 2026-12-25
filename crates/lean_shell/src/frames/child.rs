@@ -17,6 +17,9 @@ use crate::page::PageError;
 use crate::security::{Origin, PageSecurity};
 use crate::session::{Arrived, Command, FullscreenAnswer, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
+mod far;
+pub(crate) use far::{hear, write_acts};
+
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A document waits this long for the size it is shown at.
 const SIZE_PATIENCE: Duration = Duration::from_millis(500);
@@ -93,6 +96,14 @@ pub(super) fn live(birth: Birth, mut state: State, first: Target) {
     live_on(birth, state, Next::Rest);
 }
 
+/// The same in the process of a far frame, for a document that is here.
+pub(super) fn live_from(birth: Birth, size: Viewport, target: Target, arrived: Arrived) {
+    let mut state = State { size: Some(size), ..State::default() };
+    state.begin(&target);
+    birth.keep(&mut state);
+    live_on(birth, state, Next::Page(target, Box::new(arrived)));
+}
+
 /// The same from the middle.
 pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
     loop {
@@ -107,6 +118,13 @@ pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
                 None => return,
             },
         };
+        if let Some(far) = arrived.far() {
+            next = match birth.stand_in(&mut state, target, far) {
+                Some(next) => next,
+                None => return,
+            };
+            continue;
+        }
         if birth.around.takes(arrived.security().origin()) {
             let mail = birth.mail.clone();
             return mail.hand(Handed { birth, state, target, arrived });
@@ -214,7 +232,7 @@ impl Near {
         let page = self.page.take();
         let next = page.and_then(|p| p.close(after, &self.birth, &mut self.state));
         match next {
-            Some(Next::Page(target, arrived)) if self.birth.around.takes(arrived.security().origin()) => {
+            Some(Next::Page(target, arrived)) if arrived.far().is_none() && self.birth.around.takes(arrived.security().origin()) => {
                 (self.arrived, self.adopts, self.until) = (Some((*arrived, target)), false, None);
                 // At once, as nobody rings for it.
                 self.step(js)
@@ -978,7 +996,7 @@ impl Page {
         let same = old.filter(|p| !drawn && self.painted.area == area && list.changed_area(&p.list).is_none());
         let still = same.is_some() && !moved;
         let at = Point::new(window.x - area.x, window.y - area.y);
-        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at });
+        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at, white: None });
         let picture = Picture { at, ..picture };
         if !still {
             self.mail.show(picture.clone());

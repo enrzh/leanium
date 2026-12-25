@@ -164,10 +164,12 @@ impl Canvases {
     }
 
     /// Puts what frames show into a list that paints a part of the page.
-    pub fn nest_frames(&self, list: &mut DisplayList) {
+    /// One whose document another process has is a black box, or a white one.
+    pub fn nest_frames(&self, list: &mut DisplayList, white: bool) {
         for (surface, p) in &self.frames {
             if let Some(image) = self.store.image(*surface) {
-                list.replace_image(image, &p.list, &p.assets, p.at);
+                let picture = p.white.as_ref().filter(|_| white).unwrap_or(&p.list);
+                list.replace_image(image, picture, &p.assets, p.at);
             }
         }
     }

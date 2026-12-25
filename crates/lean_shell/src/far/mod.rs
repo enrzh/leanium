@@ -15,10 +15,14 @@ mod speakers;
 
 use std::sync::{Arc, OnceLock};
 
+use lean_ipc::act::Act;
 use lean_ipc::still::{Down, Up};
 
 pub use lean_decode::relay::Decoders;
 pub use speakers::Speakers;
+pub use crate::frames::host::{FarNews, FarPage};
+
+use crate::session::Command;
 
 /// The connection to the browser.
 pub(crate) struct Line(Box<dyn Fn(u64, Up) -> bool + Send + Sync>);
@@ -44,6 +48,12 @@ pub fn connect(send: impl Fn(u64, Up) -> bool + Send + Sync + 'static) {
     crate::use_sound();
 }
 
+/// How input is written for the browser, of which the engine knows nothing. For
+/// what the page is told that is for a frame of another process.
+pub fn write_acts(write: fn(&Command) -> Option<Act>) {
+    crate::frames::write_acts(write);
+}
+
 /// The connection to the browser, if this is the process of a page.
 pub(crate) fn line() -> Option<&'static Line> {
     LINE.get()
@@ -55,6 +65,14 @@ pub fn hear(about: u64, message: Down) -> Option<Down> {
     match lean_decode::far::hear(about, message)? {
         Down::Socket(news) => socket::hear(about, news),
         Down::Speaker(news) => speaker::hear(about, news),
+        // Of a frame that another process shows. In that one, it is for the caller.
+        Down::Far(word) => {
+            let number = u32::try_from(about).ok();
+            return match number {
+                Some(number) => crate::frames::hear(number, word).map(Down::Far),
+                None => Some(Down::Far(word)),
+            };
+        }
         other => return Some(other),
     }
     None

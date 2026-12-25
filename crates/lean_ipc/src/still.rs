@@ -18,6 +18,7 @@
 
 use crate::act::{Act, Tell};
 use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
+use crate::far_frame::Word;
 use crate::favor::{Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
 use crate::media;
@@ -28,7 +29,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 7;
+pub const BUILD: u64 = 8;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -65,6 +66,9 @@ const TELL: u16 = FIRST_OWN + 34;
 const ASK: u16 = FIRST_OWN + 35;
 const WANT: u16 = FIRST_OWN + 36;
 const META: u16 = FIRST_OWN + 56;
+// Both ways the same.
+const FAR: u16 = FIRST_OWN + 57;
+const FAR_BULK: u16 = FIRST_OWN + 58;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -89,13 +93,13 @@ pub struct Window {
 }
 
 impl Window {
-    fn write(self, to: &mut Writer) {
+    pub(crate) fn write(self, to: &mut Writer) {
         to.f32(self.width);
         to.f32(self.height);
         to.f32(self.scale);
     }
 
-    fn read(from: &mut Reader<'_>) -> Result<Window, Fault> {
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Window, Fault> {
         let w = Window { width: from.f32()?, height: from.f32()?, scale: from.f32()? };
         let side = 1.0..=32_768.0;
         if side.contains(&w.width) && side.contains(&w.height) && (0.25..=8.0).contains(&w.scale) {
@@ -165,6 +169,9 @@ pub enum Down {
     Decoded(media::News),
     /// Of a loudspeaker.
     Speaker(SpeakerNews),
+
+    /// Of a frame of another site; `about` is its number.
+    Far(Word),
 }
 
 impl Message for Down {
@@ -186,6 +193,7 @@ impl Message for Down {
             Down::Decoder(_) => DECODER,
             Down::Decoded(news) => news.kind(),
             Down::Speaker(_) => SPEAKER,
+            Down::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
         }
     }
 
@@ -220,6 +228,7 @@ impl Message for Down {
             Down::Decoder(news) => news.write(to),
             Down::Decoded(news) => news.write(to),
             Down::Speaker(news) => news.write(to),
+            Down::Far(word) => word.write(to),
         }
     }
 
@@ -241,6 +250,8 @@ impl Message for Down {
             SOCKET => Some(Rule::bulk(SocketNews::MAX)),
             DECODER => Some(Rule::bulk(DecoderNews::MAX)),
             SPEAKER => Some(Rule::bulk(SpeakerNews::MAX)),
+            FAR => Some(Word::URGENT),
+            FAR_BULK => Some(Word::BULK),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
@@ -275,6 +286,8 @@ impl Message for Down {
             SOCKET => SocketNews::read(from).map(Down::Socket),
             DECODER => DecoderNews::read(from).map(Down::Decoder),
             SPEAKER => SpeakerNews::read(from).map(Down::Speaker),
+            FAR => Word::read(from).map(Down::Far),
+            FAR_BULK => Word::read_bulk(from).map(Down::Far),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }
@@ -330,6 +343,9 @@ pub enum Up {
     Decode(media::Order),
     /// Of a loudspeaker; `about` is a number of the page process.
     Speaker(SpeakerAct),
+
+    /// Of a frame of another site; `about` is its number.
+    Far(Word),
 }
 
 impl Message for Up {
@@ -348,6 +364,7 @@ impl Message for Up {
             Up::Decoder(_) => DECODER,
             Up::Decode(order) => order.kind(),
             Up::Speaker(_) => SPEAKER,
+            Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
         }
     }
 
@@ -374,6 +391,7 @@ impl Message for Up {
             Up::Decoder(act) => act.write(to),
             Up::Decode(order) => order.write(to),
             Up::Speaker(act) => act.write(to),
+            Up::Far(word) => word.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -392,6 +410,8 @@ impl Message for Up {
             SOCKET => Some(Rule::bulk(SocketAct::MAX)),
             DECODER => Some(Rule::bulk(DecoderAct::MAX)),
             SPEAKER => Some(Rule::bulk(SpeakerAct::MAX)),
+            FAR => Some(Word::URGENT),
+            FAR_BULK => Some(Word::BULK),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
@@ -420,6 +440,8 @@ impl Message for Up {
             SOCKET => SocketAct::read(from).map(Up::Socket),
             DECODER => DecoderAct::read(from).map(Up::Decoder),
             SPEAKER => SpeakerAct::read(from).map(Up::Speaker),
+            FAR => Word::read(from).map(Up::Far),
+            FAR_BULK => Word::read_bulk(from).map(Up::Far),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),

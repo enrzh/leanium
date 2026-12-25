@@ -541,6 +541,17 @@ pub struct Arrived {
     passages: Vec<find::Passage>,
     /// Those of the response, for [`Arrived::into_whole`].
     headers: Vec<(String, String)>,
+    /// Another process has the document; there is nothing of it here.
+    far: Option<Far>,
+}
+
+/// A frame whose document another process has, see `lean_ipc::far_frame`.
+#[derive(Clone, Debug)]
+pub(crate) struct Far {
+    /// Its number.
+    pub frame: u32,
+    /// The origin of the document, if it has one that others can have too.
+    pub origin: Option<String>,
 }
 
 impl std::fmt::Debug for Arrived {
@@ -649,6 +660,7 @@ impl Arrived {
             may_seek,
             passages,
             headers: response.headers,
+            far: None,
         })))
     }
 
@@ -686,6 +698,7 @@ impl Arrived {
             may_seek: false,
             passages: Vec::new(),
             headers: Vec::new(),
+            far: None,
         }
     }
 
@@ -696,6 +709,11 @@ impl Arrived {
 
     pub(crate) fn security(&self) -> &PageSecurity {
         &self.security
+    }
+
+    /// The frame, if its document is in another process.
+    pub(crate) fn far(&self) -> Option<Far> {
+        self.far.clone()
     }
 
     /// Which frame it is for.
@@ -2089,7 +2107,13 @@ impl<'a> PageSession<'a> {
     /// Puts what the frames of the page show into a list made from its layout.
     /// Without this, they are empty.
     pub fn nest_frames(&self, list: &mut lean_paint::DisplayList) {
-        self.services.borrow().canvases.borrow().nest_frames(list);
+        self.services.borrow().canvases.borrow().nest_frames(list, false);
+    }
+
+    /// The same with white boxes instead of black ones for the frames whose
+    /// documents are in other processes, see [`far_frames`](Self::far_frames).
+    pub fn nest_frames_on_white(&self, list: &mut lean_paint::DisplayList) {
+        self.services.borrow().canvases.borrow().nest_frames(list, true);
     }
 
     /// What the page holds.

@@ -6,13 +6,26 @@
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
 //! after that is judged by them, as are the requests that are made after it.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
+use lean_net::WsBudget;
 use lean_shell::far::{Decoders, Speakers};
 use lean_shell::security::Documents;
 
 use super::sockets::Sockets;
+
+/// What a page shares with its frames in other processes, so that these get no more
+/// for it.
+#[derive(Clone, Default)]
+pub(super) struct Common {
+    /// How many sockets and loudspeakers there are.
+    sockets: Arc<AtomicUsize>,
+    speakers: Arc<AtomicUsize>,
+    /// For what comes in at the sockets.
+    budget: Arc<WsBudget>,
+}
 
 pub(super) struct Help {
     documents: Arc<Documents>,
@@ -24,9 +37,9 @@ pub(super) struct Help {
 impl Help {
     /// For the page with these documents. `tell` sends to its process and waits for
     /// room; it returns `false` if that is gone.
-    pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
-        let sockets = Sockets::new(documents.clone(), tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(tell) }
+    pub fn new(documents: Arc<Documents>, common: Common, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+        let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
+        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell) }
     }
 
     /// Does what is for here; anything else is returned. After an error the page

@@ -13,7 +13,7 @@ use lean_sys::audio::{Samples, Speaker};
 
 use crate::media::SOUND;
 
-/// Most outputs of a page at once.
+/// Most outputs of a page at once, with its frames in other processes.
 const MOST: usize = 16;
 /// Most bytes of samples that wait for one: more than an honest page is ahead.
 const ROOM: usize = 1 << 20;
@@ -32,6 +32,23 @@ pub struct Speakers {
     tell: Option<Tell>,
     to: Option<mpsc::Sender<(u64, SpeakerAct)>>,
     waiting: Arc<AtomicUsize>,
+    count: Arc<AtomicUsize>,
+}
+
+/// The place of an output among those of the page, as long as it is there.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Place> {
+        let more = |n: usize| (n < MOST).then_some(n + 1);
+        count.fetch_update(Ordering::AcqRel, Ordering::Acquire, more).ok().map(|_| Place(count.clone()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Samples that have come and are not with the system yet.
@@ -61,6 +78,7 @@ struct Output {
     /// It plays from the first samples on.
     started: bool,
     told: u64,
+    _place: Place,
 }
 
 fn weight(act: &SpeakerAct) -> usize {
@@ -68,10 +86,10 @@ fn weight(act: &SpeakerAct) -> usize {
 }
 
 impl Speakers {
-    /// For one page. `tell` sends to its process and waits for room; it returns
-    /// `false` if that is gone.
-    pub fn new(tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Speakers {
-        Speakers { tell: Some(Box::new(tell)), to: None, waiting: Arc::default() }
+    /// For one page process. `count` is of all outputs of the page. `tell` sends to
+    /// the process and waits for room; it returns `false` if that is gone.
+    pub fn new(count: Arc<AtomicUsize>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Speakers {
+        Speakers { tell: Some(Box::new(tell)), to: None, waiting: Arc::default(), count }
     }
 
     /// Does what the page wants, without waiting. An error is one that an honest
@@ -79,9 +97,9 @@ impl Speakers {
     pub fn act(&mut self, id: u64, act: SpeakerAct) -> Result<(), String> {
         if let Some(tell) = self.tell.take() {
             let (to, from) = mpsc::channel();
-            let waiting = self.waiting.clone();
+            let (waiting, count) = (self.waiting.clone(), self.count.clone());
             let thread = std::thread::Builder::new().name("page-sound".into()).stack_size(256 << 10);
-            thread.spawn(move || play(&from, &waiting, &tell)).map_err(|e| e.to_string())?;
+            thread.spawn(move || play(&from, &waiting, &count, &tell)).map_err(|e| e.to_string())?;
             self.to = Some(to);
         }
         let more = weight(&act);
@@ -95,7 +113,7 @@ impl Speakers {
 }
 
 /// The thread.
-fn play(from: &mpsc::Receiver<(u64, SpeakerAct)>, waiting: &AtomicUsize, tell: &Tell) {
+fn play(from: &mpsc::Receiver<(u64, SpeakerAct)>, waiting: &AtomicUsize, count: &Arc<AtomicUsize>, tell: &Tell) {
     let mut all: BTreeMap<u64, Output> = BTreeMap::new();
     loop {
         // Without an output there is nothing to look after.
@@ -113,7 +131,7 @@ fn play(from: &mpsc::Receiver<(u64, SpeakerAct)>, waiting: &AtomicUsize, tell: &
         };
         for (id, act) in first.into_iter().chain(from.try_iter()) {
             waiting.fetch_sub(weight(&act), Ordering::AcqRel);
-            if one(&mut all, id, act).is_some_and(|news| !tell(id, Down::Speaker(news))) {
+            if one(&mut all, count, id, act).is_some_and(|news| !tell(id, Down::Speaker(news))) {
                 return;
             }
         }
@@ -134,19 +152,17 @@ fn play(from: &mpsc::Receiver<(u64, SpeakerAct)>, waiting: &AtomicUsize, tell: &
 }
 
 /// Does one thing, and returns what is to be said at once.
-fn one(all: &mut BTreeMap<u64, Output>, id: u64, act: SpeakerAct) -> Option<SpeakerNews> {
+fn one(all: &mut BTreeMap<u64, Output>, count: &Arc<AtomicUsize>, id: u64, act: SpeakerAct) -> Option<SpeakerNews> {
     match act {
         SpeakerAct::Open { rate, channels, volume, speed, keeps_pitch } => {
             // One with this number is silent from now on.
             all.remove(&id);
-            if all.len() >= MOST || !SOUND.load(Ordering::Relaxed) {
-                return Some(SpeakerNews::Ended);
-            }
+            let Some(place) = Place::take(count).filter(|_| SOUND.load(Ordering::Relaxed)) else { return Some(SpeakerNews::Ended) };
             let Some(mut speaker) = Speaker::open(rate, channels) else { return Some(SpeakerNews::Ended) };
             speaker.set_volume(f64::from(volume));
             speaker.set_rate(f64::from(speed), keeps_pitch);
             let queue = Queue { channels, samples: VecDeque::new() };
-            all.insert(id, Output { speaker, queue, started: false, told: 0 });
+            all.insert(id, Output { speaker, queue, started: false, told: 0, _place: place });
             return Some(SpeakerNews::Opened);
         }
         SpeakerAct::Volume(volume) => {
@@ -182,12 +198,23 @@ mod tests {
         assert_eq!(queue.read(&mut into), 0);
     }
 
+    #[test]
+    fn a_page_and_its_frames_have_so_many_together() {
+        let count = Arc::<AtomicUsize>::default();
+        let mut all: Vec<Place> = std::iter::from_fn(|| Place::take(&count)).take(2 * MOST).collect();
+        assert_eq!(all.len(), MOST);
+        all.pop();
+        assert!(Place::take(&count).is_some());
+        drop(all);
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
     /// Nothing is heard in a browser that is to be silent; the clock of the page
     /// stands in then.
     #[test]
     fn a_silent_browser_opens_nothing() {
         let (to, from) = mpsc::channel();
-        let mut speakers = Speakers::new(move |id, news| to.send((id, news)).is_ok());
+        let mut speakers = Speakers::new(Arc::default(), move |id, news| to.send((id, news)).is_ok());
         let open = SpeakerAct::Open { rate: 44_100.0, channels: 2, volume: 1.0, speed: 1.0, keeps_pitch: true };
         assert!(speakers.act(1, open).is_ok());
         assert_eq!(from.recv_timeout(Duration::from_secs(5)), Ok((1, Down::Speaker(SpeakerNews::Ended))));
