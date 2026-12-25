@@ -604,8 +604,6 @@ longhands! {
         "object-fit" object_fit: ObjectFit = ObjectFit::Fill, ObjectFit, p::object_fit;
         /// Where replaced content sits in its box.
         "object-position" object_position: Position2D = CENTER, ObjectPosition, p::position_2d;
-        /// Clip rectangle of absolutely positioned boxes.
-        "clip" clip: Option<Rc<ClipRect>> = None, Clip, p::clip_rect;
         /// Native look of form controls.
         "appearance" appearance: Appearance = Appearance::None, Appearance, p::appearance;
         /// What [`ComputedStyle::scroll`] gives, if any of it was set.
@@ -802,6 +800,8 @@ longhands! {
         "shape-image-threshold" shape_image_threshold: f32 = 0.0, ShapeImageThreshold, p::opacity;
         /// Which line of an inline block is on the line.
         "baseline-source" baseline_source: BaselineSource = BaselineSource::Auto, BaselineSource, p::baseline_source;
+        /// Clip rectangle of absolutely positioned boxes.
+        "clip" clip: Option<Rc<ClipRect>> = None, Clip, p::clip_rect;
         /// The names that the box has as an anchor for others; empty is `none`.
         "anchor-name" anchor_name: List<Rc<str>> = List::EMPTY, AnchorName, a::anchor_name;
         /// Names of anchors that end at the element.

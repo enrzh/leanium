@@ -618,7 +618,7 @@ impl<'a> Painter<'a> {
             self.clip(*id, *r);
         }
         let mut cut = false;
-        if let (Some(c), true) = (&st.rare.clip, b.has(ABS)) {
+        if let (Some(c), true) = (&st.extra().clip, b.has(ABS)) {
             let v = |l: &lean_style::LengthOrAuto, auto: f32| l.resolve(0.0).unwrap_or(auto);
             let (left, top) = (v(&c.left, 0.0), v(&c.top, 0.0));
             let turn = Turn::around(st);

@@ -453,7 +453,6 @@ fn rare(r: &mut RareStyle, z: f32) {
     line(&mut r.outline_width, z);
     r.outline_offset.zoom(z);
     r.object_position.zoom(z);
-    r.clip.zoom(z);
     if let Some(s) = &mut r.scroll {
         let s = Rc::make_mut(s);
         let margins = [
@@ -473,6 +472,7 @@ fn rare(r: &mut RareStyle, z: f32) {
     }
     let e = Rc::make_mut(r.extra.get_or_insert_default());
     e.zoom = z;
+    e.clip.zoom(z);
     e.perspective.zoom(z);
     e.perspective_origin.zoom(z);
     e.border_image_source.zoom(z);

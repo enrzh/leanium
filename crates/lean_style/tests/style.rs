@@ -337,7 +337,10 @@ fn heights_of_lines_in_all_places() {
     assert_eq!(get("a", "width"), "24px");
     assert_eq!(get("a", "height"), "67px");
     assert_eq!(get("b", "width"), "calc-size(auto, 50px + size)");
-    assert_eq!(get("b", "height"), "40px");
+    // A length as the basis stays one in the computed value.
+    assert_eq!(get("b", "height"), "calc-size(20px, 2 * size)");
+    let height = page.style("b").layout.height.clone();
+    assert_eq!(height.calc_size().unwrap().resolve(0.0, 0.0), 40.0);
     assert_eq!(get("b", "min-height"), "100px");
     assert_eq!(get("c", "line-height"), "90px");
     assert_eq!(get("c", "width"), "90px");
@@ -467,7 +470,7 @@ fn importance_right_after_a_function() {
     let s = p.style("y");
     assert_eq!((&s.layout.left, &s.layout.top), (&px(3.0), &px(2.0)));
     assert_eq!(s.text.color, Rgba::rgb(1, 2, 3));
-    assert!(s.rare.clip.is_some());
+    assert!(s.extra().clip.is_some());
     for bad in [
         "left: var(--a)!nope",
         "left: 1px!important!important",
@@ -1831,7 +1834,7 @@ fn effects_and_misc() {
         (r.object_fit, s.extra().line_clamp),
         (ObjectFit::Cover, MaxLines::Count(3))
     );
-    assert_eq!(r.clip.as_ref().unwrap().top, px(1.0));
+    assert_eq!(s.extra().clip.as_ref().unwrap().top, px(1.0));
 }
 
 #[test]
