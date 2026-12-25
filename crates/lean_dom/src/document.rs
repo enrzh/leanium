@@ -364,8 +364,8 @@ impl RecentValues {
 /// Freed node slots, attribute blocks and class lists are recycled through
 /// free lists. Dead text is reclaimed by compacting the text arena once more
 /// than half of it is dead, which keeps mutation amortised O(changed data).
-/// Interned names are never freed while the document lives; see
-/// [`Document::set_max_name_bytes`].
+/// Names of elements and attributes are never freed while the document lives,
+/// ids and classes are if there are many; see [`Document::set_max_name_bytes`].
 ///
 /// Each store is one [`PageVec`]: past 32 KB it is a mapping of its own, so
 /// dropping the document returns its memory to the OS at once.
@@ -707,29 +707,69 @@ impl Document {
 
     // ----- names -----
 
-    /// Interns a string, case-sensitively.
+    /// Interns a string, case-sensitively, for the life of the document. It is
+    /// [`Atom::EMPTY`] if the document has 4 GB of names already.
     pub fn intern(&mut self, s: &str) -> Atom {
         self.interner.intern(s)
     }
 
-    /// The size of all names, ids and classes that were ever used in this
-    /// document, which never shrinks: their text and 16 bytes for each. O(1).
+    /// The size of all names, ids and classes that this document knows: their
+    /// text, and 16 bytes for each or 4 if it is forgotten. O(1).
     pub fn name_bytes(&self) -> usize {
         self.interner.size()
     }
 
-    /// Sets the [size](Document::name_bytes) from which on ids and classes that
-    /// are new to the document do not count: the attributes have their values,
-    /// but [`Document::id`] and [`Document::classes`] leave them out, so nothing
-    /// is found by them. What the document knows already works as before, and
-    /// so do names of elements and attributes. The default is 256 MB.
+    /// Sets the [size](Document::name_bytes) at which the document forgets ids
+    /// and classes that no element has and nobody asked for, see [`Atom`]. That
+    /// is a walk over all elements, before an attribute is set, markup is
+    /// parsed or nodes are copied. The next is not before the size has doubled.
+    /// The default is 64 MB.
     pub fn set_max_name_bytes(&mut self, bytes: usize) {
-        self.interner.max_bytes = bytes;
+        self.interner.set_max_bytes(bytes);
+    }
+
+    /// How often names were forgotten. Who keeps atoms from
+    /// [`Document::peek_atom`] has to drop them when this changes.
+    pub fn name_sweeps(&self) -> u32 {
+        self.interner.sweeps
+    }
+
+    pub(crate) fn sweep_names_if_worthwhile(&mut self) {
+        if self.interner.wants_sweep() {
+            self.sweep_names();
+        }
+    }
+
+    /// Only for when all atoms in use are pinned or stored in an element.
+    #[cold]
+    fn sweep_names(&mut self) {
+        let mut used = self.interner.used();
+        // Freed elements have nothing.
+        for e in self.elements.iter() {
+            used.add(e.id);
+            for &c in self.classes.get(e.classes, e.classes_len) {
+                used.add(c);
+            }
+            for slot in self.attrs.get(e.attrs, e.attrs_len) {
+                if slot.address().is_none() {
+                    used.add(Atom(slot.value & !ATOM_VALUE));
+                }
+            }
+        }
+        self.interner.sweep(&used);
     }
 
     /// The atom for a string if this document already knows it. `None` means
-    /// that nothing in the document can have this name, id or class.
+    /// that nothing in the document can have this name, id or class. The
+    /// document keeps the string from now on; if the atom is only for a
+    /// comparison, [`Document::peek_atom`] is better.
     pub fn atom(&self, s: &str) -> Option<Atom> {
+        self.interner.lookup_pinned(s)
+    }
+
+    /// [`Document::atom`] for use before the next change of the document: after
+    /// one, the atom of an id or class may be forgotten.
+    pub fn peek_atom(&self, s: &str) -> Option<Atom> {
         self.interner.lookup(s)
     }
 
@@ -1021,6 +1061,7 @@ impl Document {
     /// A clonable shadow root is copied with all that is in it, also without
     /// `deep`.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        self.sweep_names_if_worthwhile();
         let top = self.clone_one(id);
         self.clone_inside(id, top, deep, |_, _| true);
         top
@@ -1472,7 +1513,7 @@ impl Document {
     /// The value of an attribute without a namespace, by name. Case-sensitive;
     /// HTML attribute names are stored lowercase.
     pub fn attr_by_name(&self, id: NodeId, name: &str) -> Option<&str> {
-        self.attr(id, self.atom(name)?)
+        self.attr(id, self.peek_atom(name)?)
     }
 
     /// All attributes in source order, including `id` and `class`.
@@ -1484,8 +1525,7 @@ impl Document {
         })
     }
 
-    /// The element's id. `None` if absent or empty, or if there are too many
-    /// names, see [`Document::set_max_name_bytes`].
+    /// The element's id. `None` if absent or empty.
     pub fn id(&self, id: NodeId) -> Option<Atom> {
         Some(self.element(id).id).filter(|&a| a != Atom::EMPTY)
     }
@@ -1494,6 +1534,16 @@ impl Document {
     pub fn classes(&self, id: NodeId) -> &[Atom] {
         let e = self.element(id);
         self.classes.get(e.classes, e.classes_len)
+    }
+
+    /// The text of the element's classes, in order and without duplicates: from
+    /// the attribute, so it is complete even if [`Document::classes`] is not
+    /// because the document has 4 GB of names. O(length of the attribute). For
+    /// who writes the attribute again.
+    pub fn class_names(&self, id: NodeId) -> Vec<&str> {
+        let all = self.attr(id, atoms::CLASS).unwrap_or("").split_ascii_whitespace();
+        let mut seen = HashSet::new();
+        all.filter(|&c| seen.insert(c)).collect()
     }
 
     /// Whether the element has the class (case-sensitive).
@@ -1689,6 +1739,7 @@ impl Document {
         name: Atom,
         value: &str,
     ) -> Result<(), DomError> {
+        self.sweep_names_if_worthwhile();
         let e = self.element_slot(id)?;
         steps::add(self.elements[e].attrs_len as usize);
         let key = AttrSlot::key(namespace, name);
@@ -1745,9 +1796,9 @@ impl Document {
     /// [`Document::set_attr`]. Returns whether it existed.
     pub fn remove_attr(&mut self, id: NodeId, name: &str) -> Result<bool, DomError> {
         let name = if self.is_html_element(id) {
-            self.atom(&name.to_ascii_lowercase())
+            self.peek_atom(&name.to_ascii_lowercase())
         } else {
-            self.atom(name)
+            self.peek_atom(name)
         };
         match name {
             Some(name) => self.remove_attr_ns(id, Namespace::None, name),
@@ -1819,7 +1870,7 @@ impl Document {
     /// Stores a value and updates the parsed id or class list.
     fn store_attr(&mut self, e: usize, key: u32, value: &str) -> AttrSlot {
         if key == AttrSlot::key(Namespace::None, atoms::ID) {
-            // An id that gets no atom is only a value like others.
+            // Without an atom, at 4 GB, it is only a value like others.
             let id = self.interner.intern_value(value);
             self.elements[e].id = id;
             if id != Atom::EMPTY {

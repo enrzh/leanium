@@ -1,6 +1,7 @@
 //! Interned names.
 
 use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use lean_sys::{PageString, PageVec};
@@ -13,6 +14,13 @@ use crate::steps;
 /// their strings are equal (case-sensitively). The names in [`atoms`] have the
 /// same value in every document; all other atoms are only meaningful in the
 /// document that made them.
+///
+/// An atom never comes to stand for another string. One that
+/// [`Document::intern`](crate::Document::intern) or
+/// [`Document::atom`](crate::Document::atom) returned is good for the life of the
+/// document. One that was only read from an element, as an id or a class, may
+/// be forgotten some time after no element has it: then it is the empty string
+/// and equal to no other atom, also if the same string comes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Atom(pub(crate) u32);
 
@@ -552,12 +560,14 @@ fn shared() -> &'static Shared {
     })
 }
 
-/// Default for [`Interner::max_bytes`]. Five million ids of the length of a
-/// UUID fit, more than a page may have nodes at a time in one task.
-const MAX_BYTES: usize = 256 << 20;
-/// What an atom takes besides its text: an end offset and, on average, two to
-/// three slots of the table.
-const ATOM_BYTES: usize = 16;
+/// Default for [`Interner::max_bytes`]: 1.2 million ids of the length of a UUID.
+/// Hardly any page gets there; one that makes new ids all day does every few
+/// hours, and then pays for one walk over all elements.
+const MAX_BYTES: usize = 64 << 20;
+/// What the place of an atom takes, which is never used again.
+const PLACE_BYTES: usize = 4;
+/// What an atom takes on average in the table.
+const SLOT_BYTES: usize = 12;
 
 /// Per-document interner. Static names cost it nothing; dynamic names are
 /// stored back to back in one string.
@@ -567,8 +577,28 @@ pub(crate) struct Interner {
     /// End offset in `text` of each dynamic atom.
     ends: PageVec<u32>,
     table: Table,
-    /// From this size on, attribute values do not become atoms any more.
-    pub max_bytes: usize,
+    /// One bit for each dynamic atom that somebody outside of the elements may
+    /// know, so that it has to stay.
+    pinned: Vec<AtomicU64>,
+    /// The least size at which it is worthwhile to forget atoms.
+    max_bytes: usize,
+    /// The size at which to do that next.
+    sweep_at: usize,
+    pub sweeps: u32,
+}
+
+/// The atoms that are in use, for [`Interner::sweep`].
+pub(crate) struct Used(Vec<u64>);
+
+impl Used {
+    #[inline]
+    pub fn add(&mut self, a: Atom) {
+        if let Some(i) = (a.0 as usize).checked_sub(STATIC.len()) {
+            if let Some(word) = self.0.get_mut(i / 64) {
+                *word |= 1 << (i % 64);
+            }
+        }
+    }
 }
 
 impl Default for Interner {
@@ -577,7 +607,10 @@ impl Default for Interner {
             text: PageString::default(),
             ends: PageVec::default(),
             table: Table::default(),
+            pinned: Vec::new(),
             max_bytes: MAX_BYTES,
+            sweep_at: MAX_BYTES,
+            sweeps: 0,
         }
     }
 }
@@ -636,23 +669,95 @@ impl Interner {
     }
 
     /// The size of all atoms, without what is allocated ahead.
+    #[inline]
     pub fn size(&self) -> usize {
-        self.text.len() + self.ends.len() * ATOM_BYTES
+        self.text.len() + self.ends.len() * PLACE_BYTES + self.table.used * SLOT_BYTES
     }
 
-    /// Interns an id, a class or another attribute value. Atoms stay for good
-    /// and a page can set any number of values one after the other, so beyond
-    /// `max_bytes` this only finds those that exist; for others it returns
-    /// [`Atom::EMPTY`].
-    pub fn intern_value(&mut self, s: &str) -> Atom {
-        if self.size() + s.len() + ATOM_BYTES > self.max_bytes {
-            return self.lookup(s).unwrap_or(Atom::EMPTY);
+    pub fn set_max_bytes(&mut self, bytes: usize) {
+        (self.max_bytes, self.sweep_at) = (bytes, bytes);
+    }
+
+    #[inline]
+    pub fn wants_sweep(&self) -> bool {
+        self.size() > self.sweep_at
+    }
+
+    /// Those that are pinned; the others in use are to be added.
+    pub fn used(&self) -> Used {
+        Used(self.pinned.iter().map(|w| w.load(Ordering::Relaxed)).collect())
+    }
+
+    /// Forgets the text of all atoms that are not in use. Their places are not
+    /// given to others, because there may be tables by place.
+    #[cold]
+    pub fn sweep(&mut self, used: &Used) {
+        let is_used = |i: usize| used.0.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0);
+        let mut text = PageString::default();
+        let (mut start, mut kept) = (0, 0);
+        for i in 0..self.ends.len() {
+            let end = self.ends[i] as usize;
+            // The text of one that was forgotten before is empty.
+            if end > start && is_used(i) {
+                text.push_str(self.text.get(start..end).unwrap_or(""));
+                kept += 1;
+            }
+            self.ends[i] = text.len() as u32;
+            start = end;
         }
-        self.intern(s)
+        self.text = text;
+        self.table = Table::default();
+        self.table.slots.resize(((kept + 1) * 2).next_power_of_two().max(32), 0);
+        let mut start = 0;
+        for (i, &end) in self.ends.iter().enumerate() {
+            let end = end as usize;
+            if end > start {
+                let s = self.text.get(start..end).unwrap_or("");
+                if let Err(slot) = self.table.find(Self::hash(s), |_| false) {
+                    self.table.slots[slot] = (STATIC.len() + i) as u32;
+                    self.table.used += 1;
+                }
+            }
+            start = end;
+        }
+        // If nearly all are in use, the next walk is after as many again.
+        self.sweep_at = self.max_bytes.max(2 * self.size());
+        self.sweeps = self.sweeps.wrapping_add(1);
     }
 
-    /// Interns `s`. If the 32-bit space is exhausted, returns [`Atom::EMPTY`].
+    /// Makes the atom stay for good.
+    #[inline]
+    fn pin(&self, a: Atom) {
+        let Some(i) = (a.0 as usize).checked_sub(STATIC.len()) else { return };
+        if let Some(word) = self.pinned.get(i / 64) {
+            let bit = 1 << (i % 64);
+            // Threads that style elements look names up as well.
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// [`Interner::lookup`] for somebody who may keep the atom.
+    pub fn lookup_pinned(&self, s: &str) -> Option<Atom> {
+        let found = self.lookup(s);
+        if let Some(a) = found {
+            self.pin(a);
+        }
+        found
+    }
+
+    /// Interns `s` for good. If the 32-bit space is exhausted, returns
+    /// [`Atom::EMPTY`].
     pub fn intern(&mut self, s: &str) -> Atom {
+        let a = self.intern_value(s);
+        self.pin(a);
+        a
+    }
+
+    /// Interns an id, a class or another attribute value, which only stays
+    /// while an element has it.
+    pub fn intern_value(&mut self, s: &str) -> Atom {
         if s.is_empty() {
             return Atom::EMPTY;
         }
@@ -681,6 +786,9 @@ impl Interner {
             };
         }
         self.text.push_str(s);
+        if self.ends.len() % 64 == 0 {
+            self.pinned.push(AtomicU64::new(0));
+        }
         self.ends.push(self.text.len() as u32);
         self.table.slots[slot] = index as u32;
         self.table.used += 1;
@@ -693,12 +801,16 @@ impl Interner {
     }
 
     pub fn bytes(&self) -> usize {
-        self.text.bytes_held() + self.ends.bytes() + self.table.slots.bytes()
+        self.text.bytes_held()
+            + self.ends.bytes()
+            + self.table.slots.bytes()
+            + self.pinned.capacity() * 8
     }
 
     pub fn shrink(&mut self) {
         self.text.shrink_to_fit();
         self.ends.shrink_to_fit();
+        self.pinned.shrink_to_fit();
     }
 }
 

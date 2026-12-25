@@ -474,37 +474,66 @@ fn the_result_does_not_depend_on_the_cuts() {
     }
 }
 
+/// A list of classes as text.
+fn class_text(d: &Document, id: NodeId) -> Vec<&str> {
+    d.classes(id).iter().map(|&c| d.atom_str(c)).collect()
+}
+
 #[test]
 fn values_set_one_after_the_other_do_not_stay() {
     const MAX: usize = 1 << 20;
     let mut d = Document::new();
     d.set_max_name_bytes(MAX);
-    let (el, other) = (d.create_element("p"), d.create_element("p"));
+    let [el, other, quiet] = [(); 3].map(|_| d.create_element("p"));
     d.set_attr(other, "id", "known").unwrap();
+    let known = d.atom("known").unwrap();
+    // Of these nobody but the elements knows.
+    d.set_attr(quiet, "id", "quiet").unwrap();
+    d.set_attr(quiet, "class", "one two one").unwrap();
+    let id = d.id(quiet);
+    // Asked for by a script, and then on no element.
+    let kept = d.intern("asked-for");
     // 10 MB each, as an id, in a class list and in markup.
     let long = "x".repeat(50_000);
     for i in 0..200 {
-        d.set_attr(el, "id", &format!("{i}{long}")).unwrap();
-        d.set_attr(el, "class", &format!("known {i}-{long} known {long}-{i}")).unwrap();
+        let (id, class) = (format!("{i}{long}"), format!("known {i}-{long} known {long}-{i}"));
+        d.set_attr(el, "id", &id).unwrap();
+        d.set_attr(el, "class", &class).unwrap();
+        // All are complete and found, however many there were.
+        assert!(d.id(el).is_some() && d.id(el) == d.peek_atom(&id));
+        assert!(class_text(&d, el) == d.class_names(el) && d.classes(el).len() == 3);
         for n in d.parse_fragment(el, &format!("<i id={i}_{long}>")) {
+            assert!(d.id(n).is_some());
             d.remove(n).unwrap();
         }
     }
-    // And many short ones.
-    for i in 0..100_000 {
-        d.set_attr(el, "id", &format!("i{i}")).unwrap();
+    let sweeps = d.name_sweeps();
+    assert!((20..200).contains(&sweeps), "{sweeps}");
+    // And many short ones, as an application makes them all day.
+    for i in 0..300_000 {
+        d.set_attr(el, "id", &format!("an-id-like-others-{i}")).unwrap();
+        assert!(d.id(el).is_some());
     }
-    assert!(d.name_bytes() <= MAX, "{}", d.name_bytes());
-    assert!(d.memory_usage().total() < 8 * MAX, "{:?}", d.memory_usage());
-    // The attributes are there, what is known is found, the rest is not.
-    assert_eq!((d.attr(el, atoms::ID), d.id(el)), (Some("i99999"), None));
-    assert_eq!(d.classes(el), [d.atom("known").unwrap()]);
-    assert_eq!(d.attr(el, atoms::CLASS).map(str::len), Some(100_000 + 21));
-    d.set_attr(el, "id", "known").unwrap();
-    assert_eq!((d.id(el), d.id(el).is_some()), (d.id(other), true));
-    // Names of attributes and elements still work.
-    d.set_attr(el, "data-new", "1").unwrap();
-    assert_eq!(d.attr_by_name(el, "data-new"), Some("1"));
-    let new = d.create_element("x-new");
-    assert_eq!(d.tag_name(new), Some("x-new"));
+    assert!(d.name_bytes() <= 4 * MAX, "{}", d.name_bytes());
+    assert!(d.memory_usage().total() < 16 * MAX, "{:?}", d.memory_usage());
+    assert_eq!(d.id(el).map(|a| d.atom_str(a)), Some("an-id-like-others-299999"));
+    assert_eq!((d.id(quiet), d.peek_atom("quiet")), (id, id));
+    assert_eq!((d.atom_str(id.unwrap()), class_text(&d, quiet)), ("quiet", vec!["one", "two"]));
+    assert_eq!((d.id(other), d.atom("known")), (Some(known), Some(known)));
+    assert_eq!((d.peek_atom("asked-for"), d.atom_str(kept)), (Some(kept), "asked-for"));
+    assert_eq!(d.peek_atom("an-id-like-others-7"), None);
+}
+
+#[test]
+fn many_names_in_use_are_not_looked_through_again_and_again() {
+    let mut d = Document::new();
+    d.set_max_name_bytes(10_000);
+    for i in 0..50_000 {
+        let el = d.create_element("p");
+        d.set_attr(el, "id", &format!("name-{i}")).unwrap();
+    }
+    // After each doubling.
+    assert!((5..15).contains(&d.name_sweeps()), "{}", d.name_sweeps());
+    let ids = (1..d.node_capacity()).filter_map(NodeId::from_index).filter_map(|n| d.id(n));
+    assert_eq!(ids.filter(|&a| d.atom_str(a).starts_with("name-")).count(), 50_000);
 }

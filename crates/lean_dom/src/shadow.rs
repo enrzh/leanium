@@ -1087,6 +1087,7 @@ impl Document {
         deep: bool,
         adopt: bool,
     ) -> Vec<(NodeId, NodeId)> {
+        self.sweep_names_if_worthwhile();
         let mut pairs = Vec::new();
         let mut names = HashMap::new();
         // Node, new parent, and whether to go into it.

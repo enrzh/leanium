@@ -830,6 +830,7 @@ impl Document {
         if self.kind(context) != Some(NodeKind::Element) {
             return Fragment::default();
         }
+        self.sweep_names_if_worthwhile();
         if self.is_html_element(context) {
             let budget = work_budget(limits, html.len());
             self.share_repeated_values(html.len() > SHARE_FROM);

@@ -637,7 +637,7 @@ impl Parser<'_, '_> {
             return Err(GiveUp);
         }
         // The end tag of an element whose last child's may be left out.
-        let tag = Self::lowercase(name, |n| self.doc.atom(n))?.ok_or(GiveUp)?;
+        let tag = Self::lowercase(name, |n| self.doc.peek_atom(n))?.ok_or(GiveUp)?;
         match kind_of(tag) {
             Kind::Block | Kind::List | Kind::Definitions | Kind::Pre | Kind::Form | Kind::Item
             | Kind::Definition | Kind::Button | Kind::Cell | Kind::Select => {
