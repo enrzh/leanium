@@ -315,6 +315,50 @@ fn heights_of_lines_are_a_unit() {
     assert_eq!(width("c"), Size::Length(PX(21.0)));
 }
 
+/// On the root element, for `line-height: normal`, in calculations inside of
+/// others and in `calc-size()`.
+#[test]
+fn heights_of_lines_in_all_places() {
+    let page = Page::new(
+        "<style>html { font-size: 10px; line-height: 3; width: 2lh; height: 2rlh; min-width: calc(1lh + (2rlh - 1lh) / 2) }
+         #a { font-size: 20px; line-height: normal; width: 1lh; height: calc(1px * 2 + max(1lh, calc(1rlh * 3)) - (1lh + 1px)) }
+         #b { font-size: 40px; line-height: 0.5; width: calc-size(auto, size + 2lh + calc(1rlh / 3));
+              height: calc-size(1lh, size * 2); min-height: calc(2 * calc(1lh + 1rlh)); zoom: 2 }
+         #c { line-height: calc(1lh + 2rlh); width: 1lh; --x: 3lh; height: var(--x) }
+         #d { line-height: 1e30; width: 1e30lh; height: calc(infinity * 1lh) }</style>
+         <p id=a><p id=b><p id=c><p id=d>",
+    );
+    let root = &*page.style("html");
+    let of = |s: &ComputedStyle, name: &str| property_value(s, name).unwrap();
+    assert_eq!(of(root, "width"), "60px");
+    assert_eq!(of(root, "height"), "60px");
+    assert_eq!(of(root, "min-width"), "45px");
+    let get = |id: &str, name: &str| of(&page.style(id), name);
+    assert_eq!(get("a", "width"), "24px");
+    assert_eq!(get("a", "height"), "67px");
+    assert_eq!(get("b", "width"), "calc-size(auto, 50px + size)");
+    assert_eq!(get("b", "height"), "40px");
+    assert_eq!(get("b", "min-height"), "100px");
+    assert_eq!(get("c", "line-height"), "90px");
+    assert_eq!(get("c", "width"), "90px");
+    assert_eq!(get("c", "height"), "270px");
+    let Size::Length(LengthPercentage::Length(w)) = page.style("d").layout.width else {
+        panic!("no length");
+    };
+    assert!(w.is_finite());
+
+    // The root refers to the initial line for what decides about its own.
+    let page = Page::new("<style>html { font-size: 2rlh; line-height: 1rlh; width: 1lh; height: 1rlh }</style><p id=a style='width: 1rlh'>");
+    let root = &*page.style("html");
+    assert_eq!(root.text.font_size, 38.4);
+    assert_eq!(root.text.line_height, LineHeight::Px(19.2));
+    assert_eq!(
+        (of(root, "width"), of(root, "height")),
+        ("19.2px".into(), "19.2px".into())
+    );
+    assert_eq!(of(&page.style("a"), "width"), "19.2px");
+}
+
 #[test]
 fn quirks_tables_reset_fonts() {
     let html = "<div style='font-size:30px;font-weight:bold'><table><td id=c>x";
