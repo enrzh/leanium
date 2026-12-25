@@ -19,12 +19,14 @@ fn slash(c: char, special: bool) -> bool {
 
 /// Parses `text`, against `base` if there is one.
 pub(crate) fn parse(text: &str, base: Option<&str>) -> Option<Url> {
-    let url = match base {
-        None => Url::parse(text).ok()?,
-        Some(base) => {
-            join(&Url::parse(base).ok()?, text)?
-        }
-    };
+    match base {
+        None => fit(Url::parse(text).ok()?),
+        Some(base) => join(&Url::parse(base).ok()?, text),
+    }
+}
+
+/// What the crate leaves undone.
+fn fit(url: Url) -> Option<Url> {
     // The last space before a query or fragment is escaped, so that the path
     // stays what it is when they go.
     if url.cannot_be_a_base() && url.path().ends_with(' ') {
@@ -39,7 +41,7 @@ pub(crate) fn parse(text: &str, base: Option<&str>) -> Option<Url> {
 /// `text` as a URL that may be relative to `base`.
 pub(crate) fn join(base: &Url, text: &str) -> Option<Url> {
     if let Ok(url) = base.join(text) {
-        return Some(url);
+        return fit(url);
     }
     // More slashes than two start a host too.
     let start = text.trim_start_matches(|c: char| c <= ' ');
@@ -193,7 +195,9 @@ pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
             };
             let file = parts.scheme == "file";
             // The parser would see a user, a drive or an end in these.
-            if host.contains(|c: char| c <= ' ' || "@/\\?#".contains(c) || file && c == '|')
+            // Only an opaque host may have other controls than these.
+            let control = |c: char| c == ' ' || c == '\0' || is_special && c < ' ';
+            if host.contains(|c: char| control(c) || "@/\\?#".contains(c) || file && c == '|')
                 || port.is_some() && (file || host.is_empty() || part == "hostname")
             {
                 return None;
@@ -202,7 +206,7 @@ pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
             if host.is_empty() && (is_special && !file || bound) {
                 return None;
             }
-            parts.host = Some(host.to_owned());
+            parts.host = Some(if is_special { host.to_owned() } else { escape(host, |_| false) });
             // A port that is none leaves the old one, and the host changes.
             if let Some(port) = port.and_then(port_of) {
                 parts.port = Some(port);
@@ -212,8 +216,11 @@ pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
             if !parts.may_have_user() {
                 return None;
             }
-            parts.port = if clean.is_empty() {
+            // Nothing but tabs and line breaks changes nothing.
+            parts.port = if value.is_empty() {
                 None
+            } else if clean.is_empty() {
+                return None;
             } else {
                 Some(port_of(&clean)?)
             };
@@ -300,6 +307,10 @@ mod tests {
             ("http://h/p?q#f", "search", "", "http://h/p#f"),
             ("http://h/p?q", "hash", "#a b", "http://h/p?q#a%20b"),
             ("data:a  #f", "hash", "", "data:a %20"),
+            ("a://h:8/p", "port", "\n\t", "a://h:8/p"),
+            ("a://h:8/", "host", "te\u{1f}st:9", "a://te%1Fst:9/"),
+            ("a://h/", "hostname", "\u{1f}test", "a://%1Ftest/"),
+            ("http://h/", "host", "te\u{1f}st", "http://h/"),
         ] {
             let url = parse(url, None).unwrap();
             let got = set(&url, part, value).unwrap_or(url);
@@ -308,6 +319,8 @@ mod tests {
         let joined = |text, base| parse(text, Some(base)).map(|u| u.to_string());
         assert_eq!(joined("///test", "http://a/b").as_deref(), Some("http://test/"));
         assert_eq!(joined("//", "http://a/b"), None);
+        let opaque = joined("non-special:opaque  ?hi", "about:blank");
+        assert_eq!(opaque.as_deref(), Some("non-special:opaque %20?hi"));
     }
 
     /// Whatever is set to whatever: the parts must fit the text.
