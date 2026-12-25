@@ -103,6 +103,8 @@ pub struct Shared {
     pub session: SessionOptions,
     /// The user wants less motion at the moment.
     pub reduces_motion: AtomicBool,
+    /// The system is in dark mode at the moment.
+    pub dark: AtomicBool,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
 }
@@ -391,6 +393,7 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     let mut options = shared.session.clone();
     options.load.viewport = viewport;
     options.reduced_motion = shared.reduces_motion.load(Ordering::Acquire);
+    options.dark = shared.dark.load(Ordering::Acquire);
     options.load.tab = storage;
     let special = pages::builtin(&to.url).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {

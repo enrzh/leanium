@@ -151,6 +151,9 @@ pub struct SessionOptions {
     /// The user wants less motion, as pages see it in
     /// `prefers-reduced-motion`. [`Command::ReduceMotion`] tells of changes.
     pub reduced_motion: bool,
+    /// The system is in dark mode, as pages see it in `prefers-color-scheme`.
+    /// [`Command::DarkMode`] tells of changes.
+    pub dark: bool,
 }
 
 impl Default for SessionOptions {
@@ -167,6 +170,7 @@ impl Default for SessionOptions {
             refreshes: 0,
             animations: true,
             reduced_motion: false,
+            dark: false,
         }
     }
 }
@@ -248,6 +252,8 @@ impl Cancel {
 pub enum Command {
     /// Whether the user wants less motion.
     ReduceMotion(bool),
+    /// Whether the system is in dark mode.
+    DarkMode(bool),
     /// The window is minimized or covered, or not any more.
     Covered(bool),
     /// The pointer moved or a button changed.
@@ -1074,6 +1080,7 @@ impl<'a> PageSession<'a> {
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
         cx.reduced_motion = options.reduced_motion;
+        cx.color_scheme = presence::scheme(options.dark);
         let cookies = options.script_cookies.clone();
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
@@ -2001,6 +2008,9 @@ impl<'a> PageSession<'a> {
             // Not worth to thaw a page for.
             return self.reduce_motion(on);
         }
+        if let Command::DarkMode(on) = command {
+            return self.dark_mode(on);
+        }
         if let Command::Covered(on) = command {
             return self.cover(on);
         }
@@ -2012,7 +2022,7 @@ impl<'a> PageSession<'a> {
             self.touch(now);
         }
         match command {
-            Command::ReduceMotion(_) | Command::Covered(_) => {}
+            Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {

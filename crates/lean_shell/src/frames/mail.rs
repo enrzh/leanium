@@ -76,6 +76,7 @@ pub(crate) enum Order {
     Visible(bool),
     /// The window was covered or uncovered.
     Covered(bool),
+    DarkMode(bool),
     Freeze,
     ReduceMotion(bool),
     /// The keyboard comes with Tab, and whether backwards; or it leaves.
@@ -208,6 +209,7 @@ impl Mailbox {
                     | (Order::Shown(_), Order::Shown(_))
                     | (Order::ReduceMotion(_), Order::ReduceMotion(_))
                     | (Order::Covered(_), Order::Covered(_))
+                    | (Order::DarkMode(_), Order::DarkMode(_))
                     | (Order::Go(_), Order::Go(_))
             )
         };
@@ -226,7 +228,7 @@ impl Mailbox {
         }
         if s.orders.len() >= MAX_ORDERS {
             // Of the others, there are only a few.
-            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::Covered(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::Covered(_) | Order::DarkMode(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
             if let Some(i) = s.orders.iter().position(input) {
                 s.orders.remove(i);
             }

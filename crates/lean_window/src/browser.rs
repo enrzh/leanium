@@ -755,7 +755,7 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), pages: Arc::default() };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), pages: Arc::default() };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, saved.crashes));
@@ -948,6 +948,19 @@ impl Browser {
             let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
             for p in pages {
                 p.send(Command::ReduceMotion(on));
+            }
+        }
+    }
+
+    /// Whether the system is in dark mode, which all pages are told.
+    pub fn set_dark_mode(&mut self, on: bool) {
+        if self.shared.dark.swap(on, Ordering::AcqRel) == on {
+            return;
+        }
+        for t in &self.tabs {
+            let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
+            for p in pages {
+                p.send(Command::DarkMode(on));
             }
         }
     }

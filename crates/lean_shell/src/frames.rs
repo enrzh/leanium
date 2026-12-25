@@ -785,6 +785,15 @@ impl Frames {
         }
     }
 
+    pub fn dark_mode(&mut self, on: bool) {
+        if let Some(launch) = &mut self.launch {
+            launch.options.dark = on;
+        }
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::DarkMode(on));
+        }
+    }
+
     pub fn reduce_motion(&mut self, on: bool) {
         if let Some(launch) = &mut self.launch {
             launch.options.reduced_motion = on;
