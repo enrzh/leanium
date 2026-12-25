@@ -470,7 +470,10 @@ pub struct Tree {
     /// also for boxes that are gone.
     pub made: usize,
     /// The tracks of grid containers, by box.
-    pub grids: HashMap<u32, Rc<Tracks>>,
+    /// The number is what they count in `kept`.
+    pub grids: HashMap<u32, (Rc<Tracks>, u32)>,
+    /// All these numbers together.
+    pub kept: usize,
     /// What subgrids take from the grids around them, by box.
     pub shared: HashMap<u32, Rc<crate::subgrid::Shared>>,
     /// A flex or grid item has an `order`.
@@ -596,6 +599,13 @@ impl Tree {
         }
     }
 
+    /// Forgets where the tracks of a grid are.
+    pub fn drop_tracks(&mut self, id: u32) {
+        if let Some((_, weight)) = self.grids.remove(&id) {
+            self.kept -= weight as usize;
+        }
+    }
+
     pub fn collapsed_border(&self, id: u32) -> Option<&CollapsedBorder> {
         near(&self.collapsed, id)
     }
@@ -630,7 +640,11 @@ impl Tree {
             + self.trims.capacity() * 7
             + self.hidden.capacity() * 5
             + self.dots.capacity() * 13
-            + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
+            + self
+                .grids
+                .values()
+                .map(|g| track_bytes(&g.0))
+                .sum::<usize>()
             + self.shared.values().map(|s| s.bytes()).sum::<usize>()
     }
 

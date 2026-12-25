@@ -2573,7 +2573,7 @@ impl<'a> Update<'a> {
             let b = *b;
             match b.kind {
                 Kind::Grid => {
-                    self.r.tree.grids.remove(&id);
+                    self.r.tree.drop_tracks(id);
                     self.r.tree.shared.remove(&id);
                 }
                 Kind::Text => drop(self.r.tree.pieces.remove(&id)),

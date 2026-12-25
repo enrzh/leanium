@@ -47,8 +47,8 @@ pub const MAX_NAMES: usize = 200_000;
 pub const MAX_NAME: usize = 1_000;
 /// The most areas of a grid.
 pub const MAX_AREAS: usize = 2_000;
-/// What the tracks of all grids that are kept may take together, more or less:
-/// see [`Container::keep`].
+/// Half of what the tracks of all grids that are kept may take together, more
+/// or less: see [`Container::keep`].
 const MAX_KEPT: usize = if cfg!(test) { 400_000 } else { 4_000_000 };
 /// The most tracks, and names of lines, of a grid together with all grids
 /// around it. All of them are in memory while the innermost one is laid out,
@@ -255,17 +255,19 @@ impl Container<'_, '_> {
 
     /// Keeps where the tracks are for boxes out of the flow and for scripts.
     /// If there are many grids, those with very many tracks and names are left
-    /// out: 4,000 of them after 1,000 grids, 500 after 8,000. Boxes out of the
-    /// flow are placed there as if the container was no grid.
+    /// out: 4,000 of them after 1,000 grids, 500 after 8,000, and all when there
+    /// is no more room. Boxes out of the flow are placed there as if the
+    /// container was no grid.
     fn keep(&mut self, weight: usize, tracks: Tracks) {
         let areas = self.style.grid_template_areas.as_ref();
         let weight = weight + areas.map_or(0, |a| a.areas.len() * 8);
-        let grids = &mut self.engine.t.grids;
-        if weight > (MAX_KEPT / (1 + grids.len())).max(500) {
-            grids.remove(&self.id);
-            return;
+        let t = &mut *self.engine.t;
+        t.drop_tracks(self.id);
+        let most = (MAX_KEPT / (1 + t.grids.len())).max(500);
+        if weight <= most.min((2 * MAX_KEPT).saturating_sub(t.kept)) {
+            t.kept += weight;
+            t.grids.insert(self.id, (Rc::new(tracks), weight as u32));
         }
-        grids.insert(self.id, Rc::new(tracks));
     }
 }
 

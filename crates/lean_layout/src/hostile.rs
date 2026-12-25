@@ -437,7 +437,7 @@ fn very_many_names_of_lines() {
     assert_eq!(p.rect("x").x, 1.0);
     assert_eq!(p.rect("z").x, 2.0);
     for t in p.out.tree.grids.values() {
-        let Tracks::Grid(t) = &**t else { continue };
+        let Tracks::Grid(t) = &*t.0 else { continue };
         let all: usize = t.columns.iter_line_names().map(|n| n.len()).sum();
         assert!(all <= MAX_NAMES);
     }
@@ -476,7 +476,7 @@ fn very_many_tracks_in_very_many_grids() {
         Tracks::Grid(t) => t.columns.positions.len(),
         Tracks::Lanes(_) => 0,
     };
-    let all: Vec<usize> = p.out.tree.grids.values().map(|t| tracks(t)).collect();
+    let all: Vec<usize> = p.out.tree.grids.values().map(|t| tracks(&t.0)).collect();
     assert!(all.iter().all(|n| *n == 10_000));
     // There is less room in tests.
     assert!((30..=40).contains(&all.len()), "{}", all.len());
@@ -770,4 +770,16 @@ fn text_from_the_style_in_many_updates() {
     for p in all {
         set(&mut live, p, "a");
     }
+}
+
+/// Grids with few enough tracks one by one.
+#[test]
+fn some_tracks_in_very_many_grids() {
+    let grid = "<div style='display:grid;grid-template-columns:repeat(450,1px)'></div>";
+    let p = page(&grid.repeat(3_000));
+    let t = &p.out.tree;
+    let all: usize = t.grids.values().map(|g| g.1 as usize).sum();
+    assert_eq!(all, t.kept);
+    // There is less room in tests.
+    assert!((799_000..=800_000).contains(&all), "{all}");
 }

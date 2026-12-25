@@ -102,7 +102,7 @@ impl LayoutResult {
                 return text;
             }
         }
-        let tracks = self.tree.grids.get(&id)?;
+        let (tracks, _) = self.tree.grids.get(&id)?;
         let text = match (&**tracks, rows) {
             (Tracks::Grid(t), true) => t.grid_template_rows(1.0),
             (Tracks::Grid(t), false) => t.grid_template_columns(1.0),
