@@ -195,6 +195,7 @@ impl FarPage {
                 News::Popup(popup) => FarNews::Update(Update::Popup(popup)),
                 News::Clipboard(text) => FarNews::Update(Update::Clipboard(text)),
                 News::Key(key, mods) => FarNews::Unused(Command::Key { key, mods, down: true, paste: None }),
+                News::Travel(by) => FarNews::Word(Word::Travel(by)),
                 News::Out(back) => FarNews::Word(Word::Out(back)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),

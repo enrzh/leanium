@@ -40,8 +40,9 @@
 //!   is the color of the page;
 //! * fill the screen, or send a form with files to another page;
 //! * be searched, or printed with the page;
-//! * go back in its own history to a document of another site, and lead other
-//!   frames of the page than itself elsewhere.
+//! * lead other frames of the page than itself elsewhere;
+//! * find all of its history again: of each stay in another process there is the last
+//!   document, and the page's own buttons to go back do not go through frames.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|

@@ -230,6 +230,7 @@ fn words_about_far_frames() {
         Word::Choose(Some(1)),
         Word::Taken,
         Word::State(state),
+        Word::Travel(-2),
         Word::Out(false),
         Word::Tell(Tell::KeyDefault),
         Word::List(None),

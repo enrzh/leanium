@@ -229,6 +229,8 @@ impl PageSession<'_> {
             }
             News::Open(to) => self.updates.push(Update::Navigate { to, new_tab: true, replace: false }),
             News::Save(what) => self.updates.push(Update::Save(what)),
+            // Not for a frame to say yet.
+            News::Travel(_) => {}
             News::Console(text) => self.updates.push(Update::Console(text)),
         }
     }

@@ -174,6 +174,9 @@ pub enum Word {
     /// page: its own. From a frame: those in it. To a frame: all. To what is around
     /// a frame: those in that.
     Around(Vec<Near>),
+    /// Go so many entries back or on in the history of the frame. From the frame: more
+    /// than its process knows. To what is around it: more than the browser knows.
+    Travel(i32),
     /// Nobody needs the frame any more.
     Close,
 
@@ -419,6 +422,10 @@ impl Word {
                 to.u8(17);
                 state.write(to);
             }
+            Word::Travel(by) => {
+                to.u8(18);
+                to.i32(*by);
+            }
             Word::Out(back) => flag(to, 19, *back),
             Word::Tell(tell) => {
                 to.u8(20);
@@ -479,6 +486,7 @@ impl Word {
             15 => Word::Choose(from.option(Reader::u32)?),
             16 => Word::Taken,
             17 => Word::State(State::read(from)?),
+            18 => Word::Travel(from.i32()?),
             19 => Word::Out(from.bool()?),
             20 => Word::Tell(Tell::read(from)?),
             21 => Word::List(from.option(List::read)?),

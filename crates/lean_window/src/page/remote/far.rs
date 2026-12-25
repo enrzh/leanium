@@ -34,6 +34,7 @@ use crate::far_page::{ground, Under};
 
 mod favors;
 mod nest;
+mod past;
 
 /// Most processes for frames of one page, and of all pages.
 const MAX_SITES: usize = 8;
@@ -81,6 +82,8 @@ enum To {
     New(u32, Option<u32>),
     /// One that goes on: its process, and its room there.
     Old(u32, u32),
+    /// The one with this number, which goes to an entry of its history.
+    Back(u32, usize),
 }
 
 /// A document that has come for a frame.
@@ -112,9 +115,13 @@ impl Dock {
                 (number, To::New(number, holder))
             }
         };
+        self.leave(to, away);
+        Some(number)
+    }
+
+    fn leave(&self, to: To, away: Away) {
         self.landings().push(Landing { to, away });
         ring(&self.mailbox);
-        Some(number)
     }
 
     fn number(&self) -> u32 {
@@ -185,6 +192,8 @@ struct Frame {
     hover: Option<Update>,
     /// The scrollbars and players in it, relative to it.
     marks: Overlay,
+    /// Where it was in other processes than that around it.
+    past: past::Past,
 }
 
 impl Frame {
@@ -317,6 +326,7 @@ impl Far {
             match to {
                 To::New(number, holder) => self.begin(number, holder, away),
                 To::Old(site, room) => self.go_on(site, room, away),
+                To::Back(number, at) => self.come_back(number, at, away),
             }
         }
     }
@@ -358,6 +368,7 @@ impl Far {
             inner: Vec::new(),
             told_inner: Vec::new(),
             marks: Overlay::default(),
+            past: past::Past::default(),
             recent: VecDeque::new(),
             keys: VecDeque::new(),
             copies: false,
@@ -367,7 +378,10 @@ impl Far {
         self.frames.insert(number, frame);
         match away.landed {
             Ok(_) if depth > MAX_DEPTH => self.fail(number, "it is too deep inside of others"),
-            Ok(landed) => self.settle(number, landed),
+            Ok(landed) => {
+                self.note(number, None, &landed);
+                self.settle(number, landed);
+            }
             Err(why) => self.fail(number, &why),
         }
     }
@@ -375,6 +389,14 @@ impl Far {
     /// A frame has led itself to another site.
     fn go_on(&mut self, site: u32, room: u32, away: Away) {
         let Some(number) = self.find(site, room) else { return };
+        if let Ok(landed) = &away.landed {
+            self.note(number, None, landed);
+        }
+        self.show_next(number, away);
+    }
+
+    /// Shows another document in a frame.
+    fn show_next(&mut self, number: u32, away: Away) {
         self.close(number);
         let around = self.holder_of(number).map(|h| h.0);
         let home = |landed: &Landed| around.as_ref().is_some_and(|a| a.is_of_home(&landed.judge));
@@ -897,6 +919,7 @@ impl Far {
                 self.arrive();
                 self.places(Some(number), places);
             }
+            Word::Travel(by) => self.travel(number, by),
             Word::Out(back) => {
                 if self.focus == Some(number) {
                     self.focus = frame.parent;

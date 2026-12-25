@@ -60,6 +60,30 @@ impl Embedder {
     pub fn depth(&self) -> usize {
         1 + self.judge.security.framing.as_ref().map_or(0, |f| f.hosts().count())
     }
+
+    /// Fetches a document again that was in the frame before, for its history. It may
+    /// have moved to another site, and what is around the frame is asked as at first.
+    /// Who has led there is not known any more, so it is a stranger.
+    pub fn again(&self, url: &str) -> Result<Landed, String> {
+        let security = &self.judge.security;
+        let embedding = Embedding::new(&security.silent(), None).within(&Confinement::from_words(&self.sandbox));
+        let nowhere = Url::parse("data:,").map_err(|e| e.to_string())?;
+        let by = Initiator { sandbox: security.tab().clone(), may_save: false, ..Initiator::again(nowhere, security.space()) };
+        let to = Navigation { url: url.to_owned(), initiator: Some(by), ..Navigation::default() };
+        let reply = Arrived::fetch_for(&self.judge.client, &to, SessionOptions::default(), Some(&embedding), CancelHandle::new());
+        match reply {
+            Ok(Reply::Page(arrived)) => landed_of(*arrived, self.sandbox.clone()),
+            Ok(_) => Err("it is no page".into()),
+            Err(why) => Err(why.to_string()),
+        }
+    }
+}
+
+fn landed_of(arrived: Arrived, sandbox: Vec<String>) -> Result<Landed, String> {
+    let judge = arrived.judge();
+    let (whole, referrer) = arrived.into_framed(MAX_DOCUMENT)?;
+    check_headers(&whole.headers)?;
+    Ok(Landed { judge, whole, sandbox, referrer })
 }
 
 /// A document of another site than the process that has asked for it.
@@ -295,10 +319,7 @@ impl Documents {
             Ok(Reply::Page(arrived)) => {
                 let own = arrived.judge();
                 let origin = Some(own.security.origin()).filter(|o| !o.is_opaque()).map(Origin::to_string).unwrap_or_default();
-                let landed = arrived.into_framed(MAX_DOCUMENT).and_then(|(whole, referrer)| {
-                    check_headers(&whole.headers)?;
-                    Ok(Landed { judge: own, whole, sandbox: around.sandbox.clone(), referrer })
-                });
+                let landed = landed_of(*arrived, around.sandbox.clone());
                 return self.send_away(Away { from, around, landed, origin }, asked);
             }
             // Nothing changes, there as here.

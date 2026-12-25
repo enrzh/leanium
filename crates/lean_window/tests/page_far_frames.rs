@@ -18,7 +18,8 @@ const SIZE: (u32, u32) = (600, 400);
 /// Cookies that the server was sent, by path.
 type Sent = Arc<Mutex<Vec<(String, String)>>>;
 
-/// Path, more headers and body. `NEAR` and `FAR` are the server by its two names.
+/// Path, more headers and body. `NEAR`, `FAR` and `THIRD` are the server by its
+/// names, each a site.
 type Pages = &'static [(&'static str, &'static str, &'static str)];
 
 fn serve(pages: Pages, sent: Sent) -> String {
@@ -38,7 +39,7 @@ fn serve(pages: Pages, sent: Sent) -> String {
                 let cookie = head.iter().find_map(|l| l.split_once(": ").filter(|h| h.0.eq_ignore_ascii_case("cookie")));
                 sent.lock().unwrap().push((path.clone(), cookie.map_or(String::new(), |c| c.1.to_owned())));
                 let (status, more, body) = pages.iter().find(|p| p.0 == path).map_or(("404 X", "", ""), |p| ("200 OK", p.1, p.2));
-                let body = body.replace("NEAR", &near).replace("FAR", &far);
+                let body = body.replace("NEAR", &near).replace("FAR", &far).replace("THIRD", &format!("http://third.localhost:{port}"));
                 let body = format!("<!doctype html><style>*{{margin:0;border:0}} iframe{{display:block}}</style>{body}");
                 let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: text/html; charset=utf-8\r\n{more}");
                 let _ = write!(stream, "{head}content-length: {}\r\n\r\n{body}", body.len());
@@ -390,7 +391,7 @@ fn far_frames_are_only_so_deep() {
 
 const ASKS: Pages = &[
     ("/", "", "<title>-</title><iframe id=f src='FAR/asks' width=300 height=200></iframe>
-        <iframe src='FAR/boxed' sandbox='allow-scripts' width=200 height=200></iframe><script>
+        <iframe src='FAR/boxed' sandbox='allow-scripts' width=200 height=100></iframe><script>
         onmessage = (e) => document.title = e.data</script>"),
     // Nothing of this comes to anything before there is a click.
     ("/asks", "", "<input id=i type=file style='display:none'><a id=a download='made.txt'></a><script>
@@ -435,29 +436,53 @@ fn a_far_frame_asks_only_after_a_click_in_it() {
     assert_eq!(std::fs::read_to_string(&made).unwrap(), "asked");
     assert_eq!(t.b.downloads().rows().len(), 1);
     // The sandbox forbids it, click or not.
-    t.click(350.0, 20.0);
+    t.click(20.0, 220.0);
     t.titled("boxed false");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 const MARKED: Pages = &[
-    ("/", "", "<title>-</title><iframe src='FAR/long' width=300 height=200></iframe><iframe src='/long' width=200 height=200></iframe>"),
-    ("/long", "", "<body style='background:#fff'><video controls style='position:absolute;left:0;top:100px;width:200px;height:80px'></video><div style='height:2000px'>"),
+    ("/", "", "<title>-</title><iframe src='FAR/long' width=300 height=140></iframe><iframe src='/long' width=300 height=140></iframe>"),
+    ("/long", "", "<body style='background:#fff'><video controls style='position:absolute;left:0;top:60px;width:200px;height:60px'></video><div style='height:2000px'>"),
 ];
 
 #[test]
 fn the_window_draws_scrollbars_and_players_in_frames() {
     let mut t = Bench::open(MARKED);
-    let right = t.eval("document.querySelectorAll('iframe')[1].getBoundingClientRect().left").parse::<f32>().unwrap() as u32;
     // The bar of the controls, over white.
-    t.colored((2, 150), 0x33_3333);
-    t.colored((right + 2, 150), 0x33_3333);
+    t.colored((2, 90), 0x33_3333);
+    t.colored((2, 230), 0x33_3333);
     t.colored((290, 60), 0xff_ffff);
     t.b.pointer_moved(250.0, 50.0 + HEIGHT);
     t.step();
     t.b.scroll_pixels(0.0, 40.0, Instant::now());
     // It moves with the frame, and the end of that has a scrollbar.
-    t.colored((2, 110), 0x33_3333);
-    let seen = |t: &mut Bench| (0..200).flat_map(|y| (286..300).map(move |x| (x, y))).any(|(x, y)| t.pixels[((y + HEIGHT as u32) * SIZE.0 + x) as usize] & 0xff_ffff != 0xff_ffff);
+    t.colored((2, 50), 0x33_3333);
+    let seen = |t: &mut Bench| (0..140).flat_map(|y| (286..300).map(move |x| (x, y))).any(|(x, y)| t.pixels[((y + HEIGHT as u32) * SIZE.0 + x) as usize] & 0xff_ffff != 0xff_ffff);
     t.until("the scrollbar", seen);
+}
+
+const HISTORY: Pages = &[
+    ("/", "", "<title>-</title><iframe src='/start' width=300 height=200></iframe><script>onmessage = (e) => document.title = e.data</script>"),
+    ("/start", "", "<script>parent.postMessage('start', '*'); onclick = () => location = 'FAR/one'</script>"),
+    ("/one", "", "<script>parent.postMessage('one', '*'); onclick = () => location = 'THIRD/two'; onmessage = () => history.back()</script>"),
+    ("/two", "", "<script>parent.postMessage('two', '*'); onmessage = () => history.back()</script>"),
+];
+
+#[test]
+fn a_frame_goes_back_over_changes_of_site() {
+    let mut t = Bench::open(HISTORY);
+    t.titled("start");
+    t.click(50.0, 50.0);
+    t.titled("one");
+    t.click(50.0, 50.0);
+    t.titled("two");
+    let back = "frames[0].postMessage('back', '*'); 0";
+    t.eval(back);
+    t.titled("one");
+    t.eval(back);
+    // That is in the process of the page again.
+    t.titled("start");
+    t.eval("frames[0].history.forward(); 0");
+    t.titled("one");
 }

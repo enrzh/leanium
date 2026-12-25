@@ -15,7 +15,7 @@ use crate::download::{Offer, Save};
 use crate::engine::Js;
 use crate::options::Viewport;
 use crate::page::PageError;
-use crate::security::{Origin, PageSecurity};
+use crate::security::{Embedding, Origin, PageSecurity};
 use crate::session::{Arrived, Command, FullscreenAnswer, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
 mod far;
@@ -309,6 +309,22 @@ impl State {
     /// history at any time, and what is not there any more is no place to go to.
     fn has(&self, target: &Target) -> bool {
         !matches!(target.step, Step::To(number) if self.place(number).is_none())
+    }
+
+    /// What leads to another entry, if it is still there. Nothing is sent twice.
+    fn back(&self, by: i32, embedding: &Embedding) -> Option<Target> {
+        let at = usize::try_from(self.at as i64 + i64::from(by)).ok()?;
+        let entry = self.past.get(at).filter(|_| by != 0)?;
+        let inline = match &entry.inline {
+            Some(kept) => Some(kept.upgrade()?),
+            None => None,
+        };
+        let embedding = match entry.maker.as_ref().filter(|_| inline.is_some()) {
+            Some(maker) => embedding.clone().made_by(maker, None),
+            None => embedding.clone(),
+        };
+        let to = Navigation { post: None, ..entry.to.clone() };
+        Some(Target { to, inline, maker: entry.maker.clone(), step: Step::To(entry.number), embedding })
     }
 
     /// Another document begins.
@@ -828,9 +844,14 @@ impl Page {
                         birth.keep(state);
                     }
                     Update::Travel(by) => {
-                        // Not beyond the first one: that is the history of the page.
-                        let to = usize::try_from(state.at as i64 + i64::from(by)).ok();
-                        let Some((to, entry)) = to.and_then(|i| Some((i, state.past.get(i)?))) else { continue };
+                        let to = state.at as i64 + i64::from(by);
+                        let at = usize::try_from(to).ok();
+                        let Some((to, entry)) = at.and_then(|i| Some((i, state.past.get(i)?))) else {
+                            // As far as it goes here, and the rest elsewhere.
+                            let beyond = if to < 0 { to } else { to - state.past.len() as i64 + 1 };
+                            self.mail.news(News::Travel(i32::try_from(beyond).unwrap_or(by)));
+                            continue;
+                        };
                         let inline = entry.inline.as_ref().map(Weak::upgrade);
                         if entry.document != state.next && matches!(inline, Some(None)) {
                             self.mail.news(News::Console("Warn: a frame stays as it is: what was there before took too much room to be kept".into()));

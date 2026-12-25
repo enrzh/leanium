@@ -216,6 +216,13 @@ impl Birth {
                     // In the process of a far frame, that one is told of all.
                     Word::Around(all) if !group.is_far() => group.put_into(me, document, spots(all)),
                     Word::Out(back) => mail.news(News::Out(back)),
+                    // Back to what was here before the frame went away.
+                    Word::Travel(by) => {
+                        if let Some(target) = state.back(by, &target.embedding) {
+                            state.lead(target);
+                            mail.poke();
+                        }
+                    }
                     Word::Letter(letter) => {
                         let wire::Letter { from, to, origin, target, port, text, .. } = *letter;
                         group.post(to, Letter { from, origin, target, port, text });

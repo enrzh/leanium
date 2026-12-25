@@ -125,6 +125,9 @@ pub(crate) enum News {
     Key(Key, Mods),
     /// The keyboard leaves it with Tab, and whether backwards.
     Out(bool),
+    /// So far beyond the ends of its history. In a frame of the page, that would be the
+    /// history of the page.
+    Travel(i32),
     /// A new tab.
     Open(Navigation),
     /// Something to be saved.
