@@ -14,6 +14,7 @@
 //! - [`table`]: questions, streams and documents by numbers that are given once,
 //!   and how much a stream may send.
 //! - [`scene`]: what a page looks like, and its tiles.
+//! - [`still`]: the first messages of a page process.
 //! - [`helper`]: starts and ends the process.
 //!
 //! What this cannot do: whether a message is *allowed* depends on what the
@@ -30,6 +31,7 @@ pub mod frame;
 pub mod helper;
 pub mod link;
 pub mod scene;
+pub mod still;
 pub mod table;
 pub mod wire;
 

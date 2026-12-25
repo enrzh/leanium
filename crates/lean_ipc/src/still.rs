@@ -1,0 +1,234 @@
+//! A page as still pictures: the first messages of [`Role::Page`](crate::Role).
+//!
+//! The browser fetches the document and hands it over; the page process lays it
+//! out, runs its first scripts and paints rows of tiles, each as wide as the
+//! page, when they are asked for. There is no input yet. It is a step to the
+//! messages of [`scene`](crate::scene), whose pictures it uses.
+//!
+//! ```text
+//! browser                               page process
+//!   Open, Data ... ------------------->   as many bytes as Open says
+//!            <------------------------   Laid
+//!   Row  ---- about row + 1 --------->
+//!            <------------------------   Head, Piece ... | Nothing
+//!   Resize -------------------------->   Laid
+//! ```
+
+use crate::frame::{Message, Rule};
+use crate::scene::News;
+use crate::wire::{Fault, Reader, Writer};
+use crate::FIRST_OWN;
+
+/// Longest piece of a document.
+pub const MAX_DATA: usize = 64 << 10;
+/// Longest document.
+pub const MAX_DOCUMENT: usize = 8 << 20;
+/// Widest page that is painted, in device pixels.
+pub const MAX_WIDTH: u32 = 8192;
+/// Highest page that is laid out, in device pixels.
+pub const MAX_HEIGHT: u32 = 1 << 24;
+const MAX_URL: usize = 64 << 10;
+const MAX_TEXT: usize = 4096;
+const MAX_HEADERS: usize = 16;
+const MAX_HEADER: usize = 16 << 10;
+
+const OPEN: u16 = FIRST_OWN + 32;
+const DATA: u16 = FIRST_OWN + 33;
+const ROW: u16 = FIRST_OWN + 34;
+const RESIZE: u16 = FIRST_OWN + 35;
+const LAID: u16 = FIRST_OWN + 32;
+
+fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
+    from.text(max, what).map(str::to_owned)
+}
+
+/// The window that a page is laid out for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    /// Width in CSS px.
+    pub width: f32,
+    /// Height in CSS px.
+    pub height: f32,
+    /// Device pixels per CSS px.
+    pub scale: f32,
+}
+
+impl Window {
+    fn write(self, to: &mut Writer) {
+        to.f32(self.width);
+        to.f32(self.height);
+        to.f32(self.scale);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Window, Fault> {
+        let w = Window { width: from.f32()?, height: from.f32()?, scale: from.f32()? };
+        let side = 1.0..=32_768.0;
+        if side.contains(&w.width) && side.contains(&w.height) && (0.25..=8.0).contains(&w.scale) {
+            Ok(w)
+        } else {
+            Err(Fault::Value("window"))
+        }
+    }
+}
+
+/// A document to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Open {
+    /// Its address after redirects.
+    pub url: String,
+    /// How it is parsed, as `lean_shell` numbers it.
+    pub kind: u8,
+    /// The encoding that the response named.
+    pub charset: Option<String>,
+    /// The headers of the response that restrict the page.
+    pub headers: Vec<(String, String)>,
+    /// The window.
+    pub window: Window,
+    /// The system is in dark mode.
+    pub dark: bool,
+    /// Pictures are loaded.
+    pub images: bool,
+    /// Bytes that follow in [`Down::Data`].
+    pub length: u32,
+}
+
+/// From the browser.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Down {
+    /// The first message after the greeting.
+    Open(Open),
+    /// The next bytes of the document.
+    Data(Vec<u8>),
+    /// Paint this row of tiles; `about` is the row and one.
+    Row(u32),
+    /// The window has another size.
+    Resize(Window),
+}
+
+impl Message for Down {
+    fn kind(&self) -> u16 {
+        match self {
+            Down::Open(_) => OPEN,
+            Down::Data(_) => DATA,
+            Down::Row(_) => ROW,
+            Down::Resize(_) => RESIZE,
+        }
+    }
+
+    fn write(&self, to: &mut Writer) {
+        match self {
+            Down::Open(o) => {
+                to.text(&o.url);
+                to.u8(o.kind);
+                to.option(o.charset.as_deref(), Writer::text);
+                to.list(&o.headers, |to, (name, value)| {
+                    to.text(name);
+                    to.text(value);
+                });
+                o.window.write(to);
+                to.bool(o.dark);
+                to.bool(o.images);
+                to.u32(o.length);
+            }
+            Down::Data(bytes) => to.bytes(bytes),
+            Down::Row(row) => to.u32(*row),
+            Down::Resize(window) => window.write(to),
+        }
+    }
+
+    fn rule(kind: u16) -> Option<Rule> {
+        match kind {
+            OPEN => Some(Rule::urgent(MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + 256)),
+            DATA => Some(Rule::bulk(MAX_DATA + 4)),
+            ROW => Some(Rule::urgent(4)),
+            RESIZE => Some(Rule::urgent(12)),
+            _ => None,
+        }
+    }
+
+    fn read(kind: u16, from: &mut Reader<'_>) -> Result<Self, Fault> {
+        match kind {
+            OPEN => Ok(Down::Open(Open {
+                url: text(from, MAX_URL, "address")?,
+                kind: from.u8()?,
+                charset: from.option(|from| text(from, MAX_TEXT, "charset"))?,
+                headers: from.list(MAX_HEADERS, "headers", |from| {
+                    Ok((text(from, MAX_HEADER, "header")?, text(from, MAX_HEADER, "header")?))
+                })?,
+                window: Window::read(from)?,
+                dark: from.bool()?,
+                images: from.bool()?,
+                length: from.u32()?,
+            })),
+            DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
+            ROW => from.u32().map(Down::Row),
+            RESIZE => Window::read(from).map(Down::Resize),
+            _ => Err(Fault::Kind(kind)),
+        }
+    }
+}
+
+/// How the page has turned out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Laid {
+    /// Size of the page in device pixels.
+    pub content: (u32, u32),
+    /// The colour behind it, as `0xRRGGBB`.
+    pub background: u32,
+    /// Its title.
+    pub title: String,
+}
+
+/// From the page process.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Up {
+    /// The document, or the same at another size, is laid out.
+    Laid(Laid),
+    /// A picture of a row: [`News::Head`], [`News::Piece`] or [`News::Nothing`].
+    Picture(News),
+}
+
+impl Message for Up {
+    fn kind(&self) -> u16 {
+        match self {
+            Up::Laid(_) => LAID,
+            Up::Picture(news) => news.kind(),
+        }
+    }
+
+    fn write(&self, to: &mut Writer) {
+        match self {
+            Up::Laid(l) => {
+                to.u32(l.content.0);
+                to.u32(l.content.1);
+                to.u32(l.background);
+                to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
+            }
+            Up::Picture(news) => news.write(to),
+        }
+    }
+
+    fn rule(kind: u16) -> Option<Rule> {
+        match kind {
+            LAID => Some(Rule::urgent(MAX_TEXT + 16)),
+            // Not a change: there are no looks here.
+            65..=67 => News::rule(kind),
+            _ => None,
+        }
+    }
+
+    fn read(kind: u16, from: &mut Reader<'_>) -> Result<Self, Fault> {
+        match kind {
+            LAID => {
+                let content = (from.u32()?, from.u32()?);
+                if !(1..=MAX_WIDTH).contains(&content.0) || !(1..=MAX_HEIGHT).contains(&content.1) {
+                    return Err(Fault::Value("size of the page"));
+                }
+                let background = from.u32()?;
+                Ok(Up::Laid(Laid { content, background, title: from.text(MAX_TEXT, "title")?.to_owned() }))
+            }
+            65..=67 => News::read(kind, from).map(Up::Picture),
+            _ => Err(Fault::Kind(kind)),
+        }
+    }
+}
