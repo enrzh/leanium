@@ -355,10 +355,15 @@ impl Process {
             return self.send(about, Down::Refused("too many requests at once".into()));
         }
         let (documents, port, loading, mailbox) = (self.documents.clone(), self.port.clone(), self.loading.clone(), self.mailbox.clone());
+        let common = self.common.clone();
         loading.fetch_add(1, Ordering::AcqRel);
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
-            let _ = match documents.fetch(want) {
+            let answer = documents.fetch(want);
+            // Until all of it is sent.
+            let carried = common.carry(answer.as_ref().map_or(0, |(_, body)| body.len()));
+            let _ = match answer {
+                Ok(_) if carried.is_none() => send(&port, about, Down::Refused("too much is loaded at once".into())),
                 Ok((got, body)) => send(&port, about, Down::Got(got))
                     .and_then(|()| body.chunks(MAX_PIECE).try_for_each(|piece| send(&port, about, Down::Piece(piece.to_vec())))),
                 Err(why) => send(&port, about, Down::Refused(why)),
