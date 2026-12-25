@@ -422,8 +422,7 @@
       bool(p, 'isMap');
       const size = (name, axis) => accessor(p, name,
         function get() {
-          const r = native.rect(this);
-          if (r) return Math.round(r[axis + 2]);
+          if (native.rect(this)) return native.offsetSize(this, axis === 1, true);
           return parseInt(ownAttr(this, name), 10) || (rare(8).imageSize(this)?.[axis] ?? 0);
         },
         function set(v) { v >>>= 0; putAttr(this, name, v > 0x7fffffff ? 0 : v); });
@@ -440,8 +439,14 @@
           putAttr(this, 'src', v);
           requestImage(this);
         },
-        get currentSrc() { return rare(8).imageSource(this) ?? this.src; },
-        get complete() { return pictureState(this) !== 1; },
+        get currentSrc() {
+          const chosen = rare(8).imageSource(this) ?? this.src;
+          // One that is no URL is told as it is written.
+          return chosen || (ownAttr(this, 'srcset') === null && ownAttr(this, 'src') || '');
+        },
+        get complete() {
+          return pictureState(this) !== 1 || !ownAttr(this, 'src') && ownAttr(this, 'srcset') === null;
+        },
         get naturalWidth() { return natural(this, 0); },
         get naturalHeight() { return natural(this, 1); },
         get x() { return boxOf(this).left; },

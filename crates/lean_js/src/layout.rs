@@ -876,15 +876,18 @@ fn offset(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_int32(value.unwrap_or(0.0).round() as i32);
 }
 
-/// `offsetSize(element, axis)`: `offsetWidth` for 0, `offsetHeight` for 1.
+/// `offsetSize(element, axis, content)`: `offsetWidth` for 0, `offsetHeight` for
+/// 1; with `content` the same without padding and border.
 fn offset_size(scope: Scope, args: Args, mut rv: Ret) {
     let axis = usize::from(args.get(1).is_true());
+    let content = args.get(2).is_true();
     let Some(Some(node)) = scroller(scope, &args) else {
         return rv.set_int32(0);
     };
     // An inline element has no box of its own, and may be known by its place only.
     let boxed = |b: &ElementLayout| b.border_size != [0.0; 2];
     let size = ask(scope, |host, view| match host.element_layout(view, node).filter(boxed) {
+        Some(b) if content => b.content[2 + axis],
         Some(b) => b.border_size[if b.vertical { 1 - axis } else { axis }],
         None => host.layout_rect(view, node).map_or(0.0, |r| r[2 + axis]),
     });

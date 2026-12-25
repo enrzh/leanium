@@ -27,7 +27,9 @@
     const badPicture = () => new DOMException('the picture cannot be decoded', 'EncodingError');
     const decodePicture = (image) => new Promise((yes, no) => {
       const state = pictureState(image);
-      if (state === BROKEN) no(badPicture());
+      const asks = ownAttr(image, 'src') || ownAttr(image, 'srcset') || state !== 0;
+      // A document that nobody shows loads nothing.
+      if (state === BROKEN || !asks || image.ownerDocument.defaultView === null) no(badPicture());
       else if (state !== LOADING) yes();
       else {
         let entry = pictures.get(image);
