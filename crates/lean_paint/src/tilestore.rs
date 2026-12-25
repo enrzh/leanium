@@ -35,6 +35,7 @@
 use lean_mem::{decompress, Codec, Compressor};
 use lean_sys::PageVec;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The 64-bit hash of a byte string: four lanes of multiply and rotate over
@@ -78,6 +79,10 @@ struct Packed {
     hash: u64,
     /// On memory of its own, so that dropping the last holder gives it back.
     data: PageVec<u8>,
+    /// How many [`SharedTile`]s have it, changed only under the lock of the
+    /// store. The count of the `Arc` cannot tell that: it falls after a drop
+    /// has looked, so two that drop at once would both see the other.
+    holders: AtomicUsize,
 }
 
 impl Packed {
@@ -160,13 +165,13 @@ impl TileStore {
         let mut found = bucket.iter().find(|p| p.is(width, height, codec, raw, packed)).cloned();
         let other = found.is_none() && !bucket.is_empty();
         if found.is_none() {
-            let new = Arc::new(Packed { width, height, codec, raw, hash, data: PageVec::from(packed) });
+            let new = Arc::new(Packed { width, height, codec, raw, hash, data: PageVec::from(packed), holders: AtomicUsize::new(0) });
             bucket.push(new.clone());
             found = Some(new);
         }
         let packed = found.expect("set above");
-        // Two holders: the store and the one that is returned. Others mean it was there.
-        if Arc::strong_count(&packed) > 2 {
+        // Holders before this one mean it was there.
+        if packed.holders.fetch_add(1, Ordering::Relaxed) > 0 {
             state.hits += 1;
         } else {
             state.misses += 1;
@@ -230,8 +235,7 @@ impl SharedTile {
 
     /// How many tiles hold this one, this included.
     pub fn holders(&self) -> usize {
-        // The store has one.
-        Arc::strong_count(&self.packed) - 1
+        self.packed.holders.load(Ordering::Relaxed)
     }
 
     /// Whether both are the one tile in the store.
@@ -327,19 +331,15 @@ impl Clone for SharedTile {
     fn clone(&self) -> Self {
         // Under the lock, so that a drop that is removing the tile sees it.
         let _state = self.store.lock();
+        self.packed.holders.fetch_add(1, Ordering::Relaxed);
         SharedTile { packed: self.packed.clone(), store: self.store.clone() }
     }
 }
 
 impl Drop for SharedTile {
     fn drop(&mut self) {
-        // Cheap test first; the real one is under the lock, where nobody can
-        // take another holder from the store at the same time.
-        if Arc::strong_count(&self.packed) > 2 {
-            return;
-        }
         let mut state = self.store.lock();
-        if Arc::strong_count(&self.packed) != 2 {
+        if self.packed.holders.fetch_sub(1, Ordering::Relaxed) != 1 {
             return;
         }
         let hash = self.packed.hash;
