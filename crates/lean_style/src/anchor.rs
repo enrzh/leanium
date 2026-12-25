@@ -12,8 +12,8 @@ use crate::parse::{err, finite, to_lp, try_ident, try_word, Cx, Res};
 use crate::properties::{ComputedStyle, PropertyId};
 use crate::serialize::ident;
 use crate::values::{
-    AnchorSide, AnchorSize, CalcNode, Direction, Field, LengthOrAuto, LengthPercentage, List, Size,
-    SizeBasis, WritingMode,
+    Align, AnchorSide, AnchorSize, CalcNode, Direction, Field, LengthOrAuto, LengthPercentage,
+    List, Size, SizeBasis, WritingMode,
 };
 
 /// Names in one `anchor-name` or `anchor-scope`; nobody has as many.
@@ -172,7 +172,7 @@ pub enum AreaSpan {
 
 impl AreaSpan {
     /// The same in an axis that runs the other way.
-    fn flipped(self) -> AreaSpan {
+    pub fn flipped(self) -> AreaSpan {
         match self {
             AreaSpan::Start => AreaSpan::End,
             AreaSpan::End => AreaSpan::Start,
@@ -648,8 +648,17 @@ impl StyleMap {
     /// Whether any box may be placed or sized by another one that is its
     /// anchor. Looks at each style once.
     pub fn has_anchors(&self) -> bool {
-        self.styles()
-            .iter()
-            .any(|s| !s.extra().position_area.is_none() || s.has_anchor_functions())
+        self.styles().iter().any(|s| s.asks_anchors())
+    }
+}
+
+impl ComputedStyle {
+    /// Whether anything in the style is about an anchor of the box itself.
+    pub fn asks_anchors(&self) -> bool {
+        let r = &*self.rare;
+        r.justify_self == Align::AnchorCenter
+            || r.align_self == Align::AnchorCenter
+            || !self.extra().position_area.is_none()
+            || self.has_anchor_functions()
     }
 }

@@ -5066,3 +5066,27 @@ fn answers_about_anchors() {
     let s = s.with_anchors(&mut |_, _| Some(8.0));
     assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
 }
+
+#[test]
+fn aligned_to_the_middle_of_anchors() {
+    for property in ["justify-self", "align-self"] {
+        let css = format!("{property}: anchor-center");
+        let s = inline(&css);
+        assert_eq!(property_value(&s, property).unwrap(), "anchor-center");
+        assert!(s.asks_anchors());
+        let has = check_declaration(property, "anchor-center");
+        assert_eq!(has, DeclarationCheck::Valid("anchor-center".into()));
+        let has = check_declaration(property, "safe anchor-center");
+        assert_eq!(has, DeclarationCheck::Invalid);
+    }
+    assert_eq!(Align::AnchorCenter.safety(), (Align::Center, false));
+    for property in ["align-content", "justify-content", "align-items"] {
+        let has = check_declaration(property, "anchor-center");
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}");
+    }
+    let has = |css: &str| Page::new(&format!("<p style='{css}'>")).map.has_anchors();
+    assert!(has("position-area: top") && has("top: anchor(top)"));
+    assert!(!has(
+        "anchor-name: --a; position-anchor: --a; align-self: center"
+    ));
+}

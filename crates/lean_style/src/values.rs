@@ -418,6 +418,7 @@ keywords! {
         UnsafeFlexEnd = "unsafe flex-end", UnsafeSelfStart = "unsafe self-start", UnsafeSelfEnd = "unsafe self-end",
         UnsafeCenter = "unsafe center", UnsafeLeft = "unsafe left", UnsafeRight = "unsafe right",
         UnsafeFlowStart = "unsafe flow-start", UnsafeFlowEnd = "unsafe flow-end",
+        AnchorCenter = "anchor-center",
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
@@ -1036,7 +1037,8 @@ impl Align {
     /// The value without `safe` or `unsafe`, and whether the first was there:
     /// then what is too large is aligned to the start, so that nothing of it is
     /// out of reach. `flow-start` and `flow-end` are `flex-start` and
-    /// `flex-end`, as they do the same.
+    /// `flex-end`, as they do the same, and `anchor-center` is what it is
+    /// without an anchor, `center`.
     pub fn safety(self) -> (Align, bool) {
         let (a, safe) = match GUARDED.iter().find(|g| g[1..].contains(&self)) {
             Some(g) => (g[0], g[1] == self),
@@ -1045,6 +1047,7 @@ impl Align {
         let a = match a {
             Align::FlowStart => Align::FlexStart,
             Align::FlowEnd => Align::FlexEnd,
+            Align::AnchorCenter => Align::Center,
             a => a,
         };
         (a, safe)

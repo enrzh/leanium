@@ -2793,8 +2793,8 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
         }
     } else {
         match Align::from_keyword(&first) {
-            Some(a) => a,
-            None => return err(),
+            Some(a) if a != Align::AnchorCenter => a,
+            _ => return err(),
         }
     };
     // Of what is not aligned, only boxes can be guarded.
@@ -2853,9 +2853,8 @@ pub(crate) fn justify_items(input: &mut Parser, _: &Cx) -> Res<Align> {
     align(input, |a| a != Align::Auto && !is_space(a))
 }
 
-/// Without an anchor `anchor-center` is the same as `center`.
 fn anchor_center(input: &mut Parser) -> Option<Align> {
-    try_word(input, "anchor-center").then_some(Align::Center)
+    try_word(input, "anchor-center").then_some(Align::AnchorCenter)
 }
 
 pub(crate) fn justify_self(input: &mut Parser, _: &Cx) -> Res<Align> {
