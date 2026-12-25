@@ -1208,6 +1208,8 @@ pub(crate) struct Animations {
     budget: Rc<Budget>,
     /// Look again whether they have animations that are hidden.
     recheck: Vec<Key>,
+    /// Where something ended between frames; replacing waits for the next one.
+    deferred: Vec<Key>,
     iteration_events: bool,
     /// Some wait for the next frame.
     waiting: bool,
@@ -2812,6 +2814,11 @@ impl StyleMap {
             }
         }
         if let Some(all) = &mut self.animations {
+            if !cx.between_frames {
+                for key in take(&mut all.deferred) {
+                    all.replace_hidden(key, now);
+                }
+            }
             for key in take(&mut all.recheck) {
                 all.replace_hidden(key, now);
             }
@@ -2862,8 +2869,14 @@ impl StyleMap {
         }
         finished.sort_unstable_by_key(|k| (k.node, k.part));
         finished.dedup();
+        // Animations are replaced in frames only: what a script reads before
+        // the next one still has all of them.
         for key in finished {
-            all.replace_hidden(key, now);
+            if !cx.between_frames {
+                all.replace_hidden(key, now);
+            } else if all.deferred.len() < MAX_CROWDED {
+                all.deferred.push(key);
+            }
         }
         let mut ended: Vec<Key> = Vec::new();
         for i in over {
@@ -3084,7 +3097,8 @@ impl StyleMap {
     ) -> Option<f64> {
         let now = cx.now?;
         let all = self.animations.as_deref()?;
-        let is_due = all.waiting || !all.events.is_empty() || !all.dirty.is_empty();
+        let is_due = all.waiting || !all.events.is_empty() || !all.dirty.is_empty()
+            || !all.deferred.is_empty();
         if is_due || all.has_room_again() {
             return Some(now);
         }
