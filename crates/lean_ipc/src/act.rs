@@ -56,6 +56,10 @@ pub enum Act {
     Contains(String),
     /// The tab is about to leave the page: `beforeunload`.
     Leave,
+    /// The history moved to another entry of this document.
+    Travel { url: String, state: u32 },
+    /// Follow a fragment of the current address.
+    Fragment(String),
 }
 
 /// What a page wants, or says.
@@ -81,6 +85,25 @@ pub enum Tell {
     Contains(bool),
     /// The answer to [`Act::Leave`]: whether the page may be left.
     Leave(bool),
+    /// Leave this page. Who leads there, and whether the user has just done
+    /// something, is not for the page to say.
+    Navigate {
+        url: String,
+        /// Content type and body of a form sent with POST.
+        post: Option<(String, Vec<u8>)>,
+        /// A form leads there.
+        form: bool,
+        new_tab: bool,
+        replace: bool,
+        /// By `<meta http-equiv=refresh>`.
+        refresh: bool,
+    },
+    /// Load the page again.
+    Reload,
+    /// Go back or forward.
+    Travel(i32),
+    /// The address changed without a load.
+    SameDocument { url: String, state: u32, push: bool },
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -165,6 +188,15 @@ impl Act {
                 to.text(cut(what, MAX_PASTE));
             }
             Act::Leave => to.u8(11),
+            Act::Travel { url, state } => {
+                to.u8(12);
+                to.text(cut(url, MAX_URL));
+                to.u32(*state);
+            }
+            Act::Fragment(fragment) => {
+                to.u8(13);
+                to.text(cut(fragment, MAX_URL));
+            }
         }
     }
 
@@ -190,6 +222,8 @@ impl Act {
             9 => Act::Eval(text(from, MAX_PASTE)?),
             10 => Act::Contains(text(from, MAX_PASTE)?),
             11 => Act::Leave,
+            12 => Act::Travel { url: text(from, MAX_URL)?, state: from.u32()? },
+            13 => Act::Fragment(text(from, MAX_URL)?),
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -197,7 +231,7 @@ impl Act {
 
 impl Tell {
     /// Longest body.
-    pub const MAX: usize = MAX_PASTE + 4096;
+    pub const MAX: usize = MAX_PASTE + MAX_URL + 2 * MAX_TITLE;
 
     pub(crate) fn write(&self, to: &mut Writer) {
         match self {
@@ -238,6 +272,31 @@ impl Tell {
                 to.u8(9);
                 to.bool(*yes);
             }
+            // Addresses and bodies that are too long are not sent at all; see
+            // `lean_window::hand`.
+            Tell::Navigate { url, post, form, new_tab, replace, refresh } => {
+                to.u8(10);
+                to.text(url);
+                to.option(post.as_ref(), |to, (kind, body)| {
+                    to.text(kind);
+                    to.bytes(body);
+                });
+                to.bool(*form);
+                to.bool(*new_tab);
+                to.bool(*replace);
+                to.bool(*refresh);
+            }
+            Tell::Reload => to.u8(11),
+            Tell::Travel(delta) => {
+                to.u8(12);
+                to.i32(*delta);
+            }
+            Tell::SameDocument { url, state, push } => {
+                to.u8(13);
+                to.text(url);
+                to.u32(*state);
+                to.bool(*push);
+            }
         }
     }
 
@@ -260,6 +319,17 @@ impl Tell {
             }
             8 => Tell::Contains(from.bool()?),
             9 => Tell::Leave(from.bool()?),
+            10 => Tell::Navigate {
+                url: text(from, MAX_URL)?,
+                post: from.option(|from| Ok((text(from, MAX_TITLE)?, from.bytes(MAX_PASTE, "form")?.to_vec())))?,
+                form: from.bool()?,
+                new_tab: from.bool()?,
+                replace: from.bool()?,
+                refresh: from.bool()?,
+            },
+            11 => Tell::Reload,
+            12 => Tell::Travel(from.i32()?),
+            13 => Tell::SameDocument { url: text(from, MAX_URL)?, state: from.u32()?, push: from.bool()? },
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

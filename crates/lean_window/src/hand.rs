@@ -1,7 +1,7 @@
 //! Input and what a page wants, between the types of the engine and those of
 //! the messages to a page process. Both processes use this.
 
-use lean_ipc::act::{Act, Key as WireKey, Tell};
+use lean_ipc::act::{Act, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
 use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Update};
 
 /// The pointers, in the order of [`Cursor`].
@@ -75,6 +75,8 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Eval(source) => Act::Eval(source.clone()),
         Command::Contains(what) => Act::Contains(what.clone()),
         Command::Leave => Act::Leave,
+        Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
+        Command::Fragment(fragment) => Act::Fragment(fragment.clone()),
         _ => return None,
     })
 }
@@ -106,6 +108,8 @@ pub fn command(act: Act) -> Command {
         Act::Eval(source) => Command::Eval(source),
         Act::Contains(what) => Command::Contains(what),
         Act::Leave => Command::Leave,
+        Act::Travel { url, state } => Command::Travel { url, state },
+        Act::Fragment(fragment) => Command::Fragment(fragment),
     }
 }
 
@@ -132,6 +136,21 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Contains(yes) => Tell::Contains(yes),
         Update::Leave(yes) => Tell::Leave(yes),
+        // Files are not to be saved or sent from here.
+        Update::Navigate { to, new_tab, replace } => {
+            if to.download.is_some() || to.url.len() > MAX_URL {
+                return None;
+            }
+            let post = match to.post {
+                Some(body) if !body.files.is_empty() || body.bytes.len() > MAX_PASTE || body.kind.len() > MAX_TITLE => return None,
+                body => body.map(|b| (b.kind, b.bytes)),
+            };
+            let form = to.initiator.as_ref().is_some_and(|by| by.form.is_some());
+            Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0 }
+        }
+        Update::Reload(_) => Tell::Reload,
+        Update::Travel(delta) => Tell::Travel(delta),
+        Update::SameDocument { url, state, push } if url.len() <= MAX_URL => Tell::SameDocument { url, state, push },
         _ => return None,
     })
 }

@@ -40,6 +40,7 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::session::Key;
+use lean_shell::security::Judge;
 use lean_shell::session::Mods;
 
 use super::*;
@@ -56,6 +57,11 @@ const ROW: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(50);
 /// Messages of the page process that may wait. Then it is not read any more.
 const QUEUE: usize = 256;
+/// So long after a click or a key a page that leads elsewhere counts as led by
+/// the user.
+const ACTIVATION: Duration = Duration::from_secs(5);
+/// Most pages in a row that lead on by `<meta http-equiv=refresh>`.
+const REFRESHES: u32 = 20;
 /// Keys and wheel turns that an answer can be about.
 const RECENT: usize = 64;
 /// Most bytes of the pictures of one page. A longer page is cut off.
@@ -291,6 +297,12 @@ struct Remote<'a> {
     copies: bool,
     evals: usize,
     searches: usize,
+    /// What the browser knows of the document.
+    judge: Judge,
+    /// When the user has last pressed something in it, until that is used.
+    pressed: Option<Instant>,
+    /// Pages that have led here by themselves.
+    refreshes: u32,
 }
 
 /// The size of everything, cut to what is kept in memory.
@@ -383,7 +395,7 @@ impl Remote<'_> {
             // Answered where it arrives.
             Up::Ask(_) => {}
             Up::Tell(tell) => {
-                if let Some(update) = self.judge(about, tell) {
+                if let Some(update) = self.weigh(about, tell) {
                     post.send(PageEvent::Update(about, update));
                 }
             }
@@ -392,9 +404,25 @@ impl Remote<'_> {
     }
 
     /// What of this the browser is to do.
-    fn judge(&mut self, about: u64, tell: Tell) -> Option<Update> {
+    fn weigh(&mut self, about: u64, tell: Tell) -> Option<Update> {
         Some(match tell {
             Tell::Listens(bits) => Update::Listens(hand::listens(bits)),
+            Tell::Navigate { url, post, form, new_tab, replace, refresh } => {
+                let mut to = self.judge.navigation(&url, post, form)?;
+                to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+                if refresh {
+                    to.refreshes = if self.process.used { 1 } else { self.refreshes.saturating_add(1) };
+                    if to.refreshes > REFRESHES {
+                        return None;
+                    }
+                }
+                Update::Navigate { to, new_tab, replace }
+            }
+            Tell::Reload => Update::Reload(self.judge.space()),
+            Tell::Travel(delta) => Update::Travel(delta.clamp(-100, 100)),
+            Tell::SameDocument { url, state, push } => {
+                self.judge.may_rename(&url).then_some(Update::SameDocument { url, state, push })?
+            }
             Tell::Title(title) => Update::Title(title),
             Tell::Hover { cursor, link } => Update::Hover { cursor: hand::cursor(cursor), link },
             Tell::ScrollTo(x, y) => Update::ScrollTo(x.max(0.0), y.max(0.0)),
@@ -430,10 +458,18 @@ impl Remote<'_> {
 
     /// Notes what was sent, to judge answers by.
     fn note(&mut self, number: u64, command: &Command) {
+        let presses = match command {
+            Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Compose { acts: true, .. } => true,
+            Command::Key { key, down: true, .. } => *key != Key::Escape && !key.is_modifier(),
+            _ => false,
+        };
+        if presses {
+            self.process.used = true;
+            self.pressed = Some(Instant::now());
+        }
         match command {
             Command::Scroll(x, y) => self.scroll = (*x, *y),
             Command::Key { key, mods, down: true, .. } => {
-                self.process.used |= *key != Key::Escape && !key.is_modifier();
                 if mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c") || t.eq_ignore_ascii_case("x")) {
                     self.copies = true;
                 }
@@ -448,7 +484,6 @@ impl Remote<'_> {
                 }
                 self.wheels.push_back((number, *delta, *notched));
             }
-            Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Compose { acts: true, .. } => self.process.used = true,
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
             Command::Contains(_) => self.searches += 1,
@@ -485,6 +520,7 @@ impl Remote<'_> {
 pub(super) fn show(
     shared: &Shared,
     arrived: Arrived,
+    to: &Navigation,
     viewport: Viewport,
     mailbox: &Arc<Mailbox>,
     cancel: &Cancel,
@@ -493,9 +529,14 @@ pub(super) fn show(
     fonts: &mut Fonts,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let whole = arrived.into_whole(MAX_DOCUMENT)?;
+    let judge = arrived.judge();
+    let mut whole = arrived.into_whole(MAX_DOCUMENT)?;
     if cancel.is_cancelled() {
         return Ok(());
+    }
+    // The fragment is not sent to the server and may be missing after a redirect.
+    if let Some((_, fragment)) = to.url.split_once('#').filter(|_| !whole.url.contains('#')) {
+        whole.url = format!("{}#{fragment}", whole.url);
     }
     let url = whole.url.clone();
     let process = Process::start(post.id as u32, mailbox, dialogs, &url)?;
@@ -533,6 +574,9 @@ pub(super) fn show(
         copies: false,
         evals: 0,
         searches: 0,
+        judge,
+        pressed: None,
+        refreshes: to.refreshes,
     };
     let laid = remote.process.laid()?;
     let event = remote.show_layout(&laid, started.elapsed())?;

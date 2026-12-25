@@ -456,7 +456,7 @@ fn run(
         return;
     }
     if shared.page_processes && !failed && remote::wants(&to.url) {
-        match remote::show(shared, arrived, viewport, mailbox, cancel, dialogs, &post, fonts) {
+        match remote::show(shared, arrived, to, viewport, mailbox, cancel, dialogs, &post, fonts) {
             Ok(()) => return,
             Err(why) => {
                 // Never in this process instead. The page that says so is the
