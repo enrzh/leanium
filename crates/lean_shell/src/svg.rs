@@ -141,6 +141,28 @@ fn css_color(c: Rgba) -> String {
     }
 }
 
+/// Longest value that is looked at for colours.
+const MAX_COLOR: usize = 4096;
+
+/// The value with this colour in the place of `currentcolor`, which
+/// `lean_style` takes for black inside of functions. `None` if it is too long.
+fn with_current(value: &str, current: Rgba) -> Option<String> {
+    if value.len() > MAX_COLOR {
+        return None;
+    }
+    const WORD: &str = "currentcolor";
+    let color = css_color(current);
+    let mut out = String::with_capacity(value.len());
+    let mut done = 0;
+    for (at, _) in value.to_ascii_lowercase().match_indices(WORD) {
+        out.push_str(&value[done..at]);
+        out.push_str(&color);
+        done = at + WORD.len();
+    }
+    out.push_str(&value[done..]);
+    Some(out)
+}
+
 /// What drawings of one page have in common.
 #[derive(Default)]
 struct Shared {
@@ -172,12 +194,7 @@ impl Shared {
             // Also what a value that is none leaves behind.
             (color != Rgba::TRANSPARENT).then(|| css_color(color))
         };
-        // `lean_style` takes it for black inside of functions.
-        let mut value = value.to_owned();
-        while let Some(at) = value.to_ascii_lowercase().find("currentcolor") {
-            value.replace_range(at..at + "currentcolor".len(), &css_color(current));
-        }
-        let key = (value, current);
+        let key = (with_current(value, current)?, current);
         self.colors.entry(key).or_insert_with_key(work_out).clone()
     }
 }
@@ -888,6 +905,16 @@ mod tests {
         assert!(text.contains("color:#ff0000;fill:currentColor;"), "{text}");
         assert_eq!(text.matches("fill:#123456").count(), 2, "{text}");
         assert!(text.contains("fill=\"none\" stroke=\"currentColor\""), "{text}");
+    }
+
+    #[test]
+    fn current_colors_are_replaced_once() {
+        let red = Rgba { r: 255, g: 0, b: 0, a: 255 };
+        let with = |v: &str| with_current(v, red);
+        assert_eq!(with("color-mix(in srgb, CurrentColor, é currentcolor)").as_deref(), Some("color-mix(in srgb, #ff0000, é #ff0000)"));
+        assert_eq!(with("lab(1 2 3)").as_deref(), Some("lab(1 2 3)"));
+        assert!(with(&"currentcolor ".repeat(300)).is_some_and(|v| v == "#ff0000 ".repeat(300)));
+        assert_eq!(with(&"currentcolor ".repeat(100_000)), None);
     }
 
     /// Classes as Tailwind makes them, with colours that `usvg` cannot read.
