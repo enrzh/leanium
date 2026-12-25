@@ -19,6 +19,7 @@
 use crate::act::{Act, Tell};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
+use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
@@ -44,10 +45,14 @@ const RESIZE: u16 = FIRST_OWN + 35;
 const SHOWN: u16 = FIRST_OWN + 36;
 const ACT: u16 = FIRST_OWN + 37;
 const ANSWER: u16 = FIRST_OWN + 38;
+const GOT: u16 = FIRST_OWN + 39;
+const PIECE_OF: u16 = FIRST_OWN + 40;
+const REFUSED: u16 = FIRST_OWN + 41;
 const LAID: u16 = FIRST_OWN + 32;
 const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
 const ASK: u16 = FIRST_OWN + 35;
+const WANT: u16 = FIRST_OWN + 36;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -125,6 +130,12 @@ pub enum Down {
         /// OK, not cancel.
         accept: bool,
     },
+    /// The head of what [`Up::Want`] asked for; `about` is its number.
+    Got(Got),
+    /// The next bytes of its body.
+    Piece(Vec<u8>),
+    /// It cannot be had.
+    Refused(String),
 }
 
 impl Message for Down {
@@ -137,6 +148,9 @@ impl Message for Down {
             Down::Shown => SHOWN,
             Down::Act(_) => ACT,
             Down::Answer { .. } => ANSWER,
+            Down::Got(_) => GOT,
+            Down::Piece(_) => PIECE_OF,
+            Down::Refused(_) => REFUSED,
         }
     }
 
@@ -164,6 +178,9 @@ impl Message for Down {
                 to.u32(*number);
                 to.bool(*accept);
             }
+            Down::Got(got) => got.write(to),
+            Down::Piece(bytes) => to.bytes(bytes),
+            Down::Refused(why) => to.text(&why[..why.floor_char_boundary(MAX_REASON)]),
         }
     }
 
@@ -176,6 +193,10 @@ impl Message for Down {
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
             ANSWER => Some(Rule::urgent(5)),
+            // All in one lane, so that they stay in order.
+            GOT => Some(Rule::bulk(MAX_GOT)),
+            PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
+            REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
             _ => None,
         }
     }
@@ -200,6 +221,9 @@ impl Message for Down {
             SHOWN => Ok(Down::Shown),
             ACT => Act::read(from).map(Down::Act),
             ANSWER => Ok(Down::Answer { number: from.u32()?, accept: from.bool()? }),
+            GOT => Got::read(from).map(Down::Got),
+            PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
+            REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -236,6 +260,8 @@ pub enum Up {
     /// A script waits for the answer to a dialog with this number. Its words
     /// are not sent: the browser only asks the user before a page is left.
     Ask(u32),
+    /// Something to load; `about` is a number of the page process.
+    Want(Want),
 }
 
 impl Message for Up {
@@ -246,6 +272,7 @@ impl Message for Up {
             Up::Done { .. } => DONE,
             Up::Tell(_) => TELL,
             Up::Ask(_) => ASK,
+            Up::Want(_) => WANT,
         }
     }
 
@@ -261,6 +288,7 @@ impl Message for Up {
             Up::Done { quiet } => to.bool(*quiet),
             Up::Tell(tell) => tell.write(to),
             Up::Ask(number) => to.u32(*number),
+            Up::Want(want) => want.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -271,6 +299,7 @@ impl Message for Up {
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(4)),
+            WANT => Some(Rule::bulk(MAX_WANT)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -291,6 +320,7 @@ impl Message for Up {
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),
             ASK => from.u32().map(Up::Ask),
+            WANT => Want::read(from).map(Up::Want),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

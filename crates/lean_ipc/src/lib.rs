@@ -16,6 +16,7 @@
 //! - [`scene`]: what a page looks like, and its tiles.
 //! - [`still`]: the first messages of a page process.
 //! - [`act`]: input on its way to a page, and what the page wants.
+//! - [`want`]: what a page without a network asks the browser for.
 //! - [`helper`]: starts and ends the process.
 //!
 //! What this cannot do: whether a message is *allowed* depends on what the
@@ -35,6 +36,7 @@ pub mod link;
 pub mod scene;
 pub mod still;
 pub mod table;
+pub mod want;
 pub mod wire;
 
 pub use control::{Answer, Control, FromBrowser, FromHelper, Role, Welcome, FIRST_OWN, PROTOCOL};

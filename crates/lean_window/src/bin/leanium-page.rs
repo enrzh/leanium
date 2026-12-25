@@ -7,15 +7,18 @@
 //! There is no network and no profile. See `lean_ipc::still`.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
+use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
@@ -35,8 +38,6 @@ const SETTLE: Duration = Duration::from_millis(500);
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A page whose next timer is at least this far away counts as quiet.
 const QUIET: Duration = Duration::from_millis(50);
-/// Messages of the browser that may wait.
-const QUEUE: usize = 256;
 const GLYPHS: usize = 1 << 20;
 const IMAGES: usize = 16 << 20;
 
@@ -58,13 +59,16 @@ fn told<E: std::fmt::Display>(error: E) -> String {
 type Messages = mpsc::Receiver<(u64, Down)>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Down)>, dialogs: Dialogs) {
+fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, requests: Arc<Requests>) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
             // The main thread waits for this one.
             Sent::Own(Down::Answer { number, accept }) => dialogs.answer(number, Answer { accept, ..Answer::default() }),
+            Sent::Own(Down::Got(got)) => requests.got(envelope.about, got),
+            Sent::Own(Down::Piece(bytes)) => requests.piece(envelope.about, &bytes),
+            Sent::Own(Down::Refused(why)) => requests.end(envelope.about, Err(why)),
             Sent::Own(message) => {
                 if to.send((envelope.about, message)).is_err() {
                     break;
@@ -73,6 +77,86 @@ fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Down)>, dialogs: Dialogs)
         }
     }
     dialogs.close();
+    requests.close();
+}
+
+/// What a request comes to.
+type Outcome = Result<(Got, Vec<u8>), String>;
+
+/// A request that the browser works on.
+struct Request {
+    done: mpsc::SyncSender<Outcome>,
+    head: Option<Got>,
+    body: Vec<u8>,
+}
+
+/// The requests that threads of the page wait for, by number.
+struct Requests {
+    /// `None` once the browser is gone.
+    open: Mutex<Option<HashMap<u64, Request>>>,
+    last: AtomicU64,
+}
+
+impl Requests {
+    fn new() -> Requests {
+        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<HashMap<u64, Request>>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the browser and waits for the answer. It makes sure that there is
+    /// one in the end, or ends the connection.
+    fn ask(&self, port: &Port, want: Want) -> Outcome {
+        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        let (done, answer) = mpsc::sync_channel(1);
+        match self.lock().as_mut() {
+            Some(open) => open.insert(number, Request { done, head: None, body: Vec::new() }),
+            None => return Err("the browser is gone".into()),
+        };
+        send(port, number, Up::Want(want))?;
+        answer.recv().unwrap_or_else(|_| Err("the browser is gone".into()))
+    }
+
+    fn got(&self, number: u64, got: Got) {
+        let length = got.length;
+        if let Some(request) = self.lock().as_mut().and_then(|open| open.get_mut(&number)) {
+            request.head = Some(got);
+        }
+        if length == 0 {
+            self.complete(number);
+        }
+    }
+
+    fn piece(&self, number: u64, bytes: &[u8]) {
+        let full = self.lock().as_mut().and_then(|open| open.get_mut(&number)).is_some_and(|request| {
+            request.body.extend_from_slice(bytes);
+            request.head.as_ref().is_some_and(|head| request.body.len() >= head.length as usize)
+        });
+        if full {
+            self.complete(number);
+        }
+    }
+
+    fn complete(&self, number: u64) {
+        if let Some(mut request) = self.lock().as_mut().and_then(|open| open.remove(&number)) {
+            let body = std::mem::take(&mut request.body);
+            let outcome = request.head.take().map(|head| (head, body)).ok_or_else(|| "a body without a head".to_owned());
+            let _ = request.done.send(outcome);
+        }
+    }
+
+    fn end(&self, number: u64, outcome: Outcome) {
+        if let Some(request) = self.lock().as_mut().and_then(|open| open.remove(&number)) {
+            let _ = request.done.send(outcome);
+        }
+    }
+
+    /// Whoever waits, or would, gets an error.
+    fn close(&self) {
+        *self.lock() = None;
+    }
 }
 
 /// Sends, and waits for room if there is none.
@@ -104,7 +188,9 @@ fn serve() -> Result<(), String> {
     .map_err(told)?;
 
     // Behind the fence from here on.
-    let (to, messages) = mpsc::sync_channel(QUEUE);
+    // Without a limit: a thread of the page may wait for the reading one.
+    let (to, messages) = mpsc::channel();
+    let requests = Arc::new(Requests::new());
     let thread = std::thread::Builder::new().name("browser".into()).stack_size(128 << 10);
     let asks = port.clone();
     let dialogs = Dialogs::new(move |question| {
@@ -112,7 +198,8 @@ fn serve() -> Result<(), String> {
         let _ = send(&asks, 0, Up::Ask(question.number));
     });
     let theirs = dialogs.clone();
-    thread.spawn(move || read(from, to, theirs)).map_err(told)?;
+    let answers = requests.clone();
+    thread.spawn(move || read(from, to, theirs, answers)).map_err(told)?;
     let open = match messages.recv() {
         Ok((_, Down::Open(open))) => open,
         Ok(_) => return Err("no document to begin with".into()),
@@ -130,14 +217,14 @@ fn serve() -> Result<(), String> {
             Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, &messages, dialogs)
+    show(open, bytes, &port, &messages, dialogs, requests)
 }
 
 fn viewport(window: Window) -> Viewport {
     Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: Dialogs) -> Result<(), String> {
+fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -145,10 +232,13 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
     options.dark = open.dark;
     options.load.dialogs = dialogs;
     // Without a profile; behind the fence it reaches nothing but `data:` URLs.
+    // What is on the web it asks the browser for.
     let client = Arc::new(Client::new(ClientConfig::default()));
     let fragment = open.url.split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
+    let asks = port.clone();
+    arrived.judge().fetch_through(move |want| requests.ask(&asks, want));
     let cancel = Cancel::default();
     let mut session = PageSession::open(&mut arrived, fragment.as_deref(), None, true, &cancel).ok_or("cancelled")?;
     settle(&mut session);
