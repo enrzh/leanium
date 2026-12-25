@@ -1375,7 +1375,6 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
                 text: s.source,
             });
             crate::modules::complete(scope, &module, result);
-            event_loop::checkpoint(scope);
         }
         Order::Fetched(answer) => {
             let (id, result, info, streamed) = *answer;

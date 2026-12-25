@@ -961,7 +961,6 @@ impl JsRuntime {
     pub fn complete_module(&mut self, module: &ModuleRequest, result: Result<ModuleSource, String>) {
         self.with_scope(|scope| {
             modules::complete(scope, module, result);
-            event_loop::checkpoint(scope);
         });
     }
 

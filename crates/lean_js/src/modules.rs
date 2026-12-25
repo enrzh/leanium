@@ -108,6 +108,9 @@ pub(crate) struct ModuleMap {
     dynamic: Vec<Dynamic>,
     /// Set when one of those may not have to wait for the network.
     pub dynamic_ready: bool,
+    /// An interrupt has cut off a delivery. What arrives with it waits for
+    /// the next task, or each module could take as long.
+    pub held: bool,
     /// `imports` of the import map: specifier or prefix ending in `/`.
     imports: Vec<(String, String)>,
     /// `integrity` of the import map, by URL.
@@ -410,7 +413,8 @@ pub(crate) fn add_script(
     ModuleScript { key, node }
 }
 
-/// Takes the answer to a request.
+/// Takes the answer to a request. After an interrupt, those that arrive before
+/// the next task only wait.
 pub(crate) fn complete(
     scope: &mut v8::PinScope,
     key: &ModuleRequest,
@@ -426,7 +430,24 @@ pub(crate) fn complete(
         let entry = if invalid { Entry::Invalid(why) } else { Entry::Failed(why) };
         map.entries.insert(key.clone(), entry);
     }
+    if shared.modules.borrow().held {
+        hold(scope);
+        return;
+    }
+    let batch = event_loop::Batch::begin(scope);
     settle_dynamic(scope);
+    event_loop::checkpoint(scope);
+    if batch.is_cut(scope) {
+        hold(scope);
+    }
+}
+
+/// Puts off all `import()` calls of the current document to a task.
+fn hold(scope: &v8::Isolate) {
+    let shared = ffi::shared(scope);
+    let map = &mut *shared.modules.borrow_mut();
+    map.held = true;
+    map.dynamic_ready = !shared.heap.is_full();
 }
 
 /// Whether every module below `key` has arrived or failed.

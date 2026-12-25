@@ -349,6 +349,7 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     }
     crate::animations::begin_task(scope);
     if shared.modules.borrow().dynamic_ready {
+        shared.modules.borrow_mut().held = false;
         crate::modules::settle_dynamic(scope);
         checkpoint(scope);
         return true;
