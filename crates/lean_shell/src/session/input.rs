@@ -855,12 +855,12 @@ impl PageSession<'_> {
     /// on they show whether they are valid.
     fn judge(&mut self, controls: &[NodeId]) {
         let mut changes = Vec::new();
-        for &n in controls.iter().filter(|_| self.bridge.is_some()) {
-            // Asks the page's engine, which can ask for states in turn.
-            let valid = match &self.engine {
-                Engine::Live(l) => l.js().is_valid(n),
-                _ => None,
-            };
+        // Asks the page's engine, which can ask for states in turn.
+        let valid = match &mut self.engine {
+            Engine::Live(l) if self.bridge.is_some() => l.are_valid(controls),
+            _ => return,
+        };
+        for (&n, valid) in controls.iter().zip(valid) {
             if valid.is_some() {
                 self.input.judged.insert(n);
             }

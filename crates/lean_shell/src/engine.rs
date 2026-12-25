@@ -179,7 +179,6 @@ pass! { on_or_default:
     set_encoding(label: &str) -> bool;
     set_pointed(hovered: Option<NodeId>, active: Option<NodeId>);
     user_activated();
-    is_valid(node: NodeId) -> Option<bool>;
     // For the document of the page, these are about all of the engine.
     wants_animation_frame() -> bool;
     wants_layout_delivery() -> bool;
