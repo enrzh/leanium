@@ -2,9 +2,11 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of fourteen parts that runtime.rs joins into one function:
-// prelude.js (events, window), prelude_dom.js, prelude_inputs.js (values and
-// selection of controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
+// This is the first of the parts that runtime.rs joins into one function:
+// prelude.js (events, window), prelude_dom.js, prelude_shorthands.js,
+// prelude_text.js (`innerText`), prelude_inputs.js (values and selection of
+// controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch,
+// encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_idb.js, prelude_events.js,
 // prelude_media.js, prelude_frames.js, what `bootstrap.list` names, and
 // prelude_end.js. Classes that not every page uses sit
