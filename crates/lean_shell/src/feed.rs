@@ -129,7 +129,8 @@ impl Feed {
     pub fn new(scripting: bool, kind: Kind) -> (Feed, Document) {
         let (options, limits) = (ParseOptions { encoding_hint: None, scripting }, limits());
         let mut parser = match kind {
-            Kind::Srcdoc => HtmlParser::for_srcdoc(&options, &limits),
+            // Neither has to say that it is a document of today.
+            Kind::Srcdoc | Kind::Image => HtmlParser::for_srcdoc(&options, &limits),
             Kind::Html | Kind::Xml | Kind::Text => HtmlParser::new(&options, &limits),
         };
         parser.pause_at_scripts(scripting);

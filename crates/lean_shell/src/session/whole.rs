@@ -49,6 +49,8 @@ impl Arrived {
             Kind::Srcdoc => 1,
             Kind::Xml => 2,
             Kind::Text => 3,
+            // Those are only in frames.
+            Kind::Image => return Err("a picture is no document".into()),
         };
         let mut headers = std::mem::take(&mut self.headers);
         headers.retain(|(name, _)| RESTRICTING.iter().any(|r| name.eq_ignore_ascii_case(r)));

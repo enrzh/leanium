@@ -56,6 +56,7 @@ mod options;
 mod page;
 mod past;
 mod pdf;
+mod picture_page;
 mod pictures;
 mod pipeline;
 mod places;

@@ -10,6 +10,7 @@ use lean_dom::{atoms as a, DocumentType};
 use lean_net::{compute_mime, is_download, AddressSpace, CacheMode, CancelHandle, Client, Request, Response, SNIFF_LENGTH};
 use lean_style::Url;
 
+use crate::picture_page;
 use crate::pool::Wake;
 use crate::session::FormBody;
 use crate::security::{fetch_document, Ahead, Embedding, Initiator, Piece};
@@ -89,6 +90,8 @@ pub(crate) enum Kind {
     Xml,
     /// Text without markup.
     Text,
+    /// A picture, only in frames, see [`picture_page`](crate::picture_page).
+    Image,
 }
 
 /// The type of a file that begins like HTML, but whose name says XML.
@@ -167,6 +170,7 @@ impl Incoming {
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.cloned());
         let limits = (ask.timeout, ask.cache_mode);
         let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
+        let framed = frame.is_some();
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
         let (max_bytes, until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
         let thread = std::thread::spawn(lean_sys::same_job(move || {
@@ -206,7 +210,7 @@ impl Incoming {
             Ok(Message::Head(head)) => {
                 let mut incoming = Incoming { kind: Kind::Html, messages, bytes: Vec::new(), end: None, wake, thread: Some(thread), cancel, flow };
                 let mut head = *head;
-                incoming.judge(&mut head, saves)?;
+                incoming.judge(&mut head, saves, framed)?;
                 if !head.is_file && head.total.is_some_and(|t| t > max_bytes as u64) {
                     return Err(format!("response larger than {max_bytes} bytes"));
                 }
@@ -235,7 +239,7 @@ impl Incoming {
     }
 
     /// Decides whether an answer is shown, and how.
-    fn judge(&mut self, head: &mut Head, saves: bool) -> Result<(), String> {
+    fn judge(&mut self, head: &mut Head, saves: bool, framed: bool) -> Result<(), String> {
         let r = &head.response;
         let from_web = r.final_url.starts_with("http");
         // Elsewhere there is no header, but a name.
@@ -256,9 +260,10 @@ impl Incoming {
             }
         }
         let mime = compute_mime(said.as_deref(), nosniff, &self.bytes);
-        self.kind = Kind::of(&mime);
+        let picture = framed && picture_page::takes(&mime);
+        self.kind = if picture { Kind::Image } else { Kind::of(&mime) };
         let good = (200..300).contains(&r.status);
-        if saves || is_download(r.header("content-disposition").filter(|_| good), &mime, Kind::shows) {
+        if saves || is_download(r.header("content-disposition").filter(|_| good), &mime, |m| picture || Kind::shows(m)) {
             if !good {
                 return Err(format!("HTTP {}", r.status));
             }
@@ -323,7 +328,7 @@ impl Incoming {
     /// are not waited for; the limits of the parser apply to what they turn out
     /// to be.
     pub fn check(&mut self, charset: Option<&str>) -> Result<(), String> {
-        if matches!(self.kind, Kind::Xml | Kind::Text) {
+        if matches!(self.kind, Kind::Xml | Kind::Text | Kind::Image) {
             // Its parser has no cases that take long.
             return Ok(());
         }

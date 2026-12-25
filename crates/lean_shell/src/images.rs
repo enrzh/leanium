@@ -39,7 +39,7 @@ pub(crate) fn accept_image() -> &'static str {
 }
 
 /// Image types a `<source type>` may name that the store can decode.
-fn type_supported(mime: &str) -> bool {
+pub(crate) fn type_supported(mime: &str) -> bool {
     let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     matches!(
         essence.as_str(),

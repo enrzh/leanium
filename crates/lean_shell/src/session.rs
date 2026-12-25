@@ -650,7 +650,8 @@ impl Arrived {
             Some(Inline::Blob(url, data)) => {
                 let charset = data.mime.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset="));
                 let charset = charset.map(|c| c.trim_matches('"').to_owned());
-                let incoming = Incoming::of(data.bytes.clone(), Kind::of(&data.mime));
+                let kind = if crate::picture_page::takes(&data.mime) { Kind::Image } else { Kind::of(&data.mime) };
+                let incoming = Incoming::of(data.bytes.clone(), kind);
                 (frame.inline(url.clone(), url.clone()), incoming, charset)
             }
             None => {

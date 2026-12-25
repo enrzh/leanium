@@ -22,10 +22,11 @@
 //! scripts make never get it. See [`crate::security`] for the whole rule.
 
 use super::*;
-use crate::arrive::{Incoming, Text};
+use crate::arrive::{Incoming, Kind, Text};
 use crate::css::{import_request, imports_of, sheets_of};
 use crate::feed::{Edits, Feed, Stop};
 use crate::images::Asset;
+use crate::picture_page;
 use crate::pictures::Loader;
 use crate::pool::Wake;
 use crate::scan::Scan;
@@ -311,6 +312,8 @@ pub(crate) struct Loading {
     pub wake: Wake,
     incoming: Option<Incoming>,
     text: Text,
+    /// The bytes of a document that is a picture.
+    picture: Option<Vec<u8>>,
     scripting: bool,
     /// Whether any event handler attribute needs scripts, not only `onload`.
     interactive: bool,
@@ -378,6 +381,7 @@ impl Loading {
             cx: cx.clone(),
             services: services.clone(),
             text: Text::new(charset, incoming.kind),
+            picture: (incoming.kind == Kind::Image).then(Vec::new),
             incoming: Some(incoming),
             scripting,
             interactive,
@@ -457,11 +461,24 @@ impl Loading {
             if !bytes.is_empty() || end.is_some() {
                 any = true;
                 self.budget.record_document(bytes.len(), matches!(self.page_url.scheme(), "http" | "https"));
-                if let Some(feed) = &mut self.services.borrow_mut().feed {
-                    feed.append(end.is_some(), |out| self.text.push(&bytes, end.is_some(), out));
+                let services = &mut *self.services.borrow_mut();
+                let mut page = None;
+                if let Some(picture) = &mut self.picture {
+                    // Bounded like any document that arrives.
+                    picture.extend_from_slice(&bytes);
+                    page = Some(match end {
+                        Some(Ok(())) => picture_page::make(services, &self.page_url, std::mem::take(picture), self.opts.max_image_bytes),
+                        _ => String::new(),
+                    });
+                }
+                if let Some(feed) = &mut services.feed {
+                    feed.append(end.is_some(), |out| match &page {
+                        Some(page) => out.push_str(page),
+                        None => self.text.push(&bytes, end.is_some(), out),
+                    });
                 }
                 if let Some(encoding) = self.text.encoding() {
-                    self.services.borrow_mut().encoding = encoding;
+                    services.encoding = encoding;
                 }
             }
             if let Some(end) = end {
@@ -676,7 +693,11 @@ impl Loading {
         }
         self.orders = orders;
         let (at, cx) = ((&*self.page_url, &self.base), &self.cx);
-        let jobs = warm::look(&mut self.warm, &self.client, &page, doc, news.iter().copied(), at, cx, &self.opts);
+        let mut jobs = warm::look(&mut self.warm, &self.client, &page, doc, news.iter().copied(), at, cx, &self.opts);
+        if self.picture.is_some() {
+            // It is here already.
+            jobs.clear();
+        }
         if self.keeps_assets && !jobs.is_empty() {
             let (client, budget, wake) = (&self.client, &self.budget, &self.wake);
             let pictures = &mut self.services.borrow_mut().pictures;

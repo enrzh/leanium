@@ -1136,3 +1136,41 @@ fn pictures_of_a_document_that_script_opens() {
         assert_eq!(p.eval("L.join()"), "2");
     });
 }
+
+/// A frame whose address is that of a picture has a document with an `<img>`,
+/// which the page can reach if it is of the same origin. The picture is not
+/// sent for twice, whatever its own response forbids.
+#[test]
+fn a_picture_in_a_frame_is_a_document() {
+    let page = |src: &str| format!("<!doctype html><script>var L = []</script><iframe id=f src=\"{src}\" onload='L.push(1)'></iframe>");
+    let server = Server::start(vec![
+        route("/p.html", "text/html", page("/a.png?x=1&amp;y#z")),
+        route("/strict.html", "text/html", page("/b.png")),
+        route("/broken.html", "text/html", page("/c.png")),
+        route("/boxed.html", "text/html", page("/a.png?x=1&amp;y").replace("<iframe", "<iframe sandbox")),
+        route("/a.png?x=1&y", "image/png", png(7, 5)),
+        route("/b.png", "image/png", png(6, 4)).header("Content-Security-Policy: default-src 'none'"),
+        route("/c.png", "image/png", "\x7fno picture\0"),
+    ]);
+    let client = || Arc::new(Client::new(Default::default()));
+    let shown = "(() => { const d = f.contentDocument, i = d.images[0]; return [d.images.length, d.body.children.length, i.complete, i.naturalWidth, i.naturalHeight, d.compatMode].join() })()";
+    for (at, file, want) in [
+        ("/p.html", "/a.png?x=1&y", "1,1,true,7,5,CSS1Compat"),
+        ("/strict.html", "/b.png", "1,1,true,6,4,CSS1Compat"),
+        ("/broken.html", "/c.png", "1,1,true,0,0,CSS1Compat"),
+    ] {
+        open(&client(), server.url(at), |p| {
+            p.until("load", |p| p.eval("L.length") == "1");
+            p.until("the picture", |p| p.eval("f.contentDocument.images[0]?.complete") == "true");
+            assert_eq!(p.eval(shown), want, "{at}");
+            assert_eq!(p.eval("new URL(f.contentDocument.URL).pathname"), file.split('?').next().unwrap());
+        });
+        assert_eq!(server.hits(file), 1, "{at}");
+    }
+    // Not for others, and a tab still has the file to save.
+    open(&client(), server.url("/boxed.html"), |p| {
+        p.until("load", |p| p.eval("L.length") == "1");
+        assert_eq!(p.eval("String(f.contentDocument)"), "null");
+    });
+    assert!(Arrived::fetch(&client(), &Navigation::to(server.url("/b.png")), options()).is_err());
+}
