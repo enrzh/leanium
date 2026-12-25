@@ -779,7 +779,8 @@ fn very_many_lines_of_subgrids() {
         "<div style='display:grid;width:4000px;gap:0 1px;\
          grid-template-columns:repeat(1000,1px 1px 1px 1px)'>{}{}{}</div>",
         sub("a", "<b id=x style='grid-column:-2'></b>"),
-        sub("", "").repeat(500),
+        // An empty `id=` would take the style for its value.
+        sub("e", "").repeat(500),
         sub(
             "z",
             "<b id=y style='grid-column:3'></b><b id=v style='grid-column:-2'></b>"
