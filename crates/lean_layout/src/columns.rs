@@ -213,16 +213,29 @@ impl Engine<'_> {
         };
         let cut = Cut { pieces, parts };
         self.move_pieces(id, &cut, &mut (0, 0), (0.0, 0.0));
-        // The highest line and the lowest one of all columns.
-        let mut lines = fl.lines.iter().flatten().map(|v| {
+        // The highest one of the first lines in the columns, and the lowest one
+        // of the last. Margins can pull others over or under them.
+        let (mut first, mut last) = (None::<f32>, None::<f32>);
+        let mut before = None;
+        for v in fl.lines.iter().flatten() {
             // One at the very top of a piece stands on the end of the last.
             let at = cut.pieces.iter().rposition(|p| p.top + 0.01 < *v);
-            v + cut.pieces.get(at.unwrap_or(0)).map_or(e.top(), |p| p.dy)
-        });
-        let first = lines.next();
-        let (first, last) = lines.fold((first, first), |(a, z), v| {
-            (a.map(|a| a.min(v)), z.map(|z| z.max(v)))
-        });
+            let p = cut.pieces.get(at.unwrap_or(0));
+            let column = p.map(|p| (p.column, p.floor));
+            let v = v + p.map_or(e.top(), |p| p.dy);
+            match before.replace((column, v)) {
+                Some((c, _)) if c == column => {}
+                end => {
+                    first = Some(first.map_or(v, |f| f.min(v)));
+                    if let Some((_, v)) = end {
+                        last = Some(last.map_or(v, |l| l.max(v)));
+                    }
+                }
+            }
+        }
+        if let Some((_, v)) = before {
+            last = Some(last.map_or(v, |l| l.max(v)));
+        }
         Laid {
             h: high + e.y(),
             first,

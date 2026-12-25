@@ -170,18 +170,30 @@ impl Engine<'_> {
             .or(list.first().map(|c| (c.0, last)))
     }
 
-    /// The first baseline of lanes in which margins pull items over those in
-    /// front of them: the highest one.
-    pub fn first_in_lanes(&mut self, list: &[u32], basis: f32) -> Option<f32> {
-        if !list.iter().any(|c| self.margins(*c, basis)[0] < 0.0) {
-            return None;
-        }
-        let line = |c: &u32| {
-            let (v, start) = self.line_of(*c, 1, false)?;
-            let b = self.t.b(*c);
-            Some(b.y + if start { v } else { b.h - v })
+    /// The items of lanes that are at the end of a track: only they have to do
+    /// with the last baseline.
+    fn ends_of_lanes(&self, id: u32, list: &[u32]) -> Vec<u32> {
+        let tracks = self.t.grids.get(&id).map(|t| &**t);
+        let Some(crate::boxes::Tracks::Lanes(info)) = tracks else {
+            return list.to_vec();
         };
-        list.iter().filter_map(line).reduce(f32::min)
+        let w = self.t.b(id).w - self.edges(id, 0.0).x();
+        // The place and number of the lowest item in each track. The margin
+        // edge counts: what is pulled over another item still comes after it.
+        let mut low = vec![(f32::NEG_INFINITY, NONE); info.tracks.positions.len()];
+        for (&c, at) in list.iter().zip(&info.items) {
+            let y = self.t.b(c).y - self.margins(c, w)[0];
+            let from = (at.start as usize).saturating_sub(1);
+            for l in low.iter_mut().take((at.end as usize).max(1) - 1).skip(from) {
+                if y > l.0 - 0.01 {
+                    *l = (y, c);
+                }
+            }
+        }
+        let mut ends: Vec<u32> = low.into_iter().map(|l| l.1).collect();
+        ends.retain(|c| *c != NONE);
+        ends.dedup();
+        ends
     }
 
     fn holds_turned(&self, id: u32) -> bool {
@@ -287,8 +299,12 @@ impl Engine<'_> {
         }
         let list = self.flex_items(id);
         if is_lanes(self.st(id)) {
-            // Lanes end anywhere: the lowest line, or else what stands for one.
-            let ends = list;
+            // Lanes end anywhere: the lowest line of the items at their ends,
+            // or else what stands for one.
+            let ends = match lanes_are_rows(self.st(id)) {
+                true => list,
+                false => self.ends_of_lanes(id, &list),
+            };
             let (mut low, mut edge) = (None::<f32>, None::<f32>);
             for c in ends {
                 let line = self.line_of(c, 1, true);

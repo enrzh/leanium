@@ -500,6 +500,68 @@ fn last_baselines_of_lanes() {
     };
     assert_eq!((at("a"), at("")), (30.0, 0.0));
 }
+
+/// Only what is first or last in a track of lanes has to do with their
+/// baselines, and an edge of it if none of them has one.
+#[test]
+fn baselines_at_the_ends_of_lanes() {
+    let at = |align: &str, css: &str, inner: &str| {
+        let html = format!(
+            "<style>p{{margin:0;font:10px/20px serif}}</style>\
+             <div style='display:flex;align-items:{align} baseline;padding-top:100px'>\
+             <p id=x>a</p>\
+             <div style='display:grid-lanes;grid-template-columns:50px 50px;{css}'>\
+             {inner}</div></div>"
+        );
+        let p = page(&html, 0.0);
+        (p.at("x")[1], p.at("y")[1])
+    };
+    let item = |h: i32, css: &str, text: &str| format!("<p style='height:{h}px;{css}'>{text}</p>");
+    // The text of the second one is lower, but not at the end of its track.
+    let low = "display:flex;align-items:end";
+    let inner = "<p id=y style='height:30px'>a</p>".to_string()
+        + &item(80, low, "a")
+        + &item(50, "", "a")
+        + &item(90, "", "");
+    let (x, y) = at("last", "", &inner);
+    assert_eq!(x - y, 30.0);
+    // None at the ends: the lowest edge, on which the line of `x` stands.
+    let inner = "<p id=y style='height:20px'>a</p>".to_string()
+        + &item(30, "", "")
+        + &item(60, "", "")
+        + &item(10, "", "");
+    let (x, y) = at("last", "", &inner);
+    let line = at("last", "", "<p id=y>a</p>");
+    assert_eq!(line.0, line.1);
+    assert!(x - y > 60.0 && x - y < 80.0, "{x} {y}");
+    // What a margin pulls to the top is not the first one there.
+    let inner = "<p id=y style='height:30px'>a</p>".to_string()
+        + &item(90, "", "")
+        + &item(20, "margin-top:-25px", "a");
+    let (x, y) = at("first", "", &inner);
+    assert_eq!(x, y);
+}
+
+/// The baselines of columns are those of the first and last line in each.
+#[test]
+fn baselines_of_columns() {
+    let at = |align: &str, inner: &str| {
+        let html = format!(
+            "<style>p{{margin:0;font:10px/20px serif;break-inside:avoid}}</style>\
+             <div style='display:flex;align-items:{align} baseline;padding-top:100px'>\
+             <p id=x>a</p><div style='columns:2;column-gap:0;width:100px'>{inner}</div></div>"
+        );
+        let p = page(&html, 0.0);
+        p.at("x")[1] - p.at("y")[1]
+    };
+    let pulled = "<p id=y style='height:40px'>a</p><p style='margin-top:-30px'>a</p>\
+                  <p style='height:40px;break-before:column'></p>";
+    assert_eq!(at("first", pulled), 0.0);
+    let hanging = "<p id=y style='height:20px'>a</p>\
+                   <p style='height:1px;padding-top:9px;break-before:column'>a</p>\
+                   <p style='height:20px;line-height:4px'>a</p>";
+    assert_eq!(at("last", hanging), 2.0);
+}
 /// Collapsed items leave the height of the line and nothing else.
 #[test]
 fn collapsed_flex_items() {

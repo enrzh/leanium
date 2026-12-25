@@ -361,7 +361,8 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
             return;
         }
         if !self.engine.dry {
-            info.items = Vec::new();
+            // Where the items are says which one is the last in a track.
+            info.items.shrink_to_fit();
             info.tracks.positions.shrink_to_fit();
             let tracks = Rc::new(Tracks::Lanes(info));
             self.engine.t.grids.insert(self.id, tracks);
@@ -1901,8 +1902,6 @@ impl<'a> Engine<'a> {
         }
         if let Some((c, distance)) = lead {
             first = Some(self.t.b(c).y + distance);
-        } else if grid && crate::subgrid::is_lanes(self.st(id)) {
-            first = self.first_in_lanes(&list, basis).or(first);
         }
         let [mx, my] = mirrored(self.st(id));
         if full {
