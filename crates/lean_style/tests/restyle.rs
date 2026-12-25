@@ -1280,3 +1280,59 @@ fn forms_follow_what_they_are_made_of() {
     let now = after(&doc, StyleChange::Inserted { node: own });
     assert_eq!(now[2..], ["auto", "auto"]);
 }
+
+/// The value of an option without the attribute is its text.
+#[test]
+fn text_in_an_option_reaches_the_list() {
+    let html = "<style>select:invalid { top: 1px } select:invalid + p { top: 2px } div:has(:invalid) { top: 3px }</style>
+         <div><select id=s required><option id=o></option><option value=1>y</select><p>x</div>";
+    let mut doc = parse_html(html.as_bytes(), None);
+    let by_id = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let (s, o) = (by_id(&doc, "s"), by_id(&doc, "o"));
+    let states = ElementStates::new();
+    let cx = context().with_states(&states);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut top = |doc: &Document, change: Option<StyleChange>| {
+        map.restyle(doc, &cx, &sheets, change.as_slice());
+        check_resized(doc, &cx, &sheets, &map);
+        property_value(map.get(s).unwrap(), "top").unwrap()
+    };
+    assert_eq!(top(&doc, None), "1px");
+    // A comment is no text, and white space is no value.
+    let comment = doc.create_comment("x");
+    doc.append_child(o, comment).unwrap();
+    assert_eq!(
+        top(&doc, Some(StyleChange::Inserted { node: comment })),
+        "1px"
+    );
+    let text = doc.create_text(" ");
+    doc.append_child(o, text).unwrap();
+    assert_eq!(top(&doc, Some(StyleChange::Inserted { node: text })), "1px");
+    doc.set_text(text, "x").unwrap();
+    assert_eq!(top(&doc, Some(StyleChange::Text { node: text })), "auto");
+    let more = doc.create_text("y");
+    doc.append_child(o, more).unwrap();
+    assert_eq!(
+        top(&doc, Some(StyleChange::Inserted { node: more })),
+        "auto"
+    );
+}
+
+#[test]
+fn a_comment_in_a_textarea_is_no_text() {
+    let html = "<style>:placeholder-shown { top: 1px } :invalid { left: 1px }</style><textarea placeholder=a required></textarea>";
+    let mut doc = parse_html(html.as_bytes(), None);
+    let mut all = doc.descendants(doc.root());
+    let t = all.find(|n| doc.tag_name(*n) == Some("textarea")).unwrap();
+    let comment = doc.create_comment("x");
+    doc.append_child(t, comment).unwrap();
+    let states = ElementStates::new();
+    let map = compute_styles(&doc, &context().with_states(&states));
+    let get = |name: &str| property_value(map.get(t).unwrap(), name).unwrap();
+    assert_eq!([get("top"), get("left")], ["1px"; 2]);
+}

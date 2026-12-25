@@ -622,6 +622,9 @@ impl Builder<'_> {
                         ..far
                     };
                     self.attr("value", &option);
+                    // Without one, its text is the value.
+                    let d = self.deps(&option);
+                    self.deps.empty.extend(d);
                 }
             }
         }

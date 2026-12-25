@@ -313,7 +313,7 @@ fn is_empty(doc: &Document, node: NodeId, tag: Option<Atom>) -> bool {
         Some(a::TEXTAREA) => {
             // The text right in it; what scripts put in elements there is none.
             let mut all = doc.children(node);
-            all.all(|n| doc.text(n).is_none_or(str::is_empty))
+            all.all(|n| !doc.is_text(n) || doc.text(n).is_none_or(str::is_empty))
         }
         _ => doc.attr(node, a::VALUE).is_none_or(str::is_empty),
     }
@@ -473,8 +473,12 @@ fn has_choice(doc: &Document, states: &ElementStates, select: NodeId) -> Option<
     let chosen = chosen.unwrap_or(first);
     let is_empty = match doc.attr(chosen, a::VALUE) {
         Some(v) => v.is_empty(),
-        // Its text; white space alone is not worth looking for.
-        None => doc.first_child(chosen).is_none(),
+        // Its text without the white space around. What is in elements in there
+        // is not looked at; they count as some.
+        None => doc.children(chosen).all(|n| match doc.is_text(n) {
+            true => doc.text(n).is_none_or(|t| t.trim_ascii().is_empty()),
+            false => !doc.is_element(n),
+        }),
     };
     Some(!(chosen == first && is_empty && doc.parent(first) == Some(select)))
 }
