@@ -18,7 +18,7 @@ use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, Sh
 use crate::cookies::{CookieContext, CookiePartition};
 use crate::h2conn::{H2Body, H2Outcome, H2Request, H2Response};
 use crate::body::{SharedBody, SharedFetched, Stored, CHUNK};
-use crate::decode::{read_chunks, read_pages, wrap_decoders, SNIFF};
+use crate::decode::{read_chunks, read_pages, wrap_decoders, Between, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::conn::literal_space;
 use crate::doh::{Doh, DohConfig};
@@ -1961,7 +1961,9 @@ impl Client {
                 WireBody::H2(b) => Box::new(b),
             };
             let raw = CountingReader { inner: raw, count: counted.clone() };
-            decoded = Some(wrap_decoders(Box::new(raw), &encoding)?);
+            // A stream has no deadline once its head is there.
+            let bounds = Between { limit, raw: Some(counted.clone()), deadline: deadline.filter(|_| !stream_mode) };
+            decoded = Some(wrap_decoders(Box::new(raw), &encoding, &bounds)?);
         } else if is_redirect && method != "HEAD" {
             // A small redirect body is read (and thrown away) so the connection can be reused for
             // the next hop; a large one is not worth it, the connection is closed with it.

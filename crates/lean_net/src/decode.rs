@@ -1,6 +1,9 @@
 //! Content-Encoding decoding and size-limited body reading.
 
 use std::io::{self, BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::NetError;
 
@@ -12,8 +15,9 @@ const RATIO_FREE: usize = 16 * 1024 * 1024;
 const MAX_EXPANSION: u64 = 1000;
 /// Most bytes asked of a reader at once when it reads straight into pages.
 const READ_STEP: usize = 256 * 1024;
-/// `Content-Encoding` lists longer than this are refused (each layer is a decoder with buffers).
-const MAX_ENCODINGS: usize = 4;
+/// `Content-Encoding` lists longer than this, `identity` aside, are refused (each layer is a decoder
+/// with buffers, and multiplies the work a server can cause).
+const MAX_ENCODINGS: usize = 2;
 
 /// Bytes that [`crate::sniff_mime`] looks at.
 pub(crate) const SNIFF: usize = 512;
@@ -163,25 +167,67 @@ fn map_read_error(e: io::Error) -> NetError {
     }
 }
 
+/// What holds for the bytes between two decoders. A decoder can take in any number of them and yield
+/// nothing (empty gzip members), so that whoever reads the last one never gets to look at the clock.
+#[derive(Clone, Default)]
+pub(crate) struct Between {
+    /// The size limit of the body.
+    pub limit: usize,
+    /// The encoded bytes consumed so far, for the expansion check of [`read_chunks`].
+    pub raw: Option<Arc<AtomicU64>>,
+    /// When the request ends.
+    pub deadline: Option<Instant>,
+}
+
+/// Reads what a decoder yields for the next one, within the bounds of [`Between`].
+struct Guarded<'a> {
+    inner: Box<dyn Read + 'a>,
+    bounds: Between,
+    total: u64,
+}
+
+impl Read for Guarded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if crate::ctl::cancelled() {
+            return Err(io::Error::other(NetError::Cancelled));
+        }
+        if self.bounds.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::Error::other(NetError::Timeout));
+        }
+        let n = self.inner.read(buf)?;
+        self.total = self.total.saturating_add(n as u64);
+        // What does not compress is a little larger packed than it is.
+        let limit = self.bounds.limit;
+        let expands = |raw: &Arc<AtomicU64>| self.total > RATIO_FREE as u64 && self.total / MAX_EXPANSION > raw.load(Ordering::Relaxed).max(1);
+        if self.total > limit.saturating_add(limit / 8).saturating_add(1024) as u64 || self.bounds.raw.as_ref().is_some_and(expands) {
+            return Err(io::Error::other(NetError::TooLarge { limit }));
+        }
+        Ok(n)
+    }
+}
+
 /// Wrap `raw` in decoders for the given `Content-Encoding` header value
 /// (applied in reverse order of listing). Unknown encodings are an error;
-/// `identity` is a no-op.
+/// `identity` is a no-op. `bounds` hold for what passes from one decoder to the next.
 pub(crate) fn wrap_decoders<'a>(
     raw: Box<dyn Read + 'a>,
     content_encoding: &str,
+    bounds: &Between,
 ) -> Result<Box<dyn Read + 'a>, NetError> {
     let mut reader = raw;
     let encs: Vec<String> = content_encoding
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s != "identity")
         .collect();
     if encs.len() > MAX_ENCODINGS {
         return Err(NetError::Protocol(format!("{} stacked content-encodings", encs.len())));
     }
-    for enc in encs.iter().rev() {
+    for (i, enc) in encs.iter().rev().enumerate() {
+        if i > 0 {
+            reader = Box::new(Guarded { inner: reader, bounds: bounds.clone(), total: 0 });
+        }
         reader = match enc.as_str() {
-            "identity" => reader,
             "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(reader)),
             "br" => Box::new(brotli_decompressor::Decompressor::new(reader, 8 * 1024)),
             "deflate" => {
@@ -210,7 +256,7 @@ pub(crate) fn wrap_decoders<'a>(
 /// Decode a fully buffered body (used for tests and cache-free paths).
 #[cfg(test)]
 pub(crate) fn decode_bytes(data: &[u8], enc: &str, limit: usize) -> Result<Vec<u8>, NetError> {
-    let mut r = wrap_decoders(Box::new(io::Cursor::new(data.to_vec())), enc)?;
+    let mut r = wrap_decoders(Box::new(io::Cursor::new(data.to_vec())), enc, &Between { limit, ..Between::default() })?;
     read_limited(&mut r, limit)
 }
 
@@ -325,10 +371,52 @@ mod tests {
         assert_eq!(decode_bytes(b"xyz", "identity", 100).unwrap(), b"xyz");
     }
 
+    struct Counting(io::Cursor<Vec<u8>>, Arc<AtomicU64>);
+
+    impl Read for Counting {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(b)?;
+            self.1.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn what_passes_between_decoders_is_bounded() {
+        // About 40 MiB of empty gzip members as brotli: next to nothing, and nothing comes out.
+        let member = GzEncoder::new(Vec::new(), Compression::default()).finish().unwrap();
+        let chunk = member.repeat((1 << 20) / member.len());
+        let mut out = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+            for _ in 0..41 {
+                w.write_all(&chunk).unwrap();
+            }
+        }
+        assert!(out.len() < 40_000, "{}", out.len());
+        let read = |limit: usize, deadline: Option<Instant>| {
+            let counter = Arc::new(AtomicU64::new(0));
+            let raw = Counting(io::Cursor::new(out.clone()), counter.clone());
+            let bounds = Between { limit, raw: Some(counter.clone()), deadline };
+            let mut r = wrap_decoders(Box::new(raw), "gzip, br", &bounds).unwrap();
+            read_chunks(&mut r, limit, Some(&counter), 0, &mut |_| Ok(()))
+        };
+        // By how much it expands, by the size limit, by the clock.
+        assert_eq!(read(usize::MAX, None), Err(NetError::TooLarge { limit: usize::MAX }));
+        assert_eq!(read(1000, None), Err(NetError::TooLarge { limit: 1000 }));
+        assert_eq!(read(usize::MAX, Some(Instant::now())), Err(NetError::Timeout));
+        // A few of them are fine.
+        let mut few = member.repeat(3);
+        let mut g = GzEncoder::new(Vec::new(), Compression::default());
+        g.write_all(b"abc").unwrap();
+        few.extend(g.finish().unwrap());
+        let mut twice = GzEncoder::new(Vec::new(), Compression::default());
+        twice.write_all(&few).unwrap();
+        assert_eq!(decode_bytes(&twice.finish().unwrap(), "gzip, gzip", 3).unwrap(), b"abc");
+    }
+
     #[test]
     fn expansion_bombs_are_stopped_inside_the_size_limit_and_with_bounded_memory() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::Arc;
         // 200 MiB of zeros as brotli: a few hundred bytes. The size limit alone would allow it.
         let mut out = Vec::new();
         {
@@ -339,16 +427,8 @@ mod tests {
             }
         }
         assert!(out.len() < 4_000, "{}", out.len());
-        struct Counting(io::Cursor<Vec<u8>>, Arc<AtomicU64>);
-        impl Read for Counting {
-            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-                let n = self.0.read(b)?;
-                self.1.fetch_add(n as u64, Ordering::Relaxed);
-                Ok(n)
-            }
-        }
         let counter = Arc::new(AtomicU64::new(0));
-        let mut r = wrap_decoders(Box::new(Counting(io::Cursor::new(out), counter.clone())), "br").unwrap();
+        let mut r = wrap_decoders(Box::new(Counting(io::Cursor::new(out), counter.clone())), "br", &Between::default()).unwrap();
         let e = read_chunks(&mut r, 1 << 30, Some(&counter), 0, &mut |_| Ok(())).unwrap_err();
         assert!(matches!(e, NetError::TooLarge { .. }), "{e:?}");
         // Without the ratio guard (no counter) the same body is read in full up to the limit.
@@ -358,15 +438,16 @@ mod tests {
             w.write_all(&vec![0u8; 20 << 20]).unwrap();
             drop(w);
             o
-        })), "br").unwrap();
+        })), "br", &Between::default()).unwrap();
         assert_eq!(read_limited(&mut r, 1 << 30).unwrap().len(), 20 << 20);
     }
 
     #[test]
     fn stacked_encodings_are_capped() {
-        assert!(wrap_decoders(Box::new(io::empty()), "gzip, gzip, gzip, gzip").is_ok());
+        assert!(wrap_decoders(Box::new(io::empty()), "gzip, identity, gzip", &Between::default()).is_ok());
+        assert!(matches!(wrap_decoders(Box::new(io::empty()), "gzip, br, br", &Between::default()), Err(NetError::Protocol(_))));
         let many = vec!["gzip"; 5000].join(", ");
-        assert!(matches!(wrap_decoders(Box::new(io::empty()), &many), Err(NetError::Protocol(_))));
+        assert!(matches!(wrap_decoders(Box::new(io::empty()), &many, &Between::default()), Err(NetError::Protocol(_))));
     }
 
     #[test]
