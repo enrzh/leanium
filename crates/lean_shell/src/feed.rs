@@ -381,6 +381,7 @@ impl Tail {
 
         let grown = if new.iter().any(|n| doc.tag(*n) == Some(a::META)) { security.with_meta(doc) } else { None };
         if let Some(grown) = grown {
+            grown.tell_browser();
             // The new policies count for what is there already.
             grown.sanitize(doc);
             *security = Arc::new(grown);

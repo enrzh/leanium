@@ -1,7 +1,8 @@
 //! What the browser knows of a document whose page runs in another process,
 //! and judges by. That process may be taken over, so nothing that it says of
-//! its own origin, network or policies counts: all of it is taken from the
-//! response that the browser itself has received.
+//! its own origin or network counts, nor that it has fewer policies: all of it is
+//! taken from the response that the browser itself has received. Only further
+//! policies are taken from there, see `security::meta`.
 
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use super::PageSecurity;
 use crate::session::{FormBody, Navigation};
 
 /// A document, as the browser knows it.
+#[derive(Clone)]
 pub struct Judge {
     pub(crate) security: PageSecurity,
     pub(crate) client: Arc<Client>,
@@ -35,7 +37,8 @@ impl Judge {
         if !matches!(to.scheme(), "http" | "https") && to.as_str() != "about:blank" {
             return None;
         }
-        let initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
+        // Nothing but a form has a body.
+        let initiator = if form || post.is_some() { self.security.as_form_initiator() } else { self.security.as_initiator() };
         let post = post.map(|(kind, bytes)| FormBody { kind, bytes, files: Vec::new() });
         Some(Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() })
     }

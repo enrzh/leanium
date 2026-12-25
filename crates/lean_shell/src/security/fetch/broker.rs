@@ -185,9 +185,10 @@ pub(super) fn installed() -> bool {
 }
 
 /// Has the browser make a request. The rules that only the page process knows,
-/// policies from `<meta>` among them, are applied here, in the same order as in
-/// [`super::run`]. The browser judges all of it once more by what it knows
-/// itself, HSTS included, so nothing here allows more than it does.
+/// what a frame or a worker has set for itself among them, are applied here, in
+/// the same order as in [`super::run`]. The browser judges all of it once more by
+/// what it knows itself, HSTS included, and by the `<meta>` policies that it was
+/// told of (`security::meta`), so nothing here allows more than it does.
 pub(super) fn through(
     client: &Client,
     page: &PageSecurity,
@@ -203,7 +204,7 @@ pub(super) fn through(
     if page.origin != *origin {
         return refuse("frames of another origin cannot load yet");
     }
-    // A `<meta>` can want requests upgraded, which the browser does not know.
+    // Upgraded here, too, as the policies are asked about what it becomes.
     // The client here has no profile, so it does not know which hosts want it.
     let mut url = request.url.clone();
     upgrade(client, page, &mut url, request.destination)?;
@@ -236,7 +237,8 @@ pub(super) fn through(
         nonce: request.nonce.clone(),
         parser_inserted: request.parser_inserted,
         of_sheet: request.of_sheet,
-        referrer_policy: request.referrer_policy.map_or(0, |p| code(&POLICIES, &p) + 1),
+        // The browser may not know that of the document, if a `<meta>` has set it.
+        referrer_policy: code(&POLICIES, &request.referrer_policy.unwrap_or(page.referrer_policy)) + 1,
         referrer: options.referrer.clone(),
         cache: code(&CACHES, &options.cache),
         redirect: code(&REDIRECTS, &options.redirect),
@@ -334,6 +336,30 @@ mod tests {
         // A secure page does not learn that the host is known.
         let why = judge("https://c.test/").fetch(want(Destination::Connect, RequestMode::Cors)).unwrap_err();
         assert!(why.contains("mixed content"), "{why}");
+    }
+
+    /// The browser refuses by itself what a `<meta>` forbids, also if the page
+    /// process asks for it nevertheless.
+    #[test]
+    fn a_meta_policy_holds_against_the_page_process() {
+        let client = std::sync::Arc::new(Client::new(lean_net::ClientConfig::default()));
+        let mut judge = Judge { security: PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &[], None), client };
+        let want = |url: &str| Want {
+            url: url.into(),
+            destination: code(&DESTINATIONS, &Destination::Script),
+            mode: code(&MODES, &RequestMode::NoCors),
+            timeout_ms: 1000,
+            max_bytes: 1000,
+            ..Want::default()
+        };
+        // All are refused before anything is sent.
+        let why = judge.fetch(want("http://b.test/x.js")).unwrap_err();
+        assert!(why.contains("mixed content"), "{why}");
+        judge.restrict(&lean_ipc::want::Meta::Policy("script-src 'self'; upgrade-insecure-requests".into()));
+        for url in ["https://b.test/x.js", "http://b.test/x.js"] {
+            let why = judge.fetch(want(url)).unwrap_err();
+            assert!(why.contains("content security policy"), "{url}: {why}");
+        }
     }
 
     #[test]

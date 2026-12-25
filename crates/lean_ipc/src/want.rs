@@ -24,6 +24,8 @@ const MAX_HEAD: usize = 64 << 10;
 /// Longest of the other texts.
 pub const MAX_SMALL: usize = 4096;
 const MAX_INTEGRITY: usize = 8;
+/// Longest content of a `<meta>`.
+pub const MAX_META: usize = 64 << 10;
 
 /// Longest body of a [`Want`] and of a [`Got`].
 pub const MAX_WANT: usize = MAX_SENT + MAX_HEAD + 2 * MAX_URL + (64 << 10);
@@ -52,6 +54,33 @@ pub struct Want {
     pub redirect: u8,
     pub timeout_ms: u32,
     pub max_bytes: u32,
+}
+
+/// What a `<meta>` of the page has set. The browser does not read the page, so it
+/// is told, and holds it against the page from then on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Meta {
+    /// The content of a `content-security-policy`.
+    Policy(String),
+    /// The content of a `referrer`.
+    Referrer(String),
+}
+
+impl Meta {
+    pub(crate) fn write(&self, to: &mut Writer) {
+        let (referrer, content) = match self {
+            Meta::Policy(content) => (false, content),
+            Meta::Referrer(content) => (true, content),
+        };
+        to.bool(referrer);
+        to.text(content);
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Meta, Fault> {
+        let referrer = from.bool()?;
+        let content = text(from, MAX_META)?;
+        Ok(if referrer { Meta::Referrer(content) } else { Meta::Policy(content) })
+    }
 }
 
 /// What came of a [`Want`], without the body.

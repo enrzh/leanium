@@ -27,7 +27,7 @@ reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 | `lean_paint` | Fonts and shaping, image decoding, SVG, canvas 2D surfaces, display lists, software rasteriser | `FontContext`, `ImageStore`, `DisplayList`, `render`, `render_region`, `Rasterizer`, `encode_png` | `lean_mem`, `lean_sys` |
 | `lean_layout` | Box tree, block/inline/flex/grid/table/multicol layout, hit testing, incremental update, display list recording | `layout_document`, `LayoutResult::display_list`, `LayoutResult` update and hit-test methods | `lean_dom`, `lean_style`, `lean_paint`, `lean_sys` |
 | `lean_js` | V8 embedding: DOM and web-platform bindings, event loop, modules, workers, WebSocket, canvas commands, startup snapshots, code cache | `JsRuntime`, `JsConfig`, `JsHost` (what the runtime needs from its embedder) | `lean_dom`, `lean_sys`, `v8` |
-| `lean_decode` | AVIF, sound (files, AAC in packets) and H.264 by the decoders of the system, each in a fenced process (`leanium-decode`); no fence, no medium | `decode_avif`, `audio::Decoder`, `aac::Decoder`, `video::Decoder`, `end_idle`, `memory` | `lean_ipc`, `lean_sys` |
+| `lean_decode` | AVIF, sound (files, AAC in packets) and H.264 by the decoders of the system, each in a fenced process (`leanium-decode`), with a share for each page (`seats.rs`); no fence, no medium | `decode_avif`, `audio::Decoder`, `aac::Decoder`, `video::Decoder`, `end_idle`, `memory` | `lean_ipc`, `lean_sys` |
 | `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
 | `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window` binary | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
 
@@ -182,6 +182,11 @@ mechanisms. Every request but the document itself goes through one gate
 - Mixed content: on a secure page, images from named hosts are fetched over
   https instead; other insecure sub-resources are refused.
   `upgrade-insecure-requests` upgrades all of them.
+- With `--page-processes` the browser judges requests by the headers of the
+  document, and by the policies of its `<meta>` elements once the page process has
+  told of them (`security/meta.rs`): they are added, never taken back. A page
+  process that is taken over before that never tells, and what a request is for,
+  its nonce and its integrity stay its word.
 - CORS with preflights, tainting, MIME type checks, cookie rules (`SameSite`).
 - Private-network rule: requests of pages and sockets carry an `AddressPolicy`; a page may
   not reach an address on a more private network than its own

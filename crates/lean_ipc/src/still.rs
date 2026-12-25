@@ -19,12 +19,12 @@
 use crate::act::{Act, Tell};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
-use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
+use crate::want::{Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 3;
+pub const BUILD: u64 = 4;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -55,6 +55,7 @@ const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
 const ASK: u16 = FIRST_OWN + 35;
 const WANT: u16 = FIRST_OWN + 36;
+const META: u16 = FIRST_OWN + 48;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -268,6 +269,9 @@ pub enum Up {
     Ask(u32),
     /// Something to load; `about` is a number of the page process.
     Want(Want),
+    /// A policy of the page. It is urgent, so it is there before what the page
+    /// wants after it.
+    Meta(Meta),
 }
 
 impl Message for Up {
@@ -279,6 +283,7 @@ impl Message for Up {
             Up::Tell(_) => TELL,
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
+            Up::Meta(_) => META,
         }
     }
 
@@ -295,6 +300,7 @@ impl Message for Up {
             Up::Tell(tell) => tell.write(to),
             Up::Ask(number) => to.u32(*number),
             Up::Want(want) => want.write(to),
+            Up::Meta(meta) => meta.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -306,6 +312,7 @@ impl Message for Up {
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(4)),
             WANT => Some(Rule::bulk(MAX_WANT)),
+            META => Some(Rule::urgent(MAX_META + 8)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -327,6 +334,7 @@ impl Message for Up {
             TELL => Tell::read(from).map(Up::Tell),
             ASK => from.u32().map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
+            META => Meta::read(from).map(Up::Meta),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

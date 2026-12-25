@@ -63,6 +63,7 @@ mod frame;
 mod fullscreen;
 mod integrity;
 mod judge;
+mod meta;
 mod navigate;
 mod origin;
 mod page;

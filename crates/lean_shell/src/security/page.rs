@@ -44,7 +44,7 @@ pub struct PageSecurity {
     pub(super) tab: Confinement,
     pub(super) fullscreen: Fullscreen,
     /// `content` of the `<meta>` policies already in `policies`.
-    seen_meta: Vec<String>,
+    pub(super) seen_meta: Vec<String>,
     shared: Arc<Shared>,
 }
 
@@ -328,6 +328,14 @@ impl PageSecurity {
         lock(&self.shared.script)
     }
 
+    /// Adds the policy that a `<meta>` element sets, once.
+    pub(super) fn add_policy(&mut self, content: &str) {
+        if !self.seen_meta.iter().any(|s| s == content) {
+            self.seen_meta.push(content.to_owned());
+            self.policies.extend(Policy::parse(content, false, true));
+        }
+    }
+
     /// Adds the policies that `<meta>` elements in the head set. They count
     /// for the whole document, also for what stands before them.
     pub(crate) fn add_meta(&mut self, doc: &Document) {
@@ -339,10 +347,7 @@ impl PageSecurity {
             let Some(content) = doc.attr(node, a::CONTENT) else { continue };
             let is = |name, value: &str| doc.attr(node, name).is_some_and(|v| v.trim().eq_ignore_ascii_case(value));
             if is(a::HTTP_EQUIV, "content-security-policy") {
-                if !self.seen_meta.iter().any(|s| s == content) {
-                    self.seen_meta.push(content.to_owned());
-                    self.policies.extend(Policy::parse(content, false, true));
-                }
+                self.add_policy(content);
             } else if is(a::NAME, "referrer") {
                 self.referrer_policy = ReferrerPolicy::parse(content).unwrap_or(self.referrer_policy);
             }
