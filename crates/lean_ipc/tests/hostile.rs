@@ -72,7 +72,8 @@ fn damage<M: Message>(messages: &[M]) {
         }
         let mut longer = good.clone();
         longer.push(0);
-        longer[..4].copy_from_slice(&((longer.len() - HEAD) as u32).to_le_bytes());
+        let length = (longer.len() - HEAD) as u32;
+        longer[..4].copy_from_slice(&length.to_le_bytes());
         assert!(all::<M>(&longer).is_err());
         for bit in 0..good.len() * 8 {
             let mut bad = good.clone();
