@@ -43,7 +43,7 @@ use crate::tiles::{
 #[cfg(feature = "gpu")]
 use crate::tiles::TILE;
 use crate::ui::{self, Toolbar, Zone};
-use crate::urlbar::{interpret, LineEdit, Motion};
+use crate::urlbar::{interpret, written, LineEdit, Motion};
 
 mod dialogs;
 
@@ -1487,6 +1487,9 @@ impl Browser {
         }
         // The user, or the page, is on the way elsewhere.
         self.dismiss_dialog(index);
+        // The address bar shows this while the page loads.
+        let mut to = to;
+        to.url = written(to.url);
         let viewport = self.viewport();
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
