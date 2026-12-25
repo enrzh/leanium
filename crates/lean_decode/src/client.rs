@@ -2,7 +2,7 @@
 
 use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,9 @@ use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PRO
 use lean_ipc::helper::Helper;
 use lean_ipc::media::{News, Order, BUILD, MAX_DATA};
 use lean_ipc::{Port, Receiver, SendError};
-use lean_sys::{current_job, Decodes};
+use lean_sys::Decodes;
+
+use crate::seats::{Listed, Seat};
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-decode";
@@ -18,12 +20,12 @@ const PROGRAM: &str = "leanium-decode";
 const GREETING: Duration = Duration::from_secs(10);
 /// What waits in the socket: a few pieces.
 pub(crate) const WIDE: usize = 1 << 20;
-/// Processes at once, of all media together.
-const MAX_PROCESSES: usize = 48;
 /// So long nobody has asked it for anything before it ends.
 const IDLE: Duration = Duration::from_secs(10);
-/// The same when there are too many.
-const CROWDED: Duration = Duration::from_secs(1);
+/// The same for a sound when there are too many.
+const UNUSED: Duration = Duration::from_secs(1);
+/// So long a film or a sound waits for a process of the page to end.
+pub(crate) const CROWDED: Duration = Duration::from_secs(3);
 /// How often the thread looks that ends them.
 const LOOK: Duration = Duration::from_secs(5);
 /// Processes for pictures that wait for the next one of the same site, and how
@@ -35,71 +37,22 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One of [`MAX_PROCESSES`].
-struct Seat;
-
-static TAKEN: AtomicUsize = AtomicUsize::new(0);
-
-impl Seat {
-    fn take() -> Option<Seat> {
-        let more = |n| (n < MAX_PROCESSES).then_some(n + 1);
-        let took = || TAKEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, more).is_ok();
-        if !took() {
-            end_after(CROWDED);
-            if !took() {
-                return None;
-            }
-        }
-        Some(Seat)
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        TAKEN.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// The processes that are there, each with the job ([`lean_sys::Job`]) that it
-/// works for.
-static WORK: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
-
-/// An entry in [`WORK`].
-struct Listed(u32);
-
-impl Listed {
-    fn new(process: u32) -> Listed {
-        lock(&WORK).push((process, current_job()));
-        Listed(process)
-    }
-
-    /// It works for the current job from now on.
-    fn take_over(&self) {
-        let job = current_job();
-        lock(&WORK).iter_mut().filter(|w| w.0 == self.0).for_each(|w| w.1 = job);
-    }
-}
-
-impl Drop for Listed {
-    fn drop(&mut self) {
-        lock(&WORK).retain(|w| w.0 != self.0);
-    }
-}
-
-/// Bytes that the processes hold which work for the job of the current thread,
-/// that is, for one page. What the services of the system hold for them is not
-/// known.
-pub fn memory() -> usize {
-    let job = current_job();
-    let own: Vec<u32> = lock(&WORK).iter().filter(|w| w.1 == job).map(|w| w.0).collect();
-    let bytes: u64 = own.into_iter().filter_map(lean_sys::footprint_of).fold(0, u64::saturating_add);
-    usize::try_from(bytes).unwrap_or(usize::MAX)
+/// Why something is not decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// It is of a kind that is not decoded, or damaged.
+    Unfit,
+    /// The page has as many processes as it may have, or there are too many.
+    Busy,
+    /// The process has crashed, was killed for what it did, or did not start. That
+    /// says nothing about what it was to decode.
+    Lost,
 }
 
 /// A process that is ready. Dropping it kills it.
 pub(crate) struct Live {
     // Before the process, whose number may be given to another one afterwards.
-    listed: Listed,
+    _listed: Listed,
     helper: Helper,
     port: Port,
     from: Receiver,
@@ -110,7 +63,7 @@ pub(crate) struct Live {
     /// Whose they are. Without one it gets a single picture.
     site: Option<String>,
     // After the process.
-    _seat: Seat,
+    seat: Seat,
 }
 
 fn program() -> Option<PathBuf> {
@@ -134,14 +87,15 @@ pub(crate) fn name(what: Decodes) -> &'static str {
 
 impl Live {
     /// Starts one and waits until its fence is up. There is no other way to get
-    /// anything decoded.
-    pub fn start(what: Decodes) -> Option<Live> {
+    /// anything decoded. If the page has too many, it waits up to `patience` for
+    /// one of them to end.
+    pub fn start(what: Decodes, patience: Duration) -> Result<Live, Denied> {
         if !cfg!(target_os = "macos") {
-            return None;
+            return Err(Denied::Unfit);
         }
-        let seat = Seat::take()?;
+        let seat = Seat::take(what, patience).ok_or(Denied::Busy)?;
         match Live::begin(what, seat) {
-            Ok(live) => Some(live),
+            Ok(live) => Ok(live),
             Err(why) => {
                 // Something is wrong with the installation or the system, not
                 // with the page. Once is enough.
@@ -149,7 +103,7 @@ impl Live {
                 if !SAID.swap(true, Ordering::Relaxed) {
                     eprintln!("leanium: {PROGRAM} does not work, so there is no AVIF, sound or film: {why}");
                 }
-                None
+                Err(Denied::Lost)
             }
         }
     }
@@ -163,7 +117,7 @@ impl Live {
         let instance = NUMBER.fetch_add(1, Ordering::Relaxed);
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Media, instance };
         greet(&port, &mut from, &welcome, GREETING).map_err(|e| e.to_string())?;
-        Ok(Live { listed: Listed::new(helper.id()), helper, port, from, number: 0, drawn: 0, site: None, _seat: seat })
+        Ok(Live { _listed: seat.list(helper.id()), helper, port, from, number: 0, drawn: 0, site: None, seat })
     }
 
     /// For the pictures of a site.
@@ -251,20 +205,25 @@ struct Idle {
 static ALL: Mutex<Idle> = Mutex::new(Idle { sounds: Vec::new(), pictures: Vec::new(), minded: false });
 
 impl Idle {
-    /// Takes out what nobody has used for so long. Who is at work holds the lock
-    /// of its slot, and is left alone.
-    fn take(&mut self, after: Duration) -> Vec<Live> {
+    /// Takes out what nobody has used for so long: sounds, pictures, or `None` for
+    /// none of these. With `job` only what works for that page. Who is at work
+    /// holds the lock of its slot, and is left alone.
+    fn take(&mut self, sounds: Option<Duration>, pictures: Option<Duration>, job: Option<u64>) -> Vec<Live> {
         let mut out = Vec::new();
+        let wanted = |live: &Live, used: Option<Instant>, after: Option<Duration>| {
+            after.is_some_and(|after| used.is_none_or(|used| used.elapsed() >= after)) && job.is_none_or(|job| live.seat.is_of(job))
+        };
         self.sounds.retain(|sound| {
             let Some(sound) = sound.upgrade() else { return false };
             let Ok(mut slot) = sound.try_lock() else { return true };
-            if slot.used.is_none_or(|used| used.elapsed() >= after) {
+            let used = slot.used;
+            if slot.live.as_ref().is_some_and(|live| wanted(live, used, sounds)) {
                 out.extend(slot.live.take());
             }
             slot.live.is_some()
         });
         for (live, used) in std::mem::take(&mut self.pictures) {
-            if used.elapsed() >= after {
+            if wanted(&live, Some(used), pictures) {
                 out.push(live);
             } else {
                 self.pictures.push((live, used));
@@ -282,7 +241,7 @@ impl Idle {
         let spawned = thread.spawn(|| loop {
             std::thread::sleep(LOOK);
             let mut all = lock(&ALL);
-            let gone = all.take(IDLE);
+            let gone = all.take(Some(IDLE), Some(IDLE), None);
             all.minded = !(all.sounds.is_empty() && all.pictures.is_empty());
             let done = !all.minded;
             drop(all);
@@ -297,15 +256,22 @@ impl Idle {
     }
 }
 
-fn end_after(time: Duration) {
-    let gone = lock(&ALL).take(time);
+/// Ends processes that are idle, so that one of this kind can start: of one page,
+/// or of all.
+pub(crate) fn make_room(what: Decodes, job: Option<u64>) {
+    let gone = match what {
+        Decodes::Pictures => lock(&ALL).take(None, Some(Duration::ZERO), job),
+        Decodes::Films | Decodes::Sound => lock(&ALL).take(Some(UNUSED), None, job),
+    };
+    // Waits for their ends, without the lock.
     drop(gone);
 }
 
 /// Ends all processes that are not at work now, except those of films. A sound
 /// goes on in a new one when it is read again.
 pub fn end_idle() {
-    end_after(Duration::ZERO);
+    let gone = lock(&ALL).take(Some(Duration::ZERO), Some(Duration::ZERO), None);
+    drop(gone);
 }
 
 /// The process in this slot may end when nobody uses it.
@@ -325,7 +291,7 @@ pub(crate) fn spare(site: &str) -> Option<Live> {
         let at = all.pictures.iter().position(|(live, _)| live.site.as_deref() == Some(site))?;
         all.pictures.remove(at).0
     };
-    live.listed.take_over();
+    live.seat.take_over();
     Some(live)
 }
 

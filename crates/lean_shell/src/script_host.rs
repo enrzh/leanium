@@ -1463,6 +1463,7 @@ impl JsHost for ShellHost {
     fn meta_changed(&mut self, document: &Document) {
         let page = &mut self.services.borrow_mut().page;
         if let Some(new) = page.security.with_meta(document) {
+            new.tell_browser();
             page.security = Arc::new(new);
         }
     }

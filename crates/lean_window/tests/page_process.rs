@@ -6,6 +6,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// The title says what the first script could do.
 const PAGE: &str = "<title>no script</title><body style='margin:0;background:#123456'>\
@@ -53,4 +55,60 @@ fn a_page_is_shown_from_its_own_process() {
     assert!(!errors.contains("leanium-page:") && !errors.contains("is given up"), "{errors}");
     assert!(std::fs::read(&shot).unwrap().starts_with(b"\x89PNG"));
     let _ = (std::fs::remove_file(&file), std::fs::remove_file(&shot));
+}
+
+/// The browser alone sees where a script is redirected to. It refuses a place that
+/// only the `<meta>` of the page forbids.
+#[test]
+fn the_policy_of_a_meta_holds_for_redirects() {
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = format!("http://{}/", other.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in other.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            count.fetch_add(1, Ordering::SeqCst);
+            let body = "document.title += ' elsewhere'";
+            let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/javascript";
+            let _ = write!(stream, "{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let policy = if first.contains("/strict") { "script-src 'self'" } else { "img-src 'self'" };
+            let page = format!("<head><meta http-equiv=content-security-policy content=\"{policy}\"><title>page</title></head><body><script src=/away.js></script><script src=/own.js></script>");
+            let (status, kind, body) = if first.contains("/away.js") {
+                (format!("302 Found\r\nlocation: {elsewhere}"), "text/plain", String::new())
+            } else if first.contains("/own.js") {
+                ("200 OK".into(), "text/javascript", "document.title += ' own'".into())
+            } else {
+                ("200 OK".into(), "text/html", page)
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    let run = |name: &str, title: &str| {
+        let file = std::env::temp_dir().join(format!("lean_window-meta-{name}-{}.txt", std::process::id()));
+        std::fs::write(&file, format!("open {url}{name}\nwait-loaded\nwait-idle\nexpect-title {title}\nquit\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+            .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && !errors.contains("is given up"), "{name}: {:?}: {errors}", out.status);
+    };
+    run("strict", "page own");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    // Without such a policy it goes there.
+    run("free", "page elsewhere own");
+    assert!(asked.load(Ordering::SeqCst) > 0);
 }

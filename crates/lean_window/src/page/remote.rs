@@ -5,7 +5,9 @@
 //! a [`Scene`] like those of a page in this process.
 //!
 //! What a page loads it asks for here, see `lean_ipc::want`: `Judge::fetch`
-//! does the checks with what the browser knows of the document.
+//! does the checks with what the browser knows of the document. That includes the
+//! policies from its `<meta>` elements, once the page process has told of them;
+//! one that is taken over before that never does, see `lean_shell::security`.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
 //! that are fixed or stick, the caret and the selection, lists of `<select>`,
@@ -152,7 +154,8 @@ struct Process {
     leaving: bool,
     /// Questions that the user has not answered.
     asking: Arc<AtomicUsize>,
-    /// What the browser knows of the document, and its requests under way.
+    /// What the browser knows of the document, and its requests under way, which
+    /// keep the policies that they have begun with.
     judge: Arc<Judge>,
     loading: Arc<AtomicUsize>,
 }
@@ -220,6 +223,7 @@ impl Process {
             match self.from.recv_timeout(LOOK) {
                 Ok((_, Up::Ask(number))) => self.consent(number)?,
                 Ok((about, Up::Want(want))) => self.fetch(about, want)?,
+                Ok((_, Up::Meta(meta))) => Arc::make_mut(&mut self.judge).restrict(&meta),
                 Ok(message) => return Ok(message),
                 Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Err("the page process takes too long".into()),
@@ -237,6 +241,7 @@ impl Process {
             match self.from.try_recv() {
                 Ok((_, Up::Ask(number))) => self.consent(number)?,
                 Ok((about, Up::Want(want))) => self.fetch(about, want)?,
+                Ok((_, Up::Meta(meta))) => Arc::make_mut(&mut self.judge).restrict(&meta),
                 Ok(message) => return Ok(Some(message)),
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("the page process has ended".into()),
@@ -468,7 +473,7 @@ impl Remote<'_> {
             }
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
-            Up::Ask(_) | Up::Want(_) => {}
+            Up::Ask(_) | Up::Want(_) | Up::Meta(_) => {}
             Up::Tell(tell) => {
                 if let Some(update) = self.weigh(about, tell) {
                     post.send(PageEvent::Update(about, update));

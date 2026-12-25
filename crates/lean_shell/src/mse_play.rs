@@ -397,6 +397,8 @@ impl Show {
     fn fail(&mut self) {
         self.halt();
         self.broken = true;
+        // Its process ends now, not with the element.
+        self.screen = None;
         let why = "the media cannot be decoded".to_owned();
         self.tell(MediaUpdate::Failed(MediaFailure::Decode, why));
     }

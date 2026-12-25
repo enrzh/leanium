@@ -238,7 +238,13 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
     let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
     let asks = port.clone();
-    arrived.judge().fetch_through(move |want| requests.ask(&asks, want));
+    let judge = arrived.judge();
+    judge.fetch_through(move |want| requests.ask(&asks, want));
+    let tells = port.clone();
+    judge.tell_policies(move |meta| {
+        // If it cannot be said, the connection is over, and with it all requests.
+        let _ = send(&tells, 0, Up::Meta(meta));
+    });
     let cancel = Cancel::default();
     let mut session = PageSession::open(&mut arrived, fragment.as_deref(), None, true, &cancel).ok_or("cancelled")?;
     settle(&mut session);
