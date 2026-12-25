@@ -185,8 +185,11 @@ pub(super) fn installed() -> bool {
 }
 
 /// Has the browser make a request. The rules that only the page process knows,
-/// policies from `<meta>` among them, are applied here.
+/// policies from `<meta>` among them, are applied here, in the same order as in
+/// [`super::run`]. The browser judges all of it once more by what it knows
+/// itself, HSTS included, so nothing here allows more than it does.
 pub(super) fn through(
+    client: &Client,
     page: &PageSecurity,
     request: &SubresourceRequest,
     options: &FetchOptions,
@@ -200,6 +203,10 @@ pub(super) fn through(
     if page.origin != *origin {
         return refuse("frames of another origin cannot load yet");
     }
+    // A `<meta>` can want requests upgraded, which the browser does not know.
+    // The client here has no profile, so it does not know which hosts want it.
+    let mut url = request.url.clone();
+    upgrade(client, page, &mut url, request.destination)?;
     let subject = CspSubject {
         nonce: &request.nonce,
         integrity: request.integrity.first().map_or("", String::as_str),
@@ -207,9 +214,9 @@ pub(super) fn through(
         redirected_from: None,
         of_sheet: request.of_sheet,
     };
-    page.check_url(request.destination.csp(), &request.url, subject).map_err(Failure::Refused)?;
+    page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
     // The browser ends the connection for what is longer than it takes.
-    let long = [request.url.as_str().len(), options.referrer.as_ref().map_or(0, String::len)].iter().any(|n| *n > MAX_URL)
+    let long = [url.as_str().len(), options.referrer.as_ref().map_or(0, String::len)].iter().any(|n| *n > MAX_URL)
         || request.body.len() > MAX_SENT
         || request.method.len() > 64
         || request.nonce.len() > MAX_SMALL
@@ -218,7 +225,7 @@ pub(super) fn through(
         return refuse("the request is too large to be sent from here");
     }
     let want = Want {
-        url: request.url.to_string(),
+        url: url.to_string(),
         destination: code(&DESTINATIONS, &request.destination),
         mode: code(&MODES, &request.mode),
         credentials: code(&CREDENTIALS, &request.credentials),
@@ -300,6 +307,33 @@ mod tests {
             assert_eq!((got.final_url.as_str(), got.headers.len()), ("https://b.test/me", 0));
             assert!(want || got.mime.is_empty());
         }
+    }
+
+    /// What the page process asks for over http is judged as what it becomes: a
+    /// host that wants https is of another origin than an insecure page.
+    #[test]
+    fn hosts_that_want_https() {
+        let judge = |page: &str| {
+            let client = std::sync::Arc::new(Client::new(lean_net::ClientConfig::default()));
+            client.profile().hsts_note(&Url::parse("https://a.test/").unwrap(), "max-age=100");
+            let security = PageSecurity::new(&Url::parse(page).unwrap(), &[], None);
+            Judge { security, client }
+        };
+        let want = |destination, mode| Want {
+            url: "http://a.test/x".into(),
+            destination: code(&DESTINATIONS, &destination),
+            mode: code(&MODES, &mode),
+            method: "GET".into(),
+            timeout_ms: 1000,
+            max_bytes: 1000,
+            ..Want::default()
+        };
+        // Both are refused before anything is sent.
+        let why = judge("http://a.test/").fetch(want(Destination::Connect, RequestMode::SameOrigin)).unwrap_err();
+        assert!(why.contains("another origin"), "{why}");
+        // A secure page does not learn that the host is known.
+        let why = judge("https://c.test/").fetch(want(Destination::Connect, RequestMode::Cors)).unwrap_err();
+        assert!(why.contains("mixed content"), "{why}");
     }
 
     #[test]
