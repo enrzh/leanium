@@ -36,6 +36,7 @@ use crate::engine::Js;
 use crate::frames::{windows::Windows, Letter, TOP};
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
+use crate::security::Credentials;
 use crate::pictures;
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};

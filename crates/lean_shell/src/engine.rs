@@ -184,6 +184,7 @@ pass! { on_or_default:
     wants_layout_delivery() -> bool;
     observes_layout() -> bool;
     set_activity(activity: Activity);
+    popover_invokers() -> Vec<(NodeId, NodeId)>;
     pending(within: Duration) -> Pending;
     top_layer() -> Vec<(NodeId, TopLayerKind)>;
     take_mutations() -> Mutations;

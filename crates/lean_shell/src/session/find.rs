@@ -934,14 +934,14 @@ impl PageSession<'_> {
     }
 
     /// Whether it is known where the text in sight is.
-    fn is_covered(&self) -> bool {
+    fn is_mapped(&self) -> bool {
         let area = self.search.as_ref().and_then(|s| s.area.as_ref());
         area.is_some_and(|a| a.covers(self.place().0, self.scroll(), self.height()))
     }
 
     /// Looks where the text in sight is, unless that is known.
     fn look_around(&mut self) {
-        if self.is_covered() {
+        if self.is_mapped() {
             return;
         }
         let Some(page) = self.search.as_ref().and_then(|s| s.page.clone()) else { return };
@@ -956,7 +956,7 @@ impl PageSession<'_> {
     /// When that is to be done next.
     fn look_at(&self, now: Instant) -> Option<Instant> {
         let s = self.search.as_ref().filter(|s| s.page.is_some())?;
-        if self.is_covered() || self.is_outdated() {
+        if self.is_mapped() || self.is_outdated() {
             return None;
         }
         let moved = s.area.as_ref().is_some_and(|a| a.geometry != self.place().0);
@@ -1131,7 +1131,7 @@ impl PageSession<'_> {
     /// Where a match is if all of it is in sight already.
     fn in_sight(&self, span: Span) -> Option<Vec<Rect>> {
         let area = self.search.as_ref()?.area.as_ref()?;
-        if !self.is_covered() || self.is_outdated() {
+        if !self.is_mapped() || self.is_outdated() {
             return None;
         }
         let (at, size) = (self.scroll(), (self.view.borrow().viewport().width, self.height()));

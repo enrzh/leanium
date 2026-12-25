@@ -11,6 +11,8 @@ use lean_paint::ImageStore;
 use super::{PageSession, Update};
 use crate::images::{self, Asset, Body};
 use crate::pool::Job;
+use crate::security::{Destination, SubresourceRequest};
+use lean_style::Url;
 
 /// Bytes and pixels per side that an icon may have: the window decodes it.
 const MOST_BYTES: usize = 128 << 10;
@@ -59,7 +61,8 @@ impl PageSession<'_> {
             return false;
         }
         self.view.borrow_mut().presence.icon.clone_from(&key);
-        let request = key.as_deref().and_then(|k| images::script_request(k, None));
+        let request = key.as_deref().and_then(|k| Url::parse(k).ok());
+        let request = request.map(|u| SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(u, Destination::Image) });
         let (Some(key), Some(mut request)) = (key, request) else {
             self.updates.push(Update::Icon(None));
             return true;
