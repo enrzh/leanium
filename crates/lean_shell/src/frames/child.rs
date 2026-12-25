@@ -401,14 +401,19 @@ impl Birth {
             arrived.set_viewport(size);
         }
         let fragment = target.to.url.split_once('#').map(|(_, f)| f.to_owned());
-        let mut session = match host {
-            Some((js, adopts)) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js, adopts)?,
-            None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel)?,
+        // Its scripts may ask for something right away.
+        let number = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
+        mail.set_document(number);
+        let session = match host {
+            Some((js, adopts)) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js, adopts),
+            None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel),
+        };
+        let Some(mut session) = session else {
+            mail.set_document(0);
+            return None;
         };
         let poke = mail.clone();
         session.set_waker(Arc::new(move || poke.poke()));
-        let number = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
-        mail.set_document(number);
         let mut page = Page {
             number,
             shown: true,
@@ -562,7 +567,7 @@ impl Page {
     /// Wants to show something else. The document around has the last word: its
     /// element and policies may be others by now.
     fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, step: Step) {
-        self.seat.group.ask(self.seat.me, Wish { to, inline, step, at: self.seat.group.tick() });
+        self.seat.group.ask(self.seat.me, Wish { to, inline, step, at: self.seat.group.tick(), by: Some(self.number) });
     }
 
     /// Does what is due. Returns when there is more to do, or what comes after

@@ -169,3 +169,74 @@ fn an_entry_that_is_gone_before_it_was_granted() {
         });
     }
 }
+
+// ----- documents that are gone -----
+
+/// The page empties a frame while script of the document in it, or of one in
+/// that, still runs, or says its last words. Whatever that asks for then, the
+/// frame stays empty, and belongs to the page.
+#[test]
+fn a_document_that_was_removed_does_not_come_back() {
+    // `/inner` obeys as well, and tells who it is once it is there.
+    const INNER: &str = "const i = document.createElement('iframe'); i.src = '/inner'; document.body.append(i);
+        onmessage = () => i.contentWindow.postMessage(`for (;;) parent.location = '/again?' + Math.random()`, '*')";
+    let ways = [
+        ("", "for (;;) location = '/again?' + Math.random()"),
+        ("", "for (;;) location.replace('/again?' + Math.random())"),
+        ("", "location = '/again'; for (;;);"),
+        ("", "addEventListener('pagehide', () => { location = '/again' }); tell('set')"),
+        ("sandbox=allow-scripts", "for (;;) location = '/again?' + Math.random()"),
+        (INNER, "go"),
+    ];
+    for (before, how) in ways {
+        for host in ["b.test", "a.test"] {
+            // Script of a guest runs on the thread of the page, which would wait
+            // for it.
+            let boxed = before.starts_with("sandbox");
+            if host == "a.test" && how.contains("for") && !boxed || host == "a.test" && how == "go" {
+                continue;
+            }
+            for empty in ["f.src = 'about:blank'", "f.removeAttribute('src')"] {
+                let what = format!("{host} {before} / {how} / {empty}");
+                let (client, asked) = serve(&framed(&format!("{} src=http://{host}/old", if boxed { before } else { "" })));
+                visit(&client, |p| {
+                    p.until("heard.length", "1");
+                    if before == INNER {
+                        p.say(before);
+                        p.until("heard.at(-1)", &format!("http://{host} /inner here"));
+                    }
+                    p.say(how);
+                    p.live(150);
+                    p.eval(&format!("{empty}; 0"));
+                    p.until("f.contentDocument ? 'mine' : 'not mine'", "mine");
+                    // What was asked for before that may have been sent for.
+                    asked.lock().unwrap().clear();
+                    p.eval("heard.length = 0; f.contentDocument.body.append('mine'); 0");
+                    p.live(700);
+                    assert_eq!(p.eval("f.contentDocument ? f.contentDocument.body.textContent : 'not mine'"), "mine", "{what}");
+                    assert_eq!((p.eval("heard.join(';')"), asked.lock().unwrap().join(" ")), (String::new(), String::new()), "{what}");
+                });
+            }
+        }
+    }
+}
+
+/// As long as it is there, its word counts, also against the page if it comes
+/// later.
+#[test]
+fn a_document_that_is_there_leads_its_frame() {
+    for host in ["a.test", "b.test"] {
+        let (client, _) = serve(&framed(&format!("src=http://{host}/old")));
+        visit(&client, |p| {
+            p.until("heard.at(-1)", &format!("http://{host} /old here"));
+            p.eval("f.contentWindow.location = 'http://b.test/page'; 0");
+            p.until("heard.at(-1)", "http://b.test /page here");
+            p.say("location = '/own'");
+            p.until("heard.at(-1)", "http://b.test /own here");
+            p.say("const i = document.createElement('iframe'); i.src = '/inner'; document.body.append(i)");
+            p.until("heard.at(-1)", "http://b.test /inner here");
+            p.eval("f.contentWindow[0].postMessage(`parent.location = '/up'`, '*'); 0");
+            p.until("heard.at(-1)", "http://b.test /up here");
+        });
+    }
+}

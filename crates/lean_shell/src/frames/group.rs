@@ -34,6 +34,8 @@ pub(crate) struct Letter {
 #[derive(Default)]
 struct Member {
     around: Option<u32>,
+    /// The document that it is in, see [`Mailbox::document`].
+    within: u64,
     /// In the order of the elements.
     children: Vec<u32>,
     name: String,
@@ -46,8 +48,17 @@ struct Member {
     inbox_bytes: usize,
     mail: Option<Arc<Mailbox>>,
     bytes: usize,
-    /// Where it was led last, until the document around it has seen to that.
-    wish: Option<Box<Wish>>,
+    /// Where it was led last, until the document around it has seen to that. One
+    /// by its own document and one by others: which of them counts depends on
+    /// whether that document is still there then.
+    wishes: Vec<Wish>,
+}
+
+impl Member {
+    /// See [`Mailbox::document`].
+    fn document(&self) -> u64 {
+        self.mail.as_ref().map_or(0, |m| m.document())
+    }
 }
 
 #[derive(Default)]
@@ -139,7 +150,8 @@ impl Group {
         let mut tree = self.lock();
         tree.last += 1;
         let id = tree.last;
-        tree.members.insert(id, Member { around: Some(around), name: name.to_owned(), ..Member::default() });
+        let within = tree.members.get(&around).map_or(0, Member::document);
+        tree.members.insert(id, Member { around: Some(around), within, name: name.to_owned(), ..Member::default() });
         id
     }
 
@@ -322,16 +334,35 @@ impl Group {
         false
     }
 
+    /// The document of `to`, a frame, that `from` is, or is somewhere in; 0 if
+    /// that is not there any more. `None` if `from` is outside of the frame.
+    pub fn inside(&self, from: u32, to: u32) -> Option<u64> {
+        let tree = self.lock();
+        let document = |id| tree.members.get(&id).map_or(0, Member::document);
+        let (mut at, mut lives) = (from, true);
+        while at != to {
+            let Some(m) = tree.members.get(&at) else { return Some(0) };
+            let around = m.around?;
+            lives &= m.within == document(around);
+            at = around;
+        }
+        Some(if lives { document(to) } else { 0 })
+    }
+
     /// Leads a frame elsewhere. The document around it decides anew what its
-    /// element and policies allow. Only the last wish counts.
+    /// element and policies allow. Only the last wish counts, and none of a
+    /// document that is gone, see [`Wish::by`].
     pub fn ask(&self, id: u32, wish: Wish) {
         let around = {
             let mut tree = self.lock();
             let Some(m) = tree.members.get_mut(&id) else { return };
-            if m.wish.as_ref().is_some_and(|w| w.at > wish.at) {
+            let gone = wish.by.is_some_and(|by| by != m.document());
+            let same = |w: &Wish| w.by.is_some() == wish.by.is_some();
+            if gone || m.wishes.iter().any(|w| same(w) && w.at > wish.at) {
                 return;
             }
-            m.wish = Some(Box::new(wish));
+            m.wishes.retain(|w| !same(w));
+            m.wishes.push(wish);
             m.around
         };
         if let Some(around) = around {
@@ -341,14 +372,17 @@ impl Group {
 
     /// Whether a frame in the document `around` is to be led elsewhere.
     pub fn is_asking(&self, around: u32) -> bool {
-        self.lock().members.values().any(|m| m.wish.is_some() && m.around == Some(around))
+        self.lock().members.values().any(|m| !m.wishes.is_empty() && m.around == Some(around))
     }
 
-    /// Takes where the frames in the document `around` are led.
+    /// Takes where the frames in the document `around` are led, the last wish at
+    /// the end.
     pub fn wishes(&self, around: u32) -> Vec<(u32, Wish)> {
         let mut tree = self.lock();
         let own = tree.members.iter_mut().filter(|(_, m)| m.around == Some(around));
-        own.filter_map(|(id, m)| Some((*id, *m.wish.take()?))).collect()
+        let mut all: Vec<(u32, Wish)> = own.flat_map(|(id, m)| m.wishes.drain(..).map(|w| (*id, w))).collect();
+        all.sort_by_key(|w| w.1.at);
+        all
     }
 
     /// Leads the page itself elsewhere.
@@ -409,6 +443,43 @@ mod tests {
         g.post(TOP, letter(1, "null"));
         assert!(g.letters(TOP).is_empty(), "an opaque origin has no name");
         assert!(!(0..=MAX_LETTERS).all(|_| g.post(TOP, letter(1, "*"))));
+    }
+
+    /// Whoever was in a document has nothing to say when that is gone, and does
+    /// not get in the way of others.
+    #[test]
+    fn wishes_end_with_their_document() {
+        let g = Group::default();
+        let show = |id, document| {
+            let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
+            mail.set_document(document);
+            g.set_mail(id, mail.clone());
+            mail
+        };
+        let a = g.add(TOP, "");
+        let first = show(a, 5);
+        let inner = g.add(a, "");
+        show(inner, 6);
+        let asks = |by| g.ask(a, Wish { to: Navigation::default(), inline: None, step: super::super::Step::New, at: g.tick(), by });
+        let left = || g.wishes(TOP).iter().map(|w| w.1.by).collect::<Vec<_>>();
+        assert_eq!((g.inside(a, a), g.inside(inner, a), g.inside(TOP, a), g.inside(a, inner)), (Some(5), Some(5), None, None));
+        asks(None);
+        asks(Some(5));
+        assert!(g.is_asking(TOP));
+        assert_eq!(left(), [None, Some(5)]);
+        assert!(!g.is_asking(TOP));
+        // The next document of the same frame.
+        first.set_document(7);
+        assert_eq!((g.inside(a, a), g.inside(inner, a), g.inside(inner, inner)), (Some(7), Some(0), Some(6)));
+        asks(None);
+        asks(Some(5));
+        assert_eq!(left(), [None]);
+        first.end();
+        assert_eq!((g.inside(a, a), g.inside(inner, a)), (Some(0), Some(0)));
+        show(a, 8);
+        asks(Some(7));
+        g.remove(a);
+        assert_eq!((left().len(), g.inside(a, a), g.inside(inner, a)), (0, Some(0), Some(0)));
     }
 
     #[test]

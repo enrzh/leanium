@@ -147,6 +147,13 @@ impl Frame {
     fn surface(&self) -> u32 {
         1 << 31 | self.id
     }
+
+    /// Whether a wish still counts: nothing else was asked for since, and if a
+    /// document of the frame itself wants it, that is still there.
+    fn heeds(&self, wish: &Wish) -> bool {
+        let lives = |by| by != 0 && self.mail.as_ref().is_some_and(|m| m.document() == by);
+        wish.at >= self.asked && wish.by.is_none_or(lives)
+    }
 }
 
 /// The frames of one document.
@@ -430,7 +437,7 @@ impl Frames {
         };
         let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
         let at = self.list.iter().find(|f| f.node == node).map_or(0, |f| f.asked);
-        Some(Wish { to, inline: inline.map(Arc::new), step: Step::New, at })
+        Some(Wish { to, inline: inline.map(Arc::new), step: Step::New, at, by: None })
     }
 
     /// Has a frame show something.
@@ -834,13 +841,13 @@ impl Frames {
     /// Passes on that a document is led elsewhere. If it is the page itself,
     /// and this is its document, returns where.
     pub fn lead(&self, lead: Lead) -> Option<(Navigation, Step)> {
-        let Lead { whom, to, step, at } = lead;
+        let Lead { whom, to, step, at, by } = lead;
         let id = match whom {
             Whom::Window(id) => id,
             Whom::Within(_, node) => self.list.iter().find(|f| f.node == node)?.id,
         };
         if id != TOP {
-            self.seat.group.ask(id, Wish { to, inline: None, step, at });
+            self.seat.group.ask(id, Wish { to, inline: None, step, at, by });
         } else if self.seat.me == TOP {
             return Some((to, step));
         } else {
@@ -850,10 +857,15 @@ impl Frames {
     }
 
     /// Has the frames of this document show what they are led to, unless
-    /// something else was asked for since.
+    /// something else was asked for since or who wanted it is gone.
     pub fn grant(&mut self, doc: &Document, page: &PageSecurity) {
+        let mut last: Vec<(usize, Wish)> = Vec::new();
         for (id, wish) in self.seat.group.wishes(self.seat.me) {
-            let Some(i) = self.list.iter().position(|f| f.id == id && wish.at >= f.asked) else { continue };
+            let Some(i) = self.list.iter().position(|f| f.id == id && f.heeds(&wish)) else { continue };
+            last.retain(|l| l.0 != i);
+            last.push((i, wish));
+        }
+        for (i, wish) in last {
             let f = &mut self.list[i];
             (f.asked, f.lazy, f.waiting) = (wish.at, false, None);
             let node = f.node;

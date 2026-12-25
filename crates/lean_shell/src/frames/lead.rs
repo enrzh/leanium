@@ -34,6 +34,8 @@ pub(crate) struct Lead {
     pub(super) step: Step,
     /// When, see [`Group::tick`](super::Group::tick).
     pub(super) at: u64,
+    /// See [`Wish::by`](super::Wish::by).
+    pub(super) by: Option<u64>,
 }
 
 /// A document that wants to lead another one elsewhere.
@@ -77,9 +79,18 @@ impl<'a> Asker<'a> {
         may
     }
 
-    /// The lead, if it may.
+    /// The lead, if it may. A document that is not there any more, or is just
+    /// saying its last words, does not lead the frame that it was in.
     pub fn lead(&self, whom: Whom, mut to: Navigation, step: Step, needs_touch: bool) -> Option<Lead> {
         to.touched = to.touched.filter(|_| !self.empty).or(self.touched);
-        self.may_lead(whom, needs_touch).then(|| Lead { whom, to, step, at: self.seat.group.tick() })
+        if !self.may_lead(whom, needs_touch) {
+            return None;
+        }
+        let group = &self.seat.group;
+        let by = match whom {
+            Whom::Window(id) if id != TOP => group.inside(self.seat.me, id),
+            _ => None,
+        };
+        (by != Some(0)).then(|| Lead { whom, to, step, at: group.tick(), by })
     }
 }

@@ -54,6 +54,9 @@ pub(crate) struct Wish {
     pub step: Step,
     /// When, see [`Group::tick`].
     pub at: u64,
+    /// Which document of the frame wants it, if that is itself or one inside of
+    /// it. With that document, the wish is gone too. `None` for others.
+    pub by: Option<u64>,
 }
 
 /// What a frame is to show.
