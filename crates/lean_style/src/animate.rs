@@ -552,13 +552,9 @@ impl Animation {
             _ => now,
         };
         let time = exact((now - start) * self.rate);
-        // Scripts have their clock in tenths of a millisecond: a start they
-        // counted back from it may fall short of the end by half of one.
-        const SHORT: f64 = 0.051;
-        let end = self.timing.end_time();
         Some(match () {
-            _ if self.rate > 0.0 && time > end - SHORT => end,
-            _ if self.rate < 0.0 && time < SHORT => 0.0,
+            _ if self.rate > 0.0 => time.min(self.timing.end_time()),
+            _ if self.rate < 0.0 => time.max(0.0),
             _ => time,
         })
     }

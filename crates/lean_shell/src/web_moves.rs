@@ -237,6 +237,17 @@ impl Scripted {
         if let (None, Some(at)) = (clock.start, clock.hold) {
             let _ = styles.seek_animation(cx, id, at);
         }
+        // Scripts have their clock in tenths of a millisecond: a start they
+        // counted back from it, as `finish()` does, may fall short of the end
+        // by half of one.
+        const SHORT: f64 = 0.051;
+        let (Some(_), Some(now), Some(a)) = (clock.start, cx.now, styles.animation(cx, id)) else { return };
+        let Some(time) = a.current_time else { return };
+        let end = if clock.rate > 0.0 { a.timing.end_time() } else { 0.0 };
+        let left = if clock.rate > 0.0 { end - time } else { time };
+        if clock.rate != 0.0 && left > 0.0 && left < SHORT {
+            let _ = styles.set_animation_start(cx, id, Some(now - end / clock.rate));
+        }
     }
 
     pub fn set_clock(&self, styles: &mut StyleMap, cx: &StyleContext, n: AnimationNumber, clock: js::AnimationClock) {
