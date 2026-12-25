@@ -1130,6 +1130,7 @@ pub(crate) fn count(n: &CalcNode) -> usize {
         CalcNode::Scale(_, n) => 1 + count(n),
         CalcNode::Within(_, l) => 1 + terms(l),
         CalcNode::Basis => 1,
+        CalcNode::Anchor(f) => 1 + f.fallback.as_ref().map_or(0, terms),
         // Only those within another size, which are not put together.
         CalcNode::Sized(_) => MAX_TERMS,
         CalcNode::Math(m) => 1 + m.parts().into_iter().map(count).sum::<usize>(),

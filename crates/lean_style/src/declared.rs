@@ -358,6 +358,7 @@ fn has_names(name: &str) -> bool {
         "will-change",
         "anchor",
         "position-anchor",
+        "position-try",
     ];
     starts.iter().any(|s| name.starts_with(s))
 }
@@ -577,6 +578,10 @@ fn join_positions(parts: Vec<String>) -> Vec<String> {
 /// The shortest form of shorthands with sides, and the order of those with
 /// parts of different kinds.
 fn shorten(name: &str, mut parts: Vec<String>) -> String {
+    if name.starts_with("position-") {
+        let text = join(&parts);
+        return crate::anchor::specified_text(name, &text).unwrap_or(text);
+    }
     let plain = !parts.iter().any(|p| p == "," || p == "/");
     let sides = matches!(
         name,

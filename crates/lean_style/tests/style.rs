@@ -5160,3 +5160,316 @@ fn boxes_float_to_sides_of_the_text() {
         (Float::None, Clear::Left, "none inline-end".into())
     );
 }
+
+#[test]
+fn anchors_and_areas() {
+    let valid = |property: &str, value: &str, want: &str| {
+        let has = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(has, want, "{property}: {value}");
+    };
+    let computed = |css: &str, property: &str| property_value(&inline(css), property).unwrap();
+    for (property, initial) in [
+        ("anchor-name", "none"),
+        ("anchor-scope", "none"),
+        ("position-anchor", "normal"),
+        ("position-area", "none"),
+    ] {
+        assert_eq!(computed("", property), initial);
+        valid(property, initial, initial);
+    }
+    for (property, value) in [
+        ("anchor-name", "--Foo, --bar"),
+        ("anchor-scope", "all"),
+        ("anchor-scope", "--a, --b"),
+        ("position-anchor", "auto"),
+        ("position-anchor", "--foo"),
+    ] {
+        valid(property, value, value);
+        assert_eq!(computed(&format!("{property}: {value}"), property), value);
+    }
+    // As written, and computed.
+    for (value, want, own) in [
+        ("left", "left", "left"),
+        ("center center", "center", "center"),
+        ("span-all", "span-all", "span-all"),
+        ("top left", "left top", "left top"),
+        ("top span-all", "top", "top"),
+        ("top center", "center top", "center top"),
+        ("start start", "start", "start"),
+        ("start end", "start end", "start end"),
+        ("start span-all", "start span-all", "block-start"),
+        ("span-all start", "span-all start", "inline-start"),
+        (
+            "inline-end block-start",
+            "block-start inline-end",
+            "start end",
+        ),
+        ("inline-start", "inline-start", "inline-start"),
+        (
+            "self-inline-start center",
+            "center self-inline-start",
+            "center self-start",
+        ),
+        ("left self-y-end", "left self-y-end", "left self-y-end"),
+    ] {
+        valid("position-area", value, want);
+        let css = format!("position-area: {value}");
+        assert_eq!(computed(&css, "position-area"), own, "{value}");
+    }
+    let many = vec!["--a"; 1000].join(",");
+    for (property, value) in [
+        ("anchor-name", "foo"),
+        ("anchor-name", "--foo --bar"),
+        ("anchor-name", &many),
+        ("anchor-scope", "none, --a"),
+        ("position-anchor", "--a, --b"),
+        ("position-area", "none none"),
+        ("position-area", "left right"),
+        ("position-area", "left start"),
+        ("position-area", "start self-end"),
+        ("position-area", "block-start self-inline-end"),
+        ("position-area", "top left top"),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}");
+    }
+}
+
+#[test]
+fn areas_on_the_screen() {
+    use AreaSpan::*;
+    let lines = |css: &str| {
+        let s = inline(css);
+        Lines {
+            mode: s.text.writing_mode,
+            direction: s.text.direction,
+        }
+    };
+    let ltr = lines("");
+    let rtl = lines("direction: rtl");
+    let right_left = lines("writing-mode: vertical-rl");
+    let up = lines("writing-mode: sideways-lr");
+    for (value, container, own, want) in [
+        ("none", ltr, ltr, None),
+        ("left", ltr, ltr, Some([Start, All])),
+        ("top", ltr, ltr, Some([All, Start])),
+        ("left", rtl, rtl, Some([Start, All])),
+        ("x-start", rtl, ltr, Some([End, All])),
+        ("self-x-start", rtl, ltr, Some([Start, All])),
+        ("start end", ltr, ltr, Some([End, Start])),
+        ("start end", rtl, ltr, Some([Start, Start])),
+        ("start end", right_left, ltr, Some([End, End])),
+        ("self-start self-end", ltr, right_left, Some([End, End])),
+        ("start", up, ltr, Some([Start, End])),
+        ("span-inline-start", rtl, ltr, Some([ToEnd, All])),
+        ("span-all center", ltr, ltr, Some([Center, All])),
+        ("span-all center", right_left, ltr, Some([All, Center])),
+    ] {
+        let area = inline(&format!("position-area: {value}"));
+        let area = area.extra().position_area;
+        assert_eq!(area.spans(container, own), want, "{value}");
+    }
+}
+
+#[test]
+fn functions_about_anchors() {
+    let check = |property: &str, value: &str| check_declaration(property, value);
+    for (property, value, want) in [
+        ("top", "anchor(top)", "anchor(top)"),
+        ("top", "anchor(self-end --Foo)", "anchor(--Foo self-end)"),
+        ("left", "ANCHOR(--a 50%, 0)", "anchor(--a 50%, 0px)"),
+        ("left", "anchor(min(50%, 100%))", "anchor(calc(50%))"),
+        (
+            "top",
+            "calc((anchor(--a top) + anchor(--b bottom)) / 2)",
+            "calc(0.5 * (anchor(--a top) + anchor(--b bottom)))",
+        ),
+        (
+            "bottom",
+            "calc(anchor(--a left, 1px) + 10%)",
+            "calc(10% + anchor(--a left, 1px))",
+        ),
+        (
+            "top",
+            "anchor(--a top, anchor-size(width, calc(5px + 1%)))",
+            "anchor(--a top, anchor-size(width, calc(1% + 5px)))",
+        ),
+        ("width", "anchor-size()", "anchor-size()"),
+        ("width", "anchor-size(10px)", "anchor-size(10px)"),
+        ("margin-left", "anchor-size(--a)", "anchor-size(--a)"),
+        (
+            "max-height",
+            "anchor-size(self-inline --a, calc(1px + 5%))",
+            "anchor-size(--a self-inline, calc(5% + 1px))",
+        ),
+    ] {
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(check(property, value), want, "{property}: {value}");
+    }
+    let deep = format!("{}1px{}", "anchor(top, ".repeat(5000), ")".repeat(5000));
+    for (property, value) in [
+        ("top", "anchor()"),
+        ("top", "anchor(--a)"),
+        ("top", "anchor(foo top)"),
+        ("top", "anchor(--a width)"),
+        ("top", "anchor(--a top 1px)"),
+        ("top", "anchor(--a top, 1)"),
+        ("top", "anchor(--a top, auto)"),
+        ("top", "anchor(--a calc(50% + 1px))"),
+        ("top", "anchor(--a 2 * 20%)"),
+        ("top", deep.as_str()),
+        ("width", "anchor(--a top)"),
+        ("margin-top", "anchor(--a top)"),
+        ("width", "anchor-size(, 10px)"),
+        ("width", "anchor-size(--a,)"),
+        ("width", "anchor-size(--a, width)"),
+        ("padding-left", "anchor-size(--a width)"),
+        ("flex-basis", "anchor-size(--a width)"),
+    ] {
+        let short = &value[..value.len().min(60)];
+        let has = check(property, value);
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}: {short}");
+    }
+}
+
+#[test]
+fn answers_about_anchors() {
+    let px = |v| LengthOrAuto::Length(LengthPercentage::Px(v));
+    let with = |css: &str| {
+        let s = inline(css);
+        assert!(s.has_anchor_functions(), "{css}");
+        s.with_anchors(&mut |id, f| match (f.name.as_deref(), f.part) {
+            (Some("--none"), _) => None,
+            (_, AnchorPart::Side(AnchorSide::Top)) => {
+                Some(if id == PropertyId::Top { 7.0 } else { 0.0 })
+            }
+            (_, AnchorPart::Share(v)) => Some(v * 100.0),
+            (_, AnchorPart::Size(_)) => Some(-20.0),
+            _ => None,
+        })
+    };
+    for (css, want) in [
+        ("top: anchor(top)", px(7.0)),
+        ("top: anchor(25%)", px(25.0)),
+        ("top: calc(2 * anchor(top) + 1px)", px(15.0)),
+        ("top: anchor(--none top)", LengthOrAuto::Auto),
+        ("top: calc(1px + anchor(--none top))", LengthOrAuto::Auto),
+        ("top: anchor(--none top, anchor(top))", px(7.0)),
+        ("top: max(anchor(--none top, 3px), 2px)", px(3.0)),
+        (
+            "top: anchor(--none top, 10%)",
+            LengthOrAuto::Length(LengthPercentage::Percent(0.1)),
+        ),
+    ] {
+        assert_eq!(with(css).layout.top, want, "{css}");
+    }
+    let s = with(
+        "width: anchor-size(); max-width: anchor-size(--none); margin-left: anchor-size(--none)",
+    );
+    assert_eq!(s.layout.width, Size::Length(LengthPercentage::Px(0.0)));
+    assert_eq!(s.layout.max_width, Size::None);
+    assert_eq!(s.layout.margin_left, px(0.0));
+    assert!(!inline("top: 1px").has_anchor_functions());
+
+    // Before there is an answer, and with `zoom`.
+    let s = inline("top: calc(anchor(top, 10px) + 1px)");
+    assert_eq!(s.layout.top.resolve(0.0), Some(11.0));
+    let p = Page::new("<div id=x style='zoom: 2; top: calc(hypot(3px, anchor(top, 4px)))'>");
+    let zoomed = p.map.zoomed(&p.doc).unwrap();
+    let s = zoomed.get(p.node("x")).unwrap();
+    assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
+    let s = s.with_anchors(&mut |_, _| Some(8.0));
+    assert_eq!(s.layout.top.resolve(0.0), Some(10.0));
+}
+
+#[test]
+fn aligned_to_the_middle_of_anchors() {
+    for property in ["justify-self", "align-self"] {
+        let css = format!("{property}: anchor-center");
+        let s = inline(&css);
+        assert_eq!(property_value(&s, property).unwrap(), "anchor-center");
+        assert!(s.asks_anchors());
+        let has = check_declaration(property, "anchor-center");
+        assert_eq!(has, DeclarationCheck::Valid("anchor-center".into()));
+        let has = check_declaration(property, "safe anchor-center");
+        assert_eq!(has, DeclarationCheck::Invalid);
+    }
+    assert_eq!(Align::AnchorCenter.safety(), (Align::Center, false));
+    for property in ["align-content", "justify-content", "align-items"] {
+        let has = check_declaration(property, "anchor-center");
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}");
+    }
+    let has = |css: &str| Page::new(&format!("<p style='{css}'>")).map.has_anchors();
+    assert!(has("position-area: top") && has("top: anchor(top)"));
+    assert!(!has(
+        "anchor-name: --a; position-anchor: --a; align-self: center"
+    ));
+}
+
+#[test]
+fn places_to_try() {
+    let computed = |css: &str, property: &str| property_value(&inline(css), property).unwrap();
+    for (property, value, want) in [
+        ("position-visibility", "always", "always"),
+        (
+            "position-visibility",
+            "no-overflow anchor-valid",
+            "anchor-valid no-overflow",
+        ),
+        ("position-try-order", "MOST-WIDTH", "most-width"),
+        ("position-try-fallbacks", "none", "none"),
+        (
+            "position-try-fallbacks",
+            "flip-inline flip-block --Foo, flip-x",
+            "--Foo flip-inline flip-block, flip-x",
+        ),
+        (
+            "position-try-fallbacks",
+            "top left, flip-start",
+            "left top, flip-start",
+        ),
+        ("position-try", "normal flip-block", "flip-block"),
+        (
+            "position-try",
+            "most-height --a, top",
+            "most-height --a, top",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(has, want, "{property}: {value}");
+    }
+    let css = "position-try: most-width inline-end block-start, --a flip-y";
+    assert_eq!(computed(css, "position-try-order"), "most-width");
+    assert_eq!(
+        computed(css, "position-try-fallbacks"),
+        "start end, --a flip-y"
+    );
+    for (property, value) in [
+        ("position-visibility", "always no-overflow"),
+        ("position-visibility", "no-overflow no-overflow"),
+        ("position-try-order", "none"),
+        ("position-try-fallbacks", "none, flip-x"),
+        ("position-try-fallbacks", "flip-x flip-x"),
+        ("position-try-fallbacks", "--a --b"),
+        ("position-try-fallbacks", "--a top"),
+        ("position-try-fallbacks", "top flip-x"),
+        ("position-try", "most-width"),
+        ("position-try", "flip-x most-width"),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}: {value}");
+    }
+    assert!(!supports_property("position-try", "flip-x"));
+
+    let html = "<style>@position-try --a { top: 1px }\
+         @media print { @position-try --b { top: 1px } }\
+         @position-try c { top: 1px } @position-try --d --e { top: 1px }\
+         @position-try --f {}</style>";
+    let doc = parse_html(html.as_bytes(), Some("utf-8"));
+    let cx = StyleContext::new(800.0, 600.0);
+    let all = collect_sheets(&doc, &cx).position_tries(&cx);
+    let all: Vec<_> = all.iter().map(|t| (&*t.name, t.is_empty())).collect();
+    assert_eq!(all, [("--a", false), ("--f", true)]);
+}

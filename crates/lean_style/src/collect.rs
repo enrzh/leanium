@@ -8,6 +8,7 @@ use std::rc::Rc;
 use lean_dom::{atoms as a, Document, NodeId, NodeKind, QuirksMode};
 use url::Url;
 
+use crate::anchor::PositionTry;
 use crate::counter_style::CounterStyle;
 use crate::media::MediaQueryList;
 use crate::parse::Env;
@@ -489,6 +490,12 @@ impl SheetSet {
     /// counts.
     pub fn counter_styles(&self, cx: &StyleContext) -> Vec<CounterStyle> {
         self.active(cx, |s| &s.counter_styles)
+    }
+
+    /// `@position-try` rules whose `@media` matches; the last one with a name
+    /// counts.
+    pub fn position_tries(&self, cx: &StyleContext) -> Vec<Rc<PositionTry>> {
+        self.active(cx, |s| &s.position_tries)
     }
 
     /// `@keyframes` rules whose `@media` matches. Later ones with the same

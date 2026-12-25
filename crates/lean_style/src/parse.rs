@@ -83,6 +83,18 @@ pub(crate) struct Cx<'a> {
     pub unitless: Cell<bool>,
     /// In calculations, percentages are of angles.
     pub angles: Cell<bool>,
+    /// The functions about anchors that the property takes.
+    pub anchors: Cell<Anchors>,
+}
+
+/// See [`Cx::anchors`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Anchors {
+    None,
+    /// `anchor-size()`.
+    Size,
+    /// That and `anchor()`.
+    All,
 }
 
 /// The line height of a text in px.
@@ -137,6 +149,7 @@ impl<'a> Cx<'a> {
             exact: Cell::default(),
             unitless: Cell::new(false),
             angles: Cell::new(false),
+            anchors: Cell::new(Anchors::None),
         }
     }
 
@@ -587,6 +600,22 @@ pub(crate) fn length_or_auto(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
     length_percentage(input, cx).map(LengthOrAuto::Length)
 }
 
+/// Runs something in which there may be functions about anchors.
+fn with_anchors<T>(cx: &Cx, which: Anchors, run: impl FnOnce() -> T) -> T {
+    let before = cx.anchors.replace(which);
+    let out = run();
+    cx.anchors.set(before);
+    out
+}
+
+pub(crate) fn margin(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
+    with_anchors(cx, Anchors::Size, || length_or_auto(input, cx))
+}
+
+pub(crate) fn inset(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
+    with_anchors(cx, Anchors::All, || length_or_auto(input, cx))
+}
+
 fn intrinsic(s: &str) -> Option<Size> {
     let s = match s.eq_ignore_ascii_case("-moz-available") {
         true => "stretch",
@@ -691,7 +720,9 @@ pub(crate) fn size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx, SizeKind::Plain)
+    with_anchors(cx, Anchors::Size, || {
+        length_size(input, cx, SizeKind::Plain)
+    })
 }
 
 pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
@@ -704,7 +735,7 @@ pub(crate) fn max_size(input: &mut Parser, cx: &Cx) -> Res<Size> {
     }) {
         return Ok(s);
     }
-    length_size(input, cx, SizeKind::Max)
+    with_anchors(cx, Anchors::Size, || length_size(input, cx, SizeKind::Max))
 }
 
 pub(crate) fn flex_basis(input: &mut Parser, cx: &Cx) -> Res<FlexBasis> {
@@ -2763,8 +2794,8 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
         }
     } else {
         match Align::from_keyword(&first) {
-            Some(a) => a,
-            None => return err(),
+            Some(a) if a != Align::AnchorCenter => a,
+            _ => return err(),
         }
     };
     // Of what is not aligned, only boxes can be guarded.
@@ -2823,9 +2854,8 @@ pub(crate) fn justify_items(input: &mut Parser, _: &Cx) -> Res<Align> {
     align(input, |a| a != Align::Auto && !is_space(a))
 }
 
-/// Without an anchor `anchor-center` is the same as `center`.
 fn anchor_center(input: &mut Parser) -> Option<Align> {
-    try_word(input, "anchor-center").then_some(Align::Center)
+    try_word(input, "anchor-center").then_some(Align::AnchorCenter)
 }
 
 pub(crate) fn justify_self(input: &mut Parser, _: &Cx) -> Res<Align> {

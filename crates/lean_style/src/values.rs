@@ -6,7 +6,9 @@ use std::mem::{discriminant, size_of};
 use std::ops::Deref;
 use std::rc::Rc;
 
+use crate::anchor::AnchorFn;
 use crate::calc::{self, Func};
+use crate::zoom::Zoom;
 
 /// What a style field needs so that equal groups can be shared: a hash that
 /// agrees with `==`, and the heap bytes it holds.
@@ -207,6 +209,21 @@ keywords! {
     PrintColorAdjust { Economy = "economy", Exact = "exact", }
     /// `forced-color-adjust`.
     ForcedColorAdjust { Auto = "auto", None = "none", PreserveParentColor = "preserve-parent-color", }
+    /// `position-try-order`.
+    PositionTryOrder {
+        Normal = "normal", MostWidth = "most-width", MostHeight = "most-height",
+        MostBlockSize = "most-block-size", MostInlineSize = "most-inline-size",
+    }
+    /// A side in `anchor()`.
+    AnchorSide {
+        Inside = "inside", Outside = "outside", Top = "top", Left = "left", Right = "right", Bottom = "bottom",
+        Start = "start", End = "end", SelfStart = "self-start", SelfEnd = "self-end", Center = "center",
+    }
+    /// A size in `anchor-size()`.
+    AnchorSize {
+        Width = "width", Height = "height", Block = "block", Inline = "inline",
+        SelfBlock = "self-block", SelfInline = "self-inline",
+    }
     /// `interpolate-size`.
     InterpolateSize { NumericOnly = "numeric-only", AllowKeywords = "allow-keywords", }
     /// An edge of `text-box-edge`.
@@ -406,6 +423,7 @@ keywords! {
         UnsafeFlexEnd = "unsafe flex-end", UnsafeSelfStart = "unsafe self-start", UnsafeSelfEnd = "unsafe self-end",
         UnsafeCenter = "unsafe center", UnsafeLeft = "unsafe left", UnsafeRight = "unsafe right",
         UnsafeFlowStart = "unsafe flow-start", UnsafeFlowEnd = "unsafe flow-end",
+        AnchorCenter = "anchor-center",
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
@@ -568,6 +586,10 @@ pub enum CalcNode {
     Basis,
     /// Any other function or product of things with percentages.
     Math(Box<MathNode>),
+    /// `anchor()` or `anchor-size()`, which only layout knows. Until it says
+    /// so with [`with_anchors`](crate::ComputedStyle::with_anchors), this is
+    /// what stands in for it.
+    Anchor(Box<AnchorFn>),
 }
 
 /// A calculation that is not a sum of parts of the basis; see
@@ -753,6 +775,13 @@ impl CalcNode {
                 }
                 CalcNode::Math(m)
             }
+            CalcNode::Anchor(f) => {
+                let mut f = f.clone();
+                if let Some(LengthPercentage::Calc(n)) = &mut f.fallback {
+                    *n = Rc::new(n.with_basis(by));
+                }
+                CalcNode::Anchor(f)
+            }
             CalcNode::Linear { .. } | CalcNode::Within(..) | CalcNode::Sized(_) => self.clone(),
         }
     }
@@ -781,6 +810,14 @@ impl CalcNode {
                 }
             }
             CalcNode::Math(m) => m.parts_mut().into_iter().for_each(|n| n.widen(by)),
+            // It has grown, too, but not what stands in for it.
+            CalcNode::Anchor(f) => {
+                if let Some(l) = &mut f.fallback {
+                    l.zoom(1.0 / by);
+                }
+                let own = std::mem::replace(self, CalcNode::Basis);
+                *self = CalcNode::Scale(by, Box::new(own));
+            }
         }
     }
 }
@@ -822,7 +859,7 @@ impl MathNode {
         }
     }
 
-    fn parts_mut(&mut self) -> Vec<&mut CalcNode> {
+    pub(crate) fn parts_mut(&mut self) -> Vec<&mut CalcNode> {
         match &mut self.0 {
             Math::Times(a, b) | Math::Over(a, b) => vec![a, b],
             Math::Function(_, args) => args.iter_mut().collect(),
@@ -870,6 +907,7 @@ impl CalcNode {
             CalcNode::Sized(c) => c.resolve(0.0, basis),
             CalcNode::Basis => 0.0,
             CalcNode::Math(m) => calc::settle(m.of(basis.into())),
+            CalcNode::Anchor(f) => f.fallback.as_ref().map_or(0.0, |l| l.resolve(basis)),
         }
     }
 
@@ -885,7 +923,7 @@ impl CalcNode {
                 let min = matches!(self, CalcNode::Min(_));
                 calc::apply(if min { Func::Min } else { Func::Max }, &v)
             }
-            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis => {
+            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis | CalcNode::Anchor(_) => {
                 self.resolve(basis as f32).into()
             }
         }
@@ -909,6 +947,7 @@ impl CalcNode {
                 CalcNode::Scale(_, n) => n.bytes(),
                 CalcNode::Math(m) => m.parts().into_iter().map(CalcNode::bytes).sum(),
                 CalcNode::Within(_, l) => l.heap(),
+                CalcNode::Anchor(f) => size_of::<AnchorFn>() + f.fallback.heap(),
             }
     }
 
@@ -921,7 +960,9 @@ impl CalcNode {
             }
             CalcNode::Scale(_, n) => n.is_relative(),
             CalcNode::Math(m) => m.parts().into_iter().all(CalcNode::is_relative),
-            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis => false,
+            CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Basis | CalcNode::Anchor(_) => {
+                false
+            }
         }
     }
 }
@@ -1001,7 +1042,8 @@ impl Align {
     /// The value without `safe` or `unsafe`, and whether the first was there:
     /// then what is too large is aligned to the start, so that nothing of it is
     /// out of reach. `flow-start` and `flow-end` are `flex-start` and
-    /// `flex-end`, as they do the same.
+    /// `flex-end`, as they do the same, and `anchor-center` is what it is
+    /// without an anchor, `center`.
     pub fn safety(self) -> (Align, bool) {
         let (a, safe) = match GUARDED.iter().find(|g| g[1..].contains(&self)) {
             Some(g) => (g[0], g[1] == self),
@@ -1010,6 +1052,7 @@ impl Align {
         let a = match a {
             Align::FlowStart => Align::FlexStart,
             Align::FlowEnd => Align::FlexEnd,
+            Align::AnchorCenter => Align::Center,
             a => a,
         };
         (a, safe)

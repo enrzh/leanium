@@ -1252,6 +1252,7 @@ const AT_RULES: &[&str] = &[
     "layer",
     "media",
     "namespace",
+    "position-try",
     "property",
     "scope",
     "starting-style",

@@ -24,6 +24,9 @@
 #![warn(missing_docs)]
 
 mod abs;
+mod anchor;
+#[cfg(test)]
+mod anchor_tests;
 mod apart;
 #[cfg(test)]
 mod apart_tests;
@@ -376,7 +379,8 @@ pub(crate) fn lay_out(
     let styles = zoomed.as_ref().unwrap_or(styles);
     let mut page = build_boxes(doc, styles, images, clean(viewport), skips);
     page.zoomed = zoomed.is_some();
-    let memory = {
+    let anchored = page.tree.anchored;
+    let mut memory = {
         let mut engine = engine::Engine::new(
             &mut page.tree,
             &page.styles,
@@ -386,9 +390,18 @@ pub(crate) fn lay_out(
             doc.quirks_mode(),
         );
         engine.memory.all = keep;
-        engine.run();
+        match anchored {
+            false => engine.run(),
+            true => {
+                engine.collapse_borders(0);
+                engine.run_flow();
+            }
+        }
         std::mem::take(&mut engine.memory)
     };
+    if anchored {
+        memory = anchor::settle(&mut page, fonts, doc.quirks_mode(), memory);
+    }
     page.content = finish::finish(&mut page.tree, &page.styles, page.viewport, false);
     page.complete(false);
     page.tree.shrink();
@@ -682,15 +695,16 @@ impl LayoutResult {
         )
     }
 
-    /// The whole update of a page with a `zoom` somewhere, which has styles of
-    /// its own every time. `None` for others.
+    /// The whole update of a page with a `zoom` somewhere, or with anchors,
+    /// which has styles of its own every time. `None` for others.
     pub(crate) fn zoom(
         &mut self,
         all: &slices::Inputs,
         changes: &[Change],
         size: Size,
     ) -> Option<Updated> {
-        if !self.zoomed && !all.map.has_zoom() {
+        let zoomed = self.zoomed || all.map.has_zoom();
+        if !zoomed && !self.tree.anchored && !all.map.has_anchors() {
             return None;
         }
         if self.pending.take().is_none() && changes.is_empty() && size == self.viewport {
@@ -699,7 +713,7 @@ impl LayoutResult {
         let page = layout_document(all.doc, all.map, all.fonts, all.images, size);
         let scrolled = std::mem::replace(self, page);
         self.scrolled = scrolled.scrolled;
-        self.rebuilt = Some("zoom");
+        self.rebuilt = Some(if zoomed { "zoom" } else { "anchors" });
         Some(Updated::Rebuilt)
     }
 

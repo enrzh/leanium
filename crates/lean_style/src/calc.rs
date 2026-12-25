@@ -2,11 +2,14 @@
 //! results. [`eval`] gives a value for layout, and [`text`] the simplified
 //! calculation as `element.style` shows it.
 
+use std::rc::Rc;
+
 use cssparser::{Parser, Token};
 
-use crate::parse::{degrees, err, finite, scale, Cx, Res};
+use crate::anchor::{dashed_name, AnchorFn, AnchorPart};
+use crate::parse::{degrees, err, finite, peek, scale, to_lp, try_ident, Anchors, Cx, Res};
 use crate::serialize::with_unit;
-use crate::values::{CalcNode, MathNode};
+use crate::values::{AnchorSide, AnchorSize, CalcNode, MathNode};
 
 const MAX_TERMS: usize = 256;
 /// Parentheses and functions inside of each other.
@@ -117,9 +120,13 @@ pub(crate) fn has_siblings(text: &str) -> bool {
     text.contains("sibling-")
 }
 
+/// Those about anchors.
+const ANCHORS: [&str; 2] = ["anchor", "anchor-size"];
+
 /// Whether a function is one of these.
 pub(crate) fn is_math(name: &str) -> bool {
     is_calc(name)
+        || ANCHORS.iter().any(|n| name.eq_ignore_ascii_case(n))
         || name.eq_ignore_ascii_case("calc-mix")
         || SIBLINGS.iter().any(|n| name.eq_ignore_ascii_case(n))
         || FUNCS.iter().any(|f| name.eq_ignore_ascii_case(f.0))
@@ -285,6 +292,84 @@ trait Algebra {
     fn sibling(&self, count: bool) -> Res<Self::Value>;
     /// `calc-mix()`: values, some with a share.
     fn mix(&self, all: Vec<(Self::Value, Option<Self::Value>)>) -> Res<Self::Value>;
+    /// The same for the percentage that is a side of an anchor.
+    fn along(&self) -> Self;
+    /// `anchor()` or `anchor-size()`: the name, the side or size, and what
+    /// stands in for it.
+    fn anchor(
+        &self,
+        name: Option<Rc<str>>,
+        part: Part<Self::Value>,
+        fallback: Option<Self::Value>,
+    ) -> Res<Self::Value>;
+}
+
+/// Which side or size of an anchor.
+enum Part<V> {
+    Side(AnchorSide),
+    /// A percentage, and whether that is calculated.
+    Share(V, bool),
+    Size(Option<AnchorSize>),
+}
+
+/// `anchor()`, or `anchor-size()` if `sized`, whose token was consumed.
+fn anchor<A: Algebra>(a: &A, sized: bool, input: &mut Parser, depth: usize) -> Res<A::Value> {
+    if depth > MAX_DEPTH {
+        return err();
+    }
+    input.parse_nested_block(|i| {
+        let mut name = None;
+        let mut part = None;
+        // Both may come first.
+        for _ in 0..2 {
+            if name.is_none() {
+                name = i.try_parse(dashed_name).ok();
+                if name.is_some() {
+                    continue;
+                }
+            }
+            if part.is_some() {
+                continue;
+            }
+            if sized {
+                part = try_ident(i, AnchorSize::from_keyword).map(|s| Part::Size(Some(s)));
+                continue;
+            }
+            part = match try_ident(i, AnchorSide::from_keyword) {
+                Some(side) => Some(Part::Side(side)),
+                None => match peek(i) {
+                    Some(Token::Percentage { .. }) => {
+                        Some(Part::Share(value(&a.along(), i, depth + 1)?, false))
+                    }
+                    Some(Token::Function(_)) => {
+                        Some(Part::Share(value(&a.along(), i, depth + 1)?, true))
+                    }
+                    _ => None,
+                },
+            };
+        }
+        let bare = name.is_none() && part.is_none();
+        let part = match part {
+            Some(part) => part,
+            None if sized => Part::Size(None),
+            None => return err(),
+        };
+        let fallback = if i.is_exhausted() {
+            None
+        } else {
+            if !bare {
+                i.expect_comma()?;
+            }
+            Some(match peek(i) {
+                Some(Token::Number { value: 0.0, .. }) => {
+                    i.next()?;
+                    a.dimension(0.0, "px")?
+                }
+                _ => value(a, i, depth + 1)?,
+            })
+        };
+        a.anchor(name, part, fallback)
+    })
 }
 
 fn sum<A: Algebra>(a: &A, input: &mut Parser, depth: usize) -> Res<A::Value> {
@@ -387,6 +472,9 @@ fn function<A: Algebra>(a: &A, name: &str, input: &mut Parser, depth: usize) -> 
     if let Some(count) = SIBLINGS.iter().position(|n| name.eq_ignore_ascii_case(n)) {
         input.parse_nested_block(|i| i.expect_exhausted().map_err(Into::into))?;
         return a.sibling(count == 1);
+    }
+    if let Some(which) = ANCHORS.iter().position(|n| name.eq_ignore_ascii_case(n)) {
+        return anchor(a, which == 1, input, depth);
     }
     let Some((_, func)) = FUNCS.iter().find(|f| name.eq_ignore_ascii_case(f.0)) else {
         return err();
@@ -743,6 +831,36 @@ impl Algebra for Values<'_, '_> {
         }
         out.map_or_else(err, Ok)
     }
+
+    fn along(&self) -> Self {
+        Values(self.0)
+    }
+
+    fn anchor(&self, name: Option<Rc<str>>, part: Part<Calc>, fallback: Option<Calc>) -> Res<Calc> {
+        let (part, least) = match part {
+            Part::Side(side) => (AnchorPart::Side(side), Anchors::All),
+            Part::Share(v, _) => match v.share() {
+                Some(v) => (AnchorPart::Share(settle(v)), Anchors::All),
+                None => return err(),
+            },
+            Part::Size(size) => (AnchorPart::Size(size), Anchors::Size),
+        };
+        let allowed = self.0.anchors.get();
+        if allowed != Anchors::All && allowed != least {
+            return err();
+        }
+        let levels = fallback.as_ref().map_or(0, Calc::levels) + 1;
+        let fallback = match fallback {
+            Some(v) if v.kind != Kind::LENGTH => return err(),
+            v => v.map(|v| to_lp(v.into_node())),
+        };
+        let new = AnchorFn {
+            name,
+            part,
+            fallback,
+        };
+        node(Kind::LENGTH, CalcNode::Anchor(Box::new(new)), levels)
+    }
 }
 
 /// A dimension that means the same everywhere, in the unit of its kind.
@@ -802,6 +920,8 @@ enum Tree {
     Sibling(bool),
     /// A channel of a colour.
     Channel(&'static str),
+    /// The text of [`Algebra::anchor`].
+    Anchor(String),
 }
 
 struct Texts {
@@ -839,16 +959,7 @@ pub(crate) fn bare_text(input: &mut Parser) -> Option<String> {
 pub(crate) fn text(name: &str, input: &mut Parser, shares: bool) -> Option<String> {
     let sized = false;
     let tree = function(&Texts { sized, shares }, name, input, 0).ok()?;
-    let mut out = String::new();
-    match &tree {
-        Tree::Function(..) | Tree::Sibling(_) => tree.write(&mut out, false),
-        tree => {
-            out.push_str("calc(");
-            tree.write(&mut out, true);
-            out.push(')');
-        }
-    }
-    Some(out)
+    Some(tree.alone())
 }
 
 fn number_tree(v: f64) -> Tree {
@@ -915,6 +1026,20 @@ impl Tree {
             },
             _ => (false, self.clone()),
         }
+    }
+
+    /// The text where it is not in a function.
+    fn alone(&self) -> String {
+        let mut out = String::new();
+        match self {
+            Tree::Function(..) | Tree::Sibling(_) | Tree::Anchor(_) => self.write(&mut out, false),
+            tree => {
+                out.push_str("calc(");
+                tree.write(&mut out, true);
+                out.push(')');
+            }
+        }
+        out
     }
 
     /// `bare` is for what is in parentheses already.
@@ -993,6 +1118,7 @@ impl Tree {
                 t.write(out, false);
             }
             Tree::Channel(name) => out.push_str(name),
+            Tree::Anchor(text) => out.push_str(text),
             Tree::Sibling(count) => {
                 out.push_str(SIBLINGS[usize::from(*count)]);
                 out.push_str("()");
@@ -1193,5 +1319,31 @@ impl Algebra for Texts {
 
     fn mix(&self, _: Vec<(Tree, Option<Tree>)>) -> Res<Tree> {
         err()
+    }
+
+    fn along(&self) -> Self {
+        Texts {
+            sized: false,
+            shares: true,
+        }
+    }
+
+    fn anchor(&self, name: Option<Rc<str>>, part: Part<Tree>, fallback: Option<Tree>) -> Res<Tree> {
+        let (function, part) = match part {
+            Part::Side(side) => (ANCHORS[0], Some(side.as_str().to_owned())),
+            Part::Share(Tree::Leaf(v, unit), false) => {
+                (ANCHORS[0], Some(with_unit(v as f32, &unit)))
+            }
+            Part::Share(v, _) => (ANCHORS[0], Some(v.alone())),
+            Part::Size(size) => (ANCHORS[1], size.map(|s| s.as_str().to_owned())),
+        };
+        let fallback = fallback.map(|f| match f {
+            Tree::Leaf(v, unit) if v.is_finite() && !unit.is_empty() && &*unit != SIZE => {
+                with_unit(v as f32, &unit)
+            }
+            f => f.alone(),
+        });
+        let text = crate::anchor::function_text(function, name.as_deref(), part, fallback);
+        Ok(Tree::Anchor(text))
     }
 }

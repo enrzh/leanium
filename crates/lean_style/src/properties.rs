@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::anchor::{self as a, AnchorScope, PositionAnchor, PositionArea, TryOption};
 use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
@@ -327,13 +328,13 @@ longhands! {
         /// Maximum height; `Size::None` for no limit.
         "max-height" max_height: Size = Size::None, MaxHeight, p::max_size;
         /// Margin.
-        "margin-top" margin_top: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginTop, p::length_or_auto;
+        "margin-top" margin_top: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginTop, p::margin;
         /// Margin.
-        "margin-right" margin_right: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginRight, p::length_or_auto;
+        "margin-right" margin_right: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginRight, p::margin;
         /// Margin.
-        "margin-bottom" margin_bottom: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginBottom, p::length_or_auto;
+        "margin-bottom" margin_bottom: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginBottom, p::margin;
         /// Margin.
-        "margin-left" margin_left: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginLeft, p::length_or_auto;
+        "margin-left" margin_left: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginLeft, p::margin;
         /// Padding.
         "padding-top" padding_top: LengthPercentage = LengthPercentage::ZERO, PaddingTop, p::positive;
         /// Padding.
@@ -343,13 +344,13 @@ longhands! {
         /// Padding.
         "padding-left" padding_left: LengthPercentage = LengthPercentage::ZERO, PaddingLeft, p::positive;
         /// Inset.
-        "top" top: LengthOrAuto = LengthOrAuto::Auto, Top, p::length_or_auto;
+        "top" top: LengthOrAuto = LengthOrAuto::Auto, Top, p::inset;
         /// Inset.
-        "right" right: LengthOrAuto = LengthOrAuto::Auto, Right, p::length_or_auto;
+        "right" right: LengthOrAuto = LengthOrAuto::Auto, Right, p::inset;
         /// Inset.
-        "bottom" bottom: LengthOrAuto = LengthOrAuto::Auto, Bottom, p::length_or_auto;
+        "bottom" bottom: LengthOrAuto = LengthOrAuto::Auto, Bottom, p::inset;
         /// Inset.
-        "left" left: LengthOrAuto = LengthOrAuto::Auto, Left, p::length_or_auto;
+        "left" left: LengthOrAuto = LengthOrAuto::Auto, Left, p::inset;
         /// Horizontal overflow. `Visible`/`Clip` never pair with a scrolling value.
         "overflow-x" overflow_x: Overflow = Overflow::Visible, OverflowX, p::overflow;
         /// Vertical overflow.
@@ -801,6 +802,20 @@ longhands! {
         "shape-image-threshold" shape_image_threshold: f32 = 0.0, ShapeImageThreshold, p::opacity;
         /// Which line of an inline block is on the line.
         "baseline-source" baseline_source: BaselineSource = BaselineSource::Auto, BaselineSource, p::baseline_source;
+        /// The names that the box has as an anchor for others; empty is `none`.
+        "anchor-name" anchor_name: List<Rc<str>> = List::EMPTY, AnchorName, a::anchor_name;
+        /// Names of anchors that end at the element.
+        "anchor-scope" anchor_scope: AnchorScope = AnchorScope::None, AnchorScope, a::anchor_scope;
+        /// The anchor of the box where none is named.
+        "position-anchor" position_anchor: PositionAnchor = PositionAnchor::Normal, PositionAnchor, a::position_anchor;
+        /// Where around the anchor the box goes.
+        "position-area" position_area: PositionArea = PositionArea::NONE, PositionArea, a::position_area;
+        /// When the box does not show, because of its anchor or of its size.
+        "position-visibility" position_visibility: PositionVisibility = PositionVisibility::NONE, PositionVisibility, x::position_visibility;
+        /// Which of the places that are tried comes first.
+        "position-try-order" position_try_order: PositionTryOrder = PositionTryOrder::Normal, PositionTryOrder, a::position_try_order;
+        /// Other places to try if the box does not fit.
+        "position-try-fallbacks" position_try_fallbacks: List<TryOption> = List::EMPTY, PositionTryFallbacks, a::position_try_fallbacks;
     }
 
     ;
@@ -900,7 +915,7 @@ const CENTER: Position2D = Position2D {
 
 /// A set of longhands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IdSet([u64; 5]);
+pub(crate) struct IdSet([u64; 6]);
 
 impl IdSet {
     pub fn add(&mut self, id: PropertyId) {
@@ -1258,3 +1273,5 @@ impl ComputedStyle {
 
 // Every declaration has one: what is larger needs a box.
 const _: () = assert!(size_of::<Value>() <= 40);
+// All of them fit into an `IdSet`.
+const _: () = assert!(PropertyId::ALL.len() <= 6 * 64);

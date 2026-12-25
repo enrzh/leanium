@@ -500,6 +500,10 @@ pub fn build(
     b.tree.skips = skips;
     b.raised = raised(b.nodes, map, images, &b.tree.skips);
     b.styles = map.styles().to_vec();
+    if map.has_anchors() {
+        b.tree.anchored = true;
+        crate::anchor::forget_in_flow(&mut b.styles);
+    }
     // Box 0 is the initial containing block.
     let mut initial = ComputedStyle::default();
     Rc::make_mut(&mut initial.layout).display = Display::Block;
