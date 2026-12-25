@@ -1154,6 +1154,16 @@ pub(crate) fn this(args: &Args) -> Option<NodeId> {
     ffi::wrapper_node(args.this())
 }
 
+/// The longest list that natives take from the prelude.
+const MAX_LIST: u32 = 1 << 20;
+
+/// How many items of a list from the prelude count. It makes them with methods
+/// that script can replace, so one may have 2^32 holes, for which there is no
+/// memory.
+pub(crate) fn list_length(list: v8::Local<v8::Array>) -> u32 {
+    list.length().min(MAX_LIST)
+}
+
 /// The node an arbitrary value wraps.
 pub(crate) fn node_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<NodeId> {
     let object = v8::Local::<v8::Object>::try_from(value).ok()?;

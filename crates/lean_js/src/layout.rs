@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use lean_dom::{Document, NodeId};
 
-use crate::bindings::{coarse, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
+use crate::bindings::{coarse, list_length, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, checkpoint};
 use crate::fastmap::FastMap;
@@ -614,7 +614,7 @@ fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<f64> {
     let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
         return Vec::new();
     };
-    (0..array.length())
+    (0..list_length(array))
         .filter_map(|i| array.get_index(scope, i)?.number_value(scope))
         .collect()
 }

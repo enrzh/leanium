@@ -17,7 +17,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::bindings::{add_native, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
+use crate::bindings::{add_native, list_length, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
 use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction, ENTRY};
 use crate::ffi;
 use crate::messages;
@@ -652,7 +652,7 @@ fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u32> {
     let Ok(list) = v8::Local::<v8::Array>::try_from(value) else {
         return Vec::new();
     };
-    (0..list.length())
+    (0..list_length(list))
         .filter_map(|i| list.get_index(scope, i)?.uint32_value(scope))
         .collect()
 }
