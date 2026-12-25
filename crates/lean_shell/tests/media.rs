@@ -52,12 +52,27 @@ fn run(html: &'static str) -> (String, usize) {
             } else {
                 ("text/html", html.as_bytes().to_vec())
             };
+            // The film comes in ranges, the rest in one piece.
+            let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+            let range = head
+                .split_once("\nrange: bytes=")
+                .filter(|_| film)
+                .and_then(|(_, rest)| rest.lines().next()?.trim().split_once('-'))
+                .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+            let (status, extra, part) = match range {
+                Some((from, to)) if from < body.len() => {
+                    let to = to.min(body.len() - 1);
+                    let of = format!("Content-Range: bytes {from}-{to}/{}\r\n", body.len());
+                    ("206 Partial Content", of, &body[from..=to])
+                }
+                _ => ("200 OK", String::new(), &body[..]),
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                part.len()
             );
-            let _ = stream.write_all(&body);
+            let _ = stream.write_all(part);
         }
     });
     let page = PageLoader::new()

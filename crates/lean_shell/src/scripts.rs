@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{TrustedTypes,
+use lean_js::{TrustedTypes, MediaControl,
     EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleRequest, ModuleScript, ModuleSource, ModuleType, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
@@ -1356,6 +1356,7 @@ impl Driver {
             }
             self.media.obey(order, &self.orders.client, &self.security, &bell);
         }
+        self.tell_players();
     }
 
     /// Tells script what its players have done. That only queues tasks.
@@ -1365,11 +1366,44 @@ impl Driver {
         for (id, update) in &news {
             self.js.media_update(*id, update);
         }
+        if !news.is_empty() {
+            self.tell_players();
+        }
         let frames = self.media.frames();
         for (node, id, frame) in &frames {
             self.services.borrow().canvases.borrow_mut().show_film(*node, id.0, frame);
         }
         !news.is_empty() || !frames.is_empty()
+    }
+
+    /// Keeps what the controls of the players show.
+    fn tell_players(&self) {
+        if self.media.expects() {
+            let services = self.services.borrow();
+            let mut canvases = services.canvases.borrow_mut();
+            canvases.players.extend(self.media.states());
+        }
+    }
+
+    /// Loads the `<audio>` and `<video>` of the markup that have controls or
+    /// play by themselves, which no script may ever touch.
+    pub(crate) fn mind_media(&mut self) {
+        let found: Vec<NodeId> = self.js.with_document(|d| {
+            let all = d.descendants(d.root());
+            all.filter(|&n| crate::controls::is_wanted(d, n))
+                .take(32)
+                .collect()
+        });
+        for node in found {
+            {
+                let services = self.services.borrow();
+                services.canvases.borrow_mut().players.entry(node).or_default();
+            }
+            self.enter(|js| {
+                js.media_control(node, MediaControl::Load);
+                Ok(())
+            });
+        }
     }
 
     fn resource_error(&mut self, url: String, kind: ResourceKind, message: String) {
@@ -1485,6 +1519,7 @@ impl Driver {
             Ok(())
         });
         self.security.end_load();
+        self.mind_media();
 
         let loaded = Instant::now();
         self.loaded = Some(loaded);

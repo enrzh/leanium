@@ -2,13 +2,42 @@
 //! macOS. The framework is opened when it is first asked for, not linked, so
 //! that a page without sound never loads it. Elsewhere nothing can be opened.
 //!
-//! [`Decoder`] turns a whole file in memory into 16 bit samples, [`Speaker`]
+//! [`Decoder`] turns a file, read from a [`Source`], into 16 bit samples, [`Speaker`]
 //! plays such samples. Neither is `Send`: each stays on the thread that made it.
 
 #[cfg(target_os = "macos")]
 pub use mac::{Decoder, Speaker};
 #[cfg(not(target_os = "macos"))]
 pub use none::{Decoder, Speaker};
+
+/// Where the bytes of a file come from. Reading may wait for them.
+pub trait Source: Send + Sync {
+    /// The length of the file.
+    fn len(&self) -> u64;
+    /// Fills `into` with the bytes at `at`; fewer only at the end or when
+    /// they will never come.
+    fn read_at(&self, at: u64, into: &mut [u8]) -> usize;
+    /// Whether there is nothing.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Source for Vec<u8> {
+    fn len(&self) -> u64 {
+        Vec::len(self) as u64
+    }
+
+    fn read_at(&self, at: u64, into: &mut [u8]) -> usize {
+        let from = usize::try_from(at)
+            .unwrap_or(usize::MAX)
+            .min(Vec::len(self));
+        let rest = self.get(from..).unwrap_or_default();
+        let n = rest.len().min(into.len());
+        into[..n].copy_from_slice(&rest[..n]);
+        n
+    }
+}
 
 /// The containers that are given to the system, by their first bytes. All else
 /// is refused: the fewer parsers see bytes of a page, the better.
@@ -42,8 +71,10 @@ mod none {
 
     impl Decoder {
         /// Always `None`.
-        pub fn open(bytes: std::sync::Arc<Vec<u8>>) -> Option<Decoder> {
-            let _ = super::file_type(&bytes);
+        pub fn open(source: std::sync::Arc<dyn super::Source>) -> Option<Decoder> {
+            let mut head = [0; 12];
+            let n = source.read_at(0, &mut head).min(head.len());
+            let _ = super::file_type(&head[..n]);
             None
         }
         /// Samples per second.
@@ -108,7 +139,9 @@ mod mac {
     use std::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+    use super::Source;
 
     type Status = i32;
     type Handle = *mut c_void;
@@ -263,30 +296,32 @@ mod mac {
         into: *mut c_void,
         got: *mut u32,
     ) -> Status {
-        // SAFETY: `data` is the shared `Vec` of the decoder, which outlives the
+        // SAFETY: `data` is the boxed source of the decoder, which outlives the
         // file that calls this.
-        let bytes: &Vec<u8> = unsafe { &*data.cast::<Vec<u8>>() };
-        let from = usize::try_from(position)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let rest = bytes.get(from..).unwrap_or_default();
-        let count = rest.len().min(wanted as usize);
-        // SAFETY: the caller has room for `wanted` bytes at `into`, which is
-        // not inside of `bytes`, and `got` points to a number.
-        unsafe {
-            std::ptr::copy_nonoverlapping(rest.as_ptr(), into.cast::<u8>(), count);
-            *got = count as u32;
-        }
+        let source: &Arc<dyn Source> = unsafe { &*data.cast::<Arc<dyn Source>>() };
+        let wanted = wanted as usize;
+        // SAFETY: the caller has room for `wanted` bytes at `into`, which are
+        // ours until this returns; they are set before a slice is made of them.
+        let room = unsafe {
+            std::ptr::write_bytes(into.cast::<u8>(), 0, wanted);
+            std::slice::from_raw_parts_mut(into.cast::<u8>(), wanted)
+        };
+        let count = match u64::try_from(position) {
+            Ok(at) => source.read_at(at, room).min(wanted),
+            Err(_) => 0,
+        };
+        // SAFETY: `got` points to a number.
+        unsafe { *got = count as u32 };
         0
     }
 
     unsafe extern "C" fn file_size(data: Handle) -> i64 {
         // SAFETY: as in `read_file`.
-        let bytes: &Vec<u8> = unsafe { &*data.cast::<Vec<u8>>() };
-        bytes.len() as i64
+        let source: &Arc<dyn Source> = unsafe { &*data.cast::<Arc<dyn Source>>() };
+        i64::try_from(source.len()).unwrap_or(i64::MAX)
     }
 
-    /// A sound file in memory.
+    /// A sound file.
     pub struct Decoder {
         api: &'static Api,
         file: Handle,
@@ -294,14 +329,16 @@ mod mac {
         rate: f64,
         channels: u32,
         frames: u64,
-        /// What `file` reads; the file holds its address.
-        bytes: std::sync::Arc<Vec<u8>>,
+        /// What `file` reads; the file holds the address of the box.
+        source: Box<Arc<dyn Source>>,
     }
 
     impl Decoder {
         /// Opens a file of one of the kinds that are allowed.
-        pub fn open(bytes: std::sync::Arc<Vec<u8>>) -> Option<Decoder> {
-            let kind = super::file_type(&bytes)?;
+        pub fn open(source: Arc<dyn Source>) -> Option<Decoder> {
+            let mut head = [0; 12];
+            let n = source.read_at(0, &mut head).min(head.len());
+            let kind = super::file_type(&head[..n])?;
             let api = api()?;
             let mut this = Decoder {
                 api,
@@ -310,13 +347,15 @@ mod mac {
                 rate: 0.0,
                 channels: 0,
                 frames: 0,
-                bytes,
+                source: Box::new(source),
             };
-            // SAFETY: the callbacks match the types; `this.bytes` lives until
+            // SAFETY: the callbacks match the types; `this.source` lives until
             // the file is closed in `drop`.
             let status = unsafe {
                 (api.open)(
-                    std::sync::Arc::as_ptr(&this.bytes).cast_mut().cast(),
+                    std::ptr::from_ref::<Arc<dyn Source>>(&this.source)
+                        .cast_mut()
+                        .cast(),
                     read_file,
                     null(),
                     file_size,
@@ -426,7 +465,7 @@ mod mac {
     impl Drop for Decoder {
         fn drop(&mut self) {
             // SAFETY: each handle is closed once, the wrapper first; the
-            // bytes are freed after this, when nothing reads them any more.
+            // source is freed after this, when nothing reads it any more.
             unsafe {
                 if !self.ext.is_null() {
                     (self.api.dispose)(self.ext);

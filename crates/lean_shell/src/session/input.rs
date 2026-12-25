@@ -7,7 +7,7 @@
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
     EventData, EventTarget, JsRuntime, KeyFields, Listening, MouseFields, PointerAction, PointerFields,
-    PointerInput, PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
+    MediaControl, PointerInput, PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
 };
 use lean_layout::HitResult;
 use lean_paint::Rect;
@@ -20,6 +20,7 @@ use super::order::{tab_order, Rules};
 use super::{code_in, connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
+use crate::controls::{self, Part, PlayerControls, State};
 use crate::frames::{Goal, Order};
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
@@ -95,6 +96,8 @@ pub struct Overlay {
     /// Scrollbars of boxes and frames inside the page. Each knows itself what
     /// it is relative to.
     pub bars: Vec<Bar>,
+    /// Controls of `<video controls>` and `<audio controls>`.
+    pub players: Vec<PlayerControls>,
 }
 
 /// A text field being edited.
@@ -592,6 +595,7 @@ impl PageSession<'_> {
         };
         let Some(target) = target.filter(|&t| self.engine.doc(|d| connected(d, t))) else { return };
         match button {
+            0 if self.work_player(target) => {}
             0 => {
                 self.click(target, mods, detail);
                 if detail == 2 {
@@ -1678,6 +1682,67 @@ impl PageSession<'_> {
     // ----- caret, selection and focus ring -----
 
     /// Marks to draw over the page.
+    /// The controls of the players that have a box.
+    fn player_controls(&self) -> Vec<PlayerControls> {
+        let states: Vec<(NodeId, State)> = {
+            let services = self.services.borrow();
+            let canvases = services.canvases.borrow();
+            canvases.players.iter().map(|(&n, &s)| (n, s)).collect()
+        };
+        states
+            .into_iter()
+            .filter_map(|(node, state)| self.controls_of(node, state))
+            .collect()
+    }
+
+    fn controls_of(&self, node: NodeId, state: State) -> Option<PlayerControls> {
+        let shown = self
+            .engine
+            .doc(|d| d.is_alive(node) && connected(d, node) && controls::is_shown(d, node));
+        let (rect, fixed) = self.rect_of(node).filter(|_| shown)?;
+        Some(PlayerControls { rect, fixed, state })
+    }
+
+    /// Does what a click on an element with controls is for. Returns whether
+    /// the click was for them.
+    fn work_player(&mut self, node: NodeId) -> bool {
+        let state = {
+            let services = self.services.borrow();
+            let canvases = services.canvases.borrow();
+            canvases.players.get(&node).copied().unwrap_or_default()
+        };
+        let Some(c) = self.controls_of(node, state) else {
+            return false;
+        };
+        let (mut x, mut y) = self.input.point;
+        if !c.fixed {
+            let scroll = self.view.borrow().scroll;
+            (x, y) = (x + scroll.0, y + scroll.1);
+        }
+        let toggle = if state.playing {
+            MediaControl::Pause
+        } else {
+            MediaControl::Play
+        };
+        let film = self.engine.doc(|d| d.tag(node) == Some(a::VIDEO));
+        let wanted = match c.part_at(x, y) {
+            Some(Part::PlayPause) => [Some(toggle), None],
+            Some(Part::Picture) if film => [Some(toggle), None],
+            Some(Part::Seek(share)) => [Some(MediaControl::Seek(share * state.duration)), None],
+            Some(Part::Mute) => [Some(MediaControl::Muted(state.volume > 0.0)), None],
+            Some(Part::Volume(v)) => [
+                Some(MediaControl::Muted(false)),
+                Some(MediaControl::Volume(v)),
+            ],
+            Some(Part::Bar) => [None, None],
+            Some(Part::Picture) | None => return false,
+        };
+        for control in wanted.into_iter().flatten() {
+            self.stir(|js| js.media_control(node, control));
+        }
+        true
+    }
+
     pub fn overlay(&mut self) -> Overlay {
         if self.frost.packed.is_some() {
             return Overlay::default();
@@ -1685,7 +1750,8 @@ impl PageSession<'_> {
         let bars = self.bars(Instant::now());
         self.follow_search(Instant::now());
         let (found, found_now) = self.found_marks();
-        Overlay { bars, found, found_now, ..self.marks() }
+        let players = self.player_controls();
+        Overlay { bars, found, found_now, players, ..self.marks() }
     }
 
     fn marks(&mut self) -> Overlay {

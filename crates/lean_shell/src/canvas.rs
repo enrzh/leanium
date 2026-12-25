@@ -33,6 +33,8 @@ pub(crate) struct Canvases {
     /// What frames show, by the number of their canvas.
     frames: HashMap<u32, crate::frames::Picture>,
     framed: Vec<ImageId>,
+    /// What the players of the page are doing, for their controls.
+    pub players: HashMap<NodeId, crate::controls::State>,
     /// Elements that show one since [`take_shown`](Self::take_shown).
     shown: Vec<NodeId>,
     /// Something was drawn since [`take_damage`](Self::take_damage).
@@ -51,6 +53,7 @@ impl Canvases {
             nodes: HashMap::new(),
             frames: HashMap::new(),
             framed: Vec::new(),
+            players: HashMap::new(),
             shown: Vec::new(),
             drawn: false,
             hidden: false,
@@ -174,6 +177,7 @@ impl Canvases {
 
     /// The element is gone.
     pub fn forget(&mut self, node: NodeId) {
+        self.players.remove(&node);
         self.nodes.remove(&node);
     }
 

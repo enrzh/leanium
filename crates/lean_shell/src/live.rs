@@ -362,6 +362,8 @@ impl Live {
             self.expect_fonts();
             self.run(|js| js.fire_load());
             self.d.security.end_load();
+            self.d.mind_media();
+            self.stirred = true;
             let keeps = !self.d.guest && self.d.services.borrow().code.is_some();
             self.code = keeps.then(|| Instant::now() + CODE_AFTER);
         }
