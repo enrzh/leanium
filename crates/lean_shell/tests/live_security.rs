@@ -2906,6 +2906,37 @@ fn a_frame_without_an_answer_holds_nobody() {
     }
 }
 
+/// The document that is still there may change the history. What it has taken
+/// out of it does not come back.
+#[test]
+fn a_place_that_is_no_longer_in_the_history() {
+    let (gate, visits) = (Gate::default(), std::sync::atomic::AtomicUsize::new(0));
+    let held = gate.clone();
+    let w = framing("", "<iframe id=f src=http://b.test/old></iframe>", move |r| {
+        if r.url.ends_with("/next") && visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+            held.pass();
+        }
+        html("cache-control: no-store", &tells(LIVELY))
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let says = |p: &mut Page, js: &str, want: &str| {
+            p.eval(&format!("heard.length = 0; f.contentWindow.postMessage(`{js}`, '*'); 0"));
+            p.until("heard.join(';')", &format!("http://b.test {want}"));
+        };
+        p.until("heard.join(';')", "http://b.test here /old");
+        says(p, "location = '/next'", "here /next");
+        says(p, "history.back()", "here /old");
+        w.outside.take();
+        p.eval("f.contentWindow.postMessage('history.forward()', '*'); 0");
+        w.asked(p, "http://b.test/next");
+        says(p, "history.pushState(0, '', '/pushed'); tell('pushed')", "pushed");
+        gate.open();
+        p.linger();
+        says(p, "ping", "pong /pushed");
+        says(p, "onpopstate = () => tell('at ' + location.pathname); history.back()", "at /old");
+    });
+}
+
 /// A new request ends the old one, but not a file or a document whose body is
 /// still coming.
 #[test]

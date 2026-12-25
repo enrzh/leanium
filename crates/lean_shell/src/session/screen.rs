@@ -361,6 +361,16 @@ impl PageSession<'_> {
         self.settle_screen();
     }
 
+    /// The document is about to be left. Nothing of it fills the screen from now
+    /// on, and an answer that is still on its way comes too late.
+    pub(crate) fn leave_screen(&mut self) {
+        let asked = self.view.borrow().screen.asked.as_ref().map(|a| a.number);
+        if let Some(number) = asked {
+            self.answer_screen(FullscreenAnswer::Refused(number));
+        }
+        self.answer_screen(FullscreenAnswer::Left);
+    }
+
     /// Whether the browser has to be told when this document ends.
     pub(crate) fn has_screen(&self) -> bool {
         self.view.borrow().screen.up

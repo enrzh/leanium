@@ -358,8 +358,12 @@ impl Birth {
         };
         let Going { mut target, entry, .. } = state.going.take()?;
         if let (Step::To(_), Some(entry)) = (target.step, entry) {
-            // The document has perhaps changed the history since.
-            target.step = state.past.iter().position(|e| e.number == entry).map_or(Step::New, Step::To);
+            // The document has perhaps changed the history since. What is not
+            // there any more is no place to go to.
+            let Some(at) = state.past.iter().position(|e| e.number == entry) else {
+                return Some((target, Ok(Reply::Nothing)));
+            };
+            target.step = Step::To(at);
         }
         Some((target, outcome))
     }
@@ -543,7 +547,7 @@ impl Page {
     fn lead(&mut self, target: Target, state: &mut State) {
         if self.session.has_screen() {
             self.mail.news(News::Fullscreen(self.number, None));
-            self.session.command(Command::Fullscreen(FullscreenAnswer::Left), Instant::now());
+            self.session.leave_screen();
         }
         state.lead(target);
     }
