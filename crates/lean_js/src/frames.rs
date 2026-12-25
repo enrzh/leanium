@@ -39,7 +39,7 @@ use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
-use crate::host::{JsHost, LogLevel, NavigationKind, NavigationRequest};
+use crate::host::{DialogKind, JsHost, LogLevel, NavigationKind, NavigationRequest};
 use crate::messages::{self, Mail, Packet, Waker};
 use crate::remotes::{self, Remote, Remotes, WindowMessage};
 use crate::runtime::JsConfig;
@@ -1841,6 +1841,38 @@ fn write_clipboard(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(taken);
 }
 
+/// `dialog(kind, message, default)`: `alert` (0), `confirm` (1) and `prompt`.
+/// Returns the text if it was accepted, `null` if not or if it must not be
+/// shown, and `undefined` if there is nobody to ask.
+fn dialog(scope: Scope, args: Args, mut rv: Ret) {
+    let Some((_, home)) = here(scope) else {
+        return;
+    };
+    let from = initiator(scope, &home);
+    let kind = match args.get(0).uint32_value(scope) {
+        Some(1) => DialogKind::Confirm,
+        Some(2) => DialogKind::Prompt,
+        _ => DialogKind::Alert,
+    };
+    let (Some(message), Some(default)) = (to_text(scope, args.get(1)), to_text(scope, args.get(2))) else {
+        return;
+    };
+    let boxed = |s: &Rc<Shared>| s.place.dead || s.place.sandbox.get().is_some_and(|b| !b.modals);
+    // Nor may a frame from elsewhere speak for the page around it.
+    let foreign = home.place.main().is_some_and(|top| !home.same_origin(&top));
+    if boxed(&home) || boxed(&from) || foreign {
+        let message = "a sandboxed or cross-origin frame may not show dialogs";
+        home.host.borrow_mut().log(LogLevel::Error, message);
+        return rv.set_null();
+    }
+    let answer = home.host.borrow_mut().dialog(kind, &message, &default);
+    match answer {
+        None => {}
+        Some(None) => rv.set_null(),
+        Some(Some(text)) => rv.set(js_str(scope, &text).into()),
+    }
+}
+
 /// `openWindow(url, name, features)`: `window.open` for another window.
 fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
@@ -1953,6 +1985,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "resolveFor", resolve_for);
     add_native(s, natives, "maySteer", may_steer);
     add_native(s, natives, "openWindow", open_window);
+    add_native(s, natives, "dialog", dialog);
     add_native(s, natives, "writeClipboard", write_clipboard);
     add_native(s, natives, "submitForm", submit_form);
     add_native(s, natives, "historyGo", history_go);

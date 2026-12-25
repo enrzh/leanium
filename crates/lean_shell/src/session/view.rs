@@ -1038,6 +1038,10 @@ impl JsHost for LiveHost {
         }
     }
 
+    fn dialog(&mut self, kind: lean_js::DialogKind, message: &str, default: &str) -> Option<Option<String>> {
+        self.shell.dialog(kind, message, default)
+    }
+
     fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {
         if !url.is_empty() {
             self.view.borrow_mut().note("open", vec![url.to_owned()], Vec::new());

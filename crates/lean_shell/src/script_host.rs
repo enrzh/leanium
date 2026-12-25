@@ -152,6 +152,8 @@ pub(crate) struct Services {
     /// What the document allows. Every host asks here, whether the page is
     /// rendered once or stays open; there is none without it.
     pub page: ScriptContext,
+    /// Whom `alert`, `confirm` and `prompt` ask.
+    pub dialogs: crate::dialogs::Dialogs,
     pub sheets: SheetSet,
     /// What `sheets` was made from, see [`Services::refresh_sheets`].
     pub signature: u64,
@@ -463,6 +465,7 @@ impl Services {
     pub fn new(page: ScriptContext, decoded: usize) -> Services {
         Services {
             page,
+            dialogs: Default::default(),
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             decoded,
             pictures: Pictures::default(),
@@ -1179,6 +1182,23 @@ impl ShellHost {
 }
 
 impl JsHost for ShellHost {
+    fn dialog(&mut self, kind: lean_js::DialogKind, message: &str, default: &str) -> Option<Option<String>> {
+        let (dialogs, sandboxed, origin) = {
+            let services = self.services.borrow();
+            let security = &services.page.security;
+            (services.dialogs.clone(), security.is_sandboxed("allow-modals"), crate::dialogs::named(security.origin()))
+        };
+        if !dialogs.can_ask() {
+            return None;
+        }
+        if sandboxed {
+            return Some(None);
+        }
+        // The time the user takes is not that of the script.
+        let Some(_pause) = crate::watchdog::pause() else { return Some(None) };
+        Some(dialogs.ask(kind, message, default, origin))
+    }
+
     fn user_state(&mut self, node: NodeId) -> UserState {
         self.services.try_borrow().map(|s| user_state(s.states.get(node))).unwrap_or_default()
     }

@@ -5,7 +5,8 @@
 //! [`WALL`] times the limit. The system may be late with the CPU time, but never
 //! says too much.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::cell::RefCell;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use lean_js::InterruptHandle;
@@ -19,6 +20,53 @@ const COARSE: Duration = Duration::from_millis(10);
 const AGAIN: Duration = Duration::from_millis(100);
 /// After so many times it is given up, and with it all script of the page.
 const MOST: u32 = 50;
+
+type Watched = (Mutex<State>, Condvar);
+
+thread_local! {
+    /// The watchdogs for scripts of this thread.
+    static HERE: RefCell<Vec<Weak<Watched>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The tasks of this thread do not use up time while this lives.
+pub(crate) struct Pause {
+    since: Instant,
+    tasks: Vec<(Arc<Watched>, Task)>,
+}
+
+/// For a script that waits for the user. `None` if it is being stopped.
+pub(crate) fn pause() -> Option<Pause> {
+    let all: Vec<Arc<Watched>> = HERE.with(|h| h.borrow().iter().filter_map(Weak::upgrade).collect());
+    let mut pause = Pause { since: Instant::now(), tasks: Vec::new() };
+    for dog in all {
+        let task = {
+            let mut state = dog.0.lock().ok()?;
+            if state.given_up || state.task.as_ref().is_some_and(|t| t.interrupts > 0) {
+                return None;
+            }
+            state.task.take()
+        };
+        if let Some(task) = task {
+            dog.1.notify_one();
+            pause.tasks.push((dog, task));
+        }
+    }
+    Some(pause)
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let waited = self.since.elapsed();
+        for (dog, mut task) in self.tasks.drain(..) {
+            task.began += waited;
+            task.look = Instant::now();
+            if let Ok(mut state) = dog.0.lock() {
+                state.task = Some(task);
+            }
+            dog.1.notify_one();
+        }
+    }
+}
 
 /// A thread that interrupts the runtime when a task has used up its time.
 pub(crate) struct Watchdog {
@@ -80,9 +128,15 @@ impl Watchdog {
     /// For scripts of this thread.
     pub fn of(handle: InterruptHandle) -> Watchdog {
         let clock = ThreadClock::current();
-        Watchdog::new(Arc::new(move || clock.time()), move || {
+        let dog = Watchdog::new(Arc::new(move || clock.time()), move || {
             handle.interrupt();
-        })
+        });
+        HERE.with(|h| {
+            let mut all = h.borrow_mut();
+            all.retain(|d| d.strong_count() > 0);
+            all.push(Arc::downgrade(&dog.shared));
+        });
+        dog
     }
 
     fn new(clock: Clock, interrupt: impl Fn() + Send + 'static) -> Watchdog {
@@ -191,6 +245,19 @@ mod tests {
         assert!(lasts(Some(0.5)) >= LIMIT * 2);
         // It waits, or the machine is so busy that it hardly gets on.
         assert!(lasts(Some(0.0)) >= LIMIT * WALL);
+    }
+
+    #[test]
+    fn waiting_for_the_user_takes_no_time() {
+        let (dog, count) = watchdog(None);
+        HERE.with(|h| h.borrow_mut().push(Arc::downgrade(&dog.shared)));
+        assert!(dog.arm(LIMIT));
+        let wait = pause().unwrap();
+        std::thread::sleep(LIMIT * (WALL + 1));
+        drop(wait);
+        let done = dog.disarm();
+        assert!(!done.interrupted && done.spent < LIMIT);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 
     #[test]

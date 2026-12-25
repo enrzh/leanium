@@ -1135,6 +1135,7 @@ impl<'a> PageSession<'a> {
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);
+        services.dialogs = opts.dialogs.clone();
         if let Some(drawn) = drawn {
             services.canvases = drawn;
         }
