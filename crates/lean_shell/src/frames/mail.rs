@@ -35,6 +35,16 @@ pub(crate) enum Inline {
     Blob(Url, BlobData),
 }
 
+impl Inline {
+    /// What it takes, more or less.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Inline::Srcdoc(text, _) => text.len(),
+            Inline::Blob(_, data) => data.bytes.len(),
+        }
+    }
+}
+
 /// What happens to the history of a frame when it shows something else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Step {

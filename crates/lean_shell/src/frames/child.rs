@@ -101,6 +101,7 @@ pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
             Next::Rest => match birth.rest(&mut state) {
                 Some((target, arrived)) => {
                     state.begin(&target);
+                    birth.keep(&mut state);
                     (target, *arrived)
                 }
                 None => return,
@@ -162,6 +163,7 @@ impl Near {
     /// For a document whose text is here.
     pub fn inline(birth: Birth, mut state: State, target: Target) -> Near {
         state.begin(&target);
+        birth.keep(&mut state);
         let arrived = birth.inline(&target);
         Near { birth, state, arrived: Some((arrived, target)), adopts: false, page: None, until: None }
     }
@@ -171,6 +173,7 @@ impl Near {
     pub fn adopt(birth: Birth, target: Target, page: Arc<PageSecurity>) -> Near {
         let mut state = State { loads: 1, ..State::default() };
         state.begin(&target);
+        birth.keep(&mut state);
         let mut arrived = birth.inline(&target);
         arrived.confine(&page);
         birth.mail.set_near(true);
@@ -248,8 +251,6 @@ pub(super) struct State {
 
 /// Most entries of the history of a frame.
 const MAX_PAST: usize = 50;
-/// Most bytes in the blobs among them.
-const MAX_KEPT: usize = 32 << 20;
 
 /// An entry in the history of a frame.
 struct Entry {
@@ -259,6 +260,9 @@ struct Entry {
     inline: Option<Arc<Inline>>,
     /// See [`Target::maker`].
     maker: Option<Arc<PageSecurity>>,
+    /// There was something in `inline`, but no room for it, see
+    /// [`State::slim`].
+    lost: bool,
     /// The document that it belongs to, by number, and which one of its
     /// entries it is. Entries of a document that is gone load it again.
     document: u32,
@@ -296,7 +300,7 @@ impl State {
     /// There is another entry, after the current one or instead of it.
     fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, maker: Option<Arc<PageSecurity>>, document: u32, state: u32, replace: bool) {
         self.entries += 1;
-        let entry = Entry { number: self.entries, to, inline, maker, document, state };
+        let entry = Entry { number: self.entries, to, inline, maker, lost: false, document, state };
         if !replace || self.past.is_empty() {
             if !self.past.is_empty() {
                 self.at += 1;
@@ -310,31 +314,34 @@ impl State {
         } else if let Some(e) = self.past.get_mut(self.at) {
             *e = entry;
         }
-        self.slim();
     }
 
-    /// Lets go of old blobs if there is too much in them: they count for no heap
-    /// of a script. What is gone cannot be loaded again, as if it was revoked.
-    fn slim(&mut self) {
-        let mut left = MAX_KEPT;
+    /// Lets go of old documents that were in the page if they take more than
+    /// `room`, those that are furthest away first. Never of the one that is
+    /// shown. Returns the bytes of that and of the others that stay.
+    fn slim(&mut self, room: usize) -> (usize, usize) {
+        let shown = self.past.get(self.at).and_then(|e| e.inline.as_ref());
+        let own = shown.map_or(0, |i| i.bytes());
         // Entries of one document have the same.
-        let mut last: Option<(*const Inline, bool)> = None;
-        for e in self.past.iter_mut().rev() {
+        let mut kept: Vec<*const Inline> = shown.map(Arc::as_ptr).into_iter().collect();
+        let mut order: Vec<usize> = (0..self.past.len()).collect();
+        order.sort_by_key(|i| i.abs_diff(self.at));
+        let mut old = 0;
+        for i in order {
+            let e = &mut self.past[i];
             let Some(inline) = &e.inline else { continue };
-            let Inline::Blob(_, data) = &**inline else { continue };
-            let blob = Arc::as_ptr(inline);
-            let stays = match last {
-                Some((known, stays)) if known == blob => stays,
-                _ => data.bytes.len() <= left,
-            };
-            if stays && last.is_none_or(|l| l.0 != blob) {
-                left -= data.bytes.len();
+            let (which, bytes) = (Arc::as_ptr(inline), inline.bytes());
+            if kept.contains(&which) {
+                continue;
             }
-            last = Some((blob, stays));
-            if !stays {
-                e.inline = None;
+            if old + bytes <= room {
+                old += bytes;
+                kept.push(which);
+            } else {
+                (e.inline, e.lost) = (None, true);
             }
         }
+        (own, old)
     }
 }
 
@@ -419,6 +426,12 @@ impl Birth {
         false
     }
 
+    /// Counts what the history holds, which is more than one page has room for
+    /// in all of its frames.
+    fn keep(&self, state: &mut State) {
+        self.seat.group.keep(self.seat.me, &self.mail, |room| state.slim(room));
+    }
+
     /// The frame shows nothing, as that could not be loaded.
     fn fail(&self) {
         self.mail.clear();
@@ -491,6 +504,7 @@ impl Birth {
                         if self.note(other) {
                             state.begin(&target);
                             self.fail();
+                            self.keep(state);
                             state.loads += 1;
                         }
                         state.settled = true;
@@ -582,12 +596,14 @@ impl Page {
             After::End => None,
             After::Page(target, arrived) => {
                 state.begin(&target);
+                birth.keep(state);
                 Some(Next::Page(target, arrived))
             }
             After::Fail(target) => {
                 state.begin(&target);
                 state.loads += 1;
                 birth.fail();
+                birth.keep(state);
                 Some(Next::Rest)
             }
         }
@@ -645,7 +661,7 @@ impl Page {
             self.session.refresh();
             framed = true;
         }
-        self.follow(state);
+        self.follow(birth, state);
         let blocked = paints && !self.mail.has_room();
         // A script has asked for a layout. If the document has changed since,
         // that is nothing to be seen: the next frame shows what became of it.
@@ -753,7 +769,7 @@ impl Page {
     }
 
     /// Does what the page wants from its browser.
-    fn follow(&mut self, state: &mut State) {
+    fn follow(&mut self, birth: &Birth, state: &mut State) {
         // Scrolling can lead to more.
         for _ in 0..10 {
             let updates = self.session.take_updates();
@@ -790,11 +806,16 @@ impl Page {
                         }
                         let (inline, maker) = (now.inline.clone(), now.maker.clone());
                         state.note(to, inline, maker, state.next, number, !push);
+                        birth.keep(state);
                     }
                     Update::Travel(by) => {
                         // Not beyond the first one: that is the history of the page.
                         let to = usize::try_from(state.at as i64 + i64::from(by)).ok();
                         let Some((to, entry)) = to.and_then(|i| Some((i, state.past.get(i)?))) else { continue };
+                        if entry.document != state.next && entry.lost {
+                            self.mail.news(News::Console("Warn: a frame stays as it is: what was there before took too much room to be kept".into()));
+                            continue;
+                        }
                         if entry.document != state.next {
                             // Nothing is sent twice.
                             let target = Navigation { post: None, ..entry.to.clone() };
@@ -993,19 +1014,27 @@ mod tests {
         assert_eq!((state.at, state.past.len()), (1, 2));
     }
 
-    /// A frame cannot pile up blobs in its history.
+    /// A frame cannot pile up documents in its history, but the one that is
+    /// shown stays, whatever its size.
     #[test]
     fn old_blobs_are_let_go() {
         let mut state = State::default();
         let url = lean_style::Url::parse("blob:http://a.test/1").unwrap();
-        for _ in 0..4 {
-            let data = lean_js::BlobData { mime: String::new(), bytes: vec![0; MAX_KEPT / 5 * 2] };
+        for bytes in [30, 40, 50, 1000] {
+            let data = lean_js::BlobData { mime: String::new(), bytes: vec![0; bytes] };
             let inline = Some(Arc::new(Inline::Blob(url.clone(), data)));
             state.begin(&Target { inline: inline.clone(), ..target(Step::New) });
             // As with a fragment: this costs nothing more.
             state.note(Navigation::to(url.as_str()), inline, None, state.next, 1, false);
         }
-        let kept: Vec<bool> = state.past.iter().map(|e| e.inline.is_some()).collect();
-        assert_eq!(kept, [false, false, false, false, true, true, true, true]);
+        let kept = |s: &State| s.past.iter().step_by(2).map(|e| e.inline.is_some()).collect::<Vec<_>>();
+        assert_eq!((state.slim(120), kept(&state)), ((1000, 120), vec![true; 4]));
+        assert_eq!((state.slim(100), kept(&state)), ((1000, 90), vec![false, true, true, true]));
+        assert!(state.past[0].lost && state.past[1].lost && !state.past[2].lost);
+        // Back at a smaller one, the large one is old.
+        state.at = 4;
+        assert_eq!((state.slim(100), kept(&state)), ((50, 40), vec![false, true, true, false]));
+        assert_eq!((state.slim(0), kept(&state)), ((50, 0), vec![false, false, true, false]));
+        assert!(state.past[4].inline.is_some() && state.past[5].inline.is_some(), "both are of the document that is shown");
     }
 }

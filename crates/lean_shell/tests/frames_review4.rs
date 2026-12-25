@@ -572,3 +572,25 @@ fn the_last_word_about_a_frame_counts() {
         });
     }
 }
+
+/// The document that is shown can be loaded again, whatever its size.
+#[test]
+fn a_large_blob_is_loaded_again() {
+    let (client, _) = serve(&framed("src=http://b.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.say(&format!("location = URL.createObjectURL(new Blob([{MADE:?}, '<!--', new Uint8Array(33 << 20).fill(32), '-->'], {{ type: 'text/html' }}))"));
+        p.until("heard.length", "2");
+        p.eval("heard.length = 0; 0");
+        p.say("location.reload()");
+        p.until("heard[0]?.startsWith('http://b.test blob') ?? false", "true");
+        // Once it is left, there is no room for it, and going back changes nothing.
+        p.eval("heard.length = 0; 0");
+        p.say("location = 'http://b.test/next'");
+        p.until("heard.at(-1)", "http://b.test /next here");
+        p.say("history.back()");
+        p.live(500);
+        p.say("tell('is')");
+        p.until("heard.at(-1)", "http://b.test /next is");
+    });
+}

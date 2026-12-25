@@ -16,6 +16,10 @@ const MAX_LETTER_BYTES: usize = 32 << 20;
 /// What a frame counts for before it has told what it takes.
 const GUESS: usize = 2 << 20;
 
+/// What all frames of a page may keep to go back to: `srcdoc` texts and blobs,
+/// which nobody can send for again. It counts for no heap of a script.
+const MAX_KEPT: usize = 32 << 20;
+
 /// The document of the page itself.
 pub(crate) const TOP: u32 = 0;
 
@@ -50,6 +54,9 @@ struct Member {
     inbox_bytes: usize,
     mail: Option<Arc<Mailbox>>,
     bytes: usize,
+    /// What its history holds in bytes: the document that is shown, and those
+    /// before and after it.
+    kept: (usize, usize),
     /// Where it was led last, until the document around it has seen to that. One
     /// by its own document and one by others: which of them counts depends on
     /// whether that document is still there then.
@@ -227,7 +234,7 @@ impl Group {
         // One that is still waiting for its first document has a box too.
         if let Some(m) = tree.members.get_mut(&id).filter(|m| m.entered || m.mail.is_some()) {
             m.close_box();
-            (m.origin, m.entered, m.mail, m.bytes) = (None, false, None, 0);
+            (m.origin, m.entered, m.mail, m.bytes, m.kept) = (None, false, None, 0, (0, 0));
             self.stir(tree, None);
         }
     }
@@ -268,7 +275,7 @@ impl Group {
     pub fn set_mail(&self, id: u32, mail: Arc<Mailbox>) {
         if let Some(m) = self.lock().members.get_mut(&id) {
             m.mail = Some(mail);
-            m.bytes = GUESS;
+            (m.bytes, m.kept) = (GUESS, (0, 0));
         }
     }
 
@@ -278,11 +285,27 @@ impl Group {
         }
     }
 
+    /// The history of the frame with the box `mail` has changed. `slim` gets the
+    /// bytes that others leave for what is not shown, and says what is held.
+    pub fn keep(&self, id: u32, mail: &Arc<Mailbox>, slim: impl FnOnce(usize) -> (usize, usize)) {
+        let mut tree = self.lock();
+        // One that has ended takes its history along.
+        let is_it = |m: &Member| m.mail.as_ref().is_some_and(|own| Arc::ptr_eq(own, mail));
+        if !tree.members.get(&id).is_some_and(is_it) {
+            return;
+        }
+        let others: usize = tree.members.iter().filter(|(other, _)| **other != id).map(|(_, m)| m.kept.1).sum();
+        let kept = slim(MAX_KEPT.saturating_sub(others));
+        if let Some(m) = tree.members.get_mut(&id) {
+            m.kept = kept;
+        }
+    }
+
     /// Frames with a document, and what they take in bytes.
     pub fn weight(&self) -> (usize, usize) {
         let tree = self.lock();
         let frames = tree.members.values().filter(|m| m.mail.is_some());
-        frames.fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.bytes))
+        frames.fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.bytes + m.kept.0 + m.kept.1))
     }
 
     pub fn ring(&self, id: u32) {
@@ -613,6 +636,38 @@ mod tests {
         asks(Some(7));
         g.remove(a);
         assert_eq!((left().len(), g.inside(a, 8, a), g.inside(inner, 6, a)), (0, Some(0), Some(0)));
+    }
+
+    /// One frame leaves less for the others, and all of it counts.
+    #[test]
+    fn what_histories_hold_is_shared() {
+        let g = Group::default();
+        let show = |id| {
+            let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
+            g.set_mail(id, mail.clone());
+            mail
+        };
+        let (a, b) = (g.add(TOP, ""), g.add(TOP, ""));
+        let (first, second) = (show(a), show(b));
+        let holds = |id, mail, own, old: usize| {
+            let mut left = None;
+            g.keep(id, mail, |room| {
+                left = Some(room);
+                (own, old.min(room))
+            });
+            left
+        };
+        let bytes = |own| g.weight().1 - 2 * GUESS == own;
+        assert_eq!(holds(a, &first, 7 * MAX_KEPT, 10), Some(MAX_KEPT));
+        assert!(bytes(7 * MAX_KEPT + 10), "what is shown takes no room of the others, but counts");
+        assert_eq!(holds(b, &second, 5, MAX_KEPT), Some(MAX_KEPT - 10));
+        assert!(bytes(8 * MAX_KEPT + 5));
+        assert_eq!(holds(a, &first, 5, 0), Some(10));
+        // The next one in the same place.
+        let third = show(b);
+        assert_eq!((holds(b, &second, 5, 5), holds(b, &third, 0, 0)), (None, Some(MAX_KEPT)));
+        g.empty(a);
+        assert_eq!((g.weight(), holds(a, &first, 5, 5)), ((1, GUESS), None));
     }
 
     /// Only who is on the page leads it elsewhere.
