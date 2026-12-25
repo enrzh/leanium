@@ -33,6 +33,7 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod aac;
 mod alone;
 pub mod audio;
 mod crash;

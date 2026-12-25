@@ -39,6 +39,25 @@ impl Source for Vec<u8> {
     }
 }
 
+/// Something that makes samples for a [`Speaker`].
+pub trait Pcm {
+    /// 1 or 2.
+    fn channels(&self) -> u32;
+    /// Fills `into` with interleaved samples; the number of frames, 0 if there
+    /// are none for now.
+    fn read(&mut self, into: &mut [i16]) -> usize;
+}
+
+impl Pcm for Decoder {
+    fn channels(&self) -> u32 {
+        Decoder::channels(self)
+    }
+
+    fn read(&mut self, into: &mut [i16]) -> usize {
+        Decoder::read(self, into)
+    }
+}
+
 /// The containers that are given to the system, by their first bytes. All else
 /// is refused: the fewer parsers see bytes of a page, the better.
 fn file_type(bytes: &[u8]) -> Option<u32> {
@@ -116,7 +135,7 @@ mod none {
             match self.0 {}
         }
         /// Takes the next samples if there is room.
-        pub fn fill(&mut self, _source: &mut Decoder) {
+        pub fn fill(&mut self, _source: &mut dyn super::Pcm) {
             match self.0 {}
         }
         /// Begins to play.
@@ -590,7 +609,7 @@ mod mac {
         }
 
         /// Gives the queue the next samples while it has room.
-        pub fn fill(&mut self, source: &mut Decoder) {
+        pub fn fill(&mut self, source: &mut dyn super::Pcm) {
             loop {
                 let buffer = {
                     // SAFETY: the box is alive.
@@ -600,7 +619,8 @@ mod mac {
                 };
                 let Some(buffer) = buffer else { return };
                 let frames = if source.channels() == self.channels {
-                    source.read(&mut self.scratch)
+                    let most = self.scratch.len() / self.channels as usize;
+                    source.read(&mut self.scratch).min(most)
                 } else {
                     0
                 };
