@@ -513,3 +513,39 @@ fn a_document_that_was_removed_does_not_lead_the_page() {
         assert!(leaves(p));
     });
 }
+
+/// A blob that cannot be had leaves the document alone: one that is gone by the
+/// time that somebody looks, and one of another document of the same origin.
+#[test]
+fn a_blob_that_is_not_there_changes_nothing() {
+    for host in ["a.test", "b.test"] {
+        let (client, _) = serve(&framed(&format!("src=http://{host}/old")));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.say(&format!("{}; URL.revokeObjectURL(u)", to_blob(MADE).replace("location = ", "const u = location = ")));
+            p.live(400);
+            p.say("tell('is')");
+            // Shown is as good as not shown; only that nothing is there is wrong.
+            p.until("heard.length > 1 && ['/old is', 'blob is'].some((t) => heard.at(-1).endsWith(t))", "true");
+            p.eval(&format!("heard.length = 0; f.src = 'http://{host}/two'; 0"));
+            p.until("heard.length", "1");
+            p.eval(&format!("var url = URL.createObjectURL(new Blob([{MADE:?}], {{ type: 'text/html' }})); 0"));
+            p.eval("f.contentWindow.postMessage(`location = '${url}'`, '*'); 0");
+            p.live(400);
+            p.say("tell('is')");
+            p.until("heard.at(-1)", &format!("http://{host} /two is"));
+        });
+    }
+}
+
+/// The URL stands for what it did when script said so.
+#[test]
+#[ignore = "the engine has to look for the blob when `location` is set (lean_js, NavigationRequest)"]
+fn a_blob_that_is_revoked_at_once() {
+    let (client, _) = serve(&framed("src=http://b.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.say(&format!("{}; URL.revokeObjectURL(u)", to_blob(MADE).replace("location = ", "const u = location = ")));
+        p.until("heard[1]?.startsWith('http://b.test blob')", "true");
+    });
+}

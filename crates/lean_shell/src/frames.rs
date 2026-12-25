@@ -58,6 +58,7 @@ pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Step, Targe
 
 pub(crate) use child::LINE;
 use child::{Around, Birth, Leave, Near, State};
+use lead::Made;
 use windows::Desk;
 
 use crate::bars::Bar;
@@ -899,9 +900,16 @@ impl Frames {
             Whom::Within(_, node) => self.list.iter().find(|f| f.node == node)?.id,
         };
         if id != TOP {
-            // Without what it stands for, a `blob:` URL is one that cannot be
-            // loaded.
-            let (inline, maker) = made.and_then(|m| Some((m.inline?, m.maker))).unzip();
+            let (inline, maker) = match made {
+                Some(Made { inline: Some(inline), maker, .. }) => (Some(inline), Some(maker)),
+                // It may be there for others of the origin, or was there when
+                // script said so. Nothing is lost for that.
+                Some(_) => {
+                    self.desk.borrow_mut().notes.push("a frame stays as it is: its document has no such blob: URL, or not any more".into());
+                    return None;
+                }
+                None => (None, None),
+            };
             self.seat.group.ask(id, Wish { to, inline, maker, step, at, by });
         } else if self.seat.me == TOP {
             return Some((to, step));
