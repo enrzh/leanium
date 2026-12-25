@@ -668,10 +668,14 @@ fn an_ellipsis_comes_between_whole_letters() {
         ("Hi\\A \\2028\\2029Hi", "Hi Hi"),
         ("Hi \\D  \\9 Hi", "Hi Hi"),
         ("Hi Hi", "Hi Hi"),
+        ("\u{4f60}\\A \u{597d}", "\u{4f60}\u{597d}"),
+        ("\u{4f60} \\9 \u{597d}", "\u{4f60} \u{597d}"),
+        ("\u{4f60}\\A x", "\u{4f60} x"),
     ] {
         let style = format!("width:{}px;text-overflow:\"{text}\"", one * 8.5);
         let (line, dots) = cut(&style, "abcdefghij");
-        assert_eq!((&*line, dots.as_deref()), ("abc", Some(want)), "{text}");
+        assert_eq!(dots.as_deref(), Some(want), "{text}");
+        assert!(!text.is_ascii() || line == "abc", "{text}: {line}");
     }
 }
 
@@ -3301,4 +3305,16 @@ fn paddings_and_gaps_of_items_are_never_negative() {
     assert_eq!((p.rect("a").width, p.rect("a").height), (20.0, 2.0));
     assert_eq!(p.rect("b").x, 20.0);
     assert_eq!((p.rect("d").x, p.rect("d").width), (9.0, 9.0));
+}
+
+/// Texts are not taken for boxes with children, whatever is inside of the lines.
+#[test]
+fn sheets_end_between_lines() {
+    let p = page(
+        "<title>t</title><p style='margin:0'>One needle <b>bold</b><br>two</p>
+         <p style='margin:0'>nee<b>dle</b> <i>and <b>more</b></i></p><div style='height:35px'></div><p style='margin:0'>last <b>line</b></p>",
+    );
+    assert_eq!(p.out.sheets(1000.0, 9), [(0.0, 600.0)]);
+    assert_eq!(p.out.sheets(100.0, 2), [(0.0, 95.0), (95.0, 100.0)]);
+    assert_eq!(p.out.sheets(50.0, 3), [(0.0, 40.0), (40.0, 50.0), (90.0, 50.0)]);
 }

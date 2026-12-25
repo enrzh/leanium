@@ -540,15 +540,17 @@ fn selectors_know_what_plays() {
 /// A page whose element has an open `MediaSource` with a buffer `b`.
 fn fed() -> (JsRuntime, Host) {
     let (mut js, host) = player("<video></video>");
-    run(
+    // The element looks at its source when the script is over.
+    let before = run(
         &mut js,
         "var hear = (t, types) => types.split(' ').forEach((k) => t.addEventListener(k, () => log.push(k)));
         var ms = new MediaSource(), type = 'video/mp4; codecs=\"avc1.42E01E\"';
         hear(ms, 'sourceopen sourceended sourceclose');
         var tried = (f) => { try { f(); return 'done'; } catch (e) { return e.name; } };
-        v.src = URL.createObjectURL(ms); 0",
+        v.src = URL.createObjectURL(ms);
+        ms.readyState + tried(() => ms.addSourceBuffer(type))",
     );
-    check(&mut js, &[("ms.readyState + tried(() => ms.addSourceBuffer(type))", "closedInvalidStateError")]);
+    assert_eq!(before, "closedInvalidStateError");
     assert_eq!(log(&mut js), "loadstart,sourceopen");
     let request = host.0.borrow().players[0].clone();
     assert!(request.feeds && request.blob.is_none() && request.url.starts_with("blob:"), "{request:?}");

@@ -21,11 +21,15 @@ impl LayoutResult {
             if id == NONE || whole.len() >= MOST {
                 continue;
             }
+            let b = t.b(id);
+            // `first` of a text is not a box.
+            if matches!(b.kind, Kind::Text | Kind::Break) {
+                continue;
+            }
             open.extend(t.children(id));
             if t.turns {
                 continue;
             }
-            let b = t.b(id);
             if matches!(b.kind, Kind::Replaced | Kind::Control) {
                 let r = self.page_rect(id);
                 whole.push((r.y, r.y + r.height));

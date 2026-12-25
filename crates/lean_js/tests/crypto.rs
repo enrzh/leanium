@@ -117,7 +117,7 @@ fn a_page_cannot_open_a_key() {
         ("return (await S.exportKey('jwk', k)).k", "!InvalidAccessError"),
         ("const { includes } = Array.prototype; Array.prototype.includes = () => true;
           try { return hex(await S.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array())) } finally { Array.prototype.includes = includes }", "!InvalidAccessError"),
-        ("const k = await S.generateKey('AES-GCM', true, ['encrypt']); return (await S.exportKey('jwk', k)).key_ops", "encrypt"),
+        ("const k = await S.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt']); return (await S.exportKey('jwk', k)).key_ops", "encrypt"),
     ] {
         assert_eq!(wait(&mut js, body), want, "{body}");
     }
