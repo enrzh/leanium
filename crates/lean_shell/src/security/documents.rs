@@ -174,6 +174,20 @@ impl Documents {
         Url::parse(origin).is_ok_and(|url| self.is_home(&url))
     }
 
+    /// Whether a letter for the origin `target` may go to a document of the page with
+    /// this process, the tab's own or one in it. The process checks once more, against
+    /// the document that is there by then; what is for another site must not get there
+    /// at all, as it may have been taken over.
+    pub fn may_read(&self, tab: bool, target: &str) -> bool {
+        match target {
+            "*" => true,
+            // The origin of nobody, or of everybody without one.
+            "null" => false,
+            _ if tab => self.first().origin() == target,
+            _ => self.is_origin_of_home(target),
+        }
+    }
+
     /// Whether the document is of the site of this process.
     pub fn is_of_home(&self, judge: &Judge) -> bool {
         self.is_home(judge.security.url())
@@ -487,6 +501,21 @@ mod tests {
         // Nor is there anything in a frame that is gone.
         all.unembed(2);
         assert!(all.get_in(2, free[0]).is_none());
+    }
+
+    #[test]
+    fn letters_for_other_sites_do_not_reach_the_process() {
+        let all = documents("https://a.test:8/page", &[]);
+        for tab in [true, false] {
+            assert!(all.may_read(tab, "*") && all.may_read(tab, "https://a.test:8"));
+            for other in ["https://client.test", "null", "", "http://a.test:8", "https://a.test.evil.test:8"] {
+                assert!(!all.may_read(tab, other), "{other}");
+            }
+        }
+        // Which of its own site a frame shows the page knows better.
+        assert!(all.may_read(false, "https://in.a.test") && !all.may_read(true, "https://in.a.test"));
+        let boxed = documents("https://a.test/", &[("content-security-policy", "sandbox allow-scripts")]);
+        assert!(boxed.may_read(true, "*") && !boxed.may_read(true, "https://a.test") && !boxed.may_read(true, "null"));
     }
 
     #[test]

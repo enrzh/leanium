@@ -7,6 +7,7 @@
 //! |------------------------|-----------------------------------------------------|
 //! | page: input for a frame| it is among what the browser has just sent the page, and where the frame is |
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
+//! | either: a letter       | it is for the origin that the receiver has here, or for a site that its process may have |
 //! | either: a letter       | the origin is that of the document that the browser gave out under the number |
 //! | frame: which document it is that has come, writes or leads | it is under all sandboxes of the frame |
 //! | frame: a key unused    | it is one that was sent to it                       |
@@ -927,8 +928,8 @@ impl Far {
         match to {
             Some(to) if to == number => {}
             Some(to) => self.deliver(to, letter),
-            // Whether it is for what is there, the page looks itself: it has all of
-            // its documents.
+            // The page looks once more, as it knows which document is there now.
+            None if !self.home.may_read(letter.to == TOP, &letter.target) => {}
             None => self.say_page(number, Word::Letter(Box::new(letter))),
         }
     }
