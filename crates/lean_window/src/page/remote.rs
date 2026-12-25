@@ -4,14 +4,16 @@
 //! `leanium-page`; what comes back are pictures of rows of tiles, which go into
 //! a [`Scene`] like those of a page in this process.
 //!
-//! What a page in a process of its own does not do yet: input, scrolling boxes,
-//! boxes that are fixed or stick, anything it would load itself, dark mode
-//! changes, freezing and memory figures.
+//! What a page in a process of its own does not do yet: scrolling boxes, boxes
+//! that are fixed or stick, the caret and the selection, lists of `<select>`,
+//! file choosers, full screen, dialogs of scripts, anything it would load
+//! itself, freezing and memory figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
-//! | all other commands     | dropped                                     |
+//! | input, scroll, visible | passed on, see `lean_ipc::act`              |
+//! | find, print, files     | dropped                                     |
 //! | `FindLink`             | answered with "none"                        |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
@@ -22,11 +24,13 @@
 //! Sent to the window: `Loaded`, `Layout`, `Parting`, `Frozen`, `LinkRect`. A
 //! file to save is taken care of before this.
 //!
-//! Nothing that the other process sends is believed beyond its size.
+//! Nothing that the other process sends is believed beyond its size. What it
+//! asks for is measured against what the browser has sent it.
 
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, RecvTimeoutError};
 
+use lean_ipc::act::Tell;
 use lean_ipc::control::{greet, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{News, Painting, Pixels};
@@ -34,7 +38,11 @@ use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, MAX_DOCUMEN
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
+use lean_shell::session::Key;
+use lean_shell::session::Mods;
+
 use super::*;
+use crate::hand;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -47,6 +55,8 @@ const ROW: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(50);
 /// Messages of the page process that may wait. Then it is not read any more.
 const QUEUE: usize = 256;
+/// Keys and wheel turns that an answer can be about.
+const RECENT: usize = 64;
 /// Most bytes of the pictures of one page. A longer page is cut off.
 const ROOM: usize = 64 << 20;
 
@@ -146,7 +156,7 @@ impl Process {
 
     /// Keeps a message for later.
     fn keep(&mut self, message: (u64, Up)) -> Result<(), String> {
-        if self.backlog.len() >= QUEUE {
+        if self.backlog.len() >= 16 * QUEUE {
             return Err("the page process sends too much".into());
         }
         self.backlog.push_back(message);
@@ -224,6 +234,13 @@ struct Remote<'a> {
     passed: u64,
     echoed: u64,
     idle: bool,
+    /// What was sent: keys, turns of the wheel, and whether the answer to a
+    /// copy, a script or a search is still open.
+    keys: VecDeque<(u64, Key, Mods)>,
+    wheels: VecDeque<(u64, (f32, f32), bool)>,
+    copies: bool,
+    evals: usize,
+    searches: usize,
 }
 
 /// The size of everything, cut to what is kept in memory.
@@ -313,8 +330,71 @@ impl Remote<'_> {
                 }
             }
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
+            Up::Tell(tell) => {
+                if let Some(update) = self.judge(about, tell) {
+                    post.send(PageEvent::Update(about, update));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// What of this the browser is to do.
+    fn judge(&mut self, about: u64, tell: Tell) -> Option<Update> {
+        Some(match tell {
+            Tell::Listens(bits) => Update::Listens(hand::listens(bits)),
+            Tell::Title(title) => Update::Title(title),
+            Tell::Hover { cursor, link } => Update::Hover { cursor: hand::cursor(cursor), link },
+            Tell::ScrollTo(x, y) => Update::ScrollTo(x.max(0.0), y.max(0.0)),
+            // The key and the distance are those that were sent.
+            Tell::KeyDefault => {
+                let at = self.keys.iter().position(|k| k.0 == about)?;
+                let (_, key, mods) = self.keys.remove(at)?;
+                Update::KeyDefault(key, mods)
+            }
+            Tell::WheelDefault => {
+                let at = self.wheels.iter().position(|w| w.0 == about)?;
+                let (_, delta, notched) = self.wheels.remove(at)?;
+                Update::WheelDefault { delta, notched }
+            }
+            // Once, after the user has copied or cut.
+            Tell::Clipboard(text) => {
+                std::mem::take(&mut self.copies).then_some(Update::Clipboard(text))?
+            }
+            Tell::Evaluated(result) => {
+                self.evals = self.evals.checked_sub(1)?;
+                Update::Evaluated(result)
+            }
+            Tell::Contains(yes) => {
+                self.searches = self.searches.checked_sub(1)?;
+                Update::Contains(yes)
+            }
+        })
+    }
+
+    /// Notes what was sent, to judge answers by.
+    fn note(&mut self, number: u64, command: &Command) {
+        match command {
+            Command::Scroll(x, y) => self.scroll = (*x, *y),
+            Command::Key { key, mods, down: true, .. } => {
+                if mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c") || t.eq_ignore_ascii_case("x")) {
+                    self.copies = true;
+                }
+                if self.keys.len() >= RECENT {
+                    self.keys.pop_front();
+                }
+                self.keys.push_back((number, key.clone(), *mods));
+            }
+            Command::Wheel { delta, notched, .. } => {
+                if self.wheels.len() >= RECENT {
+                    self.wheels.pop_front();
+                }
+                self.wheels.push_back((number, *delta, *notched));
+            }
+            Command::Eval(_) => self.evals += 1,
+            Command::Contains(_) => self.searches += 1,
+            _ => {}
+        }
     }
 
     /// Passes a command on. False if it is of no use to the page process.
@@ -324,7 +404,11 @@ impl Remote<'_> {
                 self.viewport = *to;
                 self.process.send(number, Down::Resize(window(*to)))?;
             }
-            _ => return Ok(false),
+            other => {
+                let Some(act) = hand::act(other) else { return Ok(false) };
+                self.note(number, other);
+                self.process.send(number, Down::Act(act))?;
+            }
         }
         self.passed = number;
         Ok(true)
@@ -384,6 +468,11 @@ pub(super) fn show(
         passed: 0,
         echoed: 0,
         idle: false,
+        keys: VecDeque::new(),
+        wheels: VecDeque::new(),
+        copies: false,
+        evals: 0,
+        searches: 0,
     };
     let laid = remote.process.laid()?;
     let event = remote.show_layout(&laid, started.elapsed())?;

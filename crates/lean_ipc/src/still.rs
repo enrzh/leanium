@@ -16,6 +16,7 @@
 //!            <------------------------   Laid ..., Done about that number
 //! ```
 
+use crate::act::{Act, Tell};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
 use crate::wire::{Fault, Reader, Writer};
@@ -41,8 +42,10 @@ const DATA: u16 = FIRST_OWN + 33;
 const ROW: u16 = FIRST_OWN + 34;
 const RESIZE: u16 = FIRST_OWN + 35;
 const SHOWN: u16 = FIRST_OWN + 36;
+const ACT: u16 = FIRST_OWN + 37;
 const LAID: u16 = FIRST_OWN + 32;
 const DONE: u16 = FIRST_OWN + 33;
+const TELL: u16 = FIRST_OWN + 34;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -111,6 +114,8 @@ pub enum Down {
     Resize(Window),
     /// The last [`Up::Laid`] is taken in.
     Shown,
+    /// Input; `about` is its number.
+    Act(Act),
 }
 
 impl Message for Down {
@@ -121,6 +126,7 @@ impl Message for Down {
             Down::Row(_) => ROW,
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
+            Down::Act(_) => ACT,
         }
     }
 
@@ -143,6 +149,7 @@ impl Message for Down {
             Down::Row(row) => to.u32(*row),
             Down::Resize(window) => window.write(to),
             Down::Shown => {}
+            Down::Act(act) => act.write(to),
         }
     }
 
@@ -153,6 +160,7 @@ impl Message for Down {
             ROW => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
+            ACT => Some(Rule::urgent(Act::MAX)),
             _ => None,
         }
     }
@@ -175,6 +183,7 @@ impl Message for Down {
             ROW => from.u32().map(Down::Row),
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
+            ACT => Act::read(from).map(Down::Act),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -206,6 +215,8 @@ pub enum Up {
         /// Nothing is under way.
         quiet: bool,
     },
+    /// What the page wants or says; `about` is the number of the last command.
+    Tell(Tell),
 }
 
 impl Message for Up {
@@ -214,6 +225,7 @@ impl Message for Up {
             Up::Laid(_) => LAID,
             Up::Picture(news) => news.kind(),
             Up::Done { .. } => DONE,
+            Up::Tell(_) => TELL,
         }
     }
 
@@ -227,6 +239,7 @@ impl Message for Up {
                 l.window.write(to);
             }
             Up::Done { quiet } => to.bool(*quiet),
+            Up::Tell(tell) => tell.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -235,6 +248,7 @@ impl Message for Up {
         match kind {
             LAID => Some(Rule::urgent(MAX_TEXT + 32)),
             DONE => Some(Rule::urgent(1)),
+            TELL => Some(Rule::urgent(Tell::MAX)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -253,6 +267,7 @@ impl Message for Up {
                 Ok(Up::Laid(Laid { content, background, title, window: Window::read(from)? }))
             }
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
+            TELL => Tell::read(from).map(Up::Tell),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

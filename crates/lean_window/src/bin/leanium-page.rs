@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
@@ -21,6 +22,7 @@ use lean_net::{Client, ClientConfig};
 use lean_paint::{Color, DecodedImages, DeviceRect, RasterAssets, Rasterizer, Rect};
 use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
 use lean_shell::Viewport;
+use lean_window::hand;
 use lean_window::scene::{row_area, Geometry};
 use lean_window::tiles::TILE;
 
@@ -147,6 +149,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages) -> Result<
         generation: 0,
         unsent: true,
         awaiting: false,
+        visible: true,
         command: 0,
         answered: None,
         frame_at: Instant::now(),
@@ -178,6 +181,15 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages) -> Result<
                 page.unsent = true;
                 page.session.command(Command::Resize(viewport(to)), Instant::now());
             }
+            Some((number, Down::Act(act))) => {
+                page.command = number;
+                page.answered = None;
+                page.visible = match &act {
+                    Act::Visible(on) => *on,
+                    _ => page.visible,
+                };
+                page.session.command(hand::command(act), Instant::now());
+            }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             None => {}
         }
@@ -201,6 +213,8 @@ struct Page<'a, 'p> {
     unsent: bool,
     /// The browser has not yet taken in the last one.
     awaiting: bool,
+    /// The tab is in front. Else nothing is sent to be shown.
+    visible: bool,
     /// The number of the last command.
     command: u64,
     /// Whether the last answer to it said the page is quiet; `None` if there
@@ -214,7 +228,7 @@ impl Page<'_, '_> {
     /// When there is something to do without a message.
     fn wake(&self, now: Instant) -> Option<Instant> {
         let timer = self.session.wake_at(now);
-        let frame = self.session.wants_animation().then_some(self.frame_at);
+        let frame = (self.visible && self.session.wants_animation()).then_some(self.frame_at);
         // Nothing is drawn while the browser has not taken in the last layout.
         timer.into_iter().chain(frame.filter(|_| !self.awaiting)).min()
     }
@@ -223,7 +237,7 @@ impl Page<'_, '_> {
         if self.session.wake_at(now).is_some_and(|at| at <= now) {
             self.session.run(now);
         }
-        if !self.awaiting && now >= self.frame_at && self.session.wants_animation() {
+        if self.visible && !self.awaiting && now >= self.frame_at && self.session.wants_animation() {
             self.frame_at = now + FRAME;
             self.session.animate();
         }
@@ -240,17 +254,20 @@ impl Page<'_, '_> {
             self.unsent = true;
         }
         self.unsent |= self.session.generation() != self.generation;
-        if self.unsent && !self.awaiting {
+        if self.unsent && !self.awaiting && (self.visible || self.laid.is_none()) {
             let laid = measure(&self.session, self.window);
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
             send(self.port, 0, Up::Laid(laid.clone()))?;
             self.laid = Some(laid);
         }
-        // There is nobody to take them yet.
-        self.session.take_updates();
+        for update in self.session.take_updates() {
+            if let Some(tell) = hand::tell(update) {
+                send(self.port, self.command, Up::Tell(tell))?;
+            }
+        }
         let now = Instant::now();
-        let quiet = !self.unsent && !self.session.is_dirty() && !self.session.wants_animation() && !self.session.is_fetching()
+        let quiet = !(self.visible && (self.unsent || self.session.is_dirty() || self.session.wants_animation())) && !self.session.is_fetching()
             && self.session.wake_at(now).is_none_or(|at| at > now + QUIET)
             && {
                 let waits = self.session.pending(Duration::ZERO);

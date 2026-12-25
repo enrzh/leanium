@@ -1,0 +1,255 @@
+//! What the user does, on its way to a page process ([`Act`]), and what the
+//! page wants from the browser around it ([`Tell`]).
+//!
+//! An [`Act`] goes with a number, and what the page tells carries the number of
+//! the last one. The browser keeps what it sent: where an answer is only "the
+//! page did nothing with that", it takes the key or the distance from its own
+//! list, not from the page.
+
+use crate::wire::{Fault, Reader, Writer};
+
+/// Longest address.
+pub const MAX_URL: usize = 64 << 10;
+/// Longest text that is pasted, copied, typed or evaluated.
+pub const MAX_PASTE: usize = 1 << 20;
+/// Longest title.
+pub const MAX_TITLE: usize = 4096;
+
+/// Shift, control, alt and meta, one bit each.
+pub type Mods = u8;
+
+/// A key, as `lean_window::hand` numbers them, and its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    /// Which.
+    pub code: u8,
+    /// The number of a function key.
+    pub f: u8,
+    /// The text of one that types.
+    pub text: String,
+}
+
+/// Something the user or the window does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    /// The pointer. `kind`: 0 moved, 1 left, 2 down, 3 up.
+    Mouse { kind: u8, button: u8, point: (f32, f32), mods: Mods },
+    /// The wheel, while the page listens to it.
+    Wheel { point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool },
+    /// A key went down or up.
+    Key { key: Key, mods: Mods, down: bool, paste: Option<String> },
+    /// An input method composes text.
+    Compose { text: String, caret: Option<u32>, done: bool, acts: bool },
+    /// The window has scrolled the page to here.
+    Scroll(f32, f32),
+    /// The tab is in front or not.
+    Visible(bool),
+    /// The system is in dark mode or not.
+    DarkMode(bool),
+    /// The user wants less motion or not.
+    ReduceMotion(bool),
+    /// The window is covered or not.
+    Covered(bool),
+    /// A script of a test.
+    Eval(String),
+    /// Whether the text contains this, for a test.
+    Contains(String),
+}
+
+/// What a page wants, or says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tell {
+    /// Which input it has to see, one bit each.
+    Listens(u8),
+    /// Its title changed.
+    Title(String),
+    /// The pointer, and the link under it.
+    Hover { cursor: u8, link: Option<String> },
+    /// Scroll to here.
+    ScrollTo(f32, f32),
+    /// It did nothing with the key of this command.
+    KeyDefault,
+    /// Nor with the wheel of this one.
+    WheelDefault,
+    /// The clipboard is to get this.
+    Clipboard(String),
+    /// The answer to [`Act::Eval`].
+    Evaluated(Result<String, String>),
+    /// The answer to [`Act::Contains`].
+    Contains(bool),
+}
+
+fn cut(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
+    from.text(max, "text").map(str::to_owned)
+}
+
+fn point(to: &mut Writer, p: (f32, f32)) {
+    to.f32(p.0);
+    to.f32(p.1);
+}
+
+fn read_point(from: &mut Reader<'_>) -> Result<(f32, f32), Fault> {
+    Ok((from.f32()?, from.f32()?))
+}
+
+impl Act {
+    /// Longest body.
+    pub const MAX: usize = MAX_PASTE + 4096;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        match self {
+            Act::Mouse { kind, button, point: at, mods } => {
+                to.u8(0);
+                to.u8(*kind);
+                to.u8(*button);
+                point(to, *at);
+                to.u8(*mods);
+            }
+            Act::Wheel { point: at, delta, mods, notched } => {
+                to.u8(1);
+                point(to, *at);
+                point(to, *delta);
+                to.u8(*mods);
+                to.bool(*notched);
+            }
+            Act::Key { key, mods, down, paste } => {
+                to.u8(2);
+                to.u8(key.code);
+                to.u8(key.f);
+                to.text(cut(&key.text, MAX_TITLE));
+                to.u8(*mods);
+                to.bool(*down);
+                to.option(paste.as_deref(), |to, p| to.text(cut(p, MAX_PASTE)));
+            }
+            Act::Compose { text, caret, done, acts } => {
+                to.u8(3);
+                to.text(cut(text, MAX_PASTE));
+                to.option(*caret, Writer::u32);
+                to.bool(*done);
+                to.bool(*acts);
+            }
+            Act::Scroll(x, y) => {
+                to.u8(4);
+                point(to, (*x, *y));
+            }
+            Act::Visible(on) => {
+                to.u8(5);
+                to.bool(*on);
+            }
+            Act::DarkMode(on) => {
+                to.u8(6);
+                to.bool(*on);
+            }
+            Act::ReduceMotion(on) => {
+                to.u8(7);
+                to.bool(*on);
+            }
+            Act::Covered(on) => {
+                to.u8(8);
+                to.bool(*on);
+            }
+            Act::Eval(source) => {
+                to.u8(9);
+                to.text(cut(source, MAX_PASTE));
+            }
+            Act::Contains(what) => {
+                to.u8(10);
+                to.text(cut(what, MAX_PASTE));
+            }
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Act, Fault> {
+        Ok(match from.u8()? {
+            0 => Act::Mouse { kind: from.u8()?, button: from.u8()?, point: read_point(from)?, mods: from.u8()? },
+            1 => Act::Wheel { point: read_point(from)?, delta: read_point(from)?, mods: from.u8()?, notched: from.bool()? },
+            2 => Act::Key {
+                key: Key { code: from.u8()?, f: from.u8()?, text: text(from, MAX_TITLE)? },
+                mods: from.u8()?,
+                down: from.bool()?,
+                paste: from.option(|from| text(from, MAX_PASTE))?,
+            },
+            3 => Act::Compose { text: text(from, MAX_PASTE)?, caret: from.option(Reader::u32)?, done: from.bool()?, acts: from.bool()? },
+            4 => {
+                let (x, y) = read_point(from)?;
+                Act::Scroll(x, y)
+            }
+            5 => Act::Visible(from.bool()?),
+            6 => Act::DarkMode(from.bool()?),
+            7 => Act::ReduceMotion(from.bool()?),
+            8 => Act::Covered(from.bool()?),
+            9 => Act::Eval(text(from, MAX_PASTE)?),
+            10 => Act::Contains(text(from, MAX_PASTE)?),
+            _ => return Err(Fault::Value("act")),
+        })
+    }
+}
+
+impl Tell {
+    /// Longest body.
+    pub const MAX: usize = MAX_PASTE + 4096;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        match self {
+            Tell::Listens(bits) => {
+                to.u8(0);
+                to.u8(*bits);
+            }
+            Tell::Title(title) => {
+                to.u8(1);
+                to.text(cut(title, MAX_TITLE));
+            }
+            Tell::Hover { cursor, link } => {
+                to.u8(2);
+                to.u8(*cursor);
+                // A longer link is not shown at all.
+                to.option(link.as_deref().filter(|l| l.len() <= MAX_URL), Writer::text);
+            }
+            Tell::ScrollTo(x, y) => {
+                to.u8(3);
+                point(to, (*x, *y));
+            }
+            Tell::KeyDefault => to.u8(4),
+            Tell::WheelDefault => to.u8(5),
+            Tell::Clipboard(copied) => {
+                to.u8(6);
+                to.text(cut(copied, MAX_PASTE));
+            }
+            Tell::Evaluated(result) => {
+                to.u8(7);
+                to.bool(result.is_ok());
+                to.text(cut(match result { Ok(v) | Err(v) => v }, MAX_PASTE));
+            }
+            Tell::Contains(yes) => {
+                to.u8(8);
+                to.bool(*yes);
+            }
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Tell, Fault> {
+        Ok(match from.u8()? {
+            0 => Tell::Listens(from.u8()?),
+            1 => Tell::Title(text(from, MAX_TITLE)?),
+            2 => Tell::Hover { cursor: from.u8()?, link: from.option(|from| text(from, MAX_URL))? },
+            3 => {
+                let (x, y) = read_point(from)?;
+                Tell::ScrollTo(x, y)
+            }
+            4 => Tell::KeyDefault,
+            5 => Tell::WheelDefault,
+            6 => Tell::Clipboard(text(from, MAX_PASTE)?),
+            7 => {
+                let ok = from.bool()?;
+                let v = text(from, MAX_PASTE)?;
+                Tell::Evaluated(if ok { Ok(v) } else { Err(v) })
+            }
+            8 => Tell::Contains(from.bool()?),
+            _ => return Err(Fault::Value("what a page tells")),
+        })
+    }
+}
