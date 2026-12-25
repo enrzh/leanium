@@ -14,7 +14,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -940,6 +940,43 @@ impl JsHost for LiveHost {
 
     fn allows_fullscreen(&mut self) -> bool {
         self.shell.allows_fullscreen()
+    }
+
+    // Without these a page in a window could play nothing.
+    fn can_play_type(&mut self, mime: &str) -> MediaSupport {
+        self.shell.can_play_type(mime)
+    }
+
+    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool, gesture: bool) -> bool {
+        self.shell.media_may_play(view, element, silent, gesture)
+    }
+
+    fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
+        self.shell.media_open(view, request)
+    }
+
+    fn media_play(&mut self, id: MediaId) {
+        self.shell.media_play(id)
+    }
+
+    fn media_pause(&mut self, id: MediaId) {
+        self.shell.media_pause(id)
+    }
+
+    fn media_seek(&mut self, id: MediaId, seconds: f64) {
+        self.shell.media_seek(id, seconds)
+    }
+
+    fn media_rate(&mut self, id: MediaId, rate: f64, keeps_pitch: bool) {
+        self.shell.media_rate(id, rate, keeps_pitch)
+    }
+
+    fn media_volume(&mut self, id: MediaId, volume: f64) {
+        self.shell.media_volume(id, volume)
+    }
+
+    fn media_close(&mut self, id: MediaId) {
+        self.shell.media_close(id)
     }
 
     fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
