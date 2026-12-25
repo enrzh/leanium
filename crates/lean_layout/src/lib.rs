@@ -72,6 +72,7 @@ mod places;
 #[cfg(test)]
 mod random;
 mod scroll;
+mod sheets;
 #[cfg(test)]
 mod scroll_tests;
 mod shape;

@@ -552,9 +552,13 @@ impl Animation {
             _ => now,
         };
         let time = exact((now - start) * self.rate);
+        // Scripts have their clock in tenths of a millisecond: a start they
+        // counted back from it may fall short of the end by half of one.
+        const SHORT: f64 = 0.051;
+        let end = self.timing.end_time();
         Some(match () {
-            _ if self.rate > 0.0 => time.min(self.timing.end_time()),
-            _ if self.rate < 0.0 => time.max(0.0),
+            _ if self.rate > 0.0 && time > end - SHORT => end,
+            _ if self.rate < 0.0 && time < SHORT => 0.0,
             _ => time,
         })
     }
@@ -974,6 +978,25 @@ impl Track {
             Some(_) if !is(x) && !is(y) => None,
             Some(t) => Some(color::between(of(x)?, of(y)?, t)),
         }
+    }
+
+    /// What `iterationComposite: 'accumulate'` makes of a value after so
+    /// many iterations: the last keyframe is added for each of them.
+    fn accumulated(&self, mut value: Val, iterations: f64, by: &Mixer) -> Val {
+        let Some(last) = self.frames.last() else {
+            return value;
+        };
+        let Some(end) = &last.value else {
+            return value;
+        };
+        // What the page sets is bounded; endless ones stop growing here.
+        for _ in 0..iterations.clamp(0.0, 256.0) as u32 {
+            match by.blend(Op::Accumulate, end, &value, last.modern, self.prop.custom()) {
+                Some(next) => value = next,
+                None => break,
+            }
+        }
+        value
     }
 
     fn sample(&self, p: f64, below: &Val, by: &Mixer) -> Val {
@@ -1707,18 +1730,28 @@ fn fold(
 ) -> Val {
     let one = |(n, k): &(u32, u32)| {
         let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
-        Some((a.tracks.as_ref()?.get(*k as usize)?, a.moment.progress?))
+        let iteration = if a.timing.accumulate {
+            a.moment.iteration
+        } else {
+            0.0
+        };
+        Some((
+            a.tracks.as_ref()?.get(*k as usize)?,
+            a.moment.progress?,
+            iteration,
+        ))
     };
     // What is below a whole value does not matter.
-    let covers = |by: &(u32, u32)| one(by).is_some_and(|(track, p)| track.covers(p));
+    let covers = |by: &(u32, u32)| one(by).is_some_and(|(track, p, _)| track.covers(p));
     let from = stack.by.iter().rposition(covers).unwrap_or(0);
     let mut value: Option<Val> = None;
     for by_one in &stack.by[from..] {
-        let Some((track, p)) = one(by_one) else {
+        let Some((track, p, iteration)) = one(by_one) else {
             continue;
         };
         let below = value.unwrap_or_else(|| stack.prop.of(base));
-        value = Some(track.sample(p, &below, by));
+        let own = track.sample(p, &below, by);
+        value = Some(track.accumulated(own, iteration, by));
     }
     value.unwrap_or_else(|| stack.prop.of(base))
 }

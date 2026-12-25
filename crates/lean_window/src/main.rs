@@ -537,6 +537,11 @@ impl App {
         if !o.browser.moving() || now >= self.frame_due {
             o.browser.update(now);
         }
+        // All pages have agreed to the window being closed.
+        if o.browser.wants_quit() {
+            el.exit();
+            return Ok(());
+        }
         let mut wake = None;
         if let Some(r) = &mut self.runner {
             loop {
@@ -742,7 +747,7 @@ impl ApplicationHandler<Wake> for App {
         let scale = scale_of(&o.window, forced);
         let mut keep = true;
         match event {
-            WindowEvent::CloseRequested => keep = false,
+            WindowEvent::CloseRequested => keep = !b.may_close(now),
             WindowEvent::Focused(on) => {
                 b.set_in_front(on);
                 if on {

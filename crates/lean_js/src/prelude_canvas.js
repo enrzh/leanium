@@ -178,7 +178,14 @@
           const size = rare(8).imageSize(source);
           return size === undefined ? null : { element: source, id: 0, width: size[0], height: size[1] };
         }
-        if (name === 'video' || name === 'image') return null;
+        // A film has the size that it says; its pictures may be smaller.
+        if (name === 'video') {
+          const size = source.readyState < 2 ? undefined : rare(8).imageSize(source);
+          const { videoWidth: width, videoHeight: height } = source;
+          if (size === undefined || !(width > 0 && height > 0)) return null;
+          return { element: source, id: 0, width, height, kx: size[0] / width, ky: size[1] / height };
+        }
+        if (name === 'image') return null;
       }
       const bitmap = bitmapOf(source);
       if (bitmap !== undefined) {
@@ -198,7 +205,10 @@
       buffer[at] = image.element ? other(image.element) : -1;
       buffer[at + 1] = image.id;
       at += 2;
-      for (const v of [sx, sy, sw, sh, dx, dy, dw, dh]) buffer[at++] = v;
+      const { kx = 1, ky = 1 } = image;
+      for (const v of [sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh]) buffer[at++] = v;
+      // The next picture of a film must not take the place of this one.
+      if (image.kx !== undefined) flush();
     };
     // Makes a canvas with part of a picture in it, which lives as long as
     // `owner`. Returns its number, or 0.

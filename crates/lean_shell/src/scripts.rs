@@ -1370,8 +1370,8 @@ impl Driver {
             self.tell_players();
         }
         let frames = self.media.frames();
-        for (node, id, frame) in &frames {
-            self.services.borrow().canvases.borrow_mut().show_film(*node, id.0, frame);
+        for (node, id, frame, readable) in &frames {
+            self.services.borrow().canvases.borrow_mut().show_film(*node, id.0, frame, *readable);
         }
         !news.is_empty() || !frames.is_empty()
     }

@@ -311,6 +311,8 @@ struct Tab {
     leaving: Option<leave::Leaving>,
     /// That has been answered; what follows does not ask again.
     released: bool,
+    /// It need not be asked again while the window is being closed.
+    agreed: bool,
 }
 
 impl Tab {
@@ -774,6 +776,8 @@ pub struct Browser {
     tidy_at: Option<Instant>,
     /// The keys that delete browsing data were pressed once.
     clear_until: Option<Instant>,
+    /// The window is being closed; see `leave.rs`.
+    quit: leave::Quit,
     loading_at: Option<Instant>,
     input_at: Option<Instant>,
     panel_on: bool,
@@ -931,6 +935,7 @@ impl Browser {
             resize_at: None,
             tidy_at: None,
             clear_until: None,
+            quit: Default::default(),
             loading_at: None,
             input_at: None,
             panel_on: false,

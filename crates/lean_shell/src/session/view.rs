@@ -1141,6 +1141,10 @@ impl JsHost for LiveHost {
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {
+        let film = self.view.borrow().images.canvases.borrow().film_readable(node);
+        if let Some(readable) = film {
+            return readable;
+        }
         let here = self.services.borrow().pictures.here(node);
         here.or_else(|| self.view.borrow().images.shown(node).copied()).is_some_and(|i| i.readable)
     }

@@ -174,6 +174,8 @@
       });
     },
     seen(on) { visible = on; },
+    // `beforeprint` and `afterprint`.
+    printing(type) { apply(send, window, [new Event(type)]); },
     // Asks whether the page wants to hold the user back.
     unloading() {
       const event = new Event('beforeunload', { cancelable: true });

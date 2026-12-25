@@ -24,6 +24,9 @@ fn flow(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, scroller: bool) -> Reac
     let mut out = Reach::NONE;
     if b.has(INLINE_KIDS) {
         for l in t.lines_of(id) {
+            if let Some(&(from, to)) = t.cuts.get(&id) {
+                out.add(from, l.y, to, l.y + l.h);
+            }
             for f in t.frags_of(l) {
                 if f.kind != FragKind::Box {
                     out.add(f.x, l.y, f.x + f.w, l.y + l.h);

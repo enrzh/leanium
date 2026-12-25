@@ -498,6 +498,9 @@ pub struct Tree {
     pub hidden: HashSet<u32>,
     /// What texts end with where they are cut off, if not an ellipsis.
     pub dots: HashMap<u32, lean_style::ThinStr>,
+    /// Blocks with lines that `text-overflow` cuts off, and from where to
+    /// where these would reach: that is what can be scrolled over.
+    pub cuts: HashMap<u32, (f32, f32)>,
     /// Blocks whose lines end at their letters, see `trims.rs`.
     pub trims: HashMap<u32, crate::trims::Trim>,
     /// Text boxes that show only a part of their node, and which.
@@ -652,6 +655,7 @@ impl Tree {
             + self.hidden.capacity() * 5
             + self.ties.memory()
             + self.dots.capacity() * 13
+            + self.cuts.capacity() * 13
             + self
                 .grids
                 .values()

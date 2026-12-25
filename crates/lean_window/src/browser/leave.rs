@@ -3,7 +3,7 @@
 //! The question itself is a dialog as `confirm` is one. The page can not keep
 //! the user: it is asked only if it has been used (see `lean_shell`), one that
 //! does not answer is left after a moment, and doing the same again leaves it
-//! at once.
+//! at once. Closing the window asks the tabs that listen one after the other.
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,18 @@ const PATIENCE: Duration = Duration::from_secs(1);
 pub(super) enum After {
     Close,
     Load(Box<Navigation>, Kind),
+    /// The window is closed.
+    Quit,
+}
+
+/// Whether the window is to be closed.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Quit {
+    #[default]
+    No,
+    /// Pages are asked.
+    Asking,
+    Now,
 }
 
 pub(super) struct Leaving {
@@ -29,6 +41,39 @@ pub(super) struct Leaving {
 }
 
 impl Browser {
+    /// The user closes the window. True if it can close at once; else pages
+    /// are asked, and [`wants_quit`](Self::wants_quit) tells when all have
+    /// agreed. Closing it again does not wait for them.
+    pub fn may_close(&mut self, now: Instant) -> bool {
+        if self.quit != Quit::No {
+            return true;
+        }
+        self.quit = Quit::Asking;
+        self.ask_the_next(now);
+        self.quit == Quit::Now
+    }
+
+    /// Whether the window is to be closed now.
+    pub fn wants_quit(&self) -> bool {
+        self.quit == Quit::Now
+    }
+
+    fn ask_the_next(&mut self, now: Instant) {
+        for index in 0..self.tabs.len() {
+            let asked = self.tabs.get_mut(index).map(|t| std::mem::replace(&mut t.agreed, true));
+            if asked == Some(false) && self.holds_back(index, now, || After::Quit) {
+                return;
+            }
+        }
+        self.quit = Quit::Now;
+    }
+
+    /// A page has kept the window.
+    fn stay(&mut self) {
+        self.quit = Quit::No;
+        self.tabs.iter_mut().for_each(|t| t.agreed = false);
+    }
+
     /// Asks the page of a tab before it is left. True if what was to be done
     /// waits for the answer. `after` is only made then.
     pub(super) fn holds_back(&mut self, index: usize, now: Instant, after: impl FnOnce() -> After) -> bool {
@@ -49,8 +94,12 @@ impl Browser {
         let shown = t.shown.as_ref().map(|s| s.page.id);
         let Some(leaving) = t.leaving.take().filter(|l| shown == Some(l.page)) else { return };
         if leave {
-            self.go(index, leaving.after, now);
-        } else if index == self.active {
+            return self.go(index, leaving.after, now);
+        }
+        if matches!(leaving.after, After::Quit) {
+            self.stay();
+        }
+        if index == self.active {
             // What was typed is not where the tab is.
             self.sync_address();
         }
@@ -80,14 +129,21 @@ impl Browser {
 
     fn go(&mut self, index: usize, after: After, now: Instant) {
         let Some(t) = self.tabs.get_mut(index) else { return };
-        t.released = true;
+        t.released = !matches!(after, After::Quit);
         match after {
             After::Close => {
-                // The window stays: there is no way from here to end it.
+                // Closing the last tab closes the window. A new tab takes its
+                // place until then.
                 if self.tabs.len() == 1 {
                     self.open_tab("about:newtab", false, now);
+                    self.quit = Quit::Now;
                 }
                 self.close_tab(index, now);
+            }
+            After::Quit => {
+                if self.quit == Quit::Asking {
+                    self.ask_the_next(now);
+                }
             }
             After::Load(to, kind) => self.load(index, *to, kind, now),
         }

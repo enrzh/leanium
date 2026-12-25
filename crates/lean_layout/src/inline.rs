@@ -1420,6 +1420,9 @@ impl Engine<'_> {
             // List items have full lines even then.
             quirks: self.quirks && self.st(id).layout.display != lean_style::Display::ListItem,
         };
+        if !self.t.cuts.is_empty() {
+            self.t.cuts.remove(&id);
+        }
         let mut strut = font.line_height().max(1.0);
         let mut indent = finite(st.text.text_indent.resolve(cw));
         let space = |fl: &Flow, strut: f32| {
@@ -2268,7 +2271,9 @@ impl Engine<'_> {
             reorder(&mut s.entries, rtl);
         }
         let clamped = matches!(how, End::Clamped(_));
+        let mut uncut = None;
         if (cx.ellipsis && pen > room + 0.5) || clamped {
+            uncut = (!clamped).then_some(pen);
             self.cut(cx, s, base, room, clamped, &mut pen);
         }
         let slack = (room - (pen - hangs)).max(0.0);
@@ -2296,6 +2301,15 @@ impl Engine<'_> {
         }
         if spread && !s.bidi && self.justify(s, base, slack) {
             move_apart(&mut s.entries);
+        }
+        if let Some(all) = uncut {
+            let start = x0 - cx.px;
+            let (from, to) = match s.rtl {
+                true => (start + pen - all, start + pen),
+                false => (start, start + all),
+            };
+            let cut = self.t.cuts.entry(cx.id).or_insert((from, to));
+            *cut = (cut.0.min(from), cut.1.max(to));
         }
 
         // Lines that follow each other to the right still have the upper side of

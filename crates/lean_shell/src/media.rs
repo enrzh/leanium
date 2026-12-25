@@ -31,7 +31,7 @@ use crate::held::Held;
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
-    SubresourceRequest,
+    SubresourceRequest, Tainting,
 };
 use crate::stream::{Reader, Stream, HELD, MAX_WHOLE, SOUND as CLIP};
 
@@ -172,6 +172,8 @@ struct Own {
     volume: f64,
     element: NodeId,
     frame: Arc<Mutex<Option<Frame>>>,
+    /// Set if a part of the file is of another origin without CORS.
+    opaque: Arc<AtomicBool>,
 }
 
 impl Own {
@@ -324,6 +326,7 @@ impl PageMedia {
             volume: 1.0,
             element: request.element,
             frame,
+            opaque: Arc::default(),
         };
         if request.preload == MediaPreload::Auto {
             own.stream.set_eager();
@@ -371,14 +374,14 @@ impl PageMedia {
     }
 
     /// The frames that have come since the last call.
-    pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame)> {
+    pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame, bool)> {
         let take = |(&id, own): (&MediaId, &Own)| {
             let frame = own
                 .frame
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()?;
-            Some((own.element, id, frame))
+            Some((own.element, id, frame, !own.opaque.load(Ordering::Acquire)))
         };
         self.players.iter().filter_map(take).collect()
     }
@@ -440,10 +443,11 @@ fn load(own: &mut Own) {
         Source::Web(request) => {
             let cancel = own.cancel.clone();
             let into = stream.clone();
+            let opaque = own.opaque.clone();
             let spawned = std::thread::Builder::new()
                 .name("media fetch".into())
                 .spawn(lean_sys::same_job(move || {
-                    if let Err(why) = fetch(&client, &page, &request, &cancel, &into) {
+                    if let Err(why) = fetch(&client, &page, &request, &cancel, &opaque, &into) {
                         into.fail(why);
                     }
                 }));
@@ -462,6 +466,7 @@ fn fetch(
     page: &PageSecurity,
     request: &SubresourceRequest,
     cancel: &CancelHandle,
+    opaque: &AtomicBool,
     stream: &Stream,
 ) -> Result<(), String> {
     let mut first: Option<Head> = None;
@@ -490,7 +495,11 @@ fn fetch(
             &mut |part| match part {
                 Part::Head(answer) => {
                     // The page never reads these bytes, so opaque ones can be
-                    // played.
+                    // played; a canvas that they are drawn on is not for
+                    // script then.
+                    if answer.tainting == Tainting::Opaque {
+                        opaque.store(true, Ordering::Release);
+                    }
                     let response = answer.into_internal();
                     let head = Head::of(&response);
                     match accept(stream, first.as_ref(), &head, from) {
