@@ -15,6 +15,8 @@
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
+//! - [`send_with_handles`] and [`receive_with_handles`] pass open files to
+//!   another process, for `lean_ipc`.
 //! - `WindowSurface` is the picture of a window that the system shows without
 //!   a copy; only on macOS.
 //! - `watch_app` and `add_menus` (macOS) take what the system sends an
@@ -29,27 +31,33 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod alone;
 pub mod audio;
 mod crash;
 #[cfg(target_os = "macos")]
 mod escape;
 mod fonts;
 mod frozen;
+mod handles;
 mod imageio;
 #[cfg(target_os = "macos")]
 mod mac_app;
 mod motion;
 mod pages;
 mod pressure;
+#[cfg(all(feature = "probe", target_os = "macos"))]
+pub mod probe;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
 mod watch;
+pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
+pub use handles::{receive_with_handles, send_with_handles, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, has_url_to_open, take_app_events, watch_app, AppEvent};

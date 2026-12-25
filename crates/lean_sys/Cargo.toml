@@ -26,6 +26,8 @@ raw-window-handle = "0.6"
 
 [features]
 default = []
+# Ways to fence a process in, for `lean_js/examples/fence.rs` only.
+probe = []
 # Provides `lean_sys::MiMalloc` for use as `#[global_allocator]` and makes
 # `release_free_memory` also collect mimalloc's free pages. Nothing in the
 # workspace enables it; a binary opts in with

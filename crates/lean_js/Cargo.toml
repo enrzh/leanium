@@ -13,6 +13,8 @@ default = ["pointer-compression"]
 # 32-bit pointers in the V8 heap: about a fifth less memory at the same speed.
 # Limits the heap to 4 GB.
 pointer-compression = ["v8/v8_enable_pointer_compression"]
+# For `examples/fence.rs`.
+probe = ["lean_sys/probe"]
 
 [dependencies]
 lean_dom = { path = "../lean_dom" }
@@ -36,6 +38,10 @@ p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 [dev-dependencies]
 # Script and style sheets know the same selectors: `tests/selectors.rs`.
 lean_style = { path = "../lean_style" }
+
+[[example]]
+name = "fence"
+required-features = ["probe"]
 
 [[test]]
 name = "jitless"
