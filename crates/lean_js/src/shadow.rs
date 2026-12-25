@@ -509,7 +509,7 @@ impl State {
 
 /// Fires `slotchange` at the slots whose nodes have changed. Returns whether
 /// there were any.
-pub(crate) fn signal_slots(scope: &mut v8::PinScope) -> bool {
+pub(crate) fn signal_slots(scope: &mut v8::PinScope, batch: &event_loop::Batch) -> bool {
     let shared = ffi::shared(scope);
     let (slots, fire) = {
         let state = &mut *shared.state.borrow_mut();
@@ -523,7 +523,8 @@ pub(crate) fn signal_slots(scope: &mut v8::PinScope) -> bool {
     let (false, Some(fire)) = (slots.is_empty(), fire) else {
         return false;
     };
-    for slot in slots {
+    let mut slots = slots.into_iter();
+    while let Some(slot) = slots.next() {
         v8::scope!(let scope, scope);
         let element = {
             let state = &mut *shared.state.borrow_mut();
@@ -542,6 +543,12 @@ pub(crate) fn signal_slots(scope: &mut v8::PinScope) -> bool {
             v8::Boolean::new(scope, false).into(),
         ];
         event_loop::call(scope, &fire, &args);
+        if batch.is_cut(scope) {
+            let state = &mut *shared.state.borrow_mut();
+            let left: Vec<_> = slots.filter(|&s| state.doc.is_alive(s)).collect();
+            state.slot_signals.splice(0..0, left);
+            break;
+        }
     }
     true
 }

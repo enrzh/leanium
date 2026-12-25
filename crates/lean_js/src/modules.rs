@@ -649,7 +649,14 @@ pub(crate) fn settle_dynamic(scope: &mut v8::PinScope) {
         std::mem::take(&mut map.dynamic)
     };
     let mut left = Vec::new();
+    let batch = event_loop::Batch::begin(scope);
     for d in waiting {
+        if batch.is_cut(scope) {
+            // The others have a task of their own.
+            shared.modules.borrow_mut().dynamic_ready = !shared.heap.lost.get();
+            left.push(d);
+            continue;
+        }
         if !is_complete(scope, &d.key) {
             left.push(d);
             continue;
@@ -673,12 +680,14 @@ pub(crate) fn settle_dynamic(scope: &mut v8::PinScope) {
                     }
                 }
             }
+            None if tc.has_terminated() => {
+                let thrown = event_loop::caught(tc);
+                event_loop::report(tc, thrown);
+            }
             None => {
                 let error = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                if !tc.has_terminated() {
-                    tc.reset();
-                    resolver.reject(tc, error);
-                }
+                tc.reset();
+                resolver.reject(tc, error);
             }
         }
     }

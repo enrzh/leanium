@@ -60,6 +60,9 @@ pub(crate) struct Shared {
     pub players: RefCell<crate::media::Players>,
     /// Whether transactions wait for the end of the microtasks.
     pub settle: Cell<bool>,
+    /// Whether a task is queued for what an interrupt has cut off, see
+    /// `event_loop::put_off`.
+    pub put_off: Cell<bool>,
     /// Set in the runtime of a worker.
     pub inside: Option<Rc<Inside>>,
     /// The heap is that of the page and all its frames.
@@ -155,6 +158,8 @@ pub(crate) struct Heap {
     /// The number of the run of script, see `event_loop::runs`. There is none
     /// before a prelude has asked for it.
     pub runs: OnceCell<v8::SharedRef<v8::BackingStore>>,
+    /// How often script was stopped, see `event_loop::Batch`.
+    pub cuts: Cell<u32>,
     /// Whether script of the prelude was stopped that has to be run again, see
     /// `event_loop::make_up`.
     pub unfinished: Cell<bool>,
@@ -319,6 +324,8 @@ pub(crate) struct State {
     pub frame_time: Option<f64>,
     /// Whether the host moves animations of script.
     pub animates: bool,
+    /// Events of animations that an interrupt has cut off, for the next frame.
+    pub late_animations: Vec<crate::animations::AnimationEvent>,
     /// Bytes of source text compiled so far.
     pub source_bytes: usize,
     /// An empty list, kept for its memory.
@@ -490,6 +497,7 @@ impl State {
             timeline: None,
             frame_time: None,
             animates: false,
+            late_animations: Vec::new(),
             source_bytes: 0,
             scratch: Vec::new(),
         }

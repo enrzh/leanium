@@ -156,7 +156,8 @@ pub(crate) fn tell_types(scope: &mut v8::PinScope) {
     if ffi::shared(scope).trusted.get() == TrustedTypes::Free {
         return;
     }
-    if !call_prelude(scope, Call::TrustedTypes, &[]).is_true() {
+    // Nothing can be called while an interrupt goes through what waits.
+    if scope.is_execution_terminating() || !call_prelude(scope, Call::TrustedTypes, &[]).is_true() {
         ffi::shared(scope).heap.unfinished.set(true);
     }
 }

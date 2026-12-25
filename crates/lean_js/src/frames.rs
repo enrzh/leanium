@@ -323,6 +323,9 @@ pub(crate) struct Frames {
     last: Cell<u32>,
     /// The frame that ran a task last, so that each has its turn.
     turn: Cell<u32>,
+    /// The frame that was interrupted as each had its turn in a frame of
+    /// animation or layout, see `JsRuntime::each_in_turn`.
+    pub cut_in: Cell<Option<u32>>,
     dead: RefCell<Option<Rc<Shared>>>,
     config: JsConfig,
     /// The frame of each script by the number that V8 gives it, see
@@ -342,6 +345,7 @@ impl Frames {
             all: RefCell::new(BTreeMap::from([(0, main.clone())])),
             last: Cell::new(0),
             turn: Cell::new(0),
+            cut_in: Cell::new(None),
             dead: RefCell::default(),
             config: config.clone(),
             scripts: RefCell::default(),

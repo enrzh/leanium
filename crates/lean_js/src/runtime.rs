@@ -523,7 +523,8 @@ impl JsRuntime {
     pub fn wants_animation_frame(&self) -> bool {
         self.covered(true).iter().any(|shared| {
             let queues = shared.queues.borrow();
-            queues.activity == Activity::Active && !queues.frames.is_empty()
+            let late = || !shared.state.borrow().late_animations.is_empty();
+            queues.activity == Activity::Active && (!queues.frames.is_empty() || late())
         })
     }
 
@@ -582,9 +583,10 @@ impl JsRuntime {
     }
 
     /// Runs the `requestAnimationFrame` callbacks. Call it once per frame,
-    /// before style and layout.
+    /// before style and layout. If one is interrupted, the rest of the page's
+    /// waits for the next frame.
     pub fn run_animation_frame(&mut self) {
-        self.each_covered(|js| {
+        self.each_in_turn(|js| {
             let origin = js.shared.time_origin.get();
             js.with_scope(|scope| {
                 // That of `deliver_animations`, if there was one.
@@ -610,11 +612,42 @@ impl JsRuntime {
     /// Costs nothing on a page without such observers, else a question for each
     /// target and for each element that clips one.
     pub fn deliver_layout(&mut self) {
-        self.each_covered(|js| {
+        self.each_in_turn(|js| {
             if js.shared.state.borrow().layout.active() && js.activity() == Activity::Active {
                 js.with_scope(crate::layout::deliver);
             }
         });
+    }
+
+    /// As [`JsRuntime::each_covered`], but after an interrupt the other documents
+    /// have to wait. They are the first ones the next time, so that none can
+    /// keep the others from their turn.
+    fn each_in_turn(&mut self, mut f: impl FnMut(&mut JsRuntime)) {
+        let frames = self.shared.place.frames.get().cloned();
+        let Some(frames) = frames.filter(|_| self.shared.multi.get()) else {
+            return f(self);
+        };
+        let mut list = self.covered(true);
+        if let Some(last) = frames.cut_in.take() {
+            let first = list.iter().position(|s| s.place.id > last).unwrap_or(0);
+            list.rotate_left(first);
+        }
+        let cuts = self.shared.heap.cuts.get();
+        for shared in list {
+            if self.shared.heap.cuts.get() != cuts {
+                let state = &mut *shared.state.borrow_mut();
+                state.frame_time = None;
+                if !shared.heap.lost.get() {
+                    state.layout.ask_again();
+                }
+                continue;
+            }
+            let id = shared.place.id;
+            self.with_shared(shared, &mut f);
+            if self.shared.heap.cuts.get() != cuts {
+                frames.cut_in.set(Some(id));
+            }
+        }
     }
 
     /// Runs `f` for each document with a context that this call is about.
@@ -1772,6 +1805,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
         host.canvas_close(id);
     }
     state.slot_signals = Vec::new();
+    state.late_animations = Vec::new();
     state.current_script = None;
     state.running.clear();
     state.source_bytes = 0;
@@ -1819,6 +1853,7 @@ fn end_messages(shared: &Shared) {
         ports.family.end();
     }
     shared.mail.clear();
+    shared.put_off.set(false);
 }
 
 /// Frames and the page hold each other; this lets go of the frames.
@@ -1907,6 +1942,7 @@ pub(crate) fn shared_parts(
         pointers: RefCell::default(),
         players: RefCell::default(),
         settle: Cell::new(false),
+        put_off: Cell::new(false),
         inside,
         heap,
         context: RefCell::default(),

@@ -8,7 +8,7 @@ use crate::error::{JsError, JsErrorKind};
 use crate::ffi;
 use crate::frames;
 use crate::messages::{self, Mail};
-use crate::state::Heap;
+use crate::state::{Heap, Shared};
 use crate::streams::Stream;
 use crate::strings::js_str;
 use crate::workers;
@@ -387,12 +387,43 @@ fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
         Mail::Report(worker, report) => workers::on_report(scope, worker, report),
         Mail::Order(order) => workers::on_order(scope, order),
         Mail::Database => crate::idb::run(scope),
+        Mail::Rest => {
+            ffi::shared(scope).put_off.set(false);
+            crate::scripts::settle(scope);
+            crate::writing::go_on(scope);
+        }
         Mail::Frame => return,
     }
     checkpoint(scope);
 }
 
-/// Runs the callbacks requested for this frame.
+/// Things that are done one after the other in one task, such as the callbacks
+/// of a frame. The embedder watches the task as a whole. Once it had to interrupt
+/// one of them, the others are put off, or each could take as long.
+pub(crate) struct Batch(u32);
+
+impl Batch {
+    pub fn begin(scope: &v8::Isolate) -> Batch {
+        Batch(ffi::shared(scope).heap.cuts.get())
+    }
+
+    /// Whether script was stopped meanwhile, or is about to be.
+    pub fn is_cut(&self, scope: &v8::Isolate) -> bool {
+        ffi::shared(scope).heap.cuts.get() != self.0 || scope.is_execution_terminating()
+    }
+}
+
+/// Queues a task for what an interrupt has cut off in the current document. A
+/// page that is [lost](Heap::lost) never gets to it, and would be asked for ever.
+pub(crate) fn put_off(scope: &v8::Isolate) {
+    let shared = ffi::shared(scope);
+    if !shared.heap.lost.get() && !shared.ended() && !shared.put_off.replace(true) {
+        shared.mail.push(Mail::Rest);
+    }
+}
+
+/// Runs the callbacks requested for this frame. After an interrupt, the others
+/// come with the next one.
 pub(crate) fn run_frame(scope: &mut v8::PinScope, time: f64) {
     let shared = ffi::shared(scope);
     {
@@ -402,7 +433,17 @@ pub(crate) fn run_frame(scope: &mut v8::PinScope, time: f64) {
         }
         q.running_frames = std::mem::take(&mut q.frames).into();
     }
+    let batch = Batch::begin(scope);
     loop {
+        if batch.is_cut(scope) {
+            let q = &mut *shared.queues.borrow_mut();
+            let left = std::mem::take(&mut q.running_frames);
+            // A lost page would ask for frames for ever.
+            if !shared.heap.lost.get() {
+                q.frames.splice(0..0, left);
+            }
+            break;
+        }
         // Taken one by one: a callback may cancel a later one.
         let next = shared.queues.borrow_mut().running_frames.pop_front();
         let Some((_, mut call)) = next else { break };
@@ -452,17 +493,38 @@ pub(crate) fn run_call(scope: &mut v8::PinScope, call: &Call) {
 pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
     // Listeners for `unhandledrejection` may leave more promises rejected.
     // The bound stops those that always do; the rest waits for the next time.
+    let batch = Batch::begin(scope);
     for _ in 0..10 {
-        microtasks(scope);
+        microtasks(scope, &batch);
         let mut more = false;
-        frames::each(scope, |scope| more |= report_rejections(scope));
+        frames::each(scope, |scope| {
+            if !batch.is_cut(scope) {
+                more |= report_rejections(scope, &batch);
+            }
+        });
+        if batch.is_cut(scope) {
+            frames::each(scope, |scope| {
+                if waits_for_checkpoint(ffi::shared(scope)) {
+                    put_off(scope);
+                }
+            });
+            break;
+        }
         if !more {
             break;
         }
     }
 }
 
-fn microtasks(scope: &mut v8::PinScope) {
+fn waits_for_checkpoint(shared: &Shared) -> bool {
+    let state = shared.state.borrow();
+    shared.settle.get()
+        || state.observers.has_records()
+        || !state.slot_signals.is_empty()
+        || !shared.queues.borrow().rejections.is_empty()
+}
+
+fn microtasks(scope: &mut v8::PinScope, batch: &Batch) {
     // Mutation observers run after the microtasks that are queued, and may
     // queue more. The bound stops observers that keep triggering themselves.
     for _ in 0..1000 {
@@ -475,9 +537,15 @@ fn microtasks(scope: &mut v8::PinScope) {
         let mut more = false;
         let mut settle = false;
         frames::each(scope, |scope| {
-            more |= tell_observers(scope);
+            if batch.is_cut(scope) {
+                return;
+            }
+            more |= tell_observers(scope, batch);
             settle |= ffi::shared(scope).settle.get();
         });
+        if batch.is_cut(scope) {
+            break;
+        }
         if more {
             continue;
         }
@@ -494,7 +562,7 @@ fn microtasks(scope: &mut v8::PinScope) {
 }
 
 /// Returns whether there was something to tell mutation observers or slots.
-fn tell_observers(scope: &mut v8::PinScope) -> bool {
+fn tell_observers(scope: &mut v8::PinScope, batch: &Batch) -> bool {
     let deliver = {
         let state = ffi::shared(scope).state.borrow();
         let waiting = state.observers.has_records();
@@ -502,12 +570,15 @@ fn tell_observers(scope: &mut v8::PinScope) -> bool {
     };
     if let Some(function) = &deliver {
         call(scope, function, &[]);
+        if batch.is_cut(scope) {
+            return true;
+        }
     }
-    crate::shadow::signal_slots(scope) || deliver.is_some()
+    crate::shadow::signal_slots(scope, batch) || deliver.is_some()
 }
 
 /// Returns whether script heard of a rejection, and so may have done more.
-fn report_rejections(scope: &mut v8::PinScope) -> bool {
+fn report_rejections(scope: &mut v8::PinScope, batch: &Batch) -> bool {
     let shared = ffi::shared(scope);
     let (rejections, hook) = {
         let queues = &mut *shared.queues.borrow_mut();
@@ -518,7 +589,8 @@ fn report_rejections(scope: &mut v8::PinScope) -> bool {
         )
     };
     let mut heard = false;
-    for (promise, value, muted) in rejections.into_iter().flatten() {
+    let mut rejections = rejections.into_iter().flatten();
+    while let Some((promise, value, muted)) = rejections.next() {
         v8::scope!(let scope, scope);
         let value = v8::Local::new(scope, &value);
         let thrown = describe(scope, value, "Uncaught (in promise)");
@@ -532,6 +604,19 @@ fn report_rejections(scope: &mut v8::PinScope) -> bool {
         };
         if !handled {
             shared.host.borrow_mut().uncaught(&thrown.error);
+        }
+        if batch.is_cut(scope) {
+            let queues = &mut *shared.queues.borrow_mut();
+            queues.rejections.splice(0..0, rejections.map(Some));
+            // The places have changed. A promise may still get a handler.
+            queues.rejected.clear();
+            for (at, entry) in queues.rejections.iter().enumerate() {
+                if let Some((promise, ..)) = entry {
+                    let hash = v8::Local::new(scope, promise).get_identity_hash().get();
+                    queues.rejected.entry(hash).or_default().push(at);
+                }
+            }
+            break;
         }
     }
     heard
@@ -700,6 +785,7 @@ fn terminated(scope: &v8::PinScope) -> Thrown {
         // Script that was stopped may have left some.
         frames::forget_askers(scope);
         end_run(&shared.heap);
+        shared.heap.cuts.set(shared.heap.cuts.get().wrapping_add(1));
     }
     let error = if shared.heap.out_of_memory.get().is_some() {
         JsError::new(JsErrorKind::OutOfMemory, "script exceeded the heap limit")

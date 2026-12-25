@@ -971,12 +971,13 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
     // Those that go on at once need no turn of the loop of the host.
     let shared = ffi::shared(scope);
     let end = shared.now() + 4.0;
+    let batch = crate::event_loop::Batch::begin(scope);
     loop {
         v8::scope!(let scope, scope);
         if !messages::tell(scope, messages::Event::Database, 0, &[]) {
             return;
         }
-        if shared.ended() || shared.now() >= end {
+        if shared.ended() || shared.now() >= end || batch.is_cut(scope) {
             break;
         }
         crate::event_loop::checkpoint(scope);
