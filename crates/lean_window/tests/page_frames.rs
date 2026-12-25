@@ -78,19 +78,18 @@ fn shows(name: &str, port: u16, text: &str) -> String {
 }
 
 #[test]
-fn frames_of_the_site_load_and_those_of_others_stay_empty() {
+fn frames_load_wherever_they_are_from() {
     let ((near, asked_near), (far, asked_far)) = (serve(String::new(), ""), serve(String::new(), ""));
     let page = PAGE.replace("NEAR", &format!("http://127.0.0.1:{near}")).replace("FAR", &format!("http://localhost:{far}"));
     let (port, asked) = serve(page, "");
-    let errors = shows("site", port, "3: nobody nothing, other word, own word");
+    shows("site", port, "4: nobody nothing, other word, other word, own word");
     let had = |log: &Log, what: &str| log.lock().unwrap().iter().any(|l| l == what);
     // The one in the sandbox asks as nobody, and may not read the answer.
     assert!(had(&asked, "/word null"), "{:?}", asked.lock().unwrap());
     assert!(asked_near.lock().unwrap().iter().any(|l| l.starts_with("/word")));
-    // The browser has seen where that one leads, but its script never ran.
+    // That one has a process of its own, and asks as itself.
     assert!(had(&asked_far, "/frame "), "{:?}", asked_far.lock().unwrap());
-    assert!(!asked_far.lock().unwrap().iter().any(|l| l.starts_with("/word")));
-    assert!(errors.contains("a process of its own"), "{errors}");
+    assert!(asked_far.lock().unwrap().iter().any(|l| l.starts_with("/word")));
 }
 
 #[test]
