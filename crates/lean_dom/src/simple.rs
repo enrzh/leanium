@@ -874,7 +874,9 @@ impl Parser<'_, '_> {
                 let from = if a.decoded { scratch } else { html };
                 (a.namespace, a.name, &from[a.start..a.end])
             });
+            let class_work = self.doc.class_work;
             self.doc.init_attrs(node, attributes, |_, name| name);
+            self.work += self.doc.class_work - class_work;
         }
         self.count();
         node

@@ -249,6 +249,24 @@ fn a_fragment_with_too_many_nodes_does_not_make_them_first() {
     assert!(d.node_capacity() < 3_000, "{}", d.node_capacity());
 }
 
+#[test]
+fn classes_of_elements_that_are_made_again_are_work() {
+    // The `<b>` is made again in each paragraph.
+    let page = |name: &str| {
+        let list: String = (0..2_000).map(|i| format!("{i:x} ")).collect();
+        format!("<!DOCTYPE html><p><b {name}='{list}'></p>{}", "<p>x</p>".repeat(1_000))
+    };
+    let all = ParseLimits::default();
+    assert_eq!(limited(&page("title"), all).parse_report().stopped, None);
+    assert_eq!(limited(&page("class"), all).parse_report().stopped, Some(LimitHit::Work));
+    // A long list that comes once is fine, even with the shortest names.
+    let once = format!("<!DOCTYPE html><p class='{}'>x", "a b ".repeat(1_000_000));
+    assert_eq!(limited(&once, all).parse_report().stopped, None);
+    let many: String = (0..500_000).map(|i| format!("{i:x} ")).collect();
+    let once = format!("<!DOCTYPE html><p class='{many}'>x");
+    assert_eq!(limited(&once, all).parse_report().stopped, None);
+}
+
 /// Options that are open at the end of the input are all closed at once, and
 /// each is copied with all that is in it, including the options after it.
 fn open_options(options: usize, content: &str) -> String {

@@ -408,6 +408,8 @@ pub struct Document {
     mutations: Vec<Mutation>,
     max_depth: usize,
     report: ParseReport,
+    /// Units of work that went into class lists so far, for the parsers.
+    pub(crate) class_work: u64,
 }
 
 /// Default for [`Document::max_depth`]: elements nested deeper than this are
@@ -474,6 +476,7 @@ impl Document {
             mutations: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             report: ParseReport::default(),
+            class_work: 0,
         }
     }
 
@@ -1876,10 +1879,15 @@ impl Document {
         // is cheapest for them; long ones switch to a set so that hostile
         // input stays linear.
         const SHORT: usize = 16;
+        // Units of work for a class: to look it up, and with the set. Two bytes
+        // of markup can be a class, so more would cut long lists that come once.
+        const CLASS_WORK: u64 = 10;
+        const CLASS_IN_SET_WORK: u64 = 40;
         let mut short = [Atom::EMPTY; SHORT];
         let mut n = 0;
         let mut tokens = value.split_ascii_whitespace();
         for token in &mut tokens {
+            self.class_work += CLASS_WORK;
             let c = self.interner.intern_value(token);
             if c == Atom::EMPTY || short[..n].contains(&c) {
                 continue;
@@ -1890,6 +1898,7 @@ impl Document {
                 seen.insert(c);
                 list.push(c);
                 for token in tokens {
+                    self.class_work += CLASS_IN_SET_WORK;
                     let c = self.interner.intern_value(token);
                     if c != Atom::EMPTY && seen.insert(c) && list.len() < u16::MAX as usize {
                         list.push(c);

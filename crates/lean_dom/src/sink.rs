@@ -305,6 +305,7 @@ impl TreeSink for Sink {
         let doc = &mut *self.doc.borrow_mut();
         let tag = self.names.atom(doc, &name.local);
         let id = doc.create_element_ns(namespace(&name.ns), tag);
+        let class_work = doc.class_work;
         doc.init_attrs(
             id,
             attrs
@@ -312,6 +313,8 @@ impl TreeSink for Sink {
                 .map(|a| (namespace(&a.name.ns), &a.name.local, &*a.value)),
             |doc, name| self.names.atom(doc, name),
         );
+        // Formatting elements are made again and again, with all their classes.
+        self.charge(doc.class_work - class_work);
         if flags.mathml_annotation_xml_integration_point {
             doc.mark_integration_point(id);
         }
