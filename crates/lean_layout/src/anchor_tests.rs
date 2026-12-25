@@ -355,6 +355,7 @@ const ANCHORS: &[&str] = &[
     "position-try-fallbacks:flip-block",
     "position-try-fallbacks:flip-start flip-x,top left,flip-inline",
     "position-try:most-height flip-start,right",
+    "position-try-fallbacks:--t,--t flip-start",
     "anchor-name:--a",
     "anchor-name:--a,--b",
     "anchor-name:--b",
@@ -387,7 +388,9 @@ fn random_documents_with_anchors() {
         .copied()
         .collect();
     for _ in 0..1500 {
-        let html = format!("<!DOCTYPE html>{}", random_html(&mut rng, &props, 40));
+        let rule =
+            "<style>@position-try --t{inset:anchor(--a 1e38%,1%);margin:-1e38px;width:9%}</style>";
+        let html = format!("<!DOCTYPE html>{rule}{}", random_html(&mut rng, &props, 40));
         let p = std::panic::catch_unwind(|| survives(&html)).unwrap_or_else(|_| panic!("{html}"));
         for b in &p.out.tree.boxes {
             let h = if b.kind == Kind::Text { 0.0 } else { b.h };
@@ -450,6 +453,105 @@ fn other_places_to_try() {
     let own = "right:350px;top:5px;margin-left:30px;width:10%;\
          position-try-fallbacks:flip-x,flip-start";
     at(&two("height:500px", own), "b", [5.0, 100.0, 10.0, 50.0]);
+}
+
+/// The corner and the size of a box that has to go where the rule `--r` says,
+/// next to an anchor of 60 x 70 at 150, 150.
+fn ruled(around: &str, rule: &str, flips: &str) -> [f32; 4] {
+    let p = page(&format!(
+        "<style>@position-try --r {{ {rule} }}</style>\
+         <div style='position:relative;width:400px;height:400px;{around}'>\
+         <div style='anchor-name:--a;position:absolute;left:150px;top:150px;\
+         width:60px;height:70px'></div>\
+         <div id=b style='position-anchor:--a;position:absolute;left:99999px;\
+         right:0;width:30px;height:40px;position-try-fallbacks:--r {flips}'></div></div>"
+    ));
+    let r = p.rect("b");
+    [r.x, r.y, r.width, r.height]
+}
+
+#[test]
+fn rules_for_places_to_try() {
+    let rule = "inset:auto;left:10px;top:20px";
+    for (flips, want) in [
+        ("", [10.0, 20.0, 30.0, 40.0]),
+        ("flip-block", [10.0, 340.0, 30.0, 40.0]),
+        ("flip-x", [360.0, 20.0, 30.0, 40.0]),
+        ("flip-start", [20.0, 10.0, 40.0, 30.0]),
+        ("flip-start flip-block", [20.0, 360.0, 40.0, 30.0]),
+        ("flip-inline flip-start", [20.0, 360.0, 40.0, 30.0]),
+        ("flip-block flip-start", [340.0, 10.0, 40.0, 30.0]),
+        ("flip-x flip-start flip-y", [20.0, 10.0, 40.0, 30.0]),
+        ("flip-start flip-x flip-y", [340.0, 360.0, 40.0, 30.0]),
+    ] {
+        assert_eq!(ruled("", rule, flips), want, "{flips}");
+    }
+    let rtl = ruled("direction:rtl", rule, "flip-start");
+    assert_eq!(rtl, [340.0, 360.0, 40.0, 30.0]);
+    let down = ruled("writing-mode:vertical-lr", rule, "flip-inline");
+    assert_eq!(down, [10.0, 340.0, 30.0, 40.0]);
+    // The same as another rule without flips.
+    let same = |around: &str, rule: &str, flips: &str, plain: &str| {
+        let of = |rule: &str, flips| ruled(around, &format!("inset:auto;{rule}"), flips);
+        assert_eq!(of(rule, flips), of(plain, ""), "{rule} {flips}");
+    };
+    for (rule, flips, plain) in [
+        ("right:anchor(left)", "flip-inline", "left:anchor(right)"),
+        (
+            "bottom:anchor(start)",
+            "flip-block flip-x",
+            "top:anchor(bottom)",
+        ),
+        ("left:anchor(10%)", "flip-x", "right:anchor(90%)"),
+        (
+            "inset:0;justify-self:start;align-self:end",
+            "flip-x flip-y",
+            "inset:0;justify-self:end;align-self:start",
+        ),
+        (
+            "inset:0;justify-self:left;align-self:self-end",
+            "flip-x",
+            "inset:0;justify-self:right;align-self:self-end",
+        ),
+        (
+            "position-area:left top",
+            "flip-block",
+            "position-area:left bottom",
+        ),
+        (
+            "position-area:span-left span-top",
+            "flip-x flip-y",
+            "position-area:span-right span-bottom",
+        ),
+        (
+            "position-area:x-start y-end",
+            "flip-inline",
+            "position-area:x-end y-end",
+        ),
+    ] {
+        same("", rule, flips, plain);
+        same("writing-mode:vertical-rl", rule, "", rule);
+    }
+    // Both axes of a square, from the right on.
+    let square = "width:30px;height:30px";
+    same(
+        "direction:rtl",
+        &format!("{square};inset:0;justify-self:start;align-self:center"),
+        "flip-start",
+        &format!("{square};inset:0;justify-self:center;align-self:start"),
+    );
+    same(
+        "",
+        &format!("{square};position-area:right top"),
+        "flip-start",
+        &format!("{square};position-area:left bottom"),
+    );
+    // No such rule.
+    let p = two(
+        "",
+        "left:-5px;right:0;position-try-fallbacks:--none,--none flip-x",
+    );
+    at(&p, "b", [-5.0, 0.0, 10.0, 10.0]);
 }
 
 /// None of these may take longer with the square of its size.
