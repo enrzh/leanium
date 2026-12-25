@@ -85,6 +85,7 @@ pub(crate) mod blobs;
 pub(crate) mod diskcache;
 pub(crate) mod fsutil;
 pub(crate) mod hsts;
+mod own;
 pub(crate) mod seal;
 pub(crate) mod small;
 
@@ -645,6 +646,10 @@ impl Profile {
         }
         let site = site.map(site_of_key);
         let site = site.as_deref();
+        // The list of tabs to open again is browsing data; bookmarks and settings are not.
+        if what == ClearWhat::All && site.is_none() {
+            let _ = self.remove_own("session");
+        }
         if matches!(what, ClearWhat::Cache | ClearWhat::All) {
             // Writes still queued would otherwise bring the data back right after.
             self.flush();
