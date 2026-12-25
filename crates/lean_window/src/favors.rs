@@ -26,6 +26,15 @@ pub enum Outgoing {
     Favor(Favor),
     /// A file to be saved.
     File(File),
+    /// One that cannot be sent, of which the user is told.
+    Lost {
+        /// What the page would call it.
+        name: String,
+        /// The number of the document that wants it.
+        by: u32,
+        /// It is too large; else there is something wrong with it.
+        large: bool,
+    },
     /// It cannot be sent from here.
     Nothing,
     /// It is none of these; see [`hand::tell`](crate::hand::tell).
@@ -60,14 +69,21 @@ pub fn outgoing(update: Update) -> Outgoing {
         Update::Save(Save::Fetch(to)) => {
             let by = led_by(&to);
             let name = to.download.unwrap_or_default();
-            (to.url.len() <= MAX_PASTE && name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name, by })
+            if to.url.len() > MAX_PASTE {
+                return long(&to.url, name, by);
+            }
+            (name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name, by })
         }
         Update::Save(Save::Take(offer)) => {
             let Some(answer) = offer.take() else { return Outgoing::Nothing };
             let by = answer.document().unwrap_or(UNKNOWN);
-            let file = answer.into_bytes(MAX_FILE);
-            return file.map_or(Outgoing::Nothing, |(name, mime, bytes)| Outgoing::File(File { name, mime, bytes, by }));
+            let name = answer.name().to_owned();
+            return match answer.into_bytes(MAX_FILE) {
+                Some((name, mime, bytes)) => Outgoing::File(File { name, mime, bytes, by }),
+                None => Outgoing::Lost { name, by, large: true },
+            };
         }
+        Update::Save(Save::Failed { .. }) => None,
         Update::Found(f) => {
             let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
             Some(Favor::Found { count: small(f.count), more: f.more, at: f.at.filter(|&at| at < f.count).map(small) })
@@ -87,6 +103,16 @@ pub fn outgoing(update: Update) -> Outgoing {
         other => return Outgoing::Other(other),
     };
     favor.map_or(Outgoing::Nothing, Outgoing::Favor)
+}
+
+/// What is at an address that is too long to be sent: a `data:` link holds its
+/// file, which goes as one that script has made.
+fn long(url: &str, name: String, by: u32) -> Outgoing {
+    match lean_net::decode_data_url(url, MAX_FILE) {
+        Ok(Some(data)) => Outgoing::File(File { name, mime: data.mime, bytes: data.body, by }),
+        Ok(None) => Outgoing::Lost { name, by, large: false },
+        Err(_) => Outgoing::Lost { name, by, large: true },
+    }
 }
 
 /// What is drawn over the page, but for scrollbars and players.
@@ -228,6 +254,21 @@ mod tests {
         let path = PickedFile::new("/nowhere".into());
         assert!(matches!(outgoing(form(vec![(2, path)])), Outgoing::Nothing));
         assert!(matches!(outgoing(form(Vec::new())), Outgoing::Other(_)));
+    }
+
+    #[test]
+    fn long_links_go_as_files() {
+        let link = |url: String| outgoing(Update::Save(Save::Fetch(Navigation { download: Some("a.txt".into()), ..Navigation::to(url) })));
+        assert!(matches!(link("data:,abc".into()), Outgoing::Favor(Favor::Save { .. })));
+        match link(format!("data:text/plain;base64,{}", "YWJj".repeat(MAX_PASTE / 2))) {
+            Outgoing::File(f) => {
+                assert_eq!((f.name.as_str(), f.mime.as_str(), f.bytes.len()), ("a.txt", "text/plain", MAX_PASTE / 2 * 3));
+            }
+            _ => panic!("not sent"),
+        }
+        let bad = |url| matches!(link(url), Outgoing::Lost { large: false, .. });
+        assert!(bad(format!("https://a.test/{}", "a".repeat(MAX_PASTE))) && bad(format!("data:;base64,{}", "@".repeat(MAX_PASTE))));
+        assert!(matches!(long(&format!("data:,{}", "a".repeat(MAX_FILE + 1)), String::new(), 1), Outgoing::Lost { large: true, .. }));
     }
 
     #[test]

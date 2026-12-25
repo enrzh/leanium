@@ -435,6 +435,7 @@ impl Page<'_, '_> {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
                 Outgoing::Nothing => {}
+                Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
                 Outgoing::File(File { name, mime, bytes, by }) => {
                     let length = bytes.len() as u64;
                     send(self.port, self.command, Up::Saved(Saved::Head { name, mime, length, by }))?;

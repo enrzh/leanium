@@ -33,6 +33,13 @@ pub enum Save {
     Fetch(Navigation),
     /// It has begun to arrive.
     Take(Offer),
+    /// A page wanted it, but it will not come. The user is told.
+    Failed {
+        /// What the page would call it.
+        name: String,
+        /// In words of the browser.
+        why: String,
+    },
 }
 
 /// An answer that can be taken once.

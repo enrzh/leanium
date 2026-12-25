@@ -19,7 +19,8 @@
 //! For files that the user chooses no sandbox counts, so a frame gets them as the
 //! page does.
 //!
-//! What is saved without a press waits for the user in the list of downloads.
+//! What is saved without a press waits for the user in the list of downloads. That
+//! list also says what was too large or could not be read.
 //!
 //! Whether the user has pressed something is what the browser has seen, not
 //! what the page says. Paths stay here.
@@ -63,8 +64,22 @@ struct Made {
     left: u64,
     /// Else it is too much, and dropped.
     kept: bool,
+    /// It is too much by itself.
+    large: bool,
     bytes: Vec<u8>,
 }
+
+/// A file that is not saved.
+struct Lost {
+    name: String,
+    by: u32,
+    why: &'static str,
+}
+
+const LARGE: &str = "Not saved: larger than 128 MB";
+const CROWDED: &str = "Not saved: too much from this page at once";
+const UNASKED: &str = "Not saved: too large without a click";
+const UNFIT: &str = "Not saved: the link is damaged";
 
 /// What is open between a page process and the user.
 #[derive(Default)]
@@ -75,6 +90,8 @@ pub(super) struct Desk {
     /// The file that arrives, and those that have.
     coming: Option<Made>,
     made: Vec<Made>,
+    /// Those that will not come, no more than [`MAX_DONE`].
+    lost: Vec<Lost>,
     /// When the user has asked for a PDF of the page that is not here yet.
     printing: Option<Instant>,
 }
@@ -86,7 +103,8 @@ impl Desk {
             (Saved::Head { name, mime, length, by }, None) => {
                 let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
                 let kept = self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
-                Made { name, mime, by, left: length, kept, bytes: Vec::new() }
+                let large = length > MAX_FILE as u64;
+                Made { name, mime, by, left: length, kept, large, bytes: Vec::new() }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -95,6 +113,10 @@ impl Desk {
                 }
                 made
             }
+            (Saved::Lost { name, by, large }, None) => {
+                self.lose(name, by, if large { LARGE } else { UNFIT });
+                return Ok(());
+            }
             _ => return Err("parts of files out of order".into()),
         };
         if made.left > 0 {
@@ -102,8 +124,16 @@ impl Desk {
         } else if made.kept {
             made.bytes.shrink_to_fit();
             self.made.push(made);
+        } else {
+            self.lose(made.name, made.by, if made.large { LARGE } else { CROWDED });
         }
         Ok(())
+    }
+
+    fn lose(&mut self, name: String, by: u32, why: &'static str) {
+        if self.lost.len() < MAX_DONE {
+            self.lost.push(Lost { name, by, why });
+        }
     }
 
     /// Takes files that the user has chosen, and says what the page may know.
@@ -263,8 +293,15 @@ impl Remote<'_> {
             }
             // Else one for each press, as for links.
             let touched = printed.or_else(|| self.pressed.take().filter(|at| at.elapsed() < ACTIVATION));
-            if touched.is_some() || made.bytes.len() <= MAX_UNASKED {
+            if touched.is_none() && made.bytes.len() > MAX_UNASKED {
+                self.process.desk.lose(made.name, made.by, UNASKED);
+            } else {
                 out.push(Save::Take(Offer::from(Answer::of(&made.name, &made.mime, made.bytes, touched))));
+            }
+        }
+        for lost in std::mem::take(&mut self.process.desk.lost) {
+            if self.process.documents.get(lost.by).is_some_and(|who| who.may_save()) {
+                out.push(Save::Failed { name: lost.name, why: lost.why.to_owned() });
             }
         }
         out
@@ -341,6 +378,13 @@ mod tests {
         desk.save(head(MAX_FILE as u64)).unwrap();
         desk.save(Saved::Piece(vec![1, 2])).unwrap();
         assert!(desk.made.len() == 2 && desk.coming.as_ref().is_some_and(|m| m.bytes.is_empty()));
+        desk.save(Saved::Piece(vec![0; MAX_FILE - 2])).unwrap();
+        desk.save(Saved::Lost { name: "b".into(), by: FIRST, large: true }).unwrap();
+        desk.save(Saved::Lost { name: "c".into(), by: FIRST, large: false }).unwrap();
+        assert_eq!(desk.lost.iter().map(|l| (l.name.as_str(), l.why)).collect::<Vec<_>>(), [("a", CROWDED), ("b", LARGE), ("c", UNFIT)]);
+        (0..100).for_each(|_| desk.save(Saved::Lost { name: String::new(), by: FIRST, large: true }).unwrap());
+        assert_eq!((desk.made.len(), desk.lost.len()), (2, MAX_DONE));
+        desk.save(head(2)).unwrap();
         assert!(desk.save(head(1)).is_err(), "one after the other");
     }
 

@@ -326,4 +326,5 @@ pub use timing::{ResourceTiming, Span};
 pub use upload::{MultipartForm, UploadBody};
 pub use ws::{WebSocket, WsCloseError, WsEvent, WsFlushed, WsLimits, WsRequest, WsSendError, WsState, WsWake};
 pub use ws_budget::WsBudget;
+pub use data::{decode_data_url, DataUrl};
 pub use profile::{BlobLimits, BlobUsage, ClearWhat, DiskUsage, OnLocked, Profile, ProfileError, ProfileMode, ProfileOptions, ProfileStats};

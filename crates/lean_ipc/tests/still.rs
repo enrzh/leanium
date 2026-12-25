@@ -88,6 +88,7 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into(), by: 3 }));
     there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1, by: 3 }));
     there_and_back(Up::Saved(Saved::Piece(vec![1])));
+    there_and_back(Up::Saved(Saved::Lost { name: "a".into(), by: 3, large: true }));
     assert!(hostile(&Up::Saved(Saved::Piece(Vec::new())), |_| {}).is_err());
     there_and_back(Up::Favor(Favor::Files { ask: 7, multiple: true }));
     there_and_back(Up::Favor(Favor::Read { file: 1, start: 2, length: 3 }));

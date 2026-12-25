@@ -164,6 +164,15 @@ pub enum Saved {
     },
     /// The next bytes, not none.
     Piece(Vec<u8>),
+    /// A file that is not sent, instead of its head. The user is told.
+    Lost {
+        /// What the page would call it; may be empty.
+        name: String,
+        /// The document that has made it.
+        by: u32,
+        /// It is too large; else there is something wrong with it.
+        large: bool,
+    },
 }
 
 impl Saved {
@@ -183,6 +192,12 @@ impl Saved {
                 to.u8(1);
                 to.bytes(bytes);
             }
+            Saved::Lost { name, by, large } => {
+                to.u8(2);
+                to.text(cut(name, MAX_NAME));
+                to.u32(*by);
+                to.bool(*large);
+            }
         }
     }
 
@@ -193,6 +208,7 @@ impl Saved {
                 [] => return Err(Fault::Value("part of a file")),
                 bytes => Saved::Piece(bytes.to_vec()),
             },
+            2 => Saved::Lost { name: text(from, MAX_NAME)?, by: from.u32()?, large: from.bool()? },
             _ => return Err(Fault::Value("saved")),
         })
     }

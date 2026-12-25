@@ -358,6 +358,31 @@ fn what_a_script_saves_waits_for_the_user() {
     assert_eq!(t.saved("made.txt").len(), 1_000_000);
 }
 
+const LARGE: &str = "<title>large</title><style>a{display:block;width:200px;height:40px}</style>
+<a id=a download='long.txt'>x</a><a id=b download='huge.bin'>x</a>
+<script>
+a.href = 'data:text/plain,' + 'a'.repeat(3000000);
+b.href = URL.createObjectURL(new Blob(Array(130).fill(new Uint8Array(1 << 20))));
+</script>";
+
+#[test]
+fn what_is_too_large_is_on_the_list() {
+    let (at, _) = serve(&[("/large", LARGE)]);
+    let mut t = Bench::new("large");
+    t.open(&format!("{at}/large"));
+    t.click(20.0, 20.0);
+    assert_eq!(t.saved("long.txt").len(), 3_000_000);
+    t.click(20.0, 60.0);
+    t.until("the entry", |b| b.downloads().rows().iter().any(|r| r.name == "huge.bin" && r.state.contains("128 MB")));
+    assert!(!t.dir.join("saved/huge.bin").exists());
+    // More of the same do not fill the list.
+    t.eval("for (let i = 0; i < 20; i++) b.click(); 0");
+    for _ in 0..40 {
+        t.step();
+    }
+    assert!(t.b.downloads().rows().iter().filter(|r| r.name == "huge.bin").count() <= 5);
+}
+
 const NEEDLES: &str = "<title>needles</title><style>p { font: 20px/30px sans-serif; margin-bottom: 700px }</style>
 <p>One needle</p><p>nee<b>dle</b> two</p>";
 
