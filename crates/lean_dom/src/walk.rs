@@ -373,6 +373,15 @@ impl Document {
         }
     }
 
+    /// Whether a node is where it is because `moveBefore` put it, or what it
+    /// is in, so that what was going on in it goes on.
+    pub fn was_moved(&self, node: NodeId) -> bool {
+        !self.moved.is_empty()
+            && self.is_connected(node)
+            && std::iter::successors(Some(node), |&n| self.parent(n).or_else(|| self.shadow_host(n)))
+                .any(|n| self.moved.contains(&n))
+    }
+
     /// `parent.moveBefore(node, reference)`: moves an element, text or comment
     /// to another place of the same tree (shadow trees included) without
     /// removing and inserting it: the caller keeps focus, frames, animations
@@ -417,6 +426,10 @@ impl Document {
         self.log(MutationKind::ChildRemoved, from, Some(node), Atom::EMPTY);
         self.unlink(node);
         self.link(parent, node, reference);
+        // A limit on what a page can make us remember.
+        if self.moved.len() < 4096 {
+            self.moved.insert(node);
+        }
         self.log(MutationKind::ChildInserted, parent, Some(node), Atom::EMPTY);
         Ok(())
     }

@@ -412,6 +412,8 @@ pub struct Document {
     scripting: bool,
     tracking: bool,
     mutations: Vec<Mutation>,
+    /// Where `moveBefore` has put nodes that have not been removed since.
+    pub(crate) moved: HashSet<NodeId>,
     max_depth: usize,
     report: ParseReport,
     /// Units of work that went into class lists so far, for the parsers.
@@ -481,6 +483,7 @@ impl Document {
             scripting: false,
             tracking: false,
             mutations: Vec::new(),
+            moved: HashSet::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             report: ParseReport::default(),
             class_work: 0,
@@ -536,6 +539,9 @@ impl Document {
     /// Records the removal of `child` from its parent, if it has one.
     #[inline]
     fn log_removal(&mut self, child: NodeId) {
+        if !self.moved.is_empty() {
+            self.moved.remove(&child);
+        }
         if self.tracking {
             if let Some(p) = self.parent(child) {
                 self.log(MutationKind::ChildRemoved, p, Some(child), Atom::EMPTY);

@@ -840,7 +840,10 @@ impl StyleMap {
                 for n in nodes.iter() {
                     self.clear(n.index(), &mut pseudo);
                     self.containers.forget(*n);
-                    self.end_removed(*n, cx.now);
+                    // Not of what `moveBefore` has moved.
+                    if !doc.is_alive(*n) || !doc.was_moved(*n) {
+                        self.end_removed(*n, cx.now);
+                    }
                     // Scripts animate what has no style as well.
                     self.lost.push(n.index() as u32);
                     if !self.is_flat() || !doc.is_alive(*n) {
