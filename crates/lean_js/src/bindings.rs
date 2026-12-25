@@ -2583,7 +2583,7 @@ fn change_class(scope: Scope, args: Args, mut rv: Ret) {
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let State { doc, strings, .. } = state;
-    let atom = strings.atom(scope, doc, token, false, op == 1 || op == 3);
+    let atom = strings.atom(scope, doc, token, false, false);
     let had = atom.is_some_and(|a| doc.has_class(node, a));
     rv.set_bool(if op == 3 { !had } else { had });
     let op = if op == 3 { 1 + had as u32 } else { op };
@@ -2592,25 +2592,28 @@ fn change_class(scope: Scope, args: Args, mut rv: Ret) {
         return;
     }
     let doc = &state.doc;
-    if !changes && !state.hears_of_attributes() {
-        // Without a change there may still be spaces and doubles to lose.
-        let text = doc.attr(node, atoms::CLASS).unwrap_or("");
-        let classes = doc.classes(node);
-        let length: usize = classes.iter().map(|&c| doc.atom_str(c).len() + 1).sum();
-        let plain = |b: u8| !matches!(b, b'\t' | b'\n' | b'\r' | b'\x0c');
-        if text.len() + 1 == length.max(1) && text.bytes().all(plain) {
-            return;
-        }
+    let text = doc.attr(node, atoms::CLASS).unwrap_or("");
+    let length: usize = doc.classes(node).iter().map(|&c| doc.atom_str(c).len() + 1).sum();
+    let plain = |b: u8| !matches!(b, b'\t' | b'\n' | b'\r' | b'\x0c');
+    // Without spaces and doubles to lose.
+    let tidy = text.len() + 1 == length.max(1) && text.bytes().all(plain);
+    if !changes && tidy && !state.hears_of_attributes() {
+        return;
     }
-    let mut value = String::new();
-    let kept = doc.classes(node).iter().filter(|&&c| Some(c) != atom || op == 1);
-    let new = atom.as_ref().filter(|_| op == 1 && !had);
-    for &class in kept.chain(new) {
-        if !value.is_empty() {
-            value.push(' ');
+    let classes: Vec<&str> = match tidy {
+        true => text.split(' ').filter(|c| !c.is_empty()).collect(),
+        // Not from the atoms: the document may have too many names to know all.
+        false => doc.class_names(node),
+    };
+    let value = with_str(scope, token, |token| {
+        let mut classes: Vec<&str> = classes;
+        if op == 2 {
+            classes.retain(|&c| c != token);
+        } else if !had {
+            classes.push(token);
         }
-        value.push_str(doc.atom_str(class));
-    }
+        classes.join(" ")
+    });
     // Cannot fail: `node` is a live element.
     let _ = state.set_attribute(node, atoms::CLASS, &value);
 }
