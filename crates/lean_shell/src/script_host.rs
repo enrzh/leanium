@@ -756,6 +756,9 @@ impl Services {
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
         let (t, doc) = (Instant::now(), view.document);
         let (is_styled, mut is_laid) = self.boxes.are_of(view.version);
+        // A box that follows an anchor wants another place.
+        let wants = self.boxes.layout.as_ref().is_some_and(|l| l.wants_update());
+        is_laid &= !wants;
         let now;
         let cx = if self.moves.is_on {
             now = self.moves.at(cx);
@@ -807,7 +810,7 @@ impl Services {
         }
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         let changes = boxes.look.for_layout();
-        if boxes.layout.is_some() && changes.as_ref().is_some_and(Vec::is_empty) {
+        if !wants && boxes.layout.is_some() && changes.as_ref().is_some_and(Vec::is_empty) {
             // Observers ask after every change, also where nothing is seen.
             boxes.layout_version = view.version;
             return;
@@ -826,6 +829,7 @@ impl Services {
             }
         };
         if let Some(layout) = &mut boxes.layout {
+            layout.scroll_page(Point::new(self.scroll.0, self.scroll.1));
             // Elements stay scrolled as far as they reach.
             let scrolled = &mut self.scrolled;
             self.scrolls.retain(|&node, at| {
@@ -1116,6 +1120,10 @@ impl Scrolls for Services {
         });
         if std::mem::replace(&mut self.scroll, to) != to && !self.scrolled.contains(&None) {
             self.scrolled.push(None);
+        }
+        if let Some(layout) = &mut self.boxes.layout {
+            layout.scroll_page(Point::new(self.scroll.0, self.scroll.1));
+            self.boxes.index.get_mut().clear();
         }
     }
 }

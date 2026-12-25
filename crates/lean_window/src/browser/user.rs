@@ -5,11 +5,12 @@ use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_shell::session::Navigation;
+use lean_style::Url;
 
-use super::{Above, Browser};
+use super::{Above, Browser, Kind};
 use crate::import;
 use crate::input::{Key, Mods};
-use crate::settings::Store;
+use crate::settings::{Store, FORM};
 use crate::ui;
 use crate::urlbar::interpret;
 
@@ -93,7 +94,8 @@ impl Browser {
         self.tell(format!("Imported {added} bookmarks{note}"));
     }
 
-    fn set(&mut self, key: &str, value: &str) {
+    /// Changes one setting. Returns whether that was one.
+    fn set(&mut self, key: &str, value: &str) -> bool {
         let search = self.options.search_url.clone();
         let web = |v: &str| v.starts_with("https://") || v.starts_with("http://");
         let kept = {
@@ -119,13 +121,45 @@ impl Browser {
             };
             done.then(|| store.keep_settings(self.shared.client.profile()))
         };
-        let Some(kept) = kept else { return self.tell("That is no setting".into()) };
+        let Some(kept) = kept else {
+            self.tell("That is no setting".into());
+            return false;
+        };
         if key == "search" && !value.is_empty() {
             self.options.search_url = value.to_owned();
         }
         self.user.session.clear();
         self.user.looked = None;
         self.tell(if kept { "Setting saved".into() } else { "Set until this window closes".into() });
+        true
+    }
+
+    /// Takes the form of `about:settings`. Only the page that the window has
+    /// made itself counts, and only after a click or a key: no web page can
+    /// have that address with content of its own. Returns whether it was that.
+    pub(super) fn from_settings(&mut self, index: usize, from_loading: bool, to: &Navigation, now: Instant) -> bool {
+        if from_loading || to.touched.is_none() || !to.url.starts_with(FORM) {
+            return false;
+        }
+        let ours = self.tabs.get(index).is_some_and(|t| {
+            t.shown.as_ref().is_some_and(|s| s.info.url == "about:settings") && t.history.current().is_some_and(|e| e.initiator.is_none())
+        });
+        let Some(url) = Url::parse(&to.url).ok().filter(|_| ours) else { return false };
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (key, value) in url.query_pairs().take(16) {
+            // The checkbox comes after what says that it is off.
+            pairs.retain(|p| p.0 != key);
+            pairs.push((key.into_owned(), value.trim().to_owned()));
+        }
+        let mut all = true;
+        for (key, value) in &pairs {
+            all &= self.set(key, value);
+        }
+        if !all {
+            self.tell("Not everything was a setting".into());
+        }
+        self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
+        true
     }
 
     /// What only the user can do, by typing it in the address bar: no page
@@ -142,7 +176,9 @@ impl Browser {
         let page = page.to_ascii_lowercase();
         match (page.as_str(), key) {
             ("about:bookmarks", "import") => self.import(value),
-            ("about:settings", _) => self.set(key, value),
+            ("about:settings", _) => {
+                self.set(key, value);
+            }
             _ => return false,
         }
         self.navigate(&page, now);

@@ -1051,7 +1051,7 @@ fn match_media(scope: Scope, args: Args, mut rv: Ret) {
 
 /// The properties that `el.style` has.
 static CSS_NAMES: &str = "\
-    accent-color align-content align-items align-self all animation animation-composition \
+    accent-color align-content align-items align-self all anchor-name anchor-scope animation animation-composition \
     animation-delay animation-direction animation-duration animation-fill-mode \
     animation-iteration-count animation-name animation-play-state animation-timeline \
     animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility \
@@ -1094,7 +1094,7 @@ static CSS_NAMES: &str = "\
     overscroll-behavior-y padding padding-block padding-block-end padding-block-start \
     padding-bottom padding-inline padding-inline-end padding-inline-start padding-left \
     padding-right padding-top page-break-after page-break-before page-break-inside perspective \
-    perspective-origin place-content place-items place-self pointer-events position quotes r \
+    perspective-origin place-content place-items place-self pointer-events position position-anchor position-area position-try position-try-fallbacks position-try-order position-visibility quotes r \
     resize right rotate row-gap rx ry scale scroll-behavior scroll-margin scroll-margin-top \
     scroll-padding scroll-padding-top scroll-snap-align scroll-snap-stop scroll-snap-type \
     scrollbar-color scrollbar-gutter scrollbar-width shape-outside size speak stroke \

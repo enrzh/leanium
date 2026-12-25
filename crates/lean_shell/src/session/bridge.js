@@ -25,6 +25,9 @@
   const getter = (target, key, get, set) =>
     defineProperty(target, key, { __proto__: null, get, set, configurable: true, enumerable: true });
 
+  // What the browser does with it: the page as a PDF file.
+  method(window, 'print', function print() { tellHost('print'); });
+
   // ----- events -----
 
   const targets = window.EventTarget.prototype;
@@ -171,6 +174,13 @@
       });
     },
     seen(on) { visible = on; },
+    // Asks whether the page wants to hold the user back.
+    unloading() {
+      const event = new Event('beforeunload', { cancelable: true });
+      defineProperty(event, 'returnValue', { __proto__: null, value: '', writable: true });
+      apply(send, window, [event]);
+      return event.defaultPrevented || event.returnValue !== '';
+    },
     leave() {
       const event = new Event('pagehide');
       defineProperty(event, 'persisted', { __proto__: null, value: false });

@@ -79,6 +79,7 @@ mod features;
 mod fonts;
 mod geometry;
 mod glyphs;
+mod ico;
 mod images;
 mod ink;
 mod installed;
@@ -129,6 +130,7 @@ pub use fonts::{
 };
 pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 pub use anim::PixelRect;
+pub use ico::{ico_to_png, is_ico};
 pub use images::{
     AnimationInfo, AnimationStep, DecodedImages, ImageError, ImageId, ImageMemory, ImageStore, LoopCount, Undecoded,
 };

@@ -240,7 +240,7 @@ impl View {
         match self.look.for_layout() {
             Some(mut changes) if self.layout.is_some() => {
                 changes.extend(self.arrived.drain(..).map(Change::Content));
-                if !changes.is_empty() || self.is_resized() {
+                if !changes.is_empty() || self.is_resized() || self.wants_update() {
                     self.update(doc, sheets, &changes);
                 }
             }
@@ -261,6 +261,8 @@ impl View {
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
         self.index.get_mut().clear();
+        // A new layout does not know this.
+        new.scroll_page(Point::new(self.scroll.0, self.scroll.1));
         let old = self.layout.replace(new);
         self.keep_offsets();
         let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
@@ -355,6 +357,22 @@ impl View {
         self.layout.as_ref().is_some_and(|l| l.viewport() != self.viewport())
     }
 
+    /// Whether the layout wants to be made again without any change: a box
+    /// that follows an anchor does not fit anymore where it is.
+    pub fn wants_update(&self) -> bool {
+        self.layout.as_ref().is_some_and(LayoutResult::wants_update)
+    }
+
+    /// Tells the layout how far the page is scrolled: what follows an anchor
+    /// on the other side of fixed and scrolling moves with that.
+    pub fn follow_scroll(&mut self) {
+        let at = Point::new(self.scroll.0, self.scroll.1);
+        if self.layout.as_mut().is_some_and(|l| l.scroll_page(at)) {
+            self.index.get_mut().clear();
+            self.moved();
+        }
+    }
+
     /// Brings the layout up to date with changes to the document and its
     /// styles, and with the size of the window.
     pub fn update(&mut self, doc: &Document, sheets: Sheets, changes: &[Change]) {
@@ -386,7 +404,9 @@ impl View {
             self.heard.add(None);
         }
         self.keep_offsets();
-        if updated > Updated::Repainted || settled {
+        let at = Point::new(self.scroll.0, self.scroll.1);
+        let followed = self.layout.as_mut().is_some_and(|l| l.scroll_page(at));
+        if updated > Updated::Repainted || settled || followed {
             self.moved();
         } else if updated == Updated::Repainted {
             self.repainted();
@@ -628,6 +648,7 @@ impl Scrolls for View {
             if !self.scrolled.contains(&None) {
                 self.scrolled.push(None);
             }
+            self.follow_scroll();
         }
     }
 }

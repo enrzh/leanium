@@ -46,6 +46,7 @@ use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, written, LineEdit, Motion};
 
 mod dialogs;
+mod leave;
 
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
@@ -302,6 +303,10 @@ struct Tab {
     used: Option<Instant>,
     /// It was asked for memory and has not given any; until then it is left alone.
     held: Option<Instant>,
+    /// Its page is asked whether it may be left.
+    leaving: Option<leave::Leaving>,
+    /// That has been answered; what follows does not ask again.
+    released: bool,
 }
 
 impl Tab {
@@ -1112,6 +1117,7 @@ impl Browser {
             Some(self.tend_at),
             self.keeper.as_ref().and_then(Keeper::wake_at),
             self.user.notice().map(|n| n.1),
+            self.leave_at(),
         ]
         .into_iter()
         .flatten()
@@ -1448,6 +1454,9 @@ impl Browser {
         if index >= self.tabs.len() {
             return true;
         }
+        if self.holds_back(index, now, || leave::After::Close) {
+            return true;
+        }
         if index == self.active {
             self.leave_fullscreen();
             self.tiles.clear();
@@ -1482,6 +1491,9 @@ impl Browser {
     }
 
     fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
+        if self.holds_back(index, now, || leave::After::Load(Box::new(to.clone()), kind)) {
+            return;
+        }
         if index == self.active {
             self.leave_fullscreen();
         }
@@ -1854,6 +1866,13 @@ impl Browser {
         self.save(Save::Fetch(Navigation { url, download: Some(String::new()), touched: Some(now), ..Navigation::default() }));
     }
 
+    /// Has the page in front saved as a PDF file.
+    fn print_page(&mut self) {
+        if let Some(s) = self.shown() {
+            s.page.send(Command::Print);
+        }
+    }
+
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
         if self.fullscreen().is_some() {
@@ -1924,6 +1943,7 @@ impl Browser {
 
     fn advance(&mut self, now: Instant) {
         self.hand_files();
+        self.leave_the_silent(now);
         if self.full.is_some() && self.fullscreen().is_none() {
             // Its page is gone.
             self.leave_fullscreen();
@@ -2189,7 +2209,10 @@ impl Browser {
                 }
             }
             PageEvent::Update(command, update) => self.on_update(index, from_loading, command, update, now),
-            PageEvent::Dialog(question) => self.on_dialog(index, id, *question),
+            PageEvent::Dialog(question) => {
+                self.on_dialog(index, id, *question);
+                self.leave_waits(index, now);
+            }
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Frozen(frozen) if !active && !from_loading => {
                 t.frozen = frozen;
@@ -2217,6 +2240,9 @@ impl Browser {
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
         if let Update::Navigate { to, .. } = &mut update {
+            if self.from_settings(index, from_loading, to, now) {
+                return;
+            }
             self.from_list(index, from_loading, to);
         }
         let active = index == self.active;
@@ -2259,6 +2285,9 @@ impl Browser {
                 }
             }
             Update::Save(what) => self.save(what),
+            // A page that is asked whether it may be left does not choose
+            // where to.
+            Update::Navigate { .. } | Update::Reload(_) | Update::Travel(_) if !from_loading && t.leaving.is_some() => {}
             Update::Navigate { to, new_tab: true, .. } => {
                 // A page that nobody has touched opens no tabs.
                 let touched = t.shown.as_mut().filter(|_| !from_loading).and_then(|s| s.touched.take());
@@ -2378,6 +2407,7 @@ impl Browser {
                 }
             }
             Update::Contains(yes) => self.contains = Some(yes),
+            Update::Leave(leave) if !from_loading => self.on_leave(index, leave, now),
             _ => {}
         }
     }
@@ -3282,6 +3312,7 @@ impl Browser {
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
                 "s" => self.save_page(now),
+                "p" => self.print_page(),
                 "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
@@ -3513,7 +3544,12 @@ impl Browser {
     fn prepare(&mut self, now: Instant) -> Vec<Above> {
         let w = self.size.0;
         if std::mem::take(&mut self.toolbar_dirty) {
-            let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
+            // A tab behind that waits for an answer says so.
+            let active = self.active;
+            let titles: Vec<String> = self.tabs.iter().enumerate().map(|(i, t)| {
+                let title = t.title();
+                if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
+            }).collect();
             let icons: Vec<Option<Arc<[u8]>>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());

@@ -168,7 +168,10 @@ impl View {
             // As if nothing had happened.
             match node {
                 Some(node) => drop(self.scroll_box(node, from)),
-                None => (self.scroll, self.page_moved) = ((from.x, from.y), page_moved),
+                None => {
+                    (self.scroll, self.page_moved) = ((from.x, from.y), page_moved);
+                    self.follow_scroll();
+                }
             }
             if !told {
                 self.scrolled.retain(|n| *n != node);

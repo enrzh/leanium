@@ -13,6 +13,10 @@ const MAX_FILE: usize = 64 << 10;
 /// Bytes of the list of tabs, more than [`Saved::to_bytes`] ever makes.
 const MAX_SESSION: usize = 4 << 20;
 
+/// Where the form of `about:settings` is sent. The window takes it from there;
+/// the name leads nowhere, should it ever get to the network.
+pub(crate) const FORM: &str = "https://settings.leanium.invalid/";
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Settings {
     /// Search engine; `%s` stands for the search term.
@@ -113,15 +117,22 @@ impl Store {
 
     fn settings_page(&self) -> String {
         let s = &self.settings;
-        let row = |name: &str, value: &str, how: &str| {
-            format!("<p><b>{name}</b>: {}<br><small>about:settings?{how}</small></p>", escape(value))
+        let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
+            format!(
+                "<p><label><b>{label}</b><br><input name={name} value=\"{}\" placeholder=\"{}\" size=48></label></p>",
+                escape(value.unwrap_or("")),
+                escape(hint)
+            )
         };
+        let on = if s.restore_tabs { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
-             <p>To change one, type the line under it in the address bar.</p>{}{}{}",
-            row("Search engine", s.search.as_deref().unwrap_or("default"), "search=https://host/?q=%s"),
-            row("Start page", s.start_page.as_deref().unwrap_or("new tab"), "start-page=https://host/"),
-            row("Open the last tabs again", if s.restore_tabs { "on" } else { "off" }, "restore-tabs=on"),
+             <form method=get action=\"{FORM}\">{}{}\
+             <p><input type=hidden name=restore-tabs value=off>\
+             <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
+             <p><button>Save</button></p></form></main>",
+            field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
+            field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
         ))
     }
 }

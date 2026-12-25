@@ -105,6 +105,15 @@ impl Dialogs {
         self.0.is_some()
     }
 
+    /// Whether a question would reach the user: [`ask`](Self::ask) says `None`
+    /// also where nobody was asked.
+    pub(crate) fn would_ask(&self) -> bool {
+        self.0.as_ref().is_some_and(|gate| {
+            let state = gate.lock();
+            !state.closed && !state.stopped
+        })
+    }
+
     /// Waits for the answer. The text if it was accepted.
     pub(crate) fn ask(&self, kind: DialogKind, message: &str, default: &str, origin: String) -> Option<String> {
         let gate = self.0.as_ref()?;
