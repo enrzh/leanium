@@ -412,3 +412,51 @@ fn a_blob_has_the_origin_of_the_worker_that_made_it() {
         p.until("heard[0]?.split(' ').slice(0, 4).join(' ') ?? ''", "null made null SecurityError");
     });
 }
+
+/// The element says anew for each document whether it may fill the screen. A
+/// path is the control.
+#[test]
+fn a_blob_does_not_keep_the_right_to_fill_the_screen() {
+    for to in ["location = '/next'".to_owned(), to_blob(MADE)] {
+        let (client, _) = serve(&framed("allowfullscreen src=http://b.test/old"));
+        visit(&client, |p| {
+            let may = |p: &mut Page, want: &str| {
+                p.eval("heard.length = 0; 0");
+                p.say("tell('full ' + document.fullscreenEnabled)");
+                p.until("heard.at(-1)?.split(' full ')[1] ?? ''", want);
+            };
+            p.until("heard.length", "1");
+            may(p, "true");
+            p.eval("heard.length = 0; 0");
+            p.say(&to);
+            p.until("heard.length", "1");
+            may(p, "true");
+            // It stays with the document that is there, and ends with it.
+            p.eval("f.removeAttribute('allowfullscreen'); 0");
+            may(p, "true");
+            p.eval("heard.length = 0; 0");
+            p.say("location.reload()");
+            p.until("heard.length", "1");
+            may(p, "false");
+            p.eval("f.allow = 'fullscreen \\'self\\''; heard.length = 0; 0");
+            p.say("location.reload()");
+            p.until("heard.length", "1");
+            may(p, "false");
+        });
+    }
+}
+
+/// The other way round: a right that is given later is there with the next load.
+#[test]
+#[ignore = "needs `Embedding` to take the policies of one document and the rights of another (security/frame.rs)"]
+fn a_blob_gets_the_right_to_fill_the_screen() {
+    let (client, _) = serve(&framed("src=http://b.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.eval("f.setAttribute('allowfullscreen', ''); 0");
+        p.say(&to_blob(MADE));
+        p.until("heard.length", "2");
+        p.say("tell('full ' + document.fullscreenEnabled)");
+        p.until("heard.at(-1)", "http://b.test blob full true");
+    });
+}

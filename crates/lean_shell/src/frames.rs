@@ -437,7 +437,13 @@ impl Frames {
         let embedding = match &maker {
             // In this frame, with its sandbox, but not of this document.
             Some(by) => {
-                let mut own = Embedding::new(by, None);
+                // What the element says by now, and this document, about filling
+                // the screen: `by` was let in, or not, when it came. Its right
+                // is only one more that is needed.
+                let origin = if by.origin().is_opaque() { Url::parse("data:,") } else { Ok(by.url().clone()) };
+                let may = origin.is_ok_and(|u| embedding.document(&u, &[], None).allows_fullscreen());
+                let allow = if may { "fullscreen *" } else { "fullscreen 'none'" };
+                let mut own = Embedding::new(by, None).with_fullscreen(Some(allow), false, || None);
                 own.framing = embedding.framing;
                 own
             }
