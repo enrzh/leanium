@@ -1386,7 +1386,9 @@ impl Driver {
     }
 
     /// Loads the `<audio>` and `<video>` of the markup that have controls or
-    /// play by themselves, which no script may ever touch.
+    /// play by themselves, which no script may ever touch. Those that load
+    /// nothing yet only get their controls: what script has for players is
+    /// made when the first one is needed.
     pub(crate) fn mind_media(&mut self) {
         let found: Vec<NodeId> = self.js.with_document(|d| {
             let all = d.descendants(d.root());
@@ -1398,6 +1400,9 @@ impl Driver {
             {
                 let services = self.services.borrow();
                 services.canvases.borrow_mut().players.entry(node).or_default();
+            }
+            if self.js.with_document(|d| crate::controls::can_wait(d, node)) {
+                continue;
             }
             self.enter(|js| {
                 js.media_control(node, MediaControl::Load);
