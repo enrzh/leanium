@@ -195,6 +195,16 @@ impl Policy {
         self.sandbox.is_some()
     }
 
+    /// The words of the `sandbox` directive.
+    pub(super) fn sandbox_words(&self) -> Option<String> {
+        self.sandbox.as_ref().map(|s| s.join(" "))
+    }
+
+    /// A policy of nothing but a `sandbox` directive with these words.
+    pub(super) fn of_sandbox(words: &str) -> Policy {
+        Policy { sandbox: Some(words.split_ascii_whitespace().map(str::to_ascii_lowercase).collect()), ..Policy::default() }
+    }
+
     /// The `sandbox` directive alone.
     pub(super) fn only_sandbox(&self) -> Policy {
         Policy { sandbox: self.sandbox.clone(), ..Policy::default() }

@@ -20,6 +20,7 @@ fn messages_arrive_as_sent() {
         kind: 0,
         charset: Some("utf-8".into()),
         headers: vec![("content-security-policy".into(), "default-src 'none'".into())],
+        sandbox: vec!["allow-scripts".into(), String::new()],
         window,
         dark: false,
         images: true,

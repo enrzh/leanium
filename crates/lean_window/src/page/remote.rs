@@ -621,6 +621,7 @@ pub(super) fn show(
         kind: whole.kind,
         charset: whole.charset,
         headers: whole.headers,
+        sandbox: whole.sandbox,
         window: window(viewport),
         dark: shared.dark.load(Ordering::Acquire),
         images: shared.session.load.load_images,

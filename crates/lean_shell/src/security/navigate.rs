@@ -55,6 +55,16 @@ impl Confinement {
         !self.0.is_empty()
     }
 
+    /// As text for another process: the words of each sandbox.
+    pub(crate) fn words(&self) -> Vec<String> {
+        self.0.iter().filter_map(Policy::sandbox_words).collect()
+    }
+
+    /// The other way around.
+    pub(crate) fn from_words(all: &[String]) -> Confinement {
+        Confinement(all.iter().map(|words| Policy::of_sandbox(words)).collect())
+    }
+
     /// Whether it takes something away.
     pub(crate) fn sandboxes(&self, allowance: &str) -> bool {
         self.0.iter().any(|p| p.sandboxes(allowance))
