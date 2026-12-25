@@ -307,7 +307,7 @@
         const e = refreshed(this.#e);
         e.timing = readTiming(e.timing, options ?? {});
         if (e.owner === null) return;
-        if (e.owner.id !== 0) host.timing(e.target, e.owner.id, timingList(e.timing));
+        if (e.owner.id !== 0) host.timing(e.target, e.owner.id, timingList(e));
         update(e.owner, false);
         push(e.owner);
       }
@@ -318,8 +318,8 @@
       if (e.owner !== null && e.owner.css !== null) refresh(e.owner);
       return e;
     };
-    const timingList = (t) => [t.delay, t.endDelay, lengthOf(t), t.iterations, t.iterationStart, DIRECTIONS.indexOf(t.direction),
-      t.fill === 'auto' ? 0 : FILLS.indexOf(t.fill), t.easing];
+    const timingList = ({ timing: t, iterationComposite }) => [t.delay, t.endDelay, lengthOf(t), t.iterations, t.iterationStart, DIRECTIONS.indexOf(t.direction),
+      t.fill === 'auto' ? 0 : FILLS.indexOf(t.fill), t.easing, iterationComposite === 'accumulate'];
     const frameList = (e) => framesOf(e).flatMap((f) => [f.at, f.easing, f.composite === 'auto' ? 3 : COMPOSITES.indexOf(f.composite),
       Object.entries(f.css).map(([name, value]) => `${name}: ${value};`).join(' ')]);
     // Those of a style sheet are asked for when script wants to see them.
@@ -391,7 +391,9 @@
       get iterationComposite() { return effectState(this).iterationComposite; }
       set iterationComposite(v) {
         const e = effectState(this);
-        if (v === 'replace' || v === 'accumulate') e.iterationComposite = v;
+        if (v !== 'replace' && v !== 'accumulate') return;
+        e.iterationComposite = v;
+        if (e.owner !== null && e.owner.id !== 0) host.timing(e.target, e.owner.id, timingList(e));
       }
       getKeyframes() {
         return framesOf(effectState(this)).map((f) => {
@@ -518,7 +520,7 @@
       if (effect === null || effect.target === null || (a.replaced === 'removed' && !moves) || stateOf(a) === 'idle' || a.timeline === null
         || (stateOf(a) === 'finished' && !isRelevant(a))) leaveHost(a);
       else if (a.id === 0) {
-        a.id = moves ? host.start(effect.target, effect.pseudo ?? '', frameList(effect), timingList(effect.timing),
+        a.id = moves ? host.start(effect.target, effect.pseudo ?? '', frameList(effect), timingList(effect),
           COMPOSITES.indexOf(effect.composite), hostStart(a), hold, a.rate) ?? 0 : ++lastId;
         if (moves && a.id !== 0 && a.replaced === 'persisted') host.persist(effect.target, a.id);
       } else if (moves) host.clock(effect.target, a.id, hostStart(a), hold, a.rate);

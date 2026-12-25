@@ -172,6 +172,7 @@ fn effect(t: &js::AnimationTiming) -> EffectTiming {
             js::AnimationFill::Both => AnimationFill::Both,
         },
         easing: easing(&t.easing),
+        accumulate: t.accumulate,
     }
 }
 
@@ -195,6 +196,7 @@ fn timing(t: &EffectTiming) -> js::AnimationTiming {
             AnimationFill::Both => js::AnimationFill::Both,
         },
         easing: t.easing.to_string(),
+        accumulate: t.accumulate,
     }
 }
 

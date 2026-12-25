@@ -72,6 +72,8 @@ pub struct AnimationTiming {
     pub fill: AnimationFill,
     /// A timing function of CSS that is known to be valid.
     pub easing: String,
+    /// `iterationComposite` is `accumulate`.
+    pub accumulate: bool,
 }
 
 impl Default for AnimationTiming {
@@ -85,6 +87,7 @@ impl Default for AnimationTiming {
             direction: AnimationDirection::Normal,
             fill: AnimationFill::None,
             easing: "linear".to_owned(),
+            accumulate: false,
         }
     }
 }
@@ -500,7 +503,7 @@ fn read_timing(
 ) -> AnimationTiming {
     let mut timing = AnimationTiming::default();
     let all = items(scope, value);
-    let [delay, end_delay, duration, iterations, iteration_start, direction, fill, easing] =
+    let [delay, end_delay, duration, iterations, iteration_start, direction, fill, easing, accumulate] =
         all[..]
     else {
         return timing;
@@ -513,6 +516,7 @@ fn read_timing(
     timing.direction = choice(scope, direction, &DIRECTIONS).unwrap_or_default();
     timing.fill = choice(scope, fill, &FILLS).unwrap_or_default();
     timing.easing = to_text(scope, easing).unwrap_or_default();
+    timing.accumulate = accumulate.is_true();
     timing
 }
 

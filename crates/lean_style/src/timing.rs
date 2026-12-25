@@ -23,6 +23,9 @@ pub struct EffectTiming {
     pub fill: AnimationFill,
     /// For the progress of a whole iteration.
     pub easing: Easing,
+    /// `iterationComposite: 'accumulate'`: each iteration goes on from where
+    /// the one before ended.
+    pub accumulate: bool,
 }
 
 impl Default for EffectTiming {
@@ -37,6 +40,7 @@ impl Default for EffectTiming {
             direction: AnimationDirection::Normal,
             fill: AnimationFill::None,
             easing: Easing::Linear,
+            accumulate: false,
         }
     }
 }
