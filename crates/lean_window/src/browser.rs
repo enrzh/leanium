@@ -2214,6 +2214,9 @@ impl Browser {
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
         if let Update::Navigate { to, .. } = &mut update {
+            if self.from_settings(index, from_loading, to, now) {
+                return;
+            }
             self.from_list(index, from_loading, to);
         }
         let active = index == self.active;
