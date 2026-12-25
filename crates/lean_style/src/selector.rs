@@ -523,11 +523,13 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
     }
 }
 
-/// The crate matches one combinator per stack frame, so length is bounded.
+/// The crate matches one combinator per stack frame, so the length of a
+/// selector is bounded, with that of the longest one in each list inside.
 const MAX_COMPONENTS: usize = 512;
 
-/// Bound on the simple selectors a nested rule stands for when every `&` is
-/// written out; each level can multiply it.
+/// Bound on the simple selectors in one selector with all lists inside, and on
+/// those a nested rule stands for when every `&` is written out; each level can
+/// multiply it.
 const MAX_WEIGHT: usize = 4096;
 
 /// The selectors of an enclosing style rule.
@@ -535,7 +537,7 @@ const MAX_WEIGHT: usize = 4096;
 pub(crate) struct Parent {
     /// What `&` stands for; empty if it can match nothing.
     list: SelectorList<Selectors>,
-    weight: usize,
+    size: Size,
 }
 
 /// Parses a selector list without namespaces or nesting.
@@ -555,7 +557,7 @@ pub(crate) fn supports_strictly(input: &mut Parser, namespaces: &Namespaces) -> 
         strict: true,
     };
     SelectorList::parse(&parser, input, ParseRelative::No)
-        .is_ok_and(|l| l.slice().len() == 1 && l.slice()[0].len() <= MAX_COMPONENTS)
+        .is_ok_and(|l| l.slice().len() == 1 && Size::of(l.slice(), Size::default()).fits())
 }
 
 /// Whether a selector list can be used here, as `querySelector` asks. Pseudo-classes that never match are valid.
@@ -618,13 +620,19 @@ pub(crate) fn parse_rule_selectors(
         let mut wrapped = Parser::new(&text);
         list = SelectorList::parse(&parser, &mut wrapped, relative).map_err(rejected)?;
     }
-    if list.slice().iter().any(|s| s.len() > MAX_COMPONENTS) {
-        return Err(Rejected(None));
-    }
     let Some(parent) = parent else {
-        return Ok(list);
+        // Most have no lists inside.
+        let is_plain = !text.as_bytes().contains(&b'(');
+        let fits = |s: &Selector<Selectors>| match is_plain {
+            true => s.len() <= MAX_COMPONENTS,
+            false => Size::of(std::slice::from_ref(s), Size::default()).fits(),
+        };
+        return match list.slice().iter().all(fits) {
+            true => Ok(list),
+            false => Err(Rejected(None)),
+        };
     };
-    if weight(&list, parent.weight) > MAX_WEIGHT || parent.list.slice().is_empty() {
+    if !Size::of(list.slice(), parent.size).fits() || parent.list.slice().is_empty() {
         return Err(Rejected(None));
     }
     Ok(list.replace_parent_selector(&parent.list))
@@ -766,41 +774,72 @@ impl Parent {
             SelectorList::from_iter(some.into_iter())
         };
         Parent {
-            weight: weight(&list, 0),
+            size: Size::of(list.slice(), Size::default()),
             list,
         }
     }
 }
 
-/// The number of simple selectors in a list, `parent` for each `&`. Stops
-/// counting some way past the limit.
-fn weight(list: &SelectorList<Selectors>, parent: usize) -> usize {
-    fn add(list: &[Selector<Selectors>], parent: usize, sum: &mut usize) {
-        for s in list {
-            for c in s.iter_raw_match_order() {
-                if *sum > MAX_WEIGHT {
-                    return;
-                }
-                *sum += 1;
-                match c {
-                    Component::ParentSelector => *sum += parent,
-                    Component::Is(l) | Component::Where(l) | Component::Negation(l) => {
-                        add(l.slice(), parent, sum)
-                    }
-                    Component::NthOf(n) => add(n.selectors(), parent, sum),
-                    Component::Has(l) => {
-                        for r in l.iter() {
-                            add(std::slice::from_ref(&r.selector), parent, sum);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+/// How large selectors are.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    /// The simple selectors in all of them and in all lists inside. Counting
+    /// stops some way past the limit.
+    all: usize,
+    /// The parts of the longest one, with those of the longest one in a list
+    /// inside, and so on: what matching may need of the stack.
+    long: usize,
+}
+
+impl Size {
+    /// The size of a list with `parent` for each `&`.
+    fn of(list: &[Selector<Selectors>], parent: Size) -> Size {
+        let mut size = Size::default();
+        size.long = size.add(list, parent);
+        size
     }
-    let mut sum = 0;
-    add(list.slice(), parent, &mut sum);
-    sum
+
+    fn fits(self) -> bool {
+        self.all <= MAX_WEIGHT && self.long <= MAX_COMPONENTS
+    }
+
+    /// Counts a list and gives what is `long` for it.
+    fn add(&mut self, list: &[Selector<Selectors>], parent: Size) -> usize {
+        let mut long = 0;
+        for s in list {
+            let mut inside = 0;
+            for c in s.iter_raw_match_order() {
+                if self.all > MAX_WEIGHT {
+                    return long.max(s.len() + inside);
+                }
+                self.all += 1;
+                let own = match c {
+                    Component::ParentSelector => {
+                        self.all += parent.all;
+                        parent.long
+                    }
+                    Component::Is(l) | Component::Where(l) | Component::Negation(l) => {
+                        self.add(l.slice(), parent)
+                    }
+                    Component::NthOf(n) => self.add(n.selectors(), parent),
+                    Component::Has(l) => {
+                        let each = l.iter().map(|r| std::slice::from_ref(&r.selector));
+                        each.map(|s| self.add(s, parent)).max().unwrap_or(0)
+                    }
+                    Component::Host(Some(s)) | Component::Slotted(s) => {
+                        self.add(std::slice::from_ref(s), parent)
+                    }
+                    Component::NonTSPseudoClass(
+                        PseudoClass::HostContext(l) | PseudoClass::HostHas(l),
+                    ) => self.add(l.slice(), parent),
+                    _ => 0,
+                };
+                inside = inside.max(own);
+            }
+            long = long.max(s.len() + inside);
+        }
+        long
+    }
 }
 
 /// Whether the selector can only match in a state that is not tracked or, for

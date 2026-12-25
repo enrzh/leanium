@@ -1105,6 +1105,67 @@ fn nesting_bombs_are_bounded() {
 }
 
 #[test]
+fn long_selectors_are_bounded_wherever_they_are() {
+    let chain = |n: usize, by: &str| vec!["p"; n].join(by);
+    let around = [
+        ("", ""),
+        (":is(", ")"),
+        (":where(a, ", ")"),
+        ("p:not(", ")"),
+        ("p:has(", ")"),
+        (":nth-child(1 of ", ")"),
+        (":host:has(", ")"),
+        (":not(:is(", "))"),
+        ("i ~ p:is(b, :not(", "))"),
+    ];
+    for by in [" ", ">", "+", "~"] {
+        for (open, close) in around {
+            let of = |n: usize| format!("{open}{}{close}", chain(n, by));
+            assert!(supports_selector(&of(200)), "{open}{by}");
+            assert!(!supports_selector(&of(300)), "{open}{by}");
+            assert!(!supports_selector(&of(100_000)), "{open}{by}");
+        }
+    }
+    // Compound selectors, too.
+    let many = |n: usize| ".a".repeat(n);
+    for open in [":host(", "::slotted(", ":host-context("] {
+        assert!(supports_selector(&format!("{open}{})", many(200))));
+        assert!(!supports_selector(&format!("{open}{})", many(100_000))));
+    }
+    // One in the other counts as one.
+    let (a, b) = (chain(150, "~"), chain(150, " "));
+    assert!(supports_selector(&format!(":is({a}, {b})")));
+    assert!(!supports_selector(&format!("{a}:is({b})")));
+    // So do nested rules.
+    let nested = |n: usize| {
+        let p = chain(n, "~");
+        sheet(&format!(
+            "{p} {{ & ~ {p} {{ left: 1px }} }} p {{ top: 1px }}"
+        ))
+    };
+    nested(100).style("y");
+    nested(200).style("y");
+    // Many short ones are fine, up to a point.
+    let list = |n: usize| format!(":is({})", vec!["a"; n].join(","));
+    assert!(supports_selector(&list(3000)) && !supports_selector(&list(5000)));
+    assert!(supports_selector(&vec!["a"; 20_000].join(",")));
+}
+
+#[test]
+fn a_long_selector_does_not_need_much_stack() {
+    let long = vec!["p"; 100_000].join("~");
+    let fits = vec!["p"; 250].join("~");
+    let many = "<p>".repeat(600);
+    for s in [&long, &fits] {
+        let page = Page::new(&format!(
+            "<style>:is({s}) {{ left: 1px }} p:not({s}) {{ top: 1px }} div:has({s}) {{ left: 2px }}
+             @scope (:is({s})) to (:not({s})) {{ p {{ right: 1px }} }}</style><div id=x>{many}</div>"
+        ));
+        page.style("x");
+    }
+}
+
+#[test]
 fn relative_colors() {
     let c = |r, g, b, a| Rgba { r, g, b, a };
     for (css, want) in [
