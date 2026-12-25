@@ -2718,6 +2718,9 @@
   const definitions = new Map();
   const byConstructor = new Map();
   const upgraded = new WeakMap(); // element -> definition, or null if it failed
+  // Elements that left for a document without a window before their upgrade
+  // from the page's own had run; it is still due.
+  const owed = new WeakSet();
   const constructing = atWork(() => []); // { definition, element } of elements being upgraded; no element once its class has it
   const defined = new Map(); // whenDefined promises
   const nativeCreate = Document.prototype.createElement;
@@ -2748,10 +2751,12 @@
       native.report(e);
     }
   };
-  const upgrade = (element, definition) => {
+  // `fresh`: this stands for a construction that the parser or createElementNS
+  // owed, during which `new` of the class makes another element.
+  const upgrade = (element, definition, fresh = false) => {
     upgraded.set(element, null);
     setPrototypeOf(element, definition.prototype);
-    constructing().push({ definition, element });
+    constructing().push({ definition, element, fresh });
     try {
       if (new definition.constructor() !== element) throw new TypeError('the constructor returned another element');
     } catch (e) {
@@ -2779,12 +2784,17 @@
     let state = upgraded.get(element);
     if (kind === 5) {
       // Here `name` and `old` are the documents.
+      if (state === undefined && name === document && owed.has(element)) upgrade(element, definition);
       if (state?.adopted) apply(state.adopted, element, [name, old]);
       return;
     }
     if (state === undefined) {
-      if (kind === 1 || kind === 2 || inert.has(element.ownerDocument)) return;
-      upgrade(element, definition);
+      if (kind === 1 || kind === 2) return;
+      if (inert.has(element.ownerDocument)) {
+        if (kind === 0) owed.add(element);
+        return;
+      }
+      upgrade(element, definition, kind === 0 && element.ownerDocument === document && document.readyState === 'loading');
       state = upgraded.get(element);
       if (kind === 0 && !element.isConnected) return;
     }
@@ -2849,7 +2859,10 @@
       const waiting = all[i];
       if (waiting.definition !== definition) continue;
       const { element } = waiting;
-      if (element === null) throw new TypeError('the element is constructed already');
+      if (element === null) {
+        if (waiting.fresh) break;
+        throw new TypeError('the element is constructed already');
+      }
       waiting.element = null;
       return element;
     }
@@ -2925,7 +2938,7 @@
         if (definitions.size === 0) {
           // An element that is there already, with what its class says.
           const made = (element, definition) => {
-            if (definition !== undefined) upgrade(element, definition);
+            if (definition !== undefined) upgrade(element, definition, true);
             return element;
           };
           const isOf = (options) => {
