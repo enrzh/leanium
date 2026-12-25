@@ -119,7 +119,7 @@ impl Dialogs {
     }
 
     /// Asks the user whether to leave a page that minds, in the browser's own
-    /// words. `site` is who asks, see [`Judge::site`](crate::security::judge::Judge::site).
+    /// words. `site` is who asks, see [`Judge::site`](crate::security::Judge::site).
     /// Waits for the answer; true if nobody can be asked.
     pub fn confirm_leave(&self, site: String) -> bool {
         let question = "Leave this page? Changes that you have made may not be saved.";

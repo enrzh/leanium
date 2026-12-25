@@ -51,8 +51,10 @@ struct Asked {
 struct Made {
     name: String,
     mime: String,
-    /// How many bytes it has when it is complete.
-    length: usize,
+    /// How many bytes are still to come.
+    left: u64,
+    /// Else it is too much, and dropped.
+    kept: bool,
     bytes: Vec<u8>,
 }
 
@@ -74,25 +76,22 @@ impl Desk {
     pub(super) fn save(&mut self, saved: Saved) -> Result<(), String> {
         let mut made = match (saved, self.coming.take()) {
             (Saved::Head { name, mime, length }, None) => {
-                let length = usize::try_from(length).unwrap_or(usize::MAX);
                 let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
-                if length > MAX_FILE.saturating_sub(held) || self.made.len() >= MAX_DONE {
-                    return Err("the page process has too much to save".into());
-                }
-                Made { name, mime, length, bytes: Vec::new() }
+                let kept = self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
+                Made { name, mime, left: length, kept, bytes: Vec::new() }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
-                if bytes.len() > made.length - made.bytes.len() {
-                    return Err("a file is longer than it said".into());
+                made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
+                if made.kept {
+                    made.bytes.extend(bytes);
                 }
-                made.bytes.extend(bytes);
                 made
             }
             _ => return Err("parts of files out of order".into()),
         };
-        if made.bytes.len() < made.length {
+        if made.left > 0 {
             self.coming = Some(made);
-        } else {
+        } else if made.kept {
             made.bytes.shrink_to_fit();
             self.made.push(made);
         }
@@ -148,9 +147,7 @@ impl Process {
     pub(super) fn read_file(&self, about: u64, file: u64, start: u64, length: u32) -> Result<(), String> {
         self.send(about, Down::Bytes(self.desk.bytes(file, start, length)))
     }
-}
 
-impl Process {
     /// Has the user answer a script of the page that waits for a dialog. Who asks
     /// is what the browser knows of the document.
     pub(super) fn consent(&mut self, question: Question) -> Result<(), String> {
@@ -323,10 +320,13 @@ mod tests {
         desk.save(head(0)).unwrap();
         assert_eq!(desk.made.iter().map(|m| m.bytes.len()).collect::<Vec<_>>(), [3, 0]);
         assert!(desk.save(Saved::Piece(vec![1])).is_err(), "of none");
-        assert!(desk.save(head(MAX_FILE as u64)).is_err(), "too much with the others");
         desk.save(head(1)).unwrap();
         assert!(desk.save(Saved::Piece(vec![1, 2])).is_err());
-        assert!(Desk::default().save(head(u64::MAX)).is_err());
+        // Too much with the others.
+        desk.save(head(MAX_FILE as u64)).unwrap();
+        desk.save(Saved::Piece(vec![1, 2])).unwrap();
+        assert!(desk.made.len() == 2 && desk.coming.as_ref().is_some_and(|m| m.bytes.is_empty()));
+        assert!(desk.save(head(1)).is_err(), "one after the other");
     }
 
     #[test]
