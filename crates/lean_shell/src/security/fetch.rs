@@ -26,7 +26,7 @@ const PREFLIGHT_SECS: (u64, u64) = (5, 7200);
 const MAX_PREFLIGHTS: usize = 256;
 
 /// What a response is used for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     /// A classic script.
     Script,

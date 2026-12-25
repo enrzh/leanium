@@ -3367,7 +3367,15 @@
     const url = rare(8).mayOpen(document);
     if (url === null) return;
     // Those of the engine are attached to other objects.
-    for (const target of [...native.heardNodes(), document, window]) forgetListeners(target);
+    const nodes = native.heardNodes();
+    for (let i = 0, target; i < nodes.length; i++) {
+      if (typeof nodes[i] === 'string') forgetListeners.attribute(target, nodes[i]);
+      else forgetListeners(target = nodes[i]);
+    }
+    forgetListeners(document);
+    forgetListeners(window);
+    // What the last `<body>` has said to the window goes with it.
+    onName.told = create(null);
     rare(5).openDocument(document, url);
     if (url !== href) {
       href = url;

@@ -98,6 +98,11 @@ fn pick(doc: &Document, img: NodeId, cx: &StyleContext) -> Option<(String, f32)>
     select_candidate(&cands, cx.device_pixel_ratio, slot).map(|c| (c.url.clone(), density(c, slot)))
 }
 
+/// Whatever a page says, a picture with fewer pixels per CSS px than this
+/// would be larger than any page, and sizes without an end break what adds
+/// them up.
+const MIN_DENSITY: f32 = 1.0 / 65536.0;
+
 /// Pixels per CSS px of a chosen candidate.
 fn density(c: &Candidate, slot: f32) -> f32 {
     let density = match c.descriptor {
@@ -105,7 +110,7 @@ fn density(c: &Candidate, slot: f32) -> f32 {
         Descriptor::Width(w) => w as f32 / slot,
         Descriptor::None => 1.0,
     };
-    if density.is_finite() && density > 0.0 { density } else { 1.0 }
+    if density.is_finite() && density > 0.0 { density.max(MIN_DENSITY) } else { 1.0 }
 }
 
 /// An image or a font on its way.
@@ -344,20 +349,24 @@ pub(crate) fn blobs(
     has: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, LoadedImage)> {
     let is_blob = |u: &str| crate::urls::bare(u).starts_with("blob:");
-    let mut urls: HashSet<String> = js.with_document(|doc| {
-        let own = |n| [a::SRC, a::SRCSET, a::POSTER, a::DATA].into_iter().filter_map(move |name| doc.attr(n, name));
-        let all = below(doc, doc.root()).filter(|n| doc.tag(*n) != Some(a::IFRAME)).flat_map(own).filter(|v| is_blob(v));
-        all.filter_map(|v| v.split_ascii_whitespace().next()).map(str::to_owned).collect()
+    let mut urls: HashSet<(String, Destination)> = js.with_document(|doc| {
+        let own = |n| {
+            let what = if matches!(doc.tag(n), Some(a::OBJECT | a::EMBED)) { Destination::Object } else { Destination::Image };
+            [a::SRC, a::SRCSET, a::POSTER, a::DATA].into_iter().filter_map(move |name| Some((doc.attr(n, name)?, what)))
+        };
+        let all = below(doc, doc.root()).filter(|n| doc.tag(*n) != Some(a::IFRAME)).flat_map(own).filter(|v| is_blob(v.0));
+        all.filter_map(|(v, what)| Some((v.split_ascii_whitespace().next()?.to_owned(), what))).collect()
     });
     let named = styles.into_iter().flat_map(|s| s.styles()).flat_map(|s| style_urls(s));
-    urls.extend(named.filter(|u| is_blob(u)).map(str::to_owned));
-    let find = |url: String| {
-        let url = url.split('#').next()?.trim_end_matches(',').to_owned();
-        if has(&url) || !page.allows_blob(&Url::parse(&url).ok()?) {
+    urls.extend(named.filter(|u| is_blob(u)).map(|u| (u.to_owned(), Destination::Image)));
+    let find = |(url, what): (String, Destination)| {
+        let url = url.split('#').next()?.trim_end_matches(',');
+        let key = crate::pictures::key(url, false, what);
+        if has(&key) || !page.allows_blob(&Url::parse(url).ok()?, what) {
             return None;
         }
-        let image = add(store, Body { bytes: js.blob(&url)?.bytes, readable: true }).ok()?;
-        Some((url, image))
+        let image = add(store, Body { bytes: js.blob(url)?.bytes, readable: true }).ok()?;
+        Some((key, image))
     };
     urls.into_iter().filter_map(find).collect()
 }
@@ -408,10 +417,10 @@ fn near<'a>(doc: &'a Document, styles: &'a StyleMap, layout: &'a LayoutResult, f
 }
 
 /// The picture that an element shows, if it does not wait for being near the
-/// viewport, with its density.
-pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext) -> Option<(Url, f32)> {
-    let (href, density, _) = reference(doc, node, cx)?;
-    Some((resolve_url(Some(base), &href)?, density))
+/// viewport, with its density and what it is requested as.
+pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext) -> Option<(Url, f32, Destination)> {
+    let (href, density, what) = reference(doc, node, cx)?;
+    Some((resolve_url(Some(base), &href)?, density, what))
 }
 
 /// What was asked for already, so that nobody does it again.

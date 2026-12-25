@@ -997,3 +997,142 @@ fn changes_of_a_source_do_not_multiply() {
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     });
 }
+
+fn svg_of(color: &str) -> String {
+    format!("<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='{color}'/></svg>")
+}
+
+/// `object-src` and `img-src` are two rules: neither element answers for the
+/// other, whichever comes first, also with a `blob:` URL.
+#[test]
+fn objects_and_pictures_have_rules_of_their_own() {
+    let ways = ["/a.svg", "blob"];
+    for (policy, want) in [("object-src 'none'", "loaded"), ("img-src 'none'", "failed")] {
+        for way in ways {
+            let html = "<!doctype html><p id=p></p><object id=o type=image/svg+xml width=8 height=8></object><script>var L = []</script>";
+            let page = route("/p.html", "text/html", html).header(&format!("Content-Security-Policy: {policy}"));
+            let server = Server::start(vec![page, route("/a.svg", "image/svg+xml", svg_of("red"))]);
+            open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+                p.eval(&format!("var U = '{way}'; if (U === 'blob') U = URL.createObjectURL(new Blob([\"{}\"], {{ type: 'image/svg+xml' }})); o.data = U; 0", svg_of("red")));
+                for _ in 0..60 {
+                    p.s.run(Instant::now());
+                    p.s.refresh();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                p.eval("p.innerHTML = `<img src='${U}' onload=L.push('loaded') onerror=L.push('failed')>`; 0");
+                p.until("an answer", |p| p.eval("L.length") != "0");
+                assert_eq!(p.eval("L.join()"), want, "{policy}, {way}");
+            });
+        }
+    }
+}
+
+/// A `blob:` URL that is gone fails for whoever asks for it, also if a style
+/// has named it before, and the window loads.
+#[test]
+fn a_blob_that_is_gone_fails() {
+    let html = "<!doctype html><p id=p></p><img src=/slow.png><script>var L = []; onload = () => L.push('window')</script>";
+    let server = Server::start(vec![route("/p.html", "text/html", html), route("/slow.png", "image/png", png(5, 5)).after(1000)]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        p.eval("var u = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(u); p.style = `width:9px;height:9px;background:url(${u})`; 0");
+        for _ in 0..40 {
+            p.s.run(Instant::now());
+            p.s.refresh();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        p.eval("var i = new Image; i.onerror = () => L.push('error'); i.src = u; 0");
+        let end = Instant::now() + Duration::from_secs(8);
+        while p.eval("L.join()") != "error,window" && Instant::now() < end {
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        assert_eq!(p.eval("L.join() + ' ' + document.readyState"), "error,window complete");
+    });
+}
+
+/// Densities that make a picture larger than anything end somewhere.
+#[test]
+fn sizes_of_pictures_are_finite() {
+    let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var n = 0</script>"), route("/a.svg", "image/svg+xml", svg_of("red"))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        for (set, sizes) in [("/a.svg 1e-38x", ""), ("/a.svg 1e-45x", ""), ("/a.svg 1w", "3e38px"), ("/a.svg 1w", "1e30px")] {
+            p.eval(&format!("n = 0; p.innerHTML = '<img onload=n++>'; p.firstChild.sizes = '{sizes}'; p.firstChild.srcset = '{set}'; 0"));
+            p.until(set, |p| p.eval("n") == "1");
+            let size = "(() => { const r = p.firstChild.getBoundingClientRect(); return [r.width, r.height, p.firstChild.naturalWidth, document.documentElement.scrollWidth].every((v) => Number.isFinite(v) && v < 1e9) })()";
+            assert_eq!(p.eval(size), "true", "{set} {sizes}: {}", p.eval("p.firstChild.getBoundingClientRect().width"));
+            p.eval("document.createElement('canvas').getContext('2d').drawImage(p.firstChild, 0, 0); 0");
+        }
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+}
+
+/// An event that is on its way when its element gets another picture, or none,
+/// does not come.
+#[test]
+fn events_of_pictures_are_for_what_they_ask_now() {
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []</script>"),
+        route("/a.png", "image/png", png(5, 5)).after(200),
+        route("/b.png", "image/png", png(9, 9)).after(200),
+    ]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        // All three hear in the same step; the first one changes the others.
+        p.eval("var [a, b, c] = [0, 1, 2].map((k) => { const i = new Image; i.onload = () => L.push(k + ':' + i.naturalWidth); i.onerror = () => L.push(k + ' failed'); return i });
+            a.onload = () => { L.push('0'); b.src = '/b.png'; c.removeAttribute('src') }; for (const i of [a, b, c]) i.src = '/a.png'; 0");
+        p.until("the other picture", |p| p.eval("L.length") != "0" && p.eval("L.includes('1:9')") == "true");
+        assert_eq!(p.eval("L.join()"), "0,1:9");
+    });
+}
+
+/// What is drawn is the picture that the element has at the call, and a pattern
+/// keeps it, whatever the element asks for next. A canvas that has seen a
+/// picture of another origin stays closed.
+#[test]
+fn a_canvas_keeps_the_picture_of_the_call() {
+    let other = Server::start(vec![route("/o.svg", "image/svg+xml", svg_of("blue"))]);
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []</script>"),
+        route("/red.svg", "image/svg+xml", svg_of("red")),
+        route("/blue.svg", "image/svg+xml", svg_of("blue")),
+    ]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        let foreign = other.url("/o.svg");
+        p.eval(&format!("var keep = ['/red.svg', '/blue.svg', '{foreign}'].map((s) => {{ const i = new Image; i.onload = () => L.push(1); i.src = s; return i }}); 0"));
+        p.until("the pictures", |p| p.eval("L.length") == "3");
+        let draw = "x.drawImage(i, 0, 0); CHANGE";
+        let before = "x.fillStyle = x.createPattern(i, 'repeat'); x.fillRect(0, 0, 8, 8); CHANGE";
+        let after = "const q = x.createPattern(i, 'repeat'); CHANGE; x.fillStyle = q; x.fillRect(0, 0, 8, 8)";
+        for how in [draw, before, after] {
+            let mut run = |first: &str, change: &str| {
+                p.eval(&format!(
+                    "(() => {{ const i = new Image; i.src = '{first}'; const x = document.createElement('canvas').getContext('2d');
+                    {}; try {{ return x.getImageData(2, 2, 1, 1).data.join() }} catch (e) {{ return e.name }} }})()",
+                    how.replace("CHANGE", change)
+                ))
+            };
+            for change in ["i.src = '/blue.svg'", &format!("i.src = '{foreign}'"), "i.srcset = '/blue.svg'", "i.removeAttribute('src')"] {
+                assert_eq!(run("/red.svg", change), "255,0,0,255", "{how}: {change}");
+            }
+            assert_eq!(run(&foreign, "i.src = '/red.svg'"), "SecurityError", "{how}");
+        }
+    });
+}
+
+/// `document.open()` takes the handlers of what was in the document, so nobody
+/// hears of its pictures. It stops no request, so others do hear of theirs.
+#[test]
+fn pictures_of_a_document_that_script_opens() {
+    let inner = "<!doctype html><img src=/a.png onload='top.L.push(1)'><script>const i = new Image; i.onload = i.onerror = () => top.L.push(2); i.src = '/b.png'</script>";
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []</script><iframe id=f src=/in.html></iframe>"),
+        route("/in.html", "text/html", inner),
+        route("/a.png", "image/png", png(5, 5)).after(500),
+        route("/b.png", "image/png", png(5, 5)).after(700),
+    ]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        p.until("both requests", |_| server.hits("/a.png") + server.hits("/b.png") == 2);
+        assert_eq!(p.eval("const had = L.length; f.contentDocument.open(); f.contentDocument.close(); had"), "0");
+        p.until("the other one", |p| p.eval("L.includes(2)") == "true");
+        assert_eq!(p.eval("L.join()"), "2");
+    });
+}

@@ -9,7 +9,7 @@ use lean_style::Url;
 use super::violation::Violations;
 use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
-use super::fetch::{Preflights, SubresourceRequest};
+use super::fetch::{Destination, Preflights, SubresourceRequest};
 use super::frame::Framing;
 use super::fullscreen::Fullscreen;
 use super::navigate::{Confinement, FormRules, Initiator};
@@ -164,13 +164,15 @@ impl PageSecurity {
         host(&self.url).or_else(outer).or_else(local).unwrap_or_else(|| "This page".to_owned())
     }
 
-    /// Whether the picture of a `blob:` URL may be shown.
+    /// Whether a `blob:` URL may be played.
     pub(crate) fn allows_media(&self, url: &Url) -> bool {
         self.check_url(CspUse::Media, url, CspSubject::default()).is_ok()
     }
 
-    pub(crate) fn allows_blob(&self, url: &Url) -> bool {
-        self.check_url(CspUse::Image, url, CspSubject::default()).is_ok()
+    /// Whether the picture of a `blob:` URL may be shown.
+    pub(crate) fn allows_blob(&self, url: &Url, what: Destination) -> bool {
+        let what = if what == Destination::Object { CspUse::Object } else { CspUse::Image };
+        self.check_url(what, url, CspSubject::default()).is_ok()
     }
 
     /// For another document that is like this one, with notes of its own.

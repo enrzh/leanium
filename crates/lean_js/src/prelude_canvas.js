@@ -137,8 +137,10 @@
       constructor(key, image, repeat) {
         illegalKey(key);
         this.#image = image;
-        // What is drawn in a canvas later does not show in its pattern.
-        const id = image.element ? 0 : copyOf(this, image, 0, 0, image.width, image.height, image.width, image.height, false);
+        // What is drawn in a canvas later does not show in its pattern. That
+        // of an element is copied when it gets another picture, see `leaves`.
+        const own = image.element === null;
+        const id = !own ? 0 : copyOf(this, image, 0, 0, image.width, image.height, image.width, image.height, false);
         this.#paint = {
           matrix: [1, 0, 0, 1, 0, 0],
           changes: 0,
@@ -146,7 +148,7 @@
             put(target, PATTERN);
             buffer[at++] = stroke;
             buffer[at++] = image.element ? other(image.element) : -1;
-            buffer[at++] = id;
+            buffer[at++] = own ? id : image.id;
             buffer[at++] = repeat;
             for (const v of this.matrix) buffer[at++] = v;
           },
@@ -204,6 +206,22 @@
       const id = lent.canvasOpen(owner, null, width, height);
       if (id !== 0 && image) putImage(id, image, x, y, w, h, 0, flip ? height : 0, width, flip ? -height : height);
       return id;
+    };
+    // `<img>` -> the picture that its patterns share, while it is that of the
+    // element.
+    const patterned = new WeakMap();
+    // The element is about to get another picture: what was drawn with this one
+    // stays, and so does what its patterns show.
+    const leaves = (element) => {
+      flush();
+      const image = patterned.get(element);
+      if (image === undefined) return;
+      patterned.delete(element);
+      const { width, height } = image;
+      const id = copyOf(image, image, 0, 0, width, height, width, height, false);
+      flush();
+      image.element = null;
+      image.id = id;
     };
     class ImageBitmap {
       #image;
@@ -657,8 +675,14 @@
         const repeat = { __proto__: null, '': 3, repeat: 3, 'repeat-x': 1, 'repeat-y': 2, 'no-repeat': 0 }[
           repetition === null ? '' : `${repetition}`];
         if (repeat === undefined) throw new DOMException(`'${repetition}' is not a repetition`, 'SyntaxError');
-        const source = imageOf(image);
-        return source === null ? null : new CanvasPattern(only, source, repeat);
+        let source = imageOf(image);
+        if (source === null) return null;
+        if (source.element) {
+          const known = patterned.get(source.element);
+          if (known === undefined) patterned.set(source.element, source);
+          else source = known;
+        }
+        return new CanvasPattern(only, source, repeat);
       }
       get globalAlpha() { return this.#c.s.alpha; }
       set globalAlpha(v) {
@@ -956,7 +980,7 @@
     };
     return {
       CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, TextMetrics,
-      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, resized,
+      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, leaves, resized,
       getContext: (canvas, type, options) => contextOf(canvas, type, options, CanvasRenderingContext2D),
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);

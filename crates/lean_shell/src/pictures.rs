@@ -12,7 +12,6 @@
 //! One with `loading=lazy` only does when the page shows it. Of a file that
 //! arrives the header is read; pixels are made by whoever paints them.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,20 +38,33 @@ const MAX_FLYING: usize = 32;
 /// Files that no element asks for any more and that the page does not show are
 /// kept for the next one up to this many bytes and this many of them.
 const LOOSE: (usize, usize) = (8 << 20, 256);
+/// Bytes of the files that elements hold and the page does not show, with their
+/// names. What comes beyond them fails, as one more than [`MAX_PICTURES`] does.
+const MAX_HELD: usize = 256 << 20;
+
+/// A name is there twice, and one with `data:` can be as long as a file.
+fn name_bytes(key: &str) -> usize {
+    2 * key.len()
+}
 
 /// Files that came with CORS can be read where the same without cannot, so both
 /// are kept. Those that come from the page itself are the same either way.
-pub(crate) fn key(url: &str, cors: bool) -> String {
-    if cors && !(url.starts_with("blob:") || url.starts_with("data:")) { format!("cors {url}") } else { url.to_owned() }
+/// Another rule of the page decides about those of `<object>` and `<embed>`, so
+/// neither answers for the other.
+pub(crate) fn key(url: &str, cors: bool, what: Destination) -> String {
+    let object = if what == Destination::Object { "object " } else { "" };
+    let cors = if cors && !(url.starts_with("blob:") || url.starts_with("data:")) { "cors " } else { "" };
+    format!("{object}{cors}{url}")
 }
 
 /// The key of what a request brings.
 pub(crate) fn key_of(request: &SubresourceRequest) -> String {
-    key(request.url.as_str(), request.mode == RequestMode::Cors)
+    key(request.url.as_str(), request.mode == RequestMode::Cors, request.destination)
 }
 
 /// The URL in a key.
 pub(crate) fn url_of(key: &str) -> &str {
+    let key = key.strip_prefix("object ").unwrap_or(key);
     key.strip_prefix("cors ").unwrap_or(key)
 }
 
@@ -124,8 +136,10 @@ struct File {
     /// have changed their mind.
     users: u32,
     waiting: Vec<NodeId>,
-    /// The page shows it, or a canvas has drawn it.
-    used: Cell<bool>,
+    /// The page shows it.
+    used: bool,
+    /// What it counts for in [`Pictures::held`].
+    cost: usize,
 }
 
 /// What the request of an element depends on.
@@ -167,10 +181,18 @@ pub(crate) struct Pictures {
     flying: usize,
     /// Elements that know now, with what they had asked for.
     ready: Vec<(NodeId, Rc<str>, bool)>,
+    /// Those of [`take_ready`](Self::take_ready) that have not heard of it yet.
+    owed: HashMap<NodeId, bool>,
+    /// Elements that are one too many, see [`MAX_PICTURES`], until they hear.
+    refused: HashSet<NodeId>,
     /// How many hold back the `load` event of the window.
     coming: usize,
     loose: VecDeque<(Rc<str>, usize)>,
     loose_bytes: usize,
+    /// Bytes of all that the page does not show.
+    held: usize,
+    /// Pictures there was no room for.
+    dropped: Vec<ImageId>,
     /// When an element asked for something new.
     asked: Option<Instant>,
 }
@@ -184,7 +206,7 @@ impl Pictures {
 
     /// Whether nothing is known.
     pub fn is_empty(&self) -> bool {
-        self.of.is_empty() && self.found.is_empty()
+        self.of.is_empty() && self.found.is_empty() && self.owed.is_empty() && self.refused.is_empty()
     }
 
     /// Looks what an element asks for now, which may be what it did before.
@@ -213,7 +235,7 @@ impl Pictures {
             return None;
         }
         let shown = match &at.src {
-            Some(url) => Some((url.clone(), 1.0)),
+            Some(url) => Some((url.clone(), 1.0, Destination::Image)),
             None => images::shown(doc, node, &(at.base)(), at.cx),
         };
         // With a `src` that is empty or no URL there is an `error`, without any
@@ -224,7 +246,7 @@ impl Pictures {
         }
         let (lazy, how) = (is_lazy(doc, node), How::of(doc, node));
         let (key, density) = match shown {
-            Some((url, density)) => (key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some()), density),
+            Some((url, density, what)) => (key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some(), what), density),
             None => (String::new(), 1.0),
         };
         if let Some(old) = self.of.get_mut(&node).filter(|p| *p.key == *key) {
@@ -247,12 +269,22 @@ impl Pictures {
             }
         }
         self.forget(node);
-        if self.of.len() >= MAX_PICTURES {
+        let room = MAX_HELD.saturating_sub(self.held);
+        if self.of.len() >= MAX_PICTURES || !self.files.contains_key(&*key) && name_bytes(&key) > room {
             let none: Rc<str> = "".into();
+            self.refused.insert(node);
             self.ready.push((node, none.clone(), false));
             return again.then_some(none);
         }
-        let key = self.files.get_key_value(&*key).map_or_else(|| Rc::from(&*key), |(k, _)| k.clone());
+        let key = match self.files.get_key_value(&*key) {
+            Some((known, _)) => known.clone(),
+            None => {
+                let (key, cost) = (Rc::<str>::from(&*key), name_bytes(&key));
+                self.held += cost;
+                self.files.insert(key.clone(), File { cost, ..File::default() });
+                key
+            }
+        };
         let file = self.files.entry(key.clone()).or_default();
         file.users += 1;
         if key.is_empty() {
@@ -270,9 +302,7 @@ impl Pictures {
                 self.coming += usize::from(!lazy);
                 self.asked = Some(Instant::now());
                 if file.stage == Stage::Idle && url_of(&key).starts_with("blob:") {
-                    if !again {
-                        self.blobs.push(key.clone());
-                    }
+                    self.blobs.push(key.clone());
                 } else if !lazy {
                     self.queue.push_back(node);
                 }
@@ -324,13 +354,6 @@ impl Pictures {
         }
     }
 
-    /// The same for one that is drawn, and so is needed from now on.
-    pub fn drawn(&self, node: NodeId) -> Option<LoadedImage> {
-        let image = self.here(node)?;
-        self.of.get(&node).and_then(|p| self.files.get(&p.key))?.used.set(true);
-        Some(image)
-    }
-
     /// Its natural size in CSS px.
     pub fn size(&self, node: NodeId) -> Option<(u32, u32)> {
         let image = self.here(node)?;
@@ -341,6 +364,10 @@ impl Pictures {
 
     /// The element is gone, or asks for something else.
     pub fn forget(&mut self, node: NodeId) {
+        // Another node can have this id before the event is there.
+        self.owed.remove(&node);
+        self.refused.remove(&node);
+        self.again.remove(&node);
         let Some(p) = self.of.remove(&node) else { return };
         self.coming -= usize::from(matches!(p.state, State::Coming) && !p.lazy);
         let Some(file) = self.files.get_mut(&p.key) else { return };
@@ -356,9 +383,12 @@ impl Pictures {
     fn release(&mut self, key: &Rc<str>) {
         let Some(file) = self.files.get(key) else { return };
         match file.stage {
-            Stage::Idle | Stage::Failed if !file.used.get() => drop(self.files.remove(key)),
-            Stage::Here if !file.used.get() => {
-                let bytes = self.by_url.get(&**key).map_or(0, |i| i.bytes);
+            Stage::Idle | Stage::Failed if !file.used => {
+                self.held -= file.cost;
+                self.files.remove(key);
+            }
+            Stage::Here if !file.used => {
+                let bytes = self.by_url.get(&**key).map_or(0, |i| i.bytes) + name_bytes(key);
                 self.loose_bytes += bytes;
                 self.loose.push_back((key.clone(), bytes));
             }
@@ -366,15 +396,16 @@ impl Pictures {
         }
     }
 
-    /// The files of elements that are gone, but for the last ones.
+    /// The files of elements that are gone, but for the last ones, and those
+    /// that there was no room for.
     pub fn take_loose(&mut self) -> Vec<ImageId> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.dropped);
         while self.loose_bytes > LOOSE.0 || self.loose.len() > LOOSE.1 {
             let Some((key, bytes)) = self.loose.pop_front() else { break };
             self.loose_bytes -= bytes;
             // It may have found somebody meanwhile, or be listed twice.
-            if self.files.get(&key).is_some_and(|f| f.users == 0 && f.stage == Stage::Here && !f.used.get()) {
-                self.files.remove(&key);
+            if self.files.get(&key).is_some_and(|f| f.users == 0 && f.stage == Stage::Here && !f.used) {
+                self.held -= self.files.remove(&key).map_or(0, |f| f.cost);
                 out.extend(self.by_url.remove(&*key).map(|i| i.id));
             }
         }
@@ -388,7 +419,8 @@ impl Pictures {
             Some(file) => file,
             None => self.files.entry(key.into()).or_default(),
         };
-        file.used.set(true);
+        file.used = true;
+        self.held -= std::mem::take(&mut file.cost);
         let new = file.stage == Stage::Idle;
         if new {
             file.stage = Stage::Flying;
@@ -402,18 +434,37 @@ impl Pictures {
     }
 
     /// A file is here, or will not come.
-    pub fn landed(&mut self, key: &str, image: Option<LoadedImage>) {
-        if let Some(image) = image {
-            self.by_url.insert(key.to_owned(), image);
-        }
+    pub fn landed(&mut self, key: &str, mut image: Option<LoadedImage>) {
         if !self.files.contains_key(key) {
-            self.files.insert(key.into(), File::default());
+            self.held += name_bytes(key);
+            self.files.insert(key.into(), File { cost: name_bytes(key), ..File::default() });
+        }
+        let mut full = false;
+        if let (Some(new), Some(file)) = (image, self.files.get_mut(key)) {
+            // What is in the table already is shown, or was counted.
+            let known = self.by_url.contains_key(key);
+            full = !file.used && !known && new.bytes > MAX_HELD.saturating_sub(self.held);
+            if full {
+                self.dropped.push(new.id);
+                image = None;
+            } else {
+                if !file.used && !known {
+                    file.cost += new.bytes;
+                    self.held += new.bytes;
+                }
+                self.by_url.insert(key.to_owned(), new);
+            }
         }
         let Some((key, _)) = self.files.get_key_value(key) else { return };
         let key = key.clone();
         let Some(file) = self.files.get_mut(&key) else { return };
         self.flying -= usize::from(std::mem::take(&mut file.ours));
-        file.stage = if image.is_some() { Stage::Here } else { Stage::Failed };
+        file.stage = match image {
+            Some(_) => Stage::Here,
+            // The page can still show it.
+            None if full => Stage::Idle,
+            None => Stage::Failed,
+        };
         let gone = file.users == 0;
         for node in std::mem::take(&mut file.waiting) {
             let Some(p) = self.of.get_mut(&node).filter(|p| p.key == key && matches!(p.state, State::Coming)) else { continue };
@@ -448,9 +499,11 @@ impl Pictures {
         self.files.iter().filter(|(_, f)| f.stage == Stage::Failed).map(|(k, _)| k.to_string())
     }
 
-    /// The `blob:` URLs that elements ask for.
+    /// The `blob:` URLs that elements ask for and nobody has looked up yet.
     pub fn take_blobs(&mut self) -> Vec<Rc<str>> {
-        std::mem::take(&mut self.blobs)
+        let mut blobs = std::mem::take(&mut self.blobs);
+        blobs.retain(|key| self.files.get(key).is_some_and(|f| f.stage == Stage::Idle));
+        blobs
     }
 
     /// Makes the requests for the next files. What the page may not ask for
@@ -487,13 +540,21 @@ impl Pictures {
                 p.told |= p.key == *key;
                 p.key == *key
             }
-            // One too many, see `MAX_PICTURES`.
-            None => key.is_empty(),
+            None => key.is_empty() && self.refused.remove(node),
         };
         // Whoever asks twice at once for what is here hears of it once.
         let mut heard = HashSet::with_capacity(ready.len());
         let new = |(node, key, loaded)| (still(&(node, key, loaded)) && heard.insert(node)).then_some((node, loaded));
-        ready.into_iter().filter_map(new).collect()
+        let ready: Vec<_> = ready.into_iter().filter_map(new).collect();
+        self.owed.extend(ready.iter().copied());
+        ready
+    }
+
+    /// What an element is to hear now that it is its turn. `None` if it is gone
+    /// since [`take_ready`](Self::take_ready), asks for something else, or has
+    /// heard of it.
+    pub fn owes(&mut self, node: NodeId) -> Option<bool> {
+        self.owed.remove(&node)
     }
 
     /// Whether there is something for the driver to do.
@@ -519,8 +580,8 @@ pub(crate) fn is_lazy(doc: &Document, node: NodeId) -> bool {
 
 /// The key of the picture that an element shows.
 pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext) -> Option<String> {
-    let (url, _) = images::shown(doc, node, base, cx)?;
-    Some(key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some()))
+    let (url, _, what) = images::shown(doc, node, base, cx)?;
+    Some(key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some(), what))
 }
 
 fn is_in_picture(doc: &Document, node: NodeId) -> bool {
@@ -569,4 +630,66 @@ pub(crate) fn within(doc: &Document, node: NodeId, seen: &mut HashSet<NodeId>, o
 pub(crate) fn plain(doc: &Document, node: NodeId, src: &str) -> Option<Url> {
     let alone = doc.attr(node, a::SRCSET).is_none() && doc.parent(node).is_none_or(|p| doc.tag(p) != Some(a::PICTURE));
     if alone { resolve_url(None, src) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Elements hold files up to a limit, names count, and all of it is given
+    /// back. What the page shows does not count.
+    #[test]
+    fn files_of_elements_have_a_limit() {
+        let html = "<img>".repeat(8);
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let nodes: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::IMG)).collect();
+        let cx = StyleContext::new(1000.0, 800.0);
+        let base = || Url::parse("https://a.test/").unwrap();
+        let store = ImageStore::new(1 << 20);
+        let opts = LoadOptions::default();
+        let budget = Arc::new(Budget::new(&opts, Instant::now()));
+        let mut p = Pictures { loader: Some(Loader { client: Arc::new(Client::new(Default::default())), budget, opts }), ..Pictures::default() };
+        let file = |bytes| {
+            let id = store.add(&b"<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>"[..]).unwrap();
+            LoadedImage { id, width: 1, height: 1, bytes, readable: true }
+        };
+        let url = |i: usize| format!("https://a.test/{i}");
+        let ask = |p: &mut Pictures, i: usize, url: &str| p.load(&Asks { doc: &doc, cx: &cx, base: &base, src: Url::parse(url).ok() }, nodes[i], None, &store);
+        for i in 0..4 {
+            assert!(ask(&mut p, i, &url(i)));
+            p.landed(&url(i), Some(file(100 << 20)));
+        }
+        let ready: Vec<_> = p.take_ready().into_iter().map(|r| r.1).collect();
+        assert_eq!(ready, [true, true, false, false]);
+        assert_eq!(p.take_loose().len(), 2);
+        // It can still be shown.
+        assert!(p.begin(&url(2)));
+        p.landed(&url(2), Some(file(100 << 20)));
+        assert!(p.by_url.contains_key(&url(2)));
+        // A name that is longer than the room fails at once.
+        ask(&mut p, 5, &format!("data:image/png,{}", "x".repeat(40 << 20)));
+        assert_eq!(p.take_ready().iter().map(|r| r.1).collect::<Vec<_>>(), [false]);
+        for &n in &nodes {
+            p.forget(n);
+        }
+        p.take_loose();
+        // The last one of those that nobody asks for may stay.
+        assert!(p.held <= LOOSE.0, "{}", p.held);
+        assert_eq!(p.by_url.len(), 1, "but for what is shown");
+    }
+
+    /// Nobody hears what was meant for a node that is gone.
+    #[test]
+    fn who_is_gone_is_owed_nothing() {
+        let mut p = Pictures::default();
+        let doc = lean_dom::parse_html(b"<img><img>", None);
+        let nodes: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::IMG)).collect();
+        for &n in &nodes {
+            p.refused.insert(n);
+            p.ready.push((n, "".into(), false));
+        }
+        assert_eq!(p.take_ready().len(), 2);
+        p.forget(nodes[0]);
+        assert_eq!((p.owes(nodes[0]), p.owes(nodes[1]), p.owes(nodes[1])), (None, Some(false), None));
+    }
 }

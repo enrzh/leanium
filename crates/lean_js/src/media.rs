@@ -307,6 +307,7 @@ pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
             }
         }
         Some(atoms::IMG) => {
+            crate::canvas::picture_leaves(scope, node);
             tell_freed(shared);
             let url = {
                 let state = &mut *shared.state.borrow_mut();

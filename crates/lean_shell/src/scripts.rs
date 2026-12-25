@@ -975,9 +975,15 @@ impl Driver {
 
     /// Delivers answers until there are none, also those that arise on the way.
     fn deliver(&mut self) {
-        while let Some(answer) = self.answers.pop_front() {
+        while let Some(mut answer) = self.answers.pop_front() {
             if self.left.is_zero() {
                 return;
+            }
+            if let Answer::Picture(node, loaded) = &mut answer {
+                match self.services.borrow_mut().pictures.owes(*node) {
+                    Some(now) => *loaded = now,
+                    None => continue,
+                }
             }
             if let Answer::Module(ModuleRequest { url, kind: ModuleType::JavaScript }, Err(_)) = &answer {
                 self.lost_modules.insert(url.clone());
@@ -1265,7 +1271,7 @@ impl Driver {
             services.pictures.take_blobs()
         };
         for url in blobs {
-            let known = Url::parse(&url).is_ok_and(|u| self.security.allows_blob(&u));
+            let known = Url::parse(&url).is_ok_and(|u| self.security.allows_blob(&u, Destination::Image));
             let blob = if known { self.js.blob(&url) } else { None };
             let services = &mut *self.services.borrow_mut();
             let store = services.canvases.borrow().images.clone();

@@ -108,6 +108,24 @@ fn listeners_go_and_events_come() {
     assert_eq!(host.log.borrow().iter().filter(|l| *l == "opened").count(), 1);
 }
 
+/// The attribute of a handler stays, but it is not made again from it.
+#[test]
+fn handlers_of_the_markup_go() {
+    let (mut js, _) = start("<body>");
+    took(&mut js);
+    check(
+        &mut js,
+        &[
+            ("d.body.innerHTML = '<p onclick=\"parent.log.push(1)\"></p><b onclick=\"parent.log.push(2)\"></b>'; [p, b] = d.body.children; p.click(); d.body.setAttribute('onload', 'parent.log.push(3)'); w.dispatchEvent(new Event('load')); log.splice(0).join()", "1,3"),
+            ("d.open(); for (const t of [p, b]) t.click(); w.dispatchEvent(new Event('load')); [p.onclick, b.onclick, w.onload, p.hasAttribute('onclick'), log.length].join()", ",,,true,0"),
+            // Another text makes another one.
+            ("p.setAttribute('onclick', 'parent.log.push(4)'); p.click(); b.onclick = () => log.push(5); b.click(); log.splice(0).join()", "4,5"),
+            ("d.write('<body onload=\"parent.log.push(6)\">'); d.close(); 1", "1"),
+        ],
+    );
+    assert_eq!(took(&mut js), "6,frame");
+}
+
 #[test]
 fn scripts_that_write() {
     let (mut js, _) = start("<body>");

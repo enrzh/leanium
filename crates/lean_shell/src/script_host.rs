@@ -46,7 +46,7 @@ use crate::past::Past;
 use crate::pictures::{self, Asks, Pictures};
 use crate::pool::{fetch_one, Wake};
 use crate::scripts::{Patience, SocketOrder};
-use crate::security::{PageSecurity, ScriptContext};
+use crate::security::{Destination, PageSecurity, ScriptContext};
 use crate::shadow::{Scoped, Sheets};
 
 /// A page is not finished while it waits for the answer to a request, but no
@@ -907,7 +907,7 @@ impl Services {
                     return false;
                 }
                 pictures::shown(doc, node, &base, cx).is_some_and(|key| {
-                    !key.starts_with("blob:") && !self.tried.urls.contains(&key) && !self.pictures.by_url.contains_key(&key)
+                    !pictures::url_of(&key).starts_with("blob:") && !self.tried.urls.contains(&key) && !self.pictures.by_url.contains_key(&key)
                 })
             });
         }
@@ -1133,8 +1133,8 @@ struct Shown<'a, F> {
 impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
     fn element_image(&self, doc: &Document, node: NodeId) -> Option<lean_layout::ResolvedImage> {
         self.pictures.loader.as_ref()?;
-        let (url, density) = images::shown(doc, node, &self.base, self.cx)?;
-        let key = pictures::key(url.as_str(), doc.attr(node, lean_dom::atoms::CROSSORIGIN).is_some());
+        let (url, density, what) = images::shown(doc, node, &self.base, self.cx)?;
+        let key = pictures::key(url.as_str(), doc.attr(node, lean_dom::atoms::CROSSORIGIN).is_some(), what);
         let image = self.pictures.by_url.get(&key);
         if image.is_none() {
             self.without.borrow_mut().insert(node);
@@ -1224,7 +1224,7 @@ impl ShellHost {
         let (doc, node) = (view.document, request.element);
         let at = Asks { doc, cx: &self.cx, base: &|| page.base(doc), src: pictures::plain(doc, node, &request.url) };
         // One that is forbidden is as if it were broken.
-        let blob = request.blob.filter(|_| Url::parse(&request.url).is_ok_and(|u| page.allows_blob(&u)));
+        let blob = request.blob.filter(|_| Url::parse(&request.url).is_ok_and(|u| page.allows_blob(&u, Destination::Image)));
         let blob = blob.map(|b| images::Body { bytes: b.bytes, readable: true });
         services.pictures.load(&at, node, blob, &self.canvases.borrow().images)
     }
@@ -1498,7 +1498,7 @@ impl JsHost for ShellHost {
             services.fetch_fonts(&font, &text);
         }
         let (fonts, pictures) = (services.fonts.get_or_insert_with(FontContext::new), &services.pictures);
-        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.drawn(n).map(|i| i.id));
+        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.here(n).map(|i| i.id));
     }
 
     fn canvas_close(&mut self, id: CanvasId) {
