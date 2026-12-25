@@ -43,9 +43,11 @@ const ROW: u16 = FIRST_OWN + 34;
 const RESIZE: u16 = FIRST_OWN + 35;
 const SHOWN: u16 = FIRST_OWN + 36;
 const ACT: u16 = FIRST_OWN + 37;
+const ANSWER: u16 = FIRST_OWN + 38;
 const LAID: u16 = FIRST_OWN + 32;
 const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
+const ASK: u16 = FIRST_OWN + 35;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -116,6 +118,13 @@ pub enum Down {
     Shown,
     /// Input; `about` is its number.
     Act(Act),
+    /// The answer to [`Up::Ask`].
+    Answer {
+        /// From the question.
+        number: u32,
+        /// OK, not cancel.
+        accept: bool,
+    },
 }
 
 impl Message for Down {
@@ -127,6 +136,7 @@ impl Message for Down {
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
             Down::Act(_) => ACT,
+            Down::Answer { .. } => ANSWER,
         }
     }
 
@@ -150,6 +160,10 @@ impl Message for Down {
             Down::Resize(window) => window.write(to),
             Down::Shown => {}
             Down::Act(act) => act.write(to),
+            Down::Answer { number, accept } => {
+                to.u32(*number);
+                to.bool(*accept);
+            }
         }
     }
 
@@ -161,6 +175,7 @@ impl Message for Down {
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
+            ANSWER => Some(Rule::urgent(5)),
             _ => None,
         }
     }
@@ -184,6 +199,7 @@ impl Message for Down {
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
             ACT => Act::read(from).map(Down::Act),
+            ANSWER => Ok(Down::Answer { number: from.u32()?, accept: from.bool()? }),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -217,6 +233,9 @@ pub enum Up {
     },
     /// What the page wants or says; `about` is the number of the last command.
     Tell(Tell),
+    /// A script waits for the answer to a dialog with this number. Its words
+    /// are not sent: the browser only asks the user before a page is left.
+    Ask(u32),
 }
 
 impl Message for Up {
@@ -226,6 +245,7 @@ impl Message for Up {
             Up::Picture(news) => news.kind(),
             Up::Done { .. } => DONE,
             Up::Tell(_) => TELL,
+            Up::Ask(_) => ASK,
         }
     }
 
@@ -240,6 +260,7 @@ impl Message for Up {
             }
             Up::Done { quiet } => to.bool(*quiet),
             Up::Tell(tell) => tell.write(to),
+            Up::Ask(number) => to.u32(*number),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -249,6 +270,7 @@ impl Message for Up {
             LAID => Some(Rule::urgent(MAX_TEXT + 32)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
+            ASK => Some(Rule::urgent(4)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -268,6 +290,7 @@ impl Message for Up {
             }
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),
+            ASK => from.u32().map(Up::Ask),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

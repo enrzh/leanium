@@ -54,6 +54,8 @@ pub enum Act {
     Eval(String),
     /// Whether the text contains this, for a test.
     Contains(String),
+    /// The tab is about to leave the page: `beforeunload`.
+    Leave,
 }
 
 /// What a page wants, or says.
@@ -77,6 +79,8 @@ pub enum Tell {
     Evaluated(Result<String, String>),
     /// The answer to [`Act::Contains`].
     Contains(bool),
+    /// The answer to [`Act::Leave`]: whether the page may be left.
+    Leave(bool),
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -160,6 +164,7 @@ impl Act {
                 to.u8(10);
                 to.text(cut(what, MAX_PASTE));
             }
+            Act::Leave => to.u8(11),
         }
     }
 
@@ -184,6 +189,7 @@ impl Act {
             8 => Act::Covered(from.bool()?),
             9 => Act::Eval(text(from, MAX_PASTE)?),
             10 => Act::Contains(text(from, MAX_PASTE)?),
+            11 => Act::Leave,
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -228,6 +234,10 @@ impl Tell {
                 to.u8(8);
                 to.bool(*yes);
             }
+            Tell::Leave(yes) => {
+                to.u8(9);
+                to.bool(*yes);
+            }
         }
     }
 
@@ -249,6 +259,7 @@ impl Tell {
                 Tell::Evaluated(if ok { Ok(v) } else { Err(v) })
             }
             8 => Tell::Contains(from.bool()?),
+            9 => Tell::Leave(from.bool()?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

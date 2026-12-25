@@ -20,6 +20,7 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
 use lean_paint::{Color, DecodedImages, DeviceRect, RasterAssets, Rasterizer, Rect};
+use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
 use lean_shell::Viewport;
 use lean_window::hand;
@@ -57,11 +58,13 @@ fn told<E: std::fmt::Display>(error: E) -> String {
 type Messages = mpsc::Receiver<(u64, Down)>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Down)>) {
+fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Down)>, dialogs: Dialogs) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
+            // The main thread waits for this one.
+            Sent::Own(Down::Answer { number, accept }) => dialogs.answer(number, Answer { accept, ..Answer::default() }),
             Sent::Own(message) => {
                 if to.send((envelope.about, message)).is_err() {
                     break;
@@ -69,6 +72,7 @@ fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Down)>) {
             }
         }
     }
+    dialogs.close();
 }
 
 /// Sends, and waits for room if there is none.
@@ -102,7 +106,13 @@ fn serve() -> Result<(), String> {
     // Behind the fence from here on.
     let (to, messages) = mpsc::sync_channel(QUEUE);
     let thread = std::thread::Builder::new().name("browser".into()).stack_size(128 << 10);
-    thread.spawn(move || read(from, to)).map_err(told)?;
+    let asks = port.clone();
+    let dialogs = Dialogs::new(move |question| {
+        // If it cannot be said, the connection is over and the dialog is closed.
+        let _ = send(&asks, 0, Up::Ask(question.number));
+    });
+    let theirs = dialogs.clone();
+    thread.spawn(move || read(from, to, theirs)).map_err(told)?;
     let open = match messages.recv() {
         Ok((_, Down::Open(open))) => open,
         Ok(_) => return Err("no document to begin with".into()),
@@ -120,19 +130,20 @@ fn serve() -> Result<(), String> {
             Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, &messages)
+    show(open, bytes, &port, &messages, dialogs)
 }
 
 fn viewport(window: Window) -> Viewport {
     Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages) -> Result<(), String> {
+fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: Dialogs) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
     options.load.load_images = open.images;
     options.dark = open.dark;
+    options.load.dialogs = dialogs;
     // Without a profile; behind the fence it reaches nothing but `data:` URLs.
     let client = Arc::new(Client::new(ClientConfig::default()));
     let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, bytes };
@@ -191,6 +202,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages) -> Result<
                 page.session.command(hand::command(act), Instant::now());
             }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
+            // Taken by the reading thread.
+            Some((_, Down::Answer { .. })) => {}
             None => {}
         }
         page.run(Instant::now());

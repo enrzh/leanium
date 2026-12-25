@@ -74,6 +74,7 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Covered(on) => Act::Covered(*on),
         Command::Eval(source) => Act::Eval(source.clone()),
         Command::Contains(what) => Act::Contains(what.clone()),
+        Command::Leave => Act::Leave,
         _ => return None,
     })
 }
@@ -104,6 +105,7 @@ pub fn command(act: Act) -> Command {
         Act::Covered(on) => Command::Covered(on),
         Act::Eval(source) => Command::Eval(source),
         Act::Contains(what) => Command::Contains(what),
+        Act::Leave => Command::Leave,
     }
 }
 
@@ -129,6 +131,7 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Clipboard(text) => Tell::Clipboard(text),
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Contains(yes) => Tell::Contains(yes),
+        Update::Leave(yes) => Tell::Leave(yes),
         _ => return None,
     })
 }
