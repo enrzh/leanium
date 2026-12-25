@@ -668,10 +668,14 @@ fn an_ellipsis_comes_between_whole_letters() {
         ("Hi\\A \\2028\\2029Hi", "Hi Hi"),
         ("Hi \\D  \\9 Hi", "Hi Hi"),
         ("Hi Hi", "Hi Hi"),
+        ("\u{4f60}\\A \u{597d}", "\u{4f60}\u{597d}"),
+        ("\u{4f60} \\9 \u{597d}", "\u{4f60} \u{597d}"),
+        ("\u{4f60}\\A x", "\u{4f60} x"),
     ] {
         let style = format!("width:{}px;text-overflow:\"{text}\"", one * 8.5);
         let (line, dots) = cut(&style, "abcdefghij");
-        assert_eq!((&*line, dots.as_deref()), ("abc", Some(want)), "{text}");
+        assert_eq!(dots.as_deref(), Some(want), "{text}");
+        assert!(!text.is_ascii() || line == "abc", "{text}: {line}");
     }
 }
 

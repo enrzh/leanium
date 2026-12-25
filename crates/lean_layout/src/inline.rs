@@ -3036,7 +3036,8 @@ fn letter_ends<'t>(text: &'t str, base: u32, e: &Entry) -> impl Fn(&u32) -> bool
 }
 
 /// What stands for the rest of a line has no lines itself: white space and line
-/// breaks of all kinds are one space, as in a text that wraps.
+/// breaks of all kinds are one space, as in a text that wraps. Between Chinese or
+/// Japanese characters a break is nothing (CSS Text 3, section 4.1.3).
 fn in_one_line(s: &ThinStr) -> ThinStr {
     let breaks = |c: char| matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{2028}' | '\u{2029}');
     let odd = |c: char| c != ' ' && breaks(c);
@@ -3044,12 +3045,18 @@ fn in_one_line(s: &ThinStr) -> ThinStr {
         return s.clone();
     }
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if !breaks(c) {
-            out.push(c);
-        } else if !out.ends_with(' ') {
+    let mut rest = &**s;
+    while let Some(at) = rest.find(breaks) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        rest = from.trim_start_matches(breaks);
+        let gap = &from[..from.len() - rest.len()];
+        let ends = |c: Option<char>| c.is_some_and(crate::words::is_wide);
+        let nothing = gap.contains(|c| odd(c) && c != '\t') && ends(out.chars().next_back()) && ends(rest.chars().next());
+        if !nothing {
             out.push(' ');
         }
     }
+    out.push_str(rest);
     out.as_str().into()
 }
