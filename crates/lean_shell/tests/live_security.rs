@@ -566,8 +566,72 @@ fn mixed_content_after_the_load() {
     assert_eq!(secure.urls(), ["GET https://a.test/", "GET https://a.test/own.js"]);
 }
 
+/// `http://a.test` and `https://a.test` are two origins, also when a request goes from one
+/// to the other because the host wants that (HSTS).
+#[test]
+fn hosts_that_want_https_are_other_origins() {
+    let page = format!(
+        "{SAY}<button id=b>go</button><script>b.onclick = () => {{
+          say('own', fetch('/closed'));
+          say('with', fetch('/closed', {{ credentials: 'include' }}));
+          say('open', fetch('/open').then(r => r.text()).then(t => {{ if (t !== 'open') throw Error(t); }}));
+          say('around', fetch('http://b.test/around'));
+          say('opaque', fetch('/any', {{ mode: 'no-cors', credentials: 'include' }}).then(r => {{ if (r.type !== 'opaque') throw Error(r.type); }}));
+        }};</script>"
+    );
+    let handler = move |r: &Seen| match r.url.rsplit('/').next() {
+        Some("") => html("", &page),
+        Some("open") => open_to_all("text/plain", "open"),
+        Some("around") => (302, "location: http://a.test/closed\naccess-control-allow-origin: *".into(), String::new()),
+        _ => (200, "content-type: text/plain".into(), "secret".into()),
+    };
+    let jar = Arc::new(MemoryCookieJar::new());
+    let (client, secure, plain) = secure_world_where(handler, Some(jar.clone()), |host, port| host == "a.test" && port == 443);
+    let host = lean_style::Url::parse("https://a.test/").unwrap();
+    for cookie in ["strict=1; Secure; SameSite=Strict", "none=1; Secure; SameSite=None"] {
+        assert!(jar.set_from_script(&host, cookie));
+    }
+    visit(&client, &Navigation::to("http://a.test/"), |p| {
+        assert_eq!(p.eval("location.href"), "http://a.test/");
+        plain.take();
+        // Another tab was there meanwhile.
+        client.profile().hsts_note(&host, "max-age=100");
+        p.click("b");
+        p.settle();
+        const NO: &str = "Failed to fetch: network error";
+        assert_eq!(p.eval("log.sort().join(';')"), format!("around {NO};opaque ok;open ok;own {NO};with {NO}"));
+    });
+    assert_eq!(plain.urls(), ["GET http://b.test/around"]);
+    let mut seen: Vec<String> = secure.take().iter().map(|r| format!("{} {} {}", r.url, r.header("origin"), r.header("cookie"))).collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "https://a.test/any - none=1",
+            "https://a.test/closed http://a.test -",
+            "https://a.test/closed http://a.test none=1",
+            "https://a.test/closed null -",
+            "https://a.test/open http://a.test -",
+        ]
+    );
+    // The page itself goes there too from now on, with all of its cookies.
+    visit(&client, &Navigation::to("http://a.test/"), |p| assert_eq!(p.eval("location.href"), "https://a.test/"));
+    assert!(plain.take().is_empty());
+    let cookies = secure.take()[0].header("cookie").to_owned();
+    assert!(cookies.contains("strict=1") && cookies.contains("none=1"), "{cookies}");
+}
+
 /// `https://a.test`, and a plain server for all other names.
 fn secure_world(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> (Arc<Client>, Server, Server) {
+    secure_world_where(handler, None, |host, _| host == "a.test")
+}
+
+/// `secure` says for which host and port the server with the certificate of `a.test` answers.
+fn secure_world_where(
+    handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+    jar: Option<Arc<MemoryCookieJar>>,
+    secure_at: fn(&str, u16) -> bool,
+) -> (Arc<Client>, Server, Server) {
     let handler: Handler = Arc::new(handler);
     let key = rcgen::generate_simple_self_signed(vec!["a.test".to_owned()]).unwrap();
     let cert = key.cert.der().clone();
@@ -584,8 +648,9 @@ fn secure_world(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> (Ar
     let (s, p) = (secure.addr, plain.addr);
     let client = Arc::new(Client::new(ClientConfig {
         cache_budget_bytes: 0,
+        cookie_jar: jar.map(|jar| jar as Arc<dyn lean_net::CookieJar>),
         test_root_certs: vec![cert.to_vec()],
-        test_resolver: Some(Arc::new(move |host, _| Some(vec![if host == "a.test" { s } else { p }]))),
+        test_resolver: Some(Arc::new(move |host, port| Some(vec![if secure_at(host, port) { s } else { p }]))),
         ..ClientConfig::default()
     }));
     (client, secure, plain)

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use common::{http, serve, TestServer};
 use lean_net::{
     AddressPolicy, AddressSpace, CacheOutcome, ClearWhat, Client, ClientConfig, CookieJar, MemoryCookieJar, OnLocked, Profile, ProfileError, ProfileMode,
-    ProfileOptions, Request,
+    ProfileOptions, RedirectMode, Request,
 };
 use url::Url;
 
@@ -952,6 +952,9 @@ fn hsts_upgrade_rules() {
     assert_eq!(p.hsts_upgrade(&u("http://secure.example:8080/")).unwrap().as_str(), "https://secure.example:8080/");
     assert_eq!(p.hsts_upgrade(&u("http://a.b.secure.example/")).unwrap().as_str(), "https://a.b.secure.example/");
     assert!(p.hsts_upgrade(&u("https://secure.example/")).is_none());
+    assert_eq!(p.hsts_upgrade(&u("ws://secure.example/s")).unwrap().as_str(), "wss://secure.example/s");
+    assert!(p.hsts_upgrade(&u("wss://secure.example/")).is_none());
+    assert!(p.hsts_upgrade(&u("ws://insecure.example/")).is_none());
     assert!(p.hsts_upgrade(&u("http://insecure.example/")).is_none());
     assert!(p.hsts_upgrade(&u("http://notsecure.example/")).is_none());
     p.hsts_note(&u("https://127.0.0.1/"), "max-age=1000");
@@ -964,7 +967,7 @@ fn hsts_upgrade_rules() {
     p.hsts_note(&u("https://bad.example/"), "includeSubDomains");
     p.hsts_note(&u("https://bad.example/"), "max-age=5; max-age=6");
     assert!(!p.is_hsts_host("bad.example"));
-    assert_eq!(p.stats().hsts_upgrades, 4);
+    assert_eq!(p.stats().hsts_upgrades, 5);
 }
 
 #[test]
@@ -1100,6 +1103,35 @@ fn hsts_end_to_end_over_tls_persisted_and_applied_to_redirects() {
     }
     let p = reopen(&dir, fast()).unwrap();
     assert!(!p.is_hsts_host("hsts.test"), "the deletion was persisted");
+}
+
+/// Who judges every hop has judged the `http` URL: what the client upgrades is of another site.
+#[test]
+fn an_upgrade_by_the_client_widens_nothing() {
+    let (addr, cert, _) = tls_server(|_, _| {
+        let set = |v: &str| ("Set-Cookie".to_string(), v.to_string());
+        (200, vec![set("strict=1; SameSite=Strict; Secure"), set("none=1; SameSite=None; Secure")], b"x".to_vec())
+    });
+    let port = addr.port();
+    for (scheme, redirects, want) in [
+        ("http", RedirectMode::Manual, "none=1"),
+        ("https", RedirectMode::Manual, "strict=1; none=1"),
+        ("http", RedirectMode::Follow, "strict=1; none=1"),
+    ] {
+        let p = Profile::ephemeral();
+        p.hsts_note(&Url::parse("https://hsts.test/").unwrap(), "max-age=100");
+        let c = Client::new(ClientConfig {
+            profile: Some(p.clone()),
+            cookie_jar: Some(p.cookie_jar()),
+            test_root_certs: vec![cert.clone()],
+            test_resolver: Some(Arc::new(move |_: &str, _| Some(vec![addr]))),
+            ..ClientConfig::default()
+        });
+        let r = c.fetch(&Request { redirects, ..Request::get(format!("{scheme}://hsts.test:{port}/")) }).unwrap();
+        assert_eq!(r.final_url, format!("https://hsts.test:{port}/"));
+        let kept = p.cookie_jar().cookies_for(&Url::parse("https://hsts.test/").unwrap());
+        assert_eq!(kept.as_deref(), Some(want), "{scheme} {redirects:?}");
+    }
 }
 
 #[test]

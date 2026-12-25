@@ -811,10 +811,13 @@ impl Profile {
 
     /// The https version of `url` if its host is a known HSTS host (RFC 6797 section 8.3: scheme
     /// `https`, port 80 becomes 443, other ports stay), else `None`. Never for IP addresses.
+    /// `ws` becomes `wss` likewise.
     pub fn hsts_upgrade(&self, url: &Url) -> Option<Url> {
-        if url.scheme() != "http" {
-            return None;
-        }
+        let secure = match url.scheme() {
+            "http" => "https",
+            "ws" => "wss",
+            _ => return None,
+        };
         let host = match url.host()? {
             url::Host::Domain(d) => d,
             _ => return None,
@@ -823,7 +826,7 @@ impl Profile {
             return None;
         }
         let mut u = url.clone();
-        u.set_scheme("https").ok()?;
+        u.set_scheme(secure).ok()?;
         self.st().upgrades.fetch_add(1, Ordering::Relaxed);
         Some(u)
     }

@@ -430,7 +430,7 @@ fn run(
     let asked = url.clone();
     let mut unfollowed = false;
     let (response, exposed) = loop {
-        upgrade(page, &mut url, request.destination)?;
+        upgrade(client, page, &mut url, request.destination)?;
         let subject = CspSubject {
             nonce: &request.nonce,
             integrity: request.integrity.first().map_or("", String::as_str),
@@ -532,6 +532,7 @@ fn run(
 
         // Decides by the status and the headers.
         let judge = |response: &Response| {
+            answers_for(response, &url)?;
             timed.set(timed.get() && allows_timing(response, own, &own_name));
             if cors {
                 cors_check(response, &origin, include).map_err(Failure::Refused)?;
@@ -620,7 +621,7 @@ fn run(
             }
             Verdict::Last { exposed, .. } => break (response, exposed),
         };
-        let next = next.map_err(Failure::Network)?;
+        let mut next = next.map_err(Failure::Network)?;
         redirects += 1;
         if redirects > MAX_REDIRECTS {
             return Err(NetError::TooManyRedirects.into());
@@ -628,6 +629,8 @@ fn run(
         if !matches!(next.scheme(), "http" | "https") {
             return refuse(format!("redirected to a {}: URL", next.scheme()));
         }
+        // What goes along is decided by where it really goes.
+        upgrade(client, page, &mut next, request.destination)?;
         if has_credentials(&next) && (cors || (request.mode == RequestMode::Cors && !own.is_origin_of(&next))) {
             return refuse("redirected to a URL with a user name or password");
         }
@@ -692,7 +695,12 @@ fn has_credentials(url: &Url) -> bool {
 /// Mixed Content: on a secure page, images and media are fetched over https instead, and
 /// everything else that is not secure is refused. With
 /// `upgrade-insecure-requests` all of it is upgraded.
-fn upgrade(page: &PageSecurity, url: &mut Url, destination: Destination) -> Result<(), Failure> {
+///
+/// What remains goes over https too if the host has asked for that (HSTS), and from
+/// here on counts as what it is then: of another origin than an insecure page.
+/// Mixed content is judged before that, as in the Fetch standard, so that a
+/// secure page cannot find out which hosts have asked.
+fn upgrade(client: &Client, page: &PageSecurity, url: &mut Url, destination: Destination) -> Result<(), Failure> {
     if url.scheme() != "http" {
         return Ok(());
     }
@@ -705,6 +713,17 @@ fn upgrade(page: &PageSecurity, url: &mut Url, destination: Destination) -> Resu
         page.warn(format!("{}: fetched over https instead of http", short(url.as_str())));
     } else if mixed {
         return refuse("mixed content: the page is secure, the resource is not");
+    } else if let Some(secure) = client.profile().hsts_upgrade(url) {
+        *url = secure;
+    }
+    Ok(())
+}
+
+/// Refuses an answer over https to a request that was judged as one over http:
+/// the client has just learned that the host wants that.
+fn answers_for(response: &Response, url: &Url) -> Result<(), Failure> {
+    if url.scheme() == "http" && response.final_url.starts_with("https:") {
+        return refuse("the host is only to be asked over https");
     }
     Ok(())
 }
@@ -955,6 +974,7 @@ impl Preflight<'_> {
             header("Referer", r);
         }
         let response = client.fetch(&req)?;
+        answers_for(&response, self.url)?;
         cors_check(&response, self.origin, self.include).map_err(|e| Failure::Refused(format!("preflight: {e}")))?;
         if !(200..300).contains(&response.status) {
             return refuse(format!("preflight: CORS: HTTP {}", response.status));
@@ -980,6 +1000,33 @@ impl Preflight<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_that_want_https() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        let client = Client::new(lean_net::ClientConfig::default());
+        client.profile().hsts_note(&url("https://a.test/"), "max-age=100");
+        // page, policy, destination, URL, what becomes of it
+        let cases = [
+            ("http://a.test/", "", Destination::Connect, "http://a.test/x", Some("https://a.test/x")),
+            ("http://a.test/", "", Destination::Connect, "http://b.test/x", Some("http://b.test/x")),
+            // As if nobody knew the host.
+            ("https://c.test/", "", Destination::Connect, "http://a.test/x", None),
+            ("https://c.test/", "", Destination::Image, "http://a.test/x", Some("https://a.test/x")),
+            ("https://c.test/", "upgrade-insecure-requests", Destination::Connect, "http://b.test/x", Some("https://b.test/x")),
+        ];
+        for (page, policy, destination, to, want) in cases {
+            let headers = [("content-security-policy".to_owned(), policy.to_owned())];
+            let page = PageSecurity::new(&url(page), &headers, None);
+            let mut to = url(to);
+            let got = upgrade(&client, &page, &mut to, destination).ok().map(|()| to.to_string());
+            assert_eq!(got.as_deref(), want);
+        }
+        let from = |s: &str| Response { status: 200, headers: vec![], body: vec![], final_url: s.into(), mime: String::new(), charset: None };
+        assert!(answers_for(&from("https://a.test/"), &url("http://a.test/")).is_err());
+        assert!(answers_for(&from("http://a.test/"), &url("http://a.test/")).is_ok());
+        assert!(answers_for(&from("https://a.test/"), &url("https://a.test/")).is_ok());
+    }
 
     #[test]
     fn header_rules() {

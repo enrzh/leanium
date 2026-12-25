@@ -405,15 +405,28 @@ impl MemoryCookieJar {
             None
         };
         let mut j = self.jar();
+        // RFC 6265bis section 5.7: an insecure origin must not set a cookie that overwrites a
+        // `Secure` one, or stands beside it wherever it is sent.
+        if !secure_origin {
+            let shadows = |k: &CookieInfo| {
+                k.secure
+                    && k.name == parsed.name
+                    && k.partition == partition
+                    && (domain_match(&parsed.domain, &k.domain, false) || domain_match(&k.domain, &parsed.domain, false))
+                    && path_match(&parsed.path, &k.path)
+            };
+            if j.cookies.iter().any(|c| shadows(&c.info) && !expired(&c.info, now)) {
+                return false;
+            }
+        }
         let same = |c: &Stored| {
             c.info.partition == partition && c.info.name == parsed.name && c.info.domain == parsed.domain && c.info.host_only == parsed.host_only && c.info.path == parsed.path
         };
         let existing = j.cookies.iter().position(same);
         let mut dirty = parsed.expires.is_some();
         if let Some(i) = existing {
-            let old = &j.cookies[i].info;
-            // An insecure origin must not overwrite a Secure cookie; scripts must not overwrite HttpOnly.
-            if (old.secure && !secure_origin && !parsed.secure) || (from_script && old.http_only) {
+            // Scripts must not overwrite HttpOnly.
+            if from_script && j.cookies[i].info.http_only {
                 return false;
             }
         }
@@ -999,6 +1012,41 @@ mod tests {
         assert!(jar.store_at(&https, "__Host-z=1; Secure; Path=/", false, t(NOW)));
         // Script-visible view excludes HttpOnly.
         assert_eq!(jar.cookies_for_script(&https).as_deref(), Some("__Secure-x=1; __Host-z=1"));
+    }
+
+    #[test]
+    fn insecure_origins_cannot_shadow_secure_cookies() {
+        // Set over https, set over http, whether that is allowed.
+        let cases = [
+            // The other way round between host and domain, up and down.
+            (("https://a.test/", "s=1; Secure; Path=/"), ("http://a.test/", "s=2; Domain=a.test; Path=/"), false),
+            (("https://a.test/", "s=1; Secure; Domain=a.test; Path=/"), ("http://a.test/", "s=2; Path=/"), false),
+            (("https://a.test/", "s=1; Secure; Domain=a.test; Path=/"), ("http://b.a.test/", "s=2; Path=/"), false),
+            (("https://b.a.test/", "s=1; Secure; Path=/"), ("http://c.a.test/", "s=2; Domain=a.test; Path=/"), false),
+            (("https://b.a.test/", "s=1; Secure; Path=/"), ("http://c.a.test/", "s=2; Path=/"), true),
+            (("https://a.test/", "s=1; Secure; Path=/"), ("http://ba.test/", "s=2; Path=/"), true),
+            // The paths of the draft.
+            (("https://a.test/", "s=1; Secure; Path=/login"), ("http://a.test/", "s=2; Path=/login"), false),
+            (("https://a.test/", "s=1; Secure; Path=/login"), ("http://a.test/", "s=2; Path=/login/en"), false),
+            (("https://a.test/", "s=1; Secure; Path=/login"), ("http://a.test/", "s=2; Path=/"), true),
+            (("https://a.test/", "s=1; Secure; Path=/login"), ("http://a.test/", "s=2; Path=/foo"), true),
+            // Another name, no `Secure`, a secure origin.
+            (("https://a.test/", "s=1; Secure; Path=/"), ("http://a.test/", "S=2; Path=/x"), true),
+            (("https://a.test/", "s=1; Path=/"), ("http://a.test/", "s=2; Path=/x"), true),
+            (("https://a.test/", "s=1; Secure; Path=/"), ("https://a.test/", "s=2; Path=/x"), true),
+        ];
+        for ((at, first), (by, second), allowed) in cases {
+            for script in [false, true] {
+                let jar = MemoryCookieJar::new();
+                assert!(jar.store_at(&u(at), first, false, t(NOW)));
+                assert_eq!(jar.store_at(&u(by), second, script, t(NOW)), allowed, "{first} at {at}, then {second} at {by}");
+            }
+        }
+        // Not to delete it either, but one that has ended is none.
+        let jar = MemoryCookieJar::new();
+        assert!(jar.store_at(&u("https://a.test/"), "s=1; Secure; Path=/; Max-Age=10", false, t(NOW)));
+        assert!(!jar.store_at(&u("http://a.test/"), "s=; Path=/x; Max-Age=0", false, t(NOW)));
+        assert!(jar.store_at(&u("http://a.test/"), "s=2; Path=/", false, t(NOW + 11)));
     }
 
     #[test]

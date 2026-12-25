@@ -657,9 +657,14 @@ impl Client {
         let mut http_url = url.clone();
         let _ = http_url.set_scheme(if scheme == "wss" { "https" } else { "http" });
         let mut secure = scheme == "wss";
+        let mut cookies = req.cookies;
         if let Some(up) = self.profile.hsts_upgrade(&http_url) {
             http_url = up;
             secure = true;
+            // Who asked for `ws` was judged as of the insecure site, which is another one.
+            if cookies != RequestCookies::Omit {
+                cookies = RequestCookies::Send(CookieContext::CrossSiteSubresource);
+            }
         }
         let _ = url.set_scheme(if secure { "wss" } else { "ws" });
         for p in &req.protocols {
@@ -710,7 +715,7 @@ impl Client {
             protocols: req.protocols.clone(),
             origin: req.origin.clone(),
             headers: req.headers.clone(),
-            cookies: req.cookies,
+            cookies,
             cookie_partition: req.cookie_partition.clone(),
             cookie_header: req.cookie_header.clone(),
             addresses: req.addresses,
@@ -1703,6 +1708,19 @@ mod tests {
             let _ = sha1(&vec![7u8; n]);
         }
         assert_eq!(accept_for("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn an_upgraded_socket_is_of_another_site() {
+        let profile = crate::Profile::ephemeral();
+        profile.hsts_note(&Url::parse("https://a.test/").unwrap(), "max-age=100");
+        let c = Client::new(crate::ClientConfig { profile: Some(profile), ..crate::ClientConfig::default() });
+        let plan = |url: &str, cookies| c.ws_plan(&WsRequest { cookies, ..WsRequest::new(url) }).map(|p| (p.display_url, p.cookies)).unwrap();
+        let (same, cross) = (RequestCookies::Send(CookieContext::SameSite), RequestCookies::Send(CookieContext::CrossSiteSubresource));
+        assert_eq!(plan("ws://a.test/x", same), ("wss://a.test/x".to_string(), cross));
+        assert_eq!(plan("ws://a.test/x", RequestCookies::Omit).1, RequestCookies::Omit);
+        assert_eq!(plan("wss://a.test/x", same).1, same);
+        assert_eq!(plan("ws://b.test/x", same), ("ws://b.test/x".to_string(), same));
     }
 
     #[test]

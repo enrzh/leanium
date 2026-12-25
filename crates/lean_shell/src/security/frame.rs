@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use lean_js::Sandbox;
-use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Request, RequestCookies, Response};
+use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Profile, Request, RequestCookies, Response};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
@@ -157,22 +157,26 @@ impl Embedding {
     }
 
     /// Whether the frame may show what is at `url`; it is changed if the page
-    /// has its requests upgraded. Asked again after each redirect, with the URL
-    /// that it came `from` at first.
-    pub(super) fn admit(&self, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
+    /// has its requests upgraded, or the host is known in `profile` to want that.
+    /// Asked again after each redirect, with the URL that it came `from` at first.
+    pub(super) fn admit(&self, profile: &Profile, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
         let asked = url.clone();
-        self.judge(url, from).inspect_err(|why| {
+        self.judge(profile, url, from).inspect_err(|why| {
             self.by.warn(format!("a frame with {}: {why}", short(asked.as_str())));
         })
     }
 
-    fn judge(&self, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
+    fn judge(&self, profile: &Profile, url: &mut Url, from: Option<&Url>) -> Result<(), String> {
         if url.scheme() == "http" && !is_trustworthy(url) {
             if self.by.upgrades_requests() {
                 url.set_scheme("https").map_err(|()| "mixed content".to_owned())?;
             } else if self.framing.secure {
                 return Err("mixed content: the page is secure, the frame is not".into());
             }
+        }
+        // After the rule for mixed content, as for other requests.
+        if let Some(secure) = profile.hsts_upgrade(url) {
+            *url = secure;
         }
         match url.scheme() {
             "http" | "https" | "data" => {}
@@ -423,10 +427,15 @@ mod tests {
         let inside = |at: &str, csp: &str, to: &str| {
             let mut to = url(to);
             let e = Embedding::new(&page(at, csp), None);
-            e.admit(&mut to, None).map(|()| to.to_string()).unwrap_or_default()
+            let known = Profile::ephemeral();
+            known.hsts_note(&url("https://safe.test/"), "max-age=100");
+            e.admit(&known, &mut to, None).map(|()| to.to_string()).unwrap_or_default()
         };
         assert_eq!(inside("https://a.test/", "", "https://b.test/"), "https://b.test/");
         assert_eq!(inside("https://a.test/", "", "http://b.test/"), "");
+        assert_eq!(inside("https://a.test/", "", "http://safe.test/"), "", "nor does the page learn that it is known");
+        assert_eq!(inside("http://a.test/", "", "http://safe.test/x"), "https://safe.test/x");
+        assert_eq!(inside("http://a.test/", "frame-src https:", "http://safe.test/x"), "https://safe.test/x");
         assert_eq!(inside("https://a.test/", "upgrade-insecure-requests", "http://b.test/"), "https://b.test/");
         assert_eq!(inside("https://a.test/", "", "file:///etc/passwd"), "");
         assert_eq!(inside("https://a.test/", "", "javascript:x"), "");
@@ -498,7 +507,7 @@ mod tests {
         let blob = url("blob:null/1");
         for (around, maker) in [(&file, &file), (&outer, &file), (&outer, &b(true))] {
             let e = Embedding::new(around, None).made_by(maker, Some(&blob));
-            assert!(e.admit(&mut url("file:///x/secret.html"), None).is_err());
+            assert!(e.admit(&Profile::ephemeral(), &mut url("file:///x/secret.html"), None).is_err());
             let doc = e.inline(blob.clone(), blob.clone());
             assert!(doc.origin().is_opaque() && doc.origin() != maker.origin() && doc.origin() != around.origin() && !doc.local);
             assert_eq!(doc.policies().len(), maker.policies().len());
@@ -533,9 +542,9 @@ mod tests {
         assert!(again.is_third_party());
         assert_eq!(again.cache_site(), "https://a.test|https://a.test");
         // Their sockets have the cookies that their requests have.
-        let socket = b.socket_request("wss://b.test/", Vec::new()).unwrap();
+        let socket = b.socket_request(&Profile::ephemeral(), "wss://b.test/", Vec::new()).unwrap();
         assert_eq!(socket.cookie_partition, Some(CookiePartition::third_party("https://a.test")));
-        let own = page("https://b.test/", "").socket_request("wss://b.test/", Vec::new()).unwrap();
+        let own = page("https://b.test/", "").socket_request(&Profile::ephemeral(), "wss://b.test/", Vec::new()).unwrap();
         assert_eq!(own.cookie_partition, None);
     }
 }
