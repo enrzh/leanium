@@ -15,6 +15,8 @@
 //!   process, with the [`Job`] of the thread.
 //! - `WindowSurface` is the picture of a window that the system shows without
 //!   a copy; only on macOS.
+//! - `watch_app` and `add_menus` (macOS) take what the system sends an
+//!   application: URLs and files to open, and the menu bar.
 //! - `watch_escape` (macOS) tells of the Escape key also when the input method keeps it.
 //! - [`ThreadClock`] tells other threads how much CPU time one has used.
 //! - [`available_parallelism`] is a thread-count helper.
@@ -30,6 +32,8 @@ mod crash;
 mod escape;
 mod fonts;
 mod frozen;
+#[cfg(target_os = "macos")]
+mod mac_app;
 mod motion;
 mod pages;
 mod pressure;
@@ -42,6 +46,8 @@ pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell
 pub use escape::{watch_escape, EscapeWatch};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
+#[cfg(target_os = "macos")]
+pub use mac_app::{add_menus, has_url_to_open, take_app_events, watch_app, AppEvent};
 pub use motion::reduces_motion;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
