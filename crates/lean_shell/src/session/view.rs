@@ -14,7 +14,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -953,6 +953,14 @@ impl JsHost for LiveHost {
 
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
         self.shell.media_open(view, request)
+    }
+
+    fn media_source_supports(&mut self, mime: &str) -> bool {
+        self.shell.media_source_supports(mime)
+    }
+
+    fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
+        self.shell.media_source(id, order)
     }
 
     fn media_play(&mut self, id: MediaId) {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -322,6 +322,14 @@ impl JsHost for Relay {
 
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
         self.0.borrow_mut().media_open(view, request)
+    }
+
+    fn media_source_supports(&mut self, mime: &str) -> bool {
+        self.0.borrow_mut().media_source_supports(mime)
+    }
+
+    fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
+        self.0.borrow_mut().media_source(id, order)
     }
 
     fn media_play(&mut self, id: MediaId) {

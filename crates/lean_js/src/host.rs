@@ -16,7 +16,7 @@ use crate::databases::Databases;
 use crate::error::JsError;
 use crate::events::{Live, TopLayerKind};
 use crate::frames::{FrameId, FrameInit};
-use crate::media::{BlobData, ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport};
+use crate::media::{BlobData, ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, SourceAnswer, SourceOrder};
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
@@ -1224,6 +1224,21 @@ pub trait JsHost {
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
         let _ = (view, request);
         false
+    }
+
+    /// Whether script can feed media of this type through a `MediaSource`. The
+    /// answer has to be right: what is claimed here is decoded.
+    fn media_source_supports(&mut self, mime: &str) -> bool {
+        let _ = mime;
+        false
+    }
+
+    /// Script changes, or asks about, the `MediaSource` of a player that was
+    /// opened with [`MediaRequest::feeds`]. Unlike with the other calls, script
+    /// waits for the answer.
+    fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
+        let _ = (id, order);
+        SourceAnswer::Refused
     }
 
     /// Play from the current position as soon as possible.

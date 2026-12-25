@@ -75,7 +75,7 @@
           paused: true, plays: false, autoplaying: true, ended: false, seeking: false, selecting: false, position: 0,
           startAt: 0, duration: NaN, rate: 1, defaultRate: 1, pitch: true, volume: 1,
           muted: ownAttr(el, 'muted') !== null, width: 0, height: 0, buffered: [], seekable: null, played: [],
-          promises: [], due: new Set(), hasData: false, source: null, ticked: -Infinity, inside: false,
+          promises: [], due: new Set(), hasData: false, feed: null, source: null, ticked: -Infinity, inside: false,
         };
         states.set(el, s);
         if (untouched && (ownAttr(el, 'src') !== null || firstSource(el.firstElementChild) !== null)) select(el, s);
@@ -84,11 +84,14 @@
     };
     const tell = (s, what, ...args) => { if (s.id !== 0) rare(8).player(what, s.id, ...args); };
     const close = (s) => {
+      const { feed } = s;
       tell(s, CLOSE);
       s.id = 0;
+      s.feed = null;
+      feed?.detach();
     };
     const hold = (el, s) => {
-      const loads = s.selecting || (s.network === LOADS && s.ready < 4);
+      const loads = s.selecting || (s.network === LOADS && s.ready < 4 && s.feed === null);
       const held = loads || s.seeking || (!s.paused && !s.ended && s.error === null);
       if (held) busy.add(el);
       else busy.delete(el);
@@ -154,9 +157,20 @@
     const open = (el, s, url, type) => {
       s.src = url;
       const preload = ownAttr(el, 'autoplay') !== null || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
-      const blob = s.object === null ? undefined : internals.blobBytes(s.object);
-      s.id = rare(8).player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
+      // Only a page that has made a `MediaSource` has `feedOf`.
+      const feed = internals.feedOf?.(s.object ?? objectUrls.get(beforeHash(url)));
+      if (feed !== undefined) {
+        if (!feed.isFree()) return false;
+        s.id = rare(8).player(1, el, url, type, 2, undefined, true);
+      } else {
+        const blob = s.object === null ? undefined : internals.blobBytes(s.object);
+        s.id = rare(8).player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
+      }
       if (s.id === 0) return false;
+      if (feed !== undefined) {
+        s.feed = feed;
+        feed.attach(el, s);
+      }
       if (s.rate !== 1 || !s.pitch) tell(s, RATE, s.rate, s.pitch);
       if (s.muted || s.volume !== 1) tell(s, VOLUME, s.muted ? 0 : s.volume);
       if (!s.paused) tell(s, PLAY);
@@ -309,6 +323,7 @@
     // By the numbers in `media_update`.
     const updates = [
       function metadata(el, s, seconds, width, height) {
+        if (s.feed !== null) seconds = s.feed.duration(seconds);
         duration(el, s, seconds);
         size(el, s, width, height);
         become(el, s, Math.max(1, s.ready));
@@ -333,7 +348,8 @@
         s.ticked = now;
         event(el, s, 'timeupdate');
       },
-      duration,
+      // That of a `MediaSource` is known here first.
+      (el, s, value) => { if (s.feed === null) duration(el, s, value); },
       size,
       function buffered(el, s, ...list) {
         s.buffered = pairs(list);
@@ -413,7 +429,7 @@
       get currentSrc() { return stateOf(this).src; },
       get srcObject() { return stateOf(this).object; },
       set srcObject(v) {
-        if (v !== null && v !== undefined && !internals.isBlob(v)) throw new TypeError('the object cannot be played');
+        if (v !== null && v !== undefined && !internals.isBlob(v) && internals.feedOf?.(v) === undefined) throw new TypeError('the object cannot be played');
         const s = stateOf(this, false);
         s.object = v ?? null;
         load(this, s);
@@ -470,11 +486,14 @@
         s.pitch = !!v;
         tell(s, RATE, s.rate, s.pitch);
       },
-      get buffered() { return ranges(stateOf(this).buffered); },
+      get buffered() {
+        const s = stateOf(this);
+        return ranges(s.feed?.buffered() ?? s.buffered);
+      },
       get played() { return ranges(stateOf(this).played.sort((a, b) => a[0] - b[0])); },
       get seekable() {
         const s = stateOf(this);
-        return ranges(s.seekable ?? (s.ready > 0 && Number.isFinite(s.duration) ? [[0, s.duration]] : []));
+        return ranges(s.feed?.seekable() ?? s.seekable ?? (s.ready > 0 && Number.isFinite(s.duration) ? [[0, s.duration]] : []));
       },
       get preload() {
         const v = ownAttr(this, 'preload')?.toLowerCase();
@@ -526,7 +545,13 @@
         return internals.sessionAction?.(action, details) ?? false;
       },
     ];
-    return { host, members, stateOf, pictureState, decodePicture };
+    // For prelude_mse.js.
+    const fail = (el, s, code, message) => {
+      updates[10](el, s, code, message);
+      hold(el, s);
+    };
+    const parts = { ranges, pairs, duration, event, error: fail };
+    return { host, members, stateOf, pictureState, decodePicture, parts };
   };
   let mediaParts;
   const media = () => (mediaParts ??= makeMedia());

@@ -39,11 +39,12 @@ impl Source for Vec<u8> {
     }
 }
 
-/// What a [`Speaker`] plays.
+/// Something that makes samples for a [`Speaker`].
 pub trait Samples {
     /// 1 or 2.
     fn channels(&self) -> u32;
-    /// Fills `into` with interleaved samples; the number of frames, 0 at the end.
+    /// Fills `into` with interleaved samples; the number of frames, 0 if there
+    /// are none for now or no more.
     fn read(&mut self, into: &mut [i16]) -> usize;
 }
 
@@ -146,7 +147,7 @@ mod none {
             match self.0 {}
         }
         /// Takes the next samples if there is room.
-        pub fn fill(&mut self, _source: &mut impl super::Samples) {
+        pub fn fill(&mut self, _source: &mut dyn super::Samples) {
             match self.0 {}
         }
         /// Begins to play.
@@ -624,7 +625,7 @@ mod mac {
         }
 
         /// Gives the queue the next samples while it has room.
-        pub fn fill(&mut self, source: &mut impl super::Samples) {
+        pub fn fill(&mut self, source: &mut dyn super::Samples) {
             loop {
                 let buffer = {
                     // SAFETY: the box is alive.
@@ -634,7 +635,8 @@ mod mac {
                 };
                 let Some(buffer) = buffer else { return };
                 let frames = if source.channels() == self.channels {
-                    source.read(&mut self.scratch)
+                    let most = self.scratch.len() / self.channels as usize;
+                    source.read(&mut self.scratch).min(most)
                 } else {
                     0
                 };

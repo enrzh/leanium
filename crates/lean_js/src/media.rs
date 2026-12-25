@@ -108,6 +108,95 @@ pub struct MediaRequest {
     pub cross_origin: Option<String>,
     /// How much to load.
     pub preload: MediaPreload,
+    /// Nothing is loaded: script feeds it through a `MediaSource`, see
+    /// [`JsHost::media_source`](crate::JsHost::media_source).
+    pub feeds: bool,
+}
+
+/// How a `SourceBuffer` takes what is appended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BufferSettings {
+    /// `timestampOffset`, in seconds.
+    pub offset: f64,
+    /// Whether its `mode` is `sequence`.
+    pub sequence: bool,
+    /// `appendWindowStart` and `appendWindowEnd`, the latter perhaps infinite.
+    pub window: (f64, f64),
+}
+
+/// What script does with a `MediaSource` that is attached to a player. Buffers
+/// go by the numbers in [`SourceAnswer::Buffer`], times are in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceOrder {
+    /// A new buffer for media of this type.
+    Add(String),
+    /// The next bytes for a buffer.
+    Append {
+        /// Which one.
+        buffer: u32,
+        /// They need not end where a segment does.
+        bytes: Vec<u8>,
+        /// Where the element is: what is behind it may go if room is needed.
+        at: f64,
+    },
+    /// What is shown from `from` on and before `to` goes.
+    Remove {
+        /// Of which buffer.
+        buffer: u32,
+        /// Where it begins.
+        from: f64,
+        /// Where it ends, perhaps infinite.
+        to: f64,
+    },
+    /// Forget a segment that has not come completely.
+    Reset(u32),
+    /// What comes next is of another type.
+    Retype(u32, String),
+    /// Take it otherwise from now on. Refused in the middle of a segment.
+    Set(u32, BufferSettings),
+    /// What is in the buffer?
+    Buffered(u32),
+    /// The buffer is not needed any more.
+    Drop(u32),
+    /// How long the whole is.
+    Duration(f64),
+    /// Whether nothing more comes.
+    Ended(bool),
+}
+
+/// What the host says to a [`SourceOrder`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceAnswer {
+    /// It is done.
+    Done,
+    /// It cannot be done.
+    Refused,
+    /// There is no room, and nothing has changed.
+    Full,
+    /// The number of the new buffer, not 0.
+    Buffer(u32),
+    /// What is there, in order.
+    Ranges(Vec<(f64, f64)>),
+    /// The bytes have been read.
+    Appended(MediaAppended),
+}
+
+/// What came of a [`SourceOrder::Append`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaAppended {
+    /// It is no media of the right kind; what came before the damage is there.
+    pub damaged: bool,
+    /// Of an initialisation segment, if there was one: the duration, infinite
+    /// if it does not say.
+    pub duration: Option<f64>,
+    /// `timestampOffset` now.
+    pub offset: f64,
+    /// The end of the last sample of the buffer.
+    pub end: f64,
+    /// Whether it has pictures.
+    pub has_video: bool,
+    /// Whether it has sound.
+    pub has_audio: bool,
 }
 
 /// How much a player has at the current position.
@@ -559,8 +648,8 @@ fn image_state(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_uint32(state.map_or(0, |s| s as u32));
 }
 
-/// `player(1, element, url, type, preload, bytes)`: the number of a player, or
-/// 0 if the host cannot play it.
+/// `player(1, element, url, type, preload, bytes, feeds)`: the number of a
+/// player, or 0 if the host cannot play it.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_uint32(0);
     let Ok(element) = v8::Local::<v8::Object>::try_from(args.get(1)) else {
@@ -579,9 +668,11 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
                 maker: BlobMaker::Document,
             })
         }
+        Err(_) if args.get(6).is_true() => None,
         Err(_) => blob_of(scope, &url),
     };
-    if blob.is_none() && url.starts_with("blob:") {
+    let feeds = args.get(6).is_true();
+    if blob.is_none() && !feeds && url.starts_with("blob:") {
         return;
     }
     // Nothing may be borrowed: it can be an object of the page.
@@ -606,6 +697,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         mime,
         cross_origin: cross_origin.map(str::to_owned),
         preload,
+        feeds,
     };
     if shared.host.borrow_mut().media_open(&state.view(), request) {
         let element = v8::Weak::new(scope, element);
@@ -640,6 +732,93 @@ fn command(scope: Scope, args: Args, _rv: Ret) {
         Some(11) => host.media_volume(id, value),
         _ => {}
     }
+}
+
+/// Whether the host has a `MediaSource`.
+pub(crate) fn feeds(shared: &Shared) -> bool {
+    let film = "video/mp4; codecs=\"avc1.42E01E\"";
+    let host = shared.host.try_borrow_mut();
+    host.is_ok_and(|mut host| host.media_source_supports(film))
+}
+
+/// The most that one call appends.
+const MAX_APPEND: usize = 64 << 20;
+
+/// `player(12, id, what, …)`: a [`SourceOrder`] for a player, by the numbers
+/// below. The answer is `true`, `false` if it is refused, `null` if there is no
+/// room, a number, or a list.
+fn source(scope: Scope, args: Args, mut rv: Ret) {
+    let id = MediaId(args.get(1).uint32_value(scope).unwrap_or(0));
+    let what = args.get(2).uint32_value(scope).unwrap_or(u32::MAX);
+    let buffer = args.get(3).uint32_value(scope).unwrap_or(0);
+    let number = |scope: &mut v8::PinScope, i| args.get(i).number_value(scope).unwrap_or(0.0);
+    let order = match what {
+        0 => SourceOrder::Add(to_text(scope, args.get(3)).unwrap_or_default()),
+        1 => {
+            let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(4)) else {
+                return;
+            };
+            let len = view.byte_length();
+            let mut bytes = Vec::new();
+            if len > MAX_APPEND || bytes.try_reserve_exact(len).is_err() {
+                return rv.set_null();
+            }
+            bytes.resize(len, 0);
+            view.copy_contents(&mut bytes);
+            let at = number(scope, 5);
+            SourceOrder::Append { buffer, bytes, at }
+        }
+        2 => {
+            let (from, to) = (number(scope, 4), number(scope, 5));
+            SourceOrder::Remove { buffer, from, to }
+        }
+        3 => SourceOrder::Reset(buffer),
+        4 => SourceOrder::Retype(buffer, to_text(scope, args.get(4)).unwrap_or_default()),
+        5 => {
+            let offset = number(scope, 4);
+            let sequence = args.get(5).is_true();
+            let window = (number(scope, 6), number(scope, 7));
+            SourceOrder::Set(buffer, BufferSettings { offset, sequence, window })
+        }
+        6 => SourceOrder::Buffered(buffer),
+        7 => SourceOrder::Drop(buffer),
+        8 => SourceOrder::Duration(number(scope, 3)),
+        9 => SourceOrder::Ended(args.get(3).is_true()),
+        _ => return,
+    };
+    let answer = ffi::shared(scope).host.borrow_mut().media_source(id, order);
+    match answer {
+        SourceAnswer::Done => rv.set_bool(true),
+        SourceAnswer::Refused => rv.set_bool(false),
+        SourceAnswer::Full => rv.set_null(),
+        SourceAnswer::Buffer(n) => rv.set_uint32(n),
+        SourceAnswer::Ranges(ranges) => {
+            let list: Vec<v8::Local<v8::Value>> =
+                flat(&ranges).into_iter().map(|n| v8::Number::new(scope, n).into()).collect();
+            rv.set(v8::Array::new_with_elements(scope, &list).into());
+        }
+        SourceAnswer::Appended(done) => {
+            let list: [v8::Local<v8::Value>; 6] = [
+                v8::Boolean::new(scope, done.damaged).into(),
+                match done.duration {
+                    Some(duration) => v8::Number::new(scope, duration).into(),
+                    None => v8::null(scope).into(),
+                },
+                v8::Number::new(scope, done.offset).into(),
+                v8::Number::new(scope, done.end).into(),
+                v8::Boolean::new(scope, done.has_video).into(),
+                v8::Boolean::new(scope, done.has_audio).into(),
+            ];
+            rv.set(v8::Array::new_with_elements(scope, &list).into());
+        }
+    }
+}
+
+/// `player(13, type)`: `MediaSource.isTypeSupported`.
+fn source_support(scope: Scope, args: Args, mut rv: Ret) {
+    let mime = to_text(scope, args.get(1)).unwrap_or_default();
+    let host = &ffi::shared(scope).host;
+    rv.set_bool(host.borrow_mut().media_source_supports(&mime));
 }
 
 /// `player(2, type)`: 0 if it cannot be played, 1 for maybe, 2 for probably.
@@ -721,6 +900,8 @@ fn player(scope: Scope, args: Args, rv: Ret) {
         Some(3) => may_play(scope, args, rv),
         Some(4) => session(scope, args, rv),
         Some(5) => referrer(scope, args, rv),
+        Some(12) => source(scope, args, rv),
+        Some(13) => source_support(scope, args, rv),
         _ => command(scope, args, rv),
     }
 }

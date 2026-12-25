@@ -160,13 +160,15 @@
   const finish = () => {
     settle();
     if (workerPort !== undefined) return work().enterWorker(workerPort, workerName);
+    // Pages look whether it is there, and then go another way.
+    if (!takesSources) for (const name of ['MediaSource', 'SourceBuffer', 'SourceBufferList']) delete window[name];
     defineProperty(window, 'document', { configurable: false });
     defineProperty(window, 'top', { configurable: false });
   };
   const configure = () => {
     hideSharedMemory();
     heard = create(null);
-    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin] = native.environment();
+    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources] = native.environment();
     href = startUrl;
     splitUrl();
     followClock();

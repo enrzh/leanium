@@ -3,6 +3,8 @@
 //! table; those in fragments are read by [`fmp4`](crate::fmp4).
 //! Every number comes from the page: all reads are checked.
 
+use lean_sys::aac::Config;
+
 /// Boxes that are looked at in one place, and samples of a track.
 const MAX_BOXES: usize = 1024;
 pub(crate) const MAX_SAMPLES: usize = 500_000;
@@ -116,7 +118,7 @@ fn video(file: &[u8]) -> Video {
 
 /// The pictures of a file of `len` bytes, by the content of its `moov` box.
 pub(crate) fn video_of(moov: &[u8], len: usize) -> Video {
-    let Some((_, media)) = video_media(moov) else {
+    let Some((_, media)) = media_of(moov, b"vide") else {
         return Video::None;
     };
     if child(moov, b"mvex").is_some() {
@@ -128,14 +130,15 @@ pub(crate) fn video_of(moov: &[u8], len: usize) -> Video {
     }
 }
 
-/// The first video track of a `moov` box, and its `mdia` box.
-pub(crate) fn video_media(moov: &[u8]) -> Option<(&[u8], &[u8])> {
+/// The first track of a `moov` box of a kind, such as `vide` or `soun`, and its
+/// `mdia` box.
+pub(crate) fn media_of<'a>(moov: &'a [u8], kind: &[u8; 4]) -> Option<(&'a [u8], &'a [u8])> {
     boxes(moov)
         .filter(|b| b.0 == b"trak")
         .find_map(|(_, trak)| {
             let media = child(trak, b"mdia")?;
             // Version and flags, a zero, then the kind of the track.
-            (child(media, b"hdlr")?.get(8..12)? == b"vide").then_some((trak, media))
+            (child(media, b"hdlr")?.get(8..12)? == kind).then_some((trak, media))
         })
 }
 
@@ -250,6 +253,7 @@ pub(crate) fn scale(media: &[u8]) -> Option<f64> {
 }
 
 /// How the H.264 pictures of a track are coded.
+#[derive(Debug, PartialEq)]
 pub(crate) struct Avc {
     pub width: u32,
     pub height: u32,
@@ -295,6 +299,53 @@ pub(crate) fn avc(stbl: &[u8]) -> Option<Avc> {
         sps,
         pps,
     })
+}
+
+/// How the AAC sound of a track is coded; `None` for another codec.
+pub(crate) fn aac(stbl: &[u8]) -> Option<Config> {
+    let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
+    if kind != b"mp4a" {
+        return None;
+    }
+    // Files of QuickTime have more fields here.
+    let more = if number(entry, 8, 2)? == 1 { 16 } else { 0 };
+    // Version and flags, then descriptors in each other: that of the stream,
+    // of its decoder, and what this one needs.
+    let stream = descriptor(child(entry.get(28 + more..)?, b"esds")?.get(4..)?, 3)?;
+    let flags = *stream.get(2)?;
+    let mut at = 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*stream.get(at)?);
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let decoder = descriptor(stream.get(at..)?, 4)?;
+    // MPEG-4 audio, or AAC of MPEG-2 with low complexity.
+    if !matches!(decoder.first()?, 0x40 | 0x67) {
+        return None;
+    }
+    Config::parse(descriptor(decoder.get(13..)?, 5)?)
+}
+
+/// The content of the descriptor that `data` begins with (ISO/IEC 14496-1,
+/// 8.3.3), if it has this tag.
+fn descriptor(data: &[u8], tag: u8) -> Option<&[u8]> {
+    if *data.first()? != tag {
+        return None;
+    }
+    let mut len = 0;
+    for i in 1..=4 {
+        let byte = *data.get(i)?;
+        len = len << 7 | usize::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return data.get(i + 1..(i + 1).checked_add(len)?);
+        }
+    }
+    None
 }
 
 impl Avc {

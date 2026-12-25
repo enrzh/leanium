@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue, MediaId, MediaRequest, MediaSupport,
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue, MediaId, MediaRequest, MediaSupport, SourceAnswer,
+    SourceOrder,
 };
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
@@ -41,6 +42,7 @@ use crate::frames::{windows, Frames, Place};
 use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::media::MediaOrder;
+use crate::mse::Stock;
 use crate::page::ResourceError;
 use crate::past::Past;
 use crate::pictures::{self, Asks, Pictures};
@@ -148,6 +150,9 @@ impl Boxes {
     }
 }
 
+/// Players of a document that script feeds at once.
+const MAX_STOCKS: usize = 16;
+
 /// Lives in both the host and the script driver.
 pub(crate) struct Services {
     /// What the document allows. Every host asks here, whether the page is
@@ -201,6 +206,8 @@ pub(crate) struct Services {
     pub sockets: Vec<SocketOrder>,
     /// What script does with the players of `<audio>`.
     pub media: Vec<MediaOrder>,
+    /// What it feeds those of a `MediaSource` with.
+    pub stocks: HashMap<MediaId, Arc<Stock>>,
     /// Scripts that workers need.
     pub worker_scripts: Vec<WorkerRequest>,
     /// What came with the scripts of workers from the network.
@@ -569,6 +576,7 @@ impl Services {
             aborted: Vec::new(),
             sockets: Vec::new(),
             media: Vec::new(),
+            stocks: HashMap::new(),
             worker_scripts: Vec::new(),
             worker_pages: HashMap::new(),
             bell: Bell::default(),
@@ -1346,8 +1354,34 @@ impl JsHost for ShellHost {
 
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
         let film = view.document.tag(request.element) == Some(lean_dom::atoms::VIDEO);
-        self.services.borrow_mut().media.push(MediaOrder::Open(request, film));
+        let services = &mut *self.services.borrow_mut();
+        let stock = request.feeds.then(Arc::<Stock>::default);
+        if let Some(stock) = &stock {
+            if services.stocks.len() >= MAX_STOCKS {
+                return false;
+            }
+            services.stocks.insert(request.id, stock.clone());
+        }
+        services.media.push(MediaOrder::Open(request, film, stock));
         true
+    }
+
+    fn media_source_supports(&mut self, mime: &str) -> bool {
+        crate::mse::supports(mime)
+    }
+
+    // Script wants the answer at once; the player hears of it afterwards.
+    fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
+        let services = &mut *self.services.borrow_mut();
+        let Some(stock) = services.stocks.get(&id) else {
+            return SourceAnswer::Refused;
+        };
+        let asks = matches!(order, SourceOrder::Buffered(_));
+        let answer = stock.order(order);
+        if !asks {
+            services.media.push(MediaOrder::Fed(id));
+        }
+        answer
     }
 
     fn media_play(&mut self, id: MediaId) {
@@ -1371,7 +1405,9 @@ impl JsHost for ShellHost {
     }
 
     fn media_close(&mut self, id: MediaId) {
-        self.services.borrow_mut().media.push(MediaOrder::Close(id));
+        let services = &mut *self.services.borrow_mut();
+        services.stocks.remove(&id);
+        services.media.push(MediaOrder::Close(id));
     }
 
     fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
