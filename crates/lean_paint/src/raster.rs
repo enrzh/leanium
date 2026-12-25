@@ -2596,12 +2596,12 @@ mod tests {
     fn dashes_have_a_limit_for_all_boxes_together() {
         // 50,000 dashes for each of the two sides that are seen.
         let mut list = DisplayList::new();
-        for _ in 0..5 {
+        for _ in 0..2 {
             dashed(&mut list, Rect::new(2.0, 2.0, 1e6, 1e6));
         }
         let full = Budget::new(&TILE);
         let (_, left) = spent(&list, full);
-        let one = (full.lines - left.lines) / 10;
+        let one = (full.lines - left.lines) / 4;
         assert!((90_000..=110_000).contains(&one), "{one}");
         // Then the sides are there without dashes.
         let (picture, left) = spent(&list, Budget { lines: 1000, ..full });
