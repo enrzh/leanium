@@ -92,8 +92,8 @@ impl Budget {
         // More for a picture of a whole page, which is many tiles at once.
         let times = 1 + (pixels_in(region) >> 22);
         Self {
-            lines: MAX_LINES * times,
-            work: MAX_WORK * times,
+            lines: MAX_LINES.saturating_mul(times),
+            work: MAX_WORK.saturating_mul(times),
             held: 0,
         }
     }

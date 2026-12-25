@@ -2758,7 +2758,11 @@
     setPrototypeOf(element, definition.prototype);
     constructing().push({ definition, element, fresh });
     try {
-      if (new definition.constructor() !== element) throw new TypeError('the constructor returned another element');
+      // In a construction that is only stood for, this is not an error of the page.
+      if (new definition.constructor() !== element) {
+        if (fresh) return;
+        throw new TypeError('the constructor returned another element');
+      }
     } catch (e) {
       native.report(e);
       return;
