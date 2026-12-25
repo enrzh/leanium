@@ -1024,6 +1024,10 @@ impl<'a> Engine<'a> {
             by_ratio,
             filled: filled_sides,
         } = made;
+        let grown = match r.aspect_ratio.ratio.is_some() {
+            true => self.grown_by_content(id, grid, (w, h), &e),
+            false => None,
+        };
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
                 s if by_ratio.is_some() && std::ptr::eq(s, &l.width) => by_ratio?,
@@ -1168,6 +1172,11 @@ impl<'a> Engine<'a> {
             natural.or(r.aspect_ratio.ratio)
         } else {
             r.aspect_ratio.ratio
+        };
+        let (size_w, size_h) = match grown {
+            Some((0, v)) => (Dimension::length(v), size_h),
+            Some((_, v)) => (size_w, Dimension::length(v)),
+            None => (size_w, size_h),
         };
         // Limits of one size say nothing about the other if that is given.
         let given = |d: &Dimension| d.into_option().is_some();
@@ -1383,6 +1392,64 @@ impl<'a> Engine<'a> {
             by_ratio,
             filled: self.filled_sides(id),
         }
+    }
+
+    /// The size of an item that its content makes larger than its ratio does
+    /// (CSS Sizing 4 section 5.1.2), as its style would have it: the width if
+    /// the side is 0 and the height if it is 1. `taffy` only takes the ratio.
+    #[cold]
+    fn grown_by_content(
+        &mut self,
+        id: u32,
+        grid: bool,
+        (w, h): (Option<f32>, Option<f32>),
+        e: &Edges,
+    ) -> Option<(usize, f32)> {
+        let (st, b) = (self.st(id), *self.t.b(id));
+        let (l, r) = (&*st.layout, &*st.rare);
+        let q = r.aspect_ratio.ratio?;
+        if !(q.is_finite() && q > 0.0)
+            || b.has(CLIP | BUTTON)
+            || !matches!(b.kind, Kind::Block | Kind::Flex | Kind::Grid)
+            || self.crosses(id)
+        {
+            return None;
+        }
+        let inner = |v: f32, edges: f32| match l.box_sizing {
+            BoxSizing::ContentBox => (v - edges).max(0.0),
+            BoxSizing::BorderBox => v,
+        };
+        let given = |s: &Dim| {
+            matches!(s, Dim::Length(_)) && s.within().is_none() && s.calc_size().is_none()
+        };
+        let open = |s: &Dim, least: &Dim| *s == Dim::Auto && *least == Dim::Auto;
+        let row = self.lies(b.parent);
+        // Along the line `taffy` keeps items from getting too small. What has
+        // another width there later has another height, too.
+        let stays = grid || row && r.flex_grow == 0.0 && matches!(r.flex_basis, FlexBasis::Auto);
+        if stays && given(&l.width) && open(&l.height, &l.min_height) {
+            let wide = self.width_value(id, &l.width, w, 0.0, e)?;
+            let wide = self.clamp_width(id, wide, w, 0.0, e);
+            let least = Self::ratio_height(st, wide, e)?;
+            let cb = Cb {
+                w: w.unwrap_or(0.0),
+                h,
+            };
+            // Kept, as in `height_alone`.
+            self.probing += 1;
+            let high = self.layout_root(id, wide, None, cb, false).h;
+            self.probing -= 1;
+            self.forget(id);
+            return (high > least + 0.01).then(|| (1, inner(high, e.y())));
+        }
+        if (grid || !row) && given(&l.height) && open(&l.width, &l.min_width) {
+            let high = self.heights(id, h, e).0?;
+            let least = Self::width_by_ratio(st, high, q, e);
+            let wide = self.content_sizes(id).0;
+            let wide = self.clamp_width(id, wide, w, 0.0, e);
+            return (wide > least + 0.01).then(|| (0, inner(wide, e.x())));
+        }
+        None
     }
 
     /// Which sizes of an item are made of `auto` where that is the size of

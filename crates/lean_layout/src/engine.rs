@@ -1435,7 +1435,7 @@ impl<'a> Engine<'a> {
         Some(self.clamp_width(id, w, None, 0.0, e))
     }
 
-    fn width_by_ratio(st: &ComputedStyle, h: f32, q: f32, e: &Edges) -> f32 {
+    pub fn width_by_ratio(st: &ComputedStyle, h: f32, q: f32, e: &Edges) -> f32 {
         match st.layout.box_sizing {
             BoxSizing::BorderBox => finite(h * q),
             BoxSizing::ContentBox => finite((h - e.y()).max(0.0) * q) + e.x(),

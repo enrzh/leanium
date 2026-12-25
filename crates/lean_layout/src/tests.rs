@@ -2646,6 +2646,30 @@ fn tables_grow_beyond_their_height() {
     assert_eq!((rect("c"), rect("d")), ((80.0, 220.0), (300.0, 20.0)));
 }
 
+/// Items with a ratio are not smaller than their content, unless they cut it
+/// off or say how small they can be.
+#[test]
+fn items_with_a_ratio_grow_with_their_content() {
+    let p = page(
+        "<style>p{margin:0;width:70px;height:50px} .r{width:100px;aspect-ratio:5}</style>
+         <div style='display:flex;align-items:start'><div class=r id=a><p></p></div>
+         <div class=r id=b style='overflow:hidden'><p></p></div>
+         <div class=r id=c style='max-height:30px'><p></p></div>
+         <div class=r id=d style='min-height:0'><p></p></div>
+         <div class=r id=e style='width:300px'><p></p></div></div>
+         <div style='display:grid;justify-items:start;align-items:start'>
+         <div id=f style='height:20px;aspect-ratio:1'><p></p></div>
+         <div class=r id=g><p></p></div></div>",
+    );
+    p.at("a", [0.0, 0.0, 100.0, 50.0]);
+    p.at("b", [100.0, 0.0, 100.0, 20.0]);
+    p.at("c", [200.0, 0.0, 100.0, 30.0]);
+    p.at("d", [300.0, 0.0, 100.0, 20.0]);
+    p.at("e", [400.0, 0.0, 300.0, 60.0]);
+    p.at("f", [0.0, 60.0, 70.0, 20.0]);
+    p.at("g", [0.0, 80.0, 100.0, 50.0]);
+}
+
 /// The rows of a table that its container makes higher leave room for the
 /// captions.
 #[test]
