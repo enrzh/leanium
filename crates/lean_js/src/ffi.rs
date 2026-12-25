@@ -142,6 +142,8 @@ pub(crate) fn isolate_key(isolate: &v8::Isolate) -> usize {
 /// of a process abort.
 pub(crate) fn watch_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
     let heap = Rc::as_ptr(&shared.heap);
+    // V8 asks the last one. The first is there while `lower_limit` works.
+    isolate.add_near_heap_limit_callback(near_heap_limit_meanwhile, heap as *mut c_void);
     isolate.add_near_heap_limit_callback(near_heap_limit, heap as *mut c_void);
 }
 
@@ -247,6 +249,8 @@ pub(crate) fn reset_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>, l
 /// have a higher limit each time.
 fn lower_limit(isolate: &mut v8::Isolate, heap: &Heap, limit: usize) {
     let data = std::ptr::from_ref(heap) as *mut c_void;
+    // V8 lowers the limit only as it lets go of a callback. If none were left
+    // for that moment, a heap that is over the new limit would end the process.
     isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
     isolate.add_near_heap_limit_callback(near_heap_limit, data);
     let used = isolate.get_heap_statistics().used_heap_size();
@@ -292,6 +296,14 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     const LARGEST: usize = (1 << 30) + (64 << 20);
     const MOST: usize = 16 << 30;
     (current + current / 4 + LARGEST).min(MOST).max(current)
+}
+
+/// The same while `lower_limit` has taken [`near_heap_limit`] away. V8 ends the
+/// process if both are at one address, and equal functions may be merged, so they
+/// have to differ in what they do: this one always gives a little more.
+unsafe extern "C" fn near_heap_limit_meanwhile(data: *mut c_void, current: usize, initial: usize) -> usize {
+    // SAFETY: V8 passes what it would pass to the other.
+    unsafe { near_heap_limit(data, current, initial) }.max(current + 1)
 }
 
 /// Runs in the script that was refused an array buffer: puts the heap limit
