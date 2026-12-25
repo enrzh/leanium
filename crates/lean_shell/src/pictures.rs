@@ -533,12 +533,6 @@ pub(crate) fn counts(doc: &Document, element: NodeId, name: Atom) -> bool {
         && matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "crossorigin" | "referrerpolicy" | "loading" | "media" | "type")
 }
 
-/// Whether a node is in what a `<template>` holds, where nothing loads.
-pub(crate) fn is_inert(doc: &Document, node: NodeId) -> bool {
-    let root = crate::shadow::above(doc, node).last().unwrap_or(node);
-    doc.template_host(root).is_some()
-}
-
 /// Has the page's own rules about addresses, before those of the request.
 pub(crate) fn may_ask(page: &PageSecurity, to: &Url) -> bool {
     match to.scheme() {
@@ -568,13 +562,6 @@ pub(crate) fn within(doc: &Document, node: NodeId, seen: &mut HashSet<NodeId>, o
             out.push(node);
         }
     }
-}
-
-/// Those that a `<source>` is for: they come after it.
-pub(crate) fn beside(doc: &Document, source: NodeId, out: &mut Vec<NodeId>) {
-    let is = |n: NodeId, tag| doc.tag(n) == Some(tag);
-    let picture = doc.parent(source).filter(|&p| is(source, a::SOURCE) && is(p, a::PICTURE));
-    out.extend(picture.into_iter().flat_map(|p| doc.children(p).skip_while(|&n| n != source)).filter(|&n| is(n, a::IMG)));
 }
 
 /// What the `src` of an element means, which script has set, if neither a

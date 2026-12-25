@@ -926,6 +926,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         canvases.last += 1;
         CanvasId(canvases.last)
     };
+    crate::media::tell_freed(shared);
     let opened = shared
         .host
         .borrow_mut()

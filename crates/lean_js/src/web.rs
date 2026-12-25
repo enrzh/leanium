@@ -235,10 +235,24 @@ fn made_by(scope: Scope, args: Args, mut rv: Ret) {
     if state.doc.parent(node).is_some() || state.inert.contains_key(&node) {
         return;
     }
+    let was = state.is_windowless(node);
+    state.loose.remove(&node);
     if state.inert.contains_key(&document) {
         state.made.insert(node, document);
-    } else {
-        state.made.remove(&node);
+        return;
+    }
+    state.made.remove(&node);
+    if was {
+        // Now they load.
+        let mut pictures = Vec::new();
+        crate::node::each(&state.doc, node, false, |n, _| {
+            if state.doc.tag(n) == Some(lean_dom::atoms::IMG) {
+                pictures.push(n);
+            }
+        });
+        for element in pictures {
+            state.record(crate::mutation::MutationRecord::Attribute { element, name: lean_dom::atoms::SRC });
+        }
     }
 }
 
@@ -438,6 +452,7 @@ fn markup_fragment<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
             let context = context.unwrap_or(state.doc.root());
             let nodes = parse(shared, state, context, html, (true, false))?;
             let fragment = state.doc.create_fragment();
+            state.made_like(at, fragment);
             for n in nodes {
                 // Cannot fail: fresh nodes in a fresh fragment.
                 let _ = state.doc.append_child(fragment, n);

@@ -19,6 +19,8 @@ const CODE_SLICE: Duration = Duration::from_millis(5);
 const CODE_END: Duration = Duration::from_millis(100);
 /// What a page does when it is left ends after this time.
 const LEAVE: Duration = Duration::from_millis(50);
+/// The browser asks no longer than this which controls are valid.
+const JUDGE: Duration = Duration::from_millis(500);
 /// If a hidden page still has work after a slice, it rests for this many.
 const HIDDEN_REST: u32 = 20;
 /// Workers that compute are looked after this often.
@@ -163,6 +165,26 @@ impl Live {
             js.windows().borrow().hear_out(rt, LEAVE);
             Ok(())
         });
+    }
+
+    /// Which form controls have a value that may be submitted; `None` for those
+    /// that no such question is for, or if there was no time to find out. The
+    /// page has a say in that, with `pattern` for one.
+    pub fn are_valid(&mut self, controls: &[NodeId]) -> Vec<Option<bool>> {
+        self.renew();
+        let mut out = Vec::with_capacity(controls.len());
+        self.d.enter_for(JUDGE, |js| {
+            let end = Instant::now() + JUDGE;
+            let mut left = controls.iter();
+            while let Some(&n) = left.next().filter(|_| Instant::now() < end) {
+                let valid = js.is_valid(n);
+                // The one that was ended has said nothing.
+                out.push(valid.filter(|_| Instant::now() < end));
+            }
+            Ok(())
+        });
+        out.resize(controls.len(), None);
+        out
     }
 
     /// `document.fonts.ready` waits for the fonts that the document needs, also

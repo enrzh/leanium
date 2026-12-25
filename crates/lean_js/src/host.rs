@@ -330,9 +330,18 @@ pub struct DomView<'a> {
     pub(crate) sheets: &'a AdoptedSheets,
     pub(crate) live: &'a Live,
     pub(crate) time: Option<f64>,
+    pub(crate) apart: crate::node::Apart<'a>,
 }
 
 impl DomView<'_> {
+    /// Whether a node belongs to a document without a window: one of
+    /// `DOMParser`, `createHTMLDocument()` or `responseXML`, or what a
+    /// `<template>` holds. Nothing in it loads, and no handler of its markup
+    /// runs. O(depth).
+    pub fn is_windowless(&self, node: NodeId) -> bool {
+        self.apart.has(self.document, node)
+    }
+
     /// The elements in the top layer, the last one above all others, see
     /// [`JsRuntime::top_layer`](crate::JsRuntime::top_layer).
     pub fn top_layer(&self) -> Vec<(NodeId, TopLayerKind)> {
@@ -1127,6 +1136,14 @@ pub trait JsHost {
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         let _ = node;
         None
+    }
+
+    /// These nodes are gone, and others may have their ids by now. Says so
+    /// before the next call that is about a node by itself, such as
+    /// [`load_image`](JsHost::load_image); what is left is in
+    /// [`Mutations::freed`](crate::Mutations::freed).
+    fn nodes_freed(&mut self, nodes: &[NodeId]) {
+        let _ = nodes;
     }
 
     /// Script has set `src` or `srcset` of an `<img>`, which need not be in the

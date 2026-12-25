@@ -3666,15 +3666,16 @@
     },
     importNode(node, deep = false) {
       need(arguments, 1);
-      const copy = native.madeBy(this, node.cloneNode(deep));
+      const copy = node.cloneNode(deep);
       native.adopt(this, copy);
+      native.madeBy(this, copy);
       if (this === document) upgradeTree(copy);
       return copy;
     },
     adoptNode(node) {
       if (inert.has(node) || node?.nodeType === 9) throw new DOMException('a document belongs to no other', 'NotSupportedError');
       if (node instanceof ShadowRoot) throw new DOMException('a shadow root stays with its host', 'HierarchyRequestError');
-      if (native.adopt(this, node)) return node;
+      if (native.adopt(this, node)) return native.madeBy(this, node);
       const from = node.ownerDocument;
       node.parentNode?.removeChild(node);
       native.madeBy(this, node);

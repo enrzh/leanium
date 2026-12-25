@@ -497,6 +497,8 @@
       try {
         // Null if the content security policy forbids it.
         f = native.handler(target, type, source, target === window ? null : target.form);
+        // Not in a document without a window, but perhaps later in another.
+        if (f === undefined) return handlerOf(target, type) && setHandler(target, type, null, null);
       } catch (e) {
         f = null;
         native.report(e);

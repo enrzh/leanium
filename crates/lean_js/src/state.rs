@@ -312,6 +312,9 @@ pub(crate) struct State {
     pub inert: crate::fastmap::FastMap<NodeId, Inert>,
     /// Which of those the roots of detached trees belong to.
     pub made: crate::fastmap::FastMap<NodeId, NodeId>,
+    /// Roots of other detached trees that belong to no window: they come from
+    /// what a template holds, or their document is gone.
+    pub loose: FastSet<NodeId>,
     /// Functions the prelude hands back to native code.
     pub hooks: Hooks,
     /// Detached wrappers that trigger the next collection pass.
@@ -497,6 +500,7 @@ impl State {
             name_version: 0,
             inert: Default::default(),
             made: Default::default(),
+            loose: Default::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
             sheets: AdoptedSheets::default(),
@@ -580,6 +584,7 @@ impl State {
             version: self.version,
             log: &self.log,
             time: self.timeline,
+            apart: crate::node::Apart { inert: &self.inert, made: &self.made, loose: &self.loose },
         }
     }
 

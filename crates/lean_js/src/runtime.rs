@@ -1802,6 +1802,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.ranges = Default::default();
     state.inert = Default::default();
     state.made = Default::default();
+    state.loose = Default::default();
     state.strings.clear(scope);
     state.index.invalidate();
     state.mutations = Mutations::default();

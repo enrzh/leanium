@@ -1933,3 +1933,51 @@ fn searching_a_long_page_takes_steps_by_its_length() {
     assert!(many < few * 30 + Duration::from_millis(50), "{few:?} {many:?}");
     with(&"<p>ab ab</p>".repeat(6_000), |p| assert_eq!(p.find("ab"), (10_000, true, None)));
 }
+
+/// Does something with a page on a thread of its own, as what is tested here
+/// would never come back.
+fn within(most: Duration, html: String, act: impl FnOnce(&mut Page) + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut o = options();
+        o.load.scripts.budget = Duration::from_secs(2);
+        with_options(&html, o, act);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(most).expect("the page is away, or the thread has panicked");
+}
+
+/// Patterns of the page are code of the page: they do not hold the window up,
+/// be it one or many.
+#[test]
+fn a_pattern_without_an_end() {
+    let bad = format!("<input pattern='(x+x+)+y' value='{}'>", "x".repeat(48));
+    let form = format!("<form onsubmit='return false'><input id=i pattern='(x+x+)+y' value='{}'>{}<button id=b>go</button></form><p id=p>x</p>", "x".repeat(48), bad.repeat(100));
+    within(Duration::from_secs(20), form.clone(), |p| {
+        p.click_on("#b");
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+    within(Duration::from_secs(20), form, |p| {
+        p.click_on("#i");
+        p.type_text("x");
+        p.click_on("#p");
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+    // The others are still judged.
+    within(Duration::from_secs(20), "<form onsubmit='return false'><input id=i required><input id=j value=x><button id=b>go</button></form>".into(), |p| {
+        p.click_on("#b");
+        assert_eq!(p.eval("[i.matches(':user-invalid'), j.matches(':user-valid')] + ''"), "true,true");
+    });
+}
+
+/// Nor does an observer that hears of what the end of the document makes.
+#[test]
+fn an_observer_without_an_end() {
+    for tail in ["", "<p id=x>some text &am", "<table><tr>text", "<textarea>abc"] {
+        let html = format!("<script>new MutationObserver(() => {{ for (;;); }}).observe(document, {{ childList: true, subtree: true, characterData: true }})</script>{tail}");
+        within(Duration::from_secs(30), html, |p| {
+            p.s.command(Command::Eval("1 + 1".into()), Instant::now());
+            assert!(p.s.take_updates().iter().any(|u| matches!(u, Update::Evaluated(Ok(v)) if v == "2")));
+        });
+    }
+}

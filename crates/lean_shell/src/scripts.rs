@@ -750,6 +750,18 @@ impl Driver {
         self.enter_as(&js, self.opts.scripts.budget, f);
     }
 
+    /// Does what may run script by the way, such as an observer that hears of
+    /// what the parser has made. It has to be done in any case, so it does not
+    /// ask for the time that is left.
+    pub(crate) fn watched<R>(&mut self, f: impl FnOnce(&Js) -> R) -> R {
+        self.js.watchdog().arm(self.opts.scripts.budget / 2);
+        let result = f(&self.js);
+        if self.js.watchdog().disarm().interrupted {
+            self.js.clear_interrupt();
+        }
+        result
+    }
+
     fn enter_for(&mut self, most: Duration, f: impl FnOnce(&mut JsRuntime) -> Result<(), JsError>) {
         let js = self.js.clone();
         self.enter_as(&js, most, f);
@@ -1006,8 +1018,8 @@ impl Driver {
         self.report.mutations += new.records.len();
         {
             let services = &mut *self.services.borrow_mut();
-            services.forget_nodes(&new);
-            self.js.with_document(|doc| services.follow_pictures(doc, &new));
+            services.forget_nodes(&new.freed);
+            self.js.with_view(|view| services.follow_pictures(view, &new));
             if !services.files.is_empty() {
                 self.js.with_view(|view| services.files.tidy(view));
             }
@@ -1248,7 +1260,7 @@ impl Driver {
         let blobs = {
             let services = &mut *self.services.borrow_mut();
             let page = services.page.security.clone();
-            self.js.with_document(|doc| services.look_at_pictures(doc, &self.cx, &page, Vec::new()));
+            self.js.with_view(|view| services.look_at_pictures(view, &self.cx, &page, Vec::new()));
             services.pictures.take_blobs()
         };
         for url in blobs {

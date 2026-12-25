@@ -884,3 +884,116 @@ fn a_box_that_is_scaled_scrolls_by_more() {
         assert_eq!((p.eval(y), p.eval("turned.scrollLeft = 50; 0"), p.eval(y)), ("0".into(), "0".into(), "-50".into()));
     });
 }
+
+/// What is known of a node ends with it, also if too much has changed to list
+/// it: others get its id.
+#[test]
+fn freed_pictures_are_forgotten() {
+    let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var ok = 0, bad = 0</script>"), route("/a.png", "image/png", png(5, 5)), route("/b.png", "image/png", png(9, 9))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        // More nodes go at once than changes are listed.
+        p.eval("{ const t = document.createElement('div'); t.innerHTML = '<b><i></i><u></u></b>';
+            for (let k = 0; k < 100000; k++) { const c = t.firstChild.cloneNode(true), m = new Image; m.onload = () => ok++; m.onerror = () => bad++; c.append(m); m.src = '/a.png' } } 0");
+        let end = Instant::now() + Duration::from_secs(60);
+        while p.eval("ok") != "100000" {
+            assert!(Instant::now() < end, "{}", p.eval("ok + ' ' + bad"));
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        for _ in 0..4 {
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        p.eval("ok = bad = 0; p.innerHTML = '<img src=/b.png onload=ok++ onerror=bad++>'.repeat(50); var hold = []; for (let k = 0; k < 500; k++) { const m = new Image; m.onload = () => ok++; m.onerror = () => bad++; m.src = '/a.png'; hold.push(m) } 0");
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.eval("ok + bad") != "550" && Instant::now() < end {
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        assert_eq!(p.eval("ok + ' ' + bad + ' ' + [...p.children].filter((i) => i.naturalWidth !== 9).length + ' ' + hold.filter((i) => i.naturalWidth !== 5).length"), "550 0 0 0");
+    });
+}
+
+/// Markup in a document without a window is only read: nothing in it loads and
+/// none of its handlers runs, whatever way it came there.
+#[test]
+fn pictures_need_a_window() {
+    const M: &str = "<img src=/evil.png onerror=ran++ onload=ran++>";
+    let ways = [
+        "keep = document.implementation.createHTMLDocument(''); keep.body.innerHTML = M",
+        "keep = document.implementation.createHTMLDocument('').createElement('div'); keep.innerHTML = M",
+        "keep = new DOMParser().parseFromString(M, 'text/html')",
+        "keep = new DOMParser().parseFromString(M, 'text/html'); keep.images[0].complete || keep.images[0].decode().catch(() => 0)",
+        "keep = new DOMParser().parseFromString('<img onerror=ran++>', 'text/html').images[0]; keep.src = '/evil.png'",
+        "keep = new DOMParser().parseFromString('<p>', 'text/html').body.firstChild; keep.remove(); keep.innerHTML = M",
+        "keep = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); keep.documentElement.innerHTML = '<img src=\"/evil.png\" onerror=\"ran++\"/>'",
+        "x = new XMLHttpRequest(); x.open('GET', '/doc.xml'); x.onload = () => { keep = x.responseXML; keep.documentElement.firstChild.setAttribute('src', '/evil.png'); document.title = 'set' }; x.send()",
+        "keep = document.createElement('template'); keep.innerHTML = M; keep.content.firstChild.src = '/evil.png'",
+        "t = document.createElement('template'); t.innerHTML = '<div></div>'; keep = t.content.cloneNode(true); keep.firstChild.innerHTML = M",
+        "t = document.createElement('template'); t.innerHTML = '<div></div>'; keep = t.content.firstChild; keep.remove(); keep.innerHTML = M",
+        "t = new DOMParser().parseFromString(M, 'text/html'); r = t.createRange(); r.selectNodeContents(t.body); keep = r.extractContents()",
+        "t = new DOMParser().parseFromString('<p>', 'text/html'); r = t.createRange(); r.selectNodeContents(t.body); keep = r.createContextualFragment(M)",
+        "t = document.implementation.createHTMLDocument(''); keep = t.importNode(document.createElement('div')); keep.innerHTML = M",
+        "t = document.implementation.createHTMLDocument(''); keep = t.adoptNode(document.createElement('div')); keep.innerHTML = M",
+        "t = document.implementation.createHTMLDocument(''); t.body.innerHTML = M; i = t.images[0]; i.dispatchEvent(new Event('error')); keep = t",
+        "t = document.implementation.createHTMLDocument(''); t.body.innerHTML = M; keep = [t, t.images[0].onerror]; if (keep[1] !== null) ran++",
+        "t = document.implementation.createHTMLDocument(''); t.body.innerHTML = '<audio src=/evil.png onerror=ran++></audio>'; t.body.firstChild.src = '/evil.png'; keep = t",
+    ];
+    for way in ways {
+        let routes = vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var ran = 0, keep, t, r, x, i</script>"), route("/doc.xml", "text/xml", "<a><img xmlns='http://www.w3.org/1999/xhtml' onerror='ran++'/></a>")];
+        let server = Server::start(routes);
+        open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+            p.eval(&format!("const M = '{M}'; {way}; 0"));
+            for _ in 0..40 {
+                p.s.run(Instant::now());
+                p.s.refresh();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((p.eval("ran").as_str(), server.hits("/evil.png")), ("0", 0), "{way}");
+        });
+    }
+}
+
+/// As soon as it gets one, it loads, and its handlers run.
+#[test]
+fn pictures_load_when_they_get_a_window() {
+    let ways = [
+        "const d = new DOMParser().parseFromString(M, 'text/html'); p.append(d.images[0])",
+        "const d = new DOMParser().parseFromString(M, 'text/html'); keep = document.adoptNode(d.images[0])",
+        "const d = new DOMParser().parseFromString(M, 'text/html'); keep = document.importNode(d.images[0])",
+        "const d = new DOMParser().parseFromString(M, 'text/html'); d.images[0].onload; d.images[0].dispatchEvent(new Event('load')); p.append(d.images[0])",
+        "const t = document.createElement('template'); t.innerHTML = M; p.append(t.content)",
+        "const t = document.createElement('template'); t.innerHTML = M; p.append(t.content.cloneNode(true))",
+        "const t = document.createElement('template'); t.innerHTML = M; keep = document.importNode(t.content, true)",
+        "const t = document.createElement('template'); t.innerHTML = M; keep = document.createElement('div'); keep.append(t.content.firstChild)",
+    ];
+    for way in ways {
+        let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var ran = 0, keep</script>"), route("/a.png", "image/png", png(5, 5))]);
+        open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+            p.eval(&format!("const M = '<img src=/a.png onload=ran++>'; {way}; 0"));
+            p.until(way, |p| p.eval("ran") != "0");
+            for _ in 0..10 {
+                p.s.run(Instant::now());
+                p.s.refresh();
+            }
+            assert_eq!((p.eval("ran").as_str(), server.hits("/a.png")), ("1", 1), "{way}");
+        });
+    }
+}
+
+/// However often a `<source>` changes, each picture beside it is looked at once.
+#[test]
+fn changes_of_a_source_do_not_multiply() {
+    let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><script>0</script>"), route("/a.png", "image/png", png(5, 5)), route("/b.png", "image/png", png(9, 9))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        p.eval("var P = document.createElement('picture'); P.innerHTML = '<img src=/a.png><source>' + '<img src=/a.png>'.repeat(4000); var S = P.children[1]; 0");
+        p.until("the pictures", |p| p.eval("P.lastChild.naturalWidth") == "5");
+        let t = Instant::now();
+        p.eval("for (let i = 0; i < 200000; i++) { if (i & 1) S.media = 'x' + i; else S.sizes = i + 'px' } S.media = ''; S.srcset = '/b.png'; 0");
+        p.until("the other picture", |p| p.eval("P.lastChild.naturalWidth") == "9");
+        // One before it does not ask it.
+        assert_eq!(p.eval("P.firstChild.naturalWidth"), "5");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    });
+}

@@ -2502,7 +2502,6 @@ impl<'a> PageSession<'a> {
         let before = self.before.as_mut().unwrap_or(&mut fresh);
         let view = self.view.clone();
         let mut view = view.borrow_mut();
-        self.services.borrow_mut().forget_nodes(&m);
         let v = &mut *view;
         let mut inserted = HashSet::new();
         self.engine.doc(|doc| {

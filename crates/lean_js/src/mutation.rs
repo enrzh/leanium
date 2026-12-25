@@ -53,6 +53,13 @@ pub struct Mutations {
     /// Too much changed to list it (3 MB of records): treat the whole
     /// document as new. `records` is empty then.
     pub overflowed: bool,
+    /// The nodes that are gone, also if `overflowed`, but for those that
+    /// [`JsHost::nodes_freed`](crate::JsHost::nodes_freed) was told of. Whatever
+    /// is known by their ids has to go before the changes are looked at, as
+    /// others may have them by now.
+    pub freed: Vec<NodeId>,
+    /// How long that may get before the ids that are in it twice go.
+    room: usize,
 }
 
 /// Records kept before giving up: 3 MB.
@@ -62,6 +69,15 @@ impl Mutations {
     /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty() && !self.overflowed
+    }
+
+    pub(crate) fn note_freed(&mut self, nodes: &[NodeId]) {
+        self.freed.extend_from_slice(nodes);
+        if self.freed.len() > self.room.max(MAX_RECORDS) {
+            self.freed.sort_unstable();
+            self.freed.dedup();
+            self.room = self.freed.len() * 2;
+        }
     }
 
     pub(crate) fn push(&mut self, record: MutationRecord) {
