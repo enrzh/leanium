@@ -25,6 +25,7 @@ use lean_net::{CancelHandle, Client};
 use lean_style::Url;
 use lean_sys::audio::{Decoder, Speaker};
 
+use crate::controls::State;
 use crate::film::{Film, Frame};
 use crate::script_host::Bell;
 use crate::security::{
@@ -163,6 +164,10 @@ struct Own {
     playing: Option<Instant>,
     audible: bool,
     ended: bool,
+    /// Where it is and how long, as told last.
+    at: f64,
+    duration: f64,
+    volume: f64,
     element: NodeId,
     frame: Arc<Mutex<Option<Frame>>>,
 }
@@ -220,7 +225,7 @@ impl PageMedia {
                 let Some(own) = self.players.get_mut(&id) else {
                     return;
                 };
-                own.ended = false;
+                (own.ended, own.at) = (false, to.max(0.0));
                 own.send(Command::Seek(to));
             }
             MediaOrder::Rate(id, rate, pitch) => {
@@ -232,7 +237,7 @@ impl PageMedia {
                 let Some(own) = self.players.get_mut(&id) else {
                     return;
                 };
-                own.audible = volume > 0.0;
+                (own.audible, own.volume) = (volume > 0.0, volume);
                 own.send(Command::Volume(volume));
             }
             MediaOrder::Close(id) => drop(self.players.remove(&id)),
@@ -308,6 +313,9 @@ impl PageMedia {
             playing: None,
             audible: true,
             ended: false,
+            at: 0.0,
+            duration: 0.0,
+            volume: 1.0,
             element: request.element,
             frame,
         };
@@ -331,13 +339,29 @@ impl PageMedia {
                 continue;
             };
             match update {
-                MediaUpdate::Metadata { .. } => own.loading = None,
+                MediaUpdate::Metadata { duration, .. } => {
+                    (own.loading, own.duration) = (None, *duration);
+                }
+                MediaUpdate::Time(at) | MediaUpdate::Seeked(at) => own.at = *at,
                 MediaUpdate::Ended => own.ended = true,
                 MediaUpdate::Failed(..) => (own.loading, own.playing) = (None, None),
                 _ => {}
             }
         }
         news
+    }
+
+    /// What each player is doing, by its element.
+    pub fn states(&self) -> impl Iterator<Item = (NodeId, State)> + '_ {
+        self.players.values().map(|own| {
+            let state = State {
+                playing: own.playing.is_some() && !own.ended,
+                at: own.at,
+                duration: own.duration,
+                volume: own.volume,
+            };
+            (own.element, state)
+        })
     }
 
     /// The frames that have come since the last call.

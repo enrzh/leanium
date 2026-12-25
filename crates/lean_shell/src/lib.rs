@@ -30,6 +30,7 @@ mod arrive;
 pub mod bars;
 mod canvas;
 mod clock;
+pub mod controls;
 mod codestore;
 mod computed;
 mod css;

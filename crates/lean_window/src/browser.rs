@@ -4019,6 +4019,16 @@ fn draw_bars(
     scale: f32,
     mut rect: impl FnMut(PxRect, u32),
 ) -> Option<Instant> {
+    // Controls of players, below the scrollbars.
+    for player in &s.live.overlay.players {
+        let (x, y) = if player.fixed { (area.x, area.y) } else { (area.x - scroll.0, area.y - scroll.1) };
+        let px = |v: f32| (v * scale).round() as i32;
+        player.draw(|r, color| {
+            let (left, top) = (px(r.x), px(r.y));
+            let (width, height) = (px(r.x + r.width) - left, px(r.y + r.height) - top);
+            rect(PxRect::new(x.saturating_add(left), y.saturating_add(top), width, height), color);
+        });
+    }
     let own = bars.all(now, |()| Some(scrolled(s))).into_iter().map(|b| Bar { fixed: true, ..b.1 });
     let mut next: Option<Instant> = None;
     for bar in s.live.overlay.bars.iter().copied().chain(own) {

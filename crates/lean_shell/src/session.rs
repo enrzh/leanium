@@ -1517,6 +1517,16 @@ impl<'a> PageSession<'a> {
         Some(Advance::Moved)
     }
 
+    /// Whether a document without scripts needs an engine for its players.
+    fn has_players(&self) -> bool {
+        !self.no_engine
+            && self.loading.as_ref().is_some_and(|l| l.runs_scripts())
+            && self.engine.doc(|d| {
+                d.descendants(d.root())
+                    .any(|n| crate::controls::is_wanted(d, n))
+            })
+    }
+
     /// Starts a script engine around the document.
     fn go_live(&mut self) {
         self.go_live_in(None, false);
@@ -2221,7 +2231,12 @@ impl<'a> PageSession<'a> {
             self.absorb_edits();
             self.follow_security();
             if self.loading.as_ref().is_some_and(|l| l.is_parsed() && !l.is_busy() && l.assets.is_empty()) {
-                self.loading = None;
+                // Only a script engine has players.
+                if self.has_players() {
+                    self.go_live();
+                } else {
+                    self.loading = None;
+                }
             }
         }
         if let Engine::Live(l) = &mut self.engine {
