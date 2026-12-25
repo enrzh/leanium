@@ -672,6 +672,23 @@ impl Document {
         if let Some(slot) = slot {
             self.mark_shadow(root, false);
             self.signal(slot);
+            return;
+        }
+        // Its slots are new and nothing is in them, so this is its first
+        // change that may be signaled: it comes after those of other trees.
+        // The limits keep a page from paying for this much.
+        let empty = |s: &NodeId| store.assigned.get(s).is_none_or(|a| a.nodes.is_empty());
+        if shadow.slots_changed
+            && store.changed.len() <= 64
+            && shadow.slots.len() <= 64
+            && store.changed.last() != Some(&root)
+            && shadow.slots.iter().all(empty)
+        {
+            let Some(store) = &mut self.shadow else { return };
+            if let Some(i) = store.changed.iter().position(|&r| r == root) {
+                store.changed.remove(i);
+                store.changed.push(root);
+            }
         }
     }
 
