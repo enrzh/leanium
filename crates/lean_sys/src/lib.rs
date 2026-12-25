@@ -14,6 +14,9 @@
 //! - [`fallback_font`] asks the font service of the system.
 //! - [`decode_avif`] lets the system read an AVIF picture; only on macOS.
 //! - [`confine_page`] fences in a process that works on a page (provisional).
+//! - [`confine_decoder`] does so for one that runs a decoder of the system. Only such
+//!   a process may give bytes of a page to [`audio`], [`video`] and [`decode_avif`];
+//!   all others go through `lean_decode`.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
@@ -59,10 +62,10 @@ pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
-pub use fence::confine_page;
+pub use fence::{confine_decoder, confine_page, Decodes};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
-pub use handles::{receive_with_handles, send_with_handles, MAX_HANDLES};
+pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, has_url_to_open, take_app_events, watch_app, AppEvent};

@@ -23,6 +23,26 @@ const RECEIVE: c_int = libc::MSG_CMSG_CLOEXEC;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const RECEIVE: c_int = 0;
 
+/// Lets this many bytes wait in a socket in each direction, instead of the 8 KB
+/// of macOS: each time it is full, the system changes between two processes. It
+/// is only faster, so it does not matter if the system refuses.
+pub fn widen_socket(socket: BorrowedFd<'_>, bytes: usize) {
+    let size = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: the option is an int, which is what the pointer and the size
+        // say; the system only reads it.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const size).cast(),
+                size_of::<c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 /// Sends some of `bytes`, and all of `handles` with the first of them. Returns
 /// how many bytes were taken; the others have to follow without the handles.
 ///

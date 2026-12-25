@@ -38,7 +38,7 @@ const CANCEL: u16 = 10;
 pub enum Role {
     /// Shows the page of a tab.
     Page,
-    /// Decodes sound and films. Planned.
+    /// Decodes a sound, a film or pictures, see [`media`](crate::media).
     Media,
 }
 

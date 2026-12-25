@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes Leanium.app from built binaries: tools/make-app OUTDIR [--bin DIR]
 
-Takes leanium-window, leanium-watch and leanium-page from DIR (default: target/release, or
+Takes leanium-window, leanium-watch, leanium-page and leanium-decode from DIR (default: target/release, or
 $CARGO_TARGET_DIR/release), draws the icon, takes the version from Cargo.toml
 and signs ad hoc (no identity, nothing from the keychain). It only writes into
 OUTDIR: nothing is installed, registered or made the default browser.
@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 IDENTIFIER = "de.aiity.leanium"
 # The first is the program of the bundle, the others are its helpers.
-PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page"]
+PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode"]
 
 
 def version():
@@ -149,7 +149,7 @@ def main():
         sys.exit("make-app: only on macOS")
     for name in PROGRAMS:
         if not (args.bin / name).is_file():
-            sys.exit(f"make-app: no {args.bin / name}; build it first: cargo build --release -p lean_window")
+            sys.exit(f"make-app: no {args.bin / name}; build it first: cargo build --release -p lean_window -p lean_decode")
 
     app = args.out / "Leanium.app"
     if (app.exists() or app.is_symlink()) and (app.is_symlink() or not is_ours(app)):
@@ -170,7 +170,7 @@ def main():
             plistlib.dump(info(version()), file)
         make_icns(work, resources / "Leanium.icns")
         # Inside out: the helpers first, then the bundle with its main program.
-        # leanium-page fences itself at its start and needs no entitlement.
+        # leanium-page and leanium-decode fence themselves in and need no entitlement.
         sign = ["codesign", "--force", "--sign", "-"]
         for name in PROGRAMS[1:]:
             subprocess.run(sign + [str(programs / name)], check=True)

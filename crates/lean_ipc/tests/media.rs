@@ -1,0 +1,79 @@
+//! The messages of the decoders.
+
+mod common;
+
+use common::{bytes, Random};
+use lean_ipc::media::{News, Order, MAX_FRAME, MAX_WANT};
+use lean_ipc::{Fault, Frames, Message};
+
+fn one<M: Message>(data: &[u8]) -> Result<Option<M>, Fault> {
+    let mut frames = Frames::default();
+    frames.push(data, &mut Vec::new());
+    frames.next().map(|e| e.map(|e| e.message))
+}
+
+fn orders() -> Vec<Order> {
+    vec![
+        Order::Picture { width: 3, height: 4, most: 12, length: 5 },
+        Order::Sound(1 << 33),
+        Order::Bytes(vec![1; MAX_WANT]),
+        Order::Seek(7),
+        Order::Read(4096),
+        Order::Film { sps: vec![vec![1, 2], vec![3]], pps: vec![vec![]], prefix: 4, width: 64, height: 32 },
+        Order::Frame(9),
+        Order::Draw(3),
+        Order::Forget(3),
+        Order::Data(vec![1, 2, 3]),
+    ]
+}
+
+fn news() -> Vec<News> {
+    vec![
+        News::Nothing,
+        News::Done,
+        News::Want { at: 5, length: 100 },
+        News::Opened { rate: 44_100.0, channels: 2, frames: 88_200 },
+        News::Samples(vec![1, 2, 3, 4]),
+        News::Samples(vec![]),
+        News::Size(64, 32),
+        News::Piece(vec![9; 100]),
+    ]
+}
+
+#[test]
+fn there_and_back() {
+    for m in orders() {
+        assert_eq!(one(&bytes(1, &m)), Ok(Some(m)));
+    }
+    for m in news() {
+        assert_eq!(one(&bytes(1, &m)), Ok(Some(m)));
+    }
+}
+
+#[test]
+fn what_cannot_be_is_refused() {
+    for m in [
+        News::Opened { rate: f64::NAN, channels: 2, frames: 1 },
+        News::Opened { rate: 1e9, channels: 2, frames: 1 },
+        News::Opened { rate: 44_100.0, channels: 3, frames: 1 },
+        News::Opened { rate: 44_100.0, channels: 1, frames: 0 },
+        News::Opened { rate: 44_100.0, channels: 1, frames: u64::MAX },
+        News::Want { at: 0, length: 0 },
+        News::Want { at: 0, length: MAX_WANT as u32 + 1 },
+        News::Piece(vec![]),
+    ] {
+        assert!(one::<News>(&bytes(1, &m)).is_err(), "{m:?}");
+    }
+    assert!(one::<Order>(&bytes(1, &Order::Frame(MAX_FRAME as u32 + 1))).is_err());
+    // Damaged ones are a message or a fault.
+    let mut random = Random(77);
+    for m in news() {
+        let good = bytes(1, &m);
+        for _ in 0..2000 {
+            let mut bad = good.clone();
+            let at = random.below(bad.len());
+            bad[at] = random.next() as u8;
+            let _ = one::<News>(&bad);
+        }
+    }
+}

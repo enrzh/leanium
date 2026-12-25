@@ -1,5 +1,5 @@
 //! AVIF files: the header is read by [`crate::isobmff`], the pixels come from
-//! the decoder of the system. It gives whole pictures, so no rows go through a
+//! the decoder of the system, in a fenced process. It gives whole pictures, so no rows go through a
 //! [`Shrink`](crate::shrink::Shrink); it draws at the wanted size itself.
 
 use crate::decode::{cost, Live};
@@ -14,7 +14,7 @@ pub(crate) fn read(data: &[u8], scale: Scale) -> Option<Pixels> {
     // The planes of the decoder, at the size of the file, and what it turns
     // them into.
     let _live = Live::new(cost(header.size, scale, header.coded.saturating_mul(6))?);
-    let all = lean_sys::decode_avif(data, width, height, header.coded)?;
+    let all = lean_decode::decode_avif(data, width, height, header.coded)?;
     let columns = scale.columns(width);
     if columns == (0..width) {
         return Some(Pixels { cut: None, width, height, data: all });
@@ -27,6 +27,7 @@ pub(crate) fn read(data: &[u8], scale: Scale) -> Option<Pixels> {
     Some(Pixels { cut: Some((columns.start, width)), width: columns.end - columns.start, height, data: part })
 }
 
+/// These need the program `leanium-decode`: `cargo build -p lean_decode` first.
 #[cfg(test)]
 mod tests {
     use super::*;

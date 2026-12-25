@@ -15,10 +15,17 @@ pub use none::{Decoder, Picture};
 const MAX_SIDE: u32 = 8192;
 const MAX_AREA: u64 = 4096 * 2304;
 
-fn fits(width: u32, height: u32) -> bool {
+/// Whether pictures of this size are given out.
+pub fn fits(width: u32, height: u32) -> bool {
     (1..=MAX_SIDE).contains(&width)
         && (1..=MAX_SIDE).contains(&height)
         && u64::from(width) * u64::from(height) <= MAX_AREA
+}
+
+/// Loads the frameworks, for a process that is about to be fenced in.
+#[cfg(target_os = "macos")]
+pub(crate) fn load() -> bool {
+    mac::loaded()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -139,6 +146,10 @@ mod mac {
     fn api() -> Option<&'static Api> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
         API.get_or_init(load).as_ref()
+    }
+
+    pub(super) fn loaded() -> bool {
+        api().is_some()
     }
 
     fn open_framework(path: &CStr) -> Option<*mut c_void> {

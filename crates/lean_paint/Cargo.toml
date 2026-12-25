@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 # Byte-budgeted caches and the `Reclaimable` trait for memory pressure.
 lean_mem = { path = "../lean_mem" }
+# The decoders of the system, in fenced processes.
+lean_decode = { path = "../lean_decode" }
 lean_sys = { path = "../lean_sys" }
 # Font discovery, CSS matching and per-script fallback (CoreText, fontconfig, DirectWrite).
 fontique = "0.14"
