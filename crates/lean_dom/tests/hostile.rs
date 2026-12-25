@@ -585,3 +585,28 @@ fn values_of_copies_do_not_become_names_at_once() {
     let more = d.memory_usage().total() - before;
     assert!(more < 2_200_000, "{more}");
 }
+
+#[test]
+fn names_can_be_forgotten_before_it_is_time() {
+    let mut d = Document::new();
+    let [el, other] = [(); 2].map(|_| d.create_element("p"));
+    d.set_attr(other, "id", "in-use").unwrap();
+    let (id, kept) = (d.id(other), d.intern("asked-for"));
+    for i in 0..10_000 {
+        d.set_attr(el, "id", &format!("an-id-like-others-{i}")).unwrap();
+    }
+    // Far from the limit nothing happens by itself.
+    assert_eq!(d.name_sweeps(), 0);
+    let before = d.name_bytes();
+    d.forget_names();
+    assert_eq!(d.name_sweeps(), 1);
+    // Only the 4 bytes for each place stay.
+    assert!(d.name_bytes() < 41_000 && before > 300_000, "{before} {}", d.name_bytes());
+    assert_eq!((d.id(other), d.peek_atom("in-use")), (id, id));
+    assert_eq!((d.peek_atom("asked-for"), d.atom_str(kept)), (Some(kept), "asked-for"));
+    assert_eq!(d.id(el).map(|a| d.atom_str(a)), Some("an-id-like-others-9999"));
+    assert_eq!(d.peek_atom("an-id-like-others-1"), None);
+    // One that comes back is found again.
+    d.set_attr(el, "id", "an-id-like-others-1").unwrap();
+    assert!(d.id(el).is_some() && d.id(el) == d.peek_atom("an-id-like-others-1"));
+}
