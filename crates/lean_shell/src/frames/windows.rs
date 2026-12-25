@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
@@ -703,6 +704,14 @@ impl Windows {
         // A sandbox without scripts does not have it; nobody could write.
         let _ = js.in_frame(k.frame, |js| js.bootstrap("frames", &args));
         k.stirs = true;
+    }
+
+    /// Has the stand-ins pass on what was posted to them, and runs nothing else.
+    pub fn hear_out(&self, js: &mut JsRuntime, most: Duration) {
+        let end = Instant::now() + most;
+        for k in self.known.values().filter(|k| k.stirs) {
+            js.in_frame(k.frame, |js| js.run_until_idle(end.saturating_duration_since(Instant::now())));
+        }
     }
 
     /// Where a document is, as indices from the page on.

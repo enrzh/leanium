@@ -156,6 +156,13 @@ impl Live {
         // Whoever wanted another script to stop has got what he wanted.
         self.d.js.clear_interrupt();
         self.d.enter_for(LEAVE, |js| js.eval(source, "leanium:session").map(drop));
+        // What it has posted to documents of other engines is on its way through
+        // the stand-ins. No script of a page runs for that.
+        let js = self.d.js.clone();
+        self.d.enter_for(LEAVE, |rt| {
+            js.windows().borrow().hear_out(rt, LEAVE);
+            Ok(())
+        });
     }
 
     /// `document.fonts.ready` waits for the fonts that the document needs, also
