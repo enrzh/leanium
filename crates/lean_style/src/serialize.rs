@@ -48,7 +48,12 @@ fn calc(node: &CalcNode) -> String {
             let sign = if *px < 0.0 { '-' } else { '+' };
             format!("{}% {sign} {}px", number(percent * 100.0), number(px.abs()))
         }
-        CalcNode::Sum(v) => all(v, " + ", |n| format!("({})", calc(n))),
+        // A single value or `size` needs no parentheses in a sum.
+        CalcNode::Sum(v) => all(v, " + ", |n| match n {
+            CalcNode::Basis => calc(n),
+            CalcNode::Linear { px, percent } if *px == 0.0 || *percent == 0.0 => calc(n),
+            n => format!("({})", calc(n)),
+        }),
         CalcNode::Basis => "size".into(),
         CalcNode::Sized(c) => {
             use crate::values::{Size, SizeBasis};
