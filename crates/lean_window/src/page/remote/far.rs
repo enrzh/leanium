@@ -19,8 +19,9 @@
 //! Nothing here waits for a process of frames, not even for its start: that is done
 //! on a thread. One that does not read is given up by the connection.
 //!
-//! Requests, sockets with what comes in there, and loudspeakers are counted for all
-//! of the page; so are decoders, by the job as ever.
+//! Requests, sockets and loudspeakers are counted for all of the page. What comes in
+//! at sockets is counted for all frames together, beside the page. Decoders are
+//! counted by the job as ever.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -275,7 +276,7 @@ impl Far {
             home: process.documents.clone(),
             page: process.port.clone(),
             loading: process.loading.clone(),
-            common: process.common.clone(),
+            common: process.common.for_frames(),
             dark,
             images,
             dock,

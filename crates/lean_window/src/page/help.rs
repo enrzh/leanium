@@ -27,6 +27,14 @@ pub(super) struct Common {
     budget: Arc<WsBudget>,
 }
 
+impl Common {
+    /// For the processes of its frames, all of them of other sites: what comes in
+    /// for these takes no room of the page.
+    pub fn for_frames(&self) -> Common {
+        Common { budget: Arc::new(WsBudget::for_frames()), ..self.clone() }
+    }
+}
+
 pub(super) struct Help {
     documents: Arc<Documents>,
     sockets: Sockets,
@@ -54,5 +62,18 @@ impl Help {
             other => return Ok(Some(other)),
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_have_room_of_their_own_but_no_more_sockets() {
+        let page = Common::default();
+        let frames = page.for_frames();
+        assert!(!Arc::ptr_eq(&page.budget, &frames.budget));
+        assert!(Arc::ptr_eq(&page.sockets, &frames.sockets) && Arc::ptr_eq(&page.speakers, &frames.speakers));
     }
 }
