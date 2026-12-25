@@ -43,6 +43,8 @@ struct Member {
     origin: Option<String>,
     /// It has a document, not only an empty one.
     entered: bool,
+    /// That document reads its letters.
+    reads: bool,
     bell: Bell,
     inbox: VecDeque<Letter>,
     inbox_bytes: usize,
@@ -58,6 +60,13 @@ impl Member {
     /// See [`Mailbox::document`].
     fn document(&self) -> u64 {
         self.mail.as_ref().map_or(0, |m| m.document())
+    }
+
+    /// Nobody reads letters here any more. Those that are here are lost.
+    fn close_box(&mut self) {
+        self.reads = false;
+        self.inbox.clear();
+        self.inbox_bytes = 0;
     }
 }
 
@@ -186,9 +195,8 @@ impl Group {
     pub fn enter(&self, id: u32, origin: Option<String>, bell: Bell) {
         let mut tree = self.lock();
         if let Some(m) = tree.members.get_mut(&id) {
-            (m.origin, m.bell, m.entered) = (origin, bell, true);
-            m.inbox.clear();
-            m.inbox_bytes = 0;
+            m.close_box();
+            (m.origin, m.bell, m.entered, m.reads) = (origin, bell, true, true);
             self.stir(tree, Some(id));
         }
     }
@@ -196,9 +204,25 @@ impl Group {
     /// A frame shows nothing any more.
     pub fn empty(&self, id: u32) {
         let mut tree = self.lock();
-        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.entered) {
+        // One that is still waiting for its first document has a box too.
+        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.entered || m.mail.is_some()) {
+            m.close_box();
             (m.origin, m.entered, m.mail, m.bytes) = (None, false, None, 0);
             self.stir(tree, None);
+        }
+    }
+
+    /// What the frame with the box `mail` was to show could not be loaded. As
+    /// with a document that says so, its origin is like no other, and there is
+    /// nobody in it. The frame goes on, and may show something else later.
+    pub fn fail(&self, id: u32, mail: &Arc<Mailbox>) {
+        let mut tree = self.lock();
+        // It may have been emptied, and begun anew.
+        let is_it = |m: &&mut Member| m.mail.as_ref().is_some_and(|own| Arc::ptr_eq(own, mail));
+        if let Some(m) = tree.members.get_mut(&id).filter(is_it) {
+            m.close_box();
+            (m.origin, m.entered) = (None, true);
+            self.stir(tree, Some(id));
         }
     }
 
@@ -262,7 +286,7 @@ impl Group {
         {
             let mut tree = self.lock();
             // Nobody reads those to a frame without a document.
-            let Some(m) = tree.members.get_mut(&to).filter(|m| to == TOP || m.mail.is_some()) else { return true };
+            let Some(m) = tree.members.get_mut(&to).filter(|m| to == TOP || m.reads && m.mail.is_some()) else { return true };
             let bytes = m.inbox_bytes + letter.text.len();
             if m.inbox.len() >= MAX_LETTERS || bytes > MAX_LETTER_BYTES {
                 return false;
@@ -443,6 +467,44 @@ mod tests {
         g.post(TOP, letter(1, "null"));
         assert!(g.letters(TOP).is_empty(), "an opaque origin has no name");
         assert!(!(0..=MAX_LETTERS).all(|_| g.post(TOP, letter(1, "*"))));
+    }
+
+    /// Nobody waits for letters that are not read.
+    #[test]
+    fn letters_to_nobody_are_lost() {
+        let g = Group::default();
+        let show = |id| {
+            let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
+            g.set_mail(id, mail.clone());
+            mail
+        };
+        let a = g.add(TOP, "");
+        let origin = || Some("https://a.test".to_owned());
+        let writes = || {
+            assert!(g.post(a, letter(TOP, "*")));
+            g.is_writing()
+        };
+        assert!(!writes(), "without a frame");
+        let first = show(a);
+        assert!(!writes(), "the first answer has no content, or is not there yet");
+        g.enter(a, origin(), Bell::default());
+        assert!(writes());
+        g.fail(a, &first);
+        assert_eq!((g.is_writing(), writes(), g.origin(a), g.weight().0), (false, false, Some(None), 1));
+        // Something else is shown there.
+        g.enter(a, origin(), Bell::default());
+        assert!(writes() && g.letters(a).len() == 1 && writes());
+        g.empty(a);
+        assert_eq!((g.is_writing(), writes(), g.origin(a), g.weight().0), (false, false, None, 0));
+        // Emptied while it waits.
+        show(a);
+        g.empty(a);
+        assert_eq!(g.weight().0, 0);
+        // What becomes of the old request is nothing to the new frame.
+        show(a);
+        g.enter(a, origin(), Bell::default());
+        g.fail(a, &first);
+        assert_eq!((g.origin(a), writes()), (Some(origin()), true));
     }
 
     /// Whoever was in a document has nothing to say when that is gone, and does

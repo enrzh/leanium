@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{Client, ClientConfig};
 use lean_shell::session::{Arrived, Cancel, Command, Navigation, PageSession, SessionOptions, Update};
-use lean_shell::Viewport;
+use lean_shell::{LoadOptions, PageLoader, Viewport};
 
 /// What the server was asked for, as `host/path`.
 type Asked = Arc<Mutex<Vec<String>>>;
@@ -20,7 +20,8 @@ const OBEYS: &str = "<script>const tell = (t) => top.postMessage(location.pathna
     onmessage = (e) => { try { eval(e.data) } catch (x) { tell('threw ' + x) } }; tell('here')</script>";
 const HEAR: &str = "<script>const heard = []; onmessage = (e) => heard.push(e.origin + ' ' + e.data)</script>";
 
-/// Serves `page` at `/`, and a document that [`OBEYS`] at any other path.
+/// Serves `page` at `/`, something that may not be framed at `/refuses`, and a
+/// document that [`OBEYS`] at any other path.
 fn serve(page: &str) -> (Arc<Client>, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -43,6 +44,7 @@ fn serve(page: &str) -> (Arc<Client>, Asked) {
                 log.lock().unwrap().push(format!("{}{path}", host.map_or("", |h| h.1.trim())));
                 let (status, extra, body) = match path.as_str() {
                     "/" => ("200 OK", "", page.as_str()),
+                    "/refuses" => ("200 OK", "x-frame-options: DENY\r\n", OBEYS),
                     _ => ("200 OK", "", OBEYS),
                 };
                 let _ = write!(
@@ -239,4 +241,49 @@ fn a_document_that_is_there_leads_its_frame() {
             p.until("heard.at(-1)", "http://b.test /up here");
         });
     }
+}
+
+// ----- frames that show nothing -----
+
+/// What could not be loaded has the origin of nobody, neither its own nor that
+/// of the document that was there before.
+#[test]
+fn a_frame_that_failed_has_no_origin() {
+    for host in ["a.test", "b.test"] {
+        let (client, _) = serve(&framed(&format!("onload='window.loads = (window.loads ?? 0) + 1' src=http://{host}/refuses")));
+        visit(&client, |p| {
+            p.until("window.loads", "1");
+            p.until("String(f.contentDocument)", "null");
+            p.eval(&format!("f.src = 'http://{host}/old'; 0"));
+            p.until("heard.join(';')", &format!("http://{host} /old here"));
+            p.until("window.loads", "2");
+            p.until("String(f.contentDocument === null)", if host == "a.test" { "false" } else { "true" });
+            p.eval(&format!("f.src = 'http://{host}/refuses'; 0"));
+            p.until("window.loads", "3");
+            p.until("String(f.contentDocument)", "null");
+            // It is no dead end.
+            p.eval(&format!("heard.length = 0; f.src = 'http://{host}/new'; 0"));
+            p.until("heard.join(';')", &format!("http://{host} /new here"));
+            // An empty one belongs to the page.
+            p.eval("f.src = 'about:blank'; 0");
+            p.until("f.contentDocument?.URL", "about:blank");
+        });
+    }
+}
+
+/// Letters to a frame that shows nothing are lost, and a page that has written
+/// some still comes to rest.
+#[test]
+fn nobody_waits_for_letters_to_a_frame_that_failed() {
+    let page = "<!doctype html><script>let asked = false;
+        onmessage = () => { if (!asked) { asked = true; f.src = 'http://b.test/refuses' } };
+        const loaded = () => { for (let i = 0; asked && i < 9; i++) f.contentWindow.postMessage('0', '*') }</script>
+        <iframe id=f onload=loaded() src=http://b.test/old width=100 height=100></iframe>";
+    let (client, asked) = serve(page);
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(12);
+    let began = Instant::now();
+    PageLoader::with_client(client).load("http://a.test/", &options).unwrap();
+    assert!(asked.lock().unwrap().iter().any(|u| u == "b.test/refuses"));
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
 }

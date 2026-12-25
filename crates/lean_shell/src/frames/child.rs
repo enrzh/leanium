@@ -390,6 +390,12 @@ impl Birth {
         false
     }
 
+    /// The frame shows nothing, as that could not be loaded.
+    fn fail(&self) {
+        self.mail.clear();
+        self.seat.group.fail(self.seat.me, &self.mail);
+    }
+
     /// Begins to show a document, in an engine of its own or as a guest.
     fn open(&self, mut arrived: Arrived, target: Target, state: &State, host: Option<(&Js, bool)>) -> Option<Page> {
         if host.is_some() && !self.around.takes(arrived.security().origin()) {
@@ -451,7 +457,7 @@ impl Birth {
                     other => {
                         if self.note(other) {
                             state.begin(&target);
-                            self.mail.clear();
+                            self.fail();
                             state.loads += 1;
                         }
                         state.settled = true;
@@ -548,7 +554,7 @@ impl Page {
             After::Fail(target) => {
                 state.begin(&target);
                 state.loads += 1;
-                birth.mail.clear();
+                birth.fail();
                 Some(Next::Rest)
             }
         }

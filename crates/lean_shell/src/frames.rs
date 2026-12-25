@@ -527,6 +527,7 @@ impl Frames {
             }
             Err(_) => {
                 f.mail = None;
+                self.seat.group.empty(f.id);
                 self.loads.push(f.node);
             }
         }
@@ -609,6 +610,7 @@ impl Frames {
             (Err(_), Some(i)) => {
                 // There is nothing to wait for.
                 if self.list[i].mail.take().is_some() {
+                    self.seat.group.empty(self.list[i].id);
                     self.loads.push(self.list[i].node);
                 }
             }
