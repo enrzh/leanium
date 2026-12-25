@@ -33,6 +33,7 @@ use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
 use crate::scene::{MovingLayer, Scene, Spot};
 use crate::scroll::Scroll;
+use crate::settings::Store;
 use crate::stats::{FrameSample, FrameStats};
 use crate::threads::Threads;
 use crate::tiles::{
@@ -117,6 +118,8 @@ out";
 pub struct Options {
     /// Search engine URL; `%s` stands for the search term.
     pub search_url: String,
+    /// `search_url` was asked for, so the one in the profile does not count.
+    pub search_given: bool,
     /// Load images.
     pub load_images: bool,
     /// Bytes of the shared HTTP cache, which makes going back fast.
@@ -157,6 +160,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             search_url: NO_SEARCH.into(),
+            search_given: false,
             load_images: true,
             http_cache_bytes: 8 << 20,
             console: false,
@@ -684,6 +688,8 @@ struct Entered {
 
 /// The browser.
 pub struct Browser {
+    /// Bookmarks, suggestions and what goes with them.
+    user: user::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -805,6 +811,8 @@ impl Drop for Browser {
     }
 }
 
+mod user;
+
 /// So much of an address is shown. A page can give itself one of megabytes.
 const MOST_SHOWN: usize = 2000;
 
@@ -823,6 +831,10 @@ impl Browser {
     pub fn new(mut options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
+        let store = Store::load(&profile);
+        if let Some(search) = store.settings.search.as_ref().filter(|_| !options.search_given) {
+            options.search_url.clone_from(search);
+        }
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,
             cookie_jar: Some(cookies.clone()),
@@ -852,11 +864,16 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), pages: Arc::default() };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), pages: Arc::default(), store: Mutex::new(store) };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
-        let saved = std::mem::take(&mut options.saved);
-        let keeper = options.recovery.take().map(|r| Keeper::new(r, saved.crashes));
+        let mut saved = std::mem::take(&mut options.saved);
+        let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
+        if saved.tabs.is_empty() {
+            let store = shared.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            saved = store.session(shared.client.profile()).unwrap_or(saved);
+        }
         let mut b = Browser {
+            user: user::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1094,6 +1111,7 @@ impl Browser {
             self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
             Some(self.tend_at),
             self.keeper.as_ref().and_then(Keeper::wake_at),
+            self.user.notice().map(|n| n.1),
         ]
         .into_iter()
         .flatten()
@@ -1264,6 +1282,9 @@ impl Browser {
     pub fn window_title(&self) -> String {
         if self.clear_until.is_some() {
             return "Press again to delete cookies and all cached data".into();
+        }
+        if let Some((notice, _)) = self.user.notice() {
+            return notice.clone();
         }
         self.tab()
             .map(|t| t.title())
@@ -1603,6 +1624,8 @@ impl Browser {
         if self.keeper.take().is_some() {
             lean_sys::keep_crashes_quiet();
         }
+        // A second call finds no tabs and writes nothing.
+        self.write_session();
         self.tabs.clear();
         self.active = 0;
         let end = Instant::now() + LAST_WORDS;
@@ -1893,6 +1916,7 @@ impl Browser {
             k.look(now, self.tabs.iter().map(Tab::pages), || self.saved());
             self.keeper = Some(k);
         }
+        self.keep_session(now);
     }
 
     fn advance(&mut self, now: Instant) {
@@ -2188,7 +2212,10 @@ impl Browser {
     }
 
     /// A page has something for the browser to do.
-    fn on_update(&mut self, index: usize, from_loading: bool, command: u64, update: Update, now: Instant) {
+    fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
+        if let Update::Navigate { to, .. } = &mut update {
+            self.from_list(index, from_loading, to);
+        }
         let active = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else { return };
         let live = match (&mut t.loading, &mut t.shown) {
@@ -2671,6 +2698,8 @@ impl Browser {
                 s.live.marked.0 = row;
                 self.dirty = true;
             }
+        } else if self.point_at_suggestion() {
+            self.leave_page();
         } else if self.in_page() || self.pressed.is_some() {
             self.hover_at = None;
             let mods = self.pressed.map_or_else(Mods::default, |p| p.1);
@@ -2831,6 +2860,10 @@ impl Browser {
         let (x, y) = self.pointer;
         if self.fullscreen().is_some() && y < ui::HEIGHT {
             self.leave_fullscreen();
+            return true;
+        }
+        if let Some(row) = self.on_suggestion() {
+            self.open_suggestion(row, now);
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -3044,6 +3077,7 @@ impl Browser {
         self.composing = None;
         self.choose(None);
         self.focused = true;
+        self.user.forget();
         self.edit.select_all();
         self.toolbar_dirty = true;
     }
@@ -3200,6 +3234,8 @@ impl Browser {
             self.toolbar_dirty = true;
             if self.finds() {
                 self.look_for();
+            } else {
+                self.suggest();
             }
             return;
         }
@@ -3246,7 +3282,7 @@ impl Browser {
                 "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
-                "d" => return self.shortcut(&Key::F(12), Mods::default(), now),
+                "d" => self.bookmark_page(),
                 d if matches!(d.as_bytes(), [b'1'..=b'8']) => {
                     self.select_tab((d.as_bytes()[0] - b'1') as usize, now)
                 }
@@ -3259,6 +3295,9 @@ impl Browser {
     }
 
     fn edit_key(&mut self, key: &Key, mods: Mods, now: Instant) {
+        if self.suggestion_key(key, mods, now) {
+            return;
+        }
         match key {
             Key::Text(t) if mods.primary() && matches!(t.to_lowercase().as_str(), "c" | "x") => {
                 clipboard::write(self.copied());
@@ -3267,15 +3306,23 @@ impl Browser {
                 }
             }
             Key::Enter => {
-                if let Some(url) = interpret(self.meant(), &self.options.search_url) {
-                    self.navigate(&url, now);
+                if !self.command(now) {
+                    if let Some(url) = interpret(self.meant(), &self.options.search_url) {
+                        self.navigate(&url, now);
+                    }
                 }
             }
             Key::Escape => {
                 self.focused = false;
                 self.sync_address();
             }
-            _ => type_into(&mut self.edit, key, mods),
+            _ => {
+                let before = self.edit.text().to_owned();
+                type_into(&mut self.edit, key, mods);
+                if self.edit.text() != before {
+                    self.suggest();
+                }
+            }
         }
         self.toolbar_dirty = true;
     }
@@ -3519,6 +3566,7 @@ impl Browser {
             }
         }
         above.extend(self.dialog_picture());
+        above.extend(self.suggestions());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));

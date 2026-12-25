@@ -2,7 +2,7 @@
 //! pipeline as any other page.
 
 /// Percent-encodes HTML for a `data:` URL.
-fn data_url(html: &str) -> String {
+pub(crate) fn data_url(html: &str) -> String {
     let mut out = String::from("data:text/html;charset=utf-8,");
     for b in html.bytes() {
         match b {
@@ -13,14 +13,14 @@ fn data_url(html: &str) -> String {
     out
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
-const STYLE: &str =
+pub(crate) const STYLE: &str =
     "<style>body{font:16px/1.5 system-ui,sans-serif;color:#333;background:#f7f7f8;margin:0}\
     main{max-width:560px;margin:96px auto;padding:0 24px}h1{font-size:24px;margin:0 0 12px}\
     p{margin:0 0 12px;overflow-wrap:anywhere}small{color:#777}</style>";

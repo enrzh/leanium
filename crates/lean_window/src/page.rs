@@ -45,6 +45,7 @@ use crate::fixed;
 use crate::pages;
 use crate::raster::Raster;
 use crate::moving;
+use crate::settings::Store;
 use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::TILE;
@@ -108,6 +109,8 @@ pub struct Shared {
     pub dark: AtomicBool,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
+    /// Bookmarks and settings, for the pages that show them.
+    pub(crate) store: Mutex<Store>,
 }
 
 /// Called on another thread after it has posted events or tiles.
@@ -411,7 +414,8 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.painted_is_told = true;
     options.load.tab = storage;
     options.load.dialogs = dialogs.clone();
-    let special = pages::builtin(&to.url).map(Navigation::to);
+    let own = shared.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to);
+    let special = own.or_else(|| pages::builtin(&to.url)).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
         Ok(Reply::Page(page)) => Some((*page, false)),
         Ok(Reply::File(file)) => {
