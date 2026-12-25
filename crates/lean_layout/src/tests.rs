@@ -937,6 +937,31 @@ fn table_spans_and_valign() {
 }
 
 #[test]
+fn table_spans_end_with_their_group() {
+    let p = page(
+        "<table cellspacing=0 cellpadding=0><tr><td rowspan=9 width=10 height=5><td height=5 width=20><tbody><tr><td id=a height=5 width=30>
+         <tbody><tr><td rowspan=5 height=5><td id=b height=5><tbody><tr><td id=c height=5></table>",
+    );
+    assert_eq!(
+        (p.rect("a").x, p.rect("b").x, p.rect("c").x),
+        (0.0, 30.0, 0.0)
+    );
+}
+
+/// One wide row, and then many groups.
+#[test]
+fn many_row_groups_after_a_wide_row() {
+    let start = std::time::Instant::now();
+    let html = format!(
+        "<table cellspacing=0 cellpadding=0><tr>{}{}</table>",
+        "<td rowspan=2>".repeat(3000),
+        "<tbody><tr><td>".repeat(20_000)
+    );
+    page(&html);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
 fn table_borders_captions_and_fixed_layout() {
     let p = page(
         "<table id=t style='border-collapse:collapse'><caption id=k>c</caption>
