@@ -5,8 +5,10 @@
 //! not fit its text, and reading that panics. What the text would turn into
 //! something else is refused or escaped before.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
+use encoding_rs::{EncoderResult, Encoding};
 use url::Url;
 
 fn special(scheme: &str) -> bool {
@@ -51,6 +53,32 @@ pub(crate) fn join(base: &Url, text: &str) -> Option<Url> {
         return None;
     }
     Url::parse(&format!("{scheme}://{rest}")).ok()
+}
+
+/// The same for a link or form of a document in another encoding than UTF-8:
+/// the query is written in it (of `http`, `https`, `file` and `ftp` URLs).
+pub(crate) fn join_in(base: Option<&Url>, text: &str, encoding: &'static Encoding) -> Option<Url> {
+    fn query<'t>(text: &'t str, encoding: &'static Encoding) -> Cow<'t, [u8]> {
+        let mut encoder = encoding.new_encoder();
+        let (mut out, mut rest) = (Vec::with_capacity(text.len()), text);
+        loop {
+            out.reserve(rest.len() + 16);
+            let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+            rest = rest.get(read..).unwrap_or("");
+            match result {
+                EncoderResult::InputEmpty => return Cow::Owned(out),
+                EncoderResult::OutputFull => {}
+                // As `&#N;`, which the server can tell from text.
+                EncoderResult::Unmappable(c) => out.extend(format!("%26%23{}%3B", c as u32).into_bytes()),
+            }
+        }
+    }
+    let encoding = encoding.output_encoding();
+    let parsed = Url::options().base_url(base).encoding_override(Some(&|text| query(text, encoding))).parse(text);
+    match parsed {
+        Ok(url) => fit(url),
+        Err(_) => join(base?, text),
+    }
 }
 
 struct Parts {
@@ -321,6 +349,18 @@ mod tests {
         assert_eq!(joined("//", "http://a/b"), None);
         let opaque = joined("non-special:opaque  ?hi", "about:blank");
         assert_eq!(opaque.as_deref(), Some("non-special:opaque %20?hi"));
+    }
+
+    #[test]
+    fn a_query_is_written_in_the_encoding_of_the_document() {
+        let base = Url::parse("https://a.test/d/").unwrap();
+        let to = |href, encoding| String::from(join_in(Some(&base), href, encoding).unwrap());
+        assert_eq!(to("ä?ä&あ#ä", encoding_rs::WINDOWS_1252), "https://a.test/d/%C3%A4?%E4&%26%2312354%3B#%C3%A4");
+        assert_eq!(to("?あ", encoding_rs::UTF_16LE), "https://a.test/d/?%E3%81%82");
+        assert_eq!(to("?a %", encoding_rs::EUC_KR), "https://a.test/d/?a%20%");
+        assert_eq!(to("?\u{e}A", encoding_rs::ISO_2022_JP), "https://a.test/d/?%26%2365533%3BA");
+        let bare = join_in(None, "ws://h/?ä", encoding_rs::WINDOWS_1252).unwrap();
+        assert_eq!(bare.as_str(), "ws://h/?%C3%A4");
     }
 
     /// Whatever is set to whatever: the parts must fit the text.

@@ -612,6 +612,22 @@ impl State {
             None => crate::urls::parse(href, None),
         }
     }
+
+    /// The same for a link, a form and where script navigates: in a document of
+    /// another encoding than UTF-8, the query is written in that one. Not for
+    /// `fetch`, `XMLHttpRequest` or sockets, which are always UTF-8.
+    pub fn resolve_link(&mut self, href: &str) -> Option<url::Url> {
+        match encoding_rs::Encoding::for_label(self.encoding.as_bytes()) {
+            // ISO-2022-JP has no way to write some ASCII controls.
+            Some(encoding)
+                if encoding.output_encoding() != encoding_rs::UTF_8
+                    && (!href.is_ascii() || encoding == encoding_rs::ISO_2022_JP) =>
+            {
+                crate::urls::join_in(self.base_url().as_ref(), href, encoding)
+            }
+            _ => self.resolve(href),
+        }
+    }
 }
 
 const PAGE: usize = 256;

@@ -474,6 +474,17 @@ fn the_encoding_of_the_document() {
     assert_eq!(run(&mut js, all), "windows-1252,windows-1252,windows-1252");
     let other = "new DOMParser().parseFromString('', 'text/html').characterSet";
     assert_eq!(run(&mut js, other), "UTF-8");
+    // Links and forms write their queries in it, `URL` does not.
+    check(
+        &mut js,
+        &[
+            ("var a = document.createElement('a'); a.href = 'https://example.com/?ä€あ#ä'; a.search", "?%E4%80%26%2312354%3B"),
+            ("a.hash", "#%C3%A4"),
+            ("var f = document.createElement('form'); f.action = 'https://example.com/?ä'; f.action", "https://example.com/?%E4"),
+            ("new URL('https://example.com/?ä').search", "?%C3%A4"),
+            ("var d = document.implementation.createHTMLDocument(); var b = d.createElement('a'); b.href = 'https://example.com/?ä'; b.search", "?%C3%A4"),
+        ],
+    );
 }
 
 #[test]

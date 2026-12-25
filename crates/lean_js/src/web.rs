@@ -677,12 +677,22 @@ fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
     rv.set(url_parts(scope, &url));
 }
 
-/// `resolve(href)`: absolute against the document base, or `null`.
+/// `resolve(href, element)`: absolute against the document base, or `null`.
+/// With an element, as its attributes are resolved: see `State::resolve_link`.
 fn resolve_url(scope: Scope, args: Args, mut rv: Ret) {
     let Some(href) = to_text(scope, args.get(0)) else {
         return;
     };
-    match ffi::shared(scope).state.borrow_mut().resolve(&href) {
+    let element = if args.length() > 1 { node_arg(scope, args.get(1)) } else { None };
+    let url = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        // A document without window is in UTF-8.
+        match element {
+            Some(node) if state.inert_document(node).is_none() => state.resolve_link(&href),
+            _ => state.resolve(&href),
+        }
+    };
+    match url {
         Some(url) => rv.set(js_str(scope, url.as_str()).into()),
         None => rv.set_null(),
     }

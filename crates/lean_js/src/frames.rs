@@ -873,7 +873,7 @@ fn resolve_for(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let from = initiator(scope, &home);
-    let url = from.state.borrow_mut().resolve(&text);
+    let url = from.state.borrow_mut().resolve_link(&text);
     if let Some(url) = url {
         rv.set(js_str(scope, url.as_str()).into());
     }
