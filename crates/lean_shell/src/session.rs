@@ -2324,6 +2324,11 @@ impl<'a> PageSession<'a> {
                     self.selection_from_script(number(0) as usize, number(1) as usize);
                 }
             }
+            "indeterminate" => {
+                if let Some(n) = node {
+                    self.set_mixed(n, arg(0) == "1");
+                }
+            }
             "submit" => {
                 if let Some(form) = node {
                     self.submit(form, m.nodes.get(1).copied());

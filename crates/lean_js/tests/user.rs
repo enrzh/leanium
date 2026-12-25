@@ -121,6 +121,24 @@ fn controls_know_whether_they_are_right() {
 }
 
 #[test]
+fn controls_clean_their_values_and_have_a_selection() {
+    let (mut js, _) = page("<input id=a><input id=n type=number><input id=r type=range><input id=d type=date><input id=c type=checkbox>");
+    check(
+        &mut js,
+        &[
+            ("a.value = 'a\\nb'; a.value + a.selectionStart + a.selectionEnd", "ab22"),
+            ("a.setSelectionRange(0, 1); a.setRangeText('xy'); a.value + a.selectionStart + a.selectionEnd", "xyb02"),
+            ("a.select(); a.selectionStart + ',' + a.selectionEnd", "0,3"),
+            ("n.value = 'x'; n.value + '|' + n.valueAsNumber + '|' + n.selectionStart", "|NaN|null"),
+            ("n.valueAsNumber = 3; n.stepUp(2); n.value", "5"),
+            ("r.value + ',' + (r.value = 500, r.value)", "50,100"),
+            ("d.value = '2024-02-28'; d.stepUp(); d.value + ' ' + d.valueAsDate.getTime()", "2024-02-29 1709164800000"),
+            ("c.indeterminate = true; c.click(); c.indeterminate + ',' + c.checked", "false,true"),
+        ],
+    );
+}
+
+#[test]
 fn the_full_screen_takes_a_click() {
     let (mut js, seen) = page("<div id=a><p id=b></p></div>");
     let a = node(&js, "a");
