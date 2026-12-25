@@ -815,3 +815,72 @@ fn pictures_load_where_nobody_looks() {
         assert!(runs < 40, "{path} {visible}: {runs} runs in 400 ms of rest");
     }
 }
+
+/// How far away a lazy picture is counts sideways too, and in the boxes around
+/// it that scroll or cut off what is in them.
+#[test]
+fn lazy_pictures_in_boxes_that_scroll() {
+    let body = "<!doctype html><style>body{margin:0} .s{width:100px;height:100px;overflow:scroll} .w{display:flex} .w>*{flex-shrink:0}</style>
+        <div class='s w' id=wide><img loading=lazy src=/first.png><div style='width:10000vw'></div><img loading=lazy src=/right.png></div>
+        <div class=s id=tall><img loading=lazy src=/top.png><div style='height:10000vh'></div><img loading=lazy src=/bottom.png></div>
+        <div class=s id=outer><div class=s id=inner><div style='height:10000vh'></div><img loading=lazy src=/deep.png></div></div>
+        <div style='width:200px;height:200px;overflow:hidden'><img id=out loading=lazy src=/out.png width=5 style='margin-left:-10000vw'></div>
+        <div style='height:0;overflow:hidden'><img loading=lazy src=/shut.png></div>";
+    let names = ["/first.png", "/top.png", "/shut.png", "/right.png", "/bottom.png", "/deep.png", "/out.png"];
+    for script in ["<script>0</script>", ""] {
+        let mut routes = vec![route("/p.html", "text/html", format!("{body}{script}"))];
+        routes.extend(names.map(|n| route(n, "image/png", png(5, 5))));
+        let server = Server::start(routes);
+        load(&server, "/p.html");
+        assert_eq!(names.map(|n| server.hits(n)), [1, 1, 1, 0, 0, 0, 0], "{script}");
+        open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+            let settle = |p: &mut Live| {
+                for _ in 0..30 {
+                    p.s.run(Instant::now());
+                    p.s.refresh();
+                    if p.s.wants_animation() {
+                        p.s.animate();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            settle(p);
+            assert_eq!(names.map(|n| server.hits(n)), [2, 2, 2, 0, 0, 0, 0], "{script}");
+            // By the user,
+            let mods = lean_shell::session::Mods::default();
+            p.s.command(Command::Mouse { kind: lean_shell::session::MouseKind::Move, point: (50.0, 150.0), mods }, Instant::now());
+            p.s.command(Command::Wheel { point: (50.0, 150.0), delta: (0.0, 1e7), mods, notched: false }, Instant::now());
+            settle(p);
+            assert_eq!(names.map(|n| server.hits(n)), [2, 2, 2, 0, 1, 0, 0], "{script}");
+            if script.is_empty() {
+                return;
+            }
+            // by a script, and as the page changes.
+            for (js, now) in [("wide.scrollLeft = 1e7", [2, 2, 2, 1, 1, 0, 0]), ("inner.scrollTop = 1e7", [2, 2, 2, 1, 1, 1, 0]), ("out.style.margin = 0", [2, 2, 2, 1, 1, 1, 1])] {
+                p.eval(js);
+                settle(p);
+                assert_eq!(names.map(|n| server.hits(n)), now, "{js}");
+            }
+        });
+    }
+}
+
+/// In a box that is scaled, scrolling moves what is in it as much more.
+#[test]
+fn a_box_that_is_scaled_scrolls_by_more() {
+    let body = "<!doctype html><style>body{margin:0}</style>
+        <div id=box style='width:100px;height:100px;overflow:scroll;transform:scale(2);transform-origin:0 0'>
+        <div style='height:10000px'></div><img id=i loading=lazy src=/deep.png width=5 height=5 style='display:block'></div>
+        <div id=turned style='width:100px;height:100px;overflow:scroll;transform:rotate(90deg)'><div id=t style='width:300px;height:10px'></div></div>";
+    let server = Server::start(vec![route("/p.html", "text/html", format!("{body}<script>0</script>")), route("/deep.png", "image/png", png(5, 5))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        let at = "(() => { const r = i.getBoundingClientRect(); return [r.x, r.y, r.width].join() })()";
+        assert_eq!((p.eval(at).as_str(), server.hits("/deep.png")), ("0,20000,10", 0));
+        assert_eq!(p.eval("box.scrollTop = 1e7; box.scrollTop").as_str(), "9905");
+        assert_eq!(p.eval(at), "0,190,10");
+        p.until("the picture", |_| server.hits("/deep.png") == 1);
+        // Turned to the right, what is scrolled to the left goes up.
+        let y = "Math.round(t.getBoundingClientRect().y - turned.getBoundingClientRect().y)";
+        assert_eq!((p.eval(y), p.eval("turned.scrollLeft = 50; 0"), p.eval(y)), ("0".into(), "0".into(), "-50".into()));
+    });
+}

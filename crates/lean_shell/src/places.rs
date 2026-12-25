@@ -95,7 +95,16 @@ impl Places<'_> {
         let index = &mut *self.index.borrow_mut();
         let r = self.layout.element_rect(self.doc, self.styles, self.fonts, node, index)?;
         let r = self.layout.transformed(node, r, index);
-        let ((dx, dy), fixed) = shift(self.doc, self.styles, self.scrolls, node);
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let fixed = carriers(self.doc, self.styles, node, |n, _| {
+            if let Some(p) = self.scrolls.get(&n) {
+                // What is scrolled in a box is moved the way that the box is turned.
+                let mut at = |x, y| self.layout.transformed(n, Rect::new(x, y, 0.0, 0.0), index);
+                let (from, to) = (at(p.x, p.y), at(0.0, 0.0));
+                (dx, dy) = (dx + from.x - to.x, dy + from.y - to.y);
+            }
+            true
+        });
         let (sx, sy) = stuck(self.layout, self.fonts, index, self.scroll, node);
         let (x, y) = if fixed { (0.0, 0.0) } else { self.scroll };
         Some(Rect::new(r.x - x - dx + sx, r.y - y - dy + sy, r.width, r.height))
@@ -195,10 +204,40 @@ impl Places<'_> {
 
     /// See [`JsHost::clip_area`](lean_js::JsHost::clip_area).
     pub fn clip_area(&self, node: NodeId) -> Option<ClipArea> {
+        let area = self.clipped_to(node)?;
+        let area = [area.x, area.y, area.width, area.height].map(f64::from);
+        Some(ClipArea { area, scrolls: self.scroller(node).is_some() })
+    }
+
+    fn clipped_to(&self, node: NodeId) -> Option<Rect> {
         self.styles.get(node).filter(|s| self.clips(node, s))?;
         let (r, border) = (self.rect(node)?, self.border(node));
-        let area = [r.x + border[3], r.y + border[0], r.width - border[1] - border[3], r.height - border[0] - border[2]];
-        Some(ClipArea { area: area.map(f64::from), scrolls: self.scroller(node).is_some() })
+        Some(Rect::new(r.x + border[3], r.y + border[0], r.width - border[1] - border[3], r.height - border[0] - border[2]))
+    }
+
+    /// Whether an element is so close to what is seen that a picture in it has to
+    /// be there soon: at most `margin` windows from the window, and as far from
+    /// each box around it that cuts off or scrolls what is in it. Above the
+    /// window, any distance counts as close. One without a box is where the
+    /// closest around it is; without any, it could appear anywhere.
+    pub fn is_near(&self, node: NodeId, margin: f32) -> bool {
+        let size = self.layout.viewport();
+        let (dx, dy) = (size.width * margin, size.height * margin);
+        let mut all = std::iter::once(node).chain(around(self.doc, node));
+        let Some((of, r)) = all.find_map(|n| Some((n, self.rect(n)?))) else { return true };
+        if r.y > size.height + dy || r.x > size.width + dx || r.right() < -dx {
+            return false;
+        }
+        let mut next = self.clipping_ancestor(of);
+        while let Some(by) = next {
+            if let Some(a) = self.clipped_to(by) {
+                if r.x > a.right() + dx || r.right() < a.x - dx || r.y > a.bottom() + dy || r.bottom() < a.y - dy {
+                    return false;
+                }
+            }
+            next = self.clipping_ancestor(by);
+        }
+        true
     }
 
     /// See [`JsHost::elements_at`](lean_js::JsHost::elements_at): the one on

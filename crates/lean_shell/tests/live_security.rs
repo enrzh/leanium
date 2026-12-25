@@ -3001,3 +3001,75 @@ fn a_later_policy_blocks_every_way_to_a_picture() {
         });
     }
 }
+
+/// Another document in a frame has its size at once, and nobody waits for it.
+#[test]
+fn a_frame_of_another_origin_is_not_slow_to_change() {
+    let w = framing("", "<iframe id=f width=210 height=110 src=http://b.test/0></iframe>", |_| html("", &tells("tell(location.pathname + ' ' + innerWidth)")));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.at(-1)", "http://b.test /0 210");
+        let began = Instant::now();
+        for i in 1..=8 {
+            p.eval(&format!("f.src = 'http://b.test/{i}'; 0"));
+            p.until("heard.at(-1)", &format!("http://b.test /{i} 210"));
+        }
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    });
+}
+
+/// What a document posts to another origin while it ends arrives, with its
+/// origin, and only where it was addressed to.
+#[test]
+fn last_words_to_another_origin() {
+    let last = "const say = (w) => { top.postMessage(w + ' ' + location.pathname, 'http://a.test'); top.postMessage('stray', 'http://c.test') };
+        onpagehide = () => say('hide'); onunload = () => say('unload')";
+    let page = "<iframe id=f src=http://b.test/0></iframe><iframe id=s sandbox=allow-scripts src=http://b.test/s></iframe>
+        <script>let from = []; addEventListener('message', (e) => from.push([e.data, e.origin, e.source === f.contentWindow ? 'f' : e.source === s.contentWindow ? 's' : '-'].join(' ')))</script>";
+    let w = framing("", page, move |_| html("", &tells(&format!("tell('here ' + location.pathname); {last}"))));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("from.sort().join('; ')", "here /0 http://b.test f; here /s null s");
+        p.eval("from = []; f.src = 'http://b.test/1'; 0");
+        p.until("from.join('; ')", "hide /0 http://b.test f; unload /0 http://b.test f; here /1 http://b.test f");
+        p.eval("from = []; s.src = 'http://b.test/2'; 0");
+        p.until("from.join('; ')", "hide /s null s; unload /s null s; here /2 null s");
+    });
+}
+
+/// Nor does a document that never stops talking hold up the one after it.
+#[test]
+fn last_words_end() {
+    let flood = "onpagehide = () => { const big = 'x'.repeat(1e5); for (;;) top.postMessage(big, '*') }";
+    let w = framing("", "<iframe id=f src=http://b.test/0></iframe>", move |r| {
+        html("", &tells(&format!("tell('here ' + location.pathname); {}", if r.url.ends_with("/0") { flood } else { "" })))
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.at(-1)", "http://b.test here /0");
+        let began = Instant::now();
+        p.eval("f.src = 'http://b.test/1'; 0");
+        p.until("heard.includes('http://b.test here /1')", "true");
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    });
+}
+
+/// While the last words of a document go out, it does not go on itself: not in
+/// the engine of the page around it, nor in one of its own.
+#[test]
+fn nothing_goes_on_among_last_words() {
+    let last = "onpagehide = () => { setTimeout(() => tell('timer after'), 0); tell('hide'); const end = performance.now() + 20; while (performance.now() < end); };
+        setTimeout(() => tell('timer'), 60000)";
+    for host in ["a.test", "b.test"] {
+        let page = format!("<iframe id=f src=http://{host}/0></iframe>");
+        let w = framing("", &page, move |_| html("", &tells(&format!("tell('here ' + location.pathname); {last}"))));
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            p.until("heard.length", "1");
+            p.eval("heard.length = 0; f.src = f.src.replace('/0', '/1'); 0");
+            p.until("heard.at(-1)", &format!("http://{host} here /1"));
+            p.eval("heard.push('-'); 0");
+            for _ in 0..20 {
+                p.eval("0");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(p.eval("heard.join('; ')"), format!("http://{host} hide; http://{host} here /1; -"));
+        });
+    }
+}

@@ -24,7 +24,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{TrustedTypes,
     EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
-    JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
+    JsRuntime, JsValue, Listening, ModuleRequest, ModuleScript, ModuleSource, ModuleType, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
 use lean_net::Client;
@@ -240,6 +240,8 @@ pub(crate) enum Tag {
     Script(usize),
     /// A module, by URL.
     Module(String),
+    /// A module that is no script but JSON or a style sheet.
+    Data(ModuleRequest),
     /// A script or style sheet that a script inserted.
     Inserted(lean_js::ResourceRequest),
     /// A script of a worker, by number of request and worker; whether it is the first.
@@ -344,6 +346,24 @@ fn module_source(result: Result<SubresourceResponse, String>) -> Result<(String,
     decode_script(result).map(|(text, url)| (url, text))
 }
 
+/// A module that is no script. The runtime looks at its type.
+fn data_source(result: Result<SubresourceResponse, String>) -> Result<ModuleSource, String> {
+    let response = result?.into_internal();
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    Ok(ModuleSource {
+        mime: crate::security::declared_type(&response.headers).unwrap_or_default(),
+        // Always UTF-8.
+        text: encoding_rs::UTF_8.decode_with_bom_removal(&response.body).0.into_owned(),
+        url: response.final_url,
+    })
+}
+
+fn module_answer(url: &str, result: Sourced) -> Answer {
+    Answer::Module(ModuleRequest::script(url), result.map(|(url, text)| ModuleSource::script(url, text)))
+}
+
 /// All that script learns about a request that failed.
 const NETWORK_ERROR: &str = "network error";
 
@@ -354,8 +374,7 @@ type Sourced = Result<(String, String), String>;
 /// promise reactions), so it waits for its own turn under the watchdog.
 enum Answer {
     Resource(NodeId, bool),
-    /// Requested URL; final URL and source.
-    Module(String, Sourced),
+    Module(ModuleRequest, Result<ModuleSource, String>),
     /// The answer to a `fetch` as a whole, or in parts.
     Fetch(u32, Result<FetchResponse, String>),
     Begin(u32, FetchResponse),
@@ -851,9 +870,14 @@ impl Driver {
             self.blocking += 1;
             self.submit(Tag::Inserted(request), job);
         }
-        for url in self.js.take_module_requests() {
+        for module in self.js.take_module_requests() {
+            if module.kind != ModuleType::JavaScript {
+                self.send_for_data(module);
+                continue;
+            }
+            let url = module.url;
             match self.early.remove(&url) {
-                Some(Some(result)) => self.answers.push_back(Answer::Module(url, result)),
+                Some(Some(result)) => self.answers.push_back(module_answer(&url, result)),
                 Some(None) => {
                     self.early.insert(url.clone(), None);
                     self.wanted.push(url);
@@ -863,7 +887,8 @@ impl Driver {
                         Some(target) if target.scheme() == "blob" => {
                             let source = self.security.module_of_blob(target, || self.js.blob(&url));
                             self.note_failure(Some(url.clone()), &source);
-                            self.answers.push_back(Answer::Module(url.clone(), source.map(|text| (url, text))));
+                            let source = source.map(|text| (url.clone(), text));
+                            self.answers.push_back(module_answer(&url, source));
                         }
                         Some(target) => {
                             let request = self.module_requests.remove(&url).unwrap_or_else(|| SubresourceRequest {
@@ -875,7 +900,7 @@ impl Driver {
                         }
                         None => {
                             let error = Err("the URL is not allowed".into());
-                            self.answers.push_back(Answer::Module(url, error));
+                            self.answers.push_back(module_answer(&url, error));
                         }
                     }
                 }
@@ -901,13 +926,43 @@ impl Driver {
         }
     }
 
+    /// Sends for a module that is no script. What it is decides about the
+    /// directive of the policies.
+    fn send_for_data(&mut self, module: ModuleRequest) {
+        let destination = match module.kind {
+            ModuleType::Css => Destination::Style,
+            _ => Destination::Connect,
+        };
+        let target = Url::parse(&module.url).ok().filter(|u| u.scheme() == "blob" || allowed(&self.page_url, u));
+        let Some(target) = target else {
+            self.answers.push_back(Answer::Module(module, Err("the URL is not allowed".into())));
+            return;
+        };
+        if target.scheme() == "blob" {
+            let source = self.security.data_of_blob(&target, destination, || self.js.blob(&module.url));
+            let source = source.map(|(mime, text)| ModuleSource { url: module.url.clone(), mime, text });
+            self.note_failure(Some(module.url.clone()), &source);
+            self.answers.push_back(Answer::Module(module, source));
+            return;
+        }
+        let request = SubresourceRequest {
+            mode: RequestMode::Cors,
+            credentials: Credentials::SameOrigin,
+            nonce: self.nonce.clone(),
+            parser_inserted: false,
+            of_sheet: false,
+            ..SubresourceRequest::new(target, destination)
+        };
+        self.submit(Tag::Data(module), script_job(request, &self.opts));
+    }
+
     /// Delivers answers until there are none, also those that arise on the way.
     fn deliver(&mut self) {
         while let Some(answer) = self.answers.pop_front() {
             if self.left.is_zero() {
                 return;
             }
-            if let Answer::Module(url, Err(_)) = &answer {
+            if let Answer::Module(ModuleRequest { url, kind: ModuleType::JavaScript }, Err(_)) = &answer {
                 self.lost_modules.insert(url.clone());
             }
             if let Answer::Letter(letter) = &answer {
@@ -919,7 +974,7 @@ impl Driver {
             self.enter(|js| {
                 match answer {
                     Answer::Resource(node, loaded) => js.resource_done(node, loaded),
-                    Answer::Module(url, result) => js.complete_module(&url, result),
+                    Answer::Module(module, result) => js.complete_module(&module, result),
                     Answer::Fetch(id, result) => js.complete_fetch(id, result),
                     Answer::Begin(id, response) => js.begin_response(id, response),
                     Answer::Data(id, data) => drop(js.response_data(id, data)),
@@ -1006,10 +1061,17 @@ impl Driver {
                     }
                     _ => {
                         self.wanted.retain(|w| *w != url);
-                        self.answers.push_back(Answer::Module(url, result));
+                        self.answers.push_back(module_answer(&url, result));
                         self.deliver();
                     }
                 }
+                self.run_ready_modules();
+            }
+            Tag::Data(module) => {
+                let result = data_source(result);
+                self.note_failure(Some(module.url.clone()), &result);
+                self.answers.push_back(Answer::Module(module, result));
+                self.deliver();
                 self.run_ready_modules();
             }
             // Only leaves `Orders::next` as what it stands for.
@@ -1655,7 +1717,7 @@ impl Driver {
                 return;
             }
             let Some(styles) = &services.boxes.styles else { return };
-            let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref().zip(services.fonts.as_ref()), &base, cx, &opts);
             jobs.retain(|j| match &j.0 {
                 images::Asset::Image(key) => !services.tried.urls.contains(key) && services.pictures.begin(key),
                 _ => !services.tried.urls.contains(j.1.request.url.as_str()),
@@ -1764,7 +1826,12 @@ pub(crate) fn grant(js: &Js, services: &RefCell<Services>) {
 pub(crate) fn follow_frames(js: &Js, services: &RefCell<Services>) {
     // What they stand for is with the engine.
     let lacking = js.with_document(|doc| services.borrow().frames.lacking_blobs(doc));
-    let blobs = lacking.into_iter().filter_map(|url| js.blob(&url).map(|b| (url, b))).collect();
+    let blobs = lacking.into_iter().filter_map(|url| {
+        let blob = js.blob(&url)?;
+        let rules = crate::frames::rules_of(&services.borrow(), &blob);
+        Some((url, blob, rules))
+    });
+    let blobs = blobs.collect();
     services.borrow_mut().frames.blobs = blobs;
     js.with_document(|doc| services.borrow_mut().follow_frames(doc));
 }

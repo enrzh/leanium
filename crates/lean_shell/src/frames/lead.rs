@@ -7,12 +7,13 @@
 //! in it. What the frame then shows is for the document around it to decide,
 //! see [`Frames::grant`](super::Frames::grant).
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use lean_dom::NodeId;
 
 use super::group::TOP;
-use super::{Seat, Step};
+use super::{Inline, Seat, Step};
 use crate::script_host::Services;
 use crate::security::PageSecurity;
 use crate::session::Navigation;
@@ -34,6 +35,20 @@ pub(crate) struct Lead {
     pub(super) step: Step,
     /// When, see [`Group::tick`](super::Group::tick).
     pub(super) at: u64,
+    /// See [`Wish::by`](super::Wish::by).
+    pub(super) by: Option<u64>,
+    /// It is to a `blob:` URL.
+    pub(super) made: Option<Made>,
+}
+
+/// What a document has made itself and leads its own frame to. By the standard
+/// it belongs to who has made the URL, wherever it is shown; so only that one
+/// is asked for it, and nobody else can lead there.
+pub(super) struct Made {
+    /// The document, or what holds for the worker of it that has made it.
+    pub maker: Arc<PageSecurity>,
+    /// `None` if the document knows no such URL.
+    pub inline: Option<Arc<Inline>>,
 }
 
 /// A document that wants to lead another one elsewhere.
@@ -77,9 +92,21 @@ impl<'a> Asker<'a> {
         may
     }
 
-    /// The lead, if it may.
+    /// The lead, if it may. A document that is not there any more, or is just
+    /// saying its last words, leads nobody.
     pub fn lead(&self, whom: Whom, mut to: Navigation, step: Step, needs_touch: bool) -> Option<Lead> {
         to.touched = to.touched.filter(|_| !self.empty).or(self.touched);
-        self.may_lead(whom, needs_touch).then(|| Lead { whom, to, step, at: self.seat.group.tick() })
+        if !self.may_lead(whom, needs_touch) {
+            return None;
+        }
+        let group = &self.seat.group;
+        if !group.is_there(self.seat.me, self.seat.document) {
+            return None;
+        }
+        let by = match whom {
+            Whom::Window(id) if id != TOP => group.inside(self.seat.me, self.seat.document, id),
+            _ => None,
+        };
+        (by != Some(0)).then(|| Lead { whom, to, step, at: group.tick(), by, made: None })
     }
 }

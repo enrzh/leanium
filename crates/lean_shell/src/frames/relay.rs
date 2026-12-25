@@ -440,6 +440,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().push_fragment(url, replace, state)
     }
 
+    fn fragment_directive(&mut self, directive: &str) {
+        self.0.borrow_mut().fragment_directive(directive)
+    }
+
     fn history_length(&mut self) -> Option<u32> {
         self.0.borrow_mut().history_length()
     }

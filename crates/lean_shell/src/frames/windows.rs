@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
@@ -33,7 +34,8 @@ use lean_js::{
 
 use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
-use super::{Asker, Lead, Step, Whom};
+use super::lead::Made;
+use super::{rules_of, Asker, Inline, Lead, Step, Whom};
 use crate::canvas::SharedCanvases;
 use crate::clock::Clock;
 use crate::engine::Js;
@@ -148,9 +150,18 @@ impl Desk {
                 // is named.
                 initiator.referrer_policy = ReferrerPolicy::NoReferrer;
             }
-            let url = resolve_link(page.url(), page.url(), request.url)?;
+            // Another document may not even know of a `blob:` URL.
+            let itself = own && whom == Whom::Window(services.frames.seat.me);
+            let blob = || Url::parse(request.url).ok().filter(|u| itself && u.scheme() == "blob");
+            let url = resolve_link(page.url(), page.url(), request.url).or_else(blob)?;
+            // Script may take the URL back at once, so what counts is what it
+            // stands for now.
+            let made = (url.scheme() == "blob").then(|| Made {
+                maker: request.blob.and_then(|b| rules_of(&services, b)).unwrap_or_else(|| page.clone()),
+                inline: request.blob.map(|b| Arc::new(Inline::Blob(url.clone(), b.clone()))),
+            });
             let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
-            lead = Some(asker.lead(whom, to, step, request.needs_activation)?);
+            lead = Some(Lead { made, ..asker.lead(whom, to, step, request.needs_activation)? });
         }
         lead
     }
@@ -163,6 +174,13 @@ impl Desk {
             self.leads.remove(0);
         }
         self.leads.push(lead);
+    }
+
+    /// Whether a document, by its number, has led its own frame elsewhere since
+    /// `at`. A `blob:` URL that stands for nothing leads nowhere.
+    pub fn is_led(&self, id: u32, document: u64, at: u64) -> bool {
+        let somewhere = |l: &Lead| l.made.as_ref().is_none_or(|m| m.inline.is_some());
+        self.leads.iter().any(|l| l.whom == Whom::Window(id) && l.by == Some(document) && l.at > at && somewhere(l))
     }
 
     fn is_for(lead: &Lead, me: u32) -> bool {
@@ -368,6 +386,13 @@ impl Windows {
     /// If there is no such place any more.
     pub fn enter(&mut self, js: &mut JsRuntime, init: FrameInit) -> Result<FrameId, String> {
         self.version = None;
+        let mut init = init;
+        let is_strange = |around| self.group.origin(around) != self.group.origin(self.me);
+        if init.url.starts_with("blob:") && init.origin == FrameOrigin::Parent && self.group.around(self.me).is_none_or(is_strange) {
+            // Not the one around has made it, but the document that was here
+            // before. The URL has the origin of that.
+            init.origin = FrameOrigin::Url;
+        }
         let mut init = Some(init);
         let known = self.follow(js, &mut init);
         known.ok_or_else(|| "the frame is gone".to_owned())
@@ -703,6 +728,18 @@ impl Windows {
         // A sandbox without scripts does not have it; nobody could write.
         let _ = js.in_frame(k.frame, |js| js.bootstrap("frames", &args));
         k.stirs = true;
+    }
+
+    /// Has the stand-ins pass on what was posted to them. No task or timer of a
+    /// real document runs meanwhile; microtasks that are left over do, as
+    /// documents that can reach each other have one queue for these.
+    pub fn hear_out(&self, js: &mut JsRuntime, most: Duration) {
+        let end = Instant::now() + most;
+        for (id, k) in &self.known {
+            if k.stirs && k.origin.is_some() && !self.is_real(*id) {
+                js.in_frame(k.frame, |js| js.run_alone(end.saturating_duration_since(Instant::now())));
+            }
+        }
     }
 
     /// Where a document is, as indices from the page on.

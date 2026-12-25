@@ -51,9 +51,16 @@ impl Driver {
             };
             let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
             let rules = match self.minder.rules.get(&request.worker) {
+                Some(rules) if request.kind == WorkerScriptKind::JsonImport => rules.requests.clone(),
                 Some(rules) => rules.imports.clone(),
                 // The page starts it.
                 None if first => self.security.clone(),
+                // Also before it has asked for anything else: it could read
+                // JSON that is only for the page.
+                None if request.referrer.starts_with("data:") => {
+                    let origin = "null".to_owned();
+                    self.rules_of(Some(&FetchWorker { id: request.worker, url: request.referrer.clone(), origin }))
+                }
                 None => Arc::new(self.security.silent()),
             };
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
@@ -98,6 +105,11 @@ impl Driver {
             let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
             if let Some(url) = url {
                 let own = PageSecurity::new(&url, &response.headers, None).beside(&self.security);
+                // A worker has the origin of its URL, and runs scripts or is
+                // none: so it does not start if either is taken from it.
+                if ["allow-scripts", "allow-same-origin"].iter().any(|a| own.is_sandboxed(a)) {
+                    return Err("its Content-Security-Policy puts it into a sandbox".into());
+                }
                 allow_eval = own.allows_eval() && own.allows_wasm();
                 let imports = Arc::new(self.security.for_worker(&url, &response.headers));
                 let requests = Arc::new(self.security.of_worker(&url, &response.headers));
@@ -105,9 +117,10 @@ impl Driver {
                 self.services.borrow_mut().worker_pages.insert(worker, own);
             }
         }
+        let mime = crate::security::declared_type(&response.headers).unwrap_or_default();
         // Scripts of workers are always UTF-8.
         let (source, _) = encoding_rs::UTF_8.decode_with_bom_removal(&response.body);
-        Ok(WorkerSource { url: response.final_url, source: source.into_owned(), allow_eval })
+        Ok(WorkerSource { url: response.final_url, mime, source: source.into_owned(), allow_eval })
     }
 
     /// Whether the page is not finished because of a request or a worker.

@@ -299,6 +299,7 @@ impl PageSession<'_> {
 
     /// The content of an element has moved.
     pub(super) fn was_scrolled(&mut self, node: NodeId) {
+        self.load_near();
         if self.heard(&["scroll"]) {
             self.fire_plain(node, "scroll", false);
         }
@@ -327,6 +328,9 @@ impl PageSession<'_> {
     /// Fires `scroll` for what scripts have scrolled since the last frame.
     pub(super) fn tell_scrolled(&mut self, now: Instant) {
         let all = std::mem::take(&mut self.view.borrow_mut().scrolled);
+        if all.iter().any(Option::is_some) {
+            self.load_near();
+        }
         self.tell_moved("scroll", all);
         // Listeners may have moved it on.
         let ended = self.view.borrow_mut().ended(now);

@@ -2,7 +2,7 @@
 //! as a guest ([`Near`]) on that of the document around it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lean_net::Client;
@@ -84,8 +84,6 @@ struct Going {
     target: Target,
     /// The request was sent.
     sent: bool,
-    /// Which entry of the history [`Step::To`] means.
-    entry: Option<u64>,
 }
 
 /// Shows one document after the other until the frame ends, or until one goes
@@ -103,6 +101,7 @@ pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
             Next::Rest => match birth.rest(&mut state) {
                 Some((target, arrived)) => {
                     state.begin(&target);
+                    birth.keep(&mut state);
                     (target, *arrived)
                 }
                 None => return,
@@ -112,7 +111,9 @@ pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
             let mail = birth.mail.clone();
             return mail.hand(Handed { birth, state, target, arrived });
         }
-        if let Some(size) = birth.mail.await_size(Instant::now() + SIZE_PATIENCE) {
+        // Only the first one can come before its size.
+        let patience = if state.size.is_some() { Duration::ZERO } else { SIZE_PATIENCE };
+        if let Some(size) = birth.mail.await_size(Instant::now() + patience) {
             state.size = Some(size);
         }
         let Some(mut page) = birth.open(arrived, target, &state, None) else { return };
@@ -162,6 +163,7 @@ impl Near {
     /// For a document whose text is here.
     pub fn inline(birth: Birth, mut state: State, target: Target) -> Near {
         state.begin(&target);
+        birth.keep(&mut state);
         let arrived = birth.inline(&target);
         Near { birth, state, arrived: Some((arrived, target)), adopts: false, page: None, until: None }
     }
@@ -171,6 +173,7 @@ impl Near {
     pub fn adopt(birth: Birth, target: Target, page: Arc<PageSecurity>) -> Near {
         let mut state = State { loads: 1, ..State::default() };
         state.begin(&target);
+        birth.keep(&mut state);
         let mut arrived = birth.inline(&target);
         arrived.confine(&page);
         birth.mail.set_near(true);
@@ -213,7 +216,8 @@ impl Near {
         match next {
             Some(Next::Page(target, arrived)) if self.birth.around.takes(arrived.security().origin()) => {
                 (self.arrived, self.adopts, self.until) = (Some((*arrived, target)), false, None);
-                Ok(self)
+                // At once, as nobody rings for it.
+                self.step(js)
             }
             next => Err(Leave { birth: self.birth, state: self.state, next }),
         }
@@ -239,6 +243,11 @@ pub(super) struct State {
     /// The documents that were here, and which of them is.
     past: Vec<Entry>,
     at: usize,
+    /// What `inline` of the current entry is. The others are with the group,
+    /// see [`State::kept`],
+    inline: Option<Arc<Inline>>,
+    /// but for those that it has not been told of yet.
+    left: Vec<Arc<Inline>>,
     /// The number of the next document.
     next: u32,
     /// How many entries there were.
@@ -250,9 +259,15 @@ const MAX_PAST: usize = 50;
 
 /// An entry in the history of a frame.
 struct Entry {
+    /// No other entry of the frame ever has the same, see [`Step::To`].
     number: u64,
     to: Navigation,
-    inline: Option<Arc<Inline>>,
+    /// It is gone if there was no room for it, see [`Group::keep`].
+    ///
+    /// [`Group::keep`]: super::Group::keep
+    inline: Option<Weak<Inline>>,
+    /// See [`Target::maker`].
+    maker: Option<Arc<PageSecurity>>,
     /// The document that it belongs to, by number, and which one of its
     /// entries it is. Entries of a document that is gone load it again.
     document: u32,
@@ -262,25 +277,36 @@ struct Entry {
 impl State {
     /// The frame is to show something else than what it shows, or was about to.
     fn lead(&mut self, target: Target) {
-        let entry = if let Step::To(at) = target.step { self.past.get(at).map(|e| e.number) } else { None };
-        self.going = Some(Going { target, sent: false, entry });
+        self.going = Some(Going { target, sent: false });
         self.settled = false;
+    }
+
+    /// Where the entry with a number is, if it is still in the history.
+    fn place(&self, number: u64) -> Option<usize> {
+        self.past.iter().position(|e| e.number == number)
+    }
+
+    /// Whether there is still what a target leads to. A document may change the
+    /// history at any time, and what is not there any more is no place to go to.
+    fn has(&self, target: &Target) -> bool {
+        !matches!(target.step, Step::To(number) if self.place(number).is_none())
     }
 
     /// Another document begins.
     fn begin(&mut self, target: &Target) {
         self.next += 1;
-        if let Step::To(at) = target.step {
-            self.at = at.min(self.past.len().saturating_sub(1));
+        if let Step::To(number) = target.step {
+            self.at = self.place(number).unwrap_or(self.at);
         }
-        let (to, inline, document) = (target.to.clone(), target.inline.clone(), self.next);
-        self.note(to, inline, document, 0, target.step != Step::New);
+        let (to, inline, maker) = (target.to.clone(), target.inline.clone(), target.maker.clone());
+        self.note(to, inline, maker, self.next, 0, target.step != Step::New);
     }
 
     /// There is another entry, after the current one or instead of it.
-    fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, document: u32, state: u32, replace: bool) {
+    fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, maker: Option<Arc<PageSecurity>>, document: u32, state: u32, replace: bool) {
         self.entries += 1;
-        let entry = Entry { number: self.entries, to, inline, document, state };
+        let entry = Entry { number: self.entries, to, inline: inline.as_ref().map(Arc::downgrade), maker, document, state };
+        self.left.extend(std::mem::replace(&mut self.inline, inline));
         if !replace || self.past.is_empty() {
             if !self.past.is_empty() {
                 self.at += 1;
@@ -295,11 +321,26 @@ impl State {
             *e = entry;
         }
     }
+
+    /// The documents that were in the page and can be shown again, but for the
+    /// one that is shown now: the closest first, each of them once.
+    fn kept(&self) -> Vec<Arc<Inline>> {
+        let mut order: Vec<usize> = (0..self.past.len()).collect();
+        order.sort_by_key(|i| i.abs_diff(self.at));
+        let mut kept: Vec<Arc<Inline>> = Vec::new();
+        for inline in order.into_iter().filter_map(|i| self.past[i].inline.as_ref()?.upgrade()) {
+            // Entries of one document have the same.
+            if !self.inline.iter().chain(&kept).any(|k| Arc::ptr_eq(k, &inline)) {
+                kept.push(inline);
+            }
+        }
+        kept
+    }
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { size: None, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, next: 0, entries: 0 }
+        State { size: None, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, inline: None, left: Vec::new(), next: 0, entries: 0 }
     }
 }
 
@@ -338,6 +379,10 @@ impl Birth {
     /// Looks after the request for the document that follows the one that is
     /// shown. Returns what became of it.
     fn pursue(&self, state: &mut State) -> Option<(Target, Outcome)> {
+        if state.going.as_ref().is_some_and(|g| !state.has(&g.target)) {
+            self.mail.give_up();
+            return Some((state.going.take()?.target, Ok(Reply::Nothing)));
+        }
         let going = state.going.as_mut()?;
         let outcome = if going.target.inline.is_some() {
             self.mail.give_up();
@@ -356,16 +401,7 @@ impl Birth {
             drop(thread.spawn(lean_sys::same_job(run)));
             return None;
         };
-        let Going { mut target, entry, .. } = state.going.take()?;
-        if let (Step::To(_), Some(entry)) = (target.step, entry) {
-            // The document has perhaps changed the history since. What is not
-            // there any more is no place to go to.
-            let Some(at) = state.past.iter().position(|e| e.number == entry) else {
-                return Some((target, Ok(Reply::Nothing)));
-            };
-            target.step = Step::To(at);
-        }
-        Some((target, outcome))
+        Some((state.going.take()?.target, outcome))
     }
 
     /// Passes on what is no page. Returns whether the frame is empty now.
@@ -383,25 +419,48 @@ impl Birth {
         false
     }
 
+    /// Hands what the history holds to the group: it may be more than one page
+    /// has room for in all of its frames.
+    fn keep(&self, state: &mut State) {
+        let shown = state.inline.as_ref().map_or(0, |i| i.bytes());
+        self.seat.group.keep(self.seat.me, &self.mail, shown, state.kept());
+        state.left.clear();
+    }
+
+    /// The frame shows nothing, as that could not be loaded.
+    fn fail(&self) {
+        self.mail.clear();
+        self.seat.group.fail(self.seat.me, &self.mail);
+    }
+
     /// Begins to show a document, in an engine of its own or as a guest.
     fn open(&self, mut arrived: Arrived, target: Target, state: &State, host: Option<(&Js, bool)>) -> Option<Page> {
         if host.is_some() && !self.around.takes(arrived.security().origin()) {
             return None;
         }
         let mail = self.mail.clone();
-        arrived.sit(self.seat.clone());
+        if mail.is_ended() {
+            return None;
+        }
         if let Some(size) = state.size {
             arrived.set_viewport(size);
         }
         let fragment = target.to.url.split_once('#').map(|(_, f)| f.to_owned());
-        let mut session = match host {
-            Some((js, adopts)) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js, adopts)?,
-            None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel)?,
+        // Its scripts may ask for something right away.
+        let number = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
+        mail.set_document(number);
+        let seat = Seat { document: number, ..self.seat.clone() };
+        arrived.sit(seat.clone());
+        let session = match host {
+            Some((js, adopts)) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js, adopts),
+            None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel),
+        };
+        let Some(mut session) = session else {
+            mail.set_document(0);
+            return None;
         };
         let poke = mail.clone();
         session.set_waker(Arc::new(move || poke.poke()));
-        let number = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
-        mail.set_document(number);
         let mut page = Page {
             number,
             shown: true,
@@ -414,7 +473,7 @@ impl Birth {
             focused: false,
             weighed: false,
             held: false,
-            seat: self.seat.clone(),
+            seat,
             frame_at: Instant::now(),
         };
         if let Some(y) = page.session.anchor() {
@@ -430,7 +489,7 @@ impl Birth {
     fn rest(&self, state: &mut State) -> Option<(Target, Box<Arrived>)> {
         loop {
             if let Some(Going { target, .. }) = state.going.take() {
-                let outcome = self.fetch(&target);
+                let outcome = if state.has(&target) { self.fetch(&target) } else { Ok(Reply::Nothing) };
                 match outcome {
                     _ if self.mail.is_ended() => return None,
                     // Nobody sees this one.
@@ -439,7 +498,8 @@ impl Birth {
                     other => {
                         if self.note(other) {
                             state.begin(&target);
-                            self.mail.clear();
+                            self.fail();
+                            self.keep(state);
                             state.loads += 1;
                         }
                         state.settled = true;
@@ -531,12 +591,14 @@ impl Page {
             After::End => None,
             After::Page(target, arrived) => {
                 state.begin(&target);
+                birth.keep(state);
                 Some(Next::Page(target, arrived))
             }
             After::Fail(target) => {
                 state.begin(&target);
                 state.loads += 1;
-                birth.mail.clear();
+                birth.fail();
+                birth.keep(state);
                 Some(Next::Rest)
             }
         }
@@ -554,8 +616,8 @@ impl Page {
 
     /// Wants to show something else. The document around has the last word: its
     /// element and policies may be others by now.
-    fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, step: Step) {
-        self.seat.group.ask(self.seat.me, Wish { to, inline, step, at: self.seat.group.tick() });
+    fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, maker: Option<Arc<PageSecurity>>, step: Step) {
+        self.seat.group.ask(self.seat.me, Wish { to, inline, maker, step, at: self.seat.group.tick(), by: Some(self.number) });
     }
 
     /// Does what is due. Returns when there is more to do, or what comes after
@@ -594,7 +656,7 @@ impl Page {
             self.session.refresh();
             framed = true;
         }
-        self.follow(state);
+        self.follow(birth, state);
         let blocked = paints && !self.mail.has_room();
         // A script has asked for a layout. If the document has changed since,
         // that is nothing to be seen: the next frame shows what became of it.
@@ -702,7 +764,7 @@ impl Page {
     }
 
     /// Does what the page wants from its browser.
-    fn follow(&mut self, state: &mut State) {
+    fn follow(&mut self, birth: &Birth, state: &mut State) {
         // Scrolling can lead to more.
         for _ in 0..10 {
             let updates = self.session.take_updates();
@@ -729,7 +791,7 @@ impl Page {
                         }
                     }
                     Update::Navigate { to, replace, .. } => {
-                        self.ask(to, None, if replace { Step::Same } else { Step::New });
+                        self.ask(to, None, None, if replace { Step::Same } else { Step::New });
                     }
                     Update::SameDocument { url, state: number, push } => {
                         let Some(now) = state.past.get(state.at) else { continue };
@@ -737,17 +799,23 @@ impl Page {
                         if let Some(by) = &mut to.initiator {
                             by.rewritten |= by.origin != *self.session.security().origin();
                         }
-                        let inline = now.inline.clone();
-                        state.note(to, inline, state.next, number, !push);
+                        let (inline, maker) = (state.inline.clone(), now.maker.clone());
+                        state.note(to, inline, maker, state.next, number, !push);
+                        birth.keep(state);
                     }
                     Update::Travel(by) => {
                         // Not beyond the first one: that is the history of the page.
                         let to = usize::try_from(state.at as i64 + i64::from(by)).ok();
                         let Some((to, entry)) = to.and_then(|i| Some((i, state.past.get(i)?))) else { continue };
+                        let inline = entry.inline.as_ref().map(Weak::upgrade);
+                        if entry.document != state.next && matches!(inline, Some(None)) {
+                            self.mail.news(News::Console("Warn: a frame stays as it is: what was there before took too much room to be kept".into()));
+                            continue;
+                        }
                         if entry.document != state.next {
                             // Nothing is sent twice.
                             let target = Navigation { post: None, ..entry.to.clone() };
-                            self.ask(target, entry.inline.clone(), Step::To(to));
+                            self.ask(target, inline.flatten(), entry.maker.clone(), Step::To(entry.number));
                             continue;
                         }
                         let travel = Command::Travel { url: entry.to.url.clone(), state: entry.state };
@@ -757,7 +825,7 @@ impl Page {
                     Update::Reload(_) => {
                         let Some(now) = state.past.get(state.at) else { continue };
                         let to = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..now.to.clone() };
-                        self.ask(to, now.inline.clone(), Step::Same);
+                        self.ask(to, state.inline.clone(), now.maker.clone(), Step::Same);
                     }
                     Update::Hover { cursor, link } => self.mail.news(News::Hover(cursor, link)),
                     Update::Popup(popup) => {
@@ -911,5 +979,66 @@ impl Page {
             self.mail.show(picture.clone());
         }
         self.painted = Painted { picture: Some(picture), area, bound, size, generation, scroll, overlay };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(step: Step) -> Target {
+        let page = PageSecurity::new(&lean_style::Url::parse("http://a.test/").unwrap(), &[], None);
+        Target { to: Navigation::to("http://a.test/"), inline: None, maker: None, step, embedding: crate::security::Embedding::new(&page, None) }
+    }
+
+    /// A place in the history is that of an entry, not of a number of steps.
+    #[test]
+    fn an_entry_is_itself() {
+        let mut state = State::default();
+        for _ in 0..3 {
+            state.begin(&target(Step::New));
+        }
+        let [first, second, last] = [0, 1, 2].map(|i| target(Step::To(state.past[i].number)));
+        state.begin(&first);
+        assert_eq!((state.at, state.past.len()), (0, 3));
+        assert!(state.has(&second) && state.has(&last) && !state.has(&first), "the first was loaded again");
+        // As with `pushState`: it is where the second was.
+        state.note(Navigation::to("http://a.test/pushed"), None, None, state.next, 1, false);
+        assert_eq!((state.at, state.past.len()), (1, 2));
+        assert!(!state.has(&second) && !state.has(&last) && state.has(&target(Step::New)));
+        state.begin(&second);
+        assert_eq!((state.at, state.past.len()), (1, 2));
+    }
+
+    /// What is not shown is only there as long as the group keeps it. The one that
+    /// is shown stays.
+    #[test]
+    fn old_blobs_are_let_go() {
+        let mut state = State::default();
+        let url = lean_style::Url::parse("blob:http://a.test/1").unwrap();
+        for bytes in [30, 40, 50, 1000] {
+            let data = lean_js::BlobData { bytes: vec![0; bytes], ..Default::default() };
+            let inline = Some(Arc::new(Inline::Blob(url.clone(), data)));
+            state.begin(&Target { inline: inline.clone(), ..target(Step::New) });
+            // As with a fragment: this costs nothing more.
+            state.note(Navigation::to(url.as_str()), inline, None, state.next, 1, false);
+        }
+        let bytes = |kept: &[Arc<Inline>]| kept.iter().map(|i| i.bytes()).collect::<Vec<_>>();
+        let mut kept = state.kept();
+        assert_eq!(bytes(&kept), [50, 40, 30]);
+        state.left.clear();
+        // The group has let go of the furthest one.
+        kept.pop();
+        assert_eq!(bytes(&state.kept()), [50, 40]);
+        let there = |s: &State| s.past.iter().step_by(2).map(|e| e.inline.as_ref().unwrap().upgrade().is_some()).collect::<Vec<_>>();
+        assert_eq!(there(&state), [false, true, true, true]);
+        // Back at a smaller one, the large one is old.
+        let back = Target { inline: Some(kept[0].clone()), ..target(Step::To(state.past[4].number)) };
+        state.begin(&back);
+        assert_eq!((state.at, bytes(&state.kept())), (4, vec![40, 1000]));
+        drop((back, kept));
+        state.left.clear();
+        assert_eq!(state.inline.as_ref().map(|i| i.bytes()), Some(50));
+        assert_eq!(there(&state), [false, false, true, false]);
     }
 }

@@ -130,7 +130,7 @@ impl Orders {
         self.last += 1;
         let what = match &tag {
             Tag::Script(_) => "script",
-            Tag::Module(_) => "module",
+            Tag::Module(_) | Tag::Data(_) => "module",
             Tag::Inserted(_) => "resource",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",

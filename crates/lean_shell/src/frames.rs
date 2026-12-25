@@ -46,6 +46,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{BlobData, BlobMaker};
 use lean_net::Client;
 use lean_style::Url;
 
@@ -58,6 +59,7 @@ pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Step, Targe
 
 pub(crate) use child::LINE;
 use child::{Around, Birth, Leave, Near, State};
+use lead::Made;
 use windows::Desk;
 
 use crate::bars::Bar;
@@ -89,6 +91,9 @@ pub(crate) const ACTIVATION: Duration = Duration::from_secs(5);
 pub(crate) struct Seat {
     pub group: Arc<Group>,
     pub me: u32,
+    /// Which one of the documents that its frame shows one after the other, see
+    /// [`Mailbox::document`]. 0 for the page.
+    pub document: u64,
     pub depth: usize,
     /// `window.name`.
     pub name: String,
@@ -147,6 +152,13 @@ impl Frame {
     fn surface(&self) -> u32 {
         1 << 31 | self.id
     }
+
+    /// Whether a wish still counts: nothing else was asked for since, and if a
+    /// document of the frame itself wants it, that is still there.
+    fn heeds(&self, wish: &Wish) -> bool {
+        let lives = |by| by != 0 && self.mail.as_ref().is_some_and(|m| m.document() == by);
+        wish.at >= self.asked && wish.by.is_none_or(lives)
+    }
 }
 
 /// The frames of one document.
@@ -161,7 +173,7 @@ pub(crate) struct Frames {
     pub desk: Rc<RefCell<Desk>>,
     /// What the `blob:` URLs of new frames stand for, for the next
     /// [`follow`](Self::follow).
-    pub blobs: Vec<(String, lean_js::BlobData)>,
+    pub blobs: Vec<(String, BlobData, Option<Arc<PageSecurity>>)>,
     /// When script has set the sources of frames, since the last
     /// [`follow`](Self::follow).
     set: Vec<(NodeId, u64)>,
@@ -203,6 +215,31 @@ fn code_of(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
     crate::session::code_in(base, src)
 }
 
+/// Whether what a `blob:` URL stands for has the origin of the document `by`,
+/// which knows the URL. A worker from a `data:` URL has an origin of its own, and
+/// so has what it makes. What a sandboxed document makes gets another one in each
+/// frame, as the sandbox holds there too.
+fn is_blob_of(url: &Url, maker: &BlobMaker, by: &PageSecurity) -> bool {
+    match maker {
+        BlobMaker::Document => !by.is_sandboxed("allow-same-origin"),
+        BlobMaker::Worker(w) => !w.is_opaque() && Url::parse(url.path()).is_ok_and(|made| by.origin().is_origin_of(&made)),
+    }
+}
+
+/// What holds for a blob if that is not simply what holds for the document that
+/// knows it: a worker whose script came from the network has policies of its own.
+pub(crate) fn rules_of(services: &Services, blob: &BlobData) -> Option<Arc<PageSecurity>> {
+    let BlobMaker::Worker(worker) = &blob.maker else { return None };
+    let own = services.worker_pages.get(&worker.id)?;
+    Some(Arc::new(services.page.security.ruled_by(own)))
+}
+
+/// Whether what is in the page itself has this origin in such a frame.
+fn has_origin(embedding: &Embedding, origin: &Origin) -> bool {
+    let url = embedding.url();
+    embedding.keeps_origin() && embedding.inline(url.clone(), url).origin() == origin
+}
+
 fn source_of(doc: &Document, node: NodeId) -> u64 {
     let mut h = DefaultHasher::new();
     (doc.attr(node, a::SRC), doc.attr_by_name(node, "srcdoc")).hash(&mut h);
@@ -217,7 +254,7 @@ impl Frames {
     /// The document of this seat has begun.
     pub fn enter(&mut self, page: &PageSecurity, bell: &Bell) {
         let origin = (!page.origin().is_opaque()).then(|| page.origin().to_string());
-        self.seat.group.enter(self.seat.me, origin, bell.clone());
+        self.seat.group.enter(self.seat.me, self.seat.document, origin, bell.clone());
         // Sandboxed or not is decided, and does not change.
         self.origin = Some(page.origin().clone());
     }
@@ -242,8 +279,10 @@ impl Frames {
         let guest = |node| {
             let Some(target) = self.wish_of(doc, node, base, page).map(|w| self.target(doc, node, page, w)) else { return false };
             let url = || Url::parse(&target.to.url).ok();
-            target.embedding.keeps_origin()
-                && (target.inline.is_some() || url().is_some_and(|u| Origin::of(&u) == *page.origin()))
+            match target.inline {
+                Some(_) => has_origin(&target.embedding, page.origin()),
+                None => target.embedding.keeps_origin() && url().is_some_and(|u| Origin::of(&u) == *page.origin()),
+            }
         };
         self.launch.is_some() && below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).any(guest)
     }
@@ -306,7 +345,7 @@ impl Frames {
                 None => {
                     self.list.push(Frame {
                         node,
-                        id: group.add(self.seat.me, name),
+                        id: group.add_to(self.seat.me, self.seat.document, name),
                         source,
                         lazy: doc.attr_by_name(node, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy")),
                         waiting: None,
@@ -327,7 +366,7 @@ impl Frames {
         }
         if changed {
             self.list.sort_by_key(|f| nodes.iter().position(|n| *n == f.node));
-            group.arrange(self.seat.me, self.list.iter().map(|f| f.id).collect());
+            group.arrange(self.seat.me, self.seat.document, self.list.iter().map(|f| f.id).collect());
         }
         for node in wanted {
             let Some(index) = self.list.iter().position(|f| f.node == node) else { continue };
@@ -348,6 +387,16 @@ impl Frames {
                     self.send(index, target);
                 }
                 None => {
+                    // Script of the page has called one of the frame after that,
+                    // which leads it on: the later word counts. As long as the
+                    // document is there, that is; so it stays until then. The
+                    // session of a guest may have passed that on already.
+                    let f = &mut self.list[index];
+                    let document = f.mail.as_ref().map_or(0, |m| m.document());
+                    if document != 0 && (self.desk.borrow().is_led(f.id, document, f.asked) || group.is_led(f.id, document, f.asked)) {
+                        f.waiting = None;
+                        continue;
+                    }
                     if let Some(mail) = self.list[index].mail.take() {
                         mail.end();
                         let near = self.list[index].near.take();
@@ -392,17 +441,29 @@ impl Frames {
     /// What a frame is to show, under what its element and the document allow
     /// at this moment. Whoever asks for it, nothing is shown but through here.
     fn target(&self, doc: &Document, node: NodeId, page: &PageSecurity, wish: Wish) -> Target {
+        let Wish { to, inline, maker, step, .. } = wish;
         let embedding = self.embedding(doc, node, page);
-        let Wish { to, inline, step, .. } = wish;
-        let inline = inline.filter(|i| !matches!(&**i, Inline::Blob(url, _) if !embedding.admits_blob(url)));
-        Target { to, inline, step, embedding }
+        let admits = |url: &Url| match &maker {
+            // Where others lead the frame is not for this document to know.
+            Some(by) if by.origin() != page.origin() => self.embedding(doc, node, &page.silent()).admits_blob(url),
+            _ => embedding.admits_blob(url),
+        };
+        let inline = inline.filter(|i| !matches!(&**i, Inline::Blob(url, _) if !admits(url)));
+        let maker = maker.filter(|_| inline.is_some());
+        let by = maker.as_deref().unwrap_or(page);
+        let stranger = match inline.as_deref() {
+            Some(Inline::Blob(url, data)) if !is_blob_of(url, &data.maker, by) => Some(url),
+            _ => None,
+        };
+        // In this frame, with its sandbox, but not of this document.
+        let embedding = if maker.is_some() || stranger.is_some() { embedding.made_by(by, stranger) } else { embedding };
+        Target { to, inline, maker, step, embedding }
     }
 
-    /// What a `blob:` URL stands for.
-    fn blob(&self, url: &Url) -> Option<Inline> {
+    /// What a `blob:` URL stands for, and its [`rules_of`].
+    fn blob(&self, url: &Url) -> Option<(Inline, Option<Arc<PageSecurity>>)> {
         let known = self.blobs.iter().find(|b| b.0 == url.as_str().split('#').next().unwrap_or(""))?;
-        let data = lean_js::BlobData { mime: known.1.mime.clone(), bytes: known.1.bytes.clone() };
-        Some(Inline::Blob(url.clone(), data))
+        Some((Inline::Blob(url.clone(), known.1.clone()), known.2.clone()))
     }
 
     /// The `blob:` URLs that frames show which are not known yet.
@@ -419,18 +480,18 @@ impl Frames {
         if let Some(p) = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse) {
             initiator.referrer_policy = p;
         }
-        let (url, inline) = match doc.attr_by_name(node, "srcdoc") {
-            Some(text) => (page.url().clone(), Some(Inline::Srcdoc(text.to_owned(), base.clone()))),
+        let (url, (inline, maker)) = match doc.attr_by_name(node, "srcdoc") {
+            Some(text) => (page.url().clone(), (Some(Inline::Srcdoc(text.to_owned(), base.clone())), None)),
             None => {
                 let src = doc.attr(node, a::SRC).map(bare).filter(|s| !s.is_empty())?;
                 let url = base.join(src).ok().filter(|u| !matches!(u.scheme(), "about" | "javascript"))?;
                 let blob = if url.scheme() == "blob" { self.blob(&url) } else { None };
-                (url, blob)
+                (url, blob.map_or((None, None), |(inline, maker)| (Some(inline), maker)))
             }
         };
         let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
         let at = self.list.iter().find(|f| f.node == node).map_or(0, |f| f.asked);
-        Some(Wish { to, inline: inline.map(Arc::new), step: Step::New, at })
+        Some(Wish { to, inline: inline.map(Arc::new), maker, step: Step::New, at, by: None })
     }
 
     /// Has a frame show something.
@@ -483,7 +544,7 @@ impl Frames {
         let birth = Birth {
             client: launch.client.clone(),
             options,
-            seat: Seat { group: group.clone(), me: f.id, depth: self.seat.depth + 1, name: group.name(f.id) },
+            seat: Seat { group: group.clone(), me: f.id, document: 0, depth: self.seat.depth + 1, name: group.name(f.id) },
             mail: mail.clone(),
             around: Around { origin, hosts: self.hosts.clone() },
         };
@@ -501,7 +562,7 @@ impl Frames {
     /// thread that waits for it.
     fn show(&mut self, index: usize, birth: Birth, state: State, target: Target) {
         let f = &mut self.list[index];
-        let guest = target.inline.is_some() && target.embedding.keeps_origin() && self.hosts.load(Ordering::Acquire);
+        let guest = target.inline.is_some() && target.maker.is_none() && self.origin.as_ref().is_some_and(|o| has_origin(&target.embedding, o)) && self.hosts.load(Ordering::Acquire);
         birth.mail.set_near(guest);
         if guest {
             f.near = Some(Box::new(Near::inline(birth, state, target)));
@@ -520,6 +581,7 @@ impl Frames {
             }
             Err(_) => {
                 f.mail = None;
+                self.seat.group.empty(f.id);
                 self.loads.push(f.node);
             }
         }
@@ -553,7 +615,7 @@ impl Frames {
     fn adopt(&mut self, doc: &Document, node: NodeId, page: Arc<PageSecurity>, around: &PageSecurity) {
         let Some(index) = self.list.iter().position(|f| f.node == node && f.mail.is_none()) else { return };
         let to = Navigation { initiator: Some(around.as_initiator()), ..Navigation::to("about:blank") };
-        let target = Target { to, inline: None, step: Step::New, embedding: self.embedding(doc, node, around) };
+        let target = Target { to, inline: None, maker: None, step: Step::New, embedding: self.embedding(doc, node, around) };
         self.start(index, target, Some(page));
     }
 
@@ -602,6 +664,7 @@ impl Frames {
             (Err(_), Some(i)) => {
                 // There is nothing to wait for.
                 if self.list[i].mail.take().is_some() {
+                    self.seat.group.empty(self.list[i].id);
                     self.loads.push(self.list[i].node);
                 }
             }
@@ -752,7 +815,7 @@ impl Frames {
     }
 
     pub fn take_letters(&self) -> Vec<Letter> {
-        self.seat.group.letters(self.seat.me)
+        self.seat.group.letters(self.seat.me, self.seat.document)
     }
 
     /// Whether `load` of the document has to wait for a frame.
@@ -834,26 +897,41 @@ impl Frames {
     /// Passes on that a document is led elsewhere. If it is the page itself,
     /// and this is its document, returns where.
     pub fn lead(&self, lead: Lead) -> Option<(Navigation, Step)> {
-        let Lead { whom, to, step, at } = lead;
+        let Lead { whom, to, step, at, by, made } = lead;
         let id = match whom {
             Whom::Window(id) => id,
             Whom::Within(_, node) => self.list.iter().find(|f| f.node == node)?.id,
         };
         if id != TOP {
-            self.seat.group.ask(id, Wish { to, inline: None, step, at });
+            let (inline, maker) = match made {
+                Some(Made { inline: Some(inline), maker }) => (Some(inline), Some(maker)),
+                // It may be there for others of the origin. Nothing is lost for
+                // that.
+                Some(_) => {
+                    self.desk.borrow_mut().notes.push("a frame stays as it is: its document has no such blob: URL".into());
+                    return None;
+                }
+                None => (None, None),
+            };
+            self.seat.group.ask(id, Wish { to, inline, maker, step, at, by });
         } else if self.seat.me == TOP {
             return Some((to, step));
         } else {
-            self.seat.group.leave(to);
+            self.seat.group.leave(self.seat.me, self.seat.document, to);
         }
         None
     }
 
     /// Has the frames of this document show what they are led to, unless
-    /// something else was asked for since.
+    /// something else was asked for since or who wanted it is gone.
     pub fn grant(&mut self, doc: &Document, page: &PageSecurity) {
+        let mut last: Vec<(usize, Wish)> = Vec::new();
         for (id, wish) in self.seat.group.wishes(self.seat.me) {
-            let Some(i) = self.list.iter().position(|f| f.id == id && wish.at >= f.asked) else { continue };
+            let Some(i) = self.list.iter().position(|f| f.id == id && f.heeds(&wish)) else { continue };
+            last.retain(|l| l.0 != i);
+            last.push((i, wish));
+        }
+        for (i, wish) in last {
             let f = &mut self.list[i];
             (f.asked, f.lazy, f.waiting) = (wish.at, false, None);
             let node = f.node;

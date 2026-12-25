@@ -112,6 +112,30 @@ impl Embedding {
         self
     }
 
+    /// The same frame for what `maker` has made (a `blob:` URL): that has the
+    /// origin and the policies of its maker, but the sandbox of this frame. And
+    /// whether it may fill the screen is for this frame to say, and the document
+    /// that it is in, as they are now. What the maker was allowed when it came
+    /// means nothing; its own header holds.
+    ///
+    /// `stranger` is the URL if that is not known to be the maker's, but may be
+    /// that of a worker from a `data:` URL. Then what is there is as a document
+    /// from such a URL: with the policies, but an origin like no other, and
+    /// without the files that a local page can load.
+    pub fn made_by(self, maker: &PageSecurity, stranger: Option<&Url>) -> Embedding {
+        let mut by = maker.clone();
+        if let Some(url) = stranger {
+            (by.url, by.origin, by.local) = (url.clone(), Origin::opaque(), false);
+        }
+        let mut shown = by.twin();
+        shown.confine(&self.framing.sandbox);
+        shown.fullscreen.enclose(&shown.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
+        by.fullscreen.allowed = shown.fullscreen.allowed;
+        // That was all there is to ask, see `enclose`.
+        let fullscreen = Grant::new(Some("fullscreen *"), false, &by.origin, || None);
+        Embedding { by, framing: self.framing, fullscreen }
+    }
+
     /// Whether a sandbox takes something away from what the frame shows.
     pub fn sandboxes(&self, allowance: &str) -> bool {
         self.framing.sandbox.iter().any(|p| p.sandboxes(allowance))
@@ -447,6 +471,33 @@ mod tests {
         assert!(some.allows_scripts() && !some.origin().is_opaque());
         let inner = frame(&frame(&outer, Some("allow-scripts")), None);
         assert!(inner.origin().is_opaque() && inner.is_sandboxed("allow-popups") && inner.allows_scripts());
+        // A right comes and goes with the frame, not with the maker.
+        let made = |maker: &PageSecurity, right, sandbox| {
+            let e = Embedding::new(&outer, sandbox).with_fullscreen(None, right, || None).made_by(maker, None);
+            e.inline(url("blob:https://b.test/1"), url("blob:https://b.test/1"))
+        };
+        let b = |right| Embedding::new(&outer, None).with_fullscreen(None, right, || None).document(&url("https://b.test/"), &[], None);
+        for before in [true, false] {
+            assert_eq!(b(before).allows_fullscreen(), before);
+            for now in [true, false] {
+                let doc = made(&b(before), now, None);
+                assert_eq!((doc.allows_fullscreen(), doc.origin()), (now, b(before).origin()));
+            }
+        }
+        assert!(made(&b(true), true, Some("allow-scripts")).origin().is_opaque());
+        let forbids = [("Permissions-Policy".to_owned(), "fullscreen=()".to_owned())];
+        let forbids = Embedding::new(&outer, None).with_fullscreen(None, true, || None).document(&url("https://b.test/"), &forbids, None);
+        assert!(!made(&forbids, true, None).allows_fullscreen(), "its own header");
+        // Who made it is not known: it is of nobody, but the policies hold.
+        let file = PageSecurity::new(&url("file:///x/index.html"), &[("content-security-policy".into(), "img-src 'none'".into())], None);
+        let blob = url("blob:null/1");
+        for (around, maker) in [(&file, &file), (&outer, &file), (&outer, &b(true))] {
+            let e = Embedding::new(around, None).made_by(maker, Some(&blob));
+            assert!(e.admit(&mut url("file:///x/secret.html"), None).is_err());
+            let doc = e.inline(blob.clone(), blob.clone());
+            assert!(doc.origin().is_opaque() && doc.origin() != maker.origin() && doc.origin() != around.origin() && !doc.local);
+            assert_eq!(doc.policies().len(), maker.policies().len());
+        }
         let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin")).inline(url("about:srcdoc"), url("https://a.test/"));
         assert!(!doc.allows_embedded_images() && !doc.allows_scripts() && !doc.origin().is_opaque());
     }

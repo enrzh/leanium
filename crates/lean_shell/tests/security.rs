@@ -1042,6 +1042,36 @@ fn modules_pass_on_what_the_script_had() {
     assert_eq!(out, ["module n"]);
 }
 
+/// Modules that are data: they need no permission to run script, but that for
+/// what they are, and the server has to say that they are that.
+#[test]
+fn modules_that_are_no_scripts() {
+    let w = echo(|r| {
+        let kind = match u(&r.url).path() {
+            "/a.json" => "application/json",
+            "/a.css" => "text/css",
+            _ => "text/javascript",
+        };
+        let text = if kind == "text/css" { "p { color: red }" } else { "{ \"a\": 1 }" };
+        reply(&format!("content-type: {kind}\naccess-control-allow-origin: *"), text)
+    });
+    let run = |policy: &'static str| {
+        let (mut out, _) = script(&w, policy, &format!("{OUT}<script nonce=n>
+            const get = (name, url, type) => import(url, {{ with: {{ type }} }}).then((m) => put(name, type === 'css' ? m.default.cssRules[0].cssText : m.default.a), (e) => put(name, e.name));
+            get('json', '/a.json', 'json'); get('css', '/a.css', 'css'); get('script', '/a.js', 'json');
+            get('blob', URL.createObjectURL(new Blob(['{{\"a\":2}}'], {{ type: 'text/json' }})), 'json');
+            get('other', '/a.json', 'css');</script>"));
+        out.sort();
+        out.join("|")
+    };
+    assert_eq!(run(""), "blob 2|css p { color: red; }|json 1|other TypeError|script TypeError");
+    // No URL is allowed as a script here.
+    let nonce = "content-security-policy: script-src 'nonce-n'";
+    assert_eq!(run(nonce), run(""));
+    let none = "content-security-policy: connect-src 'none'; style-src 'none'";
+    assert_eq!(run(none), "blob TypeError|css TypeError|json TypeError|other TypeError|script TypeError");
+}
+
 /// A module made of text is asked about by its URL, like any other: neither
 /// `data:` nor `blob:` come in by themselves.
 #[test]
