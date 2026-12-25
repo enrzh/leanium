@@ -1065,3 +1065,21 @@ fn sizes_of_pictures_are_finite() {
         assert_eq!(p.eval("1 + 1"), "2");
     });
 }
+
+/// An event that is on its way when its element gets another picture, or none,
+/// does not come.
+#[test]
+fn events_of_pictures_are_for_what_they_ask_now() {
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []</script>"),
+        route("/a.png", "image/png", png(5, 5)).after(200),
+        route("/b.png", "image/png", png(9, 9)).after(200),
+    ]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        // All three hear in the same step; the first one changes the others.
+        p.eval("var [a, b, c] = [0, 1, 2].map((k) => { const i = new Image; i.onload = () => L.push(k + ':' + i.naturalWidth); i.onerror = () => L.push(k + ' failed'); return i });
+            a.onload = () => { L.push('0'); b.src = '/b.png'; c.removeAttribute('src') }; for (const i of [a, b, c]) i.src = '/a.png'; 0");
+        p.until("the other picture", |p| p.eval("L.length") != "0" && p.eval("L.includes('1:9')") == "true");
+        assert_eq!(p.eval("L.join()"), "0,1:9");
+    });
+}

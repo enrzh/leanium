@@ -172,6 +172,10 @@ pub(crate) struct Pictures {
     flying: usize,
     /// Elements that know now, with what they had asked for.
     ready: Vec<(NodeId, Rc<str>, bool)>,
+    /// Those of [`take_ready`](Self::take_ready) that have not heard of it yet.
+    owed: HashMap<NodeId, bool>,
+    /// Elements that are one too many, see [`MAX_PICTURES`], until they hear.
+    refused: HashSet<NodeId>,
     /// How many hold back the `load` event of the window.
     coming: usize,
     loose: VecDeque<(Rc<str>, usize)>,
@@ -189,7 +193,7 @@ impl Pictures {
 
     /// Whether nothing is known.
     pub fn is_empty(&self) -> bool {
-        self.of.is_empty() && self.found.is_empty()
+        self.of.is_empty() && self.found.is_empty() && self.owed.is_empty() && self.refused.is_empty()
     }
 
     /// Looks what an element asks for now, which may be what it did before.
@@ -254,6 +258,7 @@ impl Pictures {
         self.forget(node);
         if self.of.len() >= MAX_PICTURES {
             let none: Rc<str> = "".into();
+            self.refused.insert(node);
             self.ready.push((node, none.clone(), false));
             return again.then_some(none);
         }
@@ -344,6 +349,10 @@ impl Pictures {
 
     /// The element is gone, or asks for something else.
     pub fn forget(&mut self, node: NodeId) {
+        // Another node can have this id before the event is there.
+        self.owed.remove(&node);
+        self.refused.remove(&node);
+        self.again.remove(&node);
         let Some(p) = self.of.remove(&node) else { return };
         self.coming -= usize::from(matches!(p.state, State::Coming) && !p.lazy);
         let Some(file) = self.files.get_mut(&p.key) else { return };
@@ -492,13 +501,21 @@ impl Pictures {
                 p.told |= p.key == *key;
                 p.key == *key
             }
-            // One too many, see `MAX_PICTURES`.
-            None => key.is_empty(),
+            None => key.is_empty() && self.refused.remove(node),
         };
         // Whoever asks twice at once for what is here hears of it once.
         let mut heard = HashSet::with_capacity(ready.len());
         let new = |(node, key, loaded)| (still(&(node, key, loaded)) && heard.insert(node)).then_some((node, loaded));
-        ready.into_iter().filter_map(new).collect()
+        let ready: Vec<_> = ready.into_iter().filter_map(new).collect();
+        self.owed.extend(ready.iter().copied());
+        ready
+    }
+
+    /// What an element is to hear now that it is its turn. `None` if it is gone
+    /// since [`take_ready`](Self::take_ready), asks for something else, or has
+    /// heard of it.
+    pub fn owes(&mut self, node: NodeId) -> Option<bool> {
+        self.owed.remove(&node)
     }
 
     /// Whether there is something for the driver to do.
@@ -574,4 +591,24 @@ pub(crate) fn within(doc: &Document, node: NodeId, seen: &mut HashSet<NodeId>, o
 pub(crate) fn plain(doc: &Document, node: NodeId, src: &str) -> Option<Url> {
     let alone = doc.attr(node, a::SRCSET).is_none() && doc.parent(node).is_none_or(|p| doc.tag(p) != Some(a::PICTURE));
     if alone { resolve_url(None, src) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody hears what was meant for a node that is gone.
+    #[test]
+    fn who_is_gone_is_owed_nothing() {
+        let mut p = Pictures::default();
+        let doc = lean_dom::parse_html(b"<img><img>", None);
+        let nodes: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::IMG)).collect();
+        for &n in &nodes {
+            p.refused.insert(n);
+            p.ready.push((n, "".into(), false));
+        }
+        assert_eq!(p.take_ready().len(), 2);
+        p.forget(nodes[0]);
+        assert_eq!((p.owes(nodes[0]), p.owes(nodes[1]), p.owes(nodes[1])), (None, Some(false), None));
+    }
 }
