@@ -24,6 +24,7 @@ use lean_style::Url;
 use lean_sys::audio::{Decoder, Speaker};
 
 use crate::film::{Film, Frame};
+use crate::held::{Held, Room};
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
@@ -46,6 +47,9 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_millis(30);
 const FILM_TICK: Duration = Duration::from_millis(12);
 const TELL: Duration = Duration::from_millis(250);
+
+/// What the files of all players take, also while they are on their way.
+static HELD: Room = Room::new(MAX_HELD);
 
 static SOUND: AtomicBool = AtomicBool::new(false);
 
@@ -134,7 +138,7 @@ impl Link {
 
 enum Command {
     Open(MediaId, Link, bool),
-    Loaded(MediaId, Result<Vec<u8>, String>),
+    Loaded(MediaId, Result<(Vec<u8>, Held), String>),
     Play(MediaId),
     Pause(MediaId),
     Seek(MediaId, f64),
@@ -163,7 +167,7 @@ fn send(command: Command) {
 
 /// Where the content of a player comes from, until it is asked for.
 enum Source {
-    Bytes(Vec<u8>),
+    Bytes(Vec<u8>, Held),
     Web(Box<SubresourceRequest>),
     Refused,
 }
@@ -262,8 +266,12 @@ impl PageMedia {
         let source = match (request.blob, url) {
             (Some(blob), url) => {
                 // One that is forbidden is as if it were broken.
-                if url.is_none_or(|u| page.allows_media(&u)) && blob.bytes.len() <= MAX_FILE {
-                    Source::Bytes(blob.bytes)
+                let mut held = HELD.share();
+                if url.is_none_or(|u| page.allows_media(&u))
+                    && blob.bytes.len() <= MAX_FILE
+                    && held.grow_to(blob.bytes.len())
+                {
+                    Source::Bytes(blob.bytes, held)
                 } else {
                     Source::Refused
                 }
@@ -389,7 +397,7 @@ fn load(id: MediaId, own: &mut Own) {
     };
     own.loading = Some(Instant::now());
     match source {
-        Source::Bytes(bytes) => send(Command::Loaded(id, Ok(bytes))),
+        Source::Bytes(bytes, held) => send(Command::Loaded(id, Ok((bytes, held)))),
         Source::Refused => send(Command::Loaded(id, Err("the source is not allowed".into()))),
         Source::Web(request) => {
             let cancel = own.cancel.clone();
@@ -410,22 +418,24 @@ fn fetch(
     page: &PageSecurity,
     request: &SubresourceRequest,
     cancel: CancelHandle,
-) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    let first = piece(client, page, request, &cancel, 0, PIECE - 1, &mut body)?;
+) -> Result<(Vec<u8>, Held), String> {
+    let (mut body, mut held) = (Vec::new(), HELD.share());
+    let into = (&mut body, &mut held);
+    let first = piece(client, page, request, &cancel, 0, PIECE - 1, into)?;
     // An empty file has no first byte to give.
     if first.status == 416 {
         body.clear();
-        let all = piece(client, page, request, &cancel, 0, usize::MAX, &mut body)?;
+        let into = (&mut body, &mut held);
+        let all = piece(client, page, request, &cancel, 0, usize::MAX, into)?;
         return match all.status {
-            200..=299 => Ok(body),
+            200..=299 => Ok((body, held)),
             status => Err(format!("HTTP status {status}")),
         };
     }
     match first.status {
         206 => {}
         // The server has no ranges and sends all of it.
-        200..=299 => return Ok(body),
+        200..=299 => return Ok((body, held)),
         status => return Err(format!("HTTP status {status}")),
     }
     let total = match first.range {
@@ -437,12 +447,16 @@ fn fetch(
     if total > MAX_FILE {
         return Err("the file is too large".into());
     }
+    if !held.grow_to(total) {
+        return Err("there is too much media".into());
+    }
     body.try_reserve_exact(total.saturating_sub(body.len()))
         .map_err(|_| "no memory".to_owned())?;
     while body.len() < total {
         let from = body.len();
         let to = from.saturating_add(PIECE - 1).min(total - 1);
-        let next = piece(client, page, request, &cancel, from, to, &mut body)?;
+        let into = (&mut body, &mut held);
+        let next = piece(client, page, request, &cancel, from, to, into)?;
         // Every piece is of the same file from the same place.
         let same = next.status == 206
             && next.url == first.url
@@ -453,7 +467,7 @@ fn fetch(
             return Err("the file has changed on its way".into());
         }
     }
-    Ok(body)
+    Ok((body, held))
 }
 
 /// What the head of an answer says.
@@ -475,7 +489,7 @@ fn piece(
     cancel: &CancelHandle,
     from: usize,
     to: usize,
-    body: &mut Vec<u8>,
+    (body, held): (&mut Vec<u8>, &mut Held),
 ) -> Result<Head, String> {
     let mut request = request.clone();
     if to != usize::MAX {
@@ -490,6 +504,7 @@ fn piece(
     let (mut head, mut over) = (Head::default(), false);
     let mut take = |bytes: &[u8], body: &mut Vec<u8>| {
         over |= bytes.len() > MAX_FILE.saturating_sub(body.len())
+            || !held.grow_to(body.len().saturating_add(bytes.len()))
             || body.try_reserve(bytes.len()).is_err();
         if !over {
             body.extend_from_slice(bytes);
@@ -550,8 +565,8 @@ struct Player {
     tail: bool,
     /// Only while it plays with sound.
     speaker: Option<Speaker>,
-    /// Bytes of the file.
-    held: usize,
+    /// The room of the file, as long as the decoders have it.
+    held: Option<Held>,
     want: bool,
     suspended: bool,
     ended: bool,
@@ -574,7 +589,7 @@ impl Player {
             shows,
             tail: false,
             speaker: None,
-            held: 0,
+            held: None,
             want: false,
             suspended: false,
             ended: false,
@@ -697,19 +712,15 @@ impl Player {
         }
     }
 
-    /// The file has arrived. Returns the bytes kept.
-    fn loaded(&mut self, id: MediaId, bytes: Result<Vec<u8>, String>, room: usize) {
+    /// The file has arrived.
+    fn loaded(&mut self, id: MediaId, bytes: Result<(Vec<u8>, Held), String>) {
         let failed = |why, message: &str| MediaUpdate::Failed(why, message.to_owned());
-        let bytes = match bytes {
-            Ok(bytes) if bytes.len() <= room => bytes,
-            _ => {
-                return self.link.tell(
-                    id,
-                    failed(MediaFailure::Network, "the media could not be fetched"),
-                )
-            }
+        let Ok((bytes, held)) = bytes else {
+            return self.link.tell(
+                id,
+                failed(MediaFailure::Network, "the media could not be fetched"),
+            );
         };
-        let held = bytes.len();
         let bytes = Arc::new(bytes);
         let film = match self.shows {
             true => Film::open(&bytes),
@@ -726,7 +737,7 @@ impl Player {
             }
         };
         let size = film.as_ref().map_or((0, 0), Film::size);
-        (self.clip, self.film, self.held) = (clip, film, held);
+        (self.clip, self.film, self.held) = (clip, film, Some(held));
         let duration = self.duration();
         self.at = self.at.min(duration);
         self.link.tell(id, MediaUpdate::Metadata { duration, size });
@@ -765,7 +776,6 @@ fn play(commands: &Receiver<Command>) {
 }
 
 fn obey(players: &mut HashMap<MediaId, Player>, command: Command) {
-    let held: usize = players.values().map(|p| p.held).sum();
     let id = match &command {
         Command::Open(id, link, shows) => {
             players.insert(*id, Player::new(link.clone(), *shows));
@@ -787,7 +797,7 @@ fn obey(players: &mut HashMap<MediaId, Player>, command: Command) {
         return;
     };
     match command {
-        Command::Loaded(_, bytes) => player.loaded(id, bytes, MAX_HELD.saturating_sub(held)),
+        Command::Loaded(_, bytes) => player.loaded(id, bytes),
         Command::Play(_) => {
             if player.ended {
                 (player.ended, player.tail, player.at) = (false, false, 0.0);

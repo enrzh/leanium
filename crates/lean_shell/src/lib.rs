@@ -45,6 +45,7 @@ mod incremental;
 mod json;
 mod loader;
 mod film;
+mod held;
 mod media;
 mod mp4;
 mod options;
