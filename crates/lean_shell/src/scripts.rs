@@ -728,6 +728,18 @@ impl Driver {
         self.enter_as(&js, self.opts.scripts.budget, f);
     }
 
+    /// Does what may run script by the way, such as an observer that hears of
+    /// what the parser has made. It has to be done in any case, so it does not
+    /// ask for the time that is left.
+    pub(crate) fn watched<R>(&mut self, f: impl FnOnce(&Js) -> R) -> R {
+        self.js.watchdog().arm(self.opts.scripts.budget / 2);
+        let result = f(&self.js);
+        if self.js.watchdog().disarm().interrupted {
+            self.js.clear_interrupt();
+        }
+        result
+    }
+
     fn enter_for(&mut self, most: Duration, f: impl FnOnce(&mut JsRuntime) -> Result<(), JsError>) {
         let js = self.js.clone();
         self.enter_as(&js, most, f);

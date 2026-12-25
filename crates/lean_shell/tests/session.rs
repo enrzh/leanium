@@ -1920,3 +1920,15 @@ fn a_pattern_without_an_end() {
         assert_eq!(p.eval("[i.matches(':user-invalid'), j.matches(':user-valid')] + ''"), "true,true");
     });
 }
+
+/// Nor does an observer that hears of what the end of the document makes.
+#[test]
+fn an_observer_without_an_end() {
+    for tail in ["", "<p id=x>some text &am", "<table><tr>text", "<textarea>abc"] {
+        let html = format!("<script>new MutationObserver(() => {{ for (;;); }}).observe(document, {{ childList: true, subtree: true, characterData: true }})</script>{tail}");
+        within(Duration::from_secs(30), html, |p| {
+            p.s.command(Command::Eval("1 + 1".into()), Instant::now());
+            assert!(p.s.take_updates().iter().any(|u| matches!(u, Update::Evaluated(Ok(v)) if v == "2")));
+        });
+    }
+}

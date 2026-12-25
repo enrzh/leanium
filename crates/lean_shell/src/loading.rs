@@ -1001,17 +1001,15 @@ impl Driver {
     /// to that, so it is watched like a script.
     fn parse(&mut self, until: Option<Instant>) -> Stop {
         let services = self.services.clone();
-        self.js.watchdog().arm(self.opts.scripts.budget / 2);
-        let stop = self.js.run_parser(|doc| {
-            let services = &mut *services.borrow_mut();
-            match &mut services.feed {
-                Some(feed) => feed.run(doc, &mut services.page.security, until),
-                None => Stop::End,
-            }
+        let stop = self.watched(|js| {
+            js.run_parser(|doc| {
+                let services = &mut *services.borrow_mut();
+                match &mut services.feed {
+                    Some(feed) => feed.run(doc, &mut services.page.security, until),
+                    None => Stop::End,
+                }
+            })
         });
-        if self.js.watchdog().disarm().interrupted {
-            self.js.clear_interrupt();
-        }
         self.collect();
         stop
     }
@@ -1098,7 +1096,7 @@ impl Driver {
             let feed = self.services.borrow_mut().feed.take();
             let services = self.services.clone();
             if let Some(feed) = feed {
-                self.js.run_parser(|doc| loading.finish(feed, doc, &mut services.borrow_mut().page.security));
+                self.watched(|js| js.run_parser(|doc| loading.finish(feed, doc, &mut services.borrow_mut().page.security)));
             }
             self.js.end_parsing();
             self.be_interactive();
