@@ -16,8 +16,10 @@
 //!
 //! A stand-in costs some 40 KB, and 0.3 MB more once script runs in it. That is
 //! needed to hear a message, as the engine drops those to a document without
-//! script. So it is done for the documents around this one, for its frames, and
-//! for those that have sent something; others cannot be written to first.
+//! script. So it is done for the documents around this one, for its frames, for the
+//! first [`MAX_PEERS`] frames beside it that have its origin (the parts of one form or
+//! player, which talk to each other), and for those that have sent something; others
+//! cannot be written to first.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +49,8 @@ use crate::session::{js_string, random_name, resolve_link, Navigation};
 /// Empty frames that are made before script asks for them. They show in
 /// `window.length`.
 const MAX_EMPTY: usize = 64;
+/// Frames beside a document that it may write to first.
+const MAX_PEERS: usize = 4;
 /// Frames that are led elsewhere at the same time.
 const MAX_LEADS: usize = 200;
 
@@ -651,7 +655,15 @@ impl Windows {
             }
             at = all.iter().find(|s| s.id == id).and_then(|s| s.around);
         }
-        spot.around.is_some_and(|a| self.is_real(a)) || self.wanted.contains(&spot.id)
+        spot.around.is_some_and(|a| self.is_real(a)) || self.wanted.contains(&spot.id) || self.is_peer(spot, all)
+    }
+
+    /// Whether this is one of the first frames beside the document of the engine that
+    /// have its origin.
+    fn is_peer(&self, spot: &Spot, all: &[Spot]) -> bool {
+        let Some(me) = all.iter().find(|s| s.id == self.me).filter(|me| me.around.is_some()) else { return false };
+        let is_beside = |s: &&Spot| s.id != me.id && s.around == me.around && matches!((&s.origin, &me.origin), (Some(Some(a)), Some(Some(b))) if a == b);
+        all.iter().filter(is_beside).take(MAX_PEERS).any(|s| s.id == spot.id)
     }
 
     /// Notes the page at the top, in the engine of a frame.
