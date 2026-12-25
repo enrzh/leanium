@@ -50,7 +50,8 @@ pub struct ParseOptions<'a> {
 /// the input is ignored: the document holds what was parsed up to there, with
 /// `<html>`, `<head>` and `<body>` as for any input, and
 /// [`Document::parse_report`] says which limit it was. Limits are checked
-/// between tokens, so they can be passed by what one token creates.
+/// between tokens, so they can be passed by what one token creates; only the
+/// copies for `<selectedcontent>` end in the middle.
 ///
 /// All limits but `deadline` are deterministic: the same input gives the same
 /// document on every machine.
@@ -769,6 +770,7 @@ impl TextParser {
         self.tokenizer.end();
         let dropped = self.tokenizer.dropped;
         let guard = self.tokenizer.sink;
+        guard.check_end();
         let stopped = guard.stopped();
         let work = guard.work();
         let sink = guard.builder.sink;
@@ -828,6 +830,7 @@ impl Document {
         if self.kind(context) != Some(NodeKind::Element) {
             return Fragment::default();
         }
+        self.sweep_names_if_worthwhile();
         if self.is_html_element(context) {
             let budget = work_budget(limits, html.len());
             self.share_repeated_values(html.len() > SHARE_FROM);

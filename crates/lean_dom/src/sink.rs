@@ -8,7 +8,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode as ParserQuirks,
 use html5ever::tendril::StrTendril;
 use html5ever::{Attribute, ExpandedName, LocalName, QualName};
 
-use crate::atom::Atom;
+use crate::atom::{atoms, Atom};
 use crate::document::{Doctype, Document, Namespace, NodeId, QuirksMode};
 use crate::parse::ParseLimits;
 use crate::shadow::{ShadowRootInit, ShadowRootMode, SlotAssignment};
@@ -36,6 +36,10 @@ impl Handle {
 const NODE_WORK: u64 = 64;
 /// The same for each attribute, besides one unit per byte of its value.
 const ATTRIBUTE_WORK: u64 = 16;
+/// The same for each byte that a copy for `<selectedcontent>` takes. More than
+/// it costs in time, because it stays: this way the text of all copies together
+/// is at most about three times the input. One copy of all text always fits.
+const COPIED_BYTE_WORK: u64 = 8;
 
 /// Added to the work when there are too many nodes: more than any budget.
 pub(crate) const TOO_MANY_NODES: u64 = 1 << 62;
@@ -50,6 +54,11 @@ pub(crate) struct Sink {
     /// Work done so far. The tree builder's walks over its lists show up here
     /// because they ask for the name or identity of every entry.
     pub work: Cell<u64>,
+    /// The work that may be done; [`Guard`](crate::guard::Guard) sets it.
+    pub budget: Cell<u64>,
+    /// Whether a copy for `<selectedcontent>` was left out or cut because of a
+    /// limit. Then the limit is passed, too.
+    pub cut: Cell<bool>,
     /// The element whose name was asked for last.
     pub last_named: Cell<NodeId>,
     /// Reused by the guard's checks.
@@ -72,15 +81,15 @@ pub(crate) struct Sink {
     names: NameCache,
     /// The next comment is a processing instruction with this target.
     pub target: RefCell<Option<String>>,
-    /// Whether there was a `<selectedcontent>`.
-    selected_content: Cell<bool>,
+    /// Whether there was a `<selectedcontent>` that is to be filled.
+    pub selected_content: Cell<bool>,
 }
 
 /// Remembers the atoms of the names seen last, which are few in any document.
-struct NameCache(RefCell<[(LocalName, Atom); NameCache::SIZE]>);
+pub(crate) struct NameCache(RefCell<[(LocalName, Atom); NameCache::SIZE]>);
 
 impl NameCache {
-    const SIZE: usize = 64;
+    pub const SIZE: usize = 64;
 
     /// The atom for a name of the parser.
     #[inline]
@@ -116,6 +125,8 @@ impl Sink {
             root,
             context,
             work: Cell::new(0),
+            budget: Cell::new(0),
+            cut: Cell::new(false),
             last_named: Cell::new(root),
             scratch: RefCell::default(),
             nodes: Cell::new(0),
@@ -138,6 +149,12 @@ impl Sink {
         self.work.set(self.work.get() + units);
     }
 
+    /// Whether a limit is passed.
+    #[inline]
+    pub fn is_over(&self) -> bool {
+        self.work.get() > self.budget.get()
+    }
+
     pub fn too_many_nodes(&self) -> bool {
         self.work.get() & TOO_MANY_NODES != 0
     }
@@ -149,6 +166,42 @@ impl Sink {
         if n > self.max_nodes {
             // The guard has only one number to look at.
             self.work.set(self.work.get() | TOO_MANY_NODES);
+        }
+    }
+
+    /// Accounts for a copy of a node, without its children, before it is made.
+    /// Returns whether it may be made.
+    fn may_copy(&self, doc: &Document, id: NodeId) -> bool {
+        let contents = [doc.template_contents(id), doc.shadow_root(id)];
+        let made = 1 + contents.iter().flatten().count();
+        let attrs = doc.attrs(id);
+        let mut work = made as u64 * NODE_WORK + attrs.len() as u64 * ATTRIBUTE_WORK;
+        let bytes = attrs.map(|a| a.value.len()).sum::<usize>() + doc.text(id).map_or(0, str::len);
+        work += bytes as u64 * COPIED_BYTE_WORK;
+        self.charge(work);
+        let nodes = self.nodes.get() + made;
+        if nodes > self.max_nodes {
+            self.work.set(self.work.get() | TOO_MANY_NODES);
+        } else {
+            self.nodes.set(nodes);
+        }
+        self.cut.set(self.cut.get() || self.is_over());
+        !self.is_over()
+    }
+
+    /// Replaces what is in `to` by copies of what is in `option`, as far as the
+    /// limits allow.
+    fn fill(&self, doc: &mut Document, to: NodeId, option: NodeId) {
+        while let Some(old) = doc.first_child(to) {
+            // The parser may still refer to what is in it.
+            doc.unlink(old);
+        }
+        let mut next = doc.first_child(option);
+        while let Some(child) = next.filter(|&n| self.may_copy(doc, n)) {
+            next = doc.next_sibling(child);
+            let copy = doc.clone_one(child);
+            doc.clone_inside(child, copy, true, |doc, n| self.may_copy(doc, n));
+            doc.link(to, copy, None);
         }
     }
 
@@ -252,6 +305,7 @@ impl TreeSink for Sink {
         let doc = &mut *self.doc.borrow_mut();
         let tag = self.names.atom(doc, &name.local);
         let id = doc.create_element_ns(namespace(&name.ns), tag);
+        let class_work = doc.class_work;
         doc.init_attrs(
             id,
             attrs
@@ -259,6 +313,8 @@ impl TreeSink for Sink {
                 .map(|a| (namespace(&a.name.ns), &a.name.local, &*a.value)),
             |doc, name| self.names.atom(doc, name),
         );
+        // Formatting elements are made again and again, with all their classes.
+        self.charge(doc.class_work - class_work);
         if flags.mathml_annotation_xml_integration_point {
             doc.mark_integration_point(id);
         }
@@ -385,6 +441,10 @@ impl TreeSink for Sink {
 
     /// The standard fills `<selectedcontent>` when an option is popped off the
     /// stack; the tree builder only calls the method made for it at an end tag.
+    ///
+    /// Any number of options may be popped for one token, and at the end of the
+    /// input all that are open are, each with all that is in it. So this looks
+    /// at the limits itself, before each node.
     fn pop(&self, option: &Handle) {
         if !self.selected_content.get()
             || option.local != html5ever::local_name!("option")
@@ -393,22 +453,18 @@ impl TreeSink for Sink {
             return;
         }
         let doc = &mut *self.doc.borrow_mut();
-        let (to, steps) = doc.selected_content_for(option.id);
-        self.charge(steps);
-        let Some(to) = to else { return };
-        while let Some(old) = doc.first_child(to) {
-            // The parser may still refer to what is in it.
-            doc.unlink(old);
-        }
-        let children: Vec<NodeId> = doc.children(option.id).collect();
-        for child in children {
-            let before = doc.node_count();
-            let copy = doc.clone_node(child, true);
-            for _ in before..doc.node_count() {
-                self.count_node();
+        if !self.is_over() {
+            let left = self.budget.get().saturating_sub(self.work.get());
+            let (to, steps) = doc.selected_content_for(option.id, left);
+            self.charge(steps);
+            if !self.is_over() {
+                if let Some(to) = to {
+                    self.fill(doc, to, option.id);
+                }
+                return;
             }
-            doc.link(to, copy, None);
         }
+        self.cut.set(true);
     }
 
     fn allow_declarative_shadow_roots(&self, _intended_parent: &Handle) -> bool {
@@ -446,39 +502,42 @@ impl TreeSink for Sink {
 impl Document {
     /// The `<selectedcontent>` that shows the contents of `option` when the
     /// parser has read it, if it is selected in a `<select>` that has one, and
-    /// how many nodes were looked at.
-    fn selected_content_for(&self, option: NodeId) -> (Option<NodeId>, u64) {
-        let is = |n: NodeId, name: &str| self.is_html_element(n) && self.tag_name(n) == Some(name);
-        let mut steps = 0;
-        let mut counted = |n: NodeId| {
-            steps += 1;
-            n
+    /// how many nodes were looked at. Gives up after `most`, and then says that
+    /// there were more.
+    fn selected_content_for(&self, option: NodeId, most: u64) -> (Option<NodeId>, u64) {
+        let steps = Cell::new(0u64);
+        let count = |_: &NodeId| {
+            steps.set(steps.get() + 1);
+            steps.get() <= most
         };
-        let select = self.ancestors(option).map(&mut counted).find(|&n| is(n, "select"));
-        let Some(select) = select else { return (None, steps) };
-        if self.attr_by_name(select, "multiple").is_some() {
-            return (None, steps);
-        }
-        let mut nodes = self.descendants(select).map(&mut counted);
-        let content = nodes.find(|&n| is(n, "selectedcontent"));
-        drop(nodes);
-        let Some(content) = content else { return (None, steps) };
-        let disabled = |n: NodeId| is(n, "option") || is(n, "selectedcontent");
-        if self.ancestors(content).take_while(|&n| n != select).any(disabled) {
-            return (None, steps);
-        }
-        // It is the last option so far, so `selected` decides at once.
-        let chosen = self.attr_by_name(option, "selected").is_some() || {
-            let mut first = None;
-            let mut other = false;
-            for n in self.descendants(select).map(&mut counted).filter(|&n| is(n, "option")) {
-                other |= self.attr_by_name(n, "selected").is_some();
-                if first.is_none() && self.attr_by_name(n, "disabled").is_none() {
-                    first = Some(n);
-                }
+        let is = |n: NodeId, name: Atom| self.is_html_element(n) && self.tag(n) == Some(name);
+        let has = |n: NodeId, name: Atom| {
+            steps.set(steps.get() + self.attrs(n).len() as u64 / 8);
+            self.attr(n, name).is_some()
+        };
+        let find = || -> Option<NodeId> {
+            let mut around = self.ancestors(option).take_while(&count);
+            let select = around.find(|&n| is(n, atoms::SELECT))?;
+            if has(select, atoms::MULTIPLE) {
+                return None;
             }
-            !other && first == Some(option)
+            // This comes first: for nearly all options it is a quick no.
+            let below = || self.descendants(select).take_while(&count);
+            let mut options = below().filter(|&n| is(n, atoms::OPTION));
+            let may_be = |&n: &NodeId| has(n, atoms::SELECTED) || !has(n, atoms::DISABLED);
+            // It is the last option so far, so `selected` decides at once.
+            let chosen = has(option, atoms::SELECTED)
+                || options.find(may_be) == Some(option)
+                    && !options.any(|n| has(n, atoms::SELECTED));
+            if !chosen {
+                return None;
+            }
+            let content = below().find(|&n| is(n, atoms::SELECTEDCONTENT))?;
+            let disabled = |n: NodeId| is(n, atoms::OPTION) || is(n, atoms::SELECTEDCONTENT);
+            let mut between = self.ancestors(content).take_while(|&n| n != select);
+            (!between.any(disabled)).then_some(content)
         };
-        (Some(content).filter(|_| chosen), steps)
+        let found = find();
+        (found, steps.get())
     }
 }

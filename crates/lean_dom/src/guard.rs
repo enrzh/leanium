@@ -9,23 +9,57 @@
 //! tokens once a limit is hit.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 use html5ever::tree_builder::{Tracer, TreeBuilder};
-use html5ever::{local_name, LocalName};
+use html5ever::{local_name, Attribute, LocalName};
 
 use crate::document::NodeId;
 use crate::parse::{LimitHit, ParseLimits};
-use crate::sink::{Handle, Sink, TOO_MANY_NODES};
+use crate::sink::{Handle, NameCache, Sink, TOO_MANY_NODES};
 use crate::tokenizer::Receiver;
 
 /// Start tags between two looks at the tree builder's lists and the clock.
 const CHECK_EVERY: u32 = 128;
 /// Work every parse may do regardless of its input size; one unit is about 1 ns.
 const BASE_WORK: u64 = 60_000_000;
+
+/// `html5ever` keeps names in a hash table of fixed size with a known hash, one
+/// for the whole process, so a page can have all its names in one chain. Then
+/// each new name is looked for behind all that are kept. Up to this many it is
+/// not worthwhile to find out whether they still are.
+///
+/// Only a parser's own names count. Those that others keep, such as paused ones,
+/// slow it down as well, but no page may have another one cut. Later: a table
+/// for each parser.
+const KEPT_NAMES: usize = 256;
+
+/// The names in that table that a parser keeps, or a few more: those of
+/// elements that are open or were closed early, and of the attributes of active
+/// formatting elements.
+#[derive(Default)]
+struct KeptNames {
+    names: RefCell<HashSet<LocalName>>,
+    /// How many there were after the last look at the tree builder's lists.
+    measured: Cell<usize>,
+}
+
+impl KeptNames {
+    fn len(&self) -> usize {
+        self.names.borrow().len()
+    }
+
+    fn add(&self, name: &LocalName) {
+        // Short names and those of HTML are not in the table.
+        if name.is_dynamic() {
+            self.names.borrow_mut().insert(name.clone());
+        }
+    }
+}
 
 /// The work a parse of `bytes` of input may do.
 pub(crate) fn work_budget(limits: &ParseLimits, bytes: usize) -> u64 {
@@ -50,13 +84,13 @@ pub(crate) struct Guard {
     /// Names of elements that were closed to bound the stack, innermost last.
     /// Their end tags are still to come and must not close anything else.
     closed: RefCell<Vec<LocalName>>,
+    kept: KeptNames,
     /// Whether elements were closed for that. At which depth they were depends
     /// on how many start tags came before.
     pub flattened: Cell<bool>,
     /// Whether the context element is a `<select>`, in which `<input>` is
     /// ignored.
     pub select_context: bool,
-    budget: Cell<u64>,
     stopped: Cell<Option<LimitHit>>,
     limits: ParseLimits,
     cancel: Option<Arc<AtomicBool>>,
@@ -74,9 +108,9 @@ impl Guard {
             formatting_attributes: Cell::new(0),
             measured: Cell::new(0),
             closed: RefCell::default(),
+            kept: KeptNames::default(),
             flattened: Cell::new(false),
             select_context: false,
-            budget: Cell::new(0),
             stopped: Cell::new(None),
             limits,
             cancel: None,
@@ -97,21 +131,36 @@ impl Guard {
     pub fn stop(&self, why: LimitHit) {
         if self.stopped.get().is_none() {
             self.stopped.set(Some(why));
+            // The options that are still open are not complete.
+            self.builder.sink.selected_content.set(false);
         }
     }
 
-    fn used(&self) -> u64 {
-        self.builder.sink.work.get()
+    /// Stops the parse because the budget is used up.
+    fn stop_over_budget(&self) {
+        self.stop(if self.builder.sink.too_many_nodes() {
+            LimitHit::Nodes
+        } else {
+            LimitHit::Work
+        });
+    }
+
+    /// Called at the very end: closing the last elements can still pass a
+    /// limit, and no token comes after that.
+    pub fn check_end(&self) {
+        if self.builder.sink.cut.get() {
+            self.stop_over_budget();
+        }
     }
 
     /// Work done so far.
     pub fn work(&self) -> u64 {
-        self.used() & !TOO_MANY_NODES
+        self.builder.sink.work.get() & !TOO_MANY_NODES
     }
 
     /// Sets the budget for an input of `total` bytes so far.
     pub fn allow_bytes(&self, total: usize) {
-        self.budget.set(work_budget(&self.limits, total));
+        self.builder.sink.budget.set(work_budget(&self.limits, total));
     }
 
     /// Stops the parse if its time is up or it was cancelled.
@@ -179,6 +228,13 @@ impl Guard {
         let attributes: usize = active.map(|h| doc.attrs(h.id).len()).sum();
         self.formatting_attributes.set(attributes as u32);
         drop(doc);
+        if formatting == 0 && self.closed.borrow().is_empty() && self.kept.len() > KEPT_NAMES {
+            self.kept.names.take();
+            for h in &handles {
+                self.kept.add(&h.local);
+            }
+        }
+        self.kept.measured.set(self.kept.len());
 
         let limit = self.max_open();
         if open > limit {
@@ -203,13 +259,32 @@ impl Guard {
         self.keep_scratch(handles);
     }
 
+    /// Accounts for the names of a start tag that the tree builder may keep.
+    fn keep_names(&self, tag: &Tag, line: u64) {
+        let attrs: &[Attribute] = if is_formatting(&tag.name) { &tag.attrs } else { &[] };
+        let names = || std::iter::once(&tag.name).chain(attrs.iter().map(|a| &a.name.local));
+        let new = names().filter(|n| n.is_dynamic()).count();
+        if new == 0 {
+            return;
+        }
+        let kept = self.kept.len() + new;
+        if kept > KEPT_NAMES && kept > 2 * self.kept.measured.get() {
+            // Perhaps none of the old ones are kept any more.
+            self.check(line);
+        }
+        names().for_each(|n| self.kept.add(n));
+    }
+
     /// Accounts for a start tag before the tree builder sees it.
     fn start_tag(&self, tag: &Tag, line: u64) {
         let attrs = tag.attrs.len() as u64;
         if attrs > 16 {
-            // The tokenizer compared each attribute with all before it.
+            // The names can be such that they are all in one chain of the table
+            // in which `html5ever` keeps them; then each was compared with all
+            // before it.
             self.charge(attrs * attrs / 8);
         }
+        self.keep_names(tag, line);
         match self.until_check.get() {
             0 => self.check(line),
             n => self.until_check.set(n - 1),
@@ -298,12 +373,8 @@ impl TokenSink for Guard {
     type Handle = Handle;
 
     fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Handle> {
-        if self.used() > self.budget.get() {
-            self.stop(if self.builder.sink.too_many_nodes() {
-                LimitHit::Nodes
-            } else {
-                LimitHit::Work
-            });
+        if self.builder.sink.is_over() {
+            self.stop_over_budget();
         }
         if self.stopped.get().is_some() {
             // The end of the file still creates `<html>` and `<body>`.
@@ -352,6 +423,13 @@ impl TokenSink for Guard {
 }
 
 impl Receiver for Guard {
+    /// Each look may go past all names that this parser keeps, see
+    /// [`KEPT_NAMES`]; the sink remembers some as well.
+    fn looked_up_names(&self, count: u64, kept: u64) {
+        let kept = self.kept.len() as u64 + kept + NameCache::SIZE as u64;
+        self.charge(count * kept / 4);
+    }
+
     fn processing_instruction(&self, target: &str) {
         if self.stopped.get().is_none() {
             self.builder.sink.target.replace(Some(target.to_owned()));

@@ -788,3 +788,19 @@ fn large_shadow_trees_take_linear_time() {
     let limit = if cfg!(debug_assertions) { 20 } else { 2 };
     assert!(start.elapsed().as_secs() < limit, "{:?}", start.elapsed());
 }
+
+#[test]
+fn slots_of_many_shadow_trees_are_signaled_in_the_order_of_the_changes() {
+    let host = |i: usize| {
+        format!("<div id=h{i}><template shadowrootmode=open><slot id=s{i}></slot></template></div>")
+    };
+    let mut d = page(&(1..=5).map(host).collect::<String>());
+    d.take_slot_changes();
+    for order in [[1, 2, 3, 4, 5], [4, 1, 5, 3, 2]] {
+        for i in order {
+            let (host, new) = (el(&d, &format!("h{i}")), d.create_element("b"));
+            d.append_child(host, new).unwrap();
+        }
+        assert_eq!(d.take_slot_changes(), order.map(|i| el(&d, &format!("s{i}"))));
+    }
+}

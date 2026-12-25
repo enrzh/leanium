@@ -289,6 +289,7 @@ struct Parser<'d, 'h> {
     max_nodes: usize,
     /// No less than what the full parser would count.
     work: u64,
+    budget: u64,
     start_mode: Mode,
     /// The number of nodes in `top` and the position when the state was last
     /// that of the start.
@@ -363,12 +364,14 @@ pub(crate) fn parse(
         nodes: 1,
         max_nodes: or_unlimited(limits.max_nodes),
         work: 0,
+        budget,
         start_mode: mode,
         safe: (0, 0),
     };
     let done = parser.run().is_ok();
+    let over = parser.is_over();
     let (mut top, made, work) = (parser.top, parser.nodes - 1, parser.work);
-    if made >= parser.max_nodes || work > budget {
+    if over {
         // Where exactly the limits cut is for the full parser to say.
         parser.safe = (0, 0);
     } else if done {
@@ -490,8 +493,16 @@ fn decode(text: &str, in_attribute: bool, out: &mut String) -> Covered {
 }
 
 impl Parser<'_, '_> {
+    /// Whether the parse reaches a limit. Once it does, that stays so.
+    fn is_over(&self) -> bool {
+        self.nodes > self.max_nodes || self.work > self.budget
+    }
+
     fn run(&mut self) -> Covered {
         while self.at < self.html.len() {
+            if self.is_over() {
+                return Err(GiveUp);
+            }
             // Text could still grow if what follows is left out.
             if self.stack.len() == 1
                 && self.stack[0].mode == self.start_mode
@@ -626,7 +637,7 @@ impl Parser<'_, '_> {
             return Err(GiveUp);
         }
         // The end tag of an element whose last child's may be left out.
-        let tag = Self::lowercase(name, |n| self.doc.atom(n))?.ok_or(GiveUp)?;
+        let tag = Self::lowercase(name, |n| self.doc.peek_atom(n))?.ok_or(GiveUp)?;
         match kind_of(tag) {
             Kind::Block | Kind::List | Kind::Definitions | Kind::Pre | Kind::Form | Kind::Item
             | Kind::Definition | Kind::Button | Kind::Cell | Kind::Select => {
@@ -863,7 +874,9 @@ impl Parser<'_, '_> {
                 let from = if a.decoded { scratch } else { html };
                 (a.namespace, a.name, &from[a.start..a.end])
             });
+            let class_work = self.doc.class_work;
             self.doc.init_attrs(node, attributes, |_, name| name);
+            self.work += self.doc.class_work - class_work;
         }
         self.count();
         node
