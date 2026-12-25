@@ -16,7 +16,7 @@ use lean_net::Client;
 use lean_paint::{DisplayList, Point, RasterAssets};
 
 use super::child::{self, Around, Birth};
-use super::{Embedding, Group, Inline, Letter, Mailbox, News, Order, Seat, Spot, Step, Target, MAX_HEAP, MAX_IMAGES, TOP};
+use super::{Embedding, Group, Inline, Letter, Mailbox, News, Order, Seat, Step, Target, MAX_HEAP, MAX_IMAGES, TOP};
 use crate::options::Viewport;
 use crate::script_host::Bell;
 use crate::security::Origin;
@@ -34,6 +34,18 @@ pub enum FarNews {
     Unused(Command),
 }
 
+/// What a far frame looks like.
+pub struct FarPicture {
+    /// The commands. Far frames in it are black boxes.
+    pub list: Arc<DisplayList>,
+    /// The same with white boxes, if there are any.
+    pub white: Option<Arc<DisplayList>>,
+    /// What both need.
+    pub assets: RasterAssets,
+    /// The point of them that is at the top left corner.
+    pub at: Point,
+}
+
 /// A frame of a page in another process.
 pub struct FarPage {
     group: Arc<Group>,
@@ -43,11 +55,8 @@ pub struct FarPage {
     embedding: Embedding,
     /// What was said last.
     state: Option<wire::State>,
-    inner: usize,
-}
-
-fn spots(all: Vec<wire::Near>) -> Vec<Spot> {
-    all.into_iter().map(|n| Spot { id: n.id, around: (n.id != TOP).then_some(TOP), name: n.name, origin: n.origin }).collect()
+    inner: Vec<wire::Near>,
+    places: Vec<(u32, [f32; 4])>,
 }
 
 fn viewport(w: lean_ipc::still::Window) -> Viewport {
@@ -71,7 +80,10 @@ impl FarPage {
         if me == TOP {
             return Err("a frame that is the page".into());
         }
-        let origin = opened.around.iter().find(|n| n.id == TOP).and_then(|n| n.origin.clone().flatten());
+        let own = wire::block(room).ok_or("too many frames so far")?;
+        let find = |id: u32| opened.around.iter().find(|n| n.id == id);
+        let around = find(me).and_then(|n| n.around).and_then(find).or_else(|| find(TOP));
+        let origin = around.and_then(|n| n.origin.clone().flatten());
         let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox);
         let size = viewport(opened.window);
         options.load.viewport = size;
@@ -90,13 +102,12 @@ impl FarPage {
         let post = move |to: u32, letter: Letter| {
             let by = known.get().and_then(Weak::upgrade).and_then(|g| g.number_of(letter.from)).unwrap_or(UNKNOWN);
             let Letter { target, port, text, .. } = letter;
-            // A frame in this one is not known elsewhere.
-            let letter = wire::Letter { from: me, to, by, origin: String::new(), target, port, text };
+            let letter = wire::Letter { from: letter.from, to, by, origin: String::new(), target, port, text };
             letter.fits() && write(letter)
         };
-        let group = Arc::new(Group::of_far(me, bell.clone(), post));
+        let group = Arc::new(Group::of_far(me, own, bell.clone(), post));
         let _ = numbers.set(Arc::downgrade(&group));
-        group.reflect(spots(opened.around));
+        group.reflect(child::spots(opened.around));
         let mail = Arc::new(Mailbox::new(group.clone(), TOP));
         group.set_mail(me, mail.clone());
         group.keep(me, &mail, 0, Vec::new());
@@ -112,14 +123,14 @@ impl FarPage {
         };
         let arrived = Arrived::of_frame(client, got, bytes, options.clone(), &embedding)?;
         let target = Target { to: Navigation::to(opened.url), inline: None, maker: None, step: Step::New, embedding: embedding.clone() };
-        let seat = Seat { group: group.clone(), me, document: 0, depth: 1, name: group.name(me) };
+        let seat = Seat { group: group.clone(), me, document: 0, depth: usize::from(opened.depth.max(1)), name: group.name(me) };
         // The page is not here, so nobody is its guest.
         let around = Around { origin: Origin::opaque(), hosts: Arc::new(AtomicBool::new(false)) };
         let birth = Birth { client: client.clone(), options, seat, mail: mail.clone(), around };
         mail.order(Order::Size(size));
         let thread = std::thread::Builder::new().name("frame".into()).stack_size(8 << 20);
         thread.spawn(lean_sys::same_job(move || child::live_from(birth, size, target, arrived))).map_err(|e| e.to_string())?;
-        Ok(FarPage { group, me, mail, bell, embedding, state: None, inner: 0 })
+        Ok(FarPage { group, me, mail, bell, embedding, state: None, inner: Vec::new(), places: Vec::new() })
     }
 
     /// Input of the user.
@@ -143,11 +154,12 @@ impl FarPage {
             Word::Focus(back) => Order::Focus(back),
             Word::Blur => Order::Blur,
             Word::Choose(entry) => Order::Command(Command::Choose(entry.map(|e| e as usize))),
-            Word::Around(all) => return self.group.reflect(spots(all)),
+            Word::Around(all) => return self.group.reflect(child::spots(all)),
             Word::Letter(letter) => {
-                let wire::Letter { from, origin, port, text, .. } = *letter;
-                // Whom it is for the browser has looked at.
-                self.group.post(self.me, Letter { from, origin, target: "*".into(), port, text });
+                let wire::Letter { from, to, origin, target, port, text, .. } = *letter;
+                // The browser has looked at the target. What is there by now may be
+                // something else, so it is looked at again.
+                self.group.post(to, Letter { from, origin, target, port, text });
                 return;
             }
             // Nobody says these here.
@@ -160,7 +172,8 @@ impl FarPage {
     pub fn look(&mut self) -> Vec<FarNews> {
         self.bell.hush();
         let mut out = Vec::new();
-        for (_, wish) in self.group.wishes(TOP).into_iter().filter(|(id, _)| *id == self.me) {
+        let around = self.group.around(self.me).unwrap_or(TOP);
+        for (_, wish) in self.group.wishes(around).into_iter().filter(|(id, _)| *id == self.me) {
             let embedding = match &wish.maker {
                 Some(maker) if wish.inline.is_some() => self.embedding.clone().made_by(maker, None),
                 _ => self.embedding.clone(),
@@ -193,10 +206,15 @@ impl FarPage {
                 News::Fullscreen(_, None) | News::FullscreenName(_) | News::Save(_) | News::Console(_) => continue,
             });
         }
-        let inner = self.group.count(self.me);
+        let inner = child::near(self.group.own());
         if inner != self.inner {
+            out.push(FarNews::Word(Word::Around(inner.clone())));
             self.inner = inner;
-            out.push(FarNews::Word(Word::Inner(u32::try_from(inner).unwrap_or(u32::MAX))));
+        }
+        let places = self.mail.places();
+        if places != self.places {
+            out.push(FarNews::Word(Word::Places(places.clone())));
+            self.places = places;
         }
         let s = self.mail.status();
         let state = wire::State {
@@ -220,10 +238,10 @@ impl FarPage {
 
     /// Takes the picture that waits: the commands, and the point of them that is at
     /// the top left corner. `None` for the commands if the frame is empty now.
-    pub fn picture(&self) -> Option<Option<(Arc<DisplayList>, RasterAssets, Point)>> {
+    pub fn picture(&self) -> Option<Option<FarPicture>> {
         let (picture, blank) = self.mail.take_picture();
         match picture {
-            Some(p) => Some(Some((p.list, p.assets, p.at))),
+            Some(p) => Some(Some(FarPicture { list: p.list, white: p.white, assets: p.assets, at: p.at })),
             None => blank.then_some(None),
         }
     }

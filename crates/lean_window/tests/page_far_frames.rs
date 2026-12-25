@@ -15,23 +15,28 @@ use lean_window::{Browser, Options};
 
 const SIZE: (u32, u32) = (600, 400);
 
+/// Cookies that the server was sent, by path.
+type Sent = Arc<Mutex<Vec<(String, String)>>>;
+
 /// Path, more headers and body. `NEAR` and `FAR` are the server by its two names.
 type Pages = &'static [(&'static str, &'static str, &'static str)];
 
-fn serve(pages: Pages) -> String {
+fn serve(pages: Pages, sent: Sent) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (near, far) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
     let at = near.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let (near, far) = (near.clone(), far.clone());
+            let (near, far, sent) = (near.clone(), far.clone(), sent.clone());
             // A connection may be made ahead of time and say nothing.
             std::thread::spawn(move || {
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
                 let first = lines.next().unwrap_or_default();
                 let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
-                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+                let cookie = head.iter().find_map(|l| l.split_once(": ").filter(|h| h.0.eq_ignore_ascii_case("cookie")));
+                sent.lock().unwrap().push((path.clone(), cookie.map_or(String::new(), |c| c.1.to_owned())));
                 let (status, more, body) = pages.iter().find(|p| p.0 == path).map_or(("404 X", "", ""), |p| ("200 OK", p.1, p.2));
                 let body = body.replace("NEAR", &near).replace("FAR", &far);
                 let body = format!("<!doctype html><style>*{{margin:0;border:0}} iframe{{display:block}}</style>{body}");
@@ -50,6 +55,7 @@ struct Bench {
     b: Browser,
     pixels: Vec<u32>,
     wake: Receiver<()>,
+    sent: Sent,
     /// After the browser.
     _alone: MutexGuard<'static, ()>,
 }
@@ -58,13 +64,14 @@ impl Bench {
     /// Opens the first page.
     fn open(pages: Pages) -> Bench {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = serve(pages);
+        let sent = Sent::default();
+        let at = serve(pages, sent.clone());
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
         let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..Options::default() };
-        let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, _alone: alone };
+        let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, sent, _alone: alone };
         t.b.navigate(&format!("{at}{}", pages[0].0), Instant::now());
         t.step();
         t.until("the page", |t| t.b.complete() && !t.b.loading());
@@ -278,4 +285,101 @@ fn the_browser_judges_what_may_be_framed() {
     let mut t = Bench::open(RULES);
     // Those that are refused count as loaded, and the one in the sandbox is nobody.
     t.titled("boxed null");
+}
+
+const NESTED: Pages = &[
+    ("/", "set-cookie: strict=1; SameSite=Strict\r\nset-cookie: lax=1; SameSite=Lax\r\n", "<title>-</title><body style='background:#00f'><iframe src='FAR/middle' width=400 height=300></iframe><script>
+        const heard = [];
+        onmessage = (e) => {
+            const who = e.source === frames[0] ? 'middle' : e.source === frames[0].frames[0] ? 'inner' : '?';
+            heard.push(`${who} ${e.origin === 'NEAR' ? 'near' : e.origin === 'FAR' ? 'far' : e.origin} ${e.data}`);
+            document.title = e.data;
+        };
+        const ask = () => {
+            frames[0].frames[0].postMessage('wrong', 'FAR');
+            frames[0].frames[0].postMessage('right', 'NEAR');
+        };</script>"),
+    ("/middle", "", "<body style='background:#ff0'><iframe src='NEAR/inner' width=200 height=150 style='margin:50px 0 0 50px'></iframe>
+        <div style='position:absolute;left:60px;top:60px;width:20px;height:20px;background:#0f0'></div>
+        <script>onmessage = (e) => parent.postMessage('via ' + e.data + ' ' + (e.source === frames[0]) + ' ' + (e.origin === 'NEAR'), '*')</script>"),
+    ("/inner", "", "<body style='background:#f00'><input id=i style='position:absolute;left:0;top:100px;width:100px;height:30px'><script>
+        onmessage = (e) => {
+            top.postMessage([e.data, e.origin === 'NEAR', e.source === top, parent !== top].join(' '), 'NEAR');
+            top.postMessage('lost', 'FAR');
+        };
+        onclick = (e) => top.postMessage(`click ${e.clientX},${e.clientY}`, '*');
+        i.oninput = () => parent.postMessage(i.value, 'FAR')</script>"),
+];
+
+#[test]
+fn a_far_frame_has_far_frames() {
+    let mut t = Bench::open(NESTED);
+    // The page, the frame, that of the site of the page in it, and what covers this.
+    t.colored((500, 100), 0x00_00ff);
+    t.colored((20, 20), 0xff_ff00);
+    t.colored((200, 100), 0xff_0000);
+    t.colored((70, 70), 0x00_ff00);
+    t.eval("ask(); 0");
+    t.titled("right true true true");
+    t.click(150.0, 80.0);
+    t.titled("click 100,30");
+    t.click(100.0, 165.0);
+    t.titled("click 50,115");
+    t.key("a");
+    t.titled("via a true true");
+    assert_eq!(
+        t.eval("heard.join('; ')"),
+        "inner near right true true true; inner near click 100,30; inner near click 50,115; middle far via a true true"
+    );
+    // It is of the site of the page, but below another one.
+    let sent = t.sent.lock().unwrap().clone();
+    assert!(sent.iter().any(|s| s.0 == "/inner") && sent.iter().all(|s| s.0 != "/inner" || s.1.is_empty()), "{sent:?}");
+}
+
+#[test]
+fn a_process_of_frames_takes_only_what_is_in_it_along() {
+    let mut t = Bench::open(NESTED);
+    t.colored((200, 100), 0xff_0000);
+    t.eval("frames[0].location = '/none'; 0");
+    t.until("the frames are gone", |t| t.pixels[((100 + HEIGHT as u32) * SIZE.0 + 200) as usize] & 0xff_ffff != 0xff_0000);
+    assert_eq!(t.eval("frames[0].length"), "0");
+}
+
+const CHAIN: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/around' width=500 height=300></iframe><script>
+        const heard = [];
+        onmessage = (e) => heard.push(e.data);
+        onload = () => setTimeout(() => document.title = heard.sort().join() || 'nothing', 1500)</script>"),
+    ("/around", "", "<iframe src='NEAR/same'></iframe><iframe src='NEAR/self'></iframe><iframe src='NEAR/both'></iframe>"),
+    // Asked about the page alone, both would be shown.
+    ("/same", "x-frame-options: SAMEORIGIN\r\n", "<script>top.postMessage('same', '*')</script>"),
+    ("/self", "content-security-policy: frame-ancestors 'self'\r\n", "<script>top.postMessage('self', '*')</script>"),
+    ("/both", "content-security-policy: frame-ancestors 'self' http://localhost:*\r\n", "<script>top.postMessage('both', '*')</script>"),
+];
+
+#[test]
+fn all_that_are_around_a_frame_count() {
+    let mut t = Bench::open(CHAIN);
+    t.titled("both");
+}
+
+const DEEP: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/1' width=500 height=300></iframe><script>
+        const heard = [];
+        onmessage = (e) => { heard.push(e.data); document.title = heard.join() }</script>"),
+    ("/1", "", "<iframe src='NEAR/2' width=400 height=250></iframe><script>top.postMessage(1, '*')</script>"),
+    ("/2", "", "<iframe src='FAR/3' width=300 height=200></iframe><script>top.postMessage(2, '*')</script>"),
+    ("/3", "", "<iframe src='NEAR/4' width=200 height=150></iframe><script>top.postMessage(3, '*')</script>"),
+    ("/4", "", "<iframe src='FAR/5' width=100 height=100></iframe><script>top.postMessage(4, '*')</script>"),
+    ("/5", "", "<script>top.postMessage(5, '*')</script>"),
+];
+
+#[test]
+fn far_frames_are_only_so_deep() {
+    let mut t = Bench::open(DEEP);
+    t.titled("1,2,3,4");
+    for _ in 0..200 {
+        t.step();
+    }
+    assert_eq!(t.b.title(), "1,2,3,4");
 }

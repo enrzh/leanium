@@ -8,6 +8,11 @@
 //! process another one, which it gets with [`Word::Open`]. A process that names a
 //! frame that is not its own is not heard.
 //!
+//! A far frame can have far frames itself: then its process has the stand-in, and
+//! says of that what a page would. All documents of a tab have numbers of their
+//! own there: those of the page and its frames are small, and what is in a far
+//! frame has numbers from its [`block`].
+//!
 //! ```text
 //! page around it              browser                process of the frame
 //!   Claim, Size, Shown ... ---->
@@ -41,11 +46,25 @@ pub const MAX_SPOTS: usize = 256;
 const MAX_NAME: usize = 1024;
 const MAX_ORIGIN: usize = 4096;
 
+/// The numbers of documents in far frames begin here,
+const BLOCKS: u32 = 1 << 30;
+/// and each far frame has so many of them.
+const BLOCK: u32 = 1 << 14;
+
+/// The numbers for the frames in the far frame `room`, see [`Word::Open`]. `None`
+/// when they are used up.
+pub fn block(room: u32) -> Option<std::ops::Range<u32>> {
+    let start = room.checked_mul(BLOCK)?.checked_add(BLOCKS)?;
+    Some(start..start.checked_add(BLOCK)?)
+}
+
 /// A document near a frame, as script may know it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Near {
     /// Its number on the page.
     pub id: u32,
+    /// The document that it is in, which comes before it. `None` for the page.
+    pub around: Option<u32>,
     /// `window.name`.
     pub name: String,
     /// `None` without a document; else its origin, if others can have it too.
@@ -71,7 +90,9 @@ pub struct Opened {
     pub referrer: String,
     /// The number of the frame on the page.
     pub me: u32,
-    /// The page, and its frames in order.
+    /// How many documents are around it.
+    pub depth: u8,
+    /// All documents of the page.
     pub around: Vec<Near>,
     /// The size of the frame.
     pub window: Window,
@@ -149,7 +170,9 @@ pub enum Word {
     /// Input. From the page around: what the browser has sent it was for this
     /// frame. From the frame: it had no use for that.
     Act(Act),
-    /// The documents around a frame are others now.
+    /// The documents that the browser is told of, or tells of, are others now. From a
+    /// page: its own. From a frame: those in it. To a frame: all. To what is around
+    /// a frame: those in that.
     Around(Vec<Near>),
     /// Nobody needs the frame any more.
     Close,
@@ -157,8 +180,9 @@ pub enum Word {
     // From the page around it, to the browser.
     /// There is a stand-in, with this number on the page.
     Claim(u32),
-    /// Where all far frames are, in CSS px of the page. About no frame. It goes
-    /// before the layout that it belongs to.
+    /// Where all far frames are, in CSS px of the page, and about no frame; or, about a
+    /// far frame, where those in it are, from its top left corner. It goes before the
+    /// layout that it belongs to.
     Places(Vec<(u32, [f32; 4])>),
 
     // From the browser to the frame.
@@ -172,8 +196,6 @@ pub enum Word {
     // From the frame, some of it also to the page around it.
     /// How it is.
     State(State),
-    /// How many frames are in it.
-    Inner(u32),
     /// The keyboard leaves it with Tab, and whether backwards.
     Out(bool),
     /// What it wants of the browser: only a few of these count.
@@ -210,6 +232,7 @@ fn write_near(to: &mut Writer, all: &[Near]) {
     let all: Vec<&Near> = all.iter().take(MAX_SPOTS).collect();
     to.list(&all, |to, near| {
         to.u32(near.id);
+        to.option(near.around, Writer::u32);
         to.text(cut(&near.name, MAX_NAME));
         to.option(near.origin.as_ref(), |to, origin| {
             to.option(origin.as_deref().filter(|o| o.len() <= MAX_ORIGIN), Writer::text);
@@ -221,6 +244,7 @@ fn read_near(from: &mut Reader<'_>) -> Result<Vec<Near>, Fault> {
     from.list(MAX_SPOTS, "documents", |from| {
         Ok(Near {
             id: from.u32()?,
+            around: from.option(Reader::u32)?,
             name: text(from, MAX_NAME)?,
             origin: from.option(|from| from.option(|from| text(from, MAX_ORIGIN)))?,
         })
@@ -240,6 +264,7 @@ impl Opened {
         to.list(&self.sandbox, |to, words| to.text(words));
         to.text(if self.referrer.len() <= MAX_URL { &self.referrer } else { "" });
         to.u32(self.me);
+        to.u8(self.depth);
         write_near(to, &self.around);
         self.window.write(to);
         to.bool(self.dark);
@@ -257,6 +282,7 @@ impl Opened {
             sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_SANDBOX))?,
             referrer: text(from, MAX_URL)?,
             me: from.u32()?,
+            depth: from.u8()?,
             around: read_near(from)?,
             window: Window::read(from)?,
             dark: from.bool()?,
@@ -393,10 +419,6 @@ impl Word {
                 to.u8(17);
                 state.write(to);
             }
-            Word::Inner(count) => {
-                to.u8(18);
-                to.u32(*count);
-            }
             Word::Out(back) => flag(to, 19, *back),
             Word::Tell(tell) => {
                 to.u8(20);
@@ -457,7 +479,6 @@ impl Word {
             15 => Word::Choose(from.option(Reader::u32)?),
             16 => Word::Taken,
             17 => Word::State(State::read(from)?),
-            18 => Word::Inner(from.u32()?),
             19 => Word::Out(from.bool()?),
             20 => Word::Tell(Tell::read(from)?),
             21 => Word::List(from.option(List::read)?),

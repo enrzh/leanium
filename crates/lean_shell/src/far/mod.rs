@@ -20,7 +20,7 @@ use lean_ipc::still::{Down, Up};
 
 pub use lean_decode::relay::Decoders;
 pub use speakers::Speakers;
-pub use crate::frames::host::{FarNews, FarPage};
+pub use crate::frames::host::{FarNews, FarPage, FarPicture};
 
 use crate::session::Command;
 

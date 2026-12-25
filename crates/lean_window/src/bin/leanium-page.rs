@@ -274,6 +274,8 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
 fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
     let client = Arc::new(Client::new(ClientConfig::default()));
     connect(&Judge::of_nobody(&client)?, port, requests);
+    // They can have far frames in turn.
+    far::write_acts(hand::act);
     let rung = Arc::new(AtomicBool::new(false));
     let ringing = rung.clone();
     let ring = Arc::new(move || {

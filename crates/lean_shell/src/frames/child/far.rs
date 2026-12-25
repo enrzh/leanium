@@ -14,15 +14,13 @@ use lean_ipc::want::Got;
 use lean_paint::DisplayList;
 
 use super::*;
-use crate::frames::Letter;
+use crate::frames::{Letter, Spot};
 use crate::script_host::Bell;
 use crate::session::Far;
 
 /// Words that wait for a frame. The browser sends one letter for each that was
 /// written, so more than this is a frame that does not come to read.
 const MAX_WORDS: usize = 4000;
-/// Empty frames that stand for those in the far one.
-const MAX_INNER: usize = 64;
 
 /// What the browser has said about a frame, and whom to wake for it.
 struct Inbox {
@@ -105,8 +103,14 @@ fn boxes(size: Viewport) -> Picture {
     Picture { list, assets: RasterAssets::default(), at: Point::new(0.0, 0.0), white: Some(white) }
 }
 
-fn near(spots: Vec<crate::frames::Spot>) -> Vec<wire::Near> {
-    spots.into_iter().map(|s| wire::Near { id: s.id, name: s.name, origin: s.origin }).collect()
+/// Documents as the browser is told of them.
+pub(crate) fn near(spots: Vec<Spot>) -> Vec<wire::Near> {
+    spots.into_iter().map(|s| wire::Near { id: s.id, around: s.around, name: s.name, origin: s.origin }).collect()
+}
+
+/// The same back.
+pub(crate) fn spots(all: Vec<wire::Near>) -> Vec<Spot> {
+    all.into_iter().map(|n| Spot { id: n.id, around: n.around, name: n.name, origin: n.origin }).collect()
 }
 
 /// What is under way from there.
@@ -122,10 +126,10 @@ impl Birth {
     pub(super) fn stand_in(&self, state: &mut State, target: Target, far: Far) -> Option<Next> {
         let (mail, group, me) = (&self.mail, &self.seat.group, self.seat.me);
         let line = Line::begin(far.frame, mail);
-        if self.seat.depth != 1 || crate::far::line().is_none() {
+        if !group.is_outermost(me) || crate::far::line().is_none() {
             // Its place on the page would not be known.
             drop(line);
-            mail.news(News::Console("Warn: a frame stays empty: one of another site has to be in the page itself yet".into()));
+            mail.news(News::Console("Warn: a frame stays empty: one of another site has to be in the page itself, or in such a frame itself".into()));
             state.loads += 1;
             state.settled = true;
             self.fail();
@@ -149,7 +153,6 @@ impl Birth {
 
         let (before, mut told) = (state.loads, wire::State { busy: true, ..wire::State::default() });
         let mut around = None;
-        let mut inner = Vec::new();
         let mut coming = Coming::default();
         let next = loop {
             if mail.is_ended() {
@@ -207,15 +210,15 @@ impl Birth {
                 match word {
                     Word::State(state) => told = state,
                     Word::Origin(origin) => {
-                        group.enter(me, document, origin, bell.clone());
                         // Script of the page hears of nothing but the origin.
-                        group.set_inner(me, document, &mut inner, 0);
+                        group.enter(me, document, origin, bell.clone());
                     }
-                    Word::Inner(count) => group.set_inner(me, document, &mut inner, (count as usize).min(MAX_INNER)),
+                    // In the process of a far frame, that one is told of all.
+                    Word::Around(all) if !group.is_far() => group.put_into(me, document, spots(all)),
                     Word::Out(back) => mail.news(News::Out(back)),
                     Word::Letter(letter) => {
-                        let wire::Letter { to, origin, target, port, text, .. } = *letter;
-                        group.post(to, Letter { from: me, origin, target, port, text });
+                        let wire::Letter { from, to, origin, target, port, text, .. } = *letter;
+                        group.post(to, Letter { from, origin, target, port, text });
                     }
                     Word::Home(got) => coming = Coming { got: Some(*got), bytes: Vec::new() },
                     Word::Bytes(bytes) if coming.got.is_some() && coming.bytes.len() + bytes.len() <= MAX_DOCUMENT => {
@@ -241,21 +244,23 @@ impl Birth {
                     Err(why) => mail.news(News::Console(format!("Warn: a frame stays as it is: {why}"))),
                 }
             }
-            for letter in group.letters(me, document) {
+            let own = group.letters(me, document).into_iter().map(|letter| (me, letter));
+            for (to, letter) in own.chain(group.take_passing(me)) {
                 let by = group.number_of(letter.from).unwrap_or(UNKNOWN);
                 let Letter { from, target, port, text, .. } = letter;
-                let letter = wire::Letter { from, to: me, by, origin: String::new(), target, port, text };
+                let letter = wire::Letter { from, to, by, origin: String::new(), target, port, text };
                 if letter.fits() {
                     line.say(Word::Letter(Box::new(letter)));
                 } else {
                     mail.news(News::Console(format!("Warn: a message to a frame was lost: it is longer than {MAX_LETTER} bytes")));
                 }
             }
-            let (_, spots) = group.around_far();
-            let spots = near(spots);
-            if around.as_ref() != Some(&spots) {
-                line.say(Word::Around(spots.clone()));
-                around = Some(spots);
+            if !group.is_far() {
+                let spots = near(group.own());
+                if around.as_ref() != Some(&spots) {
+                    line.say(Word::Around(spots.clone()));
+                    around = Some(spots);
+                }
             }
             state.loads = before.saturating_add(told.loads);
             state.settled = told.settled;
@@ -272,7 +277,9 @@ impl Birth {
             mail.wake_up();
         };
         // The next document has other frames.
-        group.set_inner(me, document, &mut inner, 0);
+        if !group.is_far() {
+            group.put_into(me, document, Vec::new());
+        }
         mail.set_document(0);
         next
     }

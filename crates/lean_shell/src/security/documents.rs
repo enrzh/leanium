@@ -55,6 +55,13 @@ pub struct Embedder {
     sandbox: Vec<String>,
 }
 
+impl Embedder {
+    /// How many documents are around the frame.
+    pub fn depth(&self) -> usize {
+        1 + self.judge.security.framing.as_ref().map_or(0, |f| f.hosts().count())
+    }
+}
+
 /// A document of another site than the process that has asked for it.
 pub struct Away {
     /// The far frame that goes on to it, by the number in its process. `None` for a

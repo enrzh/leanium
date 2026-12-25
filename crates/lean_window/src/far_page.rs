@@ -5,7 +5,11 @@
 //! Also how the picture of such a frame comes below what covers it. The process
 //! of the page never has that picture. It paints twice, with black and with white
 //! where the frame is ([`cover`]); from the two follows how much of each pixel is
-//! the frame. The browser puts the picture there ([`Under::lay`]).
+//! the frame. The browser puts the picture there ([`Under::lay`]). A far frame that has
+//! some itself does the same.
+//!
+//! What is not painted in a document stays see-through. The browser puts there what is
+//! behind, as far as it knows that: the color of the page ([`ground`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,9 +17,9 @@ use std::sync::Arc;
 use lean_ipc::far_frame::{Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS};
 use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
 use lean_net::Client;
-use lean_paint::{Color, DeviceRect, Rasterizer};
+use lean_paint::{Color, DeviceRect, DisplayList, Rasterizer};
 use lean_shell::dialogs::Dialogs;
-use lean_shell::far::{FarNews, FarPage};
+use lean_shell::far::{FarNews, FarPage, FarPicture};
 use lean_shell::session::{SessionOptions, Update};
 
 use crate::favors::{self, Outgoing};
@@ -25,12 +29,12 @@ use crate::hand;
 const MAX_EARLY: usize = 1000;
 
 /// Turns the picture `black` of a part of a page, with black where far frames are,
-/// into one without them: what is over them stays, premultiplied. `white` is the
-/// same part with white there. Both are RGBA.
+/// into one without them: what is over them stays. `white` is the same part with white
+/// there. Both are RGBA, premultiplied.
 pub fn cover(black: &mut [u8], white: &[u8]) {
     for (b, w) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
         let through = (0..3).map(|i| w[i].saturating_sub(b[i])).max().unwrap_or(0);
-        b[3] = 255 - through;
+        b[3] = b[3].saturating_sub(through);
     }
 }
 
@@ -39,6 +43,8 @@ pub fn cover(black: &mut [u8], white: &[u8]) {
 pub struct Under<'a> {
     /// Where the frame is: left, top, width and height.
     pub area: [i64; 4],
+    /// The part of that which is seen, as it may be in another frame.
+    pub clip: [i64; 4],
     /// Width, height and pixels (RGBA) of what it shows, from its top left corner.
     /// Without one it is grey.
     pub picture: Option<(u32, u32, &'a [u8])>,
@@ -46,38 +52,53 @@ pub struct Under<'a> {
 
 impl Under<'_> {
     /// Puts the frame below the part `over`, `width` pixels wide, which has less than
-    /// full alpha where the frame is seen.
+    /// full alpha where the frame is seen. What is seen through that too stays so.
     pub fn lay(&self, over: &mut [u8], width: u32) {
         let [left, top, wide, high] = self.area;
+        let has = |from: i64, size: i64, at: i64| (0..size).contains(&at.saturating_sub(from));
         let row = width as usize * 4;
         if row == 0 {
             return;
         }
         for (y, line) in over.chunks_exact_mut(row).enumerate() {
             let down = (y as i64).saturating_sub(top);
-            if !(0..high).contains(&down) {
+            if !(0..high).contains(&down) || !has(self.clip[1], self.clip[3], y as i64) {
                 continue;
             }
             for (x, to) in line.chunks_exact_mut(4).enumerate() {
                 let right = (x as i64).saturating_sub(left);
                 let through = 255 - u32::from(to[3]);
-                if through == 0 || !(0..wide).contains(&right) {
+                if through == 0 || !(0..wide).contains(&right) || !has(self.clip[0], self.clip[2], x as i64) {
                     continue;
                 }
                 let color = match self.picture {
-                    // A frame that has just grown is white until its next picture.
                     Some((w, h, pixels)) if right < i64::from(w) && down < i64::from(h) => {
                         let at = (down as usize * w as usize + right as usize) * 4;
-                        pixels.get(at..at + 3).map_or([255; 3], |p| [p[0], p[1], p[2]])
+                        pixels.get(at..at + 4).map_or([0; 4], |p| [p[0], p[1], p[2], p[3]])
                     }
-                    Some(_) => [255; 3],
-                    None => [0xe0; 3],
+                    // A frame that has just grown shows nothing there until its next one.
+                    Some(_) => [0; 4],
+                    None => [0xe0, 0xe0, 0xe0, 255],
                 };
-                for (to, under) in to.iter_mut().zip(color) {
-                    *to = to.saturating_add(((u32::from(under) * through + 127) / 255) as u8);
-                }
-                to[3] = 255;
+                blend(to, color, through);
             }
+        }
+    }
+}
+
+fn blend(to: &mut [u8], under: [u8; 4], through: u32) {
+    for (to, under) in to.iter_mut().zip(under) {
+        *to = to.saturating_add(((u32::from(under) * through + 127) / 255) as u8);
+    }
+}
+
+/// Puts a color (RGB) below all that is still seen through.
+pub fn ground(over: &mut [u8], color: [u8; 3]) {
+    for to in over.chunks_exact_mut(4) {
+        let through = 255 - u32::from(to[3]);
+        if through > 0 {
+            blend(to, [color[0], color[1], color[2], 255], through);
+            to[3] = 255;
         }
     }
 }
@@ -215,16 +236,23 @@ impl Rooms {
                 }
                 if !room.awaiting {
                     if let Some(picture) = page.picture() {
-                        let picture = picture.and_then(|(list, assets, at)| {
+                        let picture = picture.and_then(|FarPicture { list, white, assets, at }| {
                             let (width, height) = size(room.window)?;
                             let scale = room.window.scale;
                             let px = |v: f32| (v * scale).round() as i32;
                             let region = DeviceRect { x: px(at.x), y: px(at.y), width, height };
-                            let white = Color::rgb(255, 255, 255);
-                            let pixmap = self.rasterizer.render_region(&list, &assets, scale, white, region).ok()?;
-                            Some((width, height, pixmap.data().to_vec()))
+                            let render = |list: &DisplayList| {
+                                let pixmap = self.rasterizer.render_region(list, &assets, scale, Color::rgba(0, 0, 0, 0), region).ok()?;
+                                Some(pixmap.data().to_vec())
+                            };
+                            let mut pixels = render(&list)?;
+                            if let Some(white) = white {
+                                // The browser has the rest of the picture.
+                                cover(&mut pixels, &render(&white)?);
+                            }
+                            Some((width, height, pixels))
                         });
-                        let (width, height, pixels) = picture.unwrap_or((1, 1, vec![255; 4]));
+                        let (width, height, pixels) = picture.unwrap_or((1, 1, vec![0; 4]));
                         say(Word::Picture(width, height))?;
                         for piece in pixels.chunks(MAX_CHUNK) {
                             say(Word::Pixels(piece.to_vec()))?;
@@ -288,7 +316,8 @@ mod tests {
         cover(&mut row, &white);
         assert_eq!(row.chunks(4).map(|p| p[3]).collect::<Vec<_>>(), [255, 0, 128, 255]);
         let blue: Vec<u8> = [0, 0, 255, 255].repeat(4);
-        Under { area: [1, 0, 3, 1], picture: Some((4, 1, &blue)) }.lay(&mut row, 4);
+        let area = [1, 0, 3, 1];
+        Under { area, clip: area, picture: Some((4, 1, &blue)) }.lay(&mut row, 4);
         assert_eq!(&row[..8], [200, 0, 0, 255, 0, 0, 255, 255]);
         assert_eq!((&row[8..11], &row[12..]), (&[128, 0, 127][..], &[255, 0, 0, 255][..]));
     }
@@ -298,14 +327,30 @@ mod tests {
         let mut part = vec![0; 4 * 4 * 2];
         let red = [255, 0, 0, 255];
         // It begins above and left of the part, and its picture is still too small.
-        Under { area: [-1, -1, 4, 2], picture: Some((3, 2, &red.repeat(6))) }.lay(&mut part, 4);
+        let whole = [-1, -1, 4, 2];
+        Under { area: whole, clip: whole, picture: Some((3, 2, &red.repeat(6))) }.lay(&mut part, 4);
         let px = |i: usize| [part[i * 4], part[i * 4 + 1], part[i * 4 + 2], part[i * 4 + 3]];
-        assert_eq!([px(0), px(1), px(2), px(3), px(4)], [red, red, [255; 4], [0; 4], [0; 4]]);
-        Under { area: [i64::MIN, i64::MIN, i64::MAX, i64::MAX], picture: None }.lay(&mut part, 4);
-        Under { area: [0, 0, 4, 2], picture: None }.lay(&mut part, 0);
+        assert_eq!([px(0), px(1), px(2), px(3), px(4)], [red, red, [0; 4], [0; 4], [0; 4]]);
+        let (far, all) = ([i64::MIN, i64::MIN, i64::MAX, i64::MAX], [0, 0, 4, 2]);
+        Under { area: far, clip: far, picture: None }.lay(&mut part, 4);
+        Under { area: all, clip: all, picture: None }.lay(&mut part, 0);
         assert_eq!(&part[12..16], [0; 4]);
-        Under { area: [0, 0, 4, 2], picture: None }.lay(&mut part, 4);
-        assert_eq!(&part[12..16], [0xe0, 0xe0, 0xe0, 255]);
+        // Only a part of it is seen in the frame around it.
+        Under { area: all, clip: [3, 0, 9, 1], picture: None }.lay(&mut part, 4);
+        assert_eq!((&part[12..16], &part[16..20]), (&[0xe0, 0xe0, 0xe0, 255][..], &[0; 4][..]));
+    }
+
+    #[test]
+    fn a_frame_that_paints_no_ground_is_seen_through() {
+        // Half covered by the page with black, and half red itself.
+        let mut part = vec![0, 0, 0, 128];
+        let area = [0, 0, 1, 1];
+        Under { area, clip: area, picture: Some((1, 1, &[128, 0, 0, 128])) }.lay(&mut part, 1);
+        assert_eq!(part, [64, 0, 0, 192]);
+        ground(&mut part, [0, 0, 255]);
+        assert_eq!(part, [64, 0, 63, 255]);
+        ground(&mut part, [255, 255, 255]);
+        assert_eq!(part, [64, 0, 63, 255]);
     }
 
     #[test]

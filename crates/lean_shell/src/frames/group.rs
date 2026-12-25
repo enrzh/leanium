@@ -68,6 +68,11 @@ struct Member {
     wishes: Vec<Wish>,
     /// See [`Group::number`].
     number: Option<u32>,
+    /// Another process has its document, and it is known only by what is said of it.
+    /// The stand-in for a far frame is not one of these.
+    foreign: bool,
+    /// Letters to those of them that are in this one.
+    passing: Vec<(u32, Letter)>,
 }
 
 impl Member {
@@ -361,7 +366,7 @@ impl Group {
 
     /// Whether a letter has not been read yet.
     pub fn is_writing(&self) -> bool {
-        self.lock().members.values().any(|m| !m.inbox.is_empty())
+        self.lock().members.values().any(|m| !m.inbox.is_empty() || !m.passing.is_empty())
     }
 
     /// Puts a letter into the box of `to`. Returns whether there was room.
@@ -373,6 +378,9 @@ impl Group {
             },
             None => letter,
         };
+        if self.lock().members.get(&to).is_some_and(|m| m.foreign) {
+            return self.pass_on(to, letter);
+        }
         {
             let mut tree = self.lock();
             // Nobody reads those to a frame without a document.

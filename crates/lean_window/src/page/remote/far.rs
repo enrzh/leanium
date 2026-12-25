@@ -7,6 +7,7 @@
 //! |------------------------|-----------------------------------------------------|
 //! | page: input for a frame| it is among what the browser has just sent the page, and where the frame is |
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
+//! | frame: of a frame in it | as the page of its own, see `nest`                 |
 //! | either: a letter       | the origin is that of the document that the browser gave out under the number |
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
@@ -25,19 +26,21 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 
 use lean_ipc::act::Act;
-use lean_ipc::far_frame::{Letter, Near, Opened, State, Word, MAX_CHUNK, MAX_FRAMES};
+use lean_ipc::far_frame::{block, Near, Opened, State, Word, MAX_CHUNK, MAX_FRAMES};
 use lean_shell::security::{Away, Embedder, Landed};
 
 use super::*;
-use crate::far_page::Under;
+use crate::far_page::{ground, Under};
+
+mod nest;
 
 /// Most processes for frames of one page, and of all pages.
 const MAX_SITES: usize = 8;
 const MAX_PROCESSES: usize = 24;
 /// Most bytes of the pictures of all far frames of a page.
 const MAX_PICTURES: usize = 256 << 20;
-/// Frames in a far frame that the page is told of.
-const MAX_INNER: u32 = 64;
+/// Far frames in far frames, as with frames in frames in one process.
+const MAX_DEPTH: usize = 4;
 /// Time for the page to do something about a frame that it was given.
 const CLAIM: Duration = Duration::from_secs(60);
 /// A click that the page passes on is not older than this,
@@ -70,16 +73,25 @@ fn ring(mailbox: &Mailbox) {
     mailbox.wake.notify_one();
 }
 
+/// Which frame a document is for.
+enum To {
+    /// A new one with this number, whose stand-in is in the process of that site, or of
+    /// the page.
+    New(u32, Option<u32>),
+    /// One that goes on: its process, and its room there.
+    Old(u32, u32),
+}
+
 /// A document that has come for a frame.
 struct Landing {
-    /// The number of a new frame, or the process and the room of one that goes on.
-    to: Result<u32, (u32, u32)>,
+    to: To,
     away: Away,
 }
 
 /// Where the threads that fetch documents leave those for far frames.
 struct Dock {
     landings: Mutex<Vec<Landing>>,
+    /// The last number of a frame or a room. A process may have to do with both.
     last: AtomicU32,
     mailbox: Arc<Mailbox>,
 }
@@ -91,15 +103,21 @@ impl Dock {
 
     /// `site` is the process that has asked, `None` for that of the page.
     fn land(&self, site: Option<u32>, away: Away) -> Option<u32> {
-        let to = match (site, away.from) {
-            (None, None) => Ok(self.last.fetch_add(1, Ordering::Relaxed)),
-            (Some(site), Some(room)) => Err((site, room)),
-            // A frame in a far frame, whose place on the page nobody knows.
-            _ => return None,
+        let (number, to) = match (site, away.from) {
+            (Some(site), Some(room)) => (0, To::Old(site, room)),
+            (None, Some(_)) => return None,
+            (holder, None) => {
+                let number = self.number();
+                (number, To::New(number, holder))
+            }
         };
         self.landings().push(Landing { to, away });
         ring(&self.mailbox);
-        Some(to.unwrap_or(0))
+        Some(number)
+    }
+
+    fn number(&self) -> u32 {
+        self.last.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -115,6 +133,12 @@ struct Site {
 
 /// A frame.
 struct Frame {
+    /// The process with its stand-in, that of the page if `None`; and the far frame that
+    /// it is in, once that is known.
+    holder: Option<u32>,
+    parent: Option<u32>,
+    /// How many documents are around it.
+    depth: usize,
     /// What is around it, for where it goes by itself.
     around: Embedder,
     /// Its number among the documents of the page, once there is a stand-in.
@@ -141,13 +165,18 @@ struct Frame {
     covered: bool,
     motion: Option<bool>,
     dark: Option<bool>,
-    /// Where it is on the page, in CSS px.
+    /// Where it is on the page, or in the frame around it, in CSS px.
     area: Option<[f32; 4]>,
     /// Width, height and pixels; and those that are on their way.
     picture: Option<(u32, u32, Vec<u8>)>,
     coming: Option<(u32, u32, Vec<u8>)>,
     /// What the process knows of the documents around it.
     told: Vec<Near>,
+    /// The documents in it, but for those in far frames; and what the page knows.
+    inner: Vec<Near>,
+    told_inner: Vec<Near>,
+    /// Clicks and movements of the wheel that it was sent, where they were on the page.
+    recent: VecDeque<(u64, Instant, Command)>,
     /// As in [`Remote`], for this frame alone.
     keys: VecDeque<(Key, Mods)>,
     copies: bool,
@@ -158,13 +187,6 @@ struct Frame {
 impl Frame {
     fn is_pressed(&self) -> bool {
         self.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
-    }
-
-    /// Where a point of the page is in the frame, and whether that is inside.
-    fn place(&self, (x, y): (f32, f32)) -> Option<((f32, f32), bool)> {
-        let [left, top, width, height] = self.area?;
-        let at = (x - left, y - top);
-        Some((at, at.0 >= 0.0 && at.1 >= 0.0 && at.0 < width && at.1 < height))
     }
 
     /// What the page is told.
@@ -190,7 +212,7 @@ pub(super) struct Far {
     images: bool,
     dock: Arc<Dock>,
     sites: Vec<Site>,
-    /// The last number of a process and of a room.
+    /// The last number of a process.
     last: u32,
     started: (mpsc::Sender<(u32, Result<Process, String>)>, mpsc::Receiver<(u32, Result<Process, String>)>),
     frames: BTreeMap<u32, Frame>,
@@ -216,6 +238,8 @@ pub(super) struct Far {
     unused: Vec<(u64, Update)>,
     /// Frames that look different.
     changed: BTreeSet<u32>,
+    /// The color below all of the page.
+    pub(super) ground: [u8; 3],
 }
 
 impl Far {
@@ -253,17 +277,11 @@ impl Far {
             out: Vec::new(),
             unused: Vec::new(),
             changed: BTreeSet::new(),
+            ground: [255; 3],
         }
     }
 
     // ----- saying -----
-
-    /// To the page. If it does not read, its connection ends.
-    fn say_page(&self, frame: u32, word: Word) {
-        let message: FromBrowser<Down> = Sent::Own(Down::Far(word));
-        // A letter for which there is no room is lost.
-        let _ = self.page.send(frame.into(), &message);
-    }
 
     fn site(&self, number: Option<u32>) -> Option<&Site> {
         self.sites.iter().find(|s| Some(s.number) == number)
@@ -291,20 +309,24 @@ impl Far {
         let landings = std::mem::take(&mut *self.dock.landings());
         for Landing { to, away } in landings {
             match to {
-                Ok(number) => self.begin(number, away),
-                Err((site, room)) => self.go_on(site, room, away),
+                To::New(number, holder) => self.begin(number, holder, away),
+                To::Old(site, room) => self.go_on(site, room, away),
             }
         }
     }
 
     /// A new frame.
-    fn begin(&mut self, number: u32, away: Away) {
+    fn begin(&mut self, number: u32, holder: Option<u32>, away: Away) {
         if self.frames.len() >= MAX_FRAMES {
             // Without a record it is grey, and counts as loaded once it is claimed.
             eprintln!("leanium-window: a frame stays empty: the page has too many of other sites");
             return;
         }
+        let depth = away.around.depth();
         let frame = Frame {
+            holder,
+            parent: None,
+            depth,
             around: away.around,
             me: None,
             born: Instant::now(),
@@ -327,6 +349,9 @@ impl Far {
             picture: None,
             coming: None,
             told: Vec::new(),
+            inner: Vec::new(),
+            told_inner: Vec::new(),
+            recent: VecDeque::new(),
             keys: VecDeque::new(),
             copies: false,
             pressed: None,
@@ -334,6 +359,7 @@ impl Far {
         };
         self.frames.insert(number, frame);
         match away.landed {
+            Ok(_) if depth > MAX_DEPTH => self.fail(number, "it is too deep inside of others"),
             Ok(landed) => self.settle(number, landed),
             Err(why) => self.fail(number, &why),
         }
@@ -342,9 +368,9 @@ impl Far {
     /// A frame has led itself to another site.
     fn go_on(&mut self, site: u32, room: u32, away: Away) {
         let Some(number) = self.find(site, room) else { return };
-        let Some(frame) = self.frames.get(&number) else { return };
-        self.close(frame);
-        let home = |landed: &Landed| self.home.is_of_home(&landed.judge);
+        self.close(number);
+        let around = self.holder_of(number).map(|h| h.0);
+        let home = |landed: &Landed| around.as_ref().is_some_and(|a| a.is_of_home(&landed.judge));
         match away.landed {
             Ok(landed) if home(&landed) => self.send_home(number, landed),
             landed => {
@@ -357,7 +383,7 @@ impl Far {
                     frame.keys.clear();
                     self.moved = true;
                     let origin = Some(frame.origin.clone()).filter(|o| !o.is_empty());
-                    self.say_page(number, Word::Origin(origin));
+                    self.say_up(number, Word::Origin(origin));
                 }
                 match landed {
                     Ok(landed) => self.settle(number, landed),
@@ -367,15 +393,15 @@ impl Far {
         }
     }
 
-    /// The document of a frame is of the site of the page: that gets it, and the
-    /// frame is one of its own from now on.
+    /// The document of a frame is of the site of the page, or of the far frame, around
+    /// it: the process of that gets it, and the frame is one of its own from now on.
     fn send_home(&mut self, number: u32, landed: Landed) {
-        let Some(document) = self.home.add(landed.judge.clone()) else { return self.fail(number, "too many documents") };
+        let Some((around, port)) = self.holder_of(number) else { return };
+        let Some(document) = around.add(landed.judge.clone()) else { return self.fail(number, "too many documents") };
         let (got, bytes) = landed.into_got(document);
         self.quit(number);
         self.frames.remove(&number);
         self.moved = true;
-        let port = self.page.clone();
         let run = move || {
             let about = u64::from(number);
             // A page that is gone hears nothing of it.
@@ -426,14 +452,6 @@ impl Far {
         self.frames.iter().find(|(_, f)| f.open && (f.site, f.room) == (Some(site), room)).map(|(n, _)| *n)
     }
 
-    /// Ends what the process of a frame shows for it.
-    fn close(&self, frame: &Frame) {
-        self.say(frame, Word::Close);
-        if let Some(site) = self.site(frame.site).filter(|_| frame.open) {
-            site.documents.unembed(frame.room);
-        }
-    }
-
     /// A frame has nothing to do with the user any more.
     fn quit(&mut self, number: u32) {
         self.focus.take_if(|n| *n == number);
@@ -449,9 +467,11 @@ impl Far {
     /// loaded: no more is for it to know.
     fn fail(&mut self, number: u32, why: &str) {
         self.quit(number);
-        let Some(frame) = self.frames.get(&number) else { return };
+        if !self.frames.contains_key(&number) {
+            return;
+        }
         eprintln!("leanium-window: a frame shows nothing: {why}");
-        self.close(frame);
+        self.close(number);
         if let Some(frame) = self.frames.get_mut(&number) {
             frame.loads = frame.loads.saturating_add(frame.state.loads).max(1);
             frame.state = State { settled: true, ..State::default() };
@@ -459,8 +479,7 @@ impl Far {
             (frame.landed, frame.picture, frame.coming) = (None, None, None);
             self.changed.insert(number);
             let state = frame.sum();
-            self.say_page(number, Word::Inner(0));
-            self.say_page(number, Word::State(state));
+            self.say_up(number, Word::State(state));
         }
     }
 
@@ -485,8 +504,10 @@ impl Far {
 
     fn open(&mut self, number: u32) -> Result<(), String> {
         let around = self.around();
-        self.last = self.last.saturating_add(1);
-        let room = self.last;
+        let room = self.dock.number();
+        if block(room).is_none() {
+            return Err("too many frames so far".into());
+        }
         let frame = self.frames.get_mut(&number).ok_or("a frame that is gone")?;
         let site = self.sites.iter().find(|s| Some(s.number) == frame.site).ok_or("a process that is gone")?;
         let (Some(landed), Some(window), Some(me), Some(port)) = (frame.landed.take(), frame.size, frame.me, site.port.clone()) else {
@@ -506,6 +527,7 @@ impl Far {
             sandbox,
             referrer,
             me,
+            depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
             around,
             window,
             dark: frame.dark.unwrap_or(self.dark),
@@ -569,9 +591,12 @@ impl Far {
         for _ in 0..QUEUE {
             match process.take()? {
                 Some((about, Up::Far(word))) => {
-                    // One that is closed may still have something to say.
-                    if let Some(number) = u32::try_from(about).ok().and_then(|room| self.find(site, room)) {
-                        self.from_frame(number, word)?;
+                    let Ok(about) = u32::try_from(about) else { continue };
+                    match self.find(site, about) {
+                        Some(number) => self.from_frame(number, word)?,
+                        // Of a frame in one of its own. One that is closed may still
+                        // have something to say.
+                        None => self.from_around(Some(site), about, word),
                     }
                 }
                 Some(_) => return Err("it speaks like a page".into()),
@@ -587,47 +612,47 @@ impl Far {
 
     /// Takes in what the page says of a frame.
     pub(super) fn from_page(&mut self, about: u64, word: Word) {
+        match word {
+            Word::Places(places) => {
+                self.arrive();
+                self.places(None, places);
+            }
+            Word::Around(spots) => self.page_has(spots),
+            word => {
+                if let Ok(number) = u32::try_from(about) {
+                    self.from_around(None, number, word);
+                }
+            }
+        }
+    }
+
+    /// Takes in what the process with the stand-in of a frame says of that.
+    fn from_around(&mut self, holder: Option<u32>, number: u32, word: Word) {
         // It may be of one that has just come.
         self.arrive();
-        if let Word::Places(places) = word {
-            self.frames.values_mut().for_each(|f| f.area = None);
-            for (number, area) in places {
-                if let Some(frame) = self.frames.get_mut(&number) {
-                    frame.area = Some(area);
-                    // The layout may have been shown before this was heard.
-                    self.changed.insert(number);
-                }
-            }
-            return;
-        }
-        if let Word::Around(spots) = word {
-            self.spots = Some(spots);
-            self.moved = true;
-            return;
-        }
-        let Ok(number) = u32::try_from(about) else { return };
         if let Word::Claim(me) = word {
-            let taken = me == TOP || self.frames.values().any(|f| f.me == Some(me));
-            match self.frames.get_mut(&number) {
-                Some(frame) if !taken && frame.me.is_none() => {
-                    frame.me = Some(me);
-                    let state = frame.sum();
-                    self.moved = true;
-                    self.say_page(number, Word::State(state));
-                }
-                _ => self.say_page(number, Word::State(State { loads: 1, settled: true, ..State::default() })),
-            }
+            let claimed = self.claim(holder, number, me);
+            let state = self.frames.get(&number).filter(|_| claimed).map(Frame::sum);
+            self.moved |= claimed;
+            let state = state.unwrap_or(State { loads: 1, settled: true, ..State::default() });
+            return self.say_holder(holder, number, Word::State(state));
+        }
+        if self.frames.get(&number).is_none_or(|f| f.holder != holder) {
             return;
         }
         match word {
             Word::Act(act) => return self.input(number, act),
-            Word::Letter(letter) => return self.letter_down(number, *letter),
+            Word::Letter(letter) => {
+                let parent = self.frames.get(&number).and_then(|f| f.parent);
+                // Only that of the page is around no frame.
+                if parent.is_some() == holder.is_some() {
+                    self.write(parent, *letter);
+                }
+            }
             Word::Close => {
                 self.quit(number);
-                if let Some(frame) = self.frames.remove(&number) {
-                    self.close(&frame);
-                    self.moved = true;
-                }
+                self.close(number);
+                self.frames.remove(&number);
             }
             order => self.order(number, order),
         }
@@ -636,6 +661,10 @@ impl Far {
     /// Passes on what the page tells a frame. What came before the frame has its
     /// document is told with that.
     fn order(&mut self, number: u32, word: Word) {
+        // The keyboard is only for those who have it to pass on.
+        let within = |outer| self.focus.is_some_and(|f| self.is_within(f, outer));
+        let has_focus = within(number);
+        let may_focus = self.frames.get(&number).and_then(|f| f.parent).is_none_or(within);
         let Some(frame) = self.frames.get_mut(&number) else { return };
         match &word {
             Word::Size(window) => frame.size = Some(*window),
@@ -645,9 +674,10 @@ impl Far {
             Word::Dark(on) => frame.dark = Some(*on),
             Word::Motion(on) => frame.motion = Some(*on),
             Word::Freeze => {}
-            Word::Focus(_) => self.focus = Some(number),
+            Word::Focus(_) if may_focus => self.focus = Some(number),
+            Word::Focus(_) => return,
             Word::Blur => {
-                self.focus.take_if(|n| *n == number);
+                self.focus.take_if(|_| has_focus);
             }
             // Nobody says these here.
             _ => return,
@@ -674,63 +704,95 @@ impl Far {
         self.recent.push_back((number, Instant::now(), command.clone()));
     }
 
-    /// The page says that input was for a frame. It is taken from what the browser
-    /// has sent, at the place where the browser has the frame.
+    /// What is around a frame says that input was for that. It is taken from what the
+    /// browser has sent there, at the place where the browser has the frame.
     fn input(&mut self, number: u32, act: Act) {
+        let Some(whole) = self.whole(number) else { return };
+        let Some((parent, state)) = self.frames.get(&number).filter(|f| f.open).map(|f| (f.parent, f.state)) else { return };
         let on_page = |p: (f32, f32), scroll: (f32, f32)| (p.0 + scroll.0, p.1 + scroll.1);
-        let scroll = self.scroll;
-        let Some(frame) = self.frames.get_mut(&number).filter(|f| f.open) else { return };
-        let command = match hand::command(act) {
+        let pointer = on_page(self.pointer.0, self.scroll);
+        // What frames were sent is noted by its place on the page.
+        let scroll = if parent.is_none() { self.scroll } else { (0.0, 0.0) };
+        let wanted = hand::command(act);
+        let command = match wanted {
             Command::Mouse { kind: MouseKind::Move, .. } => {
-                let ((point, _), mods) = (frame.place(on_page(self.pointer.0, scroll)).unwrap_or_default(), self.pointer.1);
-                if self.hovered != Some(number) {
+                let deeper = |n: u32| self.is_within(n, number) && self.whole(n).is_some_and(|w| w.place(pointer).1);
+                if !self.hovered.is_some_and(deeper) {
                     self.hovered = Some(number);
-                    self.out.extend(frame.hover.clone());
+                    let hover = self.frames.get(&number).and_then(|f| f.hover.clone());
+                    self.out.extend(hover);
                 }
-                Command::Mouse { kind: MouseKind::Move, point, mods }
+                Command::Mouse { kind: MouseKind::Move, point: whole.place(pointer).0, mods: self.pointer.1 }
             }
             Command::Mouse { kind: MouseKind::Leave, .. } => {
-                if self.hovered.take_if(|n| *n == number).is_some() {
-                    self.out.extend(self.hover.clone());
+                if self.hovered.is_some_and(|h| self.is_within(h, number)) {
+                    self.hovered = parent;
+                    let hover = match parent.and_then(|p| self.frames.get(&p)) {
+                        Some(frame) => frame.hover.clone(),
+                        None => self.hover.clone(),
+                    };
+                    self.out.extend(hover);
                 }
                 Command::Mouse { kind: MouseKind::Leave, point: (-1.0, -1.0), mods: self.pointer.1 }
             }
-            Command::Mouse { kind: wanted, .. } => {
-                let presses = matches!(wanted, MouseKind::Down(_));
-                let place = |p: &(f32, f32)| frame.place(on_page(*p, scroll)).filter(|(_, inside)| *inside || !presses);
+            Command::Mouse { .. } | Command::Wheel { .. } => {
+                let presses = matches!(wanted, Command::Mouse { kind: MouseKind::Down(_), .. });
+                let releases = matches!(wanted, Command::Mouse { kind: MouseKind::Up(_), .. });
                 let same = |(_, at, c): &(u64, Instant, Command)| {
-                    at.elapsed() < PASSED_ON && matches!(c, Command::Mouse { kind, point, .. } if *kind == wanted && place(point).is_some())
+                    let point = match (c, &wanted) {
+                        (Command::Mouse { kind, point, .. }, Command::Mouse { kind: wanted, .. }) if kind == wanted => point,
+                        (Command::Wheel { point, .. }, Command::Wheel { .. }) => point,
+                        _ => return false,
+                    };
+                    at.elapsed() < PASSED_ON && (releases || whole.place(on_page(*point, scroll)).1)
                 };
-                let Some(at) = self.recent.iter().position(same) else { return };
-                let Some((_, _, Command::Mouse { kind, point, mods })) = self.recent.remove(at) else { return };
-                let Some((point, _)) = place(&point) else { return };
+                let sent = match parent {
+                    None => &mut self.recent,
+                    Some(parent) => match self.frames.get_mut(&parent) {
+                        Some(frame) => &mut frame.recent,
+                        None => return,
+                    },
+                };
+                let Some(at) = sent.iter().position(same) else { return };
+                let Some((turn, when, mut command)) = sent.remove(at) else { return };
                 if presses {
                     // What was before that was not for the frame.
-                    self.recent.drain(..at);
-                    frame.pressed = Some(Instant::now());
+                    sent.drain(..at);
+                }
+                let (Command::Mouse { point, .. } | Command::Wheel { point, .. }) = &mut command else { return };
+                let there = on_page(*point, scroll);
+                *point = there;
+                let noted = command.clone();
+                if let Command::Wheel { delta, notched, .. } = command {
+                    let moves = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
+                    let able = moves(delta.0, state.scroll.0, state.most.0) || moves(delta.1, state.scroll.1, state.most.1);
+                    // One in it may want that.
+                    let inner = |(n, f): (&u32, &Frame)| f.parent == Some(number) && self.whole(*n).is_some_and(|w| w.place(there).1);
+                    let deeper = self.frames.iter().any(inner);
+                    // One movement stays with what it began to scroll.
+                    let going = self.gesture.filter(|(n, at, _)| *n == number && at.elapsed() < GESTURE).map(|g| g.2);
+                    let inside = going.unwrap_or(able || state.wheel || deeper);
+                    self.gesture = Some((number, Instant::now(), inside));
+                    if !inside {
+                        return self.unused.push((turn | LATE, Update::WheelDefault { delta, notched }));
+                    }
+                }
+                if presses {
                     self.focus = Some(number);
                 }
-                Command::Mouse { kind, point, mods }
-            }
-            Command::Wheel { .. } => {
-                let place = |p: &(f32, f32)| frame.place(on_page(*p, scroll)).filter(|(_, inside)| *inside);
-                let same = |(_, at, c): &(u64, Instant, Command)| {
-                    at.elapsed() < PASSED_ON && matches!(c, Command::Wheel { point, .. } if place(point).is_some())
-                };
-                let Some(at) = self.recent.iter().position(same) else { return };
-                let Some((turn, _, Command::Wheel { point, delta, mods, notched })) = self.recent.remove(at) else { return };
-                let Some((point, _)) = place(&point) else { return };
-                let state = frame.state;
-                let moves = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
-                let able = moves(delta.0, state.scroll.0, state.most.0) || moves(delta.1, state.scroll.1, state.most.1);
-                // One movement stays with what it began to scroll.
-                let going = self.gesture.filter(|(n, at, _)| *n == number && at.elapsed() < GESTURE).map(|g| g.2);
-                let inside = going.unwrap_or(able || state.wheel);
-                self.gesture = Some((number, Instant::now(), inside));
-                if !inside {
-                    return self.unused.push((turn | LATE, Update::WheelDefault { delta, notched }));
+                if let Some(frame) = self.frames.get_mut(&number) {
+                    if presses {
+                        frame.pressed = Some(Instant::now());
+                    }
+                    if frame.recent.len() >= RECENT {
+                        frame.recent.pop_front();
+                    }
+                    frame.recent.push_back((turn, when, noted));
                 }
-                Command::Wheel { point, delta, mods, notched }
+                if let Command::Mouse { point, .. } | Command::Wheel { point, .. } = &mut command {
+                    *point = whole.place(there).0;
+                }
+                command
             }
             // Keys do not go through the page.
             _ => return,
@@ -792,11 +854,13 @@ impl Far {
     // ----- what frames say -----
 
     fn from_frame(&mut self, number: u32, word: Word) -> Result<(), String> {
+        let place = if matches!(word, Word::List(_)) { self.whole(number) } else { None };
         let Some(frame) = self.frames.get_mut(&number) else { return Ok(()) };
         let documents = self.sites.iter().find(|s| Some(s.number) == frame.site).map(|s| s.documents.clone());
         let Some(documents) = documents else { return Ok(()) };
         match word {
             Word::State(state) => {
+                let mut entered = None;
                 if state.document != frame.document {
                     if let Some(judge) = documents.get(state.document) {
                         frame.document = state.document;
@@ -804,22 +868,30 @@ impl Far {
                         if origin != frame.origin {
                             frame.origin = origin.clone();
                             self.moved = true;
-                            let message: FromBrowser<Down> = Sent::Own(Down::Far(Word::Origin(Some(origin).filter(|o| !o.is_empty()))));
-                            let _ = self.page.send(number.into(), &message);
+                            entered = Some(Some(origin).filter(|o| !o.is_empty()));
                         }
                     }
                 }
                 let before = frame.sum();
                 frame.state = state;
                 let now = frame.sum();
+                if let Some(origin) = entered {
+                    self.say_up(number, Word::Origin(origin));
+                }
                 if before != now {
-                    self.say_page(number, Word::State(now));
+                    self.say_up(number, Word::State(now));
                 }
             }
-            Word::Inner(count) => self.say_page(number, Word::Inner(count.min(MAX_INNER))),
+            Word::Around(spots) => self.frame_has(number, spots),
+            Word::Places(places) => {
+                self.arrive();
+                self.places(Some(number), places);
+            }
             Word::Out(back) => {
-                self.focus.take_if(|n| *n == number);
-                self.say_page(number, Word::Out(back));
+                if self.focus == Some(number) {
+                    self.focus = frame.parent;
+                    self.say_up(number, Word::Out(back));
+                }
             }
             Word::Act(act) => {
                 let Command::Key { key, mods, .. } = hand::command(act) else { return Ok(()) };
@@ -837,8 +909,8 @@ impl Far {
                     self.out.push(Update::Popup(None));
                 }
             }
-            Word::List(Some(mut list)) => match frame.area.filter(|_| frame.is_pressed()) {
-                Some([left, top, ..]) => {
+            Word::List(Some(mut list)) => match place.filter(|_| frame.is_pressed()) {
+                Some(nest::Whole { area: [left, top, ..], .. }) => {
                     (list.area[0], list.area[1], list.fixed) = (list.area[0] + left, list.area[1] + top, false);
                     self.list = Some(number);
                     self.out.push(Update::Popup(Some(desk::popup(list))));
@@ -869,7 +941,7 @@ impl Far {
                     self.say_to(number, Word::Taken);
                 }
             }
-            Word::Letter(letter) => self.letter_up(number, &documents, *letter),
+            Word::Letter(letter) => self.write(Some(number), *letter),
             _ => return Err("what only others say of a frame".into()),
         }
         Ok(())
@@ -898,63 +970,6 @@ impl Far {
         })
     }
 
-    // ----- letters -----
-
-    /// A document of the page has written to a frame.
-    fn letter_down(&mut self, number: u32, letter: Letter) {
-        // Far frames write for themselves.
-        if self.frames.values().any(|f| f.me == Some(letter.from)) {
-            return;
-        }
-        let origin = self.home.get(letter.by).map_or_else(|| "null".into(), |by| by.origin());
-        self.deliver(number, Letter { origin, ..letter });
-    }
-
-    /// Brings a letter to a frame, if it is for what that shows.
-    fn deliver(&self, number: u32, letter: Letter) {
-        if let Some(frame) = self.frames.get(&number).filter(|f| letter.target == "*" || letter.target == f.origin) {
-            self.say(frame, Word::Letter(Box::new(letter)));
-        }
-    }
-
-    /// A frame has written to another one, or to a document of the page.
-    fn letter_up(&mut self, number: u32, documents: &Documents, letter: Letter) {
-        let Some(me) = self.frames.get(&number).and_then(|f| f.me) else { return };
-        let origin = documents.get(letter.by).map_or_else(|| "null".into(), |by| by.origin());
-        let to = self.frames.iter().find(|(_, f)| f.me == Some(letter.to)).map(|(n, _)| *n);
-        let letter = Letter { from: me, origin, ..letter };
-        match to {
-            Some(to) if to == number => {}
-            Some(to) => self.deliver(to, letter),
-            // Whether it is for what is there, the page looks itself: it has all of
-            // its documents.
-            None => self.say_page(number, Word::Letter(Box::new(letter))),
-        }
-    }
-
-    /// The documents of the page, with origins that are sure.
-    fn around(&self) -> Vec<Near> {
-        let known = |origin: String| Some(Some(origin).filter(|o| !o.is_empty() && o != "null"));
-        let sure = |near: &Near| match self.frames.values().find(|f| f.me == Some(near.id)) {
-            _ if near.id == TOP => known(self.home.first().origin()),
-            Some(frame) => known(frame.origin.clone()),
-            None => near.origin.as_ref().map(|origin| origin.clone().filter(|o| self.home.is_origin_of_home(o))),
-        };
-        self.spots.iter().flatten().map(|near| Near { origin: sure(near), ..near.clone() }).collect()
-    }
-
-    fn tell_around(&mut self) {
-        let around = self.around();
-        let late = |f: &Frame| f.open && f.told != around;
-        let late: Vec<u32> = self.frames.iter().filter(|(_, f)| late(f)).map(|(n, _)| *n).collect();
-        for number in late {
-            if let Some(frame) = self.frames.get_mut(&number) {
-                frame.told = around.clone();
-            }
-            self.say_to(number, Word::Around(around.clone()));
-        }
-    }
-
     // ----- for the page -----
 
     /// Whether nothing is about to change.
@@ -968,17 +983,19 @@ impl Far {
     fn under(&self, part: [i64; 4], scale: f32) -> Vec<Under<'_>> {
         let [left, top, width, height] = part;
         let px = |v: f32| (v * scale).round() as i64;
-        let place = |f: &Frame| {
-            let [x, y, w, h] = f.area?;
-            let area = [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
-            let seen = |at: i64, size: i64, room: i64| at < room && at.saturating_add(size) > 0;
-            (seen(area[0], area[2], width) && seen(area[1], area[3], height)).then_some(area)
-        };
-        let all = self.frames.values().filter_map(|f| Some((f, place(f)?)));
-        all.map(|(f, area)| {
-            // What is not there yet is white, what will not come is grey.
+        let rect = |[x, y, w, h]: [f32; 4]| [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
+        let seen = |at: i64, size: i64, room: i64| at < room && at.saturating_add(size) > 0;
+        // One that is in another lies below that, which has a hole there.
+        let mut all: Vec<(&Frame, nest::Whole)> = self.frames.iter().filter_map(|(n, f)| Some((f, self.whole(*n)?))).collect();
+        all.sort_by_key(|(f, _)| f.depth);
+        all.into_iter().filter_map(|(f, whole)| {
+            let (area, clip) = (rect(whole.area), rect(whole.clip));
+            if !seen(clip[0], clip[2], width) || !seen(clip[1], clip[3], height) {
+                return None;
+            }
+            // What is not there yet is seen through, what will not come is grey.
             let picture = f.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Under { area, picture: picture.or((!f.failed).then_some((0, 0, &[][..]))) }
+            Some(Under { area, clip, picture: picture.or((!f.failed).then_some((0, 0, &[][..]))) })
         })
         .collect()
     }
@@ -1016,7 +1033,7 @@ impl Remote<'_> {
             return false;
         }
         let g = self.scene.geometry();
-        let areas: Vec<[f32; 4]> = changed.iter().filter_map(|n| self.far.frames.get(n)?.area).collect();
+        let areas: Vec<[f32; 4]> = changed.iter().filter_map(|n| Some(self.far.whole(*n)?.clip)).collect();
         let (scene, mut any) = (self.scene.clone(), false);
         let rows: Vec<u32> = self.raw.keys().copied().collect();
         for row in rows {
@@ -1037,8 +1054,8 @@ impl Remote<'_> {
         for under in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale) {
             under.lay(&mut rgba, width);
         }
-        // There is nothing else below a page.
-        Under { area: [0, 0, width.into(), height], picture: None }.lay(&mut rgba, width);
+        // What else is behind a frame that is seen through is not known here.
+        ground(&mut rgba, self.far.ground);
         self.put(scene, row, rgba)
     }
 }

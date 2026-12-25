@@ -18,7 +18,7 @@ use crate::security::{Origin, PageSecurity};
 use crate::session::{Arrived, Command, FullscreenAnswer, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
 mod far;
-pub(crate) use far::{hear, write_acts};
+pub(crate) use far::{hear, near, spots, write_acts};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A document waits this long for the size it is shown at.
@@ -912,17 +912,21 @@ impl Page {
     /// Records the document if anything looks different, and sends that. What
     /// has only been scrolled within the recorded part is sent as it is.
     fn paint(&mut self) {
+        // Before the picture, which leaves room for them.
+        let places = self.session.far_places();
+        let has_far = !places.is_empty();
+        self.mail.set_places(places);
         let mut overlay = self.session.overlay();
         // The page draws them over the frame, so they can fade without it.
         let (dx, dy) = self.session.scroll();
         let still = |b: Bar| if b.fixed { b } else { b.moved(-dx, -dy) };
         let bars = std::mem::take(&mut overlay.bars).into_iter().map(still).collect();
-        self.paint_with(overlay);
+        self.paint_with(overlay, has_far);
         // After the picture, so that both are seen at once.
         self.mail.set_bars(bars);
     }
 
-    fn paint_with(&mut self, mut overlay: Overlay) {
+    fn paint_with(&mut self, mut overlay: Overlay, has_far: bool) {
         if !self.focused {
             // With `autofocus`, for example.
             (overlay.caret, overlay.ring) = (None, None);
@@ -960,43 +964,52 @@ impl Page {
                 let top = (window.y - v.height).max(0.0);
                 Rect::new(window.x, top, v.width, (window.bottom() + v.height).min(end) - top)
             };
-            let mut list = layout.display_list(fonts, area);
-            session.nest_frames(&mut list);
-            let (dx, dy) = if overlay.fixed { (0.0, 0.0) } else { (area.x, area.y) };
-            let at = |r: &Rect| Rect::new(r.x - dx, r.y - dy, r.width, r.height);
-            for r in &overlay.selection {
-                list.fill_rect(at(r), Color::rgba(26, 115, 232, 90));
-            }
-            if let Some(r) = overlay.ring.as_ref().map(at) {
-                let blue = Color::rgb(26, 115, 232);
-                for edge in [
-                    Rect::new(r.x - 2.0, r.y - 2.0, r.width + 4.0, 2.0),
-                    Rect::new(r.x - 2.0, r.y + r.height, r.width + 4.0, 2.0),
-                    Rect::new(r.x - 2.0, r.y, 2.0, r.height),
-                    Rect::new(r.x + r.width, r.y, 2.0, r.height),
-                ] {
-                    list.fill_rect(edge, blue);
+            let draw = |white: bool| {
+                let mut list = layout.display_list(fonts, area);
+                if white {
+                    session.nest_frames_on_white(&mut list);
+                } else {
+                    session.nest_frames(&mut list);
                 }
-            }
-            if let Some(r) = &overlay.caret {
-                let [red, green, blue, alpha] = overlay.caret_ink;
-                list.fill_rect(at(r), Color::rgba(red, green, blue, alpha));
-            }
-            for r in &overlay.composed {
-                let [red, green, blue] = overlay.ink;
-                list.fill_rect(at(r), Color::rgb(red, green, blue));
-            }
-            list.shrink_to_fit();
+                let (dx, dy) = if overlay.fixed { (0.0, 0.0) } else { (area.x, area.y) };
+                let at = |r: &Rect| Rect::new(r.x - dx, r.y - dy, r.width, r.height);
+                for r in &overlay.selection {
+                    list.fill_rect(at(r), Color::rgba(26, 115, 232, 90));
+                }
+                if let Some(r) = overlay.ring.as_ref().map(at) {
+                    let blue = Color::rgb(26, 115, 232);
+                    for edge in [
+                        Rect::new(r.x - 2.0, r.y - 2.0, r.width + 4.0, 2.0),
+                        Rect::new(r.x - 2.0, r.y + r.height, r.width + 4.0, 2.0),
+                        Rect::new(r.x - 2.0, r.y, 2.0, r.height),
+                        Rect::new(r.x + r.width, r.y, 2.0, r.height),
+                    ] {
+                        list.fill_rect(edge, blue);
+                    }
+                }
+                if let Some(r) = &overlay.caret {
+                    let [red, green, blue, alpha] = overlay.caret_ink;
+                    list.fill_rect(at(r), Color::rgba(red, green, blue, alpha));
+                }
+                for r in &overlay.composed {
+                    let [red, green, blue] = overlay.ink;
+                    list.fill_rect(at(r), Color::rgb(red, green, blue));
+                }
+                list.shrink_to_fit();
+                list
+            };
+            let list = draw(false);
+            let white = has_far.then(|| Arc::new(draw(true)));
             let assets = RasterAssets::like(&assets, &list, fonts, images);
-            (list, assets, area, bound)
+            (list, white, assets, area, bound)
         });
-        let Some((list, assets, area, bound)) = recorded else { return };
+        let Some((list, white, assets, area, bound)) = recorded else { return };
         let old = self.painted.picture.take();
         // A page that changes all the time may still look the same.
-        let same = old.filter(|p| !drawn && self.painted.area == area && list.changed_area(&p.list).is_none());
+        let same = old.filter(|p| !drawn && self.painted.area == area && white.is_some() == p.white.is_some() && list.changed_area(&p.list).is_none());
         let still = same.is_some() && !moved;
         let at = Point::new(window.x - area.x, window.y - area.y);
-        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at, white: None });
+        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at, white });
         let picture = Picture { at, ..picture };
         if !still {
             self.mail.show(picture.clone());

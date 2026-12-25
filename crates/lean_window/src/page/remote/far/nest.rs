@@ -1,0 +1,322 @@
+//! Far frames in far frames. The process of such a frame has the stand-ins for those
+//! in it, and says of them what the page says of its own; it counts as little. What is
+//! in what the browser puts together itself:
+//!
+//! * each open frame has a block of numbers for the documents in it, and one that
+//!   claims to be in a frame has to have a number of that;
+//! * where a frame is on the page follows from the places of all that are around it;
+//! * input reaches a frame only out of what the frame around it was sent.
+
+use std::ops::Range;
+
+use lean_ipc::far_frame::{block, Letter, MAX_SPOTS};
+
+use super::*;
+
+/// Of the numbers of documents, those of the page and its own frames.
+fn of_page() -> Range<u32> {
+    1..block(0).map_or(1, |b| b.start)
+}
+
+/// Where a frame is on the page, and the part of that which is seen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Whole {
+    pub area: [f32; 4],
+    pub clip: [f32; 4],
+}
+
+impl Whole {
+    /// Something at `[x, y, width, height]` of the frame.
+    fn inner(&self, [x, y, width, height]: [f32; 4]) -> Whole {
+        let area = [self.area[0] + x, self.area[1] + y, width, height];
+        let along = |i: usize| {
+            let (from, to) = (area[i].max(self.clip[i]), (area[i] + area[i + 2]).min(self.clip[i] + self.clip[i + 2]));
+            (from, (to - from).max(0.0))
+        };
+        let ((left, width), (top, height)) = (along(0), along(1));
+        Whole { area, clip: [left, top, width, height] }
+    }
+
+    /// Where a point of the page is in the frame, and whether it is seen there.
+    pub fn place(&self, (x, y): (f32, f32)) -> ((f32, f32), bool) {
+        let [left, top, width, height] = self.clip;
+        let inside = x >= left && y >= top && x < left + width && y < top + height;
+        ((x - self.area[0], y - self.area[1]), inside)
+    }
+}
+
+/// Those of `all` that have a number of `own` and are in `root`, or in one before them.
+fn sound(all: Vec<Near>, root: u32, own: Range<u32>) -> Vec<Near> {
+    let mut seen = BTreeSet::from([root]);
+    let mut has = |near: &Near| own.contains(&near.id) && near.around.is_some_and(|a| seen.contains(&a)) && seen.insert(near.id);
+    all.into_iter().filter(|near| has(near)).collect()
+}
+
+impl Far {
+    /// The process that has the stand-in of a frame: that of the page, or of a site.
+    fn holder(&self, holder: Option<u32>) -> Option<(&Arc<Documents>, &Port)> {
+        match holder {
+            None => Some((&self.home, &self.page)),
+            Some(_) => self.site(holder).and_then(|s| Some((&s.documents, s.port.as_ref()?))),
+        }
+    }
+
+    pub(super) fn holder_of(&self, number: u32) -> Option<(Arc<Documents>, Port)> {
+        self.holder(self.frames.get(&number)?.holder).map(|(documents, port)| (documents.clone(), port.clone()))
+    }
+
+    /// To the process with the stand-in of a frame. If it does not read, its
+    /// connection ends.
+    pub(super) fn say_up(&self, number: u32, word: Word) {
+        if let Some(frame) = self.frames.get(&number) {
+            self.say_holder(frame.holder, number, word);
+        }
+    }
+
+    pub(super) fn say_holder(&self, holder: Option<u32>, number: u32, word: Word) {
+        if let Some((_, port)) = self.holder(holder) {
+            let message: FromBrowser<Down> = Sent::Own(Down::Far(word));
+            // A letter for which there is no room is lost.
+            let _ = port.send(number.into(), &message);
+        }
+    }
+
+    /// There is a stand-in with the number `me`. Returns whether that can be.
+    pub(super) fn claim(&mut self, holder: Option<u32>, number: u32, me: u32) -> bool {
+        let parent = match holder {
+            None => of_page().contains(&me).then_some(None),
+            Some(_) => {
+                let has = |f: &Frame| f.open && f.site == holder && block(f.room).is_some_and(|b| b.contains(&me));
+                self.frames.iter().find(|(_, f)| has(f)).map(|(n, _)| Some(*n))
+            }
+        };
+        let Some(parent) = parent else { return false };
+        let depth = parent.and_then(|p| self.frames.get(&p)).map_or(1, |p| p.depth + 1);
+        if self.frames.values().any(|f| f.me == Some(me)) {
+            return false;
+        }
+        let new = |f: &&mut Frame| f.holder == holder && f.me.is_none() && f.depth == depth;
+        let Some(frame) = self.frames.get_mut(&number).filter(new) else { return false };
+        (frame.me, frame.parent) = (Some(me), parent);
+        true
+    }
+
+    /// Whether a frame is `outer`, or somewhere in that.
+    pub(super) fn is_within(&self, number: u32, outer: u32) -> bool {
+        let mut at = Some(number);
+        while let Some(n) = at {
+            if n == outer {
+                return true;
+            }
+            // One that is in another came after that, so this ends.
+            at = self.frames.get(&n).and_then(|f| f.parent);
+        }
+        false
+    }
+
+    /// Where a frame is, if that is known.
+    pub(super) fn whole(&self, number: u32) -> Option<Whole> {
+        let frame = self.frames.get(&number)?;
+        let area = frame.area?;
+        match frame.parent {
+            Some(parent) => Some(self.whole(parent)?.inner(area)),
+            None => frame.holder.is_none().then_some(Whole { area, clip: area }),
+        }
+    }
+
+    /// The page, or the frame `parent`, says where the far frames in it are.
+    pub(super) fn places(&mut self, parent: Option<u32>, places: Vec<(u32, [f32; 4])>) {
+        let holder = parent.and_then(|p| self.frames.get(&p)).and_then(|f| f.site);
+        for frame in self.frames.values_mut().filter(|f| f.holder == holder && f.parent == parent) {
+            frame.area = None;
+        }
+        for (number, area) in places {
+            // A place may be told just before the claim.
+            let own = |f: &&mut Frame| f.holder == holder && (f.parent == parent || f.me.is_none());
+            if let Some(frame) = self.frames.get_mut(&number).filter(own) {
+                frame.area = Some(area);
+                // The layout may have been shown before this was heard.
+                self.changed.insert(number);
+            }
+        }
+        // They move with it.
+        let inner: Vec<u32> = self.frames.iter().filter(|(_, f)| f.depth > 1).map(|(n, _)| *n).collect();
+        self.changed.extend(inner);
+    }
+
+    /// Ends what the process of a frame shows for it, with all that is in that.
+    pub(super) fn close(&mut self, number: u32) {
+        let Some(frame) = self.frames.get(&number) else { return };
+        self.say(frame, Word::Close);
+        if let Some(site) = self.site(frame.site).filter(|_| frame.open) {
+            site.documents.unembed(frame.room);
+        }
+        let inner: Vec<u32> = self.frames.iter().filter(|(_, f)| f.parent == Some(number)).map(|(n, _)| *n).collect();
+        for number in inner {
+            self.close(number);
+            self.quit(number);
+            self.frames.remove(&number);
+        }
+        if let Some(frame) = self.frames.get_mut(&number) {
+            frame.open = false;
+            frame.inner.clear();
+            frame.recent.clear();
+        }
+        self.moved = true;
+    }
+
+    // ----- who is where -----
+
+    /// The page says which documents it has.
+    pub(super) fn page_has(&mut self, spots: Vec<Near>) {
+        let top = spots.iter().find(|n| n.id == TOP).cloned().unwrap_or_default();
+        let mut all = vec![Near { around: None, ..top }];
+        all.extend(sound(spots, TOP, of_page()));
+        self.spots = Some(all);
+        self.moved = true;
+    }
+
+    /// The process of a frame says which are in that.
+    pub(super) fn frame_has(&mut self, number: u32, spots: Vec<Near>) {
+        if let Some(frame) = self.frames.get_mut(&number) {
+            if let (Some(me), Some(own)) = (frame.me, block(frame.room)) {
+                frame.inner = sound(spots, me, own);
+                self.moved = true;
+            }
+        }
+    }
+
+    /// Adds what is in `root` as its process tells, and what is in the far frames there.
+    /// Each comes after the one that it is in, with an origin that is sure.
+    fn grow(&self, spots: &[Near], root: u32, documents: &Documents, out: &mut Vec<Near>) {
+        let far = |id: u32| self.frames.iter().find(|(_, f)| f.me == Some(id));
+        for near in spots {
+            // What is in a far frame is not for the one around that to say.
+            if out.len() >= MAX_SPOTS || near.around.is_some_and(|a| a != root && far(a).is_some()) {
+                continue;
+            }
+            let known = |origin: String| Some(Some(origin).filter(|o| !o.is_empty() && o != "null"));
+            let far = far(near.id);
+            let origin = match far {
+                _ if near.id == TOP => known(self.home.first().origin()),
+                Some((_, frame)) => known(frame.origin.clone()),
+                None => near.origin.as_ref().map(|origin| origin.clone().filter(|o| documents.is_origin_of_home(o))),
+            };
+            out.push(Near { origin, ..near.clone() });
+            if let Some((number, _)) = far {
+                self.grow_in(*number, out);
+            }
+        }
+    }
+
+    fn grow_in(&self, number: u32, out: &mut Vec<Near>) {
+        let Some(frame) = self.frames.get(&number).filter(|f| f.open) else { return };
+        if let (Some(me), Some(site)) = (frame.me, self.site(frame.site)) {
+            self.grow(&frame.inner, me, &site.documents, out);
+        }
+    }
+
+    /// All documents of the page.
+    pub(super) fn around(&self) -> Vec<Near> {
+        let mut out = Vec::new();
+        self.grow(self.spots.as_deref().unwrap_or_default(), TOP, &self.home, &mut out);
+        out
+    }
+
+    pub(super) fn tell_around(&mut self) {
+        let around = self.around();
+        let numbers: Vec<u32> = self.frames.keys().copied().collect();
+        for number in numbers {
+            let mut inner = Vec::new();
+            self.grow_in(number, &mut inner);
+            let Some(frame) = self.frames.get_mut(&number) else { continue };
+            // The process of a far frame hears of all with that.
+            let above = frame.holder.is_none() && frame.me.is_some() && frame.told_inner != inner;
+            if above {
+                frame.told_inner = inner.clone();
+            }
+            let itself = frame.open && frame.told != around;
+            if itself {
+                frame.told = around.clone();
+            }
+            if above {
+                self.say_up(number, Word::Around(inner));
+            }
+            if itself {
+                self.say_to(number, Word::Around(around.clone()));
+            }
+        }
+    }
+
+    // ----- letters -----
+
+    /// The documents that write from the process of the page, or of a far frame.
+    /// `from` is the frame whose document says that it writes, or in which one does;
+    /// none is the page.
+    pub(super) fn write(&self, from: Option<u32>, letter: Letter) {
+        let is_far = self.frames.values().any(|f| f.me == Some(letter.from));
+        let (documents, writer) = match from.map(|n| self.frames.get(&n)) {
+            // Far frames write for themselves.
+            None if is_far || !of_page().contains(&letter.from) && letter.from != TOP => return,
+            None => (&self.home, letter.from),
+            Some(None) => return,
+            Some(Some(frame)) => {
+                let (Some(site), Some(me)) = (self.site(frame.site), frame.me) else { return };
+                let is_in = !is_far && frame.inner.iter().any(|n| n.id == letter.from);
+                (&site.documents, if is_in { letter.from } else { me })
+            }
+        };
+        let origin = documents.get(letter.by).map_or_else(|| "null".into(), |by| by.origin());
+        let letter = Letter { from: writer, origin, ..letter };
+        let any = letter.target == "*";
+        if let Some(to) = self.frames.values().find(|f| f.me == Some(letter.to)) {
+            if any || letter.target == to.origin {
+                self.say(to, Word::Letter(Box::new(letter)));
+            }
+        } else if let Some(to) = self.frames.values().find(|f| f.inner.iter().any(|n| n.id == letter.to)) {
+            // The process knows the origin of each; the site is what counts here.
+            if any || self.site(to.site).is_some_and(|s| s.documents.is_origin_of_home(&letter.target)) {
+                self.say(to, Word::Letter(Box::new(letter)));
+            }
+        } else if let Some(from) = from.filter(|_| any || self.home.is_origin_of_home(&letter.target)) {
+            // By the stand-in in the page that is around the writer.
+            let mut stand = from;
+            while let Some(parent) = self.frames.get(&stand).and_then(|f| f.parent) {
+                stand = parent;
+            }
+            self.say_up(stand, Word::Letter(Box::new(letter)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(id: u32, around: u32) -> Near {
+        Near { id, around: Some(around), ..Near::default() }
+    }
+
+    #[test]
+    fn a_process_speaks_only_for_what_is_in_its_frame() {
+        let own = block(3).unwrap();
+        let (a, b) = (own.start, own.start + 1);
+        let ids = |all: Vec<Near>| sound(all, 5, own.clone()).iter().map(|n| n.id).collect::<Vec<_>>();
+        assert_eq!(ids(vec![near(a, 5), near(b, a)]), [a, b]);
+        // In each other, in itself, twice, elsewhere, or of another frame.
+        assert_eq!(ids(vec![near(a, b), near(b, a), near(a, a)]), [0; 0]);
+        assert_eq!(ids(vec![near(a, 5), near(a, 5), near(b, 0), near(own.end, 5), near(5, a)]), [a]);
+        assert!(!of_page().contains(&TOP) && of_page().contains(&1) && !of_page().contains(&own.start));
+    }
+
+    #[test]
+    fn a_frame_is_seen_where_all_around_it_are() {
+        let outer = Whole { area: [100.0, 50.0, 200.0, 100.0], clip: [100.0, 50.0, 200.0, 100.0] };
+        let inner = outer.inner([150.0, -20.0, 100.0, 60.0]);
+        assert_eq!(inner, Whole { area: [250.0, 30.0, 100.0, 60.0], clip: [250.0, 50.0, 50.0, 40.0] });
+        assert_eq!(inner.place((260.0, 60.0)), ((10.0, 30.0), true));
+        assert_eq!((inner.place((260.0, 40.0)).1, inner.place((310.0, 60.0)).1), (false, false));
+        let hidden = outer.inner([0.0, 500.0, 10.0, 10.0]);
+        assert!(hidden.clip[3] == 0.0 && !hidden.place((105.0, 555.0)).1);
+    }
+}

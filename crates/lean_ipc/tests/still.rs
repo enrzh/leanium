@@ -192,12 +192,12 @@ fn decoders_and_loudspeakers() {
 #[test]
 fn words_about_far_frames() {
     use lean_ipc::act::Tell;
-    use lean_ipc::far_frame::{Letter, Near, Opened, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
+    use lean_ipc::far_frame::{block, Letter, Near, Opened, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
     let window = Window { width: 300.0, height: 150.0, scale: 2.0 };
     let around = vec![
-        Near { id: 0, name: String::new(), origin: Some(Some("http://a.test".into())) },
-        Near { id: 1, name: "one".into(), origin: Some(None) },
-        Near { id: 2, name: "two".into(), origin: None },
+        Near { id: 0, around: None, name: String::new(), origin: Some(Some("http://a.test".into())) },
+        Near { id: 1, around: Some(0), name: "one".into(), origin: Some(None) },
+        Near { id: 2, around: Some(0), name: "two".into(), origin: None },
     ];
     let opened = Opened {
         document: 1,
@@ -208,6 +208,7 @@ fn words_about_far_frames() {
         sandbox: vec!["allow-scripts".into()],
         referrer: "http://a.test/".into(),
         me: 2,
+        depth: 1,
         around: around.clone(),
         window,
         dark: true,
@@ -229,7 +230,6 @@ fn words_about_far_frames() {
         Word::Choose(Some(1)),
         Word::Taken,
         Word::State(state),
-        Word::Inner(3),
         Word::Out(false),
         Word::Tell(Tell::KeyDefault),
         Word::List(None),
@@ -246,5 +246,7 @@ fn words_about_far_frames() {
     assert!(is_refused(&Up::Far(Word::Picture(0, 1))) && is_refused(&Up::Far(Word::Picture(MAX_PIXELS, 2))));
     let many = Word::Places(vec![(1, [0.0; 4]); MAX_FRAMES + 1]);
     assert!(matches!(hostile(&Up::Far(many), |_| {}), Ok(Up::Far(Word::Places(all))) if all.len() == MAX_FRAMES));
+    let blocks: Vec<_> = (1..4).filter_map(block).collect();
+    assert!(blocks.len() == 3 && blocks.windows(2).all(|b| b[0].end == b[1].start) && block(u32::MAX).is_none());
     assert!(letter.fits() && !Letter { text: "a".repeat(MAX_LETTER + 1), ..letter }.fits());
 }

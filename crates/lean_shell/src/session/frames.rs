@@ -144,6 +144,13 @@ impl PageSession<'_> {
         far.into_iter().filter_map(place).filter(|(_, r)| r.width >= 1.0 && r.height >= 1.0).collect()
     }
 
+    /// The same in the viewport, for a document that is in a far frame itself.
+    pub(crate) fn far_places(&self) -> Vec<(u32, [f32; 4])> {
+        let far = self.services.borrow().frames.far();
+        let all = far.into_iter().filter_map(|(node, number)| Some((number, self.frame_area(node)?)));
+        all.filter(|(_, r)| r.width >= 1.0 && r.height >= 1.0).map(|(n, r)| (n, [r.x, r.y, r.width, r.height])).collect()
+    }
+
     /// Tells the frames where they are. The layout must be up to date.
     pub(super) fn place_frames(&mut self) {
         if self.services.borrow().frames.is_empty() || self.view.borrow().layout.is_none() {

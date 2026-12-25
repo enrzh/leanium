@@ -27,13 +27,17 @@
 //!
 //! Frames of the site of the page live in its process. One of another site gets a
 //! process of its own, one for each site and page: neither its bytes nor its
-//! pixels get into that of the page. See `remote/far.rs`. What such a frame does
-//! not do yet:
+//! pixels get into that of the page. See `remote/far.rs`. It can have such frames
+//! itself, up to four deep, also one of the site of the page: that gets another
+//! process than the page, so script of the two cannot reach into each other's
+//! document. What a far frame does not do yet:
 //!
-//! * have frames of other sites itself: these stay empty, which is noted on
-//!   `stderr` once for each process;
-//! * be seen through, turned or scaled by the page: it is white behind its
-//!   document, and drawn where its box would be without `transform`;
+//! * be in a frame of the site around it: one of another site has to be in the page
+//!   itself, or in a far frame itself;
+//! * leave the wheel to a far frame around it: at its end the page scrolls;
+//! * be turned or scaled by the page: it is drawn where its box is;
+//! * show what the page has painted behind it: where its document paints nothing, there
+//!   is the color of the page;
 //! * show scrollbars: those of a frame are not in its picture, and the marks that
 //!   the window draws come from the page alone. They can still be dragged;
 //! * take files, have something saved, or fill the screen;
@@ -508,6 +512,8 @@ impl Remote<'_> {
         let scene = Arc::new(Scene::after(&self.scene, geometry));
         scene.put_layers(&[], None);
         self.raw.clear();
+        let [_, r, g, b] = laid.background.to_be_bytes();
+        self.far.ground = [r, g, b];
         for row in view_rows(viewport, self.scroll.1) {
             self.record(&scene, row)?;
         }
