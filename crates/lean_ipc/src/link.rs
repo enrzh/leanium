@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 use crate::frame::{encode, Envelope, Frames, Lane, Message};
 use crate::wire::Fault;
 
+/// Time between two looks whether a wait is to go on.
+const LOOK: Duration = Duration::from_millis(50);
 /// Bytes that may wait, urgent and others.
 const ROOM: (usize, usize) = (8 << 20, 4 << 20);
 /// What each message counts on top.
@@ -330,6 +332,29 @@ impl Receiver {
             let _ = self.socket.shutdown(Shutdown::Both);
         }
         next
+    }
+
+    /// The same as [`next_until`](Self::next_until), but `go_on` is asked
+    /// every now and then, and once it says no, this is late too.
+    pub fn next_while<M: Message>(&mut self, end: Instant, mut go_on: impl FnMut() -> bool) -> Result<Option<Envelope<M>>, LinkError> {
+        loop {
+            let now = Instant::now();
+            if self.failed.is_some() || now >= end || !go_on() {
+                // As the end of time, which ends the connection.
+                return self.next_until(Some(now));
+            }
+            // A wait that is late leaves what has come of a message in place.
+            match self.read(Some(end.min(now + LOOK))) {
+                Err(LinkError::Late) => {}
+                Err(error) => {
+                    self.failed = Some(error.again());
+                    self.frames = Frames::default();
+                    let _ = self.socket.shutdown(Shutdown::Both);
+                    return Err(error);
+                }
+                message => return message,
+            }
+        }
     }
 
     fn read<M: Message>(&mut self, end: Option<Instant>) -> Result<Option<Envelope<M>>, LinkError> {

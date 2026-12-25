@@ -146,8 +146,13 @@ impl Message for Answer {
 
 /// Greets a helper and waits until it is ready. If this fails, end the process.
 pub fn greet(port: &Port, from: &mut Receiver, welcome: &Welcome, patience: Duration) -> Result<(), LinkError> {
+    greet_while(port, from, welcome, patience, || true)
+}
+
+/// The same, given up as late once `go_on` says no.
+pub fn greet_while(port: &Port, from: &mut Receiver, welcome: &Welcome, patience: Duration, go_on: impl FnMut() -> bool) -> Result<(), LinkError> {
     send(port, welcome)?;
-    match from.next_until::<Answer>(Some(Instant::now() + patience))?.map(|e| e.message) {
+    match from.next_while::<Answer>(Instant::now() + patience, go_on)?.map(|e| e.message) {
         None => Err(LinkError::Gone),
         Some(Answer::Refused(why)) => Err(LinkError::Refused(why)),
         Some(Answer::Ready { protocol, build }) if (protocol, build) == (welcome.protocol, welcome.build) => Ok(()),
