@@ -187,7 +187,7 @@ impl Places<'_> {
                 && root.and_then(|r| self.styles.get(r)).is_none_or(|s| shows(s))
     }
 
-    fn clips(&self, node: NodeId, s: &ComputedStyle) -> bool {
+    pub fn clips(&self, node: NodeId, s: &ComputedStyle) -> bool {
         let cut = [s.layout.overflow_x, s.layout.overflow_y] != [Overflow::Visible; 2] && !self.gives_overflow_away(node);
         s.layout.display != Display::Inline && (cut || s.rare.clip_path.is_some() || s.contains().has(Contain::PAINT))
     }

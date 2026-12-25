@@ -1163,6 +1163,7 @@ impl<'a> PageSession<'a> {
             scrolls: HashMap::new(),
             generation: 0,
             geometry: 0,
+            heard: Default::default(),
             rebuilt: Default::default(),
             style_version: None,
             layout_version: None,
@@ -2190,6 +2191,7 @@ impl<'a> PageSession<'a> {
         self.poll_at = Instant::now() + self.poll;
         if self.visible {
             self.follow_search(Instant::now());
+            self.take_steps();
         }
     }
 
@@ -3341,6 +3343,9 @@ impl<'a> PageSession<'a> {
     /// Drops everything that can be made again: decoded images, fonts, shaped
     /// text.
     pub fn drop_caches(&mut self) {
+        if let Some(s) = self.search.as_mut().filter(|_| !self.visible) {
+            s.rest();
+        }
         let v = &mut *self.view.borrow_mut();
         // What the page brought cannot be found again like system fonts.
         match &v.fonts {

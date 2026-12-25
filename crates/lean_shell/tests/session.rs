@@ -1727,14 +1727,24 @@ fn documents_open_at_what_is_covered() {
 }
 
 impl Page<'_> {
-    /// What the last answer about a search says: how many, more, which one.
+    /// What the answer about a search says, once it is there: how many, more,
+    /// which one.
     fn found(&mut self, c: Command) -> (usize, bool, Option<usize>) {
+        self.updates.retain(|u| !matches!(u, Update::Found(_)));
         self.send(c);
-        let last = self.updates.iter().rev().find_map(|u| match u {
-            Update::Found(f) => Some((f.count, f.more, f.at)),
-            _ => None,
-        });
-        last.expect("an answer")
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let last = self.updates.iter().rev().find_map(|u| match u {
+                Update::Found(f) => Some((f.count, f.more, f.at)),
+                _ => None,
+            });
+            if let Some(last) = last {
+                return last;
+            }
+            assert!(Instant::now() < end, "no answer");
+            std::thread::sleep(Duration::from_millis(1));
+            self.settle();
+        }
     }
 
     fn find(&mut self, what: &str) -> (usize, bool, Option<usize>) {
@@ -1839,6 +1849,26 @@ fn a_page_learns_only_where_the_user_goes() {
         p.eval("i.addEventListener('beforematch', () => document.body.textContent = ''); 1");
         assert_eq!(p.find("text").0, 1);
         assert_eq!(p.next(false), (0, false, None));
+    });
+}
+
+/// What is skipped as it is far away stays so while the user types.
+#[test]
+fn a_search_does_not_show_what_is_skipped() {
+    let html = format!("<div style='height:9000px'></div><div id=s style='content-visibility:auto;contain-intrinsic-size:100px'><p id=far>needle</p></div>{LOG}<script>
+        addEventListener('contentvisibilityautostatechange', () => note('state'), true);
+        new ResizeObserver(() => note('size')).observe(s);
+        new IntersectionObserver(() => note('seen')).observe(far);
+        </script>");
+    with(&html, |p| {
+        p.settle();
+        let state = "[scrollY, s.offsetHeight, far.checkVisibility({ contentVisibilityAuto: true })].join()";
+        let before = p.eval(state);
+        p.eval("log.length = 0; 1");
+        assert_eq!(p.find("needle"), (1, false, None));
+        p.settle();
+        assert_eq!(p.eval("log.join('|')"), "");
+        assert_eq!(p.eval(state), before);
     });
 }
 
