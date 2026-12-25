@@ -14,6 +14,7 @@ use lean_paint::Rect;
 use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, Url};
 
 use super::edit::{from_utf16, to_utf16};
+use super::files::PickedFile;
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
@@ -25,7 +26,6 @@ use crate::frames::{Goal, Order};
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -995,9 +995,9 @@ impl PageSession<'_> {
     }
 
     /// Notes what the user has chosen, if this document has asked for it.
-    pub(super) fn take_files(&mut self, ask: u64, mut paths: Vec<PathBuf>) {
+    pub(super) fn take_files(&mut self, ask: u64, mut files: Vec<PickedFile>) {
         if let Some((_, frame)) = self.input.files_frame.take_if(|f| f.0 == ask) {
-            self.order(frame, Order::Command(Command::Files { ask, paths }));
+            self.order(frame, Order::Command(Command::Handed { ask, files }));
             return;
         }
         let Some((_, control)) = self.input.choosing.take_if(|c| c.0 == ask) else { return };
@@ -1006,17 +1006,17 @@ impl PageSession<'_> {
             (is_file, is_file && d.attr_by_name(control, "multiple").is_some())
         });
         // Nothing chosen leaves things as they are.
-        if !is_file || paths.is_empty() {
+        if !is_file || files.is_empty() {
             return;
         }
         if !multiple {
-            paths.truncate(1);
+            files.truncate(1);
         }
         self.tidy_files();
         {
             let services = &mut *self.services.borrow_mut();
             let lent = &mut services.frames.desk.borrow_mut().lent;
-            services.files.choose(lent, self.security.origin(), control, paths);
+            services.files.choose(lent, self.security.origin(), control, files);
         }
         self.fire_plain(control, "input", true);
         self.fire_plain(control, "change", true);

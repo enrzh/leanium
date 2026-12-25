@@ -16,6 +16,7 @@
 //! - [`scene`]: what a page looks like, and its tiles.
 //! - [`still`]: the first messages of a page process.
 //! - [`act`]: input on its way to a page, and what the page wants.
+//! - [`favor`]: what a page asks of the user, and the files it gets.
 //! - [`want`]: what a page without a network asks the browser for.
 //! - [`media`]: files and pictures for the decoders of the system.
 //! - [`helper`]: starts and ends the process.
@@ -31,6 +32,7 @@
 
 pub mod act;
 pub mod control;
+pub mod favor;
 pub mod frame;
 pub mod helper;
 pub mod link;

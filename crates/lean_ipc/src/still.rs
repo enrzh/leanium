@@ -17,6 +17,7 @@
 //! ```
 
 use crate::act::{Act, Tell};
+use crate::favor::{Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
 use crate::want::{Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
@@ -24,7 +25,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 4;
+pub const BUILD: u64 = 5;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -50,12 +51,17 @@ const ANSWER: u16 = FIRST_OWN + 38;
 const GOT: u16 = FIRST_OWN + 39;
 const PIECE_OF: u16 = FIRST_OWN + 40;
 const REFUSED: u16 = FIRST_OWN + 41;
+// 48 to 55 in both directions belong to `favor`.
+const DEED: u16 = FIRST_OWN + 48;
+const BYTES: u16 = FIRST_OWN + 49;
+const FAVOR: u16 = FIRST_OWN + 48;
+const SAVED: u16 = FIRST_OWN + 49;
 const LAID: u16 = FIRST_OWN + 32;
 const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
 const ASK: u16 = FIRST_OWN + 35;
 const WANT: u16 = FIRST_OWN + 36;
-const META: u16 = FIRST_OWN + 48;
+const META: u16 = FIRST_OWN + 56;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -129,18 +135,17 @@ pub enum Down {
     /// Input; `about` is its number.
     Act(Act),
     /// The answer to [`Up::Ask`].
-    Answer {
-        /// From the question.
-        number: u32,
-        /// OK, not cancel.
-        accept: bool,
-    },
+    Answer(Reply),
     /// The head of what [`Up::Want`] asked for; `about` is its number.
     Got(Got),
     /// The next bytes of its body.
     Piece(Vec<u8>),
     /// It cannot be had.
     Refused(String),
+    /// What the user has done about a [`Favor`]; `about` is its number.
+    Deed(Deed),
+    /// The answer to [`Favor::Read`], `None` if the file cannot be read.
+    Bytes(Option<Vec<u8>>),
 }
 
 impl Message for Down {
@@ -152,10 +157,12 @@ impl Message for Down {
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
             Down::Act(_) => ACT,
-            Down::Answer { .. } => ANSWER,
+            Down::Answer(_) => ANSWER,
             Down::Got(_) => GOT,
             Down::Piece(_) => PIECE_OF,
             Down::Refused(_) => REFUSED,
+            Down::Deed(_) => DEED,
+            Down::Bytes(_) => BYTES,
         }
     }
 
@@ -180,13 +187,12 @@ impl Message for Down {
             Down::Resize(window) => window.write(to),
             Down::Shown => {}
             Down::Act(act) => act.write(to),
-            Down::Answer { number, accept } => {
-                to.u32(*number);
-                to.bool(*accept);
-            }
+            Down::Answer(reply) => reply.write(to),
             Down::Got(got) => got.write(to),
             Down::Piece(bytes) => to.bytes(bytes),
             Down::Refused(why) => to.text(&why[..why.floor_char_boundary(MAX_REASON)]),
+            Down::Deed(deed) => deed.write(to),
+            Down::Bytes(bytes) => to.option(bytes.as_deref(), Writer::bytes),
         }
     }
 
@@ -198,11 +204,13 @@ impl Message for Down {
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
-            ANSWER => Some(Rule::urgent(5)),
+            ANSWER => Some(Rule::urgent(Reply::MAX)),
             // All in one lane, so that they stay in order.
             GOT => Some(Rule::bulk(MAX_GOT)),
             PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
             REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
+            DEED => Some(Rule::urgent(Deed::MAX)),
+            BYTES => Some(Rule::bulk(MAX_READ + 5)),
             _ => None,
         }
     }
@@ -227,10 +235,12 @@ impl Message for Down {
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
             ACT => Act::read(from).map(Down::Act),
-            ANSWER => Ok(Down::Answer { number: from.u32()?, accept: from.bool()? }),
+            ANSWER => Reply::read(from).map(Down::Answer),
             GOT => Got::read(from).map(Down::Got),
             PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
             REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
+            DEED => Deed::read(from).map(Down::Deed),
+            BYTES => from.option(|from| from.bytes(MAX_READ, "file").map(<[u8]>::to_vec)).map(Down::Bytes),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -264,14 +274,18 @@ pub enum Up {
     },
     /// What the page wants or says; `about` is the number of the last command.
     Tell(Tell),
-    /// A script waits for the answer to a dialog with this number. Its words
-    /// are not sent: the browser only asks the user before a page is left.
-    Ask(u32),
+    /// A script waits for the answer to a dialog.
+    Ask(Question),
     /// Something to load; `about` is a number of the page process.
     Want(Want),
     /// A policy of the page. It is urgent, so it is there before what the page
     /// wants after it.
     Meta(Meta),
+    /// Something that the user or the browser has to do; `about` is the number
+    /// of the last command, for [`Favor::Read`] one of the page process.
+    Favor(Favor),
+    /// A file to be saved.
+    Saved(Saved),
 }
 
 impl Message for Up {
@@ -284,6 +298,8 @@ impl Message for Up {
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
             Up::Meta(_) => META,
+            Up::Favor(_) => FAVOR,
+            Up::Saved(_) => SAVED,
         }
     }
 
@@ -298,9 +314,11 @@ impl Message for Up {
             }
             Up::Done { quiet } => to.bool(*quiet),
             Up::Tell(tell) => tell.write(to),
-            Up::Ask(number) => to.u32(*number),
+            Up::Ask(question) => question.write(to),
             Up::Want(want) => want.write(to),
             Up::Meta(meta) => meta.write(to),
+            Up::Favor(favor) => favor.write(to),
+            Up::Saved(saved) => saved.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -310,9 +328,12 @@ impl Message for Up {
             LAID => Some(Rule::urgent(MAX_TEXT + 32)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
-            ASK => Some(Rule::urgent(4)),
+            ASK => Some(Rule::urgent(Question::MAX)),
             WANT => Some(Rule::bulk(MAX_WANT)),
             META => Some(Rule::urgent(MAX_META + 8)),
+            FAVOR => Some(Rule::urgent(Favor::MAX)),
+            // In the slow lane, all of it, so that it stays in order.
+            SAVED => Some(Rule::bulk(Saved::MAX)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -332,9 +353,11 @@ impl Message for Up {
             }
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),
-            ASK => from.u32().map(Up::Ask),
+            ASK => Question::read(from).map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
             META => Meta::read(from).map(Up::Meta),
+            FAVOR => Favor::read(from).map(Up::Favor),
+            SAVED => Saved::read(from).map(Up::Saved),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

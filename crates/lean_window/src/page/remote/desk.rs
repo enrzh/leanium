@@ -1,0 +1,337 @@
+//! What a page process asks of the user or of the browser, see
+//! [`lean_ipc::favor`], and what became of it.
+//!
+//! | asked for            | only if                                            |
+//! |----------------------|----------------------------------------------------|
+//! | list of a `<select>` | the user has just pressed something in the page    |
+//! | files                | the same, once for each press                      |
+//! | bytes of a file      | the user has chosen that file for this page        |
+//! | a form with files    | the same, for each of them                         |
+//! | saving an address    | it is of the origin of the page, or `data:`        |
+//! | saving bytes         | no sandbox forbids it, as for the one above        |
+//! | saving a PDF         | the user prints, or as for other bytes             |
+//! | results of a search  | the user searches the page                         |
+//! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
+//! | the one before the page is left | the browser wants to leave it, and the user has used it |
+//!
+//! What is saved without a press waits for the user in the list of downloads.
+//!
+//! Whether the user has pressed something is what the browser has seen, not
+//! what the page says. Paths stay here.
+
+use std::collections::HashMap;
+
+use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved, MAX_FILES};
+use lean_shell::dialogs::DialogKind;
+use lean_shell::download::{Answer, Offer, Save};
+use lean_shell::session::{Found, PickedFile, Popup};
+
+use super::*;
+use crate::favors::{self, MAX_FILE};
+
+/// Most files that one page may read at a time. No more can be chosen then.
+const MAX_KEPT: usize = 10_000;
+
+/// Most bytes of a file that the user has not asked for: it waits in memory.
+const MAX_UNASKED: usize = 16 << 20;
+/// So long a page may take to print.
+const PRINTING: Duration = Duration::from_secs(120);
+/// Most files that have arrived and are not looked at yet.
+const MAX_DONE: usize = 16;
+
+/// Files that the page asks the user for.
+struct Asked {
+    /// The browser's number for the question, and the one of the page process.
+    number: u64,
+    theirs: u64,
+    multiple: bool,
+}
+
+/// A file that the page has made.
+struct Made {
+    name: String,
+    mime: String,
+    /// How many bytes are still to come.
+    left: u64,
+    /// Else it is too much, and dropped.
+    kept: bool,
+    bytes: Vec<u8>,
+}
+
+/// What is open between a page process and the user.
+#[derive(Default)]
+pub(super) struct Desk {
+    asked: Option<Asked>,
+    /// The files that the user has chosen for this page.
+    files: HashMap<u64, PickedFile>,
+    /// The file that arrives, and those that have.
+    coming: Option<Made>,
+    made: Vec<Made>,
+    /// When the user has asked for a PDF of the page that is not here yet.
+    printing: Option<Instant>,
+}
+
+impl Desk {
+    /// Takes in a part of a file that the page has made.
+    pub(super) fn save(&mut self, saved: Saved) -> Result<(), String> {
+        let mut made = match (saved, self.coming.take()) {
+            (Saved::Head { name, mime, length }, None) => {
+                let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
+                let kept = self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
+                Made { name, mime, left: length, kept, bytes: Vec::new() }
+            }
+            (Saved::Piece(bytes), Some(mut made)) => {
+                made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
+                if made.kept {
+                    made.bytes.extend(bytes);
+                }
+                made
+            }
+            _ => return Err("parts of files out of order".into()),
+        };
+        if made.left > 0 {
+            self.coming = Some(made);
+        } else if made.kept {
+            made.bytes.shrink_to_fit();
+            self.made.push(made);
+        }
+        Ok(())
+    }
+
+    /// Takes files that the user has chosen, and says what the page may know.
+    fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool) -> Vec<Picked> {
+        let most = if multiple { MAX_FILES } else { 1 };
+        let room = MAX_KEPT.saturating_sub(self.files.len());
+        let mut told = Vec::new();
+        for path in paths.iter().take(most.min(room)) {
+            let (number, file) = (next_id(), PickedFile::new(path.clone()));
+            told.push(Picked { number, name: file.name(), size: file.size().unwrap_or(0), modified: file.modified_ms() });
+            self.files.insert(number, file);
+        }
+        told
+    }
+
+    /// Bytes of a file, if the page has it and it is still the same.
+    fn bytes(&self, file: u64, start: u64, length: u32) -> Option<Vec<u8>> {
+        let file = self.files.get(&file)?;
+        // Nothing is taken for what is not there.
+        let end = start.checked_add(u64::from(length))?;
+        if file.size().ok()? < end {
+            return None;
+        }
+        let mut bytes = vec![0; length as usize];
+        file.read_at(start, &mut bytes).ok().map(|()| bytes)
+    }
+
+    /// The files of a form in their places; `None` if one of them is not of
+    /// this page. That the places are in order was looked at when it arrived.
+    fn placed(&self, files: &[(u32, u64)]) -> Option<Vec<(usize, PickedFile)>> {
+        files.iter().map(|(at, number)| Some((*at as usize, self.files.get(number)?.clone()))).collect()
+    }
+}
+
+/// A list as the window shows it. It covers nothing above or left of the page.
+fn popup(list: List) -> Popup {
+    let [x, y, width, height] = list.area;
+    Popup {
+        rect: Rect::new(x.max(0.0), y.max(0.0), width, height),
+        fixed: list.fixed,
+        options: list.options,
+        selected: list.selected.map(|s| s as usize),
+    }
+}
+
+impl Process {
+    /// Answers a thread of the page that waits for bytes of a file. The disk may
+    /// be slow, but only this page waits for it.
+    pub(super) fn read_file(&self, about: u64, file: u64, start: u64, length: u32) -> Result<(), String> {
+        self.send(about, Down::Bytes(self.desk.bytes(file, start, length)))
+    }
+
+    /// Has the user answer a script of the page that waits for a dialog. Who asks
+    /// is what the browser knows of the document.
+    pub(super) fn consent(&mut self, question: Question) -> Result<(), String> {
+        if self.asking.load(Ordering::Acquire) > 0 {
+            return Err("the page process asks again".into());
+        }
+        let number = question.number;
+        let kind = match question.ask {
+            // A page that the user has not used cannot keep him.
+            Ask::Leave if self.leaving && self.used => None,
+            Ask::Leave => return self.send(0, Down::Answer(Reply { number, accept: self.leaving, ..Reply::default() })),
+            // Nor can one that is being left ask anything else.
+            _ if self.leaving || !self.judge.may_ask() => return self.send(0, Down::Answer(Reply { number, ..Reply::default() })),
+            Ask::Alert => Some(DialogKind::Alert),
+            Ask::Confirm => Some(DialogKind::Confirm),
+            Ask::Prompt => Some(DialogKind::Prompt),
+        };
+        let (dialogs, port, asking, site) = (self.dialogs.clone(), self.port.clone(), self.asking.clone(), self.judge.site());
+        asking.fetch_add(1, Ordering::AcqRel);
+        let thread = std::thread::Builder::new().name("page-dialog".into()).stack_size(128 << 10);
+        let spawned = thread.spawn(move || {
+            let reply = match kind {
+                None => Reply { number, accept: dialogs.confirm_leave(site), ..Reply::default() },
+                Some(kind) => {
+                    let answer = dialogs.relay(kind, &question.message, &question.default, site);
+                    Reply { number, accept: answer.accept, text: answer.text, stop: answer.stop }
+                }
+            };
+            asking.fetch_sub(1, Ordering::AcqRel);
+            let _ = send(&port, 0, Down::Answer(reply));
+        });
+        spawned.map(drop).map_err(told)
+    }
+}
+
+impl Remote<'_> {
+    /// Whether the user has just pressed something in the page.
+    fn is_pressed(&self) -> bool {
+        self.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    /// Does what the page asks for, or has the window do it.
+    pub(super) fn favor(&mut self, about: u64, favor: Favor) -> Result<Option<PageEvent>, String> {
+        let update = match favor {
+            Favor::List(None) => Update::Popup(None),
+            Favor::List(Some(list)) if self.is_pressed() => Update::Popup(Some(popup(list))),
+            Favor::List(Some(_)) => {
+                self.process.send(self.passed, Down::Deed(Deed::Choose(None)))?;
+                return Ok(None);
+            }
+            Favor::Files { ask, multiple } => {
+                if !self.is_pressed() {
+                    self.process.send(self.passed, Down::Deed(Deed::Files { ask, files: Vec::new() }))?;
+                    return Ok(None);
+                }
+                self.pressed = None;
+                let number = next_id();
+                // The page only waits for the last one.
+                self.process.desk.asked = Some(Asked { number, theirs: ask, multiple });
+                Update::Files { ask: number, multiple }
+            }
+            Favor::Post(post) => {
+                let Some(update) = self.post(post) else { return Ok(None) };
+                update
+            }
+            Favor::Save { url, name } => {
+                let Some(mut to) = self.process.judge.download(&url, name) else { return Ok(None) };
+                to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+                Update::Save(Save::Fetch(to))
+            }
+            Favor::Marks(marks) => {
+                self.overlay = favors::overlay(marks);
+                if !self.finding {
+                    self.overlay.found.clear();
+                    self.overlay.found_now.clear();
+                }
+                return Ok(Some(PageEvent::Overlay(self.overlay.clone())));
+            }
+            // A count of nothing also ends a search.
+            Favor::Found { count, more, at } if self.finding || count == 0 => {
+                Update::Found(Found { count: count as usize, more, at: at.map(|at| at as usize) })
+            }
+            Favor::Found { .. } => return Ok(None),
+            // Answered where it arrives.
+            Favor::Read { .. } => return Ok(None),
+        };
+        Ok(Some(PageEvent::Update(about, update)))
+    }
+
+    /// The files that have arrived meanwhile.
+    pub(super) fn saved(&mut self) -> Vec<Save> {
+        let mut out = Vec::new();
+        for made in std::mem::take(&mut self.process.desk.made) {
+            // The user has asked for this one, not the page.
+            let printed = self.process.desk.printing.take_if(|_| made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
+            if printed.is_none() && !self.process.judge.may_save() {
+                continue;
+            }
+            // Else one for each press, as for links.
+            let touched = printed.or_else(|| self.pressed.take().filter(|at| at.elapsed() < ACTIVATION));
+            if touched.is_some() || made.bytes.len() <= MAX_UNASKED {
+                out.push(Save::Take(Offer::from(Answer::of(&made.name, &made.mime, made.bytes, touched))));
+            }
+        }
+        out
+    }
+
+    fn post(&mut self, post: Post) -> Option<Update> {
+        let files = self.process.desk.placed(&post.files)?;
+        let mut to = self.process.judge.navigation(&post.url, Some((post.kind, post.body)), true)?;
+        to.post.as_mut()?.files = files;
+        to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+        Some(Update::Navigate { to, new_tab: post.new_tab, replace: post.replace })
+    }
+
+    /// What the page process is told of a command, if it goes this way.
+    pub(super) fn deed(&mut self, command: &Command) -> Option<Deed> {
+        Some(match command {
+            Command::Choose(entry) => Deed::Choose(entry.and_then(|e| u32::try_from(e).ok())),
+            Command::Files { ask, paths } => {
+                let desk = &mut self.process.desk;
+                let asked = desk.asked.take_if(|a| a.number == *ask)?;
+                Deed::Files { ask: asked.theirs, files: desk.take(paths, asked.multiple) }
+            }
+            Command::Find(words) => Deed::Find(words.clone()),
+            Command::FindNext { back } => Deed::FindNext { back: *back },
+            Command::Print => {
+                self.process.desk.printing = Some(Instant::now());
+                Deed::Print
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_gets_only_the_files_that_were_chosen_for_it() {
+        let dir = std::env::temp_dir().join(format!("lean_window-desk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.txt"), dir.join("b.txt")];
+        paths.iter().for_each(|p| std::fs::write(p, "0123456789").unwrap());
+        let (mut desk, mut other) = (Desk::default(), Desk::default());
+        let told = desk.take(&paths, false);
+        assert_eq!(told.len(), 1, "it has asked for one");
+        assert_eq!((told[0].name.as_str(), told[0].size), ("a.txt", 10));
+        let number = told[0].number;
+        assert_eq!(desk.bytes(number, 2, 3).as_deref(), Some(&b"234"[..]));
+        assert_eq!((desk.bytes(number, 8, 3), desk.bytes(number, u64::MAX, 1), desk.bytes(number + 1, 0, 1)), (None, None, None));
+        // The numbers of one page are nothing in another.
+        assert_eq!(other.take(&paths, true).len(), 2);
+        assert_eq!(other.bytes(number, 0, 1), None);
+        assert!(other.placed(&[(0, number)]).is_none() && desk.placed(&[(0, number), (3, number)]).is_some());
+        std::fs::write(&paths[0], "something else").unwrap();
+        assert_eq!(desk.bytes(number, 0, 1), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_of_a_page_are_as_long_as_they_say() {
+        let head = |length| Saved::Head { name: "a".into(), mime: String::new(), length };
+        let mut desk = Desk::default();
+        desk.save(head(3)).unwrap();
+        desk.save(Saved::Piece(vec![1, 2])).unwrap();
+        assert!(desk.made.is_empty());
+        desk.save(Saved::Piece(vec![3])).unwrap();
+        desk.save(head(0)).unwrap();
+        assert_eq!(desk.made.iter().map(|m| m.bytes.len()).collect::<Vec<_>>(), [3, 0]);
+        assert!(desk.save(Saved::Piece(vec![1])).is_err(), "of none");
+        desk.save(head(1)).unwrap();
+        assert!(desk.save(Saved::Piece(vec![1, 2])).is_err());
+        // Too much with the others.
+        desk.save(head(MAX_FILE as u64)).unwrap();
+        desk.save(Saved::Piece(vec![1, 2])).unwrap();
+        assert!(desk.made.len() == 2 && desk.coming.as_ref().is_some_and(|m| m.bytes.is_empty()));
+        assert!(desk.save(head(1)).is_err(), "one after the other");
+    }
+
+    #[test]
+    fn a_list_does_not_cover_the_bars_of_the_window() {
+        let list = List { area: [-50.0, -500.0, 10.0, 10.0], fixed: true, options: Vec::new(), selected: None };
+        assert_eq!(popup(list).rect, Rect::new(0.0, 0.0, 10.0, 10.0));
+    }
+}

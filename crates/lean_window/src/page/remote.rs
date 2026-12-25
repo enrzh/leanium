@@ -10,15 +10,15 @@
 //! one that is taken over before that never does, see `lean_shell::security`.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, the caret and the selection, lists of `<select>`,
-//! file choosers, full screen, dialogs of scripts, frames that load, web
-//! sockets, answers that arrive in parts, freezing and memory figures.
+//! that are fixed or stick, controls of players, full screen, frames that load,
+//! web sockets, answers that arrive in parts, freezing and memory figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
 //! | input, scroll, visible | passed on, see `lean_ipc::act`              |
-//! | find, print, files     | dropped                                     |
+//! | lists, files           | see `remote/desk.rs`                        |
+//! | find, print            | the same                                    |
 //! | `FindLink`             | answered with "none"                        |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
@@ -34,11 +34,13 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE};
 
 use lean_ipc::act::Tell;
+use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{News, Painting, Pixels};
@@ -52,6 +54,8 @@ use lean_shell::session::Mods;
 
 use super::*;
 use crate::hand;
+
+mod desk;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -145,10 +149,9 @@ struct Process {
     /// What came while something else was waited for.
     backlog: VecDeque<(u64, Up)>,
     mailbox: Arc<Mailbox>,
-    /// For the question before the page is left: who asks the user, the address
-    /// that it is about, and whether the user has pressed anything in the page.
+    /// Who asks the user.
     dialogs: Dialogs,
-    address: String,
+    /// The user has pressed something in the page.
     used: bool,
     /// A `beforeunload` is under way.
     leaving: bool,
@@ -158,11 +161,16 @@ struct Process {
     /// keep the policies that they have begun with.
     judge: Arc<Judge>,
     loading: Arc<AtomicUsize>,
+    /// What the page has asked the user for.
+    desk: desk::Desk,
 }
 
 impl Process {
-    fn start(instance: u32, mailbox: &Arc<Mailbox>, dialogs: &Dialogs, judge: Judge) -> Result<Process, String> {
-        let program = std::env::current_exe().map_err(told)?.with_file_name(PROGRAM);
+    fn start(program: Option<&Path>, instance: u32, mailbox: &Arc<Mailbox>, dialogs: &Dialogs, judge: Judge) -> Result<Process, String> {
+        let program = match program {
+            Some(program) => program.to_owned(),
+            None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
+        };
         let (said, errors) = std::io::pipe().map_err(told)?;
         let none: &[&str] = &[];
         let (helper, socket) = Helper::start(&program, none, Some(errors.as_fd())).map_err(told)?;
@@ -184,12 +192,12 @@ impl Process {
             backlog: VecDeque::new(),
             mailbox: mailbox.clone(),
             dialogs: dialogs.clone(),
-            address: judge.url().to_owned(),
             used: false,
             leaving: false,
             asking: Arc::default(),
             judge: Arc::new(judge),
             loading: Arc::default(),
+            desk: desk::Desk::default(),
         })
     }
 
@@ -221,15 +229,29 @@ impl Process {
                 return Err("the page is dropped".into());
             }
             match self.from.recv_timeout(LOOK) {
-                Ok((_, Up::Ask(number))) => self.consent(number)?,
-                Ok((about, Up::Want(want))) => self.fetch(about, want)?,
-                Ok((_, Up::Meta(meta))) => Arc::make_mut(&mut self.judge).restrict(&meta),
-                Ok(message) => return Ok(message),
+                Ok(message) => match self.serve(message)? {
+                    Some(message) => return Ok(message),
+                    None => end = Instant::now() + patience,
+                },
                 Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Err("the page process takes too long".into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    /// Does what does not wait for its turn: the page may not go on before that.
+    /// Returns every other message.
+    fn serve(&mut self, message: (u64, Up)) -> Result<Option<(u64, Up)>, String> {
+        match message {
+            (_, Up::Ask(question)) => self.consent(question)?,
+            (about, Up::Want(want)) => self.fetch(about, want)?,
+            (_, Up::Meta(meta)) => Arc::make_mut(&mut self.judge).restrict(&meta),
+            (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,
+            (_, Up::Saved(saved)) => self.desk.save(saved)?,
+            other => return Ok(Some(other)),
+        }
+        Ok(None)
     }
 
     /// What is there, without waiting.
@@ -239,10 +261,11 @@ impl Process {
         }
         loop {
             match self.from.try_recv() {
-                Ok((_, Up::Ask(number))) => self.consent(number)?,
-                Ok((about, Up::Want(want))) => self.fetch(about, want)?,
-                Ok((_, Up::Meta(meta))) => Arc::make_mut(&mut self.judge).restrict(&meta),
-                Ok(message) => return Ok(Some(message)),
+                Ok(message) => {
+                    if let Some(message) = self.serve(message)? {
+                        return Ok(Some(message));
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("the page process has ended".into()),
             }
@@ -267,27 +290,6 @@ impl Process {
             loading.fetch_sub(1, Ordering::AcqRel);
             mailbox.lock().news = true;
             mailbox.wake.notify_one();
-        });
-        spawned.map(drop).map_err(told)
-    }
-
-    /// Answers a script of the page that waits for a dialog. The user is only
-    /// asked before a page that he has used is left; `alert` and `confirm` are
-    /// dismissed.
-    fn consent(&mut self, number: u32) -> Result<(), String> {
-        if !(self.leaving && self.used) {
-            return self.send(0, Down::Answer { number, accept: self.leaving });
-        }
-        if self.asking.load(Ordering::Acquire) > 0 {
-            return Err("the page process asks again".into());
-        }
-        let (dialogs, port, address, asking) = (self.dialogs.clone(), self.port.clone(), self.address.clone(), self.asking.clone());
-        asking.fetch_add(1, Ordering::AcqRel);
-        let thread = std::thread::Builder::new().name("page-leave".into()).stack_size(128 << 10);
-        let spawned = thread.spawn(move || {
-            let accept = dialogs.confirm_leave(&address);
-            asking.fetch_sub(1, Ordering::AcqRel);
-            let _ = send(&port, 0, Down::Answer { number, accept });
         });
         spawned.map(drop).map_err(told)
     }
@@ -379,6 +381,10 @@ struct Remote<'a> {
     copies: bool,
     evals: usize,
     searches: usize,
+    /// What is drawn over the page.
+    overlay: Overlay,
+    /// The user looks for something in the page.
+    finding: bool,
     /// When the user has last pressed something in it, until that is used.
     pressed: Option<Instant>,
     /// Pages that have led here by themselves.
@@ -448,7 +454,7 @@ impl Remote<'_> {
             url: self.url.clone(),
             title: laid.title.clone(),
             anchor: None,
-            overlay: Overlay::default(),
+            overlay: self.overlay.clone(),
             failed: false,
             time,
         })))
@@ -473,7 +479,12 @@ impl Remote<'_> {
             }
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
-            Up::Ask(_) | Up::Want(_) | Up::Meta(_) => {}
+            Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(_) => {}
+            Up::Favor(favor) => {
+                if let Some(event) = self.favor(about, favor)? {
+                    post.send(event);
+                }
+            }
             Up::Tell(tell) => {
                 if let Some(update) = self.weigh(about, tell) {
                     post.send(PageEvent::Update(about, update));
@@ -567,6 +578,7 @@ impl Remote<'_> {
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
             Command::Contains(_) => self.searches += 1,
+            Command::Find(words) => self.finding = !words.is_empty(),
             _ => {}
         }
     }
@@ -579,9 +591,15 @@ impl Remote<'_> {
                 self.process.send(number, Down::Resize(window(*to)))?;
             }
             other => {
-                let Some(act) = hand::act(other) else { return Ok(false) };
+                let message = match self.deed(other) {
+                    Some(deed) => Down::Deed(deed),
+                    None => match hand::act(other) {
+                        Some(act) => Down::Act(act),
+                        None => return Ok(false),
+                    },
+                };
                 self.note(number, other);
-                self.process.send(number, Down::Act(act))?;
+                self.process.send(number, message)?;
             }
         }
         self.passed = number;
@@ -619,7 +637,7 @@ pub(super) fn show(
         whole.url = format!("{}#{fragment}", whole.url);
     }
     let url = whole.url.clone();
-    let process = Process::start(post.id as u32, mailbox, dialogs, judge)?;
+    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, judge)?;
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
@@ -655,6 +673,8 @@ pub(super) fn show(
         copies: false,
         evals: 0,
         searches: 0,
+        overlay: Overlay::default(),
+        finding: false,
         pressed: None,
         refreshes: to.refreshes,
     };
@@ -686,6 +706,9 @@ pub(super) fn show(
             if mailbox.lock().quit {
                 return Ok(());
             }
+        }
+        if let Some(r) = remote.as_mut() {
+            r.saved().into_iter().for_each(|save| post.send(PageEvent::Update(r.passed, Update::Save(save))));
         }
         let (request, rows) = {
             let mut s = mailbox.lock();

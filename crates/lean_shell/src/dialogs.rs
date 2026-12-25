@@ -32,6 +32,8 @@ pub struct Question {
     pub origin: String,
     /// The page has asked before: the user can have no more of it.
     pub again: bool,
+    /// It is whether the page may be left, in the browser's words.
+    pub leaves: bool,
 }
 
 /// What the user says.
@@ -49,6 +51,8 @@ pub struct Answer {
 struct State {
     closed: bool,
     stopped: bool,
+    /// Somebody waits for an answer. Another thread that asks waits for that.
+    open: bool,
     /// Questions so far; the number of the open one.
     asked: u32,
     answer: Option<Answer>,
@@ -115,26 +119,36 @@ impl Dialogs {
     }
 
     /// Asks the user whether to leave a page that minds, in the browser's own
-    /// words, for a page whose script runs in another process. `url` is what
-    /// the browser knows the address to be. Waits for the answer; true if
-    /// nobody can be asked.
-    pub fn confirm_leave(&self, url: &str) -> bool {
-        if !self.would_ask() {
-            return true;
-        }
-        let origin = lean_style::Url::parse(url).map_or_else(|_| "This page".to_owned(), |u| named(&Origin::of(&u)));
+    /// words. `site` is who asks, see [`Judge::site`](crate::security::Judge::site).
+    /// Waits for the answer; true if nobody can be asked.
+    pub fn confirm_leave(&self, site: String) -> bool {
         let question = "Leave this page? Changes that you have made may not be saved.";
-        self.ask(DialogKind::Confirm, question, "", origin).is_some()
+        self.wait(DialogKind::Confirm, question, "", site, true).is_none_or(|a| a.accept)
+    }
+
+    /// Asks what a page in another process wants to know, and waits. Dismissed,
+    /// with `stop`, if nobody can be asked any more.
+    pub fn relay(&self, kind: DialogKind, message: &str, default: &str, site: String) -> Answer {
+        self.wait(kind, message, default, site, false).unwrap_or(Answer { stop: true, ..Answer::default() })
     }
 
     /// Waits for the answer. The text if it was accepted.
     pub(crate) fn ask(&self, kind: DialogKind, message: &str, default: &str, origin: String) -> Option<String> {
+        self.wait(kind, message, default, origin, false).filter(|a| a.accept).map(|a| a.text)
+    }
+
+    /// `None` if nobody could be asked, or the page has ended meanwhile.
+    fn wait(&self, kind: DialogKind, message: &str, default: &str, origin: String, leaves: bool) -> Option<Answer> {
         let gate = self.0.as_ref()?;
         let question = {
             let mut state = gate.lock();
+            while state.open && !state.closed {
+                state = gate.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
             if state.closed || state.stopped {
                 return None;
             }
+            state.open = true;
             state.asked = state.asked.wrapping_add(1);
             state.answer = None;
             Question {
@@ -144,6 +158,7 @@ impl Dialogs {
                 default: default.chars().take(TEXT).collect(),
                 origin,
                 again: state.asked > 1,
+                leaves,
             }
         };
         (gate.show)(question);
@@ -157,7 +172,9 @@ impl Dialogs {
             }
             state = gate.wake.wait(state).unwrap_or_else(|e| e.into_inner());
         };
-        answer.accept.then(|| answer.text.chars().take(TEXT).collect())
+        state.open = false;
+        gate.wake.notify_all();
+        Some(Answer { text: answer.text.chars().take(TEXT).collect(), ..answer })
     }
 }
 
@@ -200,6 +217,30 @@ mod tests {
         dialogs.answer(second.number, Answer { stop: true, ..Answer::default() });
         assert_eq!(asks.join().unwrap(), [Some("y".to_owned()), None, None, None]);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn two_threads_ask_one_after_the_other() {
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let dialogs = Dialogs::new(move |q| {
+            let _ = tx.lock().map(|t| t.send(q));
+        });
+        let asks = [true, false].map(|leaves| {
+            let theirs = dialogs.clone();
+            std::thread::spawn(move || {
+                if leaves {
+                    return theirs.confirm_leave("a.test".into());
+                }
+                theirs.relay(DialogKind::Prompt, "?", "", "a.test".into()).text == "y"
+            })
+        });
+        for _ in 0..2 {
+            let q = rx.recv().unwrap();
+            assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "one at a time");
+            dialogs.answer(q.number, Answer { accept: true, text: if q.leaves { "" } else { "y" }.into(), stop: false });
+        }
+        assert_eq!(asks.map(|a| a.join().unwrap()), [true, true]);
     }
 
     #[test]

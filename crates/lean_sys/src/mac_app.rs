@@ -25,6 +25,8 @@ pub enum AppEvent {
         /// With Shift.
         shift: bool,
     },
+    /// Quit, from the menu of the application.
+    Quit,
 }
 
 /// Nobody takes more than these, and more are dropped.
@@ -33,6 +35,8 @@ const MOST_WAITING: usize = 64;
 const LONGEST_URL: usize = 64 * 1024;
 /// Added to the tag of a menu item that means Shift, too.
 const SHIFTED: isize = 1 << 24;
+/// The tag of Quit.
+const QUIT: isize = 1 << 25;
 
 const SHIFT_MASK: usize = 1 << 17;
 const COMMAND_MASK: usize = 1 << 20;
@@ -78,6 +82,9 @@ fn accepted(url: &str) -> bool {
 }
 
 fn shortcut_of(tag: isize) -> Option<AppEvent> {
+    if tag == QUIT {
+        return Some(AppEvent::Quit);
+    }
     let key = char::from_u32(u32::try_from(tag & (SHIFTED - 1)).ok()?)?;
     Some(AppEvent::Shortcut {
         key,
@@ -134,7 +141,7 @@ extern "C-unwind" fn open_urls(_: &AnyObject, _: Sel, _: &AnyObject, urls: &AnyO
 
 /// The action of the menu items.
 extern "C-unwind" fn menu_item_chosen(_: &AnyObject, _: Sel, item: &AnyObject) {
-    // SAFETY: the sender of this action is one of the `NSMenuItem`s below.
+    // SAFETY: the sender of this action is an `NSMenuItem`.
     let tag: isize = unsafe { msg_send![item, tag] };
     if let Some(event) = shortcut_of(tag) {
         push(event);
@@ -258,6 +265,36 @@ fn add_menu(bar: &AnyObject, menu: &AnyObject, title: &str) {
     }
 }
 
+/// Has Quit in the menu of the application come here, so that pages can be asked
+/// first. As the window library has made it, it ends the process at once. The end
+/// of the session and Quit in the Dock still do.
+fn take_over_quit(bar: &AnyObject, delegate: &AnyObject) {
+    // SAFETY: getters of live menu objects on the main thread, with indices
+    // below the count, and setters of an item; the delegate, which the target
+    // does not own, lives as long as the application.
+    unsafe {
+        let menus: isize = msg_send![bar, numberOfItems];
+        if menus < 1 {
+            return;
+        }
+        let holder: Option<Retained<AnyObject>> = msg_send![bar, itemAtIndex: 0isize];
+        let Some(holder) = holder else { return };
+        let list: Option<Retained<AnyObject>> = msg_send![&*holder, submenu];
+        let Some(list) = list else { return };
+        let count: isize = msg_send![&*list, numberOfItems];
+        for i in 0..count {
+            let item: Option<Retained<AnyObject>> = msg_send![&*list, itemAtIndex: i];
+            let Some(item) = item else { continue };
+            let action: Option<Sel> = msg_send![&*item, action];
+            if action == Some(sel!(terminate:)) {
+                let _: () = msg_send![&*item, setTag: QUIT];
+                let _: () = msg_send![&*item, setTarget: delegate];
+                let _: () = msg_send![&*item, setAction: sel!(leaniumMenuItem:)];
+            }
+        }
+    }
+}
+
 /// Adds File, Edit, View, History and Window to the menu bar, which has the
 /// menu of the application with Quit already. Call it once, on the main thread,
 /// after [`watch_app`] and after the application has finished launching.
@@ -272,6 +309,7 @@ pub fn add_menus() {
     let (Some(bar), Some(delegate)) = (bar, delegate) else {
         return;
     };
+    take_over_quit(&bar, &delegate);
     for (title, items) in MENUS {
         let list = menu(title);
         for &(name, key, shift) in items {
@@ -327,6 +365,7 @@ mod tests {
                 shift: false
             })
         );
+        assert_eq!(shortcut_of(QUIT), Some(AppEvent::Quit));
         assert_eq!(shortcut_of(0xd800), None);
     }
 }
