@@ -507,14 +507,16 @@ impl Engine<'_> {
             begun[c.row as usize] = true;
         }
         for (c, l) in g.cells.iter().zip(&laid).filter(|(c, _)| c.rows > 1) {
-            let ends_begun = begun[(c.row + c.rows - 1) as usize];
+            let end = (c.row + c.rows) as usize;
+            // Whether it spans to the end of the table, over nothing there.
+            let trails = end == begun.len() && !begun[end - 1];
             let rows = &mut heights[c.row as usize..(c.row + c.rows) as usize];
             let filled = rows.iter().sum::<f32>();
             let more = l.h - filled - gy * (c.rows - 1) as f32;
             match rows.last_mut() {
                 // Of rows without any height, the last one takes it all,
-                // unless nothing but spans is in it.
-                Some(last) if filled <= 0.0 && ends_begun => *last += more.max(0.0),
+                // unless the table ends in rows of nothing but the span.
+                Some(last) if filled <= 0.0 && !trails => *last += more.max(0.0),
                 _ => grow(rows, more),
             }
         }
