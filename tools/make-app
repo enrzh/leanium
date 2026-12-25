@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Makes Leanium.app from built binaries: tools/make-app OUTDIR [--bin DIR]
+
+Takes leanium-window and leanium-watch from DIR (default: target/release, or
+$CARGO_TARGET_DIR/release), draws the icon, takes the version from Cargo.toml
+and signs ad hoc (no identity, nothing from the keychain). It only writes into
+OUTDIR: nothing is installed, registered or made the default browser.
+"""
+
+import argparse
+import math
+import os
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IDENTIFIER = "de.aiity.leanium"
+PROGRAMS = ["leanium-window", "leanium-watch"]
+
+
+def version():
+    text = (ROOT / "Cargo.toml").read_text()
+    found = re.search(r'^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"', text, re.M | re.S)
+    if not found:
+        sys.exit("make-app: no version in [workspace.package] of Cargo.toml")
+    return found.group(1)
+
+
+def segment(x, y, ax, ay, bx, by):
+    """Distance from (x, y) to the line from a to b."""
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(x - ax - t * dx, y - ay - t * dy)
+
+
+def icon(size):
+    """The icon as a PNG: a rounded square, a thin white L and a leaf."""
+    rows = bytearray()
+    one = 1.0 / size  # a pixel, in the unit square
+
+    def cover(distance):
+        return max(0.0, min(1.0, 0.5 - distance / one))
+
+    def mix(under, over, by):
+        return [u + (o - u) * by for u, o in zip(under, over)]
+
+    for j in range(size):
+        rows.append(0)  # no filter
+        y = (j + 0.5) * one
+        for i in range(size):
+            x = (i + 0.5) * one
+            # The square of the macOS grid: 824 of 1024, corners of 185.
+            qx = abs(x - 0.5) - (0.402 - 0.181)
+            qy = abs(y - 0.5) - (0.402 - 0.181)
+            square = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - 0.181
+            alpha = cover(square)
+            if alpha == 0:
+                rows += b"\0\0\0\0"
+                continue
+            color = mix((22, 120, 104), (10, 46, 58), (y - 0.1) / 0.8)
+            stroke = min(segment(x, y, 0.34, 0.27, 0.34, 0.72), segment(x, y, 0.34, 0.72, 0.68, 0.72))
+            color = mix(color, (250, 252, 250), cover(stroke - 0.042))
+            # The leaf is where two circles overlap.
+            leaf = max(math.hypot(x - 0.66, y - 0.52) - 0.19, math.hypot(x - 0.48, y - 0.34) - 0.19)
+            color = mix(color, (150, 226, 120), cover(leaf))
+            rows += bytes(int(c + 0.5) for c in color) + bytes([int(alpha * 255 + 0.5)])
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    head = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+
+def make_icns(work, target):
+    iconset = work / "Leanium.iconset"
+    iconset.mkdir()
+    drawn = {}
+    for points in (16, 32, 128, 256, 512):
+        for scale in (1, 2):
+            size = points * scale
+            if size not in drawn:
+                drawn[size] = icon(size)
+            suffix = "@2x" if scale == 2 else ""
+            (iconset / f"icon_{points}x{points}{suffix}.png").write_bytes(drawn[size])
+    subprocess.run(["iconutil", "-c", "icns", "-o", str(target), str(iconset)], check=True)
+
+
+def info(number):
+    return {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": PROGRAMS[0],
+        "CFBundleIconFile": "Leanium",
+        "CFBundleIdentifier": IDENTIFIER,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "Leanium",
+        "CFBundleDisplayName": "Leanium",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": number,
+        "CFBundleVersion": number,
+        "LSApplicationCategoryType": "public.app-category.productivity",
+        "LSMinimumSystemVersion": "11.0",
+        "NSHighResolutionCapable": True,
+        "NSPrincipalClass": "NSApplication",
+        "NSSupportsAutomaticGraphicsSwitching": True,
+        # What makes the system offer it as a browser. It asks the user before
+        # it becomes the default one.
+        "CFBundleURLTypes": [
+            {
+                "CFBundleURLName": "Web address",
+                "CFBundleTypeRole": "Viewer",
+                "CFBundleURLSchemes": ["http", "https"],
+            }
+        ],
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeName": "HTML document",
+                "CFBundleTypeRole": "Viewer",
+                "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": ["public.html", "public.xhtml"],
+            }
+        ],
+    }
+
+
+def is_ours(app):
+    try:
+        with open(app / "Contents/Info.plist", "rb") as file:
+            return plistlib.load(file).get("CFBundleIdentifier") == IDENTIFIER
+    except (OSError, ValueError):
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out", type=Path, help="folder that gets Leanium.app")
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    parser.add_argument("--bin", type=Path, default=target / "release", help="folder with the built binaries")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        sys.exit("make-app: only on macOS")
+    for name in PROGRAMS:
+        if not (args.bin / name).is_file():
+            sys.exit(f"make-app: no {args.bin / name}; build it first: cargo build --release -p lean_window")
+
+    app = args.out / "Leanium.app"
+    if (app.exists() or app.is_symlink()) and (app.is_symlink() or not is_ours(app)):
+        sys.exit(f"make-app: {app} is there and was not made by this script")
+    args.out.mkdir(parents=True, exist_ok=True)
+    # Built aside, so that a failure leaves what was there.
+    with tempfile.TemporaryDirectory(prefix=".make-app-", dir=args.out) as work:
+        work = Path(work)
+        new = work / "Leanium.app"
+        programs = new / "Contents/MacOS"
+        resources = new / "Contents/Resources"
+        programs.mkdir(parents=True)
+        resources.mkdir()
+        for name in PROGRAMS:
+            shutil.copyfile(args.bin / name, programs / name)
+            (programs / name).chmod(0o755)
+        with open(new / "Contents/Info.plist", "wb") as file:
+            plistlib.dump(info(version()), file)
+        make_icns(work, resources / "Leanium.icns")
+        # Inside out: the helper first, then the bundle with its main program.
+        sign = ["codesign", "--force", "--sign", "-"]
+        subprocess.run(sign + [str(programs / PROGRAMS[1])], check=True)
+        subprocess.run(sign + [str(new)], check=True)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(new)], check=True)
+        if app.exists():
+            app.rename(work / "old.app")
+        new.rename(app)
+    print(app)
+
+
+if __name__ == "__main__":
+    main()
