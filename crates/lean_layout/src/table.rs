@@ -332,7 +332,12 @@ impl Engine<'_> {
     pub fn table_content_sizes(&mut self, id: u32) -> (f32, f32) {
         let g = self.grid(id);
         let (e, gap, _) = self.frame(id);
-        let rest = e.x() + gap * (g.columns.len() + 1) as f32;
+        // A table without columns has no spacing either.
+        let gaps = match g.columns.len() {
+            0 => 0.0,
+            n => gap * (n + 1) as f32,
+        };
+        let rest = e.x() + gaps;
         let min: f32 = g.columns.iter().map(|k| k.min).sum();
         let (mut others, mut percent, mut max) = (0.0f32, 0.0f32, 0.0f32);
         for k in &g.columns {
@@ -490,50 +495,70 @@ impl Engine<'_> {
         }
         for (c, l) in g.cells.iter().zip(&laid).filter(|(c, _)| c.rows > 1) {
             let rows = &mut heights[c.row as usize..(c.row + c.rows) as usize];
-            let have = rows.iter().sum::<f32>() + gy * (c.rows - 1) as f32;
-            grow(rows, l.h - have);
+            let filled = rows.iter().sum::<f32>();
+            let more = l.h - filled - gy * (c.rows - 1) as f32;
+            match rows.last_mut() {
+                // Of rows without any height, the last one takes it all.
+                Some(last) if filled <= 0.0 => *last += more.max(0.0),
+                _ => grow(rows, more),
+            }
+        }
+        // What rows ask for by themselves or by their cells: a part of a
+        // height, and to keep theirs.
+        let part = |s: &Dim| match s {
+            Dim::Length(v) if v.has_percent() => finite(v.resolve(1.0)).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let own = |id: u32| part(&self.st(id).layout.height);
+        let auto = |id: u32| crate::sized::is_auto(&self.st(id).layout.height);
+        let mut parts: Vec<f32> = g.rows.iter().map(|r| own(r.id)).collect();
+        let mut free: Vec<bool> = g.rows.iter().map(|r| auto(r.id)).collect();
+        for c in g.cells.iter().filter(|c| c.rows == 1) {
+            let r = c.row as usize;
+            parts[r] = parts[r].max(own(c.id));
+            free[r] &= auto(c.id);
+        }
+        let gaps = if heights.is_empty() {
+            0.0
+        } else {
+            gy * (heights.len() + 1) as f32
+        };
+        // A row group with a height is at least that high.
+        let mut at = 0;
+        while at < g.rows.len() {
+            let group = g.rows[at].group;
+            let count = g.rows[at..].iter().take_while(|r| r.group == group).count();
+            let range = at..at + count;
+            at = range.end;
+            if group == NONE {
+                continue;
+            }
+            let high = match &self.st(group).layout.height {
+                Dim::Length(v) if v.has_percent() => h.map(|h| {
+                    let room = (h - gaps - e.y()).max(0.0);
+                    finite(v.resolve(1.0)).clamp(0.0, 1.0) * room
+                }),
+                Dim::Length(v) => v.to_px().map(finite),
+                _ => None,
+            };
+            let Some(high) = high else {
+                continue;
+            };
+            let room = (high - gy * (count - 1) as f32).max(0.0);
+            let more = room - heights[range.clone()].iter().sum::<f32>();
+            share_height(
+                &mut heights[range.clone()],
+                &parts[range.clone()],
+                &free[range.clone()],
+                more,
+                room,
+            );
+            // Then it does not grow with the table unless all are like that.
+            free[range].fill(false);
         }
         if let Some(h) = h {
-            let gaps = if heights.is_empty() {
-                0.0
-            } else {
-                gy * (heights.len() + 1) as f32
-            };
             let have = heights.iter().sum::<f32>() + gaps + e.y();
-            let mut more = h - have;
-            // Rows with a percentage get their share of the table first.
-            if more > 0.0 {
-                let room = h - gaps - e.y();
-                let part = |s: &Dim| match s {
-                    Dim::Length(v) if v.has_percent() => finite(v.resolve(1.0)).clamp(0.0, 1.0),
-                    _ => 0.0,
-                };
-                let own = |id: u32| part(&self.st(id).layout.height);
-                let mut parts: Vec<f32> = g.rows.iter().map(|r| own(r.id)).collect();
-                for c in g.cells.iter().filter(|c| c.rows == 1) {
-                    let p = &mut parts[c.row as usize];
-                    *p = p.max(own(c.id));
-                }
-                for (row, p) in heights.iter_mut().zip(&parts) {
-                    let add = (p * room - *row).clamp(0.0, more.max(0.0));
-                    *row += add;
-                    more -= add;
-                }
-            }
-            // Then rows without a height grow, or all if there are none.
-            let auto = |id: u32| crate::sized::is_auto(&self.st(id).layout.height);
-            let mut free: Vec<bool> = g.rows.iter().map(|r| auto(r.id)).collect();
-            for c in g.cells.iter().filter(|c| c.rows == 1) {
-                free[c.row as usize] &= auto(c.id);
-            }
-            if !free.contains(&true) {
-                free.fill(true);
-            }
-            let rows = || heights.iter().zip(&free).filter(|r| *r.1);
-            let mut some: Vec<f32> = rows().map(|r| *r.0).collect();
-            grow(&mut some, more);
-            let rows = heights.iter_mut().zip(&free).filter(|r| *r.1);
-            rows.zip(some).for_each(|((h, _), v)| *h = v);
+            share_height(&mut heights, &parts, &free, h - have, h - gaps - e.y());
         }
 
         // Rows that are collapsed take no space.
@@ -958,6 +983,30 @@ fn grow(rows: &mut [f32], more: f32) {
     for r in rows {
         *r += if sum > 0.0 { more * *r / sum } else { more / n };
     }
+}
+
+/// Gives rows `more` height: those with a part of `room` get that first, then
+/// those that are `free` to grow, or all if none is.
+fn share_height(rows: &mut [f32], parts: &[f32], free: &[bool], mut more: f32, room: f32) {
+    if more <= 0.0 {
+        return;
+    }
+    for (row, p) in rows.iter_mut().zip(parts) {
+        let add = (p * room - *row).clamp(0.0, more.max(0.0));
+        *row += add;
+        more -= add;
+    }
+    let all = !free.contains(&true);
+    let takes = |i: usize| all || free.get(i) == Some(&true);
+    let mut some: Vec<f32> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| takes(*i))
+        .map(|(_, h)| *h)
+        .collect();
+    grow(&mut some, more);
+    let taking = rows.iter_mut().enumerate().filter(|(i, _)| takes(*i));
+    taking.zip(some).for_each(|((_, h), v)| *h = v);
 }
 
 /// Raises the columns below a spanning cell to its needs.
