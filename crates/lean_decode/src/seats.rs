@@ -10,6 +10,7 @@
 //! What a page in a process of its own asks for ([`crate::relay`]) is counted
 //! here, too, in the browser, on a thread with the job of the page. That process
 //! counts its own as well, so that it ends what is idle before it asks for more.
+//! What is idle there and is needed for another page is ended from here.
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};

@@ -4,7 +4,8 @@
 //! A decoder is started with [`DecoderAct::Start`] and is there after
 //! [`DecoderNews::Started`], or not, after [`DecoderNews::Refused`]. From then on the page speaks to it as the browser
 //! does, see [`media`](crate::media): each of these messages is about
-//! [`question`]`(decoder, number)`. After [`DecoderNews::Ended`] it is gone.
+//! [`question`]`(decoder, number)`. After [`DecoderNews::Ended`] it is gone, and
+//! after [`DecoderNews::Dismissed`] too, but then it may be started again.
 //!
 //! A loudspeaker gets samples of 16 bits, little-endian and interleaved, and
 //! says how many frames it has played. The page sends no more than
@@ -49,6 +50,9 @@ pub enum DecoderNews {
     Started,
     /// It is gone, or there is none.
     Ended,
+    /// The browser has ended it while it had nothing to do. A question that was
+    /// on its way has not been looked at.
+    Dismissed,
     /// There will be none.
     Refused(Refusal),
 }
@@ -129,6 +133,7 @@ impl DecoderNews {
             DecoderNews::Refused(Refusal::Unfit) => 2,
             DecoderNews::Refused(Refusal::Busy) => 3,
             DecoderNews::Refused(Refusal::Lost) => 4,
+            DecoderNews::Dismissed => 5,
         });
     }
 
@@ -139,6 +144,7 @@ impl DecoderNews {
             2 => DecoderNews::Refused(Refusal::Unfit),
             3 => DecoderNews::Refused(Refusal::Busy),
             4 => DecoderNews::Refused(Refusal::Lost),
+            5 => DecoderNews::Dismissed,
             _ => return Err(Fault::Value("news of a decoder")),
         })
     }

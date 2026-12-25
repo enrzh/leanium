@@ -31,7 +31,9 @@
 //!
 //! A page in a process of its own (`leanium-page`) cannot start another one. It
 //! asks the browser ([`far`]), which has the decoders for it ([`relay`]) and
-//! gives them seats of the same count, for the page with its frames.
+//! gives them seats of the same count, for the page with its frames. The page
+//! process keeps what is idle as described above; the browser ends it sooner if
+//! another page needs the seat, and the page then starts a new one.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

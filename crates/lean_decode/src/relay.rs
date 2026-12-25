@@ -5,11 +5,15 @@
 //!
 //! The thread that reads from the page must not wait, so each decoder has two
 //! of its own, one for each direction.
+//!
+//! It also sees which of them have nothing to do ([`Work`]), and ends these when
+//! another page needs the seat ([`dismiss`]). The page is told so, and asks for
+//! a new one when it goes on.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use lean_ipc::control::{FromBrowser, Sent};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal};
@@ -17,6 +21,7 @@ use lean_ipc::media::{News, Order};
 use lean_ipc::still::Down;
 use lean_ipc::{Port, SendError};
 use lean_sys::video::fits;
+use lean_sys::{current_job, Decodes};
 
 use crate::client::{lock, Denied, Live, CROWDED};
 use crate::far::KINDS;
@@ -60,6 +65,75 @@ struct Queue {
     /// The connection to the process, once there is one.
     port: Option<Port>,
     check: Check,
+    work: Work,
+    /// It was ended because it had nothing to do.
+    dismissed: bool,
+}
+
+/// Whether a decoder has something to do. Only one that can be replaced is ever
+/// idle: for pictures, or for a sound in a file, which goes on in a new one. A
+/// film or a sound in packets would be lost.
+#[derive(Default)]
+struct Work {
+    /// It has opened a file of sound.
+    file: bool,
+    /// Bytes of the picture that are still to come out.
+    left: u64,
+    /// Since when it has been idle. Not before its first question.
+    idle: Option<Instant>,
+}
+
+impl Work {
+    /// The page has asked it for something.
+    fn asked(&mut self, order: &Order) {
+        match order {
+            Order::Picture { width, height, .. } => {
+                self.left = u64::from(*width).saturating_mul(u64::from(*height)).saturating_mul(4);
+            }
+            Order::Sound(_) => self.file = true,
+            Order::Packets(_) | Order::Film { .. } => self.file = false,
+            _ => {}
+        }
+        self.idle = None;
+    }
+
+    /// It has answered, and the page has been told.
+    fn answered(&mut self, news: &News) {
+        let done = match news {
+            News::Piece(bytes) => {
+                let before = self.left;
+                self.left = before.saturating_sub(bytes.len() as u64);
+                before > 0 && self.left == 0
+            }
+            News::Nothing if self.left > 0 => {
+                self.left = 0;
+                true
+            }
+            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) => self.file,
+            News::Want { .. } | News::Size(..) => false,
+        };
+        if done {
+            self.idle = Some(Instant::now());
+        }
+    }
+}
+
+/// A decoder of any page, for [`dismiss`].
+struct Known {
+    orders: Weak<Orders>,
+    what: Decodes,
+    job: u64,
+}
+
+static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+
+/// Ends what has been idle for so long, so that one of this kind can start: of
+/// one page, or of all.
+pub(crate) fn dismiss(what: Decodes, job: Option<u64>, after: Duration) {
+    let alike = |k: &Known| (k.what == Decodes::Pictures) == (what == Decodes::Pictures) && job.is_none_or(|job| k.job == job);
+    let all: Vec<Arc<Orders>> = lock(&KNOWN).iter().filter(|k| alike(k)).filter_map(|k| k.orders.upgrade()).collect();
+    // The thread of each gives the seat back when its process has ended.
+    all.iter().filter(|orders| orders.dismiss(after)).for_each(|orders| orders.end());
 }
 
 /// What was asked for so far.
@@ -116,6 +190,17 @@ fn weight(order: &Order) -> usize {
 }
 
 impl Orders {
+    /// Takes no more orders if it has been idle for so long. The caller then has
+    /// to [`end`](Self::end) it.
+    fn dismiss(&self, after: Duration) -> bool {
+        let mut q = lock(&self.queue);
+        let idle = !q.over && q.work.idle.is_some_and(|since| since.elapsed() >= after);
+        if idle {
+            (q.over, q.dismissed) = (true, true);
+        }
+        idle
+    }
+
     /// No more: the process ends, and with it who waits for it.
     fn end(&self) {
         let port = {
@@ -196,6 +281,11 @@ impl Decoders {
             }
             all.insert(id, orders.clone());
         }
+        {
+            let mut known = lock(&KNOWN);
+            known.retain(|k| k.orders.strong_count() > 0);
+            known.push(Known { orders: Arc::downgrade(&orders), what, job: current_job() });
+        }
         let (tell, all, threads) = (self.tell.clone(), self.all.clone(), self.threads.clone());
         threads.fetch_add(1, Ordering::AcqRel);
         let work = move || {
@@ -207,7 +297,8 @@ impl Decoders {
                     all.remove(&id);
                 }
             }
-            tell(u64::from(id) << 32, Down::Decoder(DecoderNews::Ended));
+            let news = if lock(&orders.queue).dismissed { DecoderNews::Dismissed } else { DecoderNews::Ended };
+            tell(u64::from(id) << 32, Down::Decoder(news));
             threads.fetch_sub(1, Ordering::AcqRel);
         };
         let thread = std::thread::Builder::new().name("page-decoder".into()).stack_size(128 << 10);
@@ -227,6 +318,7 @@ impl Decoders {
         if q.port.is_none() || !q.check.allows(number, &order) {
             return Err("an order that a decoder does not take now".into());
         }
+        q.work.asked(&order);
         q.bytes = q.bytes.saturating_add(weight(&order));
         q.orders.push_back((number, order));
         drop(q);
@@ -249,7 +341,7 @@ impl Drop for Decoders {
 }
 
 /// Starts the process and passes on what it says, until it ends or is ended.
-fn run(id: u32, what: lean_sys::Decodes, orders: &Arc<Orders>, tell: &Tell) {
+fn run(id: u32, what: Decodes, orders: &Arc<Orders>, tell: &Tell) {
     // Counted for the page, whose job this thread has.
     let mut live = match Live::start(what, CROWDED) {
         Ok(live) => live,
@@ -278,6 +370,8 @@ fn run(id: u32, what: lean_sys::Decodes, orders: &Arc<Orders>, tell: &Tell) {
             return;
         }
         let Some(about) = question(id, number) else { return };
+        // Said before the page can ask the next question.
+        lock(&orders.queue).work.answered(&news);
         if !tell(about, Down::Decoded(news)) {
             return;
         }
@@ -317,6 +411,70 @@ mod tests {
         assert!(!Check::default().allows(1, &Order::Draw(9)));
         assert!(!Check::default().allows(1, &Order::Film { sps: vec![], pps: vec![], prefix: 4, width: 1 << 20, height: 1 }));
         assert!(!Check::default().allows(1, &Order::Picture { width: u32::MAX, height: u32::MAX, most: 1, length: 1 }));
+    }
+
+    #[test]
+    fn only_what_has_nothing_to_do_is_idle() {
+        let picture = Order::Picture { width: 4, height: 2, most: 8, length: 1 };
+        let mut w = Work::default();
+        assert!(w.idle.is_none());
+        w.asked(&picture);
+        w.asked(&Order::Data(vec![1]));
+        w.answered(&News::Piece(vec![0; 20]));
+        assert!(w.idle.is_none(), "12 bytes are to come");
+        w.answered(&News::Piece(vec![0; 12]));
+        assert!(w.idle.is_some());
+        w.asked(&picture);
+        assert!(w.idle.is_none());
+        w.answered(&News::Nothing);
+        assert!(w.idle.is_some());
+        // A sound asks for its file, which is no end.
+        let mut w = Work::default();
+        w.asked(&Order::Sound(100));
+        w.answered(&News::Want { at: 0, length: 4 });
+        w.asked(&Order::Bytes(vec![0; 4]));
+        assert!(w.idle.is_none());
+        w.answered(&News::Opened { rate: 8000.0, channels: 1, frames: 9 });
+        assert!(w.idle.is_some());
+        w.asked(&Order::Read(1));
+        assert!(w.idle.is_none());
+        w.answered(&News::Samples(vec![0; 2]));
+        assert!(w.idle.is_some());
+        // What cannot begin again is never idle.
+        let mut w = Work::default();
+        w.asked(&Order::Packets(vec![1]));
+        w.answered(&News::Done);
+        w.asked(&Order::Packet(vec![1]));
+        w.answered(&News::Samples(vec![0; 2]));
+        w.asked(&Order::Frame(1));
+        w.answered(&News::Done);
+        assert!(w.idle.is_none());
+    }
+
+    #[test]
+    fn idle_ones_are_dismissed() {
+        let known = |what, job, idle| {
+            let orders = Arc::new(Orders::default());
+            lock(&orders.queue).work.idle = idle;
+            lock(&KNOWN).push(Known { orders: Arc::downgrade(&orders), what, job });
+            orders
+        };
+        let gone = |o: &Orders| {
+            let q = lock(&o.queue);
+            (q.over, q.dismissed)
+        };
+        let now = Some(Instant::now());
+        // Jobs that no other test has.
+        let picture = known(Decodes::Pictures, 901, now);
+        let sound = known(Decodes::Sound, 901, now);
+        let busy = known(Decodes::Sound, 901, None);
+        let other = known(Decodes::Sound, 902, now);
+        dismiss(Decodes::Films, Some(901), Duration::from_secs(60));
+        assert_eq!(gone(&sound), (false, false), "not idle for long enough");
+        dismiss(Decodes::Films, Some(901), Duration::ZERO);
+        assert_eq!([&picture, &sound, &busy, &other].map(|o| gone(o)), [(false, false), (true, true), (false, false), (false, false)]);
+        dismiss(Decodes::Pictures, Some(901), Duration::ZERO);
+        assert_eq!(gone(&picture), (true, true));
     }
 
     #[test]

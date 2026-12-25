@@ -166,6 +166,7 @@ fn decoders_and_loudspeakers() {
     there_and_back(Up::Decode(media::Order::Data(vec![1, 2])));
     there_and_back(Down::Decoder(DecoderNews::Started));
     there_and_back(Down::Decoder(DecoderNews::Ended));
+    there_and_back(Down::Decoder(DecoderNews::Dismissed));
     for why in [Refusal::Unfit, Refusal::Busy, Refusal::Lost] {
         there_and_back(Down::Decoder(DecoderNews::Refused(why)));
     }

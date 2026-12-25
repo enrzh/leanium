@@ -58,6 +58,10 @@ pub fn hear(about: u64, message: Down) -> Option<Down> {
     // One that has ended is taken out, so that whoever waits for it hears that.
     if matches!(heard, Heard::Decoder(DecoderNews::Ended)) {
         all.remove(&id);
+    } else if matches!(heard, Heard::Decoder(DecoderNews::Dismissed)) {
+        if let Some(to) = all.remove(&id) {
+            let _ = to.send(heard);
+        }
     } else if let Some(to) = all.get(&id) {
         let _ = to.send(heard);
     }
@@ -75,6 +79,8 @@ pub(crate) enum End {
 pub(crate) struct Far {
     id: u32,
     from: mpsc::Receiver<Heard>,
+    /// The browser has ended it, although nothing was wrong with it.
+    dismissed: bool,
 }
 
 /// How a kind of decoder is named to the browser.
@@ -90,7 +96,7 @@ impl Far {
         let id = last.map_err(|_| Denied::Lost)? + 1;
         let (to, from) = mpsc::channel();
         lock(&ALL).insert(id, to);
-        let far = Far { id, from };
+        let far = Far { id, from, dismissed: false };
         if !say(u64::from(id) << 32, Up::Decoder(DecoderAct::Start(kind))) {
             return Err(Denied::Lost);
         }
@@ -103,6 +109,20 @@ impl Far {
             }),
             _ => Err(Denied::Lost),
         }
+    }
+}
+
+impl Far {
+    /// Whether the browser has ended it for lack of work.
+    pub fn is_dismissed(&self) -> bool {
+        self.dismissed
+    }
+
+    /// Whether it is gone, asked while no answer is on its way.
+    pub fn is_gone(&mut self) -> bool {
+        let heard = self.from.try_recv();
+        self.dismissed |= matches!(heard, Ok(Heard::Decoder(DecoderNews::Dismissed)));
+        self.dismissed || !matches!(heard, Err(mpsc::TryRecvError::Empty))
     }
 }
 
@@ -168,9 +188,41 @@ impl End {
                 };
                 match heard {
                     Heard::News(number, news) => Some((number, news)),
-                    Heard::Decoder(_) => None,
+                    Heard::Decoder(news) => {
+                        far.dismissed |= news == DecoderNews::Dismissed;
+                        None
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that the browser has, without a browser.
+    fn far(id: u32) -> Far {
+        let (to, from) = mpsc::channel();
+        lock(&ALL).insert(id, to);
+        Far { id, from, dismissed: false }
+    }
+
+    #[test]
+    fn a_dismissal_is_told_apart_from_a_loss() {
+        let (one, two, three) = (u32::MAX, u32::MAX - 1, u32::MAX - 2);
+        let mut idle = far(one);
+        assert!(!idle.is_gone());
+        assert!(hear(u64::from(one) << 32, Down::Decoder(DecoderNews::Dismissed)).is_none());
+        assert!(idle.is_gone() && idle.is_dismissed());
+        let mut asked = End::Far(far(two));
+        hear(question(two, 1).unwrap(), Down::Decoded(News::Done));
+        hear(u64::from(two) << 32, Down::Decoder(DecoderNews::Dismissed));
+        assert!(asked.next(None).is_some() && asked.next(None).is_none());
+        assert!(matches!(&asked, End::Far(far) if far.is_dismissed()));
+        let mut lost = far(three);
+        hear(u64::from(three) << 32, Down::Decoder(DecoderNews::Ended));
+        assert!(lost.is_gone() && !lost.is_dismissed());
     }
 }
