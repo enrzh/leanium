@@ -593,3 +593,23 @@ fn a_large_blob_is_loaded_again() {
         p.until("heard.at(-1)", "http://b.test /next is");
     });
 }
+
+/// A sandboxed page and its `data:` workers both make URLs that say `null`, so
+/// what they stand for is of nobody. It is shown, with the policies of the page.
+#[test]
+fn a_blob_of_a_page_without_an_origin_is_of_nobody() {
+    let shown = "<script>let reach; try { reach = parent.document.URL } catch (e) { reach = e.name }
+        parent.postMessage(['shown', origin, reach].join(' '), '*');
+        fetch('http://a.test/data').then(() => 'read', () => 'refused').then((t) => parent.postMessage(t, '*'))</script>";
+    let make = format!("URL.createObjectURL(new Blob([{shown:?}], {{ type: 'text/html' }}))");
+    let worker = format!("self.w = new Worker('data:text/javascript,' + encodeURIComponent({:?})); w.onmessage = (e) => {{ g.src = e.data }}", format!("postMessage({make})"));
+    for how in [format!("g.src = {make}"), worker] {
+        let (client, _) = serve(&framed("sandbox=allow-scripts src=http://a.test/old"));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.say(&format!("self.g = document.createElement('iframe'); document.body.append(g); onmessage = (e) => tell(e.origin + ' ' + e.data); {how}"));
+            p.until("heard.at(-1)", "null /old null refused");
+            assert_eq!(p.eval("heard.at(-2)"), "null /old null shown null SecurityError", "{how}");
+        });
+    }
+}

@@ -117,9 +117,17 @@ impl Embedding {
     /// whether it may fill the screen is for this frame to say, and the document
     /// that it is in, as they are now. What the maker was allowed when it came
     /// means nothing; its own header holds.
-    pub fn made_by(self, maker: &PageSecurity) -> Embedding {
+    ///
+    /// `stranger` is the URL if that is not known to be the maker's, but may be
+    /// that of a worker from a `data:` URL. Then what is there is as a document
+    /// from such a URL: with the policies, but an origin like no other, and
+    /// without the files that a local page can load.
+    pub fn made_by(self, maker: &PageSecurity, stranger: Option<&Url>) -> Embedding {
         let mut by = maker.clone();
-        let mut shown = maker.twin();
+        if let Some(url) = stranger {
+            (by.url, by.origin, by.local) = (url.clone(), Origin::opaque(), false);
+        }
+        let mut shown = by.twin();
         shown.confine(&self.framing.sandbox);
         shown.fullscreen.enclose(&shown.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
         by.fullscreen.allowed = shown.fullscreen.allowed;
@@ -465,7 +473,7 @@ mod tests {
         assert!(inner.origin().is_opaque() && inner.is_sandboxed("allow-popups") && inner.allows_scripts());
         // A right comes and goes with the frame, not with the maker.
         let made = |maker: &PageSecurity, right, sandbox| {
-            let e = Embedding::new(&outer, sandbox).with_fullscreen(None, right, || None).made_by(maker);
+            let e = Embedding::new(&outer, sandbox).with_fullscreen(None, right, || None).made_by(maker, None);
             e.inline(url("blob:https://b.test/1"), url("blob:https://b.test/1"))
         };
         let b = |right| Embedding::new(&outer, None).with_fullscreen(None, right, || None).document(&url("https://b.test/"), &[], None);
@@ -480,6 +488,16 @@ mod tests {
         let forbids = [("Permissions-Policy".to_owned(), "fullscreen=()".to_owned())];
         let forbids = Embedding::new(&outer, None).with_fullscreen(None, true, || None).document(&url("https://b.test/"), &forbids, None);
         assert!(!made(&forbids, true, None).allows_fullscreen(), "its own header");
+        // Who made it is not known: it is of nobody, but the policies hold.
+        let file = PageSecurity::new(&url("file:///x/index.html"), &[("content-security-policy".into(), "img-src 'none'".into())], None);
+        let blob = url("blob:null/1");
+        for (around, maker) in [(&file, &file), (&outer, &file), (&outer, &b(true))] {
+            let e = Embedding::new(around, None).made_by(maker, Some(&blob));
+            assert!(e.admit(&mut url("file:///x/secret.html"), None).is_err());
+            let doc = e.inline(blob.clone(), blob.clone());
+            assert!(doc.origin().is_opaque() && doc.origin() != maker.origin() && doc.origin() != around.origin() && !doc.local);
+            assert_eq!(doc.policies().len(), maker.policies().len());
+        }
         let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin")).inline(url("about:srcdoc"), url("https://a.test/"));
         assert!(!doc.allows_embedded_images() && !doc.allows_scripts() && !doc.origin().is_opaque());
     }

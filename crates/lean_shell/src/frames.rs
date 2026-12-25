@@ -216,19 +216,16 @@ fn code_of(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
 
 /// Whether a `blob:` URL has the origin of the document that has it. A worker
 /// from a `data:` URL has one of its own, and so has what it makes, but the
-/// document knows its URLs too.
+/// document knows its URLs too. All without an origin say `null`, so for a file
+/// or a sandboxed document nobody can tell, and the answer is no.
 fn is_blob_of(url: &Url, by: &PageSecurity) -> bool {
-    // One without an origin has nothing to give away.
-    by.origin().is_opaque() || Url::parse(url.path()).is_ok_and(|made| Origin::of(&made) == *by.origin())
+    Url::parse(url.path()).is_ok_and(|made| Origin::of(&made) == *by.origin())
 }
 
-/// The same sandbox for a document that must not have the origin of anyone. All
-/// that asks for an origin, for script, cookies and requests, goes by that.
-fn without_origin(sandbox: Option<&str>) -> String {
-    const ALL: &str = "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals \
-        allow-top-navigation allow-top-navigation-by-user-activation allow-downloads allow-pointer-lock allow-presentation";
-    let left = sandbox.unwrap_or(ALL).split_ascii_whitespace().filter(|t| !t.eq_ignore_ascii_case("allow-same-origin"));
-    left.collect::<Vec<_>>().join(" ")
+/// Whether what is in the page itself has this origin in such a frame.
+fn has_origin(embedding: &Embedding, origin: &Origin) -> bool {
+    let url = embedding.url();
+    embedding.keeps_origin() && embedding.inline(url.clone(), url).origin() == origin
 }
 
 fn source_of(doc: &Document, node: NodeId) -> u64 {
@@ -270,8 +267,10 @@ impl Frames {
         let guest = |node| {
             let Some(target) = self.wish_of(doc, node, base, page).map(|w| self.target(doc, node, page, w)) else { return false };
             let url = || Url::parse(&target.to.url).ok();
-            target.embedding.keeps_origin()
-                && (target.inline.is_some() || url().is_some_and(|u| Origin::of(&u) == *page.origin()))
+            match target.inline {
+                Some(_) => has_origin(&target.embedding, page.origin()),
+                None => target.embedding.keeps_origin() && url().is_some_and(|u| Origin::of(&u) == *page.origin()),
+            }
         };
         self.launch.is_some() && below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).any(guest)
     }
@@ -413,16 +412,12 @@ impl Frames {
     }
 
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
-        self.embedding_in(doc, node, page, doc.attr_by_name(node, "sandbox"))
-    }
-
-    fn embedding_in(&self, doc: &Document, node: NodeId, page: &PageSecurity, sandbox: Option<&str>) -> Embedding {
         let attr = |name| doc.attr_by_name(node, name);
         let src = || {
             let src = attr("src").filter(|_| attr("srcdoc").is_none())?;
             page.base(doc).join(src).ok()
         };
-        Embedding::new(page, sandbox).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
+        Embedding::new(page, attr("sandbox")).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
     }
 
     fn set_at(&self, node: NodeId) -> Option<u64> {
@@ -433,12 +428,7 @@ impl Frames {
     /// at this moment. Whoever asks for it, nothing is shown but through here.
     fn target(&self, doc: &Document, node: NodeId, page: &PageSecurity, wish: Wish) -> Target {
         let Wish { to, inline, maker, step, .. } = wish;
-        let sandbox = doc.attr_by_name(node, "sandbox");
-        let by = maker.as_deref().unwrap_or(page);
-        let embedding = match inline.as_deref() {
-            Some(Inline::Blob(url, _)) if !is_blob_of(url, by) => self.embedding_in(doc, node, page, Some(&without_origin(sandbox))),
-            _ => self.embedding(doc, node, page),
-        };
+        let embedding = self.embedding(doc, node, page);
         let admits = |url: &Url| match &maker {
             // Where others lead the frame is not for this document to know.
             Some(by) if by.origin() != page.origin() => self.embedding(doc, node, &page.silent()).admits_blob(url),
@@ -446,11 +436,13 @@ impl Frames {
         };
         let inline = inline.filter(|i| !matches!(&**i, Inline::Blob(url, _) if !admits(url)));
         let maker = maker.filter(|_| inline.is_some());
-        let embedding = match &maker {
-            // In this frame, with its sandbox, but not of this document.
-            Some(by) => embedding.made_by(by),
-            None => embedding,
+        let by = maker.as_deref().unwrap_or(page);
+        let stranger = match inline.as_deref() {
+            Some(Inline::Blob(url, _)) if !is_blob_of(url, by) => Some(url),
+            _ => None,
         };
+        // In this frame, with its sandbox, but not of this document.
+        let embedding = if maker.is_some() || stranger.is_some() { embedding.made_by(by, stranger) } else { embedding };
         Target { to, inline, maker, step, embedding }
     }
 
@@ -557,7 +549,7 @@ impl Frames {
     /// thread that waits for it.
     fn show(&mut self, index: usize, birth: Birth, state: State, target: Target) {
         let f = &mut self.list[index];
-        let guest = target.inline.is_some() && target.maker.is_none() && target.embedding.keeps_origin() && self.hosts.load(Ordering::Acquire);
+        let guest = target.inline.is_some() && target.maker.is_none() && self.origin.as_ref().is_some_and(|o| has_origin(&target.embedding, o)) && self.hosts.load(Ordering::Acquire);
         birth.mail.set_near(guest);
         if guest {
             f.near = Some(Box::new(Near::inline(birth, state, target)));
