@@ -151,6 +151,7 @@ impl Engine<'_> {
                         if cell.kind != Kind::Cell || !cell.in_flow() {
                             continue;
                         }
+                        // Never longer than `MAX_COLUMNS`.
                         while busy.get(col as usize).is_some_and(|v| *v > r) {
                             col += 1;
                             taken += 1;
@@ -166,14 +167,17 @@ impl Engine<'_> {
                         };
                         let cols = cols.min(MAX_COLUMNS.saturating_sub(col)).max(1);
                         let rows = match rows {
-                            _ if taken > MAX_SPANNED => 1,
+                            _ if taken > MAX_SPANNED || col >= MAX_COLUMNS => 1,
                             0 => 65534,
                             n => n,
                         };
-                        if busy.len() < (col + cols) as usize {
-                            busy.resize((col + cols) as usize, 0);
+                        // Cells beyond have one row and are in nobody's way.
+                        if col < MAX_COLUMNS {
+                            if busy.len() < (col + cols) as usize {
+                                busy.resize((col + cols) as usize, 0);
+                            }
+                            busy[col as usize..(col + cols) as usize].fill(r + rows);
                         }
-                        busy[col as usize..(col + cols) as usize].fill(r + rows);
                         if rows > 1 {
                             spanned = true;
                             spans.push(g.cells.len());
@@ -192,8 +196,9 @@ impl Engine<'_> {
                 row = if grouped { b.next } else { NONE };
             }
             // Rows outside of a group behave like one group with their
-            // neighbours; only real groups end a rowspan.
-            if grouped {
+            // neighbours; only real groups end a rowspan. Without one, no
+            // column is busy beyond the last row.
+            if grouped && !spans.is_empty() {
                 let end = g.rows.len() as u32;
                 end_spans(&mut g.cells, &mut spans, end);
                 busy.iter_mut().for_each(|v| *v = (*v).min(end));

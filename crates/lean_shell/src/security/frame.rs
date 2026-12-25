@@ -346,6 +346,11 @@ impl PageSecurity {
         self.tab = tab.clone();
     }
 
+    /// The sandbox of the tab that the document is in.
+    pub(crate) fn tab(&self) -> &Confinement {
+        &self.tab
+    }
+
     /// The sandbox of the tabs that the document opens.
     pub(crate) fn sandbox_of_popups(&self) -> Confinement {
         if !self.is_sandboxed("allow-popups-to-escape-sandbox") {

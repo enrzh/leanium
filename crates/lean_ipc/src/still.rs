@@ -24,7 +24,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 2;
+pub const BUILD: u64 = 3;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -37,6 +37,8 @@ const MAX_URL: usize = 64 << 10;
 const MAX_TEXT: usize = 4096;
 const MAX_HEADERS: usize = 16;
 const MAX_HEADER: usize = 16 << 10;
+/// A document in more sandboxes is not shown.
+const MAX_SANDBOXES: usize = 64;
 
 const OPEN: u16 = FIRST_OWN + 32;
 const DATA: u16 = FIRST_OWN + 33;
@@ -98,6 +100,8 @@ pub struct Open {
     pub charset: Option<String>,
     /// The headers of the response that restrict the page.
     pub headers: Vec<(String, String)>,
+    /// The sandboxes of its tab: what each allows.
+    pub sandbox: Vec<String>,
     /// The window.
     pub window: Window,
     /// The system is in dark mode.
@@ -164,6 +168,7 @@ impl Message for Down {
                     to.text(name);
                     to.text(value);
                 });
+                to.list(&o.sandbox, |to, words| to.text(words));
                 o.window.write(to);
                 to.bool(o.dark);
                 to.bool(o.images);
@@ -186,7 +191,7 @@ impl Message for Down {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            OPEN => Some(Rule::urgent(MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + 256)),
+            OPEN => Some(Rule::urgent(MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ROW => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
@@ -210,6 +215,7 @@ impl Message for Down {
                 headers: from.list(MAX_HEADERS, "headers", |from| {
                     Ok((text(from, MAX_HEADER, "header")?, text(from, MAX_HEADER, "header")?))
                 })?,
+                sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_TEXT, "sandbox"))?,
                 window: Window::read(from)?,
                 dark: from.bool()?,
                 images: from.bool()?,

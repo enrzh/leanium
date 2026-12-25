@@ -105,15 +105,14 @@ impl Judge {
         let done = run(&self.client, &page, &request, timeout, max, None, Some(options))
             .map_err(|failure| failure.tell(&page, &request))?;
 
-        let (tainting, redirected, exposed) = (done.tainting, done.redirected, done.exposed.clone());
+        let hidden = done.tainting == Tainting::Opaque;
+        let tainting = done.tainting;
+        let (redirected, exposed) = if hidden { (false, Vec::new()) } else { (done.redirected, done.exposed.clone()) };
         // What script is to read is cut here, not where script runs.
         let mut response = if destination == Destination::Connect { done.filtered() } else { done.into_internal() };
         response.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2"));
-        // A document or data of another site has no business in this process,
-        // even as a picture that does not show.
-        let data = ["html", "xml", "json"].iter().any(|kind| response.mime.ends_with(kind));
-        if tainting == Tainting::Opaque && data {
-            response.body.clear();
+        if hidden && destination != Destination::Connect {
+            response = needed(response, destination, request.url.as_str());
         }
         if response.body.len() > max {
             return Err("the response is too large".into());
@@ -130,6 +129,53 @@ impl Judge {
             length: response.body.len() as u32,
         };
         Ok((got, response.body))
+    }
+}
+
+/// What a page process has to know of a response that the page cannot read:
+/// whether it is there, and what it draws, plays or runs. A document or data
+/// of another site has no business in that process, even as a picture that does
+/// not show, nor has the address that a redirect leads to. References in a
+/// style sheet are relative to the one that was asked for, then.
+fn needed(response: Response, destination: Destination, asked: &str) -> Response {
+    let fits = fits(&response, destination);
+    let status = match response.status {
+        206 if destination == Destination::Media => 206,
+        200..=299 => 200,
+        _ => 404,
+    };
+    // A part of a film is of no use without its place.
+    let kept = |name: &str| status == 206 && fits && name.eq_ignore_ascii_case("content-range");
+    let headers = response.headers.into_iter().filter(|(name, _)| kept(name)).collect();
+    let (body, mime, charset) = if fits { (response.body, response.mime, response.charset) } else { Default::default() };
+    Response { status, headers, body, final_url: asked.to_owned(), mime, charset }
+}
+
+/// Whether the type of a response is one for this destination.
+fn fits(response: &Response, destination: Destination) -> bool {
+    let said = declared_type(&response.headers);
+    let body = &response.body;
+    // Without a type, text that is neither markup nor JSON may be meant.
+    let text = || {
+        let first = body.iter().find(|b| !b.is_ascii_whitespace());
+        said.is_none() && !matches!(first, Some(b'{' | b'[' | b'<')) && lean_net::compute_mime(None, false, body) == "text/plain"
+    };
+    let is = |kinds: &[&str]| {
+        let nosniff = combined(response, "x-content-type-options").is_some_and(|v| v.to_ascii_lowercase().contains("nosniff"));
+        let mut kind = lean_net::compute_mime(response.header("content-type"), nosniff, body);
+        if !nosniff && kind.ends_with("/octet-stream") {
+            kind = lean_net::compute_mime(None, true, body);
+        }
+        kinds.iter().any(|k| kind.starts_with(k))
+    };
+    match destination {
+        Destination::Script => said.as_deref().is_some_and(is_javascript) || text(),
+        Destination::WorkerImport => said.as_deref().is_some_and(is_javascript),
+        Destination::Style => said.as_deref() == Some("text/css") || text(),
+        Destination::Image | Destination::Object => is(&["image/"]),
+        Destination::Media => is(&["audio/", "video/", "application/ogg"]),
+        // These come with CORS or from the same origin, or script reads them.
+        Destination::Module | Destination::Font | Destination::Connect | Destination::Worker => false,
     }
 }
 
@@ -207,4 +253,61 @@ pub(super) fn through(
         sink(Part::Head(result.clone()));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(status: u16, kind: &str, body: &[u8]) -> Response {
+        let mut headers = vec![("Location".to_owned(), "https://b.test/user/7".to_owned()), ("Content-Range".to_owned(), "bytes 0-1/9".to_owned())];
+        if !kind.is_empty() {
+            headers.push(("Content-Type".to_owned(), kind.to_owned()));
+        }
+        Response { status, headers, body: body.to_vec(), final_url: "https://b.test/user/7".into(), mime: kind.to_owned(), charset: None }
+    }
+
+    #[test]
+    fn only_what_fits_reaches_the_page_process() {
+        use Destination::*;
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let cases: [(Destination, &str, &[u8], bool); 21] = [
+            (Script, "text/javascript; charset=utf-8", b"a()", true),
+            (Script, "", b"a()", true),
+            (Script, "", b" {\"a\": 1}", false),
+            (Script, "", b"<p>secret", false),
+            (Script, "text/plain", b"secret", false),
+            (Script, "application/json", b"[1]", false),
+            (Script, "text/html", b"<p>", false),
+            (WorkerImport, "text/javascript", b"a()", true),
+            (Style, "text/css", b"p {}", true),
+            (Style, "text/plain", b"p {}", false),
+            (Image, "image/png", PNG, true),
+            (Image, "image/svg+xml", b"<svg/>", true),
+            (Image, "application/octet-stream", PNG, true),
+            (Image, "", PNG, true),
+            (Image, "text/html", PNG, false),
+            (Image, "text/csv", b"a,b", false),
+            (Image, "", b"secret", false),
+            (Object, "application/pdf", b"%PDF-", false),
+            (Media, "video/mp4", b"..", true),
+            (Media, "application/json", b"{}", false),
+            (Font, "font/woff2", b"..", false),
+        ];
+        for (destination, kind, body, want) in cases {
+            let got = needed(response(200, kind, body), destination, "https://b.test/me");
+            assert_eq!(!got.body.is_empty(), want, "{destination:?} {kind} {body:?}");
+            assert_eq!((got.final_url.as_str(), got.headers.len()), ("https://b.test/me", 0));
+            assert!(want || got.mime.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_status_only_says_whether_it_is_there() {
+        let status = |status, destination| needed(response(status, "video/mp4", b".."), destination, "https://b.test/").status;
+        assert_eq!([200, 201, 206, 302, 403, 500].map(|s| status(s, Destination::Image)), [200, 200, 200, 404, 404, 404]);
+        let part = needed(response(206, "video/mp4", b".."), Destination::Media, "https://b.test/");
+        assert_eq!((part.status, part.headers.len()), (206, 1));
+        assert_eq!(part.header("content-range"), Some("bytes 0-1/9"));
+    }
 }

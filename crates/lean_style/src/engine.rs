@@ -40,7 +40,7 @@ use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tr
 use crate::slots::Slots;
 use crate::stylesheet::{Keyframes, Stylesheet};
 use crate::values::*;
-use crate::vars::{has_attr, CustomProperties, Names, NamesUsed, Registered, Registry};
+use crate::vars::{has_attr, CustomProperties, Kept, Names, NamesUsed, Registered, Registry};
 use crate::within::{self, Scopes};
 use crate::{ColorScheme, MediaType, StyleContext};
 
@@ -996,6 +996,8 @@ pub(crate) struct Styler {
     /// The style and the set of what is asked of containers.
     results: FastMap<ResultKey, (u32, u32)>,
     pub variables: RefCell<VariablesCache>,
+    /// The texts that custom properties keep.
+    pub kept: Kept,
     /// The styles of containers, by those without a size and scopes.
     entered: FastMap<(u32, u16), u32>,
     /// What [`Styler::shift`] made, by the style before and the parent's
@@ -1077,6 +1079,7 @@ impl Styler {
             attr_env,
             results: FastMap::default(),
             variables: RefCell::default(),
+            kept: Kept::default(),
             entered: FastMap::default(),
             shifted: FastMap::default(),
             containers: Containers::default(),

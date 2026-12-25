@@ -235,7 +235,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
     // What is on the web it asks the browser for.
     let client = Arc::new(Client::new(ClientConfig::default()));
     let fragment = open.url.split_once('#').map(|(_, f)| f.to_owned());
-    let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, bytes };
+    let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
     let asks = port.clone();
     arrived.judge().fetch_through(move |want| requests.ask(&asks, want));

@@ -99,19 +99,21 @@ pub(crate) fn wrapper_node(object: v8::Local<v8::Object>) -> Option<NodeId> {
 
 /// An isolate that is entered for as long as the guard lives, so that several
 /// runtimes can share a thread and be dropped in any order.
-pub(crate) struct Entered<'a>(pub &'a mut v8::OwnedIsolate);
+pub(crate) struct Entered<'a>(pub &'a mut v8::OwnedIsolate, Option<Arc<BufferBudget>>);
 
 impl<'a> Entered<'a> {
     pub fn new(isolate: &'a mut v8::OwnedIsolate) -> Self {
         // SAFETY: we are on the isolate's thread (it is not `Send`), and
         // `drop` undoes this.
         unsafe { isolate.enter() };
-        Entered(isolate)
+        let before = crate::stores::enter(isolate.get_slot::<Arc<BufferBudget>>().cloned());
+        Entered(isolate, before)
     }
 }
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
+        crate::stores::enter(self.1.take());
         // SAFETY: matches `enter` in `new`; guards nest strictly because each
         // is a local of one runtime method.
         unsafe { self.0.exit() };
@@ -419,15 +421,36 @@ pub(crate) fn script_meta(
     }
 }
 
-/// Counts and limits the memory of array buffers, which V8's heap limit does
-/// not cover.
-struct BufferBudget {
+/// Counts and limits the memory of array buffers and WebAssembly, which V8's
+/// heap limit does not cover. The isolate has it in a slot, for `stores`.
+pub(crate) struct BufferBudget {
     used: AtomicUsize,
     limit: usize,
     refused: Arc<AtomicBool>,
 }
 
 impl BufferBudget {
+    /// Each refusal sets `refused`.
+    pub fn new(limit: usize, refused: Arc<AtomicBool>) -> Arc<BufferBudget> {
+        Arc::new(BufferBudget { used: AtomicUsize::new(0), limit, refused })
+    }
+
+    /// Counts bytes that do not come from here, if there may be that many.
+    pub fn take(&self, len: usize) -> bool {
+        let before = self.used.fetch_add(len, Ordering::Relaxed);
+        let fits = before.saturating_add(len) <= self.limit;
+        if !fits {
+            self.give_back(len);
+            self.refused.store(true, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    /// They are gone.
+    pub fn give_back(&self, len: usize) {
+        self.used.fetch_sub(len, Ordering::Relaxed);
+    }
+
     fn allocate(&self, len: usize) -> *mut c_void {
         let before = self.used.fetch_add(len, Ordering::Relaxed);
         // V8 keeps the bytes of small typed arrays in its heap until something
@@ -523,16 +546,13 @@ unsafe extern "C" fn buffer_free(budget: &BufferBudget, data: *mut c_void, len: 
 }
 
 unsafe extern "C" fn budget_drop(budget: *const BufferBudget) {
-    // SAFETY: `budget` came from `Box::into_raw` below; V8 calls this once.
-    drop(unsafe { Box::from_raw(budget.cast_mut()) });
+    // SAFETY: `budget` came from `Arc::into_raw` below; V8 calls this once.
+    drop(unsafe { Arc::from_raw(budget) });
 }
 
-/// An allocator for array buffers that fails beyond `limit` bytes, which
-/// script sees as a `RangeError`. Each failure sets `refused`.
-pub(crate) fn limited_allocator(
-    limit: usize,
-    refused: Arc<AtomicBool>,
-) -> v8::UniqueRef<v8::Allocator> {
+/// An allocator for array buffers that fails beyond the budget, which script
+/// sees as a `RangeError`.
+pub(crate) fn limited_allocator(budget: Arc<BufferBudget>) -> v8::UniqueRef<v8::Allocator> {
     static VTABLE: v8::RustAllocatorVtable<BufferBudget> = v8::RustAllocatorVtable {
         allocate: buffer_allocate,
         allocate_uninitialized: buffer_allocate,
@@ -540,11 +560,7 @@ pub(crate) fn limited_allocator(
         drop: budget_drop,
         max_allocation_size: None,
     };
-    let budget = Box::into_raw(Box::new(BufferBudget {
-        used: AtomicUsize::new(0),
-        limit,
-        refused,
-    }));
+    let budget = Arc::into_raw(budget);
     // SAFETY: the functions match the handle type, `BufferBudget` is `Sync`,
     // and `budget_drop` frees it.
     unsafe { v8::new_rust_allocator(budget, &VTABLE) }

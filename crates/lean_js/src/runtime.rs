@@ -92,8 +92,8 @@ pub struct JsConfig {
     pub viewport: (u32, u32),
     /// `window.devicePixelRatio`
     pub device_pixel_ratio: f64,
-    /// Bytes script may hold in array buffers. Allocations beyond it throw a
-    /// `RangeError`.
+    /// Bytes script may hold in array buffers and memories of WebAssembly.
+    /// Allocations beyond it throw a `RangeError`.
     pub max_array_buffers: usize,
     /// Bounds on timers, nodes, strings and the like.
     pub limits: JsLimits,
@@ -273,8 +273,9 @@ impl JsRuntime {
             return Err(Box::new((error, document)));
         }
         let buffer_refused = Arc::new(AtomicBool::new(false));
+        let buffers = ffi::BufferBudget::new(config.max_array_buffers, buffer_refused.clone());
         let mut params = v8::CreateParams::default().array_buffer_allocator(
-            ffi::limited_allocator(config.max_array_buffers, buffer_refused.clone()),
+            ffi::limited_allocator(buffers.clone()),
         );
         if let Some(bytes) = config.max_old_space {
             params = params.set_max_old_generation_size_in_bytes(bytes);
@@ -291,6 +292,7 @@ impl JsRuntime {
         }
         let mut isolate = v8::Isolate::new(params);
         platform::open_tasks(&isolate);
+        isolate.set_slot(buffers);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 

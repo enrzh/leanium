@@ -17,6 +17,9 @@ pub struct Whole {
     pub charset: Option<String>,
     /// The headers that restrict the page.
     pub headers: Vec<(String, String)>,
+    /// The sandboxes of its tab, if a document in one has opened that: what
+    /// each allows.
+    pub sandbox: Vec<String>,
     /// The bytes.
     pub bytes: Vec<u8>,
 }
@@ -49,7 +52,8 @@ impl Arrived {
         };
         let mut headers = std::mem::take(&mut self.headers);
         headers.retain(|(name, _)| RESTRICTING.iter().any(|r| name.eq_ignore_ascii_case(r)));
-        Ok(Whole { url: self.url.to_string(), kind, charset, headers, bytes })
+        let sandbox = self.security.tab().words();
+        Ok(Whole { url: self.url.to_string(), kind, charset, headers, sandbox, bytes })
     }
 
     /// A document that another process has fetched. Nothing is known of where
@@ -62,7 +66,8 @@ impl Arrived {
             2 => Kind::Xml,
             _ => Kind::Text,
         };
-        let security = PageSecurity::new(&url, &whole.headers, Some(AddressSpace::Public));
+        let mut security = PageSecurity::new(&url, &whole.headers, Some(AddressSpace::Public));
+        security.confine_tab(&crate::security::Confinement::from_words(&whole.sandbox));
         Ok(Arrived {
             security,
             url,
@@ -78,5 +83,41 @@ impl Arrived {
             passages: Vec::new(),
             headers: whole.headers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arrive(sandbox: &[&str]) -> Arrived {
+        let whole = Whole {
+            url: "https://a.test/".into(),
+            kind: 0,
+            charset: None,
+            headers: Vec::new(),
+            sandbox: sandbox.iter().map(|s| (*s).to_owned()).collect(),
+            bytes: b"<p>x".to_vec(),
+        };
+        let client = Arc::new(Client::new(lean_net::ClientConfig::default()));
+        Arrived::from_whole(&client, whole, SessionOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn the_sandbox_of_the_tab_comes_along() {
+        let free = arrive(&[]);
+        assert!(!free.security.origin().is_opaque() && !free.security.is_boxed());
+        let boxed = arrive(&["allow-scripts allow-forms", "allow-scripts"]);
+        // For the page, and for who judges its requests.
+        for page in [&boxed.security, &boxed.judge().security] {
+            assert!(page.origin().is_opaque());
+            assert!(!page.is_sandboxed("allow-scripts") && page.is_sandboxed("allow-forms"));
+            // And for where it leads.
+            assert!(page.as_initiator().sandbox.sandboxes("allow-forms"));
+        }
+        let again = boxed.into_whole(100).unwrap();
+        assert_eq!(again.sandbox, ["allow-scripts allow-forms", "allow-scripts"]);
+        // One that allows nothing is one, too.
+        assert!(arrive(&[""]).security.is_sandboxed("allow-scripts"));
     }
 }
