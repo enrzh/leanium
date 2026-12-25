@@ -6,9 +6,9 @@
 
 use std::mem::swap;
 
-use lean_dom::{atoms, Document, HtmlParser, NodeId, ParseLimits, ParseOptions, Progress, QuirksMode};
+use lean_dom::{atoms, Document, HtmlParser, Namespace, NodeId, ParseLimits, ParseOptions, Progress, QuirksMode};
 
-use crate::bindings::{add_native, wrap, Args, Ret, Scope, Natives};
+use crate::bindings::{add_native, has_handler, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::fastmap::FastSet;
 use crate::ffi;
@@ -133,16 +133,29 @@ fn may_open(scope: Scope, args: Args, mut rv: Ret) {
     rv.set(js_str(scope, &url).into());
 }
 
-/// `heardNodes()`: the wrappers of all nodes of the document, which are the
-/// ones that can have listeners.
+/// `heardNodes()`: the nodes of the document that can have listeners, which are
+/// those with a wrapper, and those with an attribute for a handler. The events
+/// of such attributes follow each as text.
 fn heard_nodes(scope: Scope, _args: Args, mut rv: Ret) {
-    let state = &*ffi::shared(scope).state.borrow();
-    let mut found: Vec<v8::Local<v8::Value>> = Vec::new();
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    let mut nodes: Vec<(NodeId, Vec<String>)> = Vec::new();
     crate::node::each(&state.doc, state.doc.root(), false, |n, _| {
-        if let Some(wrapper) = state.wrappers.get(n) {
-            found.push(wrapper.local(scope).into());
+        let handlers = state.doc.attrs(n).filter(|a| a.namespace == Namespace::None);
+        let handlers = handlers.filter_map(|a| state.doc.atom_str(a.name).strip_prefix("on"));
+        let handlers: Vec<_> = handlers.filter(|kind| has_handler(kind)).map(str::to_owned).collect();
+        if !handlers.is_empty() || state.wrappers.get(n).is_some() {
+            nodes.push((n, handlers));
         }
     });
+    let mut found: Vec<v8::Local<v8::Value>> = Vec::new();
+    for (node, handlers) in nodes {
+        let Some(wrapper) = wrap(scope, state, node) else { continue };
+        found.push(wrapper.into());
+        for kind in handlers {
+            found.push(js_str(scope, &kind).into());
+        }
+    }
     rv.set(v8::Array::new_with_elements(scope, &found).into());
 }
 

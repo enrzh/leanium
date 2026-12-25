@@ -1117,3 +1117,22 @@ fn a_canvas_keeps_the_picture_of_the_call() {
         }
     });
 }
+
+/// `document.open()` takes the handlers of what was in the document, so nobody
+/// hears of its pictures. It stops no request, so others do hear of theirs.
+#[test]
+fn pictures_of_a_document_that_script_opens() {
+    let inner = "<!doctype html><img src=/a.png onload='top.L.push(1)'><script>const i = new Image; i.onload = i.onerror = () => top.L.push(2); i.src = '/b.png'</script>";
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []</script><iframe id=f src=/in.html></iframe>"),
+        route("/in.html", "text/html", inner),
+        route("/a.png", "image/png", png(5, 5)).after(500),
+        route("/b.png", "image/png", png(5, 5)).after(700),
+    ]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        p.until("both requests", |_| server.hits("/a.png") + server.hits("/b.png") == 2);
+        assert_eq!(p.eval("const had = L.length; f.contentDocument.open(); f.contentDocument.close(); had"), "0");
+        p.until("the other one", |p| p.eval("L.includes(2)") == "true");
+        assert_eq!(p.eval("L.join()"), "2");
+    });
+}

@@ -538,6 +538,13 @@
     registry.delete(target);
     handlers.delete(target);
   };
+  // The handler of an attribute goes for good, though the attribute stays: it is
+  // known as one without a function until another text is set.
+  forgetListeners.attribute = (target, type) => {
+    let all = handlers.get(target);
+    if (all === undefined) handlers.set(target, (all = create(null)));
+    all[type] = { value: null, source: apply(getAttribute, target, [onName(type)]), entry: null, from: undefined };
+  };
   const unlisten = (target, type, l) => {
     l.removed = true;
     const lists = registry.get(target);

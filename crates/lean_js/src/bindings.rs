@@ -3501,7 +3501,7 @@ fn handler_names(scope: Scope, args: Args, mut rv: Ret) {
 
 /// Whether an element can have an attribute with a handler for this event. Not
 /// a question for the prototypes, whose properties a page can delete.
-fn has_handler(kind: &str) -> bool {
+pub(crate) fn has_handler(kind: &str) -> bool {
     [ELEMENT_EVENTS, WINDOW_EVENTS, FULLSCREEN_EVENTS].iter().any(|all| all.split(' ').any(|n| n == kind))
 }
 
