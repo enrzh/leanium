@@ -354,6 +354,10 @@ struct RecentValues([(u32, u32); RecentValues::SIZE]);
 
 impl RecentValues {
     const SIZE: usize = 1024;
+
+    fn new() -> Box<RecentValues> {
+        Box::new(RecentValues([(0, 0); RecentValues::SIZE]))
+    }
 }
 
 /// An HTML document: every node, name and piece of text in it.
@@ -387,6 +391,8 @@ pub struct Document {
     classes: SlicePool<Atom>,
     values: ValueArena,
     recent: Option<Box<RecentValues>>,
+    /// The same for copies of elements, from the first on.
+    copied: Option<Box<RecentValues>>,
     text: StrArena,
     interner: Interner,
     doctypes: HashMap<NodeId, Doctype>,
@@ -458,6 +464,7 @@ impl Document {
             classes: SlicePool::default(),
             values: ValueArena::default(),
             recent: None,
+            copied: None,
             text: StrArena::default(),
             interner: Interner::default(),
             doctypes: HashMap::new(),
@@ -1131,12 +1138,17 @@ impl Document {
                     .attrs(src)
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
                     .collect();
-                for (.., value) in attrs.iter().filter(|a| a.2.len() <= SHARE_LIMIT) {
-                    // Where there is one copy there are often many.
-                    self.interner.intern_value(value);
+                // Where there is one copy there are often many: they share a
+                // value from the second on. The parser has its own list.
+                let parsing = self.recent.is_some();
+                if !parsing {
+                    self.recent = self.copied.take().or_else(|| Some(RecentValues::new()));
                 }
                 let all = attrs.iter().map(|(ns, name, value)| (*ns, *name, &value[..]));
                 self.init_attrs(copy, all, |_, name| name);
+                if !parsing {
+                    self.copied = self.recent.take();
+                }
                 self.copy_names(None, src, copy);
                 copy
             }
@@ -1916,7 +1928,7 @@ impl Document {
     /// Turns the sharing of repeated attribute values on or off; see
     /// [`RecentValues`].
     pub(crate) fn share_repeated_values(&mut self, on: bool) {
-        self.recent = on.then(|| Box::new(RecentValues([(0, 0); RecentValues::SIZE])));
+        self.recent = on.then(RecentValues::new);
     }
 
     fn release_value(&mut self, slot: AttrSlot) {

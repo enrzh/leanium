@@ -537,3 +537,25 @@ fn many_names_in_use_are_not_looked_through_again_and_again() {
     let ids = (1..d.node_capacity()).filter_map(NodeId::from_index).filter_map(|n| d.id(n));
     assert_eq!(ids.filter(|&a| d.atom_str(a).starts_with("name-")).count(), 50_000);
 }
+
+#[test]
+fn values_of_copies_do_not_become_names_at_once() {
+    let mut d = Document::new();
+    let el = d.create_element("p");
+    let before = d.name_bytes();
+    for i in 0..1_000 {
+        d.set_attr(el, "style", &format!("top:{i}px")).unwrap();
+        let copy = d.clone_node(el, false);
+        assert_eq!(d.attr_by_name(copy, "style"), d.attr_by_name(el, "style"));
+        d.remove(copy).unwrap();
+    }
+    assert_eq!(d.name_bytes(), before);
+    // Many copies share one.
+    let long = "y".repeat(250);
+    d.set_attr(el, "data-x", &long).unwrap();
+    let before = d.memory_usage().total();
+    let copies: Vec<NodeId> = (0..10_000).map(|_| d.clone_node(el, false)).collect();
+    assert!(copies.iter().all(|&n| d.attr_by_name(n, "data-x") == Some(&long[..])));
+    let more = d.memory_usage().total() - before;
+    assert!(more < 2_200_000, "{more}");
+}
