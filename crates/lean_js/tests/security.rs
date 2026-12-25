@@ -1204,3 +1204,29 @@ fn numbers_may_run_script() {
     // The node is gone as it is looked up.
     check(&mut js, &[("e = document.createElement('div'); try { e.getRootNode({ get composed() { frames[0].document.adoptNode(e); return true } }); 'ok' } catch (x) { x.name }", "InvalidStateError")]);
 }
+
+/// What the prelude keeps for itself has parts that are not always there. A
+/// getter with such a name on `Object.prototype` must not be asked for them.
+#[test]
+fn object_prototype_does_not_lead_into_the_prelude() {
+    let (mut js, _) = page("");
+    let code = r#"
+      var leaks = [];
+      const own = (o, name) => Object.prototype.hasOwnProperty.call(o, name);
+      for (const name of ['idbPath', 'placeOf', 'deliver', 'fontsChanged', 'animations', 'feedOf', 'sessionAction',
+        'navigation', 'measured', 'ownBlob', 'kinOf', 'kin', 'localStorage', 'sessionStorage']) {
+        Object.defineProperty(Object.prototype, name, { configurable: true, set() {}, get() {
+          const area = name.endsWith('Storage') && this !== window && this !== Object.prototype;
+          if (own(this, 'setFields') || own(this, 'urlSet') || area) leaks.push(name);
+        } });
+      }
+      document.dispatchEvent(new Event('x'));
+      localStorage.setItem('a', 'b');
+      sessionStorage.setItem('a', 'b');
+      new Response(new Blob(['x']));
+      performance.mark('m');
+      0"#;
+    js.eval(code, "test").unwrap();
+    js.run_until_idle(Duration::from_secs(1));
+    check(&mut js, &[("leaks.join()", ""), ("localStorage.getItem('a')", "b")]);
+}

@@ -21,6 +21,9 @@
   // Functions that few pages need, in groups: see `RARE` in `bindings.rs`.
   const rare = (n) => rare[n] ??= native.part(n);
   setPrototypeOf(rare, null);
+  // Not all of them are there in every document. A page must not see the object
+  // through a getter of `Object.prototype` with such a name.
+  setPrototypeOf(native, null);
   create(native);
   // A page may replace the methods of every built-in, for its own document and
   // for others of its origin. So nothing that the page must not see, and no
@@ -214,6 +217,8 @@
     }
     static {
       internals = {
+        // As for `native`: parts of it come later, or never.
+        __proto__: null,
         // What this document makes of a text that has no trusted type.
         admitted(kind, text, sink) {
           if (!needsTypes()) return text;
@@ -1445,7 +1450,7 @@
 
   // What the areas hold: `local` and `session`, each with its items and their
   // length. Documents of one origin share it, see `prelude_frames.js`.
-  let stores = {};
+  let stores = { __proto__: null };
   // Another document of this origin has changed an area.
   internals.stored = (name, key, oldValue, newValue, url) => {
     if (!heard.storage && !(document.body && ownAttr(document.body, 'onstorage') !== null)) return;

@@ -235,6 +235,7 @@
   let own;
   const kin = (id) => id !== undefined ? viewOf(id)
     : own ??= {
+      __proto__: null,
       the, internals, registry, handlers, viewIds, stores,
       placeOf: (self) => internals.placeOf?.(self),
     };
