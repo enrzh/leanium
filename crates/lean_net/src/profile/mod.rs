@@ -114,6 +114,7 @@ pub(crate) use diskcache::{site_of_key, site_of_url};
 pub(crate) use small::ProtoKind as ProtocolKind;
 
 use crate::body::Stored;
+use crate::cache::Validators;
 use crate::{AddressSpace, MemoryCookieJar};
 
 const LAYOUT_VERSION: u32 = 1;
@@ -299,7 +300,7 @@ enum Kind {
 
 enum Job {
     Store(Box<StoreJob>),
-    Refresh { partition: Option<String>, url: String, not_modified: Vec<(String, String)> },
+    Refresh { partition: Option<String>, url: String, asked: Validators, not_modified: Vec<(String, String)> },
     Dirty(Kind),
     /// Everything pending is written (the cache index too); `true`: and made durable (fsync).
     Flush(Sender<()>, bool),
@@ -940,15 +941,15 @@ impl Profile {
     }
 
     /// A `304` for a cached entry: update the disk entry in the background.
-    pub(crate) fn disk_refresh_async(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)]) {
+    pub(crate) fn disk_refresh_async(&self, partition: Option<&str>, url: &str, asked: &Validators, not_modified: &[(String, String)]) {
         if self.st().mode == ProfileMode::ReadWrite && self.st().disk.is_some() {
-            self.st().send(Job::Refresh { partition: partition.map(str::to_string), url: url.to_string(), not_modified: not_modified.to_vec() });
+            self.st().send(Job::Refresh { partition: partition.map(str::to_string), url: url.to_string(), asked: asked.clone(), not_modified: not_modified.to_vec() });
         }
     }
 
     /// Like [`disk_refresh_async`](Self::disk_refresh_async) but at once, returning the updated response.
-    pub(crate) fn disk_refresh_now(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)]) -> Option<Stored> {
-        self.st().disk.as_ref()?.refresh(partition, url, not_modified, unix_now(), true)
+    pub(crate) fn disk_refresh_now(&self, partition: Option<&str>, url: &str, asked: &Validators, not_modified: &[(String, String)]) -> Option<Stored> {
+        self.st().disk.as_ref()?.refresh(partition, url, asked, not_modified, unix_now(), true)
     }
 
     /// Number of entries in the disk cache index.
@@ -1050,9 +1051,9 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
                 }
                 st.pending.fetch_sub(j.cost(), Ordering::Relaxed);
             }
-            Some(Job::Refresh { partition, url, not_modified }) => {
+            Some(Job::Refresh { partition, url, asked, not_modified }) => {
                 if let Some(d) = &st.disk {
-                    d.refresh(partition.as_deref(), &url, &not_modified, unix_now(), false);
+                    d.refresh(partition.as_deref(), &url, &asked, &not_modified, unix_now(), false);
                     index_due.get_or_insert(now + index_every);
                 }
             }

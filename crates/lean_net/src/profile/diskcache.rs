@@ -58,6 +58,7 @@ use url::Url;
 use super::bin::{hash64, seal, unseal, Rd, Wr};
 use super::fsutil::{atomic_write_mkdir, atomic_write_parts_mkdir, create_private_dir, open_private_rw, read_capped_pages, TMP_PREFIX};
 use crate::body::Stored;
+use crate::cache::Validators;
 use crate::{registrable_domain, AddressSpace, Response};
 
 const ENTRY_MAGIC: &[u8; 4] = b"LNE1";
@@ -595,7 +596,10 @@ impl DiskTier {
     /// A `304` arrived for the entry: merge its headers, recompute freshness, and rewrite the
     /// head (the body bytes are copied as they are). With `want` the updated response is
     /// returned. `None` if there is no usable entry.
-    pub(crate) fn refresh(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)], now: u64, want: bool) -> Option<Stored> {
+    ///
+    /// `asked` is what the request had: the answer is about that response only. The entry can be
+    /// an older one, if the newer one was not written; it goes then.
+    pub(crate) fn refresh(&self, partition: Option<&str>, url: &str, asked: &Validators, not_modified: &[(String, String)], now: u64, want: bool) -> Option<Stored> {
         if !self.writable {
             return None;
         }
@@ -610,9 +614,14 @@ impl DiskTier {
         if parsed.head.url != url || parsed.head.partition.as_deref() != partition {
             return None;
         }
+        if Validators::from_headers(&parsed.head.headers) != *asked {
+            lock(&self.idx).remove(hash);
+            let _ = fs::remove_file(&path);
+            return None;
+        }
         crate::cache::merge_not_modified(&mut parsed.head.headers, not_modified);
         let fresh = crate::cache::policy(&parsed.head.headers, std::time::UNIX_EPOCH + Duration::from_secs(now)).map_or(Duration::ZERO, |p| p.fresh_for);
-        let validators = crate::cache::Validators::from_headers(&parsed.head.headers);
+        let validators = Validators::from_headers(&parsed.head.headers);
         if fresh.is_zero() && validators.is_empty() {
             lock(&self.idx).remove(hash);
             let _ = fs::remove_file(&path);
@@ -1447,6 +1456,26 @@ mod tests {
         }
     }
 
+    fn asked(etag: &str) -> Validators {
+        Validators { etag: Some(etag.into()), last_modified: None }
+    }
+
+    #[test]
+    fn a_304_for_a_newer_response_drops_the_older_entry() {
+        let dir = scratch("stale");
+        let t = DiskTier::open(dir.join("cache"), 9, 1 << 30, 1 << 20, true);
+        let mut c = Compressor::new();
+        let url = "https://a.example/x";
+        let fresh = [("cache-control".to_string(), "max-age=900".to_string())];
+        assert!(t.put(&job(None, url, b"old", "text/plain"), &mut c, 1000));
+        let r = t.refresh(None, url, &asked("\"x\""), &fresh, 2000, true);
+        assert!(r.is_some_and(|r| r.body[..] == *b"old"));
+        // The body that goes with "y" was too large for the queue.
+        assert!(t.refresh(None, url, &asked("\"y\""), &fresh, 2000, true).is_none());
+        assert!(t.get(None, url, &|_| None, 2000).is_none() && t.len() == 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_snapshot_forgets_the_names_of_sites_that_are_gone() {
         let dir = scratch("names");
@@ -1521,7 +1550,7 @@ mod tests {
         p.head.raw_len = u64::MAX / 2;
         fs::write(&path, &write_entry(&p.head, &good[p.body_at..])[..]).unwrap();
         assert!(t.get(Some("https://p.example"), "https://a.example/x", &none, 1000).is_none());
-        let _ = t.refresh(Some("https://p.example"), "https://a.example/x", &[("etag".into(), "\"y\"".into())], 1000, true);
+        let _ = t.refresh(Some("https://p.example"), "https://a.example/x", &asked("\"x\""), &[("etag".into(), "\"y\"".into())], 1000, true);
 
         // An index whose counter is at the top is rejected, a later insert cannot overflow it.
         let mut idx = Index::default();

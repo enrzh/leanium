@@ -1585,16 +1585,16 @@ impl Client {
                 }
             }
             let status = hop.head.status;
-            if conditional && status == 304 {
+            if let (true, 304, Some(asked)) = (conditional, status, &stale) {
                 let merged = self.cache().refresh(&cache_key, &hop.head.headers, SystemTime::now(), Instant::now());
                 let merged = match merged {
                     Some(m) => {
                         if req.disk_cache {
-                            self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, &hop.head.headers);
+                            self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, asked, &hop.head.headers);
                         }
                         Some(m)
                     }
-                    None if req.disk_cache => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, &hop.head.headers),
+                    None if req.disk_cache => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, asked, &hop.head.headers),
                     None => None,
                 };
                 if let Some(mut r) = merged {
