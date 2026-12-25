@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use lean_sys::video::{Decoder, Picture};
+use lean_decode::video::{Decoder, Picture};
 
 use crate::fmp4::Demuxer;
 use crate::mp4::{Track, Video};

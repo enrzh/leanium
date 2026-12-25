@@ -8,11 +8,11 @@ for JavaScript. It is early (version 0.0.1) and runs on macOS only. See
 
 ## Build
 
-    cargo build --release -p lean_shell -p lean_window
+    cargo build --release -p lean_shell -p lean_window -p lean_decode
 
 On a machine with a shared target directory, use your own:
 
-    CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<name> cargo build -j 3 --release -p lean_shell -p lean_window
+    CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<name> cargo build -j 3 --release -p lean_shell -p lean_window -p lean_decode
 
 This produces two binaries in `<target>/release/`: `leanium` (headless) and
 `leanium-window`. The first build downloads and unpacks V8 through the `v8`

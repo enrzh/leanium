@@ -1,6 +1,7 @@
 //! The players of `<audio>`, `<video>` and `new Audio()`: `lean_js` says what
 //! is wanted, this fetches the file through the gate of every sub-resource and
-//! one thread for the whole process decodes and plays it with `lean_sys`.
+//! one thread for the whole process plays it with `lean_sys`; `lean_decode` has it
+//! decoded in fenced processes.
 //! Neither the thread nor the decoders of the system exist before the first
 //! player. No player of the system ever gets a URL.
 //!
@@ -18,12 +19,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::NodeId;
+use lean_decode::audio::Decoder;
 use lean_js::{
     MediaFailure, MediaId, MediaPreload, MediaReadiness, MediaRequest, MediaSupport, MediaUpdate,
 };
 use lean_net::{CancelHandle, Client};
 use lean_style::Url;
-use lean_sys::audio::{Decoder, Speaker};
+use lean_sys::audio::Speaker;
 
 use crate::controls::State;
 use crate::film::{Film, Frame};

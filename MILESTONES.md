@@ -144,7 +144,7 @@ with this state. The lists are those known on 25 December 2026, not a full audit
 
 `tools/lt` builds `leanium-tools` on first use (needs Blood, see `tools/README.md`) and runs it. Build the engine first:
 
-    CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<name> cargo build -j 3 --release -p lean_shell -p lean_window
+    CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<name> cargo build -j 3 --release -p lean_shell -p lean_window -p lean_decode
     cargo test -p <crate>
 
 - `tools/lt refcheck record DIR` then `tools/lt refcheck compare DIR --leanium NEW`: draws the 41 reference pages and the bench snapshots and says whether anything is drawn differently. Exit 1 on a difference.
