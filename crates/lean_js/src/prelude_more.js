@@ -506,6 +506,10 @@
       .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
     const hexOf = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
+    // What script may not have is read from the private fields only: a page can
+    // replace the getters of a key, and the methods of arrays.
+    let keyFor;
+    let detailsOf;
     class CryptoKey {
       #type; #extractable; #algorithm; #usages; #bytes;
       constructor(key, type, extractable, algorithm, usages, bytes) {
@@ -517,12 +521,15 @@
         this.#bytes = bytes;
       }
       static {
-        internals.keyFor = (key, name, usage) => {
+        keyFor = (key, name, usage) => {
           if (typeof key !== 'object' || key === null || !(#bytes in key)) throw new TypeError('the key is not a CryptoKey');
           if (name !== null && key.#algorithm.name !== name) fail('InvalidAccessError', `the key is not for ${name}`);
-          if (usage !== null && !key.#usages.includes(usage)) fail('InvalidAccessError', `the key is not for '${usage}'`);
+          let allowed = usage === null;
+          for (let i = 0; !allowed && i < key.#usages.length; i++) allowed = key.#usages[i] === usage;
+          if (!allowed) fail('InvalidAccessError', `the key is not for '${usage}'`);
           return key.#bytes;
         };
+        detailsOf = (key) => ({ __proto__: null, extractable: key.#extractable, algorithm: key.#algorithm, usages: key.#usages });
       }
       get type() { return this.#type; }
       get extractable() { return this.#extractable; }
@@ -553,7 +560,7 @@
       const iv = input(algorithm.iv);
       if (iv.length !== 12 && iv.length !== 16) fail('NotSupportedError', 'only vectors of 12 or 16 bytes are supported');
       const more = algorithm.additionalData === undefined ? new Uint8Array() : input(algorithm.additionalData);
-      const bytes = internals.keyFor(key, 'AES-GCM', encrypt ? 'encrypt' : 'decrypt');
+      const bytes = keyFor(key, 'AES-GCM', encrypt ? 'encrypt' : 'decrypt');
       return (lent.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
     };
 
@@ -590,11 +597,12 @@
         return new CryptoKey(only, 'public', extractable, { name, namedCurve: CURVES[curve] }, all, point);
       }
       async exportKey(format, key) {
-        const bytes = internals.keyFor(key, null, null);
-        if (!key.extractable) fail('InvalidAccessError', 'the key is not extractable');
-        const { name, namedCurve, hash, length } = key.algorithm;
+        const bytes = keyFor(key, null, null);
+        const { extractable, algorithm, usages } = detailsOf(key);
+        if (!extractable) fail('InvalidAccessError', 'the key is not extractable');
+        const { name, namedCurve, hash, length } = algorithm;
         if (format === 'raw') return bytes.slice().buffer;
-        const common = { key_ops: [...key.usages], ext: true };
+        const common = { key_ops: [...usages], ext: true };
         if (format === 'jwk' && name === 'ECDSA') {
           const middle = (bytes.length + 1) / 2;
           return { kty: 'EC', crv: namedCurve, x: toBase64Url(bytes.subarray(1, middle)), y: toBase64Url(bytes.subarray(middle)), ...common };
@@ -617,17 +625,17 @@
       }
       async sign(algorithm, key, data) {
         nameOf(['HMAC'], algorithm, 'algorithm');
-        const bytes = internals.keyFor(key, 'HMAC', 'sign');
-        return lent.hmac(hashOf(key.algorithm.hash), bytes, input(data)).buffer;
+        const bytes = keyFor(key, 'HMAC', 'sign');
+        return lent.hmac(hashOf(detailsOf(key).algorithm.hash), bytes, input(data)).buffer;
       }
       async verify(algorithm, key, signature, data) {
         const name = nameOf(['HMAC', 'ECDSA'], algorithm, 'algorithm');
-        const bytes = internals.keyFor(key, name, 'verify');
+        const bytes = keyFor(key, name, 'verify');
         const given = input(signature);
         if (name === 'ECDSA') {
-          return lent.ecdsaVerify(CURVES.indexOf(key.algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
+          return lent.ecdsaVerify(CURVES.indexOf(detailsOf(key).algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
         }
-        const right = lent.hmac(hashOf(key.algorithm.hash), bytes, input(data));
+        const right = lent.hmac(hashOf(detailsOf(key).algorithm.hash), bytes, input(data));
         // Takes the same time wherever they differ.
         let different = right.length ^ given.length;
         for (let i = 0; i < right.length; i++) different |= right[i] ^ given[i];
