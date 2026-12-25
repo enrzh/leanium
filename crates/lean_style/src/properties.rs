@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
-use crate::anchor::{self as a, AnchorScope, PositionAnchor, PositionArea};
+use crate::anchor::{self as a, AnchorScope, PositionAnchor, PositionArea, TryOption};
 use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
@@ -806,6 +806,12 @@ longhands! {
         "position-anchor" position_anchor: PositionAnchor = PositionAnchor::Normal, PositionAnchor, a::position_anchor;
         /// Where around the anchor the box goes.
         "position-area" position_area: PositionArea = PositionArea::NONE, PositionArea, a::position_area;
+        /// When the box does not show, because of its anchor or of its size.
+        "position-visibility" position_visibility: PositionVisibility = PositionVisibility::NONE, PositionVisibility, x::position_visibility;
+        /// Which of the places that are tried comes first.
+        "position-try-order" position_try_order: PositionTryOrder = PositionTryOrder::Normal, PositionTryOrder, a::position_try_order;
+        /// Other places to try if the box does not fit.
+        "position-try-fallbacks" position_try_fallbacks: List<TryOption> = List::EMPTY, PositionTryFallbacks, a::position_try_fallbacks;
     }
 
     ;
@@ -905,7 +911,7 @@ const CENTER: Position2D = Position2D {
 
 /// A set of longhands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IdSet([u64; 5]);
+pub(crate) struct IdSet([u64; 6]);
 
 impl IdSet {
     pub fn add(&mut self, id: PropertyId) {
@@ -1264,4 +1270,4 @@ impl ComputedStyle {
 // Every declaration has one: what is larger needs a box.
 const _: () = assert!(size_of::<Value>() <= 40);
 // All of them fit into an `IdSet`.
-const _: () = assert!(PropertyId::ALL.len() <= 5 * 64);
+const _: () = assert!(PropertyId::ALL.len() <= 6 * 64);

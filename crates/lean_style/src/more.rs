@@ -87,6 +87,10 @@ macro_rules! word_sets {
 }
 
 word_sets! {
+    /// `position-visibility`.
+    PositionVisibility(position_visibility) {
+        "always", alone [], ["anchor-valid"], ["anchor-visible"], ["no-overflow"]
+    }
     /// `font-variant-ligatures`.
     LigatureSet(ligatures) {
         "normal", alone ["none"],

@@ -5090,3 +5090,70 @@ fn aligned_to_the_middle_of_anchors() {
         "anchor-name: --a; position-anchor: --a; align-self: center"
     ));
 }
+
+#[test]
+fn places_to_try() {
+    let computed = |css: &str, property: &str| property_value(&inline(css), property).unwrap();
+    for (property, value, want) in [
+        ("position-visibility", "always", "always"),
+        (
+            "position-visibility",
+            "no-overflow anchor-valid",
+            "anchor-valid no-overflow",
+        ),
+        ("position-try-order", "MOST-WIDTH", "most-width"),
+        ("position-try-fallbacks", "none", "none"),
+        (
+            "position-try-fallbacks",
+            "flip-inline flip-block --Foo, flip-x",
+            "--Foo flip-inline flip-block, flip-x",
+        ),
+        (
+            "position-try-fallbacks",
+            "top left, flip-start",
+            "left top, flip-start",
+        ),
+        ("position-try", "normal flip-block", "flip-block"),
+        (
+            "position-try",
+            "most-height --a, top",
+            "most-height --a, top",
+        ),
+    ] {
+        let has = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(has, want, "{property}: {value}");
+    }
+    let css = "position-try: most-width inline-end block-start, --a flip-y";
+    assert_eq!(computed(css, "position-try-order"), "most-width");
+    assert_eq!(
+        computed(css, "position-try-fallbacks"),
+        "start end, --a flip-y"
+    );
+    for (property, value) in [
+        ("position-visibility", "always no-overflow"),
+        ("position-visibility", "no-overflow no-overflow"),
+        ("position-try-order", "none"),
+        ("position-try-fallbacks", "none, flip-x"),
+        ("position-try-fallbacks", "flip-x flip-x"),
+        ("position-try-fallbacks", "--a --b"),
+        ("position-try-fallbacks", "--a top"),
+        ("position-try-fallbacks", "top flip-x"),
+        ("position-try", "most-width"),
+        ("position-try", "flip-x most-width"),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}: {value}");
+    }
+    assert!(!supports_property("position-try", "flip-x"));
+
+    let html = "<style>@position-try --a { top: 1px }\
+         @media print { @position-try --b { top: 1px } }\
+         @position-try c { top: 1px } @position-try --d --e { top: 1px }\
+         @position-try --f {}</style>";
+    let doc = parse_html(html.as_bytes(), Some("utf-8"));
+    let cx = StyleContext::new(800.0, 600.0);
+    let all = collect_sheets(&doc, &cx).position_tries(&cx);
+    let all: Vec<_> = all.iter().map(|t| (&*t.name, t.is_empty())).collect();
+    assert_eq!(all, [("--a", false), ("--f", true)]);
+}

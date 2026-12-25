@@ -178,6 +178,10 @@ pub(crate) fn shorthand_value(s: &ComputedStyle, short: Shorthand) -> Option<Str
             }
             _ => return None,
         },
+        S::PositionTry => {
+            let all = each()?;
+            words(&[(&all[0], "normal"), (&all[1], "")], "")
+        }
         S::Container => {
             let all = each()?;
             match all[1] == "normal" {

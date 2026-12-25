@@ -70,7 +70,10 @@ mod within;
 mod wpt_values;
 mod zoom;
 
-pub use anchor::{AnchorFn, AnchorPart, AnchorScope, AreaSpan, Lines, PositionAnchor, PositionArea};
+pub use anchor::{
+    AnchorFn, AnchorPart, AnchorScope, AreaSpan, Lines, PositionAnchor, PositionArea, PositionTry,
+    TryFlip, TryOption,
+};
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,
     AnimationInfo, AnimationSource, Composited, PlayState, ReplaceState, Tick,
@@ -89,7 +92,7 @@ pub use more::{
     ClipMargin, ColorSchemes, DecorationInset, EastAsianSet, EmphasisPosition, EmphasisStyle,
     FloatShape, FontPalette, FontSetting, FontSizeAdjust, HangingSet, HyphenLimits, ImageRepeat,
     ImageSide, ImageSides, ImageSlice, LigatureSet, NumericSet, OffsetPath, OffsetPosition,
-    OffsetRotate, TextBoxEdge, TextSizeAdjust, TouchAction,
+    OffsetRotate, PositionVisibility, TextBoxEdge, TextSizeAdjust, TouchAction,
 };
 pub use motion::{
     AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, RangeEdge,

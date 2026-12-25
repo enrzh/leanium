@@ -10,6 +10,7 @@ use cssparser::{
 use selectors::SelectorList;
 use url::Url;
 
+use crate::anchor::PositionTry;
 use crate::counter_style::CounterStyle;
 use crate::declarations::{parse_declaration, parse_frame, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
@@ -50,6 +51,8 @@ pub struct Stylesheet {
     /// `@counter-style` rules.
     pub(crate) counter_styles: Vec<(u32, CounterStyle)>,
     pub(crate) keyframes: Vec<(u32, Rc<Keyframes>)>,
+    /// `@position-try` rules.
+    pub(crate) position_tries: Vec<(u32, Rc<PositionTry>)>,
     /// `@property` rules.
     pub(crate) properties: Vec<(u32, Registered)>,
     pub(crate) dropped: Counter,
@@ -220,6 +223,12 @@ impl Stylesheet {
             + self.counter_styles.capacity() * size_of::<(u32, CounterStyle)>()
             + self.keyframes.capacity()
                 * (size_of::<(u32, Rc<Keyframes>)>() + size_of::<Keyframes>())
+            + self.position_tries.capacity() * size_of::<(u32, Rc<PositionTry>)>()
+            + self
+                .position_tries
+                .iter()
+                .map(|t| t.1.bytes())
+                .sum::<usize>()
             + self.properties.capacity() * size_of::<(u32, Registered)>()
     }
 
@@ -299,6 +308,7 @@ enum AtRule {
     Import(ImportRule, bool),
     FontFace,
     CounterStyle(Rc<str>),
+    PositionTry(Rc<str>),
     Keyframes(Rc<str>),
     Property(Rc<str>),
     /// `@property` in its short form.
@@ -568,6 +578,12 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 };
                 self.sheet.counter_styles.push((self.condition, style));
             }
+            AtRule::PositionTry(name) => {
+                let rule = PositionTry::new(name, parse_frame(input, &mut self.builder));
+                self.sheet
+                    .position_tries
+                    .push((self.condition, Rc::new(rule)));
+            }
             AtRule::Keyframes(name) => {
                 let mut frames = KeyframesParser {
                     frames: vec![],
@@ -712,6 +728,9 @@ impl SheetParser<'_> {
         if is("counter-style") {
             return Ok(AtRule::CounterStyle(CounterStyle::parse_name(input)?));
         }
+        if is("position-try") {
+            return Ok(AtRule::PositionTry(crate::anchor::dashed_name(input)?));
+        }
         if is("property") {
             let name = input.expect_ident_cloned()?;
             if !name.starts_with("--") {
@@ -734,6 +753,7 @@ impl SheetParser<'_> {
                 && self.sheet.font_faces.is_empty()
                 && self.sheet.keyframes.is_empty()
                 && self.sheet.counter_styles.is_empty()
+                && self.sheet.position_tries.is_empty()
                 && self.sheet.conditions.len() == 1
                 && !self.nested;
             if !first {
@@ -752,6 +772,7 @@ impl SheetParser<'_> {
                 && self.sheet.font_faces.is_empty()
                 && self.sheet.keyframes.is_empty()
                 && self.sheet.counter_styles.is_empty()
+                && self.sheet.position_tries.is_empty()
                 && self.sheet.conditions.len() == 1
                 && self.namespaces.default.is_none()
                 && self.namespaces.prefixes.is_empty()

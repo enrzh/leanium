@@ -495,6 +495,8 @@ const AWAITED: &[&str] = &[
     "hanging-punctuation",
     "mask-border",
     "offset",
+    "position-try",
+    "position-visibility",
     "shape-image-threshold",
     "text-decoration-inset",
     "text-emphasis",

@@ -615,6 +615,9 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         AnchorScope(v) => v.to_css();
         PositionAnchor(v) => v.to_css();
         PositionArea(v) => v.to_css();
+        PositionVisibility(v) => v.to_css();
+        PositionTryOrder(v) => v.as_str().into();
+        PositionTryFallbacks(v) => crate::anchor::fallbacks_text(&v);
         ViewTransitionName(v) => v.map_or("none".into(), |v| ident(&v));
         Perspective(v) => v.map_or("none".into(), px);
         BackgroundBlendMode(v) => keywords!(v, "normal");

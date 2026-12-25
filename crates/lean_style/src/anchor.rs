@@ -2,18 +2,21 @@
 //! anchor, and where it is, only layout knows.
 
 use std::hash::{Hash, Hasher};
+use std::mem::size_of;
 use std::rc::Rc;
 
 use cssparser::Parser;
 
 use crate::calc::linear;
+use crate::declarations::Block;
 use crate::map::StyleMap;
+use crate::more::PositionVisibility;
 use crate::parse::{err, finite, to_lp, try_ident, try_word, Cx, Res};
 use crate::properties::{ComputedStyle, PropertyId};
 use crate::serialize::ident;
 use crate::values::{
     Align, AnchorSide, AnchorSize, CalcNode, Direction, Field, LengthOrAuto, LengthPercentage,
-    List, Size, SizeBasis, WritingMode,
+    List, PositionTryOrder, Size, SizeBasis, WritingMode,
 };
 
 /// Names in one `anchor-name` or `anchor-scope`; nobody has as many.
@@ -407,10 +410,172 @@ pub(crate) fn position_area(input: &mut Parser, _: &Cx) -> Res<PositionArea> {
     specified_area(input).map(PositionArea::computed)
 }
 
-/// A valid `position-area` as `element.style` shows it.
-pub(crate) fn area_text(text: &str) -> Option<String> {
-    let area = specified_area(&mut Parser::new(text)).ok()?;
-    Some(area.to_css())
+/// A valid value of one of the properties here that `element.style` shows in
+/// another order than it was written in. `None` for others.
+pub(crate) fn specified_text(property: &str, text: &str) -> Option<String> {
+    let input = &mut Parser::new(text);
+    match property {
+        "position-area" => specified_area(input).ok().map(PositionArea::to_css),
+        "position-visibility" => {
+            // Nothing in it depends on an element.
+            let mut all = PositionVisibility::default();
+            while all.add(input) {}
+            Some(all.to_css())
+        }
+        "position-try-order" | "position-try-fallbacks" | "position-try" => {
+            let order = try_ident(input, PositionTryOrder::from_keyword);
+            // It need not be said in the shorthand.
+            let order = order
+                .filter(|o| property == "position-try-order" || *o != PositionTryOrder::Normal);
+            let order = order.map(|o| o.as_str().to_owned());
+            let rest = match input.is_exhausted() {
+                true => None,
+                false => Some(fallbacks_text(&fallbacks(input, specified_area).ok()?)),
+            };
+            let all: Vec<String> = order.into_iter().chain(rest).collect();
+            Some(all.join(" "))
+        }
+        _ => None,
+    }
+}
+
+// ----- position-try -----
+
+/// How an option of `position-try-fallbacks` turns the place around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TryFlip {
+    /// `flip-block`: the ends of the block axis.
+    Block,
+    /// `flip-inline`.
+    Inline,
+    /// `flip-start`: the two axes.
+    Start,
+    /// `flip-x`: left and right.
+    X,
+    /// `flip-y`.
+    Y,
+}
+
+const FLIPS: [(&str, TryFlip); 5] = [
+    ("flip-block", TryFlip::Block),
+    ("flip-inline", TryFlip::Inline),
+    ("flip-start", TryFlip::Start),
+    ("flip-x", TryFlip::X),
+    ("flip-y", TryFlip::Y),
+];
+
+/// One of `position-try-fallbacks`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TryOption {
+    /// Another `position-area`.
+    Area(PositionArea),
+    /// The `@position-try` rule with a name, turned around, or without one
+    /// the style itself. One of the two is there, and no flip is twice.
+    Rule(Option<Rc<str>>, Box<[TryFlip]>),
+}
+
+impl TryOption {
+    fn to_css(&self) -> String {
+        match self {
+            TryOption::Area(area) => area.to_css(),
+            TryOption::Rule(name, flips) => {
+                let word = |f: &TryFlip| FLIPS.iter().find(|w| w.1 == *f).map_or("", |w| w.0);
+                let name = name.as_deref().map(ident);
+                let all = name.into_iter().chain(flips.iter().map(|f| word(f).into()));
+                all.collect::<Vec<String>>().join(" ")
+            }
+        }
+    }
+}
+
+impl Field for TryOption {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
+    }
+    fn heap(&self) -> usize {
+        match self {
+            TryOption::Rule(name, flips) => name.heap() + flips.len(),
+            TryOption::Area(_) => 0,
+        }
+    }
+}
+
+pub(crate) fn fallbacks_text(all: &[TryOption]) -> String {
+    match all.is_empty() {
+        true => "none".into(),
+        false => crate::serialize::all(all, ", ", TryOption::to_css),
+    }
+}
+
+fn fallbacks(
+    input: &mut Parser,
+    area: impl Fn(&mut Parser) -> Res<PositionArea>,
+) -> Res<List<TryOption>> {
+    if try_word(input, "none") {
+        return Ok(List::EMPTY);
+    }
+    let all = input.parse_comma_separated(|i| {
+        let (mut name, mut flips) = (None, Vec::<TryFlip>::new());
+        loop {
+            if name.is_none() {
+                name = i.try_parse(dashed_name).ok();
+                if name.is_some() {
+                    continue;
+                }
+            }
+            let flip = |s: &str| FLIPS.iter().find(|f| s.eq_ignore_ascii_case(f.0));
+            match try_ident(i, flip) {
+                Some((_, f)) if flips.contains(f) => return err(),
+                Some((_, f)) => flips.push(*f),
+                None => break,
+            }
+        }
+        if name.is_some() || !flips.is_empty() {
+            return Ok(TryOption::Rule(name, flips.into()));
+        }
+        match area(i)? {
+            PositionArea::NONE => err(),
+            area => Ok(TryOption::Area(area)),
+        }
+    })?;
+    match all.len() > MAX_NAMES {
+        true => err(),
+        false => Ok(all.into()),
+    }
+}
+
+pub(crate) fn position_try_fallbacks(input: &mut Parser, cx: &Cx) -> Res<List<TryOption>> {
+    fallbacks(input, |i| position_area(i, cx))
+}
+
+pub(crate) fn position_try_order(input: &mut Parser, _: &Cx) -> Res<PositionTryOrder> {
+    crate::parse::ident(input, PositionTryOrder::from_keyword)
+}
+
+/// A `@position-try` rule: declarations for a place to try.
+#[derive(Debug)]
+pub struct PositionTry {
+    /// What `position-try-fallbacks` calls it.
+    pub name: Rc<str>,
+    /// Everything in it that is valid. Only insets, margins, sizes,
+    /// `align-self`, `justify-self`, `position-anchor` and `position-area` may
+    /// be applied.
+    block: Block,
+}
+
+impl PositionTry {
+    pub(crate) fn new(name: Rc<str>, block: Block) -> PositionTry {
+        PositionTry { name, block }
+    }
+
+    /// Whether it has no declarations.
+    pub fn is_empty(&self) -> bool {
+        self.block.is_empty()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<PositionTry>() + self.name.len() + self.block.bytes()
+    }
 }
 
 // ----- the functions -----

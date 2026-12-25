@@ -122,6 +122,7 @@ shorthands! {
     ShortLineClamp "line-clamp" => [LineClamp, BlockEllipsis, Continue];
     OldLineClamp "-webkit-line-clamp" => [LineClamp, BlockEllipsis, Continue];
     TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
+    PositionTry "position-try" => [PositionTryOrder, PositionTryFallbacks];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
@@ -814,6 +815,15 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 false => ContainerType::Normal,
             };
             out.push(Value::ContainerType(kind));
+            Ok(())
+        }
+        S::PositionTry => {
+            let order = i.try_parse(|i| crate::anchor::position_try_order(i, cx));
+            out.push(Value::PositionTryOrder(
+                order.unwrap_or(PositionTryOrder::Normal),
+            ));
+            let all = crate::anchor::position_try_fallbacks(i, cx)?;
+            out.push(Value::PositionTryFallbacks(all));
             Ok(())
         }
         S::ShortLineClamp | S::OldLineClamp => {

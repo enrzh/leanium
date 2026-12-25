@@ -209,6 +209,11 @@ keywords! {
     PrintColorAdjust { Economy = "economy", Exact = "exact", }
     /// `forced-color-adjust`.
     ForcedColorAdjust { Auto = "auto", None = "none", PreserveParentColor = "preserve-parent-color", }
+    /// `position-try-order`.
+    PositionTryOrder {
+        Normal = "normal", MostWidth = "most-width", MostHeight = "most-height",
+        MostBlockSize = "most-block-size", MostInlineSize = "most-inline-size",
+    }
     /// A side in `anchor()`.
     AnchorSide {
         Inside = "inside", Outside = "outside", Top = "top", Left = "left", Right = "right", Bottom = "bottom",
