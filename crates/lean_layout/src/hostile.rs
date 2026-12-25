@@ -696,3 +696,38 @@ fn nested_containers_are_not_laid_out_exponentially_often() {
     }
     assert!(slow.is_empty(), "{}", slow.join("\n"));
 }
+
+/// Every subgrid has all lines of the grid around it for itself.
+#[test]
+fn very_many_lines_of_subgrids() {
+    let sub = |id: &str, inside: &str| {
+        format!(
+            "<div id={id} style='grid-column:1/-1;display:grid;\
+             grid-template-columns:subgrid'>{inside}</div>"
+        )
+    };
+    let html = format!(
+        "<div style='display:grid;width:4000px;gap:0 1px;\
+         grid-template-columns:repeat(1000,1px 1px 1px 1px)'>{}{}{}</div>",
+        sub("a", "<b id=x style='grid-column:-2'></b>"),
+        sub("", "").repeat(500),
+        sub(
+            "z",
+            "<b id=y style='grid-column:3'></b><b id=v style='grid-column:-2'></b>"
+        )
+    );
+    let p = page(&html);
+    let shared = &p.out.tree.shared;
+    let lines: usize = (shared.values())
+        .filter_map(|s| s.columns.as_ref())
+        .map(|l| l.sizes.len())
+        .sum();
+    // There is less room in tests. Some always have a few.
+    assert!((50_000..=110_000).contains(&lines), "{lines}");
+    assert!(p.out.tree.memory() > lines * 28);
+    // The first ones are whole. In the others the last track is the rest.
+    assert_eq!((p.rect("x").x, p.rect("x").width), (7_998.0, 1.0));
+    assert_eq!((p.rect("y").x, p.rect("y").width), (4.0, 1.0));
+    assert_eq!((p.rect("v").x, p.rect("v").width), (30.0, 7_969.0));
+    assert_eq!(p.rect("a").width, p.rect("z").width);
+}

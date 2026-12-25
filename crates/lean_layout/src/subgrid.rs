@@ -6,6 +6,7 @@
 //! items of subgrids; the rows likewise; and then everything, while each
 //! subgrid gets the tracks it covers as a fixed template.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_style::{
@@ -19,6 +20,11 @@ use crate::engine::{finite, Engine};
 use crate::flex::{
     add_names, cut_names, template_of, Items, Name, Style, GHOSTS, MAX_AREAS, MAX_NAME, MAX_NAMES,
 };
+
+/// The most lines that all subgrids of a page keep together, 28 bytes each
+/// without names. A subgrid gets what is left, and always a few.
+const MAX_LINES: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
+const FEW_LINES: usize = 16;
 
 /// The part of a grid's lines that a subgrid covers, in its own order.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +43,23 @@ pub struct Shared {
     pub rows: Option<Lines>,
 }
 
+impl Shared {
+    /// How many lines there are along an axis.
+    fn lines(&self, axis: usize) -> usize {
+        let lines = if axis == 0 { &self.columns } else { &self.rows };
+        lines.as_ref().map_or(0, |l| l.sizes.len())
+    }
+
+    pub fn bytes(&self) -> usize {
+        let of = |l: &Lines| {
+            let names = |n: &Vec<Name>| size_of::<Vec<Name>>() + n.capacity() * size_of::<Name>();
+            l.sizes.capacity() * 4 + l.names.iter().map(names).sum::<usize>()
+        };
+        let lines = self.columns.iter().chain(&self.rows);
+        size_of::<Shared>() + 32 + lines.map(of).sum::<usize>()
+    }
+}
+
 /// Takes the place of an item of a subgrid while the tracks are sized.
 #[derive(Clone, Copy, Debug)]
 pub struct Ghost {
@@ -53,6 +76,15 @@ pub struct Ghost {
 pub struct Slot {
     pub rows: (usize, usize),
     pub columns: (usize, usize),
+}
+
+/// What [`Engine::most_lines`] has given away.
+#[derive(Default)]
+pub struct Given {
+    /// By subgrid and axis.
+    known: HashMap<(u32, usize), usize>,
+    /// All of them. `None` until somebody asks.
+    used: Option<usize>,
 }
 
 /// Areas along one axis: name, first and last line, counted from 1.
@@ -530,6 +562,36 @@ impl Engine<'_> {
         free(a) && free(z)
     }
 
+    /// How many of the `n` tracks that a subgrid covers it gets for itself. If
+    /// that is not all, the last one stands for the rest. The answer does not
+    /// get less for the same subgrid.
+    fn most_lines(&mut self, id: u32, axis: usize, n: usize) -> usize {
+        if n <= FEW_LINES {
+            return n;
+        }
+        let known = self.lines.known.get(&(id, axis)).copied();
+        let mut most = known.unwrap_or(0);
+        if n > most {
+            let shared = &self.t.shared;
+            let old = || {
+                shared
+                    .values()
+                    .map(|s| s.lines(0) + s.lines(1))
+                    .sum::<usize>()
+            };
+            let used = self.lines.used.get_or_insert_with(old);
+            if known.is_none() {
+                // What it has from before is replaced.
+                *used -= shared.get(&id).map_or(0, |s| s.lines(axis)).min(*used);
+            }
+            let more = (n - most).min(MAX_LINES.saturating_sub(*used));
+            *used += more;
+            most = (most + more).max(FEW_LINES);
+            self.lines.known.insert((id, axis), most);
+        }
+        n.min(most)
+    }
+
     fn share(&mut self, id: u32, mut new: Shared) {
         // Each subgrid copies the names of the grid around it. If there are
         // many, each has only few: still 800 after 1,000 subgrids, and always
@@ -689,7 +751,7 @@ impl Engine<'_> {
         for &(i, c, takes) in &subs {
             // How many rows there are matters for its width.
             let rows = found.slots.get(i).filter(|_| takes[1]).map(|s| {
-                let n = s.rows.1 - s.rows.0;
+                let n = self.most_lines(c, 1, s.rows.1 - s.rows.0);
                 let names = own_names(&self.st(c).rare.grid_template_rows, n);
                 Lines {
                     sizes: vec![0.0; n],
@@ -977,11 +1039,25 @@ impl Engine<'_> {
 
     /// The lines of `axis` between the ones in `at`, as the subgrid `id` of
     /// the grid `outer` sees them.
-    fn lines_of(&self, outer: u32, id: u32, axis: &Axis, at: (usize, usize), k: usize) -> Lines {
-        let n = at.1 - at.0;
+    fn lines_of(
+        &mut self,
+        outer: u32,
+        id: u32,
+        axis: &Axis,
+        at: (usize, usize),
+        k: usize,
+    ) -> Lines {
+        let (n, end) = (self.most_lines(id, k, at.1 - at.0), at.1);
+        let at = (at.0, at.0 + n);
         let mut sizes: Vec<f32> = (at.0..at.1)
             .map(|i| axis.tracks.get(i).map_or(0.0, |t| (t.end - t.start).abs()))
             .collect();
+        if let (true, Some(size)) = (at.1 < end, sizes.last_mut()) {
+            // The last one goes on to the end, in either direction.
+            if let (Some(a), Some(z)) = (axis.tracks.get(at.1 - 1), axis.tracks.get(end - 1)) {
+                *size = (z.end - a.start).max(a.end - z.start);
+            }
+        }
         let gaps: Vec<f32> = (at.0..at.1 - 1).map(|i| axis.gap(i)).collect();
         let around = gaps.iter().copied().fold(0.0, f32::max);
         let around = if gaps.is_empty() {
@@ -1091,7 +1167,9 @@ impl Engine<'_> {
                 (&mut shared.rows, &real.rows),
             ] {
                 if let (Some(to), Some(from)) = (to, from) {
+                    let lines = to.names.len();
                     to.names = from.names.clone();
+                    to.names.resize(lines, Vec::new());
                 }
             }
         }
@@ -1247,6 +1325,11 @@ impl Engine<'_> {
         heights: Option<&Heights>,
         to: &mut Ghosts,
     ) {
+        let n = at.columns.1 - at.columns.0;
+        if self.most_lines(id, 0, n) < n {
+            // There are too many. The items take the room that there is.
+            return;
+        }
         self.bare(id, at.columns, ends, 0, to);
         let slots = self.inner_slots(id, at, ends, 0);
         let rows = match self.t.turns {
@@ -1333,6 +1416,10 @@ impl Engine<'_> {
 
     /// The same for rows. The subgrid already has its width.
     fn row_ghosts(&mut self, id: u32, at: Slot, ends: Ends, to: &mut Ghosts) {
+        let n = at.rows.1 - at.rows.0;
+        if self.most_lines(id, 1, n) < n {
+            return;
+        }
         self.bare(id, at.rows, ends, 1, to);
         let slots = self.inner_slots(id, at, ends, 1);
         // Its items at the heights they have by themselves.

@@ -628,6 +628,7 @@ impl Tree {
             + self.hidden.capacity() * 5
             + self.dots.capacity() * 13
             + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
+            + self.shared.values().map(|s| s.bytes()).sum::<usize>()
     }
 
     pub fn shrink(&mut self) {

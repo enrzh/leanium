@@ -412,6 +412,8 @@ pub struct Engine<'a> {
     /// What cells with a `rowspan` have cost in all tables so far: slots that
     /// were passed, and rows.
     pub spanned: (usize, usize),
+    /// The lines that subgrids have.
+    pub lines: crate::subgrid::Given,
     /// What is known about containers and those around them.
     pub nested: HashMap<u32, crate::flex::Nested>,
     pub pace: Option<Pace<'a>>,
@@ -479,6 +481,7 @@ impl<'a> Engine<'a> {
             scratch: Vec::new(),
             grids: HashMap::new(),
             spanned: (0, 0),
+            lines: Default::default(),
             nested: HashMap::new(),
             pace: None,
             clamp: None,
