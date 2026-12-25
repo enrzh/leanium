@@ -619,9 +619,9 @@ impl JsRuntime {
         });
     }
 
-    /// As [`JsRuntime::each_covered`], but after an interrupt the other documents
-    /// have to wait. They are the first ones the next time, so that none can
-    /// keep the others from their turn.
+    /// Runs `f` for each document with a context that this call is about. After an
+    /// interrupt the others have to wait. They are the first ones the next time,
+    /// so that none can keep the others from their turn.
     fn each_in_turn(&mut self, mut f: impl FnMut(&mut JsRuntime)) {
         let frames = self.shared.place.frames.get().cloned();
         let Some(frames) = frames.filter(|_| self.shared.multi.get()) else {
@@ -647,16 +647,6 @@ impl JsRuntime {
             if self.shared.heap.cuts.get() != cuts {
                 frames.cut_in.set(Some(id));
             }
-        }
-    }
-
-    /// Runs `f` for each document with a context that this call is about.
-    fn each_covered(&mut self, mut f: impl FnMut(&mut JsRuntime)) {
-        if !self.shared.multi.get() {
-            return f(self);
-        }
-        for shared in self.covered(true) {
-            self.with_shared(shared, &mut f);
         }
     }
 
