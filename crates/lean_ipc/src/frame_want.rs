@@ -36,8 +36,8 @@ const MAX_URL: usize = 64 << 10;
 pub struct Framed {
     /// What the frame and those around it take away: what each allows.
     pub sandbox: Vec<String>,
-    /// The document that leads there. Only one of this process counts; any other is
-    /// taken for [`UNKNOWN`].
+    /// The document that leads there. From [`EMBEDDER`] on it is taken for
+    /// [`UNKNOWN`].
     pub led_by: u32,
     /// By a form.
     pub form: bool,

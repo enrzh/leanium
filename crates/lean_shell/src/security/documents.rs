@@ -27,6 +27,7 @@ use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
 use lean_style::Url;
 
+use super::csp::Policy;
 use super::frame::Embedding;
 use super::judge::Judge;
 use super::navigate::{Confinement, Initiator};
@@ -128,6 +129,17 @@ impl Documents {
             return Some(self.first());
         }
         self.lock().framed.get(&number).cloned()
+    }
+
+    /// The one with a number, if it can be in this far frame: all that the frame takes
+    /// away is taken from it. The process has other frames, too, and may say that a
+    /// document of one of those speaks where a sandbox is.
+    pub fn get_in(&self, frame: u32, number: u32) -> Option<Arc<Judge>> {
+        let judge = self.get(number)?;
+        let all = self.lock();
+        let boxes = &all.around.get(&frame)?.sandbox;
+        let is_in = boxes.iter().all(|words| judge.security.policies().contains(&Policy::of_sandbox(words)));
+        is_in.then_some(judge)
     }
 
     /// Holds against a document what it has set itself, for what it asks for from
@@ -452,6 +464,29 @@ mod tests {
             assert!(head[0].starts_with("post /transfer"), "{head:?}");
             assert!(head.contains(&"origin: null".to_owned()) && !head.iter().any(|l| l.starts_with("referer")), "{head:?}");
         }
+    }
+
+    /// One process has a frame in a sandbox and one without.
+    #[test]
+    fn a_frame_in_a_sandbox_has_no_document_from_outside() {
+        let around = documents("https://a.test/", &[]).first();
+        let all = documents("https://b.test/", &[]);
+        let sandbox = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let mut numbers = Vec::new();
+        for (frame, words) in [(1, sandbox(&["allow-scripts"])), (2, sandbox(&[]))] {
+            let embedding = Embedding::new(&around.security, None).within(&Confinement::from_words(&words));
+            let security = embedding.document(&Url::parse("https://b.test/in").unwrap(), &[], None);
+            // One in it is in the same sandbox.
+            let inner = Embedding::new(&security, None).document(&Url::parse("https://b.test/deep").unwrap(), &[], None);
+            all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words });
+            numbers.push([security, inner].map(|security| all.add(Judge { security, client: around.client.clone() }).unwrap()));
+        }
+        let (boxed, free) = (numbers[0], numbers[1]);
+        assert!(boxed.iter().all(|n| all.get_in(1, *n).is_some_and(|judge| judge.origin() == "null")));
+        assert!(free.iter().all(|n| all.get_in(1, *n).is_none() && all.get_in(2, *n).is_some()));
+        // Nor is there anything in a frame that is gone.
+        all.unembed(2);
+        assert!(all.get_in(2, free[0]).is_none());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! | page: input for a frame| it is among what the browser has just sent the page, and where the frame is |
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
 //! | either: a letter       | the origin is that of the document that the browser gave out under the number |
+//! | frame: which document it is that has come, writes or leads | it is under all sandboxes of the frame |
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it           |
@@ -798,7 +799,7 @@ impl Far {
         match word {
             Word::State(state) => {
                 if state.document != frame.document {
-                    if let Some(judge) = documents.get(state.document) {
+                    if let Some(judge) = documents.get_in(frame.room, state.document) {
                         frame.document = state.document;
                         let origin = Some(judge.origin()).filter(|o| o != "null").unwrap_or_default();
                         if origin != frame.origin {
@@ -886,7 +887,7 @@ impl Far {
             }
             Tell::Clipboard(text) => std::mem::take(&mut frame.copies).then_some(Update::Clipboard(text))?,
             Tell::Navigate { url, post, form, new_tab, replace, by, .. } => {
-                let judge = documents.get(by)?;
+                let judge = documents.get_in(frame.room, by)?;
                 let pressed = frame.is_pressed();
                 let may = if new_tab { pressed && judge.may_open_tabs() } else { judge.may_leave_page(pressed) };
                 let mut to = Some(()).filter(|()| may).and_then(|()| documents.navigation(by, &url, post, form, new_tab))?;
@@ -919,8 +920,8 @@ impl Far {
 
     /// A frame has written to another one, or to a document of the page.
     fn letter_up(&mut self, number: u32, documents: &Documents, letter: Letter) {
-        let Some(me) = self.frames.get(&number).and_then(|f| f.me) else { return };
-        let origin = documents.get(letter.by).map_or_else(|| "null".into(), |by| by.origin());
+        let Some((me, room)) = self.frames.get(&number).and_then(|f| Some((f.me?, f.room))) else { return };
+        let origin = documents.get_in(room, letter.by).map_or_else(|| "null".into(), |by| by.origin());
         let to = self.frames.iter().find(|(_, f)| f.me == Some(letter.to)).map(|(n, _)| *n);
         let letter = Letter { from: me, origin, ..letter };
         match to {
