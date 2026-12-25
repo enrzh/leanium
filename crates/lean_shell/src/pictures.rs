@@ -564,13 +564,6 @@ pub(crate) fn within(doc: &Document, node: NodeId, seen: &mut HashSet<NodeId>, o
     }
 }
 
-/// Those that a `<source>` is for: they come after it.
-pub(crate) fn beside(doc: &Document, source: NodeId, out: &mut Vec<NodeId>) {
-    let is = |n: NodeId, tag| doc.tag(n) == Some(tag);
-    let picture = doc.parent(source).filter(|&p| is(source, a::SOURCE) && is(p, a::PICTURE));
-    out.extend(picture.into_iter().flat_map(|p| doc.children(p).skip_while(|&n| n != source)).filter(|&n| is(n, a::IMG)));
-}
-
 /// What the `src` of an element means, which script has set, if neither a
 /// `srcset` nor a `<picture>` can choose something else.
 pub(crate) fn plain(doc: &Document, node: NodeId, src: &str) -> Option<Url> {

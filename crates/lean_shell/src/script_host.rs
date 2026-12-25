@@ -280,6 +280,16 @@ fn whose(profile: &Option<Profile>, security: &PageSecurity) -> Option<Whose> {
     (!origin.is_opaque()).then(|| Whose { profile: profile.clone(), origin: origin.to_string(), site: security.cache_site() })
 }
 
+/// What script has changed in a `<picture>`.
+#[derive(Default)]
+struct Choice {
+    /// Its `<source>` elements that are new or different, and whether pictures
+    /// load anew for them if they have it already.
+    sources: HashMap<NodeId, bool>,
+    /// One is gone.
+    all: bool,
+}
+
 impl Services {
     /// When the user has clicked or typed in the document, if that counts still.
     pub fn just_touched(&self) -> Option<Instant> {
@@ -308,57 +318,99 @@ impl Services {
         }
     }
 
-    /// Notes which elements may ask for another picture after a change.
+    /// Notes which elements may ask for another picture after a change, each
+    /// once.
     pub fn follow_pictures(&mut self, view: &DomView, news: &lean_js::Mutations) {
         use lean_dom::atoms as a;
         if !self.pictures.is_on() {
             return;
         }
         let doc = view.document;
+        let is = |n: NodeId, tag| doc.tag(n) == Some(tag);
         let mut nodes = std::mem::take(&mut self.pictures.found);
-        let mut seen = HashSet::new();
+        let mut known: HashSet<NodeId> = nodes.iter().copied().collect();
+        let (mut seen, mut new) = (HashSet::new(), Vec::new());
+        // The `<picture>` elements in which something else can be chosen now, in
+        // order, with what is known of that.
+        let mut order = Vec::new();
+        let mut around: HashMap<NodeId, Choice> = HashMap::new();
+        let mut source_changed = |source: NodeId, again: bool| {
+            let Some(picture) = doc.parent(source).filter(|&p| is(p, a::PICTURE)) else { return };
+            let choice = around.entry(picture).or_insert_with(|| {
+                order.push(picture);
+                Choice::default()
+            });
+            *choice.sources.entry(source).or_default() |= again;
+        };
+        let mut fewer = Vec::new();
         if news.overflowed {
             pictures::within(doc, doc.root(), &mut seen, &mut nodes);
+            nodes.retain({
+                let mut once = HashSet::new();
+                move |&n| once.insert(n)
+            });
         }
         for record in &news.records {
-            let before = nodes.len();
-            // Whether they load anew if they have it already.
-            let mut again = true;
-            let node = match *record {
+            match *record {
                 lean_js::MutationRecord::ChildInserted { child: node, .. } if doc.is_alive(node) => {
-                    pictures::within(doc, node, &mut seen, &mut nodes);
-                    let new = nodes.split_off(before);
-                    nodes.extend(new.into_iter().filter(|&n| !self.pictures.stays(doc, n)));
-                    again = nodes.get(before) == Some(&node);
-                    pictures::beside(doc, node, &mut nodes);
-                    again |= doc.tag(node) == Some(a::SOURCE);
-                    node
+                    pictures::within(doc, node, &mut seen, &mut new);
+                    for n in new.drain(..) {
+                        if self.pictures.stays(doc, n) {
+                            continue;
+                        }
+                        if n == node {
+                            self.pictures.load_again(n);
+                        }
+                        nodes.extend(known.insert(n).then_some(n));
+                    }
+                    if is(node, a::SOURCE) {
+                        source_changed(node, true);
+                    }
                 }
                 // A `<source>` may be gone, or what it was for.
-                lean_js::MutationRecord::ChildRemoved { parent, child } if doc.is_alive(parent) && doc.tag(parent) == Some(a::PICTURE) => {
-                    if !doc.is_alive(child) || doc.tag(child) == Some(a::SOURCE) {
-                        // Nobody knows any more whether it was before them.
-                        again = false;
-                        nodes.extend(doc.children(parent).filter(|&n| doc.tag(n) == Some(a::IMG)));
-                        parent
-                    } else {
-                        nodes.extend((doc.tag(child) == Some(a::IMG)).then_some(child));
-                        child
+                lean_js::MutationRecord::ChildRemoved { parent, child } if doc.is_alive(parent) && is(parent, a::PICTURE) => {
+                    if !doc.is_alive(child) || is(child, a::SOURCE) {
+                        fewer.push(parent);
+                    } else if is(child, a::IMG) {
+                        self.pictures.load_again(child);
+                        nodes.extend(known.insert(child).then_some(child));
                     }
                 }
                 lean_js::MutationRecord::Attribute { element: node, name } if doc.is_alive(node) && pictures::counts(doc, node, name) => {
-                    again = matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "media" | "type");
-                    pictures::beside(doc, node, &mut nodes);
-                    nodes.extend((doc.tag(node) == Some(a::IMG)).then_some(node));
-                    node
+                    let again = matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "media" | "type");
+                    if is(node, a::SOURCE) {
+                        source_changed(node, again);
+                    } else {
+                        if again {
+                            self.pictures.load_again(node);
+                        }
+                        nodes.extend(known.insert(node).then_some(node));
+                    }
                 }
-                _ => continue,
-            };
-            if again {
-                nodes[before..].iter().for_each(|&n| self.pictures.load_again(n));
+                _ => {}
             }
-            if nodes.len() > before && view.is_windowless(node) {
-                nodes.truncate(before);
+        }
+        // Nobody knows any more whether the one that is gone was before them.
+        for picture in fewer {
+            let choice = around.entry(picture).or_insert_with(|| {
+                order.push(picture);
+                Choice::default()
+            });
+            choice.all = true;
+        }
+        for picture in order {
+            let choice = &around[&picture];
+            let (mut counts, mut again) = (choice.all, false);
+            for n in doc.children(picture) {
+                // One is for those that come after it.
+                if let Some(anew) = choice.sources.get(&n) {
+                    (counts, again) = (true, again || *anew);
+                } else if counts && is(n, a::IMG) {
+                    if again {
+                        self.pictures.load_again(n);
+                    }
+                    nodes.extend(known.insert(n).then_some(n));
+                }
             }
         }
         self.pictures.found = nodes;

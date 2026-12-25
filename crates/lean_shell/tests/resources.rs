@@ -981,3 +981,19 @@ fn pictures_load_when_they_get_a_window() {
         });
     }
 }
+
+/// However often a `<source>` changes, each picture beside it is looked at once.
+#[test]
+fn changes_of_a_source_do_not_multiply() {
+    let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><script>0</script>"), route("/a.png", "image/png", png(5, 5)), route("/b.png", "image/png", png(9, 9))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        p.eval("var P = document.createElement('picture'); P.innerHTML = '<img src=/a.png><source>' + '<img src=/a.png>'.repeat(4000); var S = P.children[1]; 0");
+        p.until("the pictures", |p| p.eval("P.lastChild.naturalWidth") == "5");
+        let t = Instant::now();
+        p.eval("for (let i = 0; i < 200000; i++) { if (i & 1) S.media = 'x' + i; else S.sizes = i + 'px' } S.media = ''; S.srcset = '/b.png'; 0");
+        p.until("the other picture", |p| p.eval("P.lastChild.naturalWidth") == "9");
+        // One before it does not ask it.
+        assert_eq!(p.eval("P.firstChild.naturalWidth"), "5");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    });
+}
