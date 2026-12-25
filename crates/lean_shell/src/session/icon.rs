@@ -64,7 +64,7 @@ impl PageSession<'_> {
             self.updates.push(Update::Icon(None));
             return true;
         };
-        request.accept = images::ACCEPT_IMAGE;
+        request.accept = images::accept_image();
         let opts = &self.options.load;
         let job = Job { request, max_bytes: MOST_BYTES, timeout: opts.request_timeout };
         self.fetch(Asset::Icon(key), job);
