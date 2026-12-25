@@ -1,5 +1,6 @@
 //! Glyph outlines, rasterisation and the glyph cache.
 
+use crate::decode;
 use crate::fonts::{clean_size, scaled_metrics, FontContext, FontId, FontMetrics, SharedFont};
 use crate::images::decode_rgba;
 use crate::shared::FontSnapshot;
@@ -17,6 +18,9 @@ pub(crate) const SUBPIXELS: u8 = 4;
 pub(crate) const MAX_CACHED_PPEM: f32 = 200.0;
 /// Largest side of a glyph image.
 const MAX_SIDE: f32 = 1024.0;
+/// Largest side of a picture that a glyph is made from. Those of emoji have
+/// up to some hundred pixels.
+const MAX_SOURCE: u32 = 2048;
 
 /// The fonts of a display list, as the painter sees them. The context of the
 /// page thread and the snapshot of a raster thread both provide it.
@@ -313,6 +317,7 @@ fn rasterize_path(path: &Path) -> Option<GlyphImage> {
         stride: width + 2,
         height,
         cells: vec![0.0; (width + 2) * height],
+        left: Some(MAX_CROSSED),
     };
     let rel = |p: Point| (p.x - left, p.y - top);
     let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
@@ -340,6 +345,7 @@ fn rasterize_path(path: &Path) -> Option<GlyphImage> {
         }
     }
     acc.line(at, start);
+    acc.left?;
     Some(GlyphImage {
         left: left as i32,
         top: top as i32,
@@ -411,7 +417,13 @@ fn flatten(
     end
 }
 
+/// Pixels that the lines of a glyph may cross. A letter with a hundred lines
+/// as high as [`MAX_SIDE`] crosses 100,000.
+const MAX_CROSSED: usize = 1 << 22;
+
 struct Accumulator {
+    /// Pixels that may still be crossed.
+    left: Option<usize>,
     /// Row length; two more than the width, to catch spill on the right.
     stride: usize,
     height: usize,
@@ -428,6 +440,13 @@ impl Accumulator {
         let max_x = (self.stride - 2) as f32;
         let first = a.1.max(0.0) as usize;
         let last = (b.1.ceil().max(0.0) as usize).min(self.height);
+        // At most all columns, and one more in each row.
+        let across = (b.0 - a.0).abs().min(max_x) as usize;
+        let crossed = last.saturating_sub(first) + across;
+        self.left = self.left.and_then(|left| left.checked_sub(crossed));
+        if self.left.is_none() {
+            return;
+        }
         for row in first..last {
             let y0 = a.1.max(row as f32);
             let y1 = b.1.min((row + 1) as f32);
@@ -471,6 +490,14 @@ impl Accumulator {
     }
 }
 
+/// The size of a scaled picture, unless it or the picture is too large or too
+/// small.
+fn drawn_size((w, h): (u32, u32), (sx, sy): (f32, f32)) -> Option<(u32, u32)> {
+    let (dw, dh) = ((w as f32 * sx).round(), (h as f32 * sy).round());
+    let fits = dw >= 1.0 && dh >= 1.0 && dw <= MAX_SIDE && dh <= MAX_SIDE;
+    (fits && w <= MAX_SOURCE && h <= MAX_SOURCE).then_some((dw as u32, dh as u32))
+}
+
 /// Decodes and scales an embedded colour bitmap.
 fn bitmap_glyph(font: &Font, glyph: u16, ppem: f32) -> Option<GlyphImage> {
     let strikes = font.bitmap_strikes();
@@ -481,15 +508,10 @@ fn bitmap_glyph(font: &Font, glyph: u16, ppem: f32) -> Option<GlyphImage> {
         return None;
     }
     let bitmap = strikes.select_bitmap(GlyphId::from(glyph), Some(ppem))?;
-    let (w, h, pixels) = match bitmap.pixels() {
-        Pixels::Png(data) => decode_rgba(data)?,
-        Pixels::Bgra(p) => {
-            let mut data = p.data().to_vec();
-            for px in data.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-            (p.width(), p.height(), data)
-        }
+    let source = bitmap.pixels();
+    let (w, h) = match &source {
+        Pixels::Png(data) => decode::size(data).ok()?,
+        Pixels::Bgra(p) => (p.width(), p.height()),
         Pixels::Mask(_) => return None,
     };
     let sx = ppem / f32::from(bitmap.ppem_x());
@@ -501,17 +523,29 @@ fn bitmap_glyph(font: &Font, glyph: u16, ppem: f32) -> Option<GlyphImage> {
     };
     let left = bitmap.x_bearing() as f32 * em + bitmap.inner_x_bearing() as f32 * sx;
     let up = bitmap.y_bearing() as f32 * em + (bitmap.inner_y_bearing() as f32 + height_above) * sy;
-    let (dw, dh) = ((w as f32 * sx).round(), (h as f32 * sy).round());
-    if !(dw >= 1.0 && dh >= 1.0 && dw <= MAX_SIDE && dh <= MAX_SIDE) {
-        return None;
-    }
+    let (width, height) = drawn_size((w, h), (sx, sy))?;
+    // Only now, as it may be much larger than what is drawn.
+    let pixels = match source {
+        Pixels::Png(data) => {
+            let (wide, high, pixels) = decode_rgba(data)?;
+            ((wide, high) == (w, h)).then_some(pixels)?
+        }
+        Pixels::Bgra(p) => {
+            let mut data = p.data().to_vec();
+            for px in data.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            data
+        }
+        Pixels::Mask(_) => return None,
+    };
     let source = image::RgbaImage::from_raw(w, h, pixels)?;
-    let scaled = image::imageops::resize(&source, dw as u32, dh as u32, FilterType::Triangle);
+    let scaled = image::imageops::resize(&source, width, height, FilterType::Triangle);
     Some(GlyphImage {
         left: left.round() as i32,
         top: (-up).round() as i32,
-        width: dw as u32,
-        height: dh as u32,
+        width,
+        height,
         color: true,
         band: Cell::default(),
         data: scaled.into_raw().into_boxed_slice(),
@@ -564,6 +598,31 @@ mod tests {
         }
         let g = rasterize_path(&b.finish().unwrap()).unwrap();
         assert_eq!(&g.data[..], [255, 255, 255]);
+    }
+
+    /// A font can have a million lines in a glyph, each as high as it.
+    #[test]
+    fn glyphs_with_endless_lines_are_left_out() {
+        let zigzag = |lines: usize| {
+            let points: Vec<_> = (0..lines)
+                .map(|i| (i as f32 % 7.0, if i % 2 == 0 { 0.0 } else { 1000.0 }))
+                .collect();
+            rasterize_path(&polygon(&points))
+        };
+        assert!(zigzag(4000).is_some());
+        assert!(zigzag(5000).is_none());
+    }
+
+    /// It is asked with the size in the header, before anything is decoded.
+    #[test]
+    fn pictures_of_glyphs_have_a_size_limit() {
+        assert_eq!(drawn_size((160, 136), (0.5, 0.5)), Some((80, 68)));
+        assert_eq!(drawn_size((2048, 2048), (0.5, 0.5)), Some((1024, 1024)));
+        // 1 GB of pixels for a small glyph.
+        assert_eq!(drawn_size((16384, 16384), (0.001, 0.001)), None);
+        assert_eq!(drawn_size((160, 160), (7.0, 1.0)), None);
+        assert_eq!(drawn_size((160, 160), (f32::NAN, 1.0)), None);
+        assert_eq!(drawn_size((160, 160), (0.001, 1.0)), None);
     }
 
     #[test]

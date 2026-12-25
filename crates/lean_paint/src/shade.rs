@@ -97,6 +97,25 @@ struct Stop {
     slope: [f32; 4],
 }
 
+/// The last of `n` stops at or before `t`, or the first one. They are in
+/// order, and it is mostly the one at `near` or next to it.
+pub(crate) fn last_stop(n: usize, near: usize, t: f32, mut at: impl FnMut(usize) -> f32) -> usize {
+    for i in [near, near + 1] {
+        if i < n && (i == 0 || at(i) <= t) && (i + 1 == n || at(i + 1) > t) {
+            return i;
+        }
+    }
+    let (mut low, mut high) = (0, n);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        match at(middle) <= t {
+            true => low = middle,
+            false => high = middle,
+        }
+    }
+    low
+}
+
 enum Field {
     /// `t = x * a + y * b + c`, over pixel centres in device space or, if the
     /// gradient is tiled, in local coordinates.
@@ -225,13 +244,7 @@ impl GradientShade {
             t = 0.0;
         }
         // The last stop at or before `t`.
-        let mut i = self.near;
-        while i + 1 < n && self.stops[i + 1].at <= t {
-            i += 1;
-        }
-        while i > 0 && self.stops[i].at > t {
-            i -= 1;
-        }
+        let i = last_stop(n, self.near, t, |i| self.stops[i].at);
         self.near = i;
         let s = &self.stops[i];
         let d = (t - s.at).max(0.0);
@@ -479,5 +492,44 @@ impl Shade for ImageShade<'_> {
         for (px, u) in out.iter_mut().zip(columns) {
             *px = filter(top, bottom, u, &v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each pixel may be in another turn of a repeating gradient, far away
+    /// from the stop of the last one.
+    #[test]
+    fn stops_are_found_without_a_walk() {
+        const N: usize = 100_000;
+        let mut looks = 0;
+        for i in 0..1000 {
+            let want = i * 7919 % N;
+            let t = want as f32 + 0.25;
+            let got = last_stop(N, (i * 31) % N, t, |i| {
+                looks += 1;
+                i as f32
+            });
+            assert_eq!(got, want);
+        }
+        assert!(looks < 25_000, "{looks}");
+        // The last of those in the same place, and the ends.
+        let at = [0.2f32, 0.5, 0.5, 0.5, 0.9];
+        for near in 0..at.len() {
+            for (t, want) in [
+                (0.1, 0),
+                (0.2, 0),
+                (0.4, 0),
+                (0.5, 3),
+                (0.8, 3),
+                (0.9, 4),
+                (7.0, 4),
+            ] {
+                assert_eq!(last_stop(at.len(), near, t, |i| at[i]), want, "{near} {t}");
+            }
+        }
+        assert_eq!(last_stop(1, 0, -1.0, |_| 0.0), 0);
     }
 }

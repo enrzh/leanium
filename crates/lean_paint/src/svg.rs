@@ -7,13 +7,15 @@
 use crate::clip_path::has_small_arcs;
 use crate::geometry::Color;
 use crate::images::Pixels;
+use crate::svg_cost::is_modest;
 use crate::svg_depth::is_shallow;
 use crate::svg_text::SvgFonts;
+use crate::svg_work::{measure, Load, MAX_WORK};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use tiny_skia::{Pixmap, Rect, Transform};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use tiny_skia::{Pixmap, Transform};
 use usvg::roxmltree::{Document, Node, ParsingOptions};
-use usvg::{FontResolver, Group, ImageHrefResolver, ImageKind, Options, Paint, Resolvers, Tree};
+use usvg::{FontResolver, ImageHrefResolver, Options, Resolvers, Tree};
 
 /// Large images are drawn in square pieces of this size, as needed.
 pub(crate) const PIECE: u32 = 1024;
@@ -22,14 +24,6 @@ const MAX_DEPTH: u32 = 128;
 const MAX_NODES: u32 = 500_000;
 /// Nesting of drawings embedded in drawings.
 const MAX_EMBEDDED: u32 = 2;
-/// Pieces that the line of a path may be cut into, and how many if they are
-/// wider than long, so that they overlap.
-const MAX_DASHES: (f32, f32) = (1e5, 1e4);
-/// Pixels of one tile of a pattern; `resvg` always draws all of them.
-const MAX_PATTERN: f32 = (32 << 20) as f32;
-/// Pixels from the first one to the end of a path. From 2e6 on, `tiny-skia`
-/// panics at some paths.
-const MAX_REACH: f32 = 5e5;
 /// Pixels of an embedded photo; `resvg` always decodes all of them.
 const MAX_EMBEDDED_PIXELS: u64 = 64 << 20;
 
@@ -174,20 +168,24 @@ pub(crate) fn parse(text: &str) -> Option<Document<'_>> {
     (doc.root_element().tag_name().name() == "svg").then_some(doc)
 }
 
-/// Whether `usvg` gets through a document, with its stack and in time.
-fn is_harmless(doc: &Document) -> bool {
+/// How much there is to do for a document, or `None` if `usvg` may not get
+/// through it, with its stack and in time.
+fn harmless(doc: &Document) -> Option<Load> {
     // By their local names: `usvg` takes them with a prefix as well.
     let all = doc.descendants().flat_map(|n| n.attributes());
     let mut paths = all.filter(|a| a.name() == "d");
-    is_shallow(doc) && paths.all(|a| has_small_arcs(a.value()))
+    let fine = is_shallow(doc) && paths.all(|a| has_small_arcs(a.value()));
+    if fine {
+        measure(doc)
+    } else {
+        None
+    }
 }
 
 /// Reads the declared size. Gives `None` for documents that cannot be drawn.
 pub(crate) fn intrinsic_size(data: &[u8]) -> Option<IntrinsicSize> {
     let doc = parse(std::str::from_utf8(data).ok()?)?;
-    if !is_harmless(&doc) {
-        return None;
-    }
+    harmless(&doc)?;
     let root = doc.root_element();
     let side = |name| root.attribute(name).and_then(length);
     let (width, height) = (side("width"), side("height"));
@@ -247,19 +245,31 @@ fn length(text: &str) -> Option<f32> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
-/// Loads images embedded as `data:` URLs, with limits that `usvg` lacks.
-fn embedded_images() -> ImageHrefResolver<'static> {
+/// Loads images embedded as `data:` URLs, with limits that `usvg` lacks. Each
+/// may be drawn `repeats` times.
+fn embedded_images(repeats: u64) -> ImageHrefResolver<'static> {
     let load = ImageHrefResolver::default_data_resolver();
     let depth = AtomicU32::new(0);
+    let repeats = AtomicU64::new(repeats);
+    // The work for all drawings so far. Each user of one reads it again.
+    let spent = AtomicU64::new(0);
     ImageHrefResolver {
         resolve_data: Box::new(move |mime, data, options, resolvers| {
             if let Ok(text) = std::str::from_utf8(&data) {
                 // A drawing, which may embed further ones.
-                if depth.load(Relaxed) >= MAX_EMBEDDED || !is_harmless(&parse(text)?) {
+                if depth.load(Relaxed) >= MAX_EMBEDDED || spent.load(Relaxed) > MAX_WORK {
+                    return None;
+                }
+                let inner = harmless(&parse(text)?)?;
+                spent.fetch_add(inner.work, Relaxed);
+                let times = repeats.load(Relaxed);
+                if inner.work.saturating_mul(times) > MAX_WORK.max(inner.work) {
                     return None;
                 }
                 depth.fetch_add(1, Relaxed);
+                repeats.store(times.saturating_mul(inner.repeats), Relaxed);
                 let image = load("image/svg+xml", data, options, resolvers);
+                repeats.store(times, Relaxed);
                 depth.fetch_sub(1, Relaxed);
                 return image;
             }
@@ -282,79 +292,16 @@ pub(crate) fn tree(doc: &Document, font: &dyn FontResolver) -> Option<Tree> {
         max_depth: MAX_DEPTH,
         ..Options::default()
     };
+    // Most documents have no images, not even in the name of an element.
+    let repeats = match doc.input_text().contains("mage") {
+        true => measure(doc)?.repeats,
+        false => 1,
+    };
     let resolvers = Resolvers {
-        image_href: embedded_images(),
+        image_href: embedded_images(repeats),
         font,
     };
     Tree::from_xmltree(doc, &options, &resolvers).ok()
-}
-
-/// Whether `resvg` gets through a drawing: no path reaches so far from the
-/// pixmap that `tiny-skia` loses its place and panics, and no pattern or line
-/// takes all the memory or time there is.
-fn is_modest(group: &Group, ts: Transform) -> bool {
-    group.children().iter().all(|node| {
-        let own = ts.pre_concat(node.abs_transform());
-        if let usvg::Node::Path(path) = node {
-            let far = |r: Rect| {
-                let most = r.left().abs().max(r.right().abs());
-                most.max(r.top().abs()).max(r.bottom().abs()) > MAX_REACH
-            };
-            // As far as the corners of its line may go.
-            let line = path
-                .stroke()
-                .map_or(0.0, |s| s.width().get() * s.miterlimit().get());
-            let area = path
-                .data()
-                .bounds()
-                .outset(line, line)
-                .and_then(|r| r.transform(own));
-            let paints = [
-                path.fill().map(|f| f.paint()),
-                path.stroke().map(|s| s.paint()),
-            ];
-            return !area.is_none_or(far)
-                && path.stroke().is_none_or(|s| has_few_dashes(path.data(), s))
-                && paints.into_iter().flatten().all(|p| match p {
-                    Paint::Pattern(p) => {
-                        // It is drawn on a pixmap of its own.
-                        let (x, y) = own.pre_concat(p.transform()).get_scale();
-                        let pixels = p.rect().width() * x * p.rect().height() * y;
-                        pixels <= MAX_PATTERN && is_modest(p.root(), Transform::from_scale(x, y))
-                    }
-                    _ => true,
-                });
-        }
-        match node {
-            usvg::Node::Group(group) => {
-                let mut clips = std::iter::successors(group.clip_path(), |c| c.clip_path());
-                let mut masks = std::iter::successors(group.mask(), |m| m.mask());
-                is_modest(group, ts)
-                    && clips.all(|c| is_modest(c.root(), own.pre_concat(c.transform())))
-                    && masks.all(|m| is_modest(m.root(), own))
-            }
-            usvg::Node::Text(text) => is_modest(text.flattened(), ts),
-            usvg::Node::Image(image) => match image.kind() {
-                ImageKind::SVG(tree) => is_modest(tree.root(), own),
-                _ => true,
-            },
-            usvg::Node::Path(_) => true,
-        }
-    })
-}
-
-/// Whether the line of a path has not too many dashes. The time that `tiny-skia`
-/// needs grows with their square if they overlap.
-fn has_few_dashes(path: &tiny_skia::Path, stroke: &usvg::Stroke) -> bool {
-    let Some(dashes) = stroke.dasharray() else {
-        return true;
-    };
-    // The way through all points is as long as the line or longer.
-    let way: f32 = path.points().windows(2).map(|p| p[0].distance(p[1])).sum();
-    let round: f32 = dashes.iter().sum();
-    let wide = stroke.width().get() > round;
-    let most = if wide { MAX_DASHES.1 } else { MAX_DASHES.0 };
-    way / round * dashes.len() as f32 <= most
 }
 
 /// Draws one piece of an image that passed [`intrinsic_size`].
@@ -388,7 +335,7 @@ pub(crate) fn rasterize(
     }
     let mut pixmap = Pixmap::new(width, height)?;
     let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, dx - x as f32, dy - y as f32);
-    if !is_modest(tree.root(), ts) {
+    if !is_modest(&tree, ts, (width, height)) {
         return None;
     }
     resvg::render(&tree, ts, &mut pixmap.as_mut());
@@ -510,6 +457,50 @@ mod tests {
             "><pattern id='p' width='30' height='10' patternUnits='userSpaceOnUse'><circle r='2'/></pattern><rect width='9' height='9' fill='url(#p)'/>",
         ] {
             assert!(draw(good).is_some(), "{good}");
+        }
+    }
+
+    /// 10 KB that are 10^14 visits. They must be refused before `usvg` reads
+    /// them, which happens first on the thread of the page.
+    #[test]
+    fn endless_references_are_refused() {
+        let file = |levels: usize, open: &str, close: &str, user: &str| {
+            let one = |i: usize| {
+                let user = user.replace('@', &(i + 1).to_string());
+                let inside = format!("<rect width='9' height='9' {user}/>").repeat(10);
+                format!("<{open} id='d{i}'>{inside}</{close}>")
+            };
+            let body: String = (0..levels).map(one).collect();
+            let first = user.replace('@', "0");
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{body}<rect width='9' height='9' {first}/></svg>")
+        };
+        for (open, close, user) in [
+            (
+                "pattern width='9' height='9' patternUnits='userSpaceOnUse'",
+                "pattern",
+                "fill='url(#d@)'",
+            ),
+            ("clipPath", "clipPath", "clip-path='url(#d@)'"),
+            ("mask fill='white'", "mask", "mask='url(#d@)'"),
+        ] {
+            let bad = file(14, open, close, user);
+            assert!(intrinsic_size(bad.as_bytes()).is_none(), "{open}");
+            let good = file(2, open, close, user);
+            assert!(intrinsic_size(good.as_bytes()).is_some(), "{open}");
+            assert!(
+                rasterize(good.as_bytes(), &Request::whole(20, 20), None).is_some(),
+                "{open}"
+            );
+            // The same inside of an image is left out.
+            let inside = bad
+                .replace('#', "%23")
+                .replace('<', "%3C")
+                .replace('"', "%22");
+            let outer = format!("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><image width='9' height='9' href=\"data:image/svg+xml,{inside}\"/></svg>");
+            assert!(
+                rasterize(outer.as_bytes(), &Request::whole(9, 9), None).is_some(),
+                "{open}"
+            );
         }
     }
 

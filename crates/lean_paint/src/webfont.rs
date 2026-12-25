@@ -3,10 +3,13 @@
 use std::cmp::Reverse;
 use std::fmt;
 use std::io::Read;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Limit for an unpacked font file.
 const MAX_FONT_BYTES: usize = 64 << 20;
+/// Points of a glyph. The tables of a font have 16 bits for the last one.
+const MAX_POINTS: u32 = 1 << 16;
 
 /// Why a font was rejected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,6 +40,7 @@ pub fn unpack_font(data: Vec<u8>) -> Result<Vec<u8>, FontError> {
     match data.get(..4) {
         Some(b"wOFF") => unpack_woff(&data),
         Some(b"wOF2") => {
+            let glyphs = glyph_tables(&data).ok_or(FontError::Unsupported)?;
             let unpacked = wuff::decompress_woff2_with_custom_brotli(&data, &mut |data, size| {
                 if size > MAX_FONT_BYTES {
                     return Err(FontError::TooLarge.into());
@@ -47,6 +51,12 @@ pub fn unpack_font(data: Vec<u8>) -> Result<Vec<u8>, FontError> {
                     .take(size as u64 + 1)
                     .read_to_end(&mut out)?;
                 if out.len() != size {
+                    return Err(FontError::Unsupported.into());
+                }
+                // `wuff` makes room for all points before it sees that they
+                // are too many, with six times the bytes they have here.
+                let mut tables = glyphs.iter().map(|t| out.get(t.clone()));
+                if !tables.all(|t| t.and_then(has_few_points) == Some(true)) {
                     return Err(FontError::Unsupported.into());
                 }
                 Ok(out)
@@ -67,6 +77,100 @@ fn u16_at(data: &[u8], at: usize) -> Option<u16> {
 
 fn u32_at(data: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(*data.get(at..)?.first_chunk()?) as usize)
+}
+
+/// Where the glyphs are in the unpacked data of a WOFF2 file, if they are
+/// stored in the way of that format (section 5.1).
+fn glyph_tables(data: &[u8]) -> Option<Vec<Range<usize>>> {
+    const HEADER: usize = 48;
+    let count = u16_at(data, 12)?;
+    let mut rest = data.get(HEADER..)?;
+    let mut found = Vec::new();
+    let mut start = 0usize;
+    for _ in 0..count {
+        let flags = byte(&mut rest)?;
+        let tag = match flags & 63 {
+            10 => *b"glyf",
+            11 => *b"loca",
+            63 => {
+                let (tag, after) = rest.split_first_chunk::<4>()?;
+                rest = after;
+                *tag
+            }
+            _ => [0; 4],
+        };
+        // The version of these two that means "as it is" is not 0.
+        let version = flags >> 6;
+        let changed = match &tag {
+            b"glyf" | b"loca" => version == 0,
+            _ => version != 0,
+        };
+        let mut size = base_128(&mut rest)?;
+        if changed {
+            size = base_128(&mut rest)?;
+        }
+        let end = start.checked_add(size)?;
+        if changed && tag == *b"glyf" {
+            found.push(start..end);
+        }
+        start = end;
+    }
+    Some(found)
+}
+
+/// Whether no glyph has more points than a font can have. `None` if the table
+/// is cut off.
+fn has_few_points(table: &[u8]) -> Option<bool> {
+    const HEADER: usize = 36;
+    let glyphs = usize::from(u16_at(table, 4)?);
+    let rest = table.get(HEADER..)?;
+    let (contours, rest) = rest.split_at_checked(u32_at(table, 8)?)?;
+    let mut points = rest.get(..u32_at(table, 12)?)?;
+    for contours in contours.as_chunks::<2>().0.iter().take(glyphs) {
+        let contours = match u16::from_be_bytes(*contours) {
+            // Made of other glyphs.
+            u16::MAX => 0,
+            n => n,
+        };
+        let mut sum = 0;
+        for _ in 0..contours {
+            sum += short(&mut points)?;
+            if sum > MAX_POINTS {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn byte(data: &mut &[u8]) -> Option<u8> {
+    let (first, rest) = data.split_first()?;
+    *data = rest;
+    Some(*first)
+}
+
+/// A `UIntBase128` (WOFF2 section 4.1).
+fn base_128(data: &mut &[u8]) -> Option<usize> {
+    let mut out = 0u32;
+    for _ in 0..5 {
+        let b = byte(data)?;
+        out = out.checked_mul(128)? | u32::from(b & 127);
+        if b < 128 {
+            return usize::try_from(out).ok();
+        }
+    }
+    None
+}
+
+/// A `255UInt16` (WOFF2 section 6).
+fn short(data: &mut &[u8]) -> Option<u32> {
+    let more = |data: &mut &[u8]| byte(data).map(u32::from);
+    Some(match byte(data)? {
+        253 => more(data)? << 8 | more(data)?,
+        254 => 506 + more(data)?,
+        255 => 253 + more(data)?,
+        b => u32::from(b),
+    })
 }
 
 /// WOFF 1.0: a table directory of its own and tables packed with zlib.
@@ -274,6 +378,53 @@ pub(crate) fn matching(faces: &[(u32, &WebFace)], weight: u16, italic: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 64 MB of points in one glyph took 384 MB more.
+    #[test]
+    fn glyphs_have_as_many_points_as_a_font_can_count() {
+        let table = |contours: &[u16], points: &[u8]| {
+            let mut out = vec![0; 36];
+            out[4..6].copy_from_slice(&(contours.len() as u16).to_be_bytes());
+            out[8..12].copy_from_slice(&(contours.len() as u32 * 2).to_be_bytes());
+            out[12..16].copy_from_slice(&(points.len() as u32).to_be_bytes());
+            out.extend(contours.iter().flat_map(|c| c.to_be_bytes()));
+            out.extend(points);
+            out
+        };
+        // 253 and two bytes: 0x8000 points each.
+        let half = [253, 0x80, 0];
+        assert_eq!(has_few_points(&table(&[2], &half.repeat(2))), Some(true));
+        assert_eq!(has_few_points(&table(&[3], &half.repeat(3))), Some(false));
+        // Not of one glyph, and one that is made of others.
+        let glyphs = [2, u16::MAX, 0, 2];
+        assert_eq!(has_few_points(&table(&glyphs, &half.repeat(4))), Some(true));
+        assert_eq!(has_few_points(&table(&[3], &half.repeat(2))), None);
+        assert_eq!(has_few_points(&[0; 20]), None);
+        assert_eq!(short(&mut &[254, 9][..]), Some(515));
+        assert_eq!(short(&mut &[255, 9][..]), Some(262));
+        assert_eq!(short(&mut &[252][..]), Some(252));
+    }
+
+    #[test]
+    fn glyph_tables_are_found_in_the_directory() {
+        let file = |count: u8, directory: &[u8]| {
+            let mut out = vec![0; 48];
+            out[13] = count;
+            out.extend(directory);
+            glyph_tables(&out)
+        };
+        // `head` with 54 bytes, `glyf` with 200 and `loca` with none, both
+        // changed, and one more by name, as it is.
+        let directory = [
+            &[1, 54, 10, 0x82, 0x00, 0x81, 0x48, 11, 9, 0][..],
+            &[63 | 3 << 6],
+            b"glyf",
+            &[7],
+        ];
+        assert_eq!(file(4, &directory.concat()), Some(vec![54..254]));
+        assert_eq!(file(5, &directory.concat()), None);
+        assert_eq!(base_128(&mut &[0xFF; 9][..]), None);
+    }
 
     #[test]
     fn unicode_ranges() {

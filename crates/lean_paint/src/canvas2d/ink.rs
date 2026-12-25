@@ -4,7 +4,7 @@ use super::types::{CanvasGradient, CanvasGradientKind};
 use crate::canvas::{Pixel, Shade};
 use crate::geometry::{Affine, Color};
 use crate::images::Pixels;
-use crate::shade::{Axis, ImageShade, Map, Period};
+use crate::shade::{last_stop, Axis, ImageShade, Map, Period};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -213,13 +213,7 @@ impl GradientShade<'_> {
         }
         let n = self.stops.len();
         // The last stop at or before `t`.
-        let mut i = self.near;
-        while i + 1 < n && self.stops[i + 1].at <= t {
-            i += 1;
-        }
-        while i > 0 && self.stops[i].at > t {
-            i -= 1;
-        }
+        let i = last_stop(n, self.near, t, |i| self.stops[i].at);
         self.near = i;
         let s = &self.stops[i];
         let d = if i + 1 == n { 0.0 } else { (t - s.at).max(0.0) };
