@@ -38,7 +38,7 @@ fn main() {
             page::run(socket.into());
         }
         Some("run") => probe::run(&args[1..]),
-        _ => eprintln!("fence run [--rounds N] [--regions] [--dir DIR] [--exe NAME=FENCE=PROGRAM]... [--service NAME]"),
+        _ => eprintln!("fence run --dir DIR [--rounds N] [--regions] [--exe NAME=FENCE=PROGRAM]... [--service NAME]"),
     }
 }
 
@@ -357,7 +357,7 @@ mod probe {
     pub fn run(args: &[String]) {
         let own = std::env::current_exe().expect("own path");
         let (mut rounds, mut regions, mut service) = (5, false, None);
-        let mut dir = std::env::temp_dir();
+        let mut dir = None;
         let plain = ["none", "own", "own-late"].map(|f| Kind { name: f.into(), fence: f.into(), how: How::Program(own.clone()) });
         let mut kinds = Vec::from(plain);
         let mut args = args.iter();
@@ -366,7 +366,7 @@ mod probe {
             match arg.as_str() {
                 "--rounds" => rounds = value().parse().expect("a number"),
                 "--regions" => regions = true,
-                "--dir" => dir = value().into(),
+                "--dir" => dir = Some(PathBuf::from(value())),
                 "--service" => service = Some(value()),
                 "--exe" => {
                     let value = value();
@@ -379,6 +379,7 @@ mod probe {
                 _ => panic!("what is {arg}?"),
             }
         }
+        let dir = dir.expect("--dir DIR, for the files of the tries");
         if let Some(name) = &service {
             instances(name);
             kinds.push(Kind { name: "xpc".into(), fence: "xpc".into(), how: How::Service(name.clone()) });

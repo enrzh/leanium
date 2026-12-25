@@ -2,17 +2,23 @@
 # Makes signed copies of the example `fence` and runs it with them:
 #   crates/lean_js/examples/fence.sh <program> [options of `fence run`]
 #
-# The signatures are ad hoc: no certificate and no keychain. Nothing is deleted:
-# each run has a new folder below $FENCE_DIR. The copies for the App Sandbox
-# make macOS create ~/Library/Containers/org.leanium.fence.*, as for any app.
+# The signatures are ad hoc: no certificate and no keychain. All files go into a
+# new folder for each run, and nothing is deleted. Outside of it are only the
+# containers that macOS makes for the App Sandbox; they are listed at the end.
+# Their names have a part from the program's checksum: macOS ties a container to
+# the signature, and could refuse it to another build, or ask the user.
 set -eu
 
 program=$1
 shift
-base=${FENCE_DIR:-/Volumes/Predator/Caches/tmp/leanium/fence}
+base=/Volumes/Predator/Caches/tmp/leanium/fence
 mkdir -p "$base"
 dir=$(mktemp -d "$base/run.XXXX")
 echo "in $dir"
+# For this shell too, which keeps the texts below in files for a moment.
+mkdir "$dir/tmp"
+export TMPDIR="$dir/tmp/"
+id=org.leanium.fence.b$(shasum -a 256 "$program" | cut -c1-12)
 
 entitlements() { # file, keys...
     file=$1
@@ -54,12 +60,12 @@ cp "$program" "$dir/hard"
 codesign --force --sign - --options runtime --entitlements "$dir/hard.plist" "$dir/hard"
 
 # The App Sandbox, for a program that is started like any other.
-bundle "$dir/Page.app" org.leanium.fence.page APPL ''
+bundle "$dir/Page.app" $id.page APPL ''
 codesign --force --sign - --options runtime --entitlements "$dir/app.plist" "$dir/Page.app"
 
 # The same as an XPC service of a program without a sandbox.
-service=org.leanium.fence.service
-bundle "$dir/Fence.app" org.leanium.fence APPL ''
+service=$id.service
+bundle "$dir/Fence.app" $id APPL ''
 bundle "$dir/Fence.app/Contents/XPCServices/$service.xpc" $service 'XPC!' '<key>XPCService</key><dict>
 <key>ServiceType</key><string>Application</string>
 <key>EnvironmentVariables</key><dict><key>MallocSpaceEfficient</key><string>1</string></dict>
@@ -73,3 +79,13 @@ mkdir "$dir/files"
     --exe "hard+own=own=$dir/hard" \
     --exe "app=app=$dir/Page.app/Contents/MacOS/fence" \
     --service $service "$@" 2>&1 | tee "$dir/report.txt"
+
+{
+    echo
+    echo "made by macOS outside of the folder, and left there:"
+    for place in Containers "Application Scripts"; do
+        for name in $id $id.page $service; do
+            if [ -e "$HOME/Library/$place/$name" ]; then echo "  ~/Library/$place/$name"; fi
+        done
+    done
+} | tee -a "$dir/report.txt"
