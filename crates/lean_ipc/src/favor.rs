@@ -23,6 +23,8 @@ pub const MAX_NAME: usize = 1024;
 pub const MAX_READ: usize = 1 << 20;
 /// Most rectangles of a kind in [`Marks`].
 const MAX_MARKS: usize = 2000;
+/// Most scrollbars in [`Marks`], and most players.
+const MAX_BARS: usize = 256;
 /// Most bytes of one [`Saved::Piece`].
 pub const MAX_SAVED: usize = 256 << 10;
 /// Longest message of a dialog, and text of a prompt.
@@ -68,6 +70,55 @@ pub struct Marks {
     pub found_now: Vec<Area>,
     /// Lines under what an input method is working on.
     pub composed: Vec<Area>,
+    /// Scrollbars of boxes in the page.
+    pub bars: Vec<ScrollMark>,
+    /// Controls of films and sounds.
+    pub players: Vec<PlayerMark>,
+}
+
+/// A scrollbar inside the page. How much is seen of it the browser finds out
+/// from its age.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollMark {
+    /// What is seen of the content.
+    pub area: Area,
+    /// The rest of the page hides what is outside.
+    pub clip: Area,
+    /// Length of the content along the bar, and how far it is scrolled.
+    pub content: f32,
+    /// See `content`.
+    pub offset: f32,
+    /// At the right edge, not at the bottom.
+    pub vertical: bool,
+    /// There is one at the other edge, too.
+    pub both: bool,
+    /// It is drawn wide.
+    pub wide: bool,
+    /// The content is dark.
+    pub dark: bool,
+    /// It does not scroll with the page.
+    pub fixed: bool,
+    /// The pointer is on it, so it stays.
+    pub held: bool,
+    /// Milliseconds since the user scrolled.
+    pub age: u32,
+}
+
+/// The controls of a film or a sound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerMark {
+    /// The element.
+    pub area: Area,
+    /// It does not scroll with the page.
+    pub fixed: bool,
+    /// It plays.
+    pub playing: bool,
+    /// Where it is, in seconds.
+    pub at: f32,
+    /// How long it is; 0 while that is not known.
+    pub duration: f32,
+    /// How loud, from 0 to 1.
+    pub volume: f32,
 }
 
 /// A file that the user has chosen.
@@ -164,6 +215,15 @@ pub enum Saved {
     },
     /// The next bytes, not none.
     Piece(Vec<u8>),
+    /// A file that is not sent, instead of its head. The user is told.
+    Lost {
+        /// What the page would call it; may be empty.
+        name: String,
+        /// The document that has made it.
+        by: u32,
+        /// It is too large; else there is something wrong with it.
+        large: bool,
+    },
 }
 
 impl Saved {
@@ -183,6 +243,12 @@ impl Saved {
                 to.u8(1);
                 to.bytes(bytes);
             }
+            Saved::Lost { name, by, large } => {
+                to.u8(2);
+                to.text(cut(name, MAX_NAME));
+                to.u32(*by);
+                to.bool(*large);
+            }
         }
     }
 
@@ -193,6 +259,7 @@ impl Saved {
                 [] => return Err(Fault::Value("part of a file")),
                 bytes => Saved::Piece(bytes.to_vec()),
             },
+            2 => Saved::Lost { name: text(from, MAX_NAME)?, by: from.u32()?, large: from.bool()? },
             _ => return Err(Fault::Value("saved")),
         })
     }
@@ -340,6 +407,20 @@ impl Marks {
         for all in [&self.selection, &self.found, &self.found_now, &self.composed] {
             to.list(&all[..all.len().min(MAX_MARKS)], area_out);
         }
+        to.list(&self.bars[..self.bars.len().min(MAX_BARS)], |to, bar| {
+            area_out(to, &bar.area);
+            area_out(to, &bar.clip);
+            to.f32(bar.content);
+            to.f32(bar.offset);
+            [bar.vertical, bar.both, bar.wide, bar.dark, bar.fixed, bar.held].into_iter().for_each(|v| to.bool(v));
+            to.u32(bar.age);
+        });
+        to.list(&self.players[..self.players.len().min(MAX_BARS)], |to, player| {
+            area_out(to, &player.area);
+            to.bool(player.fixed);
+            to.bool(player.playing);
+            [player.at, player.duration, player.volume].into_iter().for_each(|v| to.f32(v));
+        });
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Marks, Fault> {
@@ -352,7 +433,32 @@ impl Marks {
         let [a, b, c, d, e, f, g] = ink;
         let mut areas = || from.list(MAX_MARKS, "marks", area_in);
         let (selection, found, found_now, composed) = (areas()?, areas()?, areas()?, areas()?);
-        Ok(Marks { fixed, caret, caret_ink: [a, b, c, d], ink: [e, f, g], ring, selection, found, found_now, composed })
+        let bars = from.list(MAX_BARS, "scrollbars", |from| {
+            Ok(ScrollMark {
+                area: area_in(from)?,
+                clip: area_in(from)?,
+                content: from.f32()?.clamp(0.0, FAR),
+                offset: from.f32()?.clamp(-FAR, FAR),
+                vertical: from.bool()?,
+                both: from.bool()?,
+                wide: from.bool()?,
+                dark: from.bool()?,
+                fixed: from.bool()?,
+                held: from.bool()?,
+                age: from.u32()?,
+            })
+        })?;
+        let players = from.list(MAX_BARS, "players", |from| {
+            Ok(PlayerMark {
+                area: area_in(from)?,
+                fixed: from.bool()?,
+                playing: from.bool()?,
+                at: from.f32()?.max(0.0),
+                duration: from.f32()?.max(0.0),
+                volume: from.f32()?.clamp(0.0, 1.0),
+            })
+        })?;
+        Ok(Marks { fixed, caret, caret_ink: [a, b, c, d], ink: [e, f, g], ring, selection, found, found_now, composed, bars, players })
     }
 }
 

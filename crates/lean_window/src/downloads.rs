@@ -24,6 +24,9 @@ const MAX_RUNNING: usize = 8;
 const MAX_LISTED: usize = 50;
 /// Entries that wait for the user; more are dropped without a word.
 const MAX_WAITING: usize = 5;
+/// Entries of files that will not come. More are dropped, so that a page cannot
+/// push out others with them.
+const MAX_FAILED: usize = 5;
 /// Time between two reports of a transfer.
 const REPORT: Duration = Duration::from_millis(100);
 
@@ -39,6 +42,8 @@ enum Stage {
     Waiting(Source),
     Running(DownloadProgress),
     Stopped(String, Option<Partial>),
+    /// It has never begun.
+    Failed(String),
     Done,
 }
 
@@ -170,11 +175,37 @@ impl Downloads {
                 let about = (answer.name().to_owned(), answer.typed(), answer.touched());
                 return self.put(Source::Save(Save::Take(Offer::from(answer))), about);
             }
+            Save::Failed { name, why } => return self.note(name, why),
         };
         if name.is_empty() {
             name = "download".into();
         }
         self.put(Source::Save(save), (name, by_user, touched));
+    }
+
+    /// Lists a file that will not come.
+    fn note(&mut self, name: &str, why: &str) {
+        let failed = self.items.iter().filter(|i| matches!(i.lock().stage, Stage::Failed(_))).count();
+        if failed >= MAX_FAILED || !self.make_room() {
+            return;
+        }
+        let name = match name.trim() {
+            "" => "download".to_owned(),
+            name => lean_net::safe_file_name(name),
+        };
+        let state = State { name, stage: Stage::Failed(why.to_owned()), cancel: CancelHandle::new() };
+        self.items.push(Item(Arc::new(Mutex::new(state))));
+        self.news.store(true, Ordering::Release);
+    }
+
+    /// Takes an old entry off a full list. `false` if none is over.
+    fn make_room(&mut self) -> bool {
+        if self.items.len() < MAX_LISTED {
+            return true;
+        }
+        let over = |i: &Item| matches!(i.lock().stage, Stage::Done | Stage::Stopped(..) | Stage::Failed(_));
+        let old = self.items.iter().position(over).map(|old| self.items.remove(old));
+        old.is_some()
     }
 
     fn put(&mut self, source: Source, (name, by_user, touched): (String, bool, Option<Instant>)) {
@@ -200,12 +231,8 @@ impl Downloads {
             },
             source => source,
         };
-        if self.items.len() >= MAX_LISTED {
-            let over = |i: &Item| matches!(i.lock().stage, Stage::Done | Stage::Stopped(..));
-            match self.items.iter().position(over) {
-                Some(old) => drop(self.items.remove(old)),
-                None => return,
-            }
+        if !self.make_room() {
+            return;
         }
         let item = Item(Arc::new(Mutex::new(State { name, stage: Stage::Waiting(source), cancel: CancelHandle::new() })));
         self.items.push(item.clone());
@@ -270,6 +297,8 @@ impl Downloads {
                     Some(answer) => answer.save(&dir, progress),
                     None => Err(Stopped { why: "it is gone".into(), partial: None }),
                 },
+                // It is on the list only, see `note`.
+                Source::Save(Save::Failed { why, .. }) => Err(Stopped { why, partial: None }),
                 Source::Save(Save::Fetch(to)) => match Arrived::ask(&client, &to, session, cancel) {
                     Ok(Reply::File(answer)) => {
                         theirs.lock().name = answer.name().to_owned();
@@ -350,6 +379,7 @@ fn row(state: &State) -> Row {
             let again = partial.as_ref().is_some_and(Partial::can_go_on);
             (why.clone(), None, if again { vec![Act::Resume, Act::Remove] } else { vec![Act::Remove] })
         }
+        Stage::Failed(why) => (why.clone(), None, vec![Act::Remove]),
         Stage::Done => ("Saved".to_owned(), None, vec![Act::Remove]),
     };
     Row { name: state.name.clone(), state: text, part, acts }

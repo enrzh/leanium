@@ -442,7 +442,7 @@ mod tests {
             let client = std::sync::Arc::new(Client::new(lean_net::ClientConfig::default()));
             let headers = [("content-security-policy".to_owned(), policy.to_owned())];
             let security = PageSecurity::new(&Url::parse(page).unwrap(), &headers, None);
-            Judge { security, client }.socket(to, Vec::new(), std::sync::Arc::new(|| ())).err()
+            Judge { security, client }.socket(to, Vec::new(), Default::default(), std::sync::Arc::new(|| ())).err()
         };
         // Refused before anything is sent.
         assert!(socket("http://127.0.0.1:1/", "connect-src 'none'", "ws://127.0.0.1:1/").is_some());

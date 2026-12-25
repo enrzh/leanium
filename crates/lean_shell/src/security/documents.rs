@@ -275,7 +275,7 @@ mod tests {
         let headers = [("content-security-policy".to_owned(), "sandbox allow-scripts allow-same-origin".to_owned())];
         let security = PageSecurity::new(&Url::parse("https://a.test/in").unwrap(), &headers, None);
         let framed = all.add(Judge { security, client: all.first().client.clone() }).unwrap();
-        let socket = |by: &Judge| by.socket("wss://b.test/", Vec::new(), Arc::new(|| ())).err();
+        let socket = |by: &Judge| by.socket("wss://b.test/", Vec::new(), Arc::default(), Arc::new(|| ())).err();
         let before = all.get(framed).unwrap();
         all.restrict(framed, &Meta::Policy("connect-src 'none'; frame-src 'none'".into()));
         // For its sockets and its frames, but not for those of the page around it.

@@ -11,9 +11,12 @@
 //! one that is taken over before that never does, see `lean_shell::security`.
 //! WebSockets, decoders and loudspeakers are in `help`.
 //!
-//! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, controls of players, full screen, answers that arrive
-//! in parts, freezing and memory figures.
+//! What a page in a process of its own does not do yet: boxes that are fixed or
+//! stick, full screen, answers that arrive in parts, freezing and memory figures.
+//! Boxes that scroll have their rows painted again for each step, as there are no
+//! layers here. Their scrollbars and the controls of players come with the marks
+//! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to
+//! them is up to the page process, as in a page here.
 //!
 //! What a frame asks of the user goes by the record of its own document: dialogs,
 //! what it saves, forms with files. A document in the page with an origin like no

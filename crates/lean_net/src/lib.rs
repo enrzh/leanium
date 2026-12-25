@@ -307,6 +307,7 @@ mod sniff;
 mod timing;
 mod upload;
 mod ws;
+mod ws_budget;
 
 pub use body::{SharedBody, SharedFetched};
 pub use address::{AddressPolicy, AddressSpace};
@@ -324,4 +325,6 @@ pub use sniff::{compute_mime, is_download, SNIFF_LENGTH};
 pub use timing::{ResourceTiming, Span};
 pub use upload::{MultipartForm, UploadBody};
 pub use ws::{WebSocket, WsCloseError, WsEvent, WsFlushed, WsLimits, WsRequest, WsSendError, WsState, WsWake};
+pub use ws_budget::WsBudget;
+pub use data::{decode_data_url, DataUrl};
 pub use profile::{BlobLimits, BlobUsage, ClearWhat, DiskUsage, OnLocked, Profile, ProfileError, ProfileMode, ProfileOptions, ProfileStats};

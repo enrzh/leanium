@@ -14,6 +14,9 @@ use crate::client::{lock, mind, Denied, Live, Slot, CROWDED};
 /// arrive.
 const OPEN: Duration = Duration::from_secs(20);
 const READ: Duration = Duration::from_secs(5);
+/// How often one thing is tried again because the browser has ended the process
+/// just then.
+const AGAIN: u32 = 3;
 /// Pieces of the file that it may ask for at each: those of 2 GB, as some files
 /// are read through when they are opened.
 const MAX_ASKED: usize = 1 << 16;
@@ -119,23 +122,36 @@ impl Decoder {
         self.lost
     }
 
+    /// Ends its process. It goes on in a new one when it is read again.
+    pub fn rest(&self) {
+        let live = lock(&self.slot).live.take();
+        // Waits for its end, without the lock.
+        drop(live);
+    }
+
     /// Does something with the process, which is started again if it has ended
     /// for lack of work. If that fails the file is lost.
-    fn with<T>(&mut self, work: impl FnOnce(&mut Live, &dyn Source) -> Option<T>) -> Option<T> {
+    fn with<T>(&mut self, work: impl Fn(&mut Live, &dyn Source) -> Option<T>) -> Option<T> {
         if self.lost {
             return None;
         }
         let mut slot = lock(&self.slot);
-        let new = slot.live.is_none();
-        let mut done = None;
-        if new {
-            slot.live = open(&*self.source)
-                .ok()
-                .filter(|(_, facts)| *facts == self.facts)
-                .and_then(|(mut live, _)| seek(&mut live, &*self.source, self.at)?.then_some(live));
-        }
-        if let Some(live) = slot.live.as_mut() {
+        let (mut new, mut done) = (false, None);
+        for _ in 0..AGAIN {
+            if slot.live.is_none() {
+                new = true;
+                slot.live = open(&*self.source)
+                    .ok()
+                    .filter(|(_, facts)| *facts == self.facts)
+                    .and_then(|(mut live, _)| seek(&mut live, &*self.source, self.at)?.then_some(live));
+            }
+            let Some(live) = slot.live.as_mut() else { break };
             done = work(live, &*self.source);
+            if done.is_some() || !live.is_dismissed() {
+                break;
+            }
+            // Ended by the browser before it was asked. That is not its fault.
+            slot.live = None;
         }
         slot.used = Some(Instant::now());
         if done.is_none() {

@@ -25,6 +25,18 @@ const FED: &str = "<title>waits</title><video id=v></video><script>
         b.onupdateend = () => { b.onupdateend = null; ms.endOfStream(); v.muted = true; v.play() };
     }</script>";
 
+/// More pictures than one decoder gets.
+const PICTURES: &str = "<title>waits</title><script>
+    let seen = 0;
+    const next = () => {
+        const i = new Image();
+        i.onload = () => { seen += i.naturalWidth === 33 && i.naturalHeight === 17; seen < 24 ? next() : document.body.append('seen ' + seen) };
+        i.onerror = () => document.body.append('error');
+        i.src = '/red-blue.avif?' + seen;
+        document.body.append(i);
+    };
+    onload = next</script>";
+
 /// Returns the address, and the ranges that were asked for.
 fn serve(page: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -37,6 +49,7 @@ fn serve(page: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
             let lines: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
             let path = lines.first().and_then(|l| l.split(' ').nth(1)).unwrap_or("/");
             let (kind, body): (_, &[u8]) = match path {
+                p if p.starts_with("/red-blue.avif") => ("image/avif", include_bytes!("../../lean_paint/tests/data/red-blue.avif")),
                 "/red.mp4" => ("video/mp4", include_bytes!("../../lean_shell/tests/data/red.mp4")),
                 "/both-frag.mp4" => ("video/mp4", include_bytes!("../../lean_shell/tests/data/both-frag.mp4")),
                 _ => ("text/html", page.as_bytes()),
@@ -85,4 +98,10 @@ fn a_film_plays_in_a_page_process() {
 fn a_source_is_fed_in_a_page_process() {
     let (url, _) = serve(FED);
     shows("fed", &url, "ended 64x32");
+}
+
+#[test]
+fn many_pictures_are_decoded_for_a_page_process() {
+    let (url, _) = serve(PICTURES);
+    shows("pictures", &url, "seen 24");
 }

@@ -69,7 +69,7 @@ pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
 #[cfg(target_os = "macos")]
-pub use mac_app::{add_menus, has_url_to_open, take_app_events, watch_app, AppEvent};
+pub use mac_app::{add_menus, ask_before_quitting, has_url_to_open, take_app_events, watch_app, AppEvent};
 pub use motion::reduces_motion;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};

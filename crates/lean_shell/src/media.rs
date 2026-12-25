@@ -838,6 +838,17 @@ impl Player {
         self.since = None;
     }
 
+    /// Ends the processes of a page that is frozen. They come back at the same
+    /// place when it plays or shows something again.
+    fn rest(&mut self) {
+        if let Some(film) = &mut self.film {
+            film.rest();
+        }
+        if let Some(clip) = &self.clip {
+            clip.rest();
+        }
+    }
+
     fn begin(&mut self) {
         let sound = self.volume > 0.0 && !self.tail && SOUND.load(Ordering::Relaxed);
         if let Some(clip) = self.clip.as_mut().filter(|_| sound) {
@@ -1019,6 +1030,7 @@ fn obey(player: &mut Player, id: MediaId, command: Command) {
         Command::Suspend(on) => {
             if on {
                 player.halt();
+                player.rest();
             }
             player.suspended = on;
         }

@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use lean_ipc::act::MAX_PASTE;
-use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Post, Question, MAX_NAME, MAX_READ};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, PlayerMark, Post, Question, ScrollMark, MAX_NAME, MAX_READ};
 use lean_ipc::frame_want::UNKNOWN;
-use lean_paint::Rect;
+use lean_paint::{Rect, Scrollbar};
+use lean_shell::bars::Bar;
+use lean_shell::controls::{PlayerControls, Playing};
 use lean_shell::dialogs::{self, DialogKind};
 use lean_shell::download::Save;
 use lean_shell::session::{Command, Overlay, PickedFile, Update};
@@ -26,6 +29,15 @@ pub enum Outgoing {
     Favor(Favor),
     /// A file to be saved.
     File(File),
+    /// One that cannot be sent, of which the user is told.
+    Lost {
+        /// What the page would call it.
+        name: String,
+        /// The number of the document that wants it.
+        by: u32,
+        /// It is too large; else there is something wrong with it.
+        large: bool,
+    },
     /// It cannot be sent from here.
     Nothing,
     /// It is none of these; see [`hand::tell`](crate::hand::tell).
@@ -60,14 +72,21 @@ pub fn outgoing(update: Update) -> Outgoing {
         Update::Save(Save::Fetch(to)) => {
             let by = led_by(&to);
             let name = to.download.unwrap_or_default();
-            (to.url.len() <= MAX_PASTE && name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name, by })
+            if to.url.len() > MAX_PASTE {
+                return long(&to.url, name, by);
+            }
+            (name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name, by })
         }
         Update::Save(Save::Take(offer)) => {
             let Some(answer) = offer.take() else { return Outgoing::Nothing };
             let by = answer.document().unwrap_or(UNKNOWN);
-            let file = answer.into_bytes(MAX_FILE);
-            return file.map_or(Outgoing::Nothing, |(name, mime, bytes)| Outgoing::File(File { name, mime, bytes, by }));
+            let name = answer.name().to_owned();
+            return match answer.into_bytes(MAX_FILE) {
+                Some((name, mime, bytes)) => Outgoing::File(File { name, mime, bytes, by }),
+                None => Outgoing::Lost { name, by, large: true },
+            };
         }
+        Update::Save(Save::Failed { .. }) => None,
         Update::Found(f) => {
             let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
             Some(Favor::Found { count: small(f.count), more: f.more, at: f.at.filter(|&at| at < f.count).map(small) })
@@ -89,7 +108,17 @@ pub fn outgoing(update: Update) -> Outgoing {
     favor.map_or(Outgoing::Nothing, Outgoing::Favor)
 }
 
-/// What is drawn over the page, but for scrollbars and players.
+/// What is at an address that is too long to be sent: a `data:` link holds its
+/// file, which goes as one that script has made.
+fn long(url: &str, name: String, by: u32) -> Outgoing {
+    match lean_net::decode_data_url(url, MAX_FILE) {
+        Ok(Some(data)) => Outgoing::File(File { name, mime: data.mime, bytes: data.body, by }),
+        Ok(None) => Outgoing::Lost { name, by, large: false },
+        Err(_) => Outgoing::Lost { name, by, large: true },
+    }
+}
+
+/// What is drawn over the page, but for scrollbars, see [`bars`].
 pub fn marks(o: &Overlay) -> Marks {
     let all = |v: &[Rect]| v.iter().map(area).collect();
     Marks {
@@ -102,13 +131,53 @@ pub fn marks(o: &Overlay) -> Marks {
         found: all(&o.found),
         found_now: all(&o.found_now),
         composed: all(&o.composed),
+        players: o.players.iter().map(player).collect(),
+        bars: Vec::new(),
     }
+}
+
+fn player(p: &PlayerControls) -> PlayerMark {
+    let (now, small) = (p.now(), |v: f64| if v.is_finite() { v as f32 } else { 0.0 });
+    let (at, duration, volume) = (small(now.at), small(now.duration), small(now.volume));
+    PlayerMark { area: area(&p.rect), fixed: p.fixed, playing: now.playing, at, duration, volume }
+}
+
+/// The scrollbars of boxes in the page, as they are `now`. They differ with the
+/// time, so the page looks for itself whether there is something to send.
+pub fn bars(all: &[Bar], now: Instant) -> Vec<ScrollMark> {
+    let one = |b: &Bar| ScrollMark {
+        area: area(&b.shape.area),
+        clip: area(&b.clip),
+        content: b.shape.content,
+        offset: b.shape.offset,
+        vertical: b.shape.vertical,
+        both: b.shape.both,
+        wide: b.shape.wide,
+        dark: b.shape.dark,
+        fixed: b.fixed,
+        held: b.held,
+        age: u32::try_from(now.saturating_duration_since(b.since).as_millis()).unwrap_or(u32::MAX),
+    };
+    all.iter().map(one).collect()
+}
+
+fn bar(b: &ScrollMark, now: Instant) -> Bar {
+    let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
+    let mut shape = Scrollbar::new(rect(b.area), b.vertical, b.content, b.offset);
+    (shape.both, shape.wide, shape.dark) = (b.both, b.wide, b.dark);
+    let since = now.checked_sub(Duration::from_millis(b.age.into())).unwrap_or(now);
+    Bar { shape, clip: rect(b.clip), fixed: b.fixed, since, held: b.held }
 }
 
 /// The same back, in the browser.
 pub fn overlay(m: Marks) -> Overlay {
     let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
     let all = |v: Vec<[f32; 4]>| v.into_iter().map(rect).collect();
+    let now = Instant::now();
+    let player = |p: &PlayerMark| {
+        let playing = Playing { playing: p.playing, at: p.at.into(), duration: p.duration.into(), volume: p.volume.into() };
+        PlayerControls::of(rect(p.area), p.fixed, playing)
+    };
     Overlay {
         fixed: m.fixed,
         caret: m.caret.map(rect),
@@ -119,7 +188,8 @@ pub fn overlay(m: Marks) -> Overlay {
         found: all(m.found),
         found_now: all(m.found_now),
         composed: all(m.composed),
-        ..Overlay::default()
+        bars: m.bars.iter().map(|b| bar(b, now)).collect(),
+        players: m.players.iter().map(player).collect(),
     }
 }
 
@@ -231,6 +301,21 @@ mod tests {
     }
 
     #[test]
+    fn long_links_go_as_files() {
+        let link = |url: String| outgoing(Update::Save(Save::Fetch(Navigation { download: Some("a.txt".into()), ..Navigation::to(url) })));
+        assert!(matches!(link("data:,abc".into()), Outgoing::Favor(Favor::Save { .. })));
+        match link(format!("data:text/plain;base64,{}", "YWJj".repeat(MAX_PASTE / 2))) {
+            Outgoing::File(f) => {
+                assert_eq!((f.name.as_str(), f.mime.as_str(), f.bytes.len()), ("a.txt", "text/plain", MAX_PASTE / 2 * 3));
+            }
+            _ => panic!("not sent"),
+        }
+        let bad = |url| matches!(link(url), Outgoing::Lost { large: false, .. });
+        assert!(bad(format!("https://a.test/{}", "a".repeat(MAX_PASTE))) && bad(format!("data:;base64,{}", "@".repeat(MAX_PASTE))));
+        assert!(matches!(long(&format!("data:,{}", "a".repeat(MAX_FILE + 1)), String::new(), 1), Outgoing::Lost { large: true, .. }));
+    }
+
+    #[test]
     fn marks_come_back_as_they_were() {
         let r = |x| Rect::new(x, 2.0, 3.0, 4.0);
         let from = Overlay {
@@ -243,9 +328,26 @@ mod tests {
             found: vec![r(4.0), r(5.0)],
             found_now: vec![r(6.0)],
             composed: vec![r(7.0)],
-            ..Overlay::default()
+            players: vec![PlayerControls::of(r(8.0), true, Playing { playing: true, at: 1.5, duration: 9.0, volume: 0.5 })],
+            bars: Vec::new(),
         };
         assert_eq!(overlay(marks(&from)), from);
+    }
+
+    #[test]
+    fn scrollbars_keep_their_age() {
+        let now = Instant::now();
+        let shape = Scrollbar { both: true, dark: true, ..Scrollbar::new(Rect::new(1.0, 2.0, 30.0, 40.0), true, 400.0, 12.0) };
+        let old = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
+        let later = now + Duration::from_millis(300);
+        let all = bars(&[old], later);
+        let [sent] = &all[..] else { panic!("one") };
+        assert_eq!(sent.age, 300);
+        // The clock of the other process has its own zero.
+        let there = later + Duration::from_secs(1000);
+        let back = bar(sent, there);
+        assert_eq!(back, Bar { since: there - Duration::from_millis(300), ..old });
+        assert_eq!(back.opacity(there + Duration::from_millis(100)), 1.0);
     }
 
     #[test]

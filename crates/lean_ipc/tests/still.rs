@@ -1,7 +1,7 @@
 //! The messages of a page as still pictures.
 
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
-use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, Post, Question, Reply, Saved};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Shown, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
@@ -78,7 +78,10 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::List(Some(list))));
     there_and_back(Up::Favor(Favor::List(None)));
     let area = [1.0, 2.0, 3.0, 4.0];
-    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new() };
+    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
+    let bar = ScrollMark { area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
+    let player = PlayerMark { area, fixed: false, playing: true, at: 1.5, duration: 60.0, volume: 0.5 };
+    there_and_back(Up::Favor(Favor::Marks(Marks { bars: vec![bar; 2], players: vec![player], ..Marks::default() })));
     there_and_back(Up::Favor(Favor::Marks(marks)));
     there_and_back(Up::Favor(Favor::Found { count: 3, more: true, at: Some(2) }));
     assert!(hostile(&Up::Favor(Favor::Found { count: 3, more: true, at: Some(3) }), |_| {}).is_err());
@@ -88,6 +91,7 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into(), by: 3 }));
     there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1, by: 3 }));
     there_and_back(Up::Saved(Saved::Piece(vec![1])));
+    there_and_back(Up::Saved(Saved::Lost { name: "a".into(), by: 3, large: true }));
     assert!(hostile(&Up::Saved(Saved::Piece(Vec::new())), |_| {}).is_err());
     there_and_back(Up::Favor(Favor::Files { ask: 7, multiple: true }));
     there_and_back(Up::Favor(Favor::Read { file: 1, start: 2, length: 3 }));
@@ -166,6 +170,7 @@ fn decoders_and_loudspeakers() {
     there_and_back(Up::Decode(media::Order::Data(vec![1, 2])));
     there_and_back(Down::Decoder(DecoderNews::Started));
     there_and_back(Down::Decoder(DecoderNews::Ended));
+    there_and_back(Down::Decoder(DecoderNews::Dismissed));
     for why in [Refusal::Unfit, Refusal::Busy, Refusal::Lost] {
         there_and_back(Down::Decoder(DecoderNews::Refused(why)));
     }

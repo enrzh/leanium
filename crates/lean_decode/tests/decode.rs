@@ -75,6 +75,10 @@ fn a_sound_goes_on_in_a_new_process() {
     assert_eq!(sound.process(), None);
     assert_eq!(sound.read(&mut some), 100);
     assert_eq!((some[0], some[99]), (100, 199));
+    sound.rest();
+    assert_eq!((sound.process(), sound.is_lost()), (None, false));
+    assert_eq!(sound.read(&mut some), 100);
+    assert_eq!((some[0], some[99]), (200, 299));
     assert_ne!(sound.process(), Some(first));
     assert!(sound.seek(29_950));
     assert_eq!(sound.read(&mut some), 50);

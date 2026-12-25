@@ -13,6 +13,7 @@ use lean_ipc::Port;
 use lean_sys::Decodes;
 
 use crate::far::{is_connected, End, Far};
+use crate::relay;
 use crate::seats::{Listed, Seat};
 
 /// The program, next to this one.
@@ -167,6 +168,20 @@ impl Live {
         self.end.next(None)
     }
 
+    /// Whether the browser has ended it for lack of work: nothing is wrong with
+    /// what it was asked last.
+    pub fn is_dismissed(&self) -> bool {
+        matches!(&self.end, End::Far(far) if far.is_dismissed())
+    }
+
+    /// Whether the browser has ended it while nobody has asked it for anything.
+    fn is_gone(&mut self) -> bool {
+        match &mut self.end {
+            End::Own { .. } => false,
+            End::Far(far) => far.is_gone(),
+        }
+    }
+
     /// The way to a process of this one.
     pub fn port(&self) -> Option<Port> {
         match &self.end {
@@ -273,6 +288,8 @@ pub(crate) fn make_room(what: Decodes, job: Option<u64>) {
     };
     // Waits for their ends, without the lock.
     drop(gone);
+    // Those of pages in processes of their own.
+    relay::dismiss(what, job, if what == Decodes::Pictures { Duration::ZERO } else { UNUSED });
 }
 
 /// Ends all processes that are not at work now, except those of films. A sound
@@ -280,6 +297,8 @@ pub(crate) fn make_room(what: Decodes, job: Option<u64>) {
 pub fn end_idle() {
     let gone = lock(&ALL).take(Some(Duration::ZERO), Some(Duration::ZERO), None);
     drop(gone);
+    relay::dismiss(Decodes::Pictures, None, Duration::ZERO);
+    relay::dismiss(Decodes::Sound, None, Duration::ZERO);
 }
 
 /// The process in this slot may end when nobody uses it.
@@ -296,6 +315,7 @@ pub(crate) fn mind(slot: &Arc<Mutex<Slot>>) {
 pub(crate) fn spare(site: &str) -> Option<Live> {
     let live = {
         let mut all = lock(&ALL);
+        all.pictures.retain_mut(|(live, _)| !live.is_gone());
         let at = all.pictures.iter().position(|(live, _)| live.site.as_deref() == Some(site))?;
         all.pictures.remove(at).0
     };
@@ -304,11 +324,11 @@ pub(crate) fn spare(site: &str) -> Option<Live> {
 }
 
 /// Keeps it for the next picture of its site. Only for one that has done what it
-/// should. Not in the process of a page: the browser could not end it for another
-/// page that needs the seat.
+/// should. In the process of a page, too: the browser ends it when another page
+/// needs the seat.
 pub(crate) fn keep(mut live: Live) {
     live.drawn += 1;
-    if live.drawn >= PICTURES || live.site.is_none() || is_connected() {
+    if live.drawn >= PICTURES || live.site.is_none() {
         return;
     }
     let mut all = lock(&ALL);
