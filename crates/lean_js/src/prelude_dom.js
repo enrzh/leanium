@@ -1557,7 +1557,7 @@
       url: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
         function get() {
           const v = read(this, attribute);
-          return v === null ? '' : native.resolve(v) ?? v;
+          return v === null ? '' : native.resolve(v, this) ?? v;
         },
         function set(v) { write(this, attribute, v); })),
       // Null without the attribute; setting null removes it.

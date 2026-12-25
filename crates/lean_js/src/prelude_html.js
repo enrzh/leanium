@@ -28,7 +28,7 @@
   const actionOf = (proto, name) => accessor(proto, name,
     function get() {
       const v = ownAttr(this, name.toLowerCase());
-      return v ? native.resolve(v) ?? v : document.URL;
+      return v ? native.resolve(v, this) ?? v : document.URL;
     },
     function set(v) { putAttr(this, name.toLowerCase(), v); });
   // ----- validation -----
@@ -386,7 +386,7 @@
       define(p, {
         get src() {
           const v = ownAttr(this, 'src');
-          return v === null ? '' : native.resolve(v) ?? v;
+          return v === null ? '' : native.resolve(v, this) ?? v;
         },
         set src(v) {
           putAttr(this, 'src', v);

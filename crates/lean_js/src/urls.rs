@@ -5,8 +5,10 @@
 //! not fit its text, and reading that panics. What the text would turn into
 //! something else is refused or escaped before.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
+use encoding_rs::{EncoderResult, Encoding};
 use url::Url;
 
 fn special(scheme: &str) -> bool {
@@ -19,12 +21,14 @@ fn slash(c: char, special: bool) -> bool {
 
 /// Parses `text`, against `base` if there is one.
 pub(crate) fn parse(text: &str, base: Option<&str>) -> Option<Url> {
-    let url = match base {
-        None => Url::parse(text).ok()?,
-        Some(base) => {
-            join(&Url::parse(base).ok()?, text)?
-        }
-    };
+    match base {
+        None => fit(Url::parse(text).ok()?),
+        Some(base) => join(&Url::parse(base).ok()?, text),
+    }
+}
+
+/// What the crate leaves undone.
+fn fit(url: Url) -> Option<Url> {
     // The last space before a query or fragment is escaped, so that the path
     // stays what it is when they go.
     if url.cannot_be_a_base() && url.path().ends_with(' ') {
@@ -39,7 +43,7 @@ pub(crate) fn parse(text: &str, base: Option<&str>) -> Option<Url> {
 /// `text` as a URL that may be relative to `base`.
 pub(crate) fn join(base: &Url, text: &str) -> Option<Url> {
     if let Ok(url) = base.join(text) {
-        return Some(url);
+        return fit(url);
     }
     // More slashes than two start a host too.
     let start = text.trim_start_matches(|c: char| c <= ' ');
@@ -49,6 +53,32 @@ pub(crate) fn join(base: &Url, text: &str) -> Option<Url> {
         return None;
     }
     Url::parse(&format!("{scheme}://{rest}")).ok()
+}
+
+/// The same for a link or form of a document in another encoding than UTF-8:
+/// the query is written in it (of `http`, `https`, `file` and `ftp` URLs).
+pub(crate) fn join_in(base: Option<&Url>, text: &str, encoding: &'static Encoding) -> Option<Url> {
+    fn query<'t>(text: &'t str, encoding: &'static Encoding) -> Cow<'t, [u8]> {
+        let mut encoder = encoding.new_encoder();
+        let (mut out, mut rest) = (Vec::with_capacity(text.len()), text);
+        loop {
+            out.reserve(rest.len() + 16);
+            let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+            rest = rest.get(read..).unwrap_or("");
+            match result {
+                EncoderResult::InputEmpty => return Cow::Owned(out),
+                EncoderResult::OutputFull => {}
+                // As `&#N;`, which the server can tell from text.
+                EncoderResult::Unmappable(c) => out.extend(format!("%26%23{}%3B", c as u32).into_bytes()),
+            }
+        }
+    }
+    let encoding = encoding.output_encoding();
+    let parsed = Url::options().base_url(base).encoding_override(Some(&|text| query(text, encoding))).parse(text);
+    match parsed {
+        Ok(url) => fit(url),
+        Err(_) => join(base?, text),
+    }
 }
 
 struct Parts {
@@ -193,7 +223,9 @@ pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
             };
             let file = parts.scheme == "file";
             // The parser would see a user, a drive or an end in these.
-            if host.contains(|c: char| c <= ' ' || "@/\\?#".contains(c) || file && c == '|')
+            // Only an opaque host may have other controls than these.
+            let control = |c: char| c == ' ' || c == '\0' || is_special && c < ' ';
+            if host.contains(|c: char| control(c) || "@/\\?#".contains(c) || file && c == '|')
                 || port.is_some() && (file || host.is_empty() || part == "hostname")
             {
                 return None;
@@ -202,7 +234,7 @@ pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
             if host.is_empty() && (is_special && !file || bound) {
                 return None;
             }
-            parts.host = Some(host.to_owned());
+            parts.host = Some(if is_special { host.to_owned() } else { escape(host, |_| false) });
             // A port that is none leaves the old one, and the host changes.
             if let Some(port) = port.and_then(port_of) {
                 parts.port = Some(port);
@@ -212,8 +244,11 @@ pub(crate) fn set(url: &Url, part: &str, value: &str) -> Option<Url> {
             if !parts.may_have_user() {
                 return None;
             }
-            parts.port = if clean.is_empty() {
+            // Nothing but tabs and line breaks changes nothing.
+            parts.port = if value.is_empty() {
                 None
+            } else if clean.is_empty() {
+                return None;
             } else {
                 Some(port_of(&clean)?)
             };
@@ -300,6 +335,10 @@ mod tests {
             ("http://h/p?q#f", "search", "", "http://h/p#f"),
             ("http://h/p?q", "hash", "#a b", "http://h/p?q#a%20b"),
             ("data:a  #f", "hash", "", "data:a %20"),
+            ("a://h:8/p", "port", "\n\t", "a://h:8/p"),
+            ("a://h:8/", "host", "te\u{1f}st:9", "a://te%1Fst:9/"),
+            ("a://h/", "hostname", "\u{1f}test", "a://%1Ftest/"),
+            ("http://h/", "host", "te\u{1f}st", "http://h/"),
         ] {
             let url = parse(url, None).unwrap();
             let got = set(&url, part, value).unwrap_or(url);
@@ -308,6 +347,20 @@ mod tests {
         let joined = |text, base| parse(text, Some(base)).map(|u| u.to_string());
         assert_eq!(joined("///test", "http://a/b").as_deref(), Some("http://test/"));
         assert_eq!(joined("//", "http://a/b"), None);
+        let opaque = joined("non-special:opaque  ?hi", "about:blank");
+        assert_eq!(opaque.as_deref(), Some("non-special:opaque %20?hi"));
+    }
+
+    #[test]
+    fn a_query_is_written_in_the_encoding_of_the_document() {
+        let base = Url::parse("https://a.test/d/").unwrap();
+        let to = |href, encoding| String::from(join_in(Some(&base), href, encoding).unwrap());
+        assert_eq!(to("ä?ä&あ#ä", encoding_rs::WINDOWS_1252), "https://a.test/d/%C3%A4?%E4&%26%2312354%3B#%C3%A4");
+        assert_eq!(to("?あ", encoding_rs::UTF_16LE), "https://a.test/d/?%E3%81%82");
+        assert_eq!(to("?a %", encoding_rs::EUC_KR), "https://a.test/d/?a%20%");
+        assert_eq!(to("?\u{e}A", encoding_rs::ISO_2022_JP), "https://a.test/d/?%26%2365533%3BA");
+        let bare = join_in(None, "ws://h/?ä", encoding_rs::WINDOWS_1252).unwrap();
+        assert_eq!(bare.as_str(), "ws://h/?%C3%A4");
     }
 
     /// Whatever is set to whatever: the parts must fit the text.
