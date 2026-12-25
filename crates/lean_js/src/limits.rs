@@ -129,7 +129,7 @@ impl State {
     /// Nor if there are too many names already, as it may bring more.
     /// Returns how many were counted.
     pub fn may_parse(&mut self, html: &str) -> Option<usize> {
-        if self.name_room() == 0 {
+        if !self.has_name_room() {
             return None;
         }
         let most = self.limits.nodes_per_task;
@@ -143,9 +143,42 @@ impl State {
         self.limits.names.saturating_sub(used)
     }
 
+    /// Has the document forget the names that are not in use, before one is
+    /// refused. Atoms from `peek_atom` are of no use after that. As it is a walk
+    /// over the whole document, the next is only after there are more names by
+    /// an eighth of the limit. Returns whether it is worth another look.
+    #[cold]
+    fn forget_names(&mut self) -> bool {
+        let (left, sweeps) = self.names_left;
+        // If it has forgotten some by itself since, that says nothing.
+        let left = if sweeps == self.doc.name_sweeps() { left } else { 0 };
+        if self.doc.name_bytes() < left.saturating_add(self.limits.names / 8) {
+            return false;
+        }
+        self.doc.forget_names();
+        self.names_left = (self.doc.name_bytes(), self.doc.name_sweeps());
+        true
+    }
+
+    /// Whether there is room for `bytes` of new names, or can be made.
+    #[inline]
+    pub fn has_room_for(&mut self, bytes: usize) -> bool {
+        bytes <= self.name_room() || self.forget_names() && bytes <= self.name_room()
+    }
+
+    /// Whether there is any room for names, for what may bring some.
+    #[inline]
+    pub fn has_name_room(&mut self) -> bool {
+        self.has_room_for(1)
+    }
+
     /// Whether the document may get these names, which it then keeps. It may if
     /// it has them.
-    pub fn may_name(&self, names: &[&str]) -> bool {
+    pub fn may_name(&mut self, names: &[&str]) -> bool {
+        self.fits_names(names) || self.forget_names() && self.fits_names(names)
+    }
+
+    fn fits_names(&self, names: &[&str]) -> bool {
         let size = |name: &&str| name.len() + NAME_COST;
         let room = self.name_room();
         names.iter().map(size).sum::<usize>() <= room || {
@@ -172,7 +205,7 @@ pub(crate) fn may_name(
     lower: impl FnOnce(&State) -> bool,
 ) -> bool {
     let ok = {
-        let state = &*ffi::shared(scope).state.borrow();
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
         // A unit of UTF-16 is at most three bytes.
         name.length() * 3 + NAME_COST <= state.name_room() || {
             let lower = lower(state);

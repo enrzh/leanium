@@ -811,7 +811,7 @@ pub(crate) fn arg(state: &mut State, name: &str) -> Option<u32> {
     }
     // It is in there twice, and once as text.
     let bytes = name.len() + 4 * NAME_COST;
-    if bytes > state.name_room() {
+    if !state.has_room_for(bytes) {
         return None;
     }
     let c = &mut state.collections;

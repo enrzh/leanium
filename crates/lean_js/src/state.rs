@@ -322,6 +322,9 @@ pub(crate) struct State {
     pub sheets: AdoptedSheets,
     pub live: Rc<crate::events::Live>,
     pub limits: JsLimits,
+    /// The size of the names after the document last had to make room for
+    /// more, and how often it had forgotten names by then.
+    pub names_left: (usize, u32),
     /// Nodes made by the running task.
     pub created: usize,
     /// The time of `document.timeline`, on the clock of the host. It stands
@@ -500,6 +503,7 @@ impl State {
             policy: Policy::default(),
             limits: JsLimits::default(),
             live: Rc::default(),
+            names_left: (0, 0),
             created: 0,
             timeline: None,
             frame_time: None,

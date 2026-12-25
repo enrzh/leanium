@@ -5,16 +5,17 @@ mod common;
 use common::{check, page, page_with, run};
 use lean_js::{JsConfig, JsLimits, JsRuntime};
 
+/// A function that brings 1,000 ids, of which only the last stays in use.
+const CHURN: &str = "
+    let n = 0;
+    const many = document.createElement('i');
+    function churn() { for (let i = 0; i < 1000; i++) many.id = 'some-name-that-is-long-' + n++; }";
+
 /// A page that forgets names soon, with a function that brings many.
 fn forgetful(html: &str) -> JsRuntime {
     let (mut js, _host) = page(html);
     js.run_parser(|doc| doc.set_max_name_bytes(4096));
-    run(
-        &mut js,
-        "let n = 0;
-         const many = document.createElement('i');
-         function churn() { for (let i = 0; i < 1000; i++) many.id = 'some-name-that-is-long-' + n++; }",
-    );
+    run(&mut js, CHURN);
     js
 }
 
@@ -284,8 +285,58 @@ fn a_page_gets_no_names_without_end() {
             // Ids and classes can be forgotten.
             ("p.className = long.repeat(20); p.classList.contains(long.repeat(20))", "true"),
             ("document.querySelector('.' + long.repeat(20)) === p", "true"),
-            // Until that happens there is no room, and markup may bring names.
+            // While it is in use there is no room, and markup may bring names.
             ("tried(() => { p.innerHTML = '<i>x</i>'; })", "QuotaExceededError"),
         ],
     );
+}
+
+#[test]
+fn names_not_in_use_make_room() {
+    let limits = JsLimits {
+        names: 100_000,
+        ..JsLimits::default()
+    };
+    let config = JsConfig {
+        limits,
+        ..JsConfig::default()
+    };
+    let (mut js, _host) = page_with(config, "<!DOCTYPE html><p>");
+    let sweeps = |js: &JsRuntime| js.with_document(|doc| doc.name_sweeps());
+    run(&mut js, CHURN);
+    run(
+        &mut js,
+        "const p = document.querySelector('p'), later = document.getElementsByClassName('later');
+         const make = (name) => { try { return document.createElement(name).localName; } catch (e) { return e.name; } };
+         const found = () => [document.getElementById('some-id') === p, document.querySelector('.later') === p, later.length].join();
+         const show = () => { p.id = 'some-id'; p.className = 'later'; return found(); };
+         const hide = () => { p.id = p.className = ''; };",
+    );
+    check(&mut js, &[("show()", "true,true,1"), ("hide(); churn(); churn(); churn()", "undefined")]);
+    assert!(js.with_document(|doc| doc.name_bytes()) > limits.names);
+    assert_eq!(sweeps(&js), 0);
+    // The document makes room, and what script asked for before is looked up
+    // again.
+    check(&mut js, &[("make('x-new')", "x-new")]);
+    assert_eq!(sweeps(&js), 1);
+    assert!(is_forgotten(&js, "some-id") && is_forgotten(&js, "later"));
+    check(&mut js, &[("show()", "true,true,1"), ("hide(); found()", "false,false,0")]);
+
+    // It cannot while they are in use, and does not try each time.
+    run(
+        &mut js,
+        "const kept = Array.from({ length: 100 }, (_, i) => {
+             const b = document.createElement('b');
+             b.id = 'k'.repeat(2000) + i;
+             return b;
+         });",
+    );
+    for _ in 0..50 {
+        check(&mut js, &[("make('x-other')", "QuotaExceededError"), ("make('x-new')", "x-new")]);
+    }
+    assert_eq!(sweeps(&js), 2);
+    check(&mut js, &[("churn(); make('x-other')", "QuotaExceededError"), ("make('x-other')", "QuotaExceededError")]);
+    assert_eq!(sweeps(&js), 3);
+    check(&mut js, &[("for (const b of kept) b.id = ''; churn(); make('x-other')", "x-other")]);
+    assert_eq!(sweeps(&js), 4);
 }
