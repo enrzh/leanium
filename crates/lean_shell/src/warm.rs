@@ -127,7 +127,7 @@ fn preloaded_image(doc: &Document, link: NodeId, cx: &StyleContext) -> Option<St
         return doc.attr(link, a::HREF).map(str::to_owned);
     }
     let matches = |m: &str| MediaQueryList::parse(m).matches(cx);
-    let slot = slot_width(doc.attr_by_name(link, "imagesizes").unwrap_or(""), cx.viewport.0, &matches);
+    let slot = slot_width(doc.attr_by_name(link, "imagesizes").unwrap_or(""), cx.viewport, &matches);
     select_candidate(&set, cx.device_pixel_ratio, slot).map(|c| c.url.clone())
 }
 

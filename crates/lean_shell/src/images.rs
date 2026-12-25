@@ -51,7 +51,7 @@ pub fn pick_image_source(doc: &Document, img: NodeId, cx: &StyleContext) -> Opti
 /// The same with the density of the choice.
 fn pick(doc: &Document, img: NodeId, cx: &StyleContext) -> Option<(String, f32)> {
     let matches = |m: &str| MediaQueryList::parse(m).matches(cx);
-    let slot = |sizes: Option<&str>| slot_width(sizes.unwrap_or(""), cx.viewport.0, &matches);
+    let slot = |sizes: Option<&str>| slot_width(sizes.unwrap_or(""), cx.viewport, &matches);
     if let Some(picture) = doc.parent(img).filter(|&p| doc.tag(p) == Some(a::PICTURE)) {
         for source in doc.children(picture).take_while(|&c| c != img) {
             if doc.tag(source) != Some(a::SOURCE) {
