@@ -535,3 +535,36 @@ fn very_many_counters() {
     // The last ones are too many, and like those that nobody has set.
     assert_eq!(&p.out.tree.text[..], "10");
 }
+
+/// Each row has a cell that goes on to the end, so that each has to go past all
+/// that began above.
+#[test]
+fn a_staircase_of_rowspans() {
+    let table = |rows: usize| {
+        let steps = "<tr><td rowspan=0>".repeat(rows - 1);
+        let html = format!(
+            "<style>tr{{height:1px}}td{{padding:0;width:1px}}</style>\
+             <table cellspacing=0 cellpadding=0>{steps}<tr><td id=x></table>"
+        );
+        page(&html).rect("x")
+    };
+    // It is a real staircase as long as it is not too long.
+    assert_eq!((table(100).x, table(100).y), (99.0, 99.0));
+    // Those that are open end somewhere, and the rest is in the first column.
+    let r = table(1_500);
+    assert_eq!((r.x, r.y), (0.0, 1_499.0));
+}
+
+/// No slot is looked at twice here, but all rows of every cell are added up.
+#[test]
+fn many_cells_over_many_rows() {
+    let html = format!(
+        "<style>td{{padding:0}}tr{{height:1px}}</style>\
+         <table cellspacing=0 cellpadding=0><tr><td id=a rowspan=0>{}<td id=b rowspan=0>{}</table>",
+        "<td rowspan=0>".repeat(898),
+        "<tr>".repeat(1_500),
+    );
+    let p = page(&html);
+    // There is room for the first ones only.
+    assert_eq!((p.rect("a").height, p.rect("b").height), (1_501.0, 1.0));
+}
