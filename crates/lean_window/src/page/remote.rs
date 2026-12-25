@@ -83,6 +83,7 @@ use lean_shell::security::{Documents, Judge};
 use lean_shell::session::Mods;
 
 use inlet::{Backlog, Inlet, Outlet};
+use order::Order;
 
 use super::help::{Common, Help};
 use super::*;
@@ -91,6 +92,7 @@ use crate::hand;
 mod desk;
 mod far;
 mod inlet;
+mod order;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -202,6 +204,8 @@ struct Process {
     from: Inlet<(u64, Up)>,
     /// What came while something else was waited for.
     backlog: Backlog<(u64, Up)>,
+    /// Which layout an answer can be about.
+    order: Order,
     mailbox: Arc<Mailbox>,
     /// Who asks the user.
     dialogs: Dialogs,
@@ -258,6 +262,7 @@ impl Process {
             patience: GREETING,
             from: queue,
             backlog: Backlog::new(KEPT, KEPT_BYTES),
+            order: Order::default(),
             mailbox: mailbox.clone(),
             dialogs: dialogs.clone(),
             used: false,
@@ -388,22 +393,40 @@ impl Process {
         let mut whole = Duration::MAX;
         loop {
             match self.receive(LAYOUT, &mut whole)? {
-                (_, (_, Up::Laid(laid))) => return Ok(laid),
+                (_, (_, Up::Laid(laid))) => {
+                    self.order.begin();
+                    return Ok(laid);
+                }
                 (_, (_, Up::Picture(_))) => return Err("a picture that nobody asked for".into()),
                 other => self.keep(other)?,
             }
         }
     }
 
-    /// Asks for a row and returns its pixels, `width` * `height` of them.
+    /// The last layout is taken in; the page may send the next.
+    fn shown(&mut self) -> Result<(), String> {
+        self.send(0, Down::Shown)?;
+        self.order.shown();
+        Ok(())
+    }
+
+    /// Asks for a row and returns its pixels, `width` * `height` of them. `None` if
+    /// there are none, or a newer layout is there: its rows are asked for with that.
     fn row(&mut self, row: u32, width: u32, height: u32) -> Result<Option<Vec<u8>>, String> {
+        if self.order.is_old() {
+            return Ok(None);
+        }
         let about = u64::from(row) + 1;
         self.send(about, Down::Row(row))?;
         let (mut painting, mut whole) = (Painting::new((width, height)), WHOLE_ROW);
+        let mut begun = false;
         loop {
             let (number, news) = match self.receive(ROW, &mut whole)? {
                 (_, (number, Up::Picture(news))) => (number, news),
                 other => {
+                    if let (_, (_, Up::Laid(laid))) = &other {
+                        self.order.comes(laid.content)?;
+                    }
                     self.keep(other)?;
                     continue;
                 }
@@ -412,14 +435,23 @@ impl Process {
                 return Err("another row".into());
             }
             let picture = match news {
-                News::Head(head) => painting.head(&head),
+                News::Head(head) => {
+                    if !std::mem::replace(&mut begun, true) && self.order.is_of_next(row, head.size) {
+                        painting = Painting::new(head.size);
+                    }
+                    painting.head(&head)
+                }
                 News::Piece(bytes) => painting.piece(&bytes),
-                News::Nothing => return Ok(None),
+                News::Nothing => {
+                    self.order.answered()?;
+                    return Ok(None);
+                }
                 News::Change(_) => return Err("a change that nobody asked for".into()),
             };
             if let Some(picture) = picture.map_err(told)? {
+                let is_current = self.order.answered()?;
                 return match picture.pixels {
-                    Pixels::Plain => Ok(Some(picture.bytes)),
+                    Pixels::Plain => Ok(is_current.then_some(picture.bytes)),
                     _ => Err("pixels that were not agreed on".into()),
                 };
             }
@@ -575,9 +607,10 @@ impl Remote<'_> {
     fn hear(&mut self, about: u64, message: Up, post: &Post) -> Result<(), String> {
         match message {
             Up::Laid(laid) => {
+                self.process.order.begin();
                 let event = self.show_layout(&laid, Duration::ZERO)?;
                 post.send(event);
-                self.process.send(0, Down::Shown)?;
+                self.process.shown()?;
             }
             Up::Done { quiet } => {
                 // An answer to nothing is none.
@@ -819,7 +852,7 @@ pub(super) fn show(
     let event = remote.show_layout(&laid, started.elapsed())?;
     post.send(PageEvent::Loaded);
     post.send(event);
-    remote.process.send(0, Down::Shown)?;
+    remote.process.shown()?;
 
     // After a fault the process is gone and what is on screen stays.
     let mut remote = Some(remote);

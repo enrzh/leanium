@@ -294,6 +294,42 @@ fn the_page_is_seen_behind_a_dialog() {
     shows(&mut t, "pressed", false);
 }
 
+/// Every row has another size after each step, and the script is long enough for the
+/// browser to ask for rows of the layout before meanwhile.
+const GROWS: &str = "<title>grows</title><div id=g style='height:9000px;width:700px;background:#123456'></div><script>
+let n = 0;
+const step = () => {
+  const end = performance.now() + 15;
+  while (performance.now() < end);
+  g.style.width = 700 + n % 7 * 40 + 'px';
+  g.style.height = 9000 - n % 5 * 100 + 'px';
+  if (++n < 60) setTimeout(step, 5); else document.title = 'grown';
+};
+setTimeout(step, 50);</script>";
+
+#[test]
+fn a_page_that_changes_its_size_meanwhile_is_kept() {
+    let (at, _) = serve(&[("/grows", GROWS)]);
+    let mut t = Bench::new("grows");
+    t.b.navigate(&format!("{at}/grows"), Instant::now());
+    let (start, mut turn) = (Instant::now(), 0);
+    while t.b.title() != "grown" {
+        assert!(start.elapsed() < Duration::from_secs(30), "the page is given up: {:?}", t.b.title());
+        turn += 1;
+        // New rows are wanted all the time, and the window changes its size, too.
+        t.b.scroll_to((turn * 97 % 8000) as f32, Instant::now());
+        if turn % 10 == 0 {
+            let size = (SIZE.0 + turn / 10 % 3 * 50, SIZE.1);
+            t.b.resize(size, 1.0, Instant::now());
+            t.pixels.resize((size.0 * size.1) as usize, 0);
+        }
+        t.step();
+    }
+    assert_eq!(t.eval("n"), "60");
+    t.b.scroll_to(0.0, Instant::now());
+    t.until("all rows", |b| b.complete());
+}
+
 const AROUND: &str = "<title>-</title><script>onmessage = (e) => { document.title = e.data };</script>
 <iframe src=/inner style='display:block;width:300px;height:200px'></iframe>";
 const INNER: &str = "<a href=/data download='mine.txt' style='display:block;width:200px;height:40px'>x</a>
