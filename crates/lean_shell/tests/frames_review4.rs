@@ -582,6 +582,17 @@ fn a_blob_goes_by_the_policies_of_the_worker_that_made_it() {
     }
 }
 
+/// One blob can be in many frames at the same time.
+#[test]
+fn a_blob_in_several_frames() {
+    let (client, _) = serve(&framed(""));
+    visit(&client, |p| {
+        p.eval(&format!("const u = URL.createObjectURL(new Blob([{MADE:?}], {{ type: 'text/html' }})); for (let i = 0; i < 4; i++) {{ const g = document.createElement('iframe'); g.src = u + '#' + i; document.body.append(g) }} 0"));
+        p.until("heard.join(';')", &["http://a.test blob http://a.test blob: http://a.test/"; 4].join(";"));
+        assert_eq!(p.eval("[...frames].slice(1).map((w) => w.location.hash).join()"), "#0,#1,#2,#3");
+    });
+}
+
 /// The policy of the worker takes the place of that of the document. If what is
 /// made sets the same one for itself, that is not the one that went.
 #[test]

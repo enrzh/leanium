@@ -1018,7 +1018,7 @@ mod tests {
         let url = lean_style::Url::parse("blob:http://a.test/1").unwrap();
         for bytes in [30, 40, 50, 1000] {
             let data = lean_js::BlobData { bytes: vec![0; bytes], ..Default::default() };
-            let inline = Some(Arc::new(Inline::Blob(url.clone(), data)));
+            let inline = Some(Arc::new(Inline::Blob(url.clone(), Arc::new(data))));
             state.begin(&Target { inline: inline.clone(), ..target(Step::New) });
             // As with a fragment: this costs nothing more.
             state.note(Navigation::to(url.as_str()), inline, None, state.next, 1, false);

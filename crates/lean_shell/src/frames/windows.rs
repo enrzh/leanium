@@ -158,7 +158,7 @@ impl Desk {
             // stands for now.
             let made = (url.scheme() == "blob").then(|| Made {
                 maker: request.blob.and_then(|b| rules_of(&services, b)).unwrap_or_else(|| page.clone()),
-                inline: request.blob.map(|b| Arc::new(Inline::Blob(url.clone(), b.clone()))),
+                inline: request.blob.map(|b| Arc::new(Inline::Blob(url.clone(), Arc::new(b.clone())))),
             });
             let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
             lead = Some(Lead { made, ..asker.lead(whom, to, step, request.needs_activation)? });
