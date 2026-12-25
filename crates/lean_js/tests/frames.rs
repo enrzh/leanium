@@ -569,6 +569,8 @@ impl JsHost for Navigator {
     fn log(&mut self, _: LogLevel, _: &str) {}
     fn navigate(&mut self, r: &NavigationRequest) -> bool {
         let line = format!("{} {:?} by {}{}", r.url, r.kind, r.initiator_url, if r.needs_activation { " if active" } else { "" });
+        let blob = r.blob.map(|b| format!(" with {} {} of {:?}", b.mime, String::from_utf8_lossy(&b.bytes), b.maker));
+        let line = line + &blob.unwrap_or_default();
         assert_eq!(r.kind == NavigationKind::Reload, line.contains("Reload"));
         self.0.borrow_mut().push(line);
         true
@@ -647,6 +649,28 @@ fn navigation_reaches_the_host() {
     inside(&mut js, id, "parent.location = 'javascript:x = 1'");
     js.run_until_idle(std::time::Duration::from_secs(1));
     check(&mut js, &[("typeof x", "undefined")]);
+}
+
+/// The URL stands for what it did when script said so, for the one who said it.
+#[test]
+fn navigation_to_a_blob_brings_it_along() {
+    let (mut js, id, _, inner) = navigators("", OTHER, None);
+    let make = "make = (text) => URL.createObjectURL(new Blob([text], { type: 'text/html' })); 0";
+    run(&mut js, make);
+    inside(&mut js, id, make);
+    inside(&mut js, id, "u = make('one'); location = u + '#x'; URL.revokeObjectURL(u); location.replace(u); 0");
+    let said = took(&inner);
+    let (first, second) = said.split_once("; ").unwrap();
+    assert!(first.contains("#x Push by") && first.ends_with(" with text/html one of Document"), "{said}");
+    assert!(second.contains("Replace by") && !second.contains(" with "), "{said}");
+    // What counts is who leads, not whom.
+    run(&mut js, "u = make('two'); f.contentWindow.location = u; URL.revokeObjectURL(u); 0");
+    let said = took(&inner);
+    assert!(said.ends_with("by https://example.com:8080/a with text/html two of Document"), "{said}");
+    let theirs = inside(&mut js, id, "u = make('three')");
+    run(&mut js, &format!("f.contentWindow.location = '{theirs}'; 0"));
+    let said = took(&inner);
+    assert!(said.contains(&theirs) && !said.contains(" with "), "{said}");
 }
 
 #[test]

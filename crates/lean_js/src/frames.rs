@@ -1804,12 +1804,17 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
     if leads_to_files(&home, &url) {
         return rv.set_bool(true);
     }
+    let mut blob = None;
+    if kind != NavigationKind::Reload && url.starts_with("blob:") {
+        blob = enter_task(scope, &home, |scope| crate::media::blob_of(scope, &url));
+    }
     let request = NavigationRequest {
         url: &url,
         kind,
         initiator: FrameId(home.place.id),
         initiator_url: &home.state.borrow().url.clone(),
         needs_activation,
+        blob: blob.as_ref(),
     };
     rv.set_bool(match target {
         Some(target) => target.host.borrow_mut().navigate(&request),

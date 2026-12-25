@@ -200,8 +200,9 @@
     function () { return apply(work().receive, undefined, arguments); },
     (url, worker, type, bytes) => {
       if (worker === undefined) {
-        const blob = objectUrls.get(beforeHash(url));
-        return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
+        const known = beforeHash(url), blob = objectUrls.get(known);
+        // The third is there also if it is `undefined`: native code reads it.
+        return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob), blobOwners.get(known)] : undefined;
       }
       if (bytes !== undefined) {
         const blob = new (the('Blob'))(only, { bytes, type });

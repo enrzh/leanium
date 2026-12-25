@@ -24,6 +24,7 @@ use crate::host::{
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest,
     FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, TrustedTypes,
 };
+use crate::media::{BlobData, BlobMaker};
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
 use crate::modules::{ModuleRequest, ModuleSource, ModuleType};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
@@ -263,6 +264,8 @@ struct Worker {
     /// The inner end of its implicit port, until it starts.
     port: Option<Endpoint>,
     thread: Option<JoinHandle<()>>,
+    /// Known once its script is there.
+    who: Option<FetchWorker>,
 }
 
 /// Whom the answer to a request is for.
@@ -477,6 +480,7 @@ pub(crate) fn create(
         credentials,
         port: Some(inner),
         thread: None,
+        who: None,
     };
     shared.workers.borrow_mut().running.insert(id, worker);
     if let Some(source) = source {
@@ -589,6 +593,7 @@ fn start(
             ports.group.insert(given.unwrap_or_default()).clone()
         }
     };
+    worker.who = Some(who(id, &source.url));
     let luggage = Luggage {
         handle: worker.handle.clone(),
         page: shared.mail.clone(),
@@ -701,10 +706,10 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             match (answer, blob) {
                 (Ok(()), None) => {}
                 (Ok(()), Some(blob)) => {
-                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|(mime, bytes)| {
-                        let text = String::from_utf8_lossy(&bytes);
+                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|blob| {
+                        let text = String::from_utf8_lossy(&blob.bytes);
                         WorkerSource {
-                            mime,
+                            mime: blob.mime,
                             url: request.url.clone(),
                             source: text.trim_start_matches('\u{feff}').to_owned(),
                             allow_eval: false,
@@ -810,8 +815,9 @@ fn guard(
 }
 
 /// Asks the prelude for a blob of the page.
-pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, Vec<u8>)> {
-    let hook = ffi::shared(scope).state.borrow().hooks.blob.clone()?;
+pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<BlobData> {
+    let shared = ffi::shared(scope);
+    let hook = shared.state.borrow().hooks.blob.clone()?;
     v8::tc_scope!(let tc, scope);
     let hook = v8::Local::new(tc, hook);
     let this = v8::undefined(tc).into();
@@ -823,7 +829,15 @@ pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, 
     let view = v8::Local::<v8::ArrayBufferView>::try_from(view).ok()?;
     let mut bytes = vec![0; view.byte_length()];
     view.copy_contents(&mut bytes);
-    Some((mime, bytes))
+    let owner = found.get_index(tc, 2)?;
+    let maker = if owner.is_undefined() {
+        BlobMaker::Document
+    } else {
+        let id = owner.uint32_value(tc)?;
+        let workers = shared.workers.borrow();
+        BlobMaker::Worker(workers.running.get(&id)?.who.clone()?)
+    };
+    Some(BlobData { mime, bytes, maker })
 }
 
 /// Tells the prelude of a blob of a worker, see
@@ -860,7 +874,7 @@ fn fetch_blob(
     if shared.workers.borrow().running.get(&worker).is_none() {
         return Err(NO_BLOB.to_owned());
     }
-    let (mime, body) = find_blob(scope, &request.url).ok_or(NO_BLOB)?;
+    let BlobData { mime, bytes: body, .. } = find_blob(scope, &request.url).ok_or(NO_BLOB)?;
     let response = FetchResponse {
         status: 200,
         url: request.url.clone(),
@@ -994,12 +1008,17 @@ struct WorkerHost {
 
 impl WorkerHost {
     fn worker(&self) -> FetchWorker {
-        let origin = url::Url::parse(&self.url).map(|url| url.origin().ascii_serialization());
-        FetchWorker {
-            id: self.inside.handle.id(),
-            url: self.url.clone(),
-            origin: origin.unwrap_or_else(|_| "null".to_owned()),
-        }
+        who(self.inside.handle.id(), &self.url)
+    }
+}
+
+/// A worker by the URL of its script after redirects.
+fn who(id: u32, url: &str) -> FetchWorker {
+    let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
+    FetchWorker {
+        id,
+        url: url.to_owned(),
+        origin: origin.unwrap_or_else(|_| "null".to_owned()),
     }
 }
 

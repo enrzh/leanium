@@ -157,7 +157,7 @@ pub use host::{
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
 pub use media::{
-    BlobData, ImageRequest, ImageState, MediaArtwork, MediaControl, MediaFailure, MediaId,
+    BlobData, BlobMaker, ImageRequest, ImageState, MediaArtwork, MediaControl, MediaFailure, MediaId,
     MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
     MediaUpdate,
 };

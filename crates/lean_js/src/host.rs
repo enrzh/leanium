@@ -16,7 +16,7 @@ use crate::databases::Databases;
 use crate::error::JsError;
 use crate::events::{Live, TopLayerKind};
 use crate::frames::{FrameId, FrameInit};
-use crate::media::{ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport};
+use crate::media::{BlobData, ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport};
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
@@ -312,6 +312,10 @@ pub struct NavigationRequest<'a> {
     /// Whether it is only allowed right after an action of the user in that
     /// frame (`allow-top-navigation-by-user-activation`).
     pub needs_activation: bool,
+    /// What a `blob:` URL stands for at this moment for the initiator; script
+    /// may take it back at once. `None` for other URLs, for one that the
+    /// initiator does not know, and if a document is loaded again.
+    pub blob: Option<&'a BlobData>,
 }
 
 /// The document as a host sees it when script asks about style or layout.

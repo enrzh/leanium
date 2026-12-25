@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_js::{
-    Activity, BroadcastGroup, CodeCache, CodeCacheKey, FetchCredentials, FetchOptions,
-    FetchRequest, FetchResponse, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MemoryPressure,
+    Activity, BlobMaker, BroadcastGroup, CodeCache, CodeCacheKey, FetchCredentials, FetchOptions,
+    FetchRequest, FetchResponse, FetchWorker, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MemoryPressure,
     Waker, WorkerRequest, WorkerScriptKind, WorkerSource,
 };
 
@@ -754,6 +754,17 @@ fn blobs_are_known_on_both_sides() {
     page.run("var text = '', made = seen[0]; var look = () => { text = ''; fetch(made).then((r) => r.text()).then((t) => { text = t }, () => { text = 'gone' }) }; look()");
     page.until("text !== ''");
     assert_eq!(page.run("text"), "from the worker");
+    // The host hears whose it is.
+    let (made, own) = (page.run("made"), page.run("url('own')"));
+    let blob = page.js.blob(&made).unwrap();
+    assert_eq!((blob.mime.as_str(), blob.bytes.as_slice()), ("a/b", &b"from the worker"[..]));
+    let worker = FetchWorker {
+        id: page.js.workers()[0].id(),
+        url: "https://example.com/dir/w.js".to_owned(),
+        origin: "https://example.com".to_owned(),
+    };
+    assert_eq!(blob.maker, BlobMaker::Worker(worker));
+    assert_eq!(page.js.blob(&own).unwrap().maker, BlobMaker::Document);
     assert_eq!(ask(&mut page, "'revoke', made"), "ok");
     page.host.0.borrow_mut().refuse = true;
     page.run("var known = (u) => { let k = ''; const x = new Worker(u); x.onerror = (e) => { text = e.message; e.preventDefault(); } }; text = ''; known(made)");

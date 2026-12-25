@@ -10,7 +10,7 @@ use lean_dom::{atoms, Atom, NodeId};
 use crate::bindings::{add_native, node_arg, Args, Ret, Scope, Natives};
 use crate::events::{Arg, Call};
 use crate::ffi;
-use crate::host::HostArg;
+use crate::host::{FetchWorker, HostArg};
 use crate::runtime::{JsRuntime, JsValue};
 use crate::state::Shared;
 use crate::strings::{js_str, to_text};
@@ -23,6 +23,20 @@ pub struct BlobData {
     pub mime: String,
     /// The bytes.
     pub bytes: Vec<u8>,
+    /// Who made the URL, whose origin and policies hold for a document or a
+    /// worker made from it.
+    pub maker: BlobMaker,
+}
+
+/// Who called `URL.createObjectURL`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BlobMaker {
+    /// The document that was asked, or whose script it is.
+    #[default]
+    Document,
+    /// A worker of that document. The host knows the content policy that came
+    /// with its script by its number; it still runs, or there is no blob.
+    Worker(FetchWorker),
 }
 
 /// Script has given an `<img>` a picture, see
@@ -252,10 +266,9 @@ pub(crate) fn sweep(shared: &Shared) {
     }
 }
 
-fn blob_of(scope: &mut v8::PinScope, url: &str) -> Option<BlobData> {
-    let found = url.starts_with("blob:").then(|| find_blob(scope, url))??;
-    let (mime, bytes) = found;
-    Some(BlobData { mime, bytes })
+/// What a `blob:` URL stands for in the current document.
+pub(crate) fn blob_of(scope: &mut v8::PinScope, url: &str) -> Option<BlobData> {
+    url.starts_with("blob:").then(|| find_blob(scope, url))?
 }
 
 /// Whether [`source_set`] is to be told of an attribute.
@@ -542,6 +555,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
             Some(BlobData {
                 mime: mime.clone(),
                 bytes,
+                maker: BlobMaker::Document,
             })
         }
         Err(_) => blob_of(scope, &url),
