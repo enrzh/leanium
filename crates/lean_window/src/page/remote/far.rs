@@ -112,7 +112,28 @@ struct Site {
     /// Once it runs.
     port: Option<Port>,
     process: Option<Process>,
-    _slot: Slot,
+    /// After the process, which is gone by then.
+    _slot: Option<Slot>,
+}
+
+/// What has become of starting the process with this number, which takes a place.
+type Started<T> = (u32, Result<(T, Slot), String>);
+
+/// Starts a process on a thread. The place is taken from now on until the process is
+/// gone, also if nobody waits for it any more: a page may take its frames away
+/// faster than their processes start.
+fn launch<T: Send + 'static>(
+    (number, slot): (u32, Slot),
+    to: mpsc::Sender<Started<T>>,
+    mailbox: Arc<Mailbox>,
+    make: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> std::io::Result<()> {
+    let run = move || {
+        let _ = to.send((number, make().map(|process| (process, slot))));
+        ring(&mailbox);
+    };
+    let thread = std::thread::Builder::new().name("frame process".into()).stack_size(256 << 10);
+    thread.spawn(lean_sys::same_job(run)).map(drop)
 }
 
 /// A frame.
@@ -214,7 +235,7 @@ pub(super) struct Far {
     sites: Vec<Site>,
     /// The last number of a process and of a room.
     last: u32,
-    started: (mpsc::Sender<(u32, Result<Process, String>)>, mpsc::Receiver<(u32, Result<Process, String>)>),
+    started: (mpsc::Sender<Started<Process>>, mpsc::Receiver<Started<Process>>),
     frames: BTreeMap<u32, Frame>,
     /// The documents of the page, as that tells.
     spots: Option<Vec<Near>>,
@@ -433,14 +454,9 @@ impl Far {
         documents.give_away(move |away| dock.land(Some(number), away));
         let (program, instance, mailbox, dialogs) = (self.program.clone(), self.instance, self.mailbox.clone(), self.dialogs.clone());
         let (theirs, common, to) = (documents.clone(), self.common.clone(), self.started.0.clone());
-        let run = move || {
-            let process = Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common);
-            let _ = to.send((number, process));
-            ring(&mailbox);
-        };
-        let thread = std::thread::Builder::new().name("frame process".into()).stack_size(256 << 10);
-        thread.spawn(lean_sys::same_job(run)).map_err(told)?;
-        self.sites.push(Site { number, documents, port: None, process: None, _slot: slot });
+        let bell = mailbox.clone();
+        launch((number, slot), to, bell, move || Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common)).map_err(told)?;
+        self.sites.push(Site { number, documents, port: None, process: None, _slot: None });
         Ok(number)
     }
 
@@ -552,14 +568,14 @@ impl Far {
         self.arrive();
         while let Ok((number, process)) = self.started.1.try_recv() {
             match process {
-                Ok(mut process) => {
+                Ok((mut process, slot)) => {
                     process.loading = self.loading.clone();
                     // One that does not read must not hold the page up.
                     process.patience = Duration::ZERO;
                     // Else nobody needs it any more.
                     if let Some(site) = self.sites.iter_mut().find(|s| s.number == number) {
                         site.port = Some(process.port.clone());
-                        site.process = Some(process);
+                        (site.process, site._slot) = (Some(process), Some(slot));
                     }
                 }
                 Err(why) => self.give_up(number, &why),
@@ -1078,7 +1094,17 @@ mod tests {
         let mut all: Vec<Slot> = std::iter::from_fn(Slot::take).take(2 * MAX_PROCESSES).collect();
         assert_eq!(all.len(), MAX_PROCESSES);
         all.pop();
-        assert!(Slot::take().is_some());
+        // One that starts has its place, whether or not its frame is still there.
+        let ((to, from), (go, wait)) = (mpsc::channel(), mpsc::channel::<()>());
+        launch((1, Slot::take().unwrap()), to, Arc::default(), move || wait.recv().map_err(told)).unwrap();
+        drop(from);
+        assert!(Slot::take().is_none());
+        go.send(()).unwrap();
+        let start = Instant::now();
+        while Slot::take().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
     }
 
     #[test]
