@@ -5,8 +5,8 @@
 //! a [`Scene`] like those of a page in this process.
 //!
 //! What a page in a process of its own does not do yet: input, scrolling boxes,
-//! boxes that are fixed or stick, timers after the first half second, anything
-//! it would load itself, dark mode changes, freezing and memory figures.
+//! boxes that are fixed or stick, anything it would load itself, dark mode
+//! changes, freezing and memory figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
@@ -25,6 +25,7 @@
 //! Nothing that the other process sends is believed beyond its size.
 
 use std::os::fd::AsFd;
+use std::sync::mpsc::{self, RecvTimeoutError};
 
 use lean_ipc::control::{greet, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
@@ -37,10 +38,15 @@ use super::*;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
-/// Time for the fence and the greeting, for a layout, and for a row.
+/// Time for the fence and the greeting, and for the silence before a layout or
+/// a row.
 const GREETING: Duration = Duration::from_secs(10);
 const LAYOUT: Duration = Duration::from_secs(20);
-const ROW: Duration = Duration::from_secs(10);
+const ROW: Duration = Duration::from_secs(30);
+/// How often a wait looks whether the page is dropped.
+const LOOK: Duration = Duration::from_millis(50);
+/// Messages of the page process that may wait. Then it is not read any more.
+const QUEUE: usize = 256;
 /// Most bytes of the pictures of one page. A longer page is cut off.
 const ROOM: usize = 64 << 20;
 
@@ -55,15 +61,42 @@ fn told<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
+fn window(v: Viewport) -> Window {
+    Window { width: v.width, height: v.height, scale: v.device_pixel_ratio }
+}
+
+/// Reads what the page process says and wakes the thread of the page.
+fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Up)>, mailbox: Arc<Mailbox>) {
+    while let Ok(Some(envelope)) = from.next::<FromHelper<Up>>() {
+        match envelope.message {
+            Sent::Own(message) => {
+                if to.send((envelope.about, message)).is_err() {
+                    return;
+                }
+            }
+            Sent::Control(Control::Stop | Control::Grant(_) | Control::Cancel) => continue,
+        }
+        mailbox.lock().news = true;
+        mailbox.wake.notify_one();
+    }
+    // The end is news, too.
+    drop(to);
+    mailbox.lock().news = true;
+    mailbox.wake.notify_one();
+}
+
 struct Process {
     /// Killed when this is dropped.
     _helper: Helper,
     port: Port,
-    from: Receiver,
+    from: mpsc::Receiver<(u64, Up)>,
+    /// What came while something else was waited for.
+    backlog: VecDeque<(u64, Up)>,
+    mailbox: Arc<Mailbox>,
 }
 
 impl Process {
-    fn start(instance: u32) -> Result<Process, String> {
+    fn start(instance: u32, mailbox: &Arc<Mailbox>) -> Result<Process, String> {
         let program = std::env::current_exe().map_err(told)?.with_file_name(PROGRAM);
         let errors = std::io::stderr();
         let none: &[&str] = &[];
@@ -71,34 +104,62 @@ impl Process {
         let (port, mut from) = lean_ipc::connect(socket, GREETING).map_err(told)?;
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Page, instance };
         greet(&port, &mut from, &welcome, GREETING).map_err(told)?;
-        Ok(Process { _helper: helper, port, from })
+        let (to, queue) = mpsc::sync_channel(QUEUE);
+        let theirs = mailbox.clone();
+        let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(128 << 10);
+        thread.spawn(move || read(from, to, theirs)).map_err(told)?;
+        Ok(Process { _helper: helper, port, from: queue, backlog: VecDeque::new(), mailbox: mailbox.clone() })
     }
 
     fn send(&self, about: u64, message: Down) -> Result<(), String> {
-        let message: FromBrowser<Down> = Sent::Own(message);
+        send(&self.port, about, message)
+    }
+
+    /// The next message from the connection itself; the backlog is not looked
+    /// at.
+    fn receive(&mut self, patience: Duration) -> Result<(u64, Up), String> {
+        let end = Instant::now() + patience;
         loop {
-            match self.port.send(about, &message) {
-                Err(SendError::Full) if self.port.flush(GREETING) => {}
-                sent => return sent.map_err(told),
+            if self.mailbox.lock().quit {
+                return Err("the page is dropped".into());
+            }
+            match self.from.recv_timeout(LOOK) {
+                Ok(message) => return Ok(message),
+                Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Err("the page process takes too long".into()),
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
 
-    fn next(&mut self, end: Instant) -> Result<(u64, Up), String> {
-        loop {
-            let envelope = self.from.next_until::<FromHelper<Up>>(Some(end)).map_err(told)?;
-            let envelope = envelope.ok_or("the page process has ended")?;
-            match envelope.message {
-                Sent::Own(message) => return Ok((envelope.about, message)),
-                Sent::Control(Control::Stop | Control::Grant(_) | Control::Cancel) => {}
-            }
+    /// What is there, without waiting.
+    fn take(&mut self) -> Result<Option<(u64, Up)>, String> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Ok(Some(message));
         }
+        match self.from.try_recv() {
+            Ok(message) => Ok(Some(message)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("the page process has ended".into()),
+        }
+    }
+
+    /// Keeps a message for later.
+    fn keep(&mut self, message: (u64, Up)) -> Result<(), String> {
+        if self.backlog.len() >= QUEUE {
+            return Err("the page process sends too much".into());
+        }
+        self.backlog.push_back(message);
+        Ok(())
     }
 
     fn laid(&mut self) -> Result<Laid, String> {
-        match self.next(Instant::now() + LAYOUT)? {
-            (_, Up::Laid(laid)) => Ok(laid),
-            _ => Err("a picture that nobody asked for".into()),
+        loop {
+            match self.receive(LAYOUT)? {
+                (_, Up::Laid(laid)) => return Ok(laid),
+                (_, Up::Picture(_)) => return Err("a picture that nobody asked for".into()),
+                other => self.keep(other)?,
+            }
         }
     }
 
@@ -107,10 +168,14 @@ impl Process {
         let about = u64::from(row) + 1;
         self.send(about, Down::Row(row))?;
         let mut painting = Painting::new((width, height));
-        let end = Instant::now() + ROW;
         loop {
-            let (number, message) = self.next(end)?;
-            let Up::Picture(news) = message else { return Err("a layout that nobody asked for".into()) };
+            let (number, news) = match self.receive(ROW)? {
+                (number, Up::Picture(news)) => (number, news),
+                other => {
+                    self.keep(other)?;
+                    continue;
+                }
+            };
             if number != about {
                 return Err("another row".into());
             }
@@ -130,12 +195,35 @@ impl Process {
     }
 }
 
+fn send(port: &Port, about: u64, message: Down) -> Result<(), String> {
+    let message: FromBrowser<Down> = Sent::Own(message);
+    loop {
+        match port.send(about, &message) {
+            Err(SendError::Full) if port.flush(GREETING) => {}
+            sent => return sent.map_err(told),
+        }
+    }
+}
+
 /// A page that is shown, and its process.
 struct Remote<'a> {
     id: PageId,
     process: Process,
     images: ImageStore,
     fonts: &'a FontContext,
+    url: String,
+    /// The window as it is.
+    viewport: Viewport,
+    /// Where the window is scrolled to.
+    scroll: (f32, f32),
+    scene: Arc<Scene>,
+    /// The layout that was sent to the window last.
+    layout: u64,
+    /// The number of the last command that was passed on, of the last one that
+    /// was answered, and whether the page had nothing to do then.
+    passed: u64,
+    echoed: u64,
+    idle: bool,
 }
 
 /// The size of everything, cut to what is kept in memory.
@@ -146,10 +234,11 @@ fn geometry(laid: &Laid, scale: f32) -> Geometry {
     Geometry { content: (width, height.min(rows.saturating_mul(TILE))), scale, shift: 0 }
 }
 
-/// The rows of the first view.
-fn first_rows(viewport: Viewport) -> std::ops::Range<u32> {
-    let height = (viewport.height * viewport.device_pixel_ratio).ceil() as u32;
-    0..height.div_ceil(TILE).saturating_add(1)
+/// The rows that are seen.
+fn view_rows(viewport: Viewport, scroll: f32) -> std::ops::Range<u32> {
+    let px = |css: f32| (css.max(0.0) * viewport.device_pixel_ratio).ceil() as u32;
+    let first = px(scroll) / TILE;
+    first..first.saturating_add(px(viewport.height).div_ceil(TILE)).saturating_add(1)
 }
 
 impl Remote<'_> {
@@ -174,34 +263,75 @@ impl Remote<'_> {
         Ok(true)
     }
 
-    /// Makes a scene of a layout, with the rows of the first view.
-    fn scene(&mut self, previous: Option<&Scene>, laid: &Laid, viewport: Viewport) -> Result<Arc<Scene>, String> {
+    /// Makes a scene of a layout, with the rows that are seen, and returns what
+    /// tells the window of it.
+    fn show_layout(&mut self, laid: &Laid, time: Duration) -> Result<PageEvent, String> {
+        // The page was laid out for this window; it may be an older one.
+        let window = laid.window;
+        let viewport = Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale };
         let geometry = geometry(laid, viewport.device_pixel_ratio);
-        let scene = previous.map_or_else(|| Scene::new(geometry), |old| Scene::after(old, geometry));
+        let scene = Arc::new(Scene::after(&self.scene, geometry));
         scene.put_layers(&[], None);
-        for row in first_rows(viewport) {
+        for row in view_rows(viewport, self.scroll.1) {
             self.record(&scene, row)?;
         }
-        Ok(Arc::new(scene))
-    }
-
-    fn layout(&self, scene: &Arc<Scene>, laid: &Laid, viewport: Viewport, url: &str, time: Duration) -> PageEvent {
-        let g = scene.geometry();
+        self.scene = scene;
+        self.layout = next_id();
+        let g = self.scene.geometry();
         let css = |px: u32| px as f32 / g.scale;
-        PageEvent::Layout(Box::new(LayoutInfo {
-            layout: next_id(),
-            scene: scene.clone(),
+        Ok(PageEvent::Layout(Box::new(LayoutInfo {
+            layout: self.layout,
+            scene: self.scene.clone(),
             viewport,
             content: (css(g.content.0), css(g.content.1)),
             content_px: g.content,
             background: 0xff00_0000 | laid.background,
-            url: url.to_owned(),
+            url: self.url.clone(),
             title: laid.title.clone(),
             anchor: None,
             overlay: Overlay::default(),
             failed: false,
             time,
-        }))
+        })))
+    }
+
+    /// Takes in what the page process says.
+    fn hear(&mut self, about: u64, message: Up, post: &Post) -> Result<(), String> {
+        match message {
+            Up::Laid(laid) => {
+                let event = self.show_layout(&laid, Duration::ZERO)?;
+                post.send(event);
+                self.process.send(0, Down::Shown)?;
+            }
+            Up::Done { quiet } => {
+                // An answer to nothing is none.
+                if about <= self.passed && about >= self.echoed {
+                    self.echoed = about;
+                    self.idle = quiet;
+                    let mut s = self.process.mailbox.lock();
+                    s.done = s.done.max(about.min(s.sent));
+                }
+            }
+            Up::Picture(_) => return Err("a picture that nobody asked for".into()),
+        }
+        Ok(())
+    }
+
+    /// Passes a command on. False if it is of no use to the page process.
+    fn pass(&mut self, number: u64, command: &Command) -> Result<bool, String> {
+        match command {
+            Command::Resize(to) => {
+                self.viewport = *to;
+                self.process.send(number, Down::Resize(window(*to)))?;
+            }
+            _ => return Ok(false),
+        }
+        self.passed = number;
+        Ok(true)
+    }
+
+    fn quiet(&self) -> bool {
+        self.idle && self.passed == self.echoed
     }
 }
 
@@ -212,8 +342,8 @@ impl Remote<'_> {
 pub(super) fn show(
     shared: &Shared,
     arrived: Arrived,
-    mut viewport: Viewport,
-    mailbox: &Mailbox,
+    viewport: Viewport,
+    mailbox: &Arc<Mailbox>,
     cancel: &Cancel,
     post: &Post,
     fonts: &mut Fonts,
@@ -224,8 +354,7 @@ pub(super) fn show(
         return Ok(());
     }
     let url = whole.url.clone();
-    let window = |v: Viewport| Window { width: v.width, height: v.height, scale: v.device_pixel_ratio };
-    let process = Process::start(post.id as u32)?;
+    let process = Process::start(post.id as u32, mailbox)?;
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
@@ -241,16 +370,26 @@ pub(super) fn show(
         process.send(0, Down::Data(piece.to_vec()))?;
     }
     let fonts = fonts.get_or_insert_with(FontContext::new);
-    let mut remote = Remote { id: post.id, process, images: ImageStore::new(1 << 20), fonts };
-    let mut laid = remote.process.laid()?;
-    let mut scene = remote.scene(None, &laid, viewport)?;
-    post.send(PageEvent::Loaded);
-    let event = remote.layout(&scene, &laid, viewport, &url, started.elapsed());
-    let mut layout = match &event {
-        PageEvent::Layout(info) => info.layout,
-        _ => 0,
+    let scene = Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 }));
+    let mut remote = Remote {
+        id: post.id,
+        process,
+        images: ImageStore::new(1 << 20),
+        fonts,
+        url,
+        viewport,
+        scroll: (0.0, 0.0),
+        scene,
+        layout: 0,
+        passed: 0,
+        echoed: 0,
+        idle: false,
     };
+    let laid = remote.process.laid()?;
+    let event = remote.show_layout(&laid, started.elapsed())?;
+    post.send(PageEvent::Loaded);
     post.send(event);
+    remote.process.send(0, Down::Shown)?;
 
     // After a fault the process is gone and what is on screen stays.
     let mut remote = Some(remote);
@@ -260,24 +399,36 @@ pub(super) fn show(
         }
     };
     loop {
+        // What the page process has to say.
+        while let Some(r) = remote.as_mut() {
+            let heard = r.process.take().and_then(|m| match m {
+                Some((about, message)) => r.hear(about, message, post).map(|()| true),
+                None => Ok(false),
+            });
+            match heard {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(why) => fail(&mut remote, why),
+            }
+            if mailbox.lock().quit {
+                return Ok(());
+            }
+        }
         let (request, rows) = {
             let mut s = mailbox.lock();
-            loop {
-                if s.quit {
-                    return Ok(());
-                }
-                s.news = false;
-                if !s.requests.is_empty() || !s.wanted.1.is_empty() {
-                    break;
-                }
-                s.quiet = true;
-                s = mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            if s.quit {
+                return Ok(());
             }
-            s.quiet = false;
+            if s.requests.is_empty() && s.wanted.1.is_empty() && !s.news {
+                s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
+                s = mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                s.quiet = false;
+            }
+            s.news = false;
             let request = s.requests.pop_front();
             let mut rows = Vec::new();
             if request.is_none() {
-                if s.wanted.0 == layout {
+                if remote.as_ref().is_some_and(|r| s.wanted.0 == r.layout) {
                     rows.append(&mut s.wanted.1);
                 } else {
                     s.wanted.1.clear();
@@ -286,48 +437,42 @@ pub(super) fn show(
             (request, rows)
         };
         if let Some((number, request)) = request {
+            let mut passed = false;
             match request {
-                Request::Session(Command::Resize(to)) => {
-                    viewport = to;
-                    let done = remote.as_mut().map(|r| {
-                        r.process.send(0, Down::Resize(window(to)))?;
-                        let laid = r.process.laid()?;
-                        let scene = r.scene(Some(&scene), &laid, to)?;
-                        let event = r.layout(&scene, &laid, to, &url, Duration::ZERO);
-                        Ok::<_, String>((laid, scene, event))
-                    });
-                    match done {
-                        Some(Ok((new_laid, new_scene, event))) => {
-                            (laid, scene) = (new_laid, new_scene);
-                            if let PageEvent::Layout(info) = &event {
-                                layout = info.layout;
-                            }
-                            post.send(event);
+                Request::Session(command) => {
+                    if let Some(r) = remote.as_mut() {
+                        match r.pass(number, &command) {
+                            Ok(sent) => passed = sent,
+                            Err(why) => fail(&mut remote, why),
                         }
-                        Some(Err(why)) => fail(&mut remote, why),
-                        None => {}
                     }
                 }
-                Request::Session(_) | Request::Relieve(_) => {}
+                Request::Relieve(_) => {}
                 Request::FindLink(_) => post.send(PageEvent::LinkRect(None)),
                 Request::Part => post.send(PageEvent::Parting(None, Vec::new())),
                 Request::Freeze(_) => post.send(PageEvent::Frozen(false)),
                 Request::Crash => std::process::abort(),
             }
-            mailbox.lock().done = number;
+            // What was passed on is done when the page process says so.
+            if !passed {
+                mailbox.lock().done = number;
+            }
             continue;
         }
         let mut any = false;
         for row in rows {
             let Some(r) = remote.as_mut() else { break };
+            let scene = r.scene.clone();
             match r.record(&scene, row) {
                 Ok(put) => any |= put,
                 Err(why) => fail(&mut remote, why),
             }
         }
         if any {
-            scene.announce();
-            (post.waker)();
+            if let Some(r) = &remote {
+                r.scene.announce();
+                (post.waker)();
+            }
         }
     }
 }

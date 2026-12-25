@@ -2,11 +2,13 @@
 //! `leanium-window --page-processes`. It gets the socket to the browser as its
 //! standard input, puts up the fence, and only then takes the document.
 //!
-//! It shows still pictures: the first scripts run, then nothing goes on. There
-//! is no network, no profile and no input. See `lean_ipc::still`.
+//! It shows pictures of rows of the page, and goes on running its scripts and
+//! timers. A thread reads from the browser, so that the page can wait for both.
+//! There is no network and no profile. See `lean_ipc::still`.
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,8 +26,14 @@ use lean_window::tiles::TILE;
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// Time for timers before the page is shown as it is.
+/// Time for timers before the page is shown for the first time.
 const SETTLE: Duration = Duration::from_millis(500);
+/// Shortest time between two frames of an animation.
+const FRAME: Duration = Duration::from_micros(16_667);
+/// A page whose next timer is at least this far away counts as quiet.
+const QUIET: Duration = Duration::from_millis(50);
+/// Messages of the browser that may wait.
+const QUEUE: usize = 256;
 const GLYPHS: usize = 1 << 20;
 const IMAGES: usize = 16 << 20;
 
@@ -43,14 +51,20 @@ fn told<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
-/// The next message; `None` if there will be none, or nothing more is wanted.
-fn next(from: &mut Receiver) -> Result<Option<Down>, String> {
-    loop {
-        let Some(envelope) = from.next::<FromBrowser<Down>>().map_err(told)? else { return Ok(None) };
+/// What has come from the browser, and what it is about.
+type Messages = mpsc::Receiver<(u64, Down)>;
+
+/// Reads from the browser until it ends the page.
+fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Down)>) {
+    while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
-            Sent::Control(Control::Stop) => return Ok(None),
+            Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
-            Sent::Own(message) => return Ok(Some(message)),
+            Sent::Own(message) => {
+                if to.send((envelope.about, message)).is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -84,10 +98,13 @@ fn serve() -> Result<(), String> {
     .map_err(told)?;
 
     // Behind the fence from here on.
-    let open = match next(&mut from)? {
-        Some(Down::Open(open)) => open,
-        Some(_) => return Err("no document to begin with".into()),
-        None => return Ok(()),
+    let (to, messages) = mpsc::sync_channel(QUEUE);
+    let thread = std::thread::Builder::new().name("browser".into()).stack_size(128 << 10);
+    thread.spawn(move || read(from, to)).map_err(told)?;
+    let open = match messages.recv() {
+        Ok((_, Down::Open(open))) => open,
+        Ok(_) => return Err("no document to begin with".into()),
+        Err(_) => return Ok(()),
     };
     let length = open.length as usize;
     if length > MAX_DOCUMENT {
@@ -95,21 +112,21 @@ fn serve() -> Result<(), String> {
     }
     let mut bytes = Vec::with_capacity(length);
     while bytes.len() < length {
-        match next(&mut from)? {
-            Some(Down::Data(data)) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
-            Some(_) => return Err("not the bytes of the document".into()),
-            None => return Ok(()),
+        match messages.recv() {
+            Ok((_, Down::Data(data))) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
+            Ok(_) => return Err("not the bytes of the document".into()),
+            Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, &mut from)
+    show(open, bytes, &port, &messages)
 }
 
 fn viewport(window: Window) -> Viewport {
     Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, from: &mut Receiver) -> Result<(), String> {
-    let mut window = open.window;
+fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages) -> Result<(), String> {
+    let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
     options.load.load_images = open.images;
@@ -120,24 +137,139 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, from: &mut Receiver) -> Result<
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
     let cancel = Cancel::default();
     let mut session = PageSession::open(&mut arrived, None, None, true, &cancel).ok_or("cancelled")?;
-    let rasterizer = Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES));
     settle(&mut session);
-    let mut laid = measure(&session, window);
-    send(port, 0, Up::Laid(laid.clone()))?;
-    while let Some(message) = next(from)? {
+    let mut page = Page {
+        session,
+        port,
+        window,
+        rasterizer: Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES)),
+        laid: None,
+        generation: 0,
+        unsent: true,
+        awaiting: false,
+        command: 0,
+        answered: None,
+        frame_at: Instant::now(),
+    };
+    page.tell()?;
+    loop {
+        let message = match page.wake(Instant::now()) {
+            Some(at) => match messages.recv_timeout(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match messages.recv() {
+                Ok(message) => Some(message),
+                Err(_) => break,
+            },
+        };
         match message {
-            Down::Row(row) => paint(&session, &rasterizer, window, &laid, row, port)?,
-            Down::Resize(to) => {
-                window = to;
-                session.command(Command::Resize(viewport(window)), Instant::now());
-                settle(&mut session);
-                laid = measure(&session, window);
-                send(port, 0, Up::Laid(laid.clone()))?;
+            Some((_, Down::Row(row))) => {
+                page.paint(row)?;
+                continue;
             }
-            Down::Open(_) | Down::Data(_) => return Err("a second document".into()),
+            Some((_, Down::Shown)) => page.awaiting = false,
+            Some((number, Down::Resize(to))) => {
+                page.window = to;
+                page.command = number;
+                page.answered = None;
+                // Sent again even if the page came out the same.
+                page.unsent = true;
+                page.session.command(Command::Resize(viewport(to)), Instant::now());
+            }
+            Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
+            None => {}
         }
+        page.run(Instant::now());
+        page.tell()?;
     }
     Ok(())
+}
+
+/// The page, and what the browser knows of it.
+struct Page<'a, 'p> {
+    session: PageSession<'p>,
+    port: &'a Port,
+    window: Window,
+    rasterizer: Rasterizer,
+    /// The layout that was sent last.
+    laid: Option<Laid>,
+    /// The one of the session that it is of.
+    generation: u64,
+    /// The page has changed since.
+    unsent: bool,
+    /// The browser has not yet taken in the last one.
+    awaiting: bool,
+    /// The number of the last command.
+    command: u64,
+    /// Whether the last answer to it said the page is quiet; `None` if there
+    /// was none.
+    answered: Option<bool>,
+    /// When the next frame of an animation may be made.
+    frame_at: Instant,
+}
+
+impl Page<'_, '_> {
+    /// When there is something to do without a message.
+    fn wake(&self, now: Instant) -> Option<Instant> {
+        let timer = self.session.wake_at(now);
+        let frame = self.session.wants_animation().then_some(self.frame_at);
+        // Nothing is drawn while the browser has not taken in the last layout.
+        timer.into_iter().chain(frame.filter(|_| !self.awaiting)).min()
+    }
+
+    fn run(&mut self, now: Instant) {
+        if self.session.wake_at(now).is_some_and(|at| at <= now) {
+            self.session.run(now);
+        }
+        if !self.awaiting && now >= self.frame_at && self.session.wants_animation() {
+            self.frame_at = now + FRAME;
+            self.session.animate();
+        }
+    }
+
+    /// Sends a new layout if there is one, and whether the page is at rest.
+    fn tell(&mut self) -> Result<(), String> {
+        if self.session.is_dirty() {
+            self.session.refresh();
+        }
+        if self.session.has_drawn() || self.session.has_framed() {
+            self.session.take_canvas_damage();
+            self.session.take_framed();
+            self.unsent = true;
+        }
+        self.unsent |= self.session.generation() != self.generation;
+        if self.unsent && !self.awaiting {
+            let laid = measure(&self.session, self.window);
+            self.generation = self.session.generation();
+            (self.unsent, self.awaiting) = (false, true);
+            send(self.port, 0, Up::Laid(laid.clone()))?;
+            self.laid = Some(laid);
+        }
+        // There is nobody to take them yet.
+        self.session.take_updates();
+        let now = Instant::now();
+        let quiet = !self.unsent && !self.session.is_dirty() && !self.session.wants_animation() && !self.session.is_fetching()
+            && self.session.wake_at(now).is_none_or(|at| at > now + QUIET)
+            && {
+                let waits = self.session.pending(Duration::ZERO);
+                waits.tasks + waits.fetches + waits.resources == 0
+            };
+        if self.answered != Some(quiet) {
+            self.answered = Some(quiet);
+            send(self.port, self.command, Up::Done { quiet })?;
+        }
+        Ok(())
+    }
+
+    /// Paints a row of tiles in one piece and sends it.
+    fn paint(&self, row: u32) -> Result<(), String> {
+        match &self.laid {
+            Some(laid) => paint(&self.session, &self.rasterizer, self.window, laid, row, self.port),
+            None => Err("a row before there is a layout".into()),
+        }
+    }
 }
 
 /// Runs what is due soon, and makes the layout.
@@ -154,8 +286,6 @@ fn settle(session: &mut PageSession<'_>) {
         }
     }
     session.refresh();
-    // There is nobody to take them yet.
-    session.take_updates();
 }
 
 fn measure(session: &PageSession<'_>, window: Window) -> Laid {
@@ -168,6 +298,7 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
         content: (px(size.0, window.width, MAX_WIDTH), px(size.1, window.height, MAX_HEIGHT)),
         background: color,
         title: session.title().to_owned(),
+        window,
     }
 }
 

@@ -1,17 +1,19 @@
-//! A page as still pictures: the first messages of [`Role::Page`](crate::Role).
+//! A page as pictures of rows of tiles: the messages of [`Role::Page`](crate::Role).
 //!
 //! The browser fetches the document and hands it over; the page process lays it
-//! out, runs its first scripts and paints rows of tiles, each as wide as the
-//! page, when they are asked for. There is no input yet. It is a step to the
-//! messages of [`scene`](crate::scene), whose pictures it uses.
+//! out, runs its scripts and paints rows of tiles, each as wide as the page,
+//! when they are asked for. It is a step to the messages of
+//! [`scene`](crate::scene), whose pictures it uses.
 //!
 //! ```text
 //! browser                               page process
 //!   Open, Data ... ------------------->   as many bytes as Open says
-//!            <------------------------   Laid
+//!            <------------------------   Laid, again when the page changes
+//!   Shown --------------------------->   the next Laid may come
 //!   Row  ---- about row + 1 --------->
 //!            <------------------------   Head, Piece ... | Nothing
-//!   Resize -------------------------->   Laid
+//!   Resize -- about its number ------>
+//!            <------------------------   Laid ..., Done about that number
 //! ```
 
 use crate::frame::{Message, Rule};
@@ -20,7 +22,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 1;
+pub const BUILD: u64 = 2;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -38,7 +40,9 @@ const OPEN: u16 = FIRST_OWN + 32;
 const DATA: u16 = FIRST_OWN + 33;
 const ROW: u16 = FIRST_OWN + 34;
 const RESIZE: u16 = FIRST_OWN + 35;
+const SHOWN: u16 = FIRST_OWN + 36;
 const LAID: u16 = FIRST_OWN + 32;
+const DONE: u16 = FIRST_OWN + 33;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -105,6 +109,8 @@ pub enum Down {
     Row(u32),
     /// The window has another size.
     Resize(Window),
+    /// The last [`Up::Laid`] is taken in.
+    Shown,
 }
 
 impl Message for Down {
@@ -114,6 +120,7 @@ impl Message for Down {
             Down::Data(_) => DATA,
             Down::Row(_) => ROW,
             Down::Resize(_) => RESIZE,
+            Down::Shown => SHOWN,
         }
     }
 
@@ -135,6 +142,7 @@ impl Message for Down {
             Down::Data(bytes) => to.bytes(bytes),
             Down::Row(row) => to.u32(*row),
             Down::Resize(window) => window.write(to),
+            Down::Shown => {}
         }
     }
 
@@ -144,6 +152,7 @@ impl Message for Down {
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ROW => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
+            SHOWN => Some(Rule::urgent(0)),
             _ => None,
         }
     }
@@ -165,6 +174,7 @@ impl Message for Down {
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             ROW => from.u32().map(Down::Row),
             RESIZE => Window::read(from).map(Down::Resize),
+            SHOWN => Ok(Down::Shown),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -179,6 +189,8 @@ pub struct Laid {
     pub background: u32,
     /// Its title.
     pub title: String,
+    /// The window that it was laid out for.
+    pub window: Window,
 }
 
 /// From the page process.
@@ -188,6 +200,12 @@ pub enum Up {
     Laid(Laid),
     /// A picture of a row: [`News::Head`], [`News::Piece`] or [`News::Nothing`].
     Picture(News),
+    /// The message with the number in `about` is handled, and what came of it
+    /// was sent before. `quiet`: nothing more will happen for a while.
+    Done {
+        /// Nothing is under way.
+        quiet: bool,
+    },
 }
 
 impl Message for Up {
@@ -195,6 +213,7 @@ impl Message for Up {
         match self {
             Up::Laid(_) => LAID,
             Up::Picture(news) => news.kind(),
+            Up::Done { .. } => DONE,
         }
     }
 
@@ -205,14 +224,17 @@ impl Message for Up {
                 to.u32(l.content.1);
                 to.u32(l.background);
                 to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
+                l.window.write(to);
             }
+            Up::Done { quiet } => to.bool(*quiet),
             Up::Picture(news) => news.write(to),
         }
     }
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            LAID => Some(Rule::urgent(MAX_TEXT + 16)),
+            LAID => Some(Rule::urgent(MAX_TEXT + 32)),
+            DONE => Some(Rule::urgent(1)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -227,8 +249,10 @@ impl Message for Up {
                     return Err(Fault::Value("size of the page"));
                 }
                 let background = from.u32()?;
-                Ok(Up::Laid(Laid { content, background, title: from.text(MAX_TEXT, "title")?.to_owned() }))
+                let title = from.text(MAX_TEXT, "title")?.to_owned();
+                Ok(Up::Laid(Laid { content, background, title, window: Window::read(from)? }))
             }
+            DONE => from.bool().map(|quiet| Up::Done { quiet }),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }
