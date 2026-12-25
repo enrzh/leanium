@@ -43,7 +43,10 @@ fn run(html: &'static str) -> (String, usize) {
             let n = stream.read(&mut head).unwrap_or(0);
             let sound = head[..n].starts_with(b"GET /beep.wav ");
             let film = head[..n].starts_with(b"GET /red.mp4 ");
-            let (kind, body) = if film {
+            let pieces = head[..n].starts_with(b"GET /both-frag.mp4 ");
+            let (kind, body) = if pieces {
+                ("video/mp4", include_bytes!("data/both-frag.mp4").to_vec())
+            } else if film {
                 count.fetch_add(1, Ordering::SeqCst);
                 ("video/mp4", include_bytes!("data/red.mp4").to_vec())
             } else if sound {
@@ -134,4 +137,61 @@ fn a_muted_film_plays_to_the_end() {
         assert!(log.contains(part), "{log}");
     }
     assert!(asked >= 1);
+}
+
+#[test]
+fn a_media_source_is_fed_plays_and_seeks() {
+    let (log, _) = run(
+        r#"<!doctype html><p id=log></p><video id=v muted></video><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        const v = document.getElementById('v');
+        const ms = new MediaSource();
+        v.muted = true;
+        v.onerror = () => note('error ' + v.error.message);
+        v.onloadedmetadata = () => note('size ' + v.videoWidth + 'x' + v.videoHeight);
+        v.onseeked = () => note('seeked ' + v.currentTime.toFixed(1));
+        let ends = 0;
+        v.onended = () => {
+          note('ended ' + ++ends);
+          if (ends === 1) {
+            v.currentTime = 0.5;
+            v.play();
+          }
+        };
+        ms.addEventListener('sourceopen', async () => {
+          const b = ms.addSourceBuffer('video/mp4; codecs="avc1.4d400a,mp4a.40.2"');
+          const all = new Uint8Array(await (await fetch('/both-frag.mp4')).arrayBuffer());
+          for (let at = 0; at < all.length; at += 2000) {
+            b.appendBuffer(all.subarray(at, at + 2000));
+            await new Promise((yes) => b.addEventListener('updateend', yes, { once: true }));
+          }
+          ms.endOfStream();
+          note('length ' + ms.duration.toFixed(2) + ' ' + v.buffered.length);
+        }, { once: true });
+        v.src = URL.createObjectURL(ms);
+        v.play().catch((e) => note(e.name));
+        </script>"#,
+    );
+    let wanted = [
+        "size 64x32;",
+        "length 0.88 1;",
+        "ended 1;",
+        "seeked 0.5;",
+        "ended 2;",
+    ];
+    for part in wanted {
+        assert!(log.contains(part), "{part} is not in {log}");
+    }
+    assert!(!log.contains("rror"), "{log}");
+}
+
+#[test]
+fn media_src_is_obeyed_by_a_media_source() {
+    let (log, _) = run(r#"<!doctype html>
+        <meta http-equiv=content-security-policy content="media-src 'none'"><p id=log></p><video id=v></video><script>
+        const v = document.getElementById('v');
+        v.onerror = () => { document.getElementById('log').textContent += 'error ' + v.error.code };
+        v.src = URL.createObjectURL(new MediaSource());
+        </script>"#);
+    assert_eq!(log, "error 4");
 }

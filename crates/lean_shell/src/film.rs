@@ -56,21 +56,8 @@ impl Film {
         let Some(track) = found? else {
             return Ok(None);
         };
-        let long = track.width.max(track.height).max(1);
-        let fit = |side: u32| match long > MAX_SHOWN {
-            true => (u64::from(side) * u64::from(MAX_SHOWN) / u64::from(long)).max(1) as u32,
-            false => side,
-        };
-        let sps: Vec<&[u8]> = track.sps.iter().map(Vec::as_slice).collect();
-        let pps: Vec<&[u8]> = track.pps.iter().map(Vec::as_slice).collect();
-        let decoder = Decoder::open(
-            &sps,
-            &pps,
-            track.length,
-            fit(track.width),
-            fit(track.height),
-        )
-        .ok_or(())?;
+        let size = (track.width, track.height);
+        let decoder = decoder(&track.sps, &track.pps, track.length, size).ok_or(())?;
         Ok(Some(Film {
             source: source.clone(),
             track,
@@ -158,6 +145,23 @@ impl Film {
             self.waiting.remove(0);
         }
     }
+}
+
+/// A decoder for pictures of this size, made smaller if they are large.
+pub(crate) fn decoder(
+    sps: &[Vec<u8>],
+    pps: &[Vec<u8>],
+    length: u8,
+    (width, height): (u32, u32),
+) -> Option<Decoder> {
+    let long = width.max(height).max(1);
+    let fit = |side: u32| match long > MAX_SHOWN {
+        true => (u64::from(side) * u64::from(MAX_SHOWN) / u64::from(long)).max(1) as u32,
+        false => side,
+    };
+    let sps: Vec<&[u8]> = sps.iter().map(Vec::as_slice).collect();
+    let pps: Vec<&[u8]> = pps.iter().map(Vec::as_slice).collect();
+    Decoder::open(&sps, &pps, length, fit(width), fit(height))
 }
 
 /// Where a top-level box is: its kind, its start, the bytes of its head and of

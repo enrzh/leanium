@@ -50,6 +50,8 @@ mod fmp4;
 mod held;
 mod media;
 mod mp4;
+mod mse;
+mod mse_play;
 mod options;
 mod page;
 mod past;

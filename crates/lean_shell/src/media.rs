@@ -10,6 +10,9 @@
 //! server without ranges is played while it arrives and held as a whole. The
 //! frames of a film ([`film`](crate::film)) wait in one place per player, where a newer one
 //! takes that of an older one.
+//!
+//! What script feeds piece by piece, through a `MediaSource`, is played by
+//! [`mse_play`](crate::mse_play) instead.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +31,7 @@ use lean_sys::audio::{Decoder, Speaker};
 use crate::controls::State;
 use crate::film::{Film, Frame};
 use crate::held::Held;
+use crate::mse::Stock;
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
@@ -45,11 +49,11 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// just begun, but no longer than this.
 const PATIENCE: Duration = Duration::from_millis(1500);
 /// How often the player thread looks after what plays, and tells the time.
-const TICK: Duration = Duration::from_millis(30);
-const FILM_TICK: Duration = Duration::from_millis(12);
+pub(crate) const TICK: Duration = Duration::from_millis(30);
+pub(crate) const FILM_TICK: Duration = Duration::from_millis(12);
 const TELL: Duration = Duration::from_millis(250);
 
-static SOUND: AtomicBool = AtomicBool::new(false);
+pub(crate) static SOUND: AtomicBool = AtomicBool::new(false);
 
 /// Lets pages be heard from now on. Without it a clock stands in for the output
 /// of the system, as is right for the headless binary and for tests.
@@ -98,8 +102,10 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
 
 /// What script wants done, in order.
 pub(crate) enum MediaOrder {
-    /// And whether it is a `<video>`.
-    Open(MediaRequest, bool),
+    /// And whether it is a `<video>`, and what script feeds it with, if it does.
+    Open(MediaRequest, bool, Option<Arc<Stock>>),
+    /// Script has changed what it feeds it with.
+    Fed(MediaId),
     Play(MediaId),
     Pause(MediaId),
     Seek(MediaId, f64),
@@ -112,7 +118,7 @@ type News = (MediaId, MediaUpdate);
 
 /// Where the thread tells what has happened.
 #[derive(Clone)]
-struct Link {
+pub(crate) struct Link {
     news: Sender<News>,
     bell: Bell,
     /// The newest frame that the page has not taken.
@@ -120,22 +126,24 @@ struct Link {
 }
 
 impl Link {
-    fn show(&self, frame: Frame) {
+    pub fn show(&self, frame: Frame) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.replace(frame).is_none() {
             self.bell.ring();
         }
     }
 
-    fn tell(&self, id: MediaId, update: MediaUpdate) {
+    pub fn tell(&self, id: MediaId, update: MediaUpdate) {
         if self.news.send((id, update)).is_ok() {
             self.bell.ring();
         }
     }
 }
 
-enum Command {
+pub(crate) enum Command {
     Load(Arc<Stream>),
+    /// There are other samples than before, see [`mse_play`](crate::mse_play).
+    Fed,
     Play,
     Pause,
     Seek(f64),
@@ -208,7 +216,14 @@ impl PageMedia {
         bell: &Bell,
     ) {
         match order {
-            MediaOrder::Open(request, film) => self.open(request, film, client, page, bell),
+            MediaOrder::Open(request, film, stock) => {
+                self.open(request, film, stock, client, page, bell);
+            }
+            MediaOrder::Fed(id) => {
+                if let Some(own) = self.players.get(&id) {
+                    own.send(Command::Fed);
+                }
+            }
             MediaOrder::Play(id) => {
                 let Some(own) = self.players.get_mut(&id) else {
                     return;
@@ -252,6 +267,7 @@ impl PageMedia {
         &mut self,
         request: MediaRequest,
         film: bool,
+        stock: Option<Arc<Stock>>,
         client: &Arc<Client>,
         page: &Arc<PageSecurity>,
         bell: &Bell,
@@ -268,7 +284,14 @@ impl PageMedia {
             return link.tell(id, MediaUpdate::Failed(MediaFailure::NotSupported, why));
         }
         let url = Url::parse(&request.url).ok();
+        if stock.is_some() && url.as_ref().is_some_and(|u| !page.allows_media(u)) {
+            let why = "the source is not allowed".to_owned();
+            return link.tell(id, MediaUpdate::Failed(MediaFailure::NotSupported, why));
+        }
+        let fed = stock.is_some();
         let source = match (request.blob, url) {
+            // Nothing is loaded.
+            _ if fed => Source::Refused,
             (Some(blob), url) => {
                 // One that is forbidden is as if it were broken.
                 let mut held = HELD.share();
@@ -305,7 +328,10 @@ impl PageMedia {
         let failed = link.clone();
         let spawned = std::thread::Builder::new()
             .name("media".into())
-            .spawn(move || play(&commands, Player::new(link, film), id));
+            .spawn(move || match stock {
+                Some(stock) => crate::mse_play::play(&commands, link, stock, film, id),
+                None => play(&commands, Player::new(link, film), id),
+            });
         if spawned.is_err() {
             return failed.tell(
                 id,
@@ -315,7 +341,7 @@ impl PageMedia {
         let mut own = Own {
             thread,
             stream,
-            source: Some((source, client.clone(), page.clone())),
+            source: (!fed).then(|| (source, client.clone(), page.clone())),
             cancel: CancelHandle::default(),
             loading: None,
             playing: None,
@@ -351,6 +377,7 @@ impl PageMedia {
                 MediaUpdate::Metadata { duration, .. } => {
                     (own.loading, own.duration) = (None, *duration);
                 }
+                MediaUpdate::Duration(duration) => own.duration = *duration,
                 MediaUpdate::Time(at) | MediaUpdate::Seeked(at) => own.at = *at,
                 MediaUpdate::Ended => own.ended = true,
                 MediaUpdate::Failed(..) => (own.loading, own.playing) = (None, None),
@@ -920,6 +947,8 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
 fn obey(player: &mut Player, id: MediaId, command: Command) {
     match command {
         Command::Load(stream) => player.loaded(id, stream),
+        // Of another kind of player.
+        Command::Fed => {}
         Command::Play => {
             if player.ended {
                 (player.ended, player.tail, player.at) = (false, false, 0.0);
