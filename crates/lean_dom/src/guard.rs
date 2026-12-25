@@ -363,6 +363,15 @@ impl TokenSink for Guard {
 }
 
 impl Receiver for Guard {
+    /// That table is a hash table of fixed size and with a known hash, so a page
+    /// can have all its names in one chain. Those of formatting elements and of
+    /// elements closed early stay for as long as their lists do, and nothing
+    /// else keeps many: each look may go past all of them.
+    fn looked_up_names(&self, count: u64) {
+        let held = u64::from(self.formatting_attributes.get()) + self.closed.borrow().len() as u64;
+        self.charge(count * held / 4);
+    }
+
     fn processing_instruction(&self, target: &str) {
         if self.stopped.get().is_none() {
             self.builder.sink.target.replace(Some(target.to_owned()));

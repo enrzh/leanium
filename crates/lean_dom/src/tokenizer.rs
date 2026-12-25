@@ -25,6 +25,10 @@ pub(crate) trait Receiver: TokenSink {
     /// Called before a comment that stands for a processing instruction with
     /// this target.
     fn processing_instruction(&self, _target: &str) {}
+
+    /// Called before a tag for which so many names were looked up in the table
+    /// that all threads share.
+    fn looked_up_names(&self, _count: u64) {}
 }
 
 /// Text that only ends at a certain end tag.
@@ -142,13 +146,22 @@ pub(crate) enum State {
 
 /// Remembers the names seen last, as making one means to look for it in a
 /// table that all threads share.
-struct Names(Box<[LocalName; Names::SIZE]>);
+struct Names {
+    slots: Box<[LocalName; Names::SIZE]>,
+    /// How many were looked for in that table since the last tag.
+    looked_up: u64,
+}
 
 impl Names {
     const SIZE: usize = 256;
+    /// Names up to this length are not in the table: an atom holds them.
+    const INLINE: usize = 7;
 
     fn new() -> Names {
-        Names(Box::new(std::array::from_fn(|_| LocalName::default())))
+        Names {
+            slots: Box::new(std::array::from_fn(|_| LocalName::default())),
+            looked_up: 0,
+        }
     }
 
     #[inline]
@@ -165,8 +178,9 @@ impl Names {
             .wrapping_add(usize::from(b[n / 2]))
             .wrapping_mul(7)
             .wrapping_add(n);
-        let slot = &mut self.0[hash % Names::SIZE];
+        let slot = &mut self.slots[hash % Names::SIZE];
         if &**slot != name {
+            self.looked_up += u64::from(n > Names::INLINE);
             *slot = LocalName::from(name);
         }
         slot.clone()
@@ -550,6 +564,10 @@ impl<S: Receiver> Tokenizer<S> {
     #[inline]
     fn send_tag_named(&mut self, name: LocalName) {
         self.state = State::Data;
+        let looked_up = std::mem::take(&mut self.names.looked_up);
+        if looked_up > 0 {
+            self.sink.looked_up_names(looked_up);
+        }
         let kind = if self.end_tag {
             TagKind::EndTag
         } else {

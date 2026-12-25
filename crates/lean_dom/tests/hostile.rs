@@ -224,6 +224,20 @@ fn each_limit_cuts_and_says_so() {
     assert!(d.memory_usage().total() < 300 << 20);
 }
 
+#[test]
+fn names_that_are_kept_make_new_ones_dearer() {
+    let tags = |end: &str| -> String {
+        let tag = |t: usize| {
+            let names = (0..4_096).map(|i| format!(" attribute{t}-{i}")).collect::<String>();
+            format!("<b{names}>{end}")
+        };
+        (0..12).map(tag).collect()
+    };
+    let all = ParseLimits::default();
+    assert_eq!(limited(&tags("</b>"), all).parse_report().stopped, None);
+    assert_eq!(limited(&tags(""), all).parse_report().stopped, Some(LimitHit::Work));
+}
+
 /// Options that are open at the end of the input are all closed at once, and
 /// each is copied with all that is in it, including the options after it.
 fn open_options(options: usize, content: &str) -> String {
