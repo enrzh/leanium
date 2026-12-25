@@ -1843,7 +1843,7 @@ impl<'a> PageSession<'a> {
             return false;
         }
         let v = self.view.borrow();
-        self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished()
+        self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished() || v.wants_update()
     }
 
     /// Whether a script waits for [`animate`](Self::animate).
@@ -2777,7 +2777,7 @@ impl<'a> PageSession<'a> {
                         if pending.size {
                             changes.extend(v.arrived.drain(..).map(Change::Content));
                         }
-                        if !changes.is_empty() || v.is_resized() {
+                        if !changes.is_empty() || v.is_resized() || v.wants_update() {
                             v.update(doc, sheets, &changes);
                         }
                     }
@@ -3362,6 +3362,7 @@ impl<'a> PageSession<'a> {
             let old = std::mem::replace(&mut v.scroll, (x, y));
             if old != (x, y) {
                 v.glides.moved(None, Point::new(old.0, old.1), Instant::now() + glide::REST);
+                v.follow_scroll();
             }
             old
         };
