@@ -517,10 +517,21 @@ pub struct UserState {
     pub fullscreen: bool,
 }
 
+/// Which of the simple dialogs script asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogKind {
+    /// `alert`
+    Alert,
+    /// `confirm`
+    Confirm,
+    /// `prompt`
+    Prompt,
+}
+
 /// Services the embedder provides to scripts.
 ///
 /// Methods are called while the runtime is on the stack; they must return
-/// quickly and cannot call back into it.
+/// quickly, except [`dialog`](JsHost::dialog), and cannot call back into it.
 pub trait JsHost {
     /// Starts a request. Return `Ok(())` and later call
     /// [`JsRuntime::complete_fetch`](crate::JsRuntime::complete_fetch), or
@@ -1469,6 +1480,16 @@ pub trait JsHost {
     fn write_clipboard(&mut self, text: &str) -> bool {
         let _ = text;
         false
+    }
+
+    /// `alert`, `confirm` and `prompt`: asks the user and returns only with the
+    /// answer, so script waits. `Some(None)`: dismissed or refused;
+    /// `Some(Some(text))`: accepted, with the text of a prompt. `None`: there is
+    /// nobody to ask, which is the default; script goes on at once. Not called
+    /// where a sandbox forbids it.
+    fn dialog(&mut self, kind: DialogKind, message: &str, default: &str) -> Option<Option<String>> {
+        let _ = (kind, message, default);
+        None
     }
 
     /// `window.open(url, name, features)` for a window that is no frame of this

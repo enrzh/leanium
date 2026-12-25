@@ -850,7 +850,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize imageSource fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets isOf nameIs registerProperty openWindow maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
          historyLength",
     ),
 ];

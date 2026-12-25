@@ -34,6 +34,7 @@ mod codestore;
 mod computed;
 mod css;
 mod databases;
+pub mod dialogs;
 pub mod download;
 mod engine;
 mod feed;

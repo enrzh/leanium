@@ -69,6 +69,14 @@
     };
     step();
   };
+  // ----- dialogs -----
+
+  // Waits for the answer of the user. Without one to ask, only the log hears.
+  const askUser = (kind, name, message, value) => {
+    const answer = rare(8).dialog(kind, message, value);
+    if (answer === undefined) native.log(2, `${name}: ${message}`);
+    return answer;
+  };
   define(window, {
     window, self: window, frames: window,
     fetch,
@@ -83,9 +91,9 @@
     focus() {}, blur() {}, print() {}, stop() {}, close() {},
     moveTo() {}, resizeTo() {}, moveBy() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
     open: openWindow,
-    alert(m) { native.log(2, `alert: ${m}`); },
-    confirm(m) { native.log(2, `confirm: ${m}`); return false; },
-    prompt(m) { native.log(2, `prompt: ${m}`); return null; },
+    alert(...m) { askUser(0, 'alert', m.length ? `${m[0]}` : '', ''); },
+    confirm(m = '') { return typeof askUser(1, 'confirm', `${m}`, '') === 'string'; },
+    prompt(m = '', value = '') { return askUser(2, 'prompt', `${m}`, `${value}`) ?? null; },
     reportError(e) { native.report(e); },
     postMessage(data, options, transfer) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');

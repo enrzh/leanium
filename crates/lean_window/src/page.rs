@@ -37,6 +37,7 @@ use lean_paint::{DisplayList, RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
+use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
 use lean_shell::{relieve, TabStorage, Viewport};
 
@@ -152,6 +153,8 @@ pub enum PageEvent {
     Layout(Box<LayoutInfo>),
     /// Caret, selection or focus ring moved.
     Overlay(Overlay),
+    /// A script waits for the user, see [`PageHandle::answer`].
+    Dialog(Box<Question>),
     /// Something for the browser to do, and the number of the command it
     /// answers.
     Update(u64, Update),
@@ -218,11 +221,14 @@ pub struct PageHandle {
     pub id: PageId,
     mailbox: Arc<Mailbox>,
     cancel: Cancel,
+    dialogs: Dialogs,
 }
 
 impl Drop for PageHandle {
     fn drop(&mut self) {
         // In this order, so that it does not stop the page from saying goodbye.
+        // Which it does without dialogs.
+        self.dialogs.close();
         self.cancel.cancel();
         *self.mailbox.lock() = State { quit: true, ..State::default() };
         self.mailbox.wake.notify_one();
@@ -250,10 +256,13 @@ impl PageHandle {
         let post = Post { id, inbox: inbox.clone(), waker: waker.clone() };
         let (sh, mb, stop) = (shared.clone(), mailbox.clone(), cancel.clone());
         let failed = post.clone();
+        let ask = post.clone();
+        let dialogs = Dialogs::new(move |q| ask.send(PageEvent::Dialog(Box::new(q))));
+        let theirs = dialogs.clone();
         let thread = shared.threads.run(move |fonts| {
             // Names the page if this thread crashes, or one that it starts.
             let _job = Job::begin(id);
-            run(&sh, &to, storage, viewport, visible, forms, &mb, &stop, post, fonts);
+            run(&sh, &to, storage, viewport, visible, forms, &mb, &stop, &theirs, post, fonts);
             // The engine and the document are gone now.
             lean_sys::release_free_memory();
         });
@@ -261,7 +270,7 @@ impl PageHandle {
             // Out of threads: nothing will arrive. Report an empty page.
             failed.send(PageEvent::Loaded);
         }
-        PageHandle { id, mailbox, cancel }
+        PageHandle { id, mailbox, cancel, dialogs }
     }
 
     fn request(&self, request: Request) -> u64 {
@@ -291,6 +300,11 @@ impl PageHandle {
     /// Sends a command to the page. Returns its number.
     pub fn send(&self, command: Command) -> u64 {
         self.request(Request::Session(command))
+    }
+
+    /// Answers a [`PageEvent::Dialog`]. The script goes on.
+    pub fn answer(&self, number: u32, answer: Answer) {
+        self.dialogs.answer(number, answer);
     }
 
     /// Asks where the first link is whose text or `href` contains `text`.
@@ -389,13 +403,14 @@ impl Post {
 }
 
 /// Fetches a document, or makes the page that explains why it did not arrive.
-fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport, post: &Post) -> Option<(Arrived, bool)> {
+fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport, dialogs: &Dialogs, post: &Post) -> Option<(Arrived, bool)> {
     let mut options = shared.session.clone();
     options.load.viewport = viewport;
     options.reduced_motion = shared.reduces_motion.load(Ordering::Acquire);
     options.dark = shared.dark.load(Ordering::Acquire);
     options.painted_is_told = true;
     options.load.tab = storage;
+    options.load.dialogs = dialogs.clone();
     let special = pages::builtin(&to.url).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
         Ok(Reply::Page(page)) => Some((*page, false)),
@@ -424,10 +439,11 @@ fn run(
     forms: Vec<FormValue>,
     mailbox: &Arc<Mailbox>,
     cancel: &Cancel,
+    dialogs: &Dialogs,
     post: Post,
     fonts: &mut Fonts,
 ) {
-    let Some((mut arrived, failed)) = fetch(shared, to, storage, viewport, &post) else { return };
+    let Some((mut arrived, failed)) = fetch(shared, to, storage, viewport, dialogs, &post) else { return };
     if cancel.is_cancelled() {
         return;
     }

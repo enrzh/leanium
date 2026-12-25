@@ -39,6 +39,8 @@
 //! | `expect-scroll MIN MAX`, `expect-pointer link\|plain`, `expect-tabs N` | fail unless true |
 //! | `tabs FILE` | adds a line to FILE: the state of each tab and its address, the one in front marked by `*` |
 //! | `crash TEXT` | ends the process by a crash in the first page whose address contains TEXT |
+//! | `expect-dialog TEXT` | waits for a dialog of the page in front whose message contains TEXT |
+//! | `dialog accept`, `dialog dismiss`, `dialog stop` | answers it; `stop` dismisses and allows no more |
 //! | `quit` | ends the script |
 
 use std::path::Path;
@@ -106,6 +108,8 @@ pub enum Command {
     ExpectTabs(usize),
     Tabs(String),
     Crash(String),
+    ExpectDialog(String),
+    Dialog(bool, bool),
     Quit,
 }
 
@@ -198,6 +202,13 @@ fn parse_line(line: &str) -> Option<Command> {
         "expect-tabs" => Command::ExpectTabs(rest.parse().ok()?),
         "tabs" => Command::Tabs(text()?),
         "crash" => Command::Crash(text()?),
+        "expect-dialog" => Command::ExpectDialog(text()?),
+        "dialog" => match rest {
+            "accept" => Command::Dialog(true, false),
+            "dismiss" => Command::Dialog(false, false),
+            "stop" => Command::Dialog(false, true),
+            _ => return None,
+        },
         "quit" => Command::Quit,
         _ => return None,
     })
@@ -368,6 +379,7 @@ impl Runner {
             Command::ScrollTo(y) => b.scroll_to(*y, now),
             Command::Glide(dy, speed) => b.glide(*dy, *speed, now),
             Command::Click(x, y) => click(b, *x, *y, now),
+            Command::Dialog(accept, stop) => expect(b.answer_dialog(*accept, *stop), "there is no dialog".into())?,
             Command::Move(x, y) => b.pointer_moved(*x, *y),
             Command::ClickLink(text) => b.find_link(text),
             Command::Key(k, m) => {
@@ -438,6 +450,7 @@ impl Runner {
                 b.over_link() == *link,
                 format!("over a link: {}", b.over_link()),
             )?,
+            Command::ExpectDialog(_) => {}
             Command::ExpectTabs(n) => {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
             }
@@ -472,6 +485,11 @@ impl Runner {
                 }
                 Ok(Some(soon))
             }
+            Command::ExpectDialog(text) => match b.dialog() {
+                Some((_, message)) if message.contains(text.as_str()) => Ok(None),
+                _ if now - since > SCRIPT_PATIENCE => Err(format!("no dialog says {text:?}")),
+                _ => Ok(Some(soon)),
+            },
             Command::WaitIdle => {
                 if b.settled() {
                     return Ok(None);
