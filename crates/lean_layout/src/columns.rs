@@ -1,15 +1,26 @@
 //! Multi-column layout (CSS Multi-column Layout 1).
 //!
 //! The content is laid out as one long column first. Then it is cut into
-//! pieces that stay whole (lines, pictures, tables, boxes with their own
-//! formatting context), and the pieces move to their columns. Blocks that
-//! span columns keep the rectangle of their part in the first one.
+//! pieces that stay whole (lines, pictures, rows of tables, boxes with their
+//! own formatting context), and the pieces move to their columns. Flex boxes,
+//! grids and tables are cut between items or rows that are one below the
+//! other, and empty blocks anywhere. A block in several columns keeps the
+//! rectangle of its part in the first one; the others are in
+//! [`Columned`](crate::fragments::Columned).
 
 use lean_style::{BreakBetween, BreakInside, ColumnFill, ColumnSpan};
 
 use crate::boxes::*;
 use crate::engine::{finite, Edges, Engine, Laid};
 use crate::flow::Flow;
+use crate::fragments::{Columned, Part};
+
+/// Columns that cutting boxes anywhere makes at most.
+const MOST_COLUMNS: u32 = 10_000;
+/// Parts in later columns that are kept for one box with columns, and boxes
+/// with columns that have them.
+const MOST_PARTS: usize = 1000;
+const MOST_KEPT: usize = 2000;
 
 /// Something that is not cut, with its place in the long column.
 #[derive(Clone, Copy, Default)]
@@ -28,6 +39,27 @@ struct Piece {
     glued: bool,
     /// It goes across all columns.
     span: bool,
+    /// It may be cut anywhere.
+    slice: bool,
+    /// The column in which it ends.
+    last: u32,
+    /// Which row of columns it is in.
+    row: u32,
+}
+
+/// A row of columns.
+struct Row {
+    /// Where each column starts in the long one.
+    starts: Vec<f32>,
+    /// Where the content ends there.
+    end: f32,
+    /// Its top in the box, and the space it uses.
+    y: f32,
+    used: f32,
+    /// Added to the place of every column.
+    shift: f32,
+    /// Nothing goes across below it.
+    open: bool,
 }
 
 /// The result of cutting.
@@ -35,6 +67,9 @@ struct Cut {
     pieces: Vec<Piece>,
     /// For every box in document order whether it is cut itself.
     parts: Vec<bool>,
+    rows: Vec<Row>,
+    /// From one column to the next.
+    step: f32,
 }
 
 /// What the cut remembers while going through the boxes.
@@ -84,11 +119,16 @@ pub fn columns(st: &lean_style::ComputedStyle, cw: f32) -> (u32, f32, f32) {
 }
 
 /// Fills columns of height `h` from `from` on; returns how many it takes.
-fn fill(pieces: &mut [Piece], from: f32, h: f32, step: f32) -> u32 {
+/// `starts` gets where each one starts.
+fn fill(pieces: &mut [Piece], from: f32, h: f32, step: f32, starts: &mut Vec<f32>) -> u32 {
+    starts.clear();
+    starts.push(from);
     let (mut column, mut start, mut first) = (0, from, 0);
     let mut i = 0;
     while let Some(p) = pieces.get(i).copied() {
-        let full = p.bottom - start > h + 0.1 && p.top > start;
+        // What can be cut starts in a column that has any room left.
+        let room = p.slice && p.top - start < h - 0.5;
+        let full = p.bottom - start > h + 0.1 && p.top > start && !room;
         if i > first && (full || p.forced) {
             let mut at = i;
             if !p.forced {
@@ -102,11 +142,22 @@ fn fill(pieces: &mut [Piece], from: f32, h: f32, step: f32) -> u32 {
             }
             column += 1;
             (first, start, i) = (at, pieces[at].top, at);
+            starts.push(start);
         }
         let p = &mut pieces[i];
         p.column = column;
         p.dx = column as f32 * step;
         p.dy = -start;
+        if p.slice && h >= 1.0 {
+            while p.bottom - start > h + 0.1 && column < MOST_COLUMNS {
+                column += 1;
+                start += h;
+                starts.push(start);
+                // Nothing before it goes along to a later column.
+                first = i;
+            }
+        }
+        p.last = column;
         i += 1;
     }
     column + 1
@@ -120,13 +171,16 @@ fn balance(pieces: &mut [Piece], from: f32, n: u32, most: f32, step: f32) -> f32
         if !p.glued || p.forced {
             top = p.top;
         }
-        tallest = tallest.max(p.bottom - top);
+        if !p.slice {
+            tallest = tallest.max(p.bottom - top);
+        }
     }
     let forced = pieces.iter().skip(1).filter(|p| p.forced).count() as u32;
     let n = n.max(forced + 1);
     let mut high = total.max(tallest).min(most);
     let mut low = (total / n as f32).max(tallest).min(high);
-    if fill(pieces, from, low, step) <= n {
+    let mut starts = Vec::new();
+    if fill(pieces, from, low, step, &mut starts) <= n {
         high = low;
     }
     for _ in 0..12 {
@@ -134,7 +188,7 @@ fn balance(pieces: &mut [Piece], from: f32, n: u32, most: f32, step: f32) -> f32
             break;
         }
         let middle = (low + high) / 2.0;
-        if fill(pieces, from, middle, step) <= n {
+        if fill(pieces, from, middle, step, &mut starts) <= n {
             high = middle;
         } else {
             low = middle;
@@ -156,6 +210,41 @@ fn lows(pieces: &[Piece]) -> Vec<f32> {
 /// The last piece that starts above `y`.
 fn last_above(lows: &[f32], y: f32) -> Option<usize> {
     lows.partition_point(|v| v + 0.01 < y).checked_sub(1)
+}
+
+impl Cut {
+    /// The parts of a box in columns after the one in `first`. `area` is where
+    /// it would be in the first column, its top and bottom in the long one.
+    fn later(&self, id: u32, area: (f32, f32, f32, f32), first: (u32, u32), out: &mut Vec<Part>) {
+        let (x, top, w, bottom) = area;
+        let from = self.rows.partition_point(|r| r.end <= top + 0.5);
+        for (r, row) in self.rows.iter().enumerate().skip(from) {
+            let at = row.starts.partition_point(|s| *s <= top + 0.5);
+            for (c, &start) in row.starts.iter().enumerate().skip(at.saturating_sub(1)) {
+                if start >= bottom - 0.5 || out.len() >= MOST_PARTS {
+                    return;
+                }
+                if (r as u32, c as u32) == first {
+                    continue;
+                }
+                let above = top.max(start);
+                let next = row.starts.get(c + 1).copied().unwrap_or(row.end);
+                let h = match bottom > next + 0.5 {
+                    true => row.used - (above - start),
+                    false => bottom - above,
+                };
+                if h > 0.0 {
+                    out.push(Part {
+                        id,
+                        x: x + c as f32 * self.step + row.shift,
+                        y: row.y + above - start,
+                        w,
+                        h,
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl Engine<'_> {
@@ -190,6 +279,8 @@ impl Engine<'_> {
         let room = h.unwrap_or(max_h) - e.y();
 
         // Rows of columns alternate with what goes across.
+        let shift = if rtl { (n - 1) as f32 * -step } else { 0.0 };
+        let mut rows: Vec<Row> = Vec::new();
         let (mut at, mut from, mut y) = (0, 0.0f32, 0.0f32);
         while at < pieces.len() {
             let end = pieces[at..].iter().position(|p| p.span);
@@ -202,19 +293,36 @@ impl Engine<'_> {
                     Some(_) if auto_fill => left,
                     _ => balance(row, from, n, left, step),
                 };
-                fill(row, from, high, step);
+                let mut starts = Vec::new();
+                fill(row, from, high, step, &mut starts);
                 // The space that really is used.
-                let used = row.iter().map(|p| p.bottom + p.dy).fold(0.0, f32::max);
+                let used = row.iter().map(|p| match p.last > p.column {
+                    true => high,
+                    false => p.bottom + p.dy,
+                });
+                let used = used.fold(0.0, f32::max);
+                let end = row.iter().map(|p| p.bottom).fold(from, f32::max);
                 for p in row.iter_mut() {
-                    if rtl {
-                        p.dx += (n - 1) as f32 * -step;
-                    }
+                    p.dx += shift;
                     p.dy += y + e.top();
                     p.floor = y + used + e.top();
+                    p.row = rows.len() as u32;
                 }
+                rows.push(Row {
+                    starts,
+                    end,
+                    y: y + e.top(),
+                    used,
+                    shift,
+                    open: true,
+                });
                 y += used;
             }
             if let Some(p) = pieces.get_mut(end) {
+                if let Some(r) = rows.last_mut() {
+                    r.open = false;
+                }
+                p.row = NONE;
                 p.dy = y - p.top + e.top();
                 y += p.bottom - p.top;
                 p.floor = y + e.top();
@@ -226,8 +334,15 @@ impl Engine<'_> {
             Some(_) => room.max(0.0),
             None => y,
         };
-        let cut = Cut { pieces, parts };
-        self.move_pieces(id, &cut, &mut (0, 0), (0.0, 0.0));
+        let cut = Cut {
+            pieces,
+            parts,
+            rows,
+            step,
+        };
+        let mut later = Vec::new();
+        self.move_pieces(id, &cut, &mut (0, 0), (0.0, 0.0), (0.0, 0.0), &mut later);
+        self.keep_columns(id, &cut, later);
         // The highest one of the first lines in the columns, and the lowest one
         // of the last. Margins can pull others over or under them.
         let (mut first, mut last) = (None::<f32>, None::<f32>);
@@ -263,7 +378,56 @@ impl Engine<'_> {
     /// Whether a box is cut between its children or lines.
     fn cuttable(&self, id: u32) -> bool {
         let b = self.t.b(id);
-        b.kind == Kind::Block && !b.has(FLOAT | ABS | BFC | CLIP | ATOMIC)
+        if b.has(FLOAT | ABS | CLIP | ATOMIC | BUTTON) {
+            return false;
+        }
+        match b.kind {
+            Kind::Block => !b.has(BFC),
+            Kind::Flex | Kind::Grid | Kind::RowGroup => self.stacked(id),
+            // Collapsed borders are drawn by the table as a whole.
+            Kind::Table => !b.has(COLLAPSED) && self.stacked(id),
+            _ => false,
+        }
+    }
+
+    /// Whether what is in a box is one below the other, in document order.
+    fn stacked(&self, id: u32) -> bool {
+        let mut end = f32::MIN;
+        for k in self.t.children(id) {
+            let b = self.t.b(k);
+            if b.has(ABS) {
+                continue;
+            }
+            // A cell that spans rows holds them together.
+            let spans =
+                b.kind == Kind::Row && self.t.children(k).any(|c| self.t.b(c).h > b.h + 0.5);
+            if b.y < end - 0.5 || spans {
+                return false;
+            }
+            end = b.y + b.h;
+        }
+        true
+    }
+
+    /// Keeps where the rows of columns of a box are, and the parts of boxes
+    /// after their first column.
+    fn keep_columns(&mut self, id: u32, cut: &Cut, mut parts: Vec<Part>) {
+        // In vertical text they would have to be turned.
+        if self.t.turns {
+            parts.clear();
+        }
+        let room = self.t.columned.len() < MOST_KEPT || self.t.columned.contains_key(&id);
+        if cut.rows.is_empty() || !room {
+            self.t.columned.remove(&id);
+            return;
+        }
+        let rows = cut.rows.iter().take(MOST_PARTS).map(|r| {
+            let used = if r.open { f32::INFINITY } else { r.used };
+            (r.y, used, r.starts.len().min(1000) as u32)
+        });
+        let rows = rows.collect();
+        let columned = Columned { rows, parts };
+        self.t.columned.insert(id, std::rc::Rc::new(columned));
     }
 
     /// Whether a box goes across all columns around it.
@@ -292,7 +456,8 @@ impl Engine<'_> {
             out.between(r.break_before);
             let (start, part) = (out.cut.len(), out.parts.len());
             out.parts.push(false);
-            if b.in_flow() && r.column_span == ColumnSpan::All {
+            let block = self.t.b(id).kind == Kind::Block;
+            if block && b.in_flow() && r.column_span == ColumnSpan::All {
                 let m = self.margins(k, 0.0);
                 out.push(y + b.y - m[0], y + b.y + b.h + m[2], false);
                 if let Some(p) = out.cut.last_mut() {
@@ -309,6 +474,13 @@ impl Engine<'_> {
             if out.cut.len() == start {
                 let h = if b.has(ABS) { 0.0 } else { b.h };
                 out.push(y + b.y, y + b.y + h, false);
+                // An empty block can be cut anywhere.
+                let empty = b.kind == Kind::Block && b.first == NONE && self.cuttable(k);
+                if empty && !together && r.break_inside != BreakInside::Avoid {
+                    if let Some(p) = out.cut.last_mut() {
+                        p.slice = true;
+                    }
+                }
             } else {
                 out.parts[part] = true;
                 // Borders and padding stay with what is next to them.
@@ -323,9 +495,17 @@ impl Engine<'_> {
         }
     }
 
-    /// Moves everything in a box that itself has moved by `by`. `at` counts
-    /// the pieces and the parts.
-    fn move_pieces(&mut self, id: u32, cut: &Cut, at: &mut (usize, usize), by: (f32, f32)) {
+    /// Moves everything in a box that itself has moved by `by` and is at
+    /// `origin` in the box with columns. `at` counts the pieces and the parts.
+    fn move_pieces(
+        &mut self,
+        id: u32,
+        cut: &Cut,
+        at: &mut (usize, usize),
+        by: (f32, f32),
+        origin: (f32, f32),
+        later: &mut Vec<Part>,
+    ) {
         if self.t.b(id).has(INLINE_KIDS) {
             return self.move_lines(id, cut, &mut at.0, by);
         }
@@ -335,16 +515,36 @@ impl Engine<'_> {
                 return;
             };
             at.1 += 1;
+            let old = *self.t.b(k);
             let m = self.t.m(k);
             (m.x, m.y) = (m.x + first.dx - by.0, m.y + first.dy - by.1);
-            if !part {
+            let own = (origin.0 + m.x, origin.1 + m.y);
+            let last = if part {
+                let moved = (first.dx, first.dy);
+                crate::engine::deep(|| self.move_pieces(k, cut, at, moved, own, later));
+                // What is in it is not where its layout left it.
+                if matches!(old.kind, Kind::Flex | Kind::Grid | Kind::Table) {
+                    self.forget(k);
+                }
+                let end = cut.pieces.get(at.0.wrapping_sub(1));
+                end.copied().unwrap_or(first)
+            } else {
                 at.0 += 1;
+                first
+            };
+            if last.last == first.column && last.row == first.row {
                 continue;
             }
-            crate::engine::deep(|| self.move_pieces(k, cut, at, (first.dx, first.dy)));
-            let last = cut.pieces[at.0 - 1];
-            if last.column != first.column || last.floor != first.floor {
-                self.t.m(k).h = (first.floor - first.top - first.dy).max(0.0);
+            let h = (first.floor - first.top - first.dy).max(0.0);
+            self.t.m(k).h = h;
+            if old.kind == Kind::Table {
+                if let Some(a) = self.t.tables.get_mut(old.aux as usize) {
+                    a.h = (h - a.y).max(0.0);
+                }
+            } else {
+                let top = own.1 - first.dy;
+                let area = (own.0 - first.dx, top, old.w, top + old.h);
+                cut.later(k, area, (first.row, first.column), later);
             }
         }
     }

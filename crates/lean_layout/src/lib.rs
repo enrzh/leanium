@@ -44,6 +44,7 @@ mod engine;
 mod finish;
 mod flex;
 mod flow;
+mod fragments;
 #[cfg(test)]
 mod grid_tests;
 mod hit;

@@ -477,6 +477,8 @@ pub struct Tree {
     pub grids: HashMap<u32, (Rc<Tracks>, u32)>,
     /// All these numbers together.
     pub kept: usize,
+    /// What painting needs of boxes with columns, by box.
+    pub columned: HashMap<u32, Rc<crate::fragments::Columned>>,
     /// What subgrids take from the grids around them, by box.
     pub shared: HashMap<u32, Rc<crate::subgrid::Shared>>,
     /// A flex or grid item has an `order`.
@@ -649,6 +651,7 @@ impl Tree {
                 .map(|g| track_bytes(&g.0))
                 .sum::<usize>()
             + self.shared.values().map(|s| s.bytes()).sum::<usize>()
+            + self.columned.values().map(|c| c.bytes()).sum::<usize>()
     }
 
     pub fn shrink(&mut self) {
