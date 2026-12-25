@@ -27,12 +27,13 @@ use lean_sys::audio::{Decoder, Speaker};
 
 use crate::controls::State;
 use crate::film::{Film, Frame};
+use crate::held::Held;
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
     SubresourceRequest,
 };
-use crate::stream::{Reader, Stream, MAX_WHOLE, SOUND as CLIP};
+use crate::stream::{Reader, Stream, HELD, MAX_WHOLE, SOUND as CLIP};
 
 /// Players that a document has at once.
 const MAX_PLAYERS: usize = 32;
@@ -147,7 +148,8 @@ enum Command {
 
 /// Where the content of a player comes from, until it is asked for.
 enum Source {
-    Bytes(Vec<u8>),
+    /// With its room, so that one that is never loaded counts too.
+    Bytes(Vec<u8>, Held),
     Web(Box<SubresourceRequest>),
     Refused,
 }
@@ -267,8 +269,12 @@ impl PageMedia {
         let source = match (request.blob, url) {
             (Some(blob), url) => {
                 // One that is forbidden is as if it were broken.
-                if url.is_none_or(|u| page.allows_media(&u)) && blob.bytes.len() <= MAX_WHOLE {
-                    Source::Bytes(blob.bytes)
+                let mut held = HELD.share();
+                if url.is_none_or(|u| page.allows_media(&u))
+                    && blob.bytes.len() <= MAX_WHOLE
+                    && held.grow_to(blob.bytes.len())
+                {
+                    Source::Bytes(blob.bytes, held)
                 } else {
                     Source::Refused
                 }
@@ -421,11 +427,13 @@ fn load(own: &mut Own) {
     own.loading = Some(Instant::now());
     let stream = own.stream.clone();
     match source {
-        Source::Bytes(bytes) => {
+        Source::Bytes(bytes, held) => {
+            // The stream takes room of its own for its copy.
+            drop(held);
             if stream.start(Some(bytes.len()), false) && stream.append(0, &bytes) {
                 stream.finish();
             } else {
-                stream.fail("the file is too large".into());
+                stream.fail("there is too much media".into());
             }
         }
         Source::Refused => stream.fail("the source is not allowed".into()),

@@ -24,9 +24,10 @@
 //!
 //! Nothing that the other process sends is believed beyond its size.
 
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 
-use lean_ipc::control::{greet, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
+use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{News, Painting, Pixels};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, MAX_DOCUMENT};
@@ -43,6 +44,10 @@ const LAYOUT: Duration = Duration::from_secs(20);
 const ROW: Duration = Duration::from_secs(10);
 /// Most bytes of the pictures of one page. A longer page is cut off.
 const ROOM: usize = 64 << 20;
+/// Most bytes of what a page process prints that are passed on.
+const MAX_SAID: usize = 64 << 10;
+/// Time between two looks whether the page is still wanted.
+const LOOK: Duration = Duration::from_millis(50);
 
 /// Whether the page of this address gets a process of its own. The browser's
 /// own pages do not.
@@ -55,38 +60,72 @@ fn told<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
-struct Process {
+/// Passes on what a page process prints. It gets no file of the browser for
+/// that, which may be a terminal that can be read and controlled; control
+/// characters stay behind. Reads to the end, so the process never has to wait.
+fn relay(mut from: impl Read, mut to: impl Write) {
+    let (mut buffer, mut room) = ([0u8; 1024], MAX_SAID);
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let said = buffer.get_mut(..read.min(room)).unwrap_or_default();
+        room -= said.len();
+        for byte in said.iter_mut() {
+            if !matches!(*byte, b'\n' | b'\t' | b' '..=b'~') {
+                *byte = b'?';
+            }
+        }
+        // Where nobody can be told, it is still read.
+        let _ = to.write_all(said);
+    }
+}
+
+struct Process<'a> {
     /// Killed when this is dropped.
     _helper: Helper,
     port: Port,
     from: Receiver,
+    /// Says when the page is not wanted any more; no wait goes on then.
+    mailbox: &'a Mailbox,
 }
 
-impl Process {
-    fn start(instance: u32) -> Result<Process, String> {
+impl<'a> Process<'a> {
+    fn start(instance: u32, mailbox: &'a Mailbox) -> Result<Process<'a>, String> {
         let program = std::env::current_exe().map_err(told)?.with_file_name(PROGRAM);
-        let errors = std::io::stderr();
+        let (said, errors) = std::io::pipe().map_err(told)?;
         let none: &[&str] = &[];
         let (helper, socket) = Helper::start(&program, none, Some(errors.as_fd())).map_err(told)?;
+        // Else the pipe would not end with the process.
+        drop(errors);
+        let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
+        thread.spawn(move || relay(said, std::io::stderr())).map_err(told)?;
         let (port, mut from) = lean_ipc::connect(socket, GREETING).map_err(told)?;
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Page, instance };
-        greet(&port, &mut from, &welcome, GREETING).map_err(told)?;
-        Ok(Process { _helper: helper, port, from })
+        greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
+        Ok(Process { _helper: helper, port, from, mailbox })
     }
 
     fn send(&self, about: u64, message: Down) -> Result<(), String> {
         let message: FromBrowser<Down> = Sent::Own(message);
+        let end = Instant::now() + GREETING;
         loop {
             match self.port.send(about, &message) {
-                Err(SendError::Full) if self.port.flush(GREETING) => {}
+                Err(SendError::Full) if Instant::now() < end && !self.mailbox.lock().quit => {
+                    self.port.flush(LOOK);
+                }
                 sent => return sent.map_err(told),
             }
         }
     }
 
     fn next(&mut self, end: Instant) -> Result<(u64, Up), String> {
+        let mailbox = self.mailbox;
         loop {
-            let envelope = self.from.next_until::<FromHelper<Up>>(Some(end)).map_err(told)?;
+            let envelope = self.from.next_while::<FromHelper<Up>>(end, || !mailbox.lock().quit).map_err(told)?;
             let envelope = envelope.ok_or("the page process has ended")?;
             match envelope.message {
                 Sent::Own(message) => return Ok((envelope.about, message)),
@@ -133,7 +172,7 @@ impl Process {
 /// A page that is shown, and its process.
 struct Remote<'a> {
     id: PageId,
-    process: Process,
+    process: Process<'a>,
     images: ImageStore,
     fonts: &'a FontContext,
 }
@@ -225,7 +264,7 @@ pub(super) fn show(
     }
     let url = whole.url.clone();
     let window = |v: Viewport| Window { width: v.width, height: v.height, scale: v.device_pixel_ratio };
-    let process = Process::start(post.id as u32)?;
+    let process = Process::start(post.id as u32, mailbox)?;
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
@@ -255,7 +294,7 @@ pub(super) fn show(
     // After a fault the process is gone and what is on screen stays.
     let mut remote = Some(remote);
     let fail = |remote: &mut Option<Remote<'_>>, why: String| {
-        if let Some(gone) = remote.take() {
+        if let Some(gone) = remote.take().filter(|_| !mailbox.lock().quit) {
             eprintln!("leanium-window: the process of page {} is given up: {why}", gone.id);
         }
     };
@@ -329,5 +368,20 @@ pub(super) fn show(
             scene.announce();
             (post.waker)();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_page_prints_cannot_drive_a_terminal() {
+        let mut to = Vec::new();
+        relay(&b"ok\n\x1b]0;title\x07\r\xc2\x9b"[..], &mut to);
+        assert_eq!(to, b"ok\n?]0;title????");
+        to.clear();
+        relay(std::io::repeat(b'a').take(1 << 20), &mut to);
+        assert_eq!(to.len(), MAX_SAID);
     }
 }

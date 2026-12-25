@@ -5,10 +5,11 @@
 //! Every offset comes from the file or the server: all of it is checked.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lean_sys::audio::Source;
+
+use crate::held::{Held, Room};
 
 pub(crate) const BLOCK: usize = 256 << 10;
 /// Kept in front of each reader, and before anyone has wanted to play.
@@ -21,14 +22,27 @@ const BEHIND: usize = 4 << 20;
 pub(crate) const MAX_WHOLE: usize = 128 << 20;
 const MAX_RANGED: usize = 2 << 30;
 const MAX_HELD: usize = 256 << 20;
+/// Above this, files in ranges are read less far ahead.
+const CROWDED: usize = MAX_HELD / 2;
 /// Sound and pictures read at their own places.
 pub(crate) const SOUND: usize = 0;
 pub(crate) const PICTURES: usize = 1;
 
-static HELD: AtomicUsize = AtomicUsize::new(0);
+/// What all players hold, also blobs that wait to be loaded: a hard limit.
+pub(crate) static HELD: Room = Room::new(MAX_HELD);
+
+/// What the blocks of one stream take of it.
+struct Share(Held);
+
+impl Default for Share {
+    fn default() -> Share {
+        Share(HELD.share())
+    }
+}
 
 #[derive(Default)]
 struct State {
+    held: Share,
     len: Option<usize>,
     /// By number; each is filled from its start.
     blocks: BTreeMap<usize, Vec<u8>>,
@@ -52,7 +66,7 @@ impl State {
     }
 
     fn window(&self) -> usize {
-        match self.eager && HELD.load(Ordering::Relaxed) <= MAX_HELD {
+        match self.eager && HELD.used() <= CROWDED {
             true => AHEAD,
             false => IDLE_AHEAD,
         }
@@ -74,16 +88,18 @@ impl State {
     fn evict(&mut self) {
         let window = self.window();
         let places = [self.readers[0], self.readers[1], self.missing];
+        let mut dropped = 0;
         self.blocks.retain(|&i, block| {
             let at = i * BLOCK;
             let near = places.iter().flatten().any(|&p| {
                 at + BLOCK > p.saturating_sub(BEHIND) && at < p.saturating_add(window + BLOCK)
             });
             if !near {
-                HELD.fetch_sub(block.len(), Ordering::Relaxed);
+                dropped += block.len();
             }
             near
         });
+        self.held.0.give_back(dropped);
     }
 }
 
@@ -150,12 +166,17 @@ impl Stream {
             let have = (block.len() - within).min(bytes.len());
             let take = (BLOCK - block.len()).min(bytes.len() - have);
             let new = &bytes[have..have + take];
+            // Room first, then the bytes.
+            let held = &mut s.held.0;
+            if !held.grow_to(held.bytes().saturating_add(take)) {
+                s.failed = Some("there is too much media".into());
+                break;
+            }
             if block.try_reserve(new.len()).is_err() {
                 s.failed = Some("no memory".into());
                 break;
             }
             block.extend_from_slice(new);
-            HELD.fetch_add(take, Ordering::Relaxed);
             s.received = s.received.saturating_add(take);
             let used = have + take;
             if used == 0 {
@@ -163,9 +184,6 @@ impl Stream {
             }
             at = at.saturating_add(used);
             bytes = &bytes[used..];
-        }
-        if !s.ranged && HELD.load(Ordering::Relaxed) > MAX_HELD {
-            s.failed = Some("there is too much media".into());
         }
         self.changed.notify_all();
         s.failed.is_none()
@@ -339,14 +357,6 @@ impl Stream {
             }
         }
         (out, s.len.unwrap_or(0))
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let held = state.blocks.values().map(Vec::len).sum();
-        HELD.fetch_sub(held, Ordering::Relaxed);
     }
 }
 

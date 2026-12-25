@@ -47,6 +47,7 @@ mod json;
 mod loader;
 mod film;
 mod fmp4;
+mod held;
 mod media;
 mod mp4;
 mod options;

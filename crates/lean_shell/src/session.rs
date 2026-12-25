@@ -2388,7 +2388,9 @@ impl<'a> PageSession<'a> {
             // `print()`: once for each click or key press.
             "print" => {
                 let touched = self.services.borrow().touched.filter(|t| t.elapsed() < Duration::from_secs(2));
-                if touched.is_some() && touched != self.printed && !self.sandboxed("allow-modals") {
+                // It ends in a file, which a sandbox may forbid to save.
+                let boxed = || self.sandboxed("allow-modals") || self.sandboxed("allow-downloads");
+                if touched.is_some() && touched != self.printed && !boxed() {
                     self.printed = touched;
                     self.print(touched);
                 }
