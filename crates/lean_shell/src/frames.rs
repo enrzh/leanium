@@ -167,6 +167,8 @@ pub(crate) struct Frames {
     loads: Vec<NodeId>,
     news: Vec<(NodeId, News)>,
     hidden: bool,
+    /// See [`cover`](Self::cover).
+    covered: bool,
     /// The origin of the document, and whether it has an engine for guests.
     origin: Option<Origin>,
     hosts: Arc<AtomicBool>,
@@ -445,6 +447,9 @@ impl Frames {
         }
         if self.hidden {
             mail.order(Order::Visible(false));
+        }
+        if self.covered {
+            mail.order(Order::Covered(true));
         }
         let Some(origin) = self.origin.clone() else { return };
         let mut options = launch.options.clone();
@@ -770,6 +775,13 @@ impl Frames {
         self.hidden = hidden;
         for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
             mail.order(Order::Visible(!hidden));
+        }
+    }
+
+    pub fn cover(&mut self, on: bool) {
+        self.covered = on;
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::Covered(on));
         }
     }
 

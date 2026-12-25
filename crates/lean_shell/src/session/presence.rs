@@ -1,0 +1,36 @@
+//! What the browser around a page knows about how it is seen. A tab that is
+//! in the back is told by [`Command::Visible`](super::Command::Visible); here
+//! is what else there is.
+
+use super::PageSession;
+
+#[derive(Default)]
+pub(crate) struct Presence {
+    /// The window is minimized, or others cover all of it.
+    pub covered: bool,
+}
+
+impl PageSession<'_> {
+    pub(crate) fn is_covered(&self) -> bool {
+        self.view.borrow().presence.covered
+    }
+
+    /// A covered page is hidden for its scripts and gets no animation frames,
+    /// but keeps all it has: it may be uncovered at any moment.
+    pub(crate) fn cover(&mut self, on: bool) {
+        if std::mem::replace(&mut self.view.borrow_mut().presence.covered, on) == on {
+            return;
+        }
+        self.services.borrow_mut().frames.cover(on);
+        if self.visible {
+            self.tell_seen(!on);
+        }
+    }
+
+    /// Tells scripts that the document is visible or not any more.
+    pub(crate) fn tell_seen(&mut self, seen: bool) {
+        self.call(&format!("seen({seen})"));
+        let root = self.engine.doc(|d| d.root());
+        self.fire_plain(root, "visibilitychange", true);
+    }
+}

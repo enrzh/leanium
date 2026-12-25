@@ -642,6 +642,8 @@ impl ApplicationHandler<Wake> for App {
             }
             // While a script runs, only the script operates the browser.
             _ if self.runner.is_some() => {}
+            // A scripted window may well be behind others.
+            WindowEvent::Occluded(on) => b.set_covered(on),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 // Shortcuts go by the key; text goes by what it produces.
                 let typed = event

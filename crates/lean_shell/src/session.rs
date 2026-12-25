@@ -39,6 +39,7 @@ mod layers;
 mod moves;
 mod order;
 mod play;
+mod presence;
 mod screen;
 mod sheets;
 mod states;
@@ -247,6 +248,8 @@ impl Cancel {
 pub enum Command {
     /// Whether the user wants less motion.
     ReduceMotion(bool),
+    /// The window is minimized or covered, or not any more.
+    Covered(bool),
     /// The pointer moved or a button changed.
     Mouse {
         /// What happened.
@@ -1108,6 +1111,7 @@ impl<'a> PageSession<'a> {
             computed: false,
             look: Look::default(),
             shown: (false, false),
+            presence: Default::default(),
             touched: None,
             states_changed: Vec::new(),
             states_told: Vec::new(),
@@ -1421,7 +1425,8 @@ impl<'a> PageSession<'a> {
             probe: format!("key{}", random_name()),
         };
         let text = |s: &str| lean_js::JsValue::String(s.to_owned());
-        let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe)])];
+        let seen = if self.visible { "visible" } else { "hidden" };
+        let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe), text(seen)])];
         if self.inputs.is_some() {
             hooks.push(("test_input", Vec::new()));
         }
@@ -1741,7 +1746,7 @@ impl<'a> PageSession<'a> {
         }
         match &self.engine {
             Engine::Live(l) => {
-                self.visible && !self.parked && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
+                self.visible && !self.parked && !self.view.borrow().presence.covered && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
             }
             Engine::Still(_) => false,
         }
@@ -1996,6 +2001,9 @@ impl<'a> PageSession<'a> {
             // Not worth to thaw a page for.
             return self.reduce_motion(on);
         }
+        if let Command::Covered(on) = command {
+            return self.cover(on);
+        }
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -2004,7 +2012,7 @@ impl<'a> PageSession<'a> {
             self.touch(now);
         }
         match command {
-            Command::ReduceMotion(_) => {}
+            Command::ReduceMotion(_) | Command::Covered(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
@@ -3217,9 +3225,10 @@ impl<'a> PageSession<'a> {
                 l.keep_code(SLICE);
             }
         }
-        self.call(&format!("seen({on})"));
-        let root = self.engine.doc(|d| d.root());
-        self.fire_plain(root, "visibilitychange", true);
+        // A covered page was hidden before and stays so.
+        if !self.is_covered() {
+            self.tell_seen(on);
+        }
     }
 
     /// Drops everything that can be made again: decoded images, fonts, shaped

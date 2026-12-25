@@ -12,7 +12,7 @@
 // expressions, and without `[a, b] = list`. `begins`, `href`, `navigate`,
 // `internals`, `rare` and `native` are those of the prelude, and so are `Map` and
 // `WeakMap`, which have methods of their own.
-(function (name, probe) {
+(function (name, probe, seenAtFirst) {
   'use strict';
   const window = globalThis;
   const {
@@ -142,10 +142,12 @@
 
   // ----- viewport, visibility -----
 
-  let visible = true;
+  // A tab may be opened in the back.
+  let visible = seenAtFirst !== 'hidden';
   const D = window.Document.prototype;
-  getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
-  getter(D, 'hidden', () => !visible);
+  // Documents that scripts have made are never seen.
+  getter(D, 'visibilityState', function () { return visible && !inert.has(this) ? 'visible' : 'hidden'; });
+  getter(D, 'hidden', function () { return !visible || inert.has(this); });
   const media = window.matchMedia;
   const lists = new Set();
   const { deref } = WeakRef.prototype;

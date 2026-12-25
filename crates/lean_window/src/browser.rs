@@ -623,6 +623,8 @@ pub struct Browser {
     listing: bool,
     toolbar: Toolbar,
     toolbar_dirty: bool,
+    /// Nothing of the window can be seen.
+    covered: bool,
     dirty: bool,
     edit: LineEdit,
     focused: bool,
@@ -777,6 +779,7 @@ impl Browser {
             tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), moving: Moving::default(), keep: HashSet::new() },
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
+            covered: false,
             dirty: true,
             edit: LineEdit::default(),
             focused: false,
@@ -945,6 +948,20 @@ impl Browser {
             let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
             for p in pages {
                 p.send(Command::ReduceMotion(on));
+            }
+        }
+    }
+
+    /// The window is minimized or covered by others, or not any more. The page
+    /// in front is told; those of other tabs are hidden anyway.
+    pub fn set_covered(&mut self, on: bool) {
+        if std::mem::replace(&mut self.covered, on) == on {
+            return;
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
+            for p in pages {
+                p.send(Command::Covered(on));
             }
         }
     }
@@ -1255,6 +1272,7 @@ impl Browser {
             t.unseen = None;
             if let Some(s) = &mut t.shown {
                 s.page.set_visible(true);
+                s.page.send(Command::Covered(self.covered));
                 if s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
@@ -1262,6 +1280,7 @@ impl Browser {
             }
             if let Some(l) = &t.loading {
                 l.page.set_visible(true);
+                l.page.send(Command::Covered(self.covered));
             }
             if !t.waits() {
                 self.wake(now);
@@ -1366,6 +1385,9 @@ impl Browser {
             moves: Vec::new(),
         });
         if visible {
+            if let Some(l) = t.loading.as_ref().filter(|_| self.covered) {
+                l.page.send(Command::Covered(true));
+            }
             self.loading_at = Some(now + LOADING_FRAME);
             self.sync_address();
         }
