@@ -7,12 +7,14 @@ use cssparser::{
     RuleBodyItemParser, RuleBodyParser, Token,
 };
 
+use crate::calc::has_siblings;
 use crate::media::StyleQuery;
+use crate::parse::Blanks;
 use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::rules::{FastMap, PageSet};
 use crate::shorthands::{parse_property, Property};
-use crate::vars::{has_substitution, is_well_formed, CustomValue};
+use crate::vars::{has_attr, has_substitution, is_own, is_well_formed, only_attr, CustomValue};
 
 /// The CSS-wide keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub(crate) enum Wide {
     Unset,
     Revert,
     RevertLayer,
+    RevertRule,
 }
 
 impl Wide {
@@ -32,6 +35,7 @@ impl Wide {
             _ if s.eq_ignore_ascii_case("unset") => Wide::Unset,
             _ if s.eq_ignore_ascii_case("revert") => Wide::Revert,
             _ if s.eq_ignore_ascii_case("revert-layer") => Wide::RevertLayer,
+            _ if s.eq_ignore_ascii_case("revert-rule") => Wide::RevertRule,
             _ => return None,
         })
     }
@@ -74,6 +78,10 @@ pub(crate) struct Block {
     pub query: Option<Rc<StyleQuery>>,
     /// It is in `@starting-style`.
     pub starting: bool,
+    /// There is an `attr()` in it.
+    pub attr: bool,
+    /// There is a `sibling-index()` or `sibling-count()` in it.
+    pub siblings: bool,
 }
 
 impl Block {
@@ -87,7 +95,7 @@ impl Block {
         let text = |d: &Decl| match d {
             Decl::Custom(c) => {
                 let value = match &c.1 {
-                    CustomValue::Text(t) => part(t, t.len()),
+                    CustomValue::Text(t) | CustomValue::Own(t) => part(t, t.len()),
                     _ => 0,
                 };
                 part(c, size_of::<Custom>() + part(&c.0, c.0.len()) + value)
@@ -126,6 +134,18 @@ impl Block {
             decls: decls.into(),
             ..Default::default()
         }
+    }
+
+    /// The texts in which something is replaced.
+    pub fn replaced(&self) -> impl Iterator<Item = &str> {
+        self.decls.iter().filter_map(|d| match d {
+            Decl::Custom(c) => match &c.1 {
+                CustomValue::Own(t) => Some(&**t),
+                _ => None,
+            },
+            Decl::Late(_, l) => Some(&*l.text),
+            _ => None,
+        })
     }
 
     /// The custom properties among the normal declarations.
@@ -169,7 +189,9 @@ impl Shared {
         let name = self.text(name);
         let (value, key) = match value {
             Some(Wide::Initial) => (CustomValue::Initial, 0),
-            Some(_) => (CustomValue::Inherit, 1),
+            Some(Wide::Inherit) => (CustomValue::Inherit, 1),
+            Some(Wide::Unset) => (CustomValue::Unset, 2),
+            Some(w) => (CustomValue::Back(w), 3 + w as usize),
             None => {
                 let text = self.text(text);
                 let key = Rc::as_ptr(&text).addr();
@@ -177,7 +199,13 @@ impl Shared {
             }
         };
         let key = (Rc::as_ptr(&name).addr(), key);
-        let new = || Rc::new((name, value));
+        let new = || {
+            let value = match value {
+                CustomValue::Text(t) if is_own(&t) => CustomValue::Own(t),
+                v => v,
+            };
+            Rc::new((name, value))
+        };
         self.customs.entry(key).or_insert_with(new).clone()
     }
 }
@@ -191,6 +219,9 @@ pub(crate) struct BlockBuilder {
     initial: TextStyle,
     /// For a sheet: what may come again.
     shared: Shared,
+    /// There is an `attr()` in one of them.
+    attr: bool,
+    siblings: bool,
     /// Whether to fill `dropped`.
     pub collect_dropped: bool,
     /// Declarations that are not understood: whether the name is known, name
@@ -207,6 +238,8 @@ impl BlockBuilder {
             values: vec![],
             initial: TextStyle::default(),
             shared: Shared::default(),
+            attr: false,
+            siblings: false,
             collect_dropped: false,
             dropped: vec![],
         }
@@ -234,6 +267,8 @@ impl BlockBuilder {
             normal,
             query: None,
             starting: false,
+            attr: std::mem::take(&mut self.attr),
+            siblings: std::mem::take(&mut self.siblings),
         }
     }
 
@@ -280,7 +315,12 @@ impl BlockBuilder {
             if name.len() == 2 || wide.is_none() && !self.shared.is_fine(text) {
                 return false;
             }
-            out.push(Decl::Custom(self.shared.custom(name, wide, text)));
+            let custom = self.shared.custom(name, wide, text);
+            if let CustomValue::Own(t) = &custom.1 {
+                self.attr |= has_attr(t);
+            }
+            self.siblings |= wide.is_none() && has_siblings(text);
+            out.push(Decl::Custom(custom));
             return true;
         };
         if text.is_empty() {
@@ -290,7 +330,7 @@ impl BlockBuilder {
             property.for_each_declared(|id| out.push(Decl::Wide(id, w, logical)));
             return true;
         }
-        let has_var = has_substitution(text);
+        let has_var = is_replaced(property, text);
         if has_var && !self.shared.is_fine(text) {
             return false;
         }
@@ -300,6 +340,7 @@ impl BlockBuilder {
             if parse_property(property, text, &cx, &mut self.values).is_err() {
                 return false;
             }
+            self.siblings |= cx.sees_siblings.get();
             if !cx.dependent.get() && !cx.modern.get() {
                 out.extend(self.values.drain(..).map(match logical {
                     true => Decl::Logical,
@@ -308,6 +349,8 @@ impl BlockBuilder {
                 return true;
             }
         }
+        self.attr |= has_var && has_attr(text);
+        self.siblings |= has_var && has_siblings(text);
         let text = self.shared.text(text);
         let key = (property, logical, Rc::as_ptr(&text).addr());
         let late = self.shared.lates.entry(key).or_insert_with(|| {
@@ -322,6 +365,20 @@ impl BlockBuilder {
         property.for_each_declared(|id| out.push(Decl::Late(id, late.clone())));
         true
     }
+}
+
+/// Whether something in the value has to be replaced before it is parsed.
+pub(crate) fn is_replaced(property: Property, text: &str) -> bool {
+    // The boxes ask for a plain `attr(name)` themselves, so that styles are
+    // the same whatever it is.
+    let is_plain = || {
+        let (env, style) = Default::default();
+        let is_content = matches!(property, Property::Long(PropertyId::Content));
+        is_content
+            && only_attr(text)
+            && parse_property(property, text, &Cx::probe(&env, &style), &mut Vec::new()).is_ok()
+    };
+    has_substitution(text) && !is_plain()
 }
 
 /// The paint properties of SVG. This crate does not interpret them, but in a
@@ -384,13 +441,13 @@ fn split_important(text: &str) -> Option<(&str, bool)> {
         }
     }
     let Some(at) = bang else {
-        return Some((text.trim(), false));
+        return Some((text.css_trim(), false));
     };
     let tail = text.get(text.len() - input.slice_from(at).len() - 1..)?;
     let mut check = Parser::new(tail);
     cssparser::parse_important(&mut check).ok()?;
     check.expect_exhausted().ok()?;
-    Some((text[..text.len() - tail.len()].trim(), true))
+    Some((text[..text.len() - tail.len()].css_trim(), true))
 }
 
 struct BodyParser<'a>(&'a mut BlockBuilder);
@@ -411,7 +468,7 @@ impl<'i> DeclarationParser<'i> for BodyParser<'_> {
 
 /// Whether a value of these properties is nothing that would be missed.
 fn is_done(text: &str) -> bool {
-    let text = text.trim_start();
+    let text = text.css_trim_start();
     let starts = |s: &str| {
         text.get(..s.len())
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
@@ -421,7 +478,7 @@ fn is_done(text: &str) -> bool {
 
 /// Whether this is the start of a shape that `clip-path` can cut out.
 fn is_shape(text: &str) -> bool {
-    let name = text.trim_start().split('(').next().unwrap_or("");
+    let name = text.css_trim_start().split('(').next().unwrap_or("");
     let shapes = [
         "none", "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh",
     ];
@@ -431,14 +488,15 @@ fn is_shape(text: &str) -> bool {
 /// Properties that scripts can read and animate, but that nobody lays out or
 /// paints yet. A page that asks first gets to know, so that it can do without.
 const AWAITED: &[&str] = &[
+    "animation-range",
     "corner-shape",
     "font-palette",
     "font-size-adjust",
     "hanging-punctuation",
-    "interpolate-size",
     "mask-border",
     "offset",
     "shape-image-threshold",
+    "text-decoration-inset",
     "text-emphasis",
     "view-transition-name",
 ];
@@ -477,7 +535,7 @@ pub(crate) fn parse_declaration(
     let text = input.slice_from(start);
     if builder.add(name, text) {
         if builder.collect_dropped && only_stacks(name, text) && !is_done(text) {
-            let dropped = (true, name.into(), text.trim().into());
+            let dropped = (true, name.into(), text.css_trim().into());
             builder.dropped.push(dropped);
         }
         return Ok(());
@@ -485,7 +543,7 @@ pub(crate) fn parse_declaration(
     // With a block this is a nested rule such as `a:hover { }`.
     if builder.collect_dropped && !text.contains('{') {
         let known = Property::from_name(name).is_some() || name.starts_with("--");
-        let dropped = (known, name.into(), text.trim().into());
+        let dropped = (known, name.into(), text.css_trim().into());
         builder.dropped.push(dropped);
     }
     err()

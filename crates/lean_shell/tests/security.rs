@@ -1042,6 +1042,33 @@ fn modules_pass_on_what_the_script_had() {
     assert_eq!(out, ["module n"]);
 }
 
+/// A module made of text is asked about by its URL, like any other: neither
+/// `data:` nor `blob:` come in by themselves.
+#[test]
+fn modules_made_of_text() {
+    let w = echo(|_| reply("content-type: text/javascript", ""));
+    let run = |sources: &str| {
+        let headers: &'static str = Box::leak(format!("content-security-policy: script-src {sources}").into_boxed_str());
+        let (out, page) = script(&w, headers, &format!("{OUT}<script>
+            window.put = put;
+            const urls = ['data:text/javascript,put(`ran`)', URL.createObjectURL(new Blob(['put(`ran`)'], {{ type: 'text/javascript' }}))];
+            for (const url of urls) import(url).catch((e) => put(url.slice(0, 5) + e.name));
+            const s = document.createElement('script'); s.type = 'module'; s.src = urls[0]; s.onerror = () => put('no element'); document.body.append(s);
+            </script>"));
+        let mut out = out;
+        out.sort();
+        (out.join("|"), page.security.warnings().len())
+    };
+    // Neither `self` nor `*` stands for them, only their schemes do, or the
+    // nonce of the script that imports.
+    for sources in ["'unsafe-inline' 'self'", "'unsafe-inline' http://a.test *"] {
+        let (out, warnings) = run(sources);
+        assert!(!out.contains("ran") && out.contains("data:TypeError") && out.contains("blob:TypeError"), "{sources}: {out}");
+        assert!(warnings > 0, "{sources}");
+    }
+    assert!(run("'unsafe-inline' data:").0.contains("ran"));
+}
+
 #[test]
 fn errors_of_foreign_scripts_are_muted() {
     let w = echo(|_| reply("content-type: text/javascript\naccess-control-allow-origin: *", "\n\nthrow new Error('secret')"));

@@ -12,6 +12,9 @@
 //! Both are on memory of their own ([`PageVec`]), so that dropping a tile gives
 //! its memory back to the system and not to the allocator.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use lean_mem::{decompress, BudgetedCache, Codec, Compressor, PageVec};
 use lean_paint::{Affine, Pixmap};
 
@@ -63,6 +66,8 @@ pub struct Tile {
     pub pixels: Pixels,
     /// Packing was tried and does not save much.
     pub dense: bool,
+    /// Names its look: another tile with the same key can have another one.
+    pub id: u64,
 }
 
 /// Converts premultiplied RGBA bytes to `0xAARRGGBB` words.
@@ -102,6 +107,7 @@ impl Tile {
             width: pixmap.width(),
             height: pixmap.height(),
             pixels,
+            id: new_id(),
         }
     }
 
@@ -159,6 +165,17 @@ impl PxRect {
             w: ((self.x + self.w).min(o.x + o.w) - x).max(0),
             h: ((self.y + self.h).min(o.y + o.h) - y).max(0),
         }
+    }
+
+    /// The smallest one with both in it.
+    pub fn around(&self, o: &PxRect) -> PxRect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        PxRect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+    }
+
+    /// How many pixels it has.
+    pub fn pixels(&self) -> i64 {
+        i64::from(self.w) * i64::from(self.h)
     }
 
     /// True if it has no pixels.
@@ -285,6 +302,16 @@ impl TileCache {
         self.cache.contains(key)
     }
 
+    /// Gives a new tile the name of an older one if both look the same, so
+    /// that nothing on screen is different. Ends at the first other pixel.
+    pub fn name(old: &Tile, new: &mut Tile) {
+        if let (Pixels::Bitmap(a), Pixels::Bitmap(b)) = (&old.pixels, &new.pixels) {
+            if (old.width, old.height) == (new.width, new.height) && a[..] == b[..] {
+                new.id = old.id;
+            }
+        }
+    }
+
     /// Stores a tile. To stay within the budget, the tiles farthest from
     /// `view` go first, so what is on screen is never replaced by what is not.
     /// Returns false if the new tile itself is the farthest and was dropped.
@@ -349,46 +376,142 @@ fn distance(key: &TileKey, view: PxRect) -> u64 {
     gap(key.row, view.y, view.h) + gap(key.col, view.x, view.w)
 }
 
+/// A name for pixels. Different ones never have the same.
+pub(crate) fn new_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn hash(what: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    what.hash(&mut h);
+    h.finish()
+}
+
+/// Pixels to draw.
+#[derive(Clone, Copy)]
+pub struct Image<'a> {
+    /// Row by row.
+    pub pixels: &'a [u32],
+    /// Pixels per row.
+    pub width: u32,
+    /// Others with the same one look the same.
+    pub id: u64,
+}
+
+impl<'a> Image<'a> {
+    /// An image that nobody has given a name. Reads all of it.
+    pub fn of(pixels: &'a [u32], width: u32) -> Image<'a> {
+        Image { pixels, width, id: hash(pixels) }
+    }
+}
+
+/// Something that was drawn: where, and a hash of what it looks like there.
+pub type Mark = (PxRect, u64);
+
+/// Where two frames may look different, given all that was drawn in them, in
+/// its order.
+pub fn changes(old: &[Mark], new: &[Mark]) -> Vec<PxRect> {
+    let (mut old, mut new) = (old, new);
+    if old.len() != new.len() {
+        // Something was added or removed. What is around it stays.
+        let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        (old, new) = (&old[same..], &new[same..]);
+        let same = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+        (old, new) = (&old[..old.len() - same], &new[..new.len() - same]);
+        return joined(old.iter().chain(new).map(|m| m.0));
+    }
+    joined(old.iter().zip(new).filter(|(a, b)| a != b).flat_map(|(a, b)| [a.0, b.0]))
+}
+
+/// A few rectangles that cover all of these.
+pub fn joined(rects: impl IntoIterator<Item = PxRect>) -> Vec<PxRect> {
+    const MOST: usize = 8;
+    let mut out: Vec<PxRect> = Vec::new();
+    for mut r in rects.into_iter().filter(|r| !r.is_empty()) {
+        // Together with another one if that is not more to draw.
+        while let Some(i) = out.iter().position(|o| o.around(&r).pixels() <= o.pixels() + r.pixels()) {
+            r = out.swap_remove(i).around(&r);
+        }
+        out.push(r);
+    }
+    if out.len() > MOST {
+        out = out.into_iter().reduce(|a, b| a.around(&b)).into_iter().collect();
+    }
+    out
+}
+
 /// A frame being composed, as `0x??RRGGBB` rows.
+///
+/// All that draws does it through this, so that the same code can also tell
+/// [what it draws](Self::marking), and draw [a part](Self::part) of it.
 pub struct Frame<'a> {
-    /// `width * height` pixels.
-    pub pixels: &'a mut [u32],
-    /// Width.
-    pub width: i32,
-    /// Height.
-    pub height: i32,
+    pixels: &'a mut [u32],
+    /// Pixels from one row to the next.
+    stride: usize,
+    /// Nothing outside is touched.
+    clip: PxRect,
+    /// Nothing is drawn, only noted.
+    marks: Option<&'a mut Vec<Mark>>,
+}
+
+impl<'a> Frame<'a> {
+    /// All of a frame without gaps between its rows.
+    pub fn new(pixels: &'a mut [u32], width: i32, height: i32) -> Frame<'a> {
+        Frame::part(pixels, width as usize, PxRect::new(0, 0, width, height))
+    }
+
+    /// Draws only what is in `clip`, which lies in the frame.
+    pub fn part(pixels: &'a mut [u32], stride: usize, clip: PxRect) -> Frame<'a> {
+        Frame { pixels, stride, clip, marks: None }
+    }
+
+    /// Draws nothing and notes what would be.
+    pub fn marking(marks: &'a mut Vec<Mark>, width: i32, height: i32) -> Frame<'a> {
+        Frame { pixels: &mut [], stride: 0, clip: PxRect::new(0, 0, width, height), marks: Some(marks) }
+    }
 }
 
 impl Frame<'_> {
-    /// The whole frame.
+    /// What can be drawn on.
     pub fn bounds(&self) -> PxRect {
-        PxRect::new(0, 0, self.width, self.height)
+        self.clip
+    }
+
+    /// The pixels of `r` to draw. `look` is all that decides how they look.
+    pub fn place(&mut self, r: PxRect, look: impl Hash) -> Option<PxRect> {
+        let r = r.intersect(&self.clip);
+        if r.is_empty() {
+            return None;
+        }
+        if let Some(marks) = &mut self.marks {
+            marks.push((r, hash(look)));
+            return None;
+        }
+        Some(r)
     }
 
     fn row(&mut self, x: i32, y: i32, w: i32) -> &mut [u32] {
-        let start = y as usize * self.width as usize + x as usize;
+        let start = y as usize * self.stride + x as usize;
         &mut self.pixels[start..start + w as usize]
     }
 
     /// Fills the part of `r` inside `clip`.
     pub fn fill(&mut self, r: PxRect, clip: PxRect, color: u32) {
-        let r = r.intersect(&clip).intersect(&self.bounds());
-        if r.is_empty() {
-            return;
-        }
+        let Some(r) = self.place(r.intersect(&clip), (0u8, color)) else { return };
         for y in r.y..r.y + r.h {
             self.row(r.x, y, r.w).fill(color);
         }
     }
 
     /// Copies an opaque image to `(x, y)`.
-    pub fn copy(&mut self, x: i32, y: i32, image: &[u32], w: u32, clip: PxRect) {
-        self.each_row(x, y, image, w, clip, |dst, src| dst.copy_from_slice(src));
+    pub fn copy(&mut self, x: i32, y: i32, image: Image, clip: PxRect) {
+        self.each_row(x, y, image, 1, clip, |dst, src| dst.copy_from_slice(src));
     }
 
     /// Draws a premultiplied image over what is there.
-    pub fn blend(&mut self, x: i32, y: i32, image: &[u32], w: u32, clip: PxRect) {
-        self.each_row(x, y, image, w, clip, |dst, src| {
+    pub fn blend(&mut self, x: i32, y: i32, image: Image, clip: PxRect) {
+        self.each_row(x, y, image, 2, clip, |dst, src| {
             for (d, s) in dst.iter_mut().zip(src) {
                 *d = match s >> 24 {
                     0 => *d,
@@ -401,10 +524,7 @@ impl Frame<'_> {
 
     /// Draws a rectangle of one premultiplied colour over what is there.
     pub fn blend_rect(&mut self, r: PxRect, clip: PxRect, color: u32) {
-        let r = r.intersect(&clip).intersect(&self.bounds());
-        if r.is_empty() {
-            return;
-        }
+        let Some(r) = self.place(r.intersect(&clip), (3u8, color)) else { return };
         let keep = 255 - (color >> 24);
         for y in r.y..r.y + r.h {
             for d in self.row(r.x, y, r.w) {
@@ -423,15 +543,17 @@ impl Frame<'_> {
             let (x, y) = (m.e.round() as i32, m.f.round() as i32);
             return match &tile.pixels {
                 Pixels::Solid(c) => self.blend_rect(PxRect::new(x, y, w, h), clip, *c),
-                Pixels::Bitmap(p) => self.blend(x, y, p, tile.width, clip),
+                Pixels::Bitmap(p) => self.blend(x, y, Image { pixels: p, width: tile.width, id: tile.id }, clip),
                 Pixels::Packed(..) => {}
             };
         }
         let det = f64::from(m.a) * f64::from(m.d) - f64::from(m.b) * f64::from(m.c);
         // It is seen from the side, or is nowhere.
-        if clip.is_empty() || !det.is_finite() || det.abs() < 1e-9 {
+        if !det.is_finite() || det.abs() < 1e-9 {
             return;
         }
+        let place = [m.a, m.b, m.c, m.d, m.e, m.f].map(f32::to_bits);
+        let Some(clip) = self.place(clip, (4u8, place, opacity, tile.id)) else { return };
         let [a, b, c, d] = [m.d, -m.b, -m.c, m.a].map(|v| f64::from(v) / det);
         let texel = |x: i32, y: i32| match &tile.pixels {
             _ if x < 0 || y < 0 || x >= w || y >= h => 0,
@@ -490,24 +612,20 @@ impl Frame<'_> {
         &mut self,
         x: i32,
         y: i32,
-        image: &[u32],
-        w: u32,
+        image: Image,
+        kind: u8,
         clip: PxRect,
         f: impl Fn(&mut [u32], &[u32]),
     ) {
+        let Image { pixels, width: w, id } = image;
         if w == 0 {
             return;
         }
-        let h = (image.len() / w as usize) as i32;
-        let r = PxRect::new(x, y, w as i32, h)
-            .intersect(&clip)
-            .intersect(&self.bounds());
-        if r.is_empty() {
-            return;
-        }
+        let h = (pixels.len() / w as usize) as i32;
+        let Some(r) = self.place(PxRect::new(x, y, w as i32, h).intersect(&clip), (kind, x, y, w, id)) else { return };
         for row in r.y..r.y + r.h {
             let from = (row - y) as usize * w as usize + (r.x - x) as usize;
-            f(self.row(r.x, row, r.w), &image[from..from + r.w as usize]);
+            f(self.row(r.x, row, r.w), &pixels[from..from + r.w as usize]);
         }
     }
 }
@@ -564,7 +682,7 @@ pub fn compose_page(
             Some((Pixels::Solid(c), t)) => {
                 frame.fill(PxRect::new(x, y, t.width as i32, t.height as i32), area, *c)
             }
-            Some((Pixels::Bitmap(p), t)) => frame.copy(x, y, p, t.width, area),
+            Some((Pixels::Bitmap(p), t)) => frame.copy(x, y, Image { pixels: p, width: t.width, id: t.id }, area),
             _ => {
                 gaps.missing += 1;
                 let (w, h) = tile_size(content, spot.col, spot.row);
@@ -584,7 +702,7 @@ pub fn compose_layer(frame: &mut Frame, area: PxRect, rect: PxRect, tile: &Tile)
     let at = PxRect::new(area.x + rect.x, area.y + rect.y, rect.w, rect.h);
     match &tile.pixels {
         Pixels::Solid(c) => frame.blend_rect(at, area, *c),
-        Pixels::Bitmap(p) => frame.blend(at.x, at.y, p, tile.width, area),
+        Pixels::Bitmap(p) => frame.blend(at.x, at.y, Image { pixels: p, width: tile.width, id: tile.id }, area),
         // Layers are always visible and never packed.
         Pixels::Packed(..) => {}
     }
@@ -607,6 +725,7 @@ mod tests {
             width: TILE,
             height: TILE,
             dense: false,
+            id: new_id(),
             pixels: Pixels::Bitmap((0..TILE * TILE).map(|_| value).collect()),
         }
     }
@@ -686,11 +805,7 @@ mod tests {
     #[test]
     fn composing_places_and_clips() {
         let mut buf = vec![0u32; 100 * 100];
-        let mut f = Frame {
-            pixels: &mut buf,
-            width: 100,
-            height: 100,
-        };
+        let mut f = Frame::new(&mut buf, 100, 100);
         let area = PxRect::new(0, 20, 100, 80);
         let mut tiles = TileCache::new(1 << 24);
         let page = (512, 264);
@@ -719,15 +834,27 @@ mod tests {
     }
 
     #[test]
+    fn only_what_differs_is_drawn_again() {
+        let r = |x: i32| PxRect::new(x, 0, 10, 10);
+        let frame = |all: &[(i32, u64)]| all.iter().map(|&(x, look)| (r(x), look)).collect::<Vec<Mark>>();
+        let old = frame(&[(0, 1), (50, 2), (90, 3)]);
+        assert!(changes(&old, &old).is_empty());
+        // Moved, added, removed, in another order.
+        assert_eq!(changes(&old, &frame(&[(0, 1), (70, 2), (90, 3)])), [r(50), r(70)]);
+        assert_eq!(changes(&old, &frame(&[(0, 1), (50, 2), (20, 7), (90, 3)])), [r(20)]);
+        assert_eq!(changes(&old, &frame(&[(0, 1), (90, 3)])), [r(50)]);
+        assert_eq!(changes(&old, &frame(&[(50, 2), (0, 1), (90, 3)])).len(), 2);
+        // Those beside each other are one, and many are one, too.
+        assert_eq!(joined([r(0), r(10), r(20), PxRect::default()]), [PxRect::new(0, 0, 30, 10)]);
+        assert_eq!(joined((0..9).map(|i| r(i * 100))), [PxRect::new(0, 0, 810, 10)]);
+    }
+
+    #[test]
     fn blending() {
         let mut buf = vec![0xff00_00ffu32; 4];
-        let mut f = Frame {
-            pixels: &mut buf,
-            width: 4,
-            height: 1,
-        };
+        let mut f = Frame::new(&mut buf, 4, 1);
         let clip = f.bounds();
-        f.blend(0, 0, &[0, 0xffff_0000, 0x8080_0000], 3, clip);
+        f.blend(0, 0, Image::of(&[0, 0xffff_0000, 0x8080_0000], 3), clip);
         f.blend_rect(PxRect::new(3, 0, 9, 9), clip, 0);
         assert_eq!(buf[0], 0xff00_00ff);
         assert_eq!(buf[1], 0xffff_0000);

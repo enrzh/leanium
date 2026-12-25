@@ -291,6 +291,8 @@ impl PageLoader {
         let t = Instant::now();
         let (pictures, mut tried) = {
             let services = &mut *services.borrow_mut();
+            services.tried.goes_on = false;
+            services.tried.urls.extend(services.pictures.failed());
             ((services.canvases.clone(), std::mem::take(&mut services.pictures.by_url)), std::mem::take(&mut services.tried))
         };
         let images: LoadedImages = load_images(

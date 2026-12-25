@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
@@ -32,6 +33,7 @@ use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, stuck, Places, Scrolls};
 use crate::render::resolved;
+use crate::security::PageSecurity;
 use crate::script_host::{too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
@@ -504,6 +506,13 @@ impl LiveHost {
         told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
     }
 
+    /// The rules for the document with that URL.
+    fn page_now(&self) -> Arc<PageSecurity> {
+        let page = self.services.borrow().page.security.clone();
+        let moved = Url::parse(&self.current_url()).ok().and_then(|url| page.moved(&url));
+        moved.map_or(page, Arc::new)
+    }
+
     fn update(&mut self, dom: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
@@ -713,6 +722,10 @@ impl JsHost for LiveHost {
 
     fn worker_types_violated(&mut self, worker: u32, sink: &str, text: &str) {
         self.shell.worker_types_violated(worker, sink, text)
+    }
+
+    fn worker_allows_policy(&mut self, worker: u32, name: &str, again: bool) -> bool {
+        self.shell.worker_allows_policy(worker, name, again)
     }
 
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
@@ -1037,6 +1050,9 @@ impl JsHost for LiveHost {
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
+        if let Some(size) = self.shell.image_size(node) {
+            return Some(size);
+        }
         {
             let v = self.view.borrow();
             let shown = v.images.by_node.get(&node);
@@ -1045,18 +1061,23 @@ impl JsHost for LiveHost {
                 return Some((size.width.round() as u32, size.height.round() as u32));
             }
         }
-        self.shell.image_size(node)
+        None
     }
 
     fn load_image(&mut self, dom: &DomView, request: ImageRequest) -> bool {
         // What it shows until the page has looked at it again is old.
         self.view.borrow_mut().images.by_node.remove(&request.element);
-        self.shell.load_image(dom, request)
+        let page = self.page_now();
+        self.shell.load_picture(dom, request, &page)
     }
 
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
-        let known = self.shell.image_state(node);
-        known.or_else(|| self.view.borrow().images.shown(node).map(|_| ImageState::Loaded))
+    fn image_state(&mut self, dom: &DomView, node: NodeId) -> Option<ImageState> {
+        let page = self.page_now();
+        self.shell.picture_state(dom, node, &page)
+    }
+
+    fn image_source(&mut self, node: NodeId) -> Option<String> {
+        self.shell.image_source(node)
     }
 
     fn frame_source_set(&mut self, dom: &DomView, element: NodeId) {
@@ -1068,8 +1089,8 @@ impl JsHost for LiveHost {
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {
-        let shown = self.view.borrow().images.shown(node).map(|i| i.readable);
-        shown.unwrap_or_else(|| self.shell.image_is_readable(node))
+        let here = self.services.borrow().pictures.here(node);
+        here.or_else(|| self.view.borrow().images.shown(node).copied()).is_some_and(|i| i.readable)
     }
 
     fn draws_canvas(&mut self) -> bool {
@@ -1087,7 +1108,7 @@ impl JsHost for LiveHost {
         }
         let v = &mut *self.view.borrow_mut();
         let (fonts, images) = (v.fonts.get_or_insert_with(FontContext::new), &v.images);
-        let picture = |n| images.shown(n).copied().or_else(|| services.pictures.here(n)).map(|i| i.id);
+        let picture = |n| services.pictures.drawn(n).or_else(|| images.shown(n).copied()).map(|i| i.id);
         images.canvases.borrow_mut().draw(id, commands, fonts, &picture);
     }
 

@@ -105,6 +105,20 @@ impl Live {
         self.d.sync_windows();
     }
 
+    /// See [`Driver::run_code`].
+    pub fn run_code(&mut self, id: Option<u32>, code: &Url) {
+        self.renew();
+        self.d.run_code(id, code);
+    }
+
+    /// See [`Driver::run_frame_code`].
+    pub fn run_frame_code(&mut self) {
+        if self.d.services.borrow().frames.has_code() {
+            self.renew();
+            self.d.run_frame_code();
+        }
+    }
+
     pub fn has_other_windows(&self) -> bool {
         self.d.js.windows().borrow().is_stale()
     }
@@ -193,6 +207,15 @@ impl Live {
         if let Some(l) = &mut self.d.loading {
             l.receive();
             l.await_sheets(wait);
+        }
+    }
+
+    /// Finds out what `<img>` elements ask for and who is to hear of it. The
+    /// session calls this once it knows the URL that script has given the page.
+    pub fn mind_pictures(&mut self) {
+        if self.d.services.borrow().pictures.has_news() {
+            self.d.mind_pictures();
+            self.stirred = true;
         }
     }
 
@@ -325,7 +348,7 @@ impl Live {
             None => !self.loaded && !self.d.pending_before_load(),
         };
         let posted = self.d.services.borrow().frames.has_post();
-        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() || self.d.security.has_violations() {
+        let mut at = if self.stirred || ready || self.d.is_behind() || posted || self.d.services.borrow().bell.has_rung() || self.d.security.has_violations() || self.d.services.borrow().pictures.has_news() {
             Some(self.rest.unwrap_or(now))
         } else {
             self.timer

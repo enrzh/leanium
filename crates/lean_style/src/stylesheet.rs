@@ -16,10 +16,12 @@ use crate::dropped::{Counter, DroppedCss};
 use crate::easing::Easing;
 use crate::media::{parse_list, supports_prelude, MediaQueryList, StyleQuery};
 use crate::motion::Composite;
+use crate::parse::Blanks;
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{
     clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors,
 };
+use crate::typed::Syntax;
 use crate::values::FontStyle;
 use crate::vars::Registered;
 use crate::within::ScopeCondition;
@@ -299,6 +301,8 @@ enum AtRule {
     CounterStyle(Rc<str>),
     Keyframes(Rc<str>),
     Property(Rc<str>),
+    /// `@property` in its short form.
+    Registered(Registered),
     /// `None` if the rules inside never apply.
     Container(Option<StyleQuery>),
     Namespace(Option<Name>, Name),
@@ -479,6 +483,11 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 }
                 Ok(())
             }
+            AtRule::Registered(rule) => self.register(Some(rule)).map_err(|_| ()),
+            AtRule::Property(name) => {
+                let rule = Registered::new(name, Syntax::any(), true, None);
+                self.register(rule).map_err(|_| ())
+            }
             _ => Err(()),
         }
     }
@@ -487,7 +496,11 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         self.flush();
         match prelude {
             AtRule::Container(None) => while input.next().is_ok() {},
-            AtRule::Container(Some(query)) => {
+            AtRule::Container(Some(mut query)) => {
+                let texts = query.take_attributes();
+                if !texts.is_empty() {
+                    self.for_all(&texts);
+                }
                 let outer = self.query.replace(Rc::new(query));
                 self.rules(input, self.condition, self.layer);
                 self.query = outer;
@@ -565,24 +578,13 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 let rule = Rc::new(Keyframes { name, frames });
                 self.sheet.keyframes.push((self.condition, rule));
             }
+            AtRule::Registered(_) => return err(),
             AtRule::Property(name) => {
                 let mut rule = PropertyParser::default();
                 for _ in RuleBodyParser::new(input, &mut rule) {}
-                let (Some(syntax), Some(inherits)) = (rule.syntax, rule.inherits) else {
-                    return err();
-                };
-                if rule.initial.is_none() && &*syntax != "*" {
-                    return err();
-                }
-                self.sheet.properties.push((
-                    self.condition,
-                    Registered {
-                        name,
-                        syntax,
-                        inherits,
-                        initial: rule.initial,
-                    },
-                ));
+                let syntax = rule.syntax.unwrap_or_else(Syntax::any);
+                let inherits = rule.inherits.unwrap_or(true);
+                self.register(Registered::new(name, syntax, inherits, rule.initial))?;
             }
             AtRule::Supports(false) | AtRule::Import(..) | AtRule::Namespace(..) => return err(),
         }
@@ -590,7 +592,80 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
     }
 }
 
+/// The short form of an `@property` rule: a syntax, a colon and the initial
+/// value. There may be only one of the two.
+fn registered(name: Rc<str>, input: &mut Parser) -> Res<Registered> {
+    let start = input.position();
+    let mut syntax = Syntax::any();
+    let is_type = |i: &mut Parser| i.expect_function_matching("type");
+    if input.try_parse(is_type).is_ok() {
+        syntax = input.parse_nested_block(|i| {
+            let start = i.position();
+            while i.next().is_ok() {}
+            Syntax::parse(i.slice_from(start)).ok_or_else(|| ParseError::custom(()))
+        })?;
+        if !input.is_exhausted() {
+            input.expect_colon()?;
+        } else {
+            return Registered::new(name, syntax, true, None).ok_or_else(|| ParseError::custom(()));
+        }
+    } else {
+        let mut end = start;
+        let mut colon = false;
+        while let Ok(t) = input.next() {
+            if matches!(t, Token::Colon) {
+                colon = true;
+                break;
+            }
+            end = input.position();
+        }
+        let text = input.slice(start..end).css_trim();
+        // Only a single type can be without `type()`.
+        if !text.is_empty() {
+            let one = text.starts_with('<') && !text.contains('|');
+            let one = Syntax::parse(text).filter(|_| one);
+            syntax = one.ok_or_else(|| ParseError::custom(()))?;
+        }
+        if !colon {
+            return Registered::new(name, syntax, true, None).ok_or_else(|| ParseError::custom(()));
+        }
+    }
+    let start = input.position();
+    while input.next().is_ok() {}
+    let initial = input.slice_from(start).css_trim().into();
+    Registered::new(name, syntax, true, Some(initial)).ok_or_else(|| ParseError::custom(()))
+}
+
 impl SheetParser<'_> {
+    /// Adds a rule for all elements, with declarations of its own.
+    fn for_all(&mut self, declarations: &[(String, Rc<str>)]) {
+        let mut builder = BlockBuilder::new(self.builder.env.clone());
+        for (name, text) in declarations {
+            builder.add(name, text);
+        }
+        let none = Namespaces::default();
+        let all = parse_rule_selectors(&mut Parser::new("*"), &none, None, false);
+        if let Ok(selectors) = all {
+            self.sheet.rules.push(StyleRule {
+                selectors,
+                block: Rc::new(builder.finish()),
+                condition: self.condition,
+                layer: self.layer as u16,
+                scope: 0,
+            });
+        }
+    }
+
+    fn register(&mut self, rule: Option<Registered>) -> Res<()> {
+        match rule {
+            Some(rule) => {
+                self.sheet.properties.push((self.condition, rule));
+                Ok(())
+            }
+            None => err(),
+        }
+    }
+
     /// Parses what comes before the block of an at-rule.
     fn at_rule(&mut self, name: &str, input: &mut Parser) -> Res<AtRule> {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
@@ -642,7 +717,11 @@ impl SheetParser<'_> {
             if !name.starts_with("--") {
                 return err();
             }
-            return Ok(AtRule::Property((&*name).into()));
+            let name = Rc::from(&*name);
+            if input.is_exhausted() {
+                return Ok(AtRule::Property(name));
+            }
+            return registered(name, input).map(AtRule::Registered);
         }
         if is("keyframes") || is("-webkit-keyframes") {
             if let Ok(s) = input.try_parse(|i| i.expect_string_cloned()) {
@@ -700,7 +779,7 @@ impl SheetParser<'_> {
                     let start = i.position();
                     while i.next().is_ok() {}
                     let (n, v) = i.slice_from(start).split_once(':').unwrap_or(("", ""));
-                    Ok(crate::declarations::supports_property(n.trim(), v))
+                    Ok(crate::declarations::supports_property(n.css_trim(), v))
                 })?,
                 Err(_) => true,
             };
@@ -728,7 +807,7 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         let start = input.position();
         self.selectors(input).map_err(|why| {
             while input.next().is_ok() {}
-            let text = input.slice_from(start).trim();
+            let text = input.slice_from(start).css_trim();
             // In a style rule, a failed declaration is tried as a selector.
             let declaration = self.builder.dropped.last().is_some_and(|(_, name, value)| {
                 text.starts_with(&**name) && text.ends_with(&**value)
@@ -855,7 +934,7 @@ impl<'i> DeclarationParser<'i> for FontFaceParser<'_> {
 /// The descriptors of an `@property` rule.
 #[derive(Default)]
 struct PropertyParser {
-    syntax: Option<Rc<str>>,
+    syntax: Option<Syntax>,
     inherits: Option<bool>,
     initial: Option<Rc<str>>,
 }
@@ -872,7 +951,9 @@ impl<'i> DeclarationParser<'i> for PropertyParser {
     ) -> Res<()> {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         if is("syntax") {
-            self.syntax = Some(input.expect_string()?.trim().into());
+            // What nobody knows is as if it was not there.
+            let syntax = Syntax::parse(&input.expect_string()?);
+            self.syntax = Some(syntax.ok_or_else(|| ParseError::custom(()))?);
         } else if is("inherits") {
             self.inherits = Some(match p::try_word(input, "true") {
                 true => true,
@@ -884,7 +965,7 @@ impl<'i> DeclarationParser<'i> for PropertyParser {
         } else if is("initial-value") {
             let start = input.position();
             while input.next().is_ok() {}
-            self.initial = Some(input.slice_from(start).trim().into());
+            self.initial = Some(input.slice_from(start).css_trim().into());
         } else {
             return err();
         }

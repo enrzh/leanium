@@ -20,7 +20,16 @@ struct Bench {
     pixels: Vec<u32>,
     size: (u32, u32),
     wake: Receiver<()>,
+    /// Surfaces that are drawn on in turn, and the frame that each shows.
+    surfaces: [(Vec<u32>, usize); 3],
+    frames: usize,
+    draws: usize,
+    /// How often a surface was compared with a whole frame.
+    compared: usize,
 }
+
+/// Pixels between the rows of a surface.
+const GAP: usize = 5;
 
 impl Bench {
     fn new(scale: f32) -> Bench {
@@ -36,19 +45,73 @@ impl Bench {
             (SIZE.0 as f32 * scale) as u32,
             (SIZE.1 as f32 * scale) as u32,
         );
-        let b = Browser::new(options, size, scale, waker);
+        Bench::of(Browser::new(options, size, scale, waker), size, wake)
+    }
+
+    fn of(b: Browser, size: (u32, u32), wake: Receiver<()>) -> Bench {
         Bench {
             b,
             pixels: vec![0; (size.0 * size.1) as usize],
             size,
             wake,
+            surfaces: std::array::from_fn(|_| (Vec::new(), 0)),
+            frames: 0,
+            draws: 0,
+            compared: 0,
         }
     }
 
     fn frame(&mut self) {
         self.b.update(Instant::now());
         if self.b.needs_frame() {
-            self.b.draw(&mut self.pixels, Instant::now());
+            self.draw();
+        }
+    }
+
+    /// Draws a surface that shows an older frame, and all of the window, which
+    /// must be the same.
+    fn draw(&mut self) {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        self.pixels.resize(w * h, 0);
+        let now = Instant::now();
+        let stride = w + GAP;
+        let n = self.surfaces.len();
+        // Now and then nothing is drawn beside it, so that the next one has to
+        // know what this one has changed.
+        let alone = self.draws % 3 == 2;
+        self.draws += 1;
+        if !alone {
+            self.b.draw(&mut self.pixels, now);
+            self.frames += 1;
+        }
+        self.frames += 1;
+        // Not always the next one: the system can still read it.
+        let (pixels, frame) = &mut self.surfaces[(self.draws + self.draws / 7) % n];
+        if pixels.len() != stride * h {
+            (*pixels, *frame) = (vec![0xdead_beef; stride * h], 0);
+        }
+        let age = if *frame == 0 { 0 } else { self.frames - *frame };
+        self.b.draw_on(pixels, stride, age, now);
+        *frame = self.frames;
+        if alone {
+            for (part, whole) in pixels.chunks(stride).zip(self.pixels.chunks_mut(w)) {
+                whole.copy_from_slice(&part[..w]);
+            }
+            return;
+        }
+        let before = std::mem::take(&mut self.pixels);
+        self.pixels = vec![0; w * h];
+        self.b.draw(&mut self.pixels, now);
+        self.frames += 1;
+        if before != self.pixels {
+            // The page has changed something in between.
+            return;
+        }
+        self.compared += 1;
+        for (y, (part, whole)) in pixels.chunks(stride).zip(self.pixels.chunks(w)).enumerate() {
+            let differs = part[..w].iter().zip(whole).position(|(a, b)| a != b);
+            assert!(differs.is_none(), "after {age} frames, row {y} differs from {}", differs.unwrap_or(0));
+            assert!(part[w..].iter().all(|p| *p == 0xdead_beef), "row {y} is drawn too far");
         }
     }
 
@@ -729,6 +792,212 @@ fn the_caret_and_a_frame_in_a_stuck_box() {
     wait_until(&mut t, "the frame has changed", |t| t.color(210.0, 30.0, 1.0) == 0x00ff00);
 }
 
+/// Drawing only what has changed gives the pixels of a whole frame, which
+/// [`Bench::draw`] checks each time.
+#[test]
+fn parts_of_frames_are_right_whatever_happens() {
+    let origin = serve(&[("/", "<style>@keyframes r{to{transform:rotate(1turn)}}@keyframes o{50%{opacity:.2}}\
+        #a{animation:r 1s linear infinite;width:80px;height:80px;background:linear-gradient(red,blue);margin:120px}\
+        #b{animation:o .4s infinite;width:90px;height:30px;background:#0a0;position:fixed;right:30px;top:60px}\
+        #s{position:sticky;top:0;background:#fffc;height:40px}p{height:300px;background:linear-gradient(90deg,#fea,#aef)}</style>\
+        <div id=b></div><div id=a></div><div id=s>sticks <input id=t><select id=c><option>one<option>two<option>three</select></div>\
+        <canvas id=k width=200 height=80></canvas><div id=m style='width:2000px'></div><p>1<p>2<p>3<p>4<p>5<p>6<p>7<p>8\
+        <script>const g=k.getContext('2d');let n=0;setInterval(()=>{g.fillStyle='hsl('+(n+=40)+',90%,50%)';g.fillRect(n%200,0,30,80)},50)</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", Browser::complete);
+    let mut x = 9u32;
+    let mut random = |below: u32| {
+        (x ^= x << 13, x ^= x >> 17, x ^= x << 5);
+        x % below
+    };
+    let sizes = [(SIZE, 1.0), ((500, 700), 1.0), ((900, 640), 2.0), ((801, 333), 1.25)];
+    for _ in 0..500 {
+        let now = Instant::now();
+        let at = (random(600) as f32, random(400) as f32);
+        match random(24) {
+            0..6 => t.b.scroll_pixels(0.0, random(400) as f32 - 180.0, now),
+            6 => t.b.scroll_to(random(3000) as f32, now),
+            7 => t.b.scroll_pixels(random(300) as f32 - 100.0, 0.0, now),
+            8..11 => t.b.pointer_moved(at.0, at.1),
+            11 => t.click(at.0, at.1),
+            12 => t.write("a"),
+            13 => {
+                let (size, scale) = sizes[random(4) as usize];
+                t.size = size;
+                t.b.resize(size, scale, now);
+            }
+            14 => t.b.eval(["m.textContent+='x '", "a.hidden=!a.hidden", "k.style.opacity=.5", "document.body.style.background=n%80?'#eee':'#fff'"][random(4) as usize]),
+            _ => {}
+        }
+        let _ = t.wake.recv_timeout(Duration::from_millis(4));
+        t.frame();
+    }
+    assert!(t.compared > 100, "only {} of {} frames", t.compared, t.draws);
+}
+
+/// Frames in 1.2 s that are handed over, and those that are drawn. One that is
+/// not handed over would look like what is on screen.
+fn handed_over(body: &str) -> (usize, usize) {
+    let origin = serve(Box::leak(Box::new([("/", &*String::leak(body.into()))])));
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", Browser::complete);
+    let rest = Instant::now();
+    while rest.elapsed() < Duration::from_millis(700) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let (w, size) = (t.size.0 as usize, t.pixels.len());
+    let (mut shown, mut whole) = (vec![0; size], vec![0; size]);
+    t.b.draw_on(&mut shown, w, 0, Instant::now());
+    // That of what `shown` shows, as the next frame sees it.
+    let mut age = 1;
+    let (mut handed, mut drawn, mut same) = (0, 0, 0);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1200) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        let now = Instant::now();
+        t.b.update(now);
+        if !t.b.needs_frame() {
+            continue;
+        }
+        drawn += 1;
+        if t.b.draw_if_new(now, || Ok::<_, ()>((&mut shown[..], w, age))).unwrap() {
+            handed += 1;
+            age = 1;
+        }
+        // The page can change something in between.
+        let changed = t.b.draw_on(&mut whole, w, 0, now);
+        handed += usize::from(changed);
+        if !changed {
+            same += 1;
+            assert!(shown == whole, "frame {drawn} is not what is on screen");
+        }
+        age += 1;
+    }
+    assert!(same + handed >= drawn, "{same} compared");
+    (handed, drawn)
+}
+
+#[test]
+fn only_frames_that_look_different_are_handed_over() {
+    const TURN: &str = "<style>@keyframes r{to{transform:rotate(1turn)}}div{width:80px;height:20px;background:red;margin:100px}</style>";
+    // 1.2 s have 6 steps, and one more can begin before.
+    let (steps, drawn) = handed_over(&format!("{TURN}<div style='animation:r 1.6s steps(8) infinite'></div>"));
+    assert!((3..=8).contains(&steps), "{steps} of {drawn}");
+    // As a control, one that never stands still.
+    let (smooth, _) = handed_over(&format!("{TURN}<div style='animation:r 1.6s linear infinite'></div>"));
+    assert!(smooth > 15, "{smooth}");
+    let (canvas, _) = handed_over("<canvas id=c></canvas><script>let g=c.getContext('2d'),n=0;setInterval(()=>{g.fillStyle='#ff000'+n++%9;g.fillRect(n%100,0,1,1)},20)</script>");
+    assert!(canvas > 15, "{canvas}");
+    // Out of view.
+    let (away, drawn) = handed_over(&format!("{TURN}<p style='height:3000px'></p><div style='animation:r 1s linear infinite'></div>"));
+    assert_eq!(away, 0, "of {drawn}");
+    // The page is laid out again, but nothing of it can be seen.
+    let tick = |what: &str, body: &str| format!("<body style='margin:0'>{body}<script>let n=0;setInterval(()=>{{n++;{what}}},20)</script>");
+    let canvas = "<canvas id=c></canvas><script>g=c.getContext('2d')</script>";
+    for body in [
+        tick("g.fillStyle='red';g.fillRect(0,0,99,99)", canvas),
+        tick("g.fillStyle='red';g.fillRect(0,0,99,99)", &format!("<div style='position:fixed;top:0'>{canvas}</div>")),
+        tick("p.textContent=n", "<div style='height:3000px'></div><p id=p>x</p>"),
+        tick("p.textContent=n", "<p id=p>x</p><div style='position:absolute;inset:0;background:#0f0'></div>"),
+        tick("p.style.width=n%50+'px'", "<p id=p style='opacity:0;height:20px'></p>"),
+    ] {
+        let (timer, drawn) = handed_over(&body);
+        assert_eq!(timer, 0, "of {drawn}: {body}");
+        assert!(drawn > 5, "{drawn}: {body}");
+    }
+}
+
+/// Shows a page for a while, looks at each frame, and returns how many there
+/// were.
+fn frames_of(t: &mut Bench, time: Duration, mut seen: impl FnMut(&Bench)) -> usize {
+    let (start, mut frames) = (Instant::now(), 0);
+    while start.elapsed() < time {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.b.update(Instant::now());
+        if t.b.needs_frame() {
+            frames += 1;
+            let mut p = std::mem::take(&mut t.pixels);
+            t.b.draw(&mut p, Instant::now());
+            t.pixels = p;
+            seen(t);
+        }
+    }
+    frames
+}
+
+/// A script that measures has the page laid out in a state that it does not
+/// leave it in. Nobody sees that.
+#[test]
+fn what_a_script_measures_is_not_shown() {
+    const BOX: &str = "<body style='margin:0'><p id=p style='position:relative;margin:0;width:50px;height:50px;background:#f00'></p><b id=b>x</b>";
+    // The number shows that there are frames.
+    const MEASURE: &str = "function m(){p.style.left='200px';p.offsetLeft;p.style.left='0';b.textContent=n++}let n=0;";
+    let frame = |script: &str| format!("{BOX}<script>{MEASURE}{script}</script>");
+    let inner = frame("setInterval(m,20)").replace('\'', "&#39;");
+    for (name, body) in [
+        ("timer", frame("setInterval(m,20)")),
+        ("slow timer", frame("setInterval(()=>{m();p.style.left='200px';p.offsetLeft;const e=performance.now()+30;while(performance.now()<e);p.style.left='0'},40)")),
+        ("one after another", frame("const c=new MessageChannel;c.port1.onmessage=()=>{m();c.port2.postMessage(0)};c.port2.postMessage(0)")),
+        ("frames", frame("(function f(){m();requestAnimationFrame(f)})()")),
+        ("a promise", frame("setInterval(()=>{p.style.left='200px';p.offsetLeft;Promise.resolve().then(()=>{p.style.left='0';b.textContent=n++})},20)")),
+        ("in a frame", format!("<body style='margin:0'><iframe style='border:0;width:400px;height:200px' srcdoc='{inner}'></iframe>")),
+    ] {
+        let origin = serve(Box::leak(Box::new([("/", &*String::leak(body))])));
+        let mut t = Bench::new(1.0);
+        t.b.navigate(&origin, Instant::now());
+        t.until("loaded", |b| b.complete());
+        let (mut between, mut there, first) = (0, 0, t.b.layout_id());
+        let frames = frames_of(&mut t, Duration::from_millis(1200), |t| {
+            between += usize::from(t.color(220.0, 20.0, 1.0) == 0xff0000);
+            there += usize::from(t.color(20.0, 20.0, 1.0) == 0xff0000);
+        });
+        println!("{name}: {frames} frames, {between} between, layouts {}", t.b.layout_id() - first);
+        assert!(between == 0 && there + 3 > frames, "{name}: {between} of {frames} show what was between, {there} the box");
+        assert!(frames > 10, "{name}: {frames}");
+    }
+}
+
+/// The page scrolls to what a script has just added, and to nothing else.
+#[test]
+fn a_scroll_waits_for_the_layout_it_belongs_to() {
+    let origin = serve(&[("/", "<body style='margin:0'><div id=d style='background:#00f'></div>\
+        <script>let n=0;setInterval(()=>{const e=document.createElement('p');e.style='margin:0;height:50px';d.append(e);\
+        scrollTo(0,1e9);d.style.color=n++%2?'red':'blue'},20)</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("scrolled", |b| b.scroll().0 .1 > 100.0);
+    let (mut last, mut far) = (0.0, 0);
+    let frames = frames_of(&mut t, Duration::from_millis(1000), |t| {
+        let y = t.y();
+        assert!(y >= last, "{y} after {last}");
+        far += usize::from(y > last);
+        last = y;
+    });
+    assert!(far > 10, "{far} of {frames}");
+}
+
+/// A hidden page has no frames. What it shows when it is back is whole.
+#[test]
+fn a_page_comes_back_whole() {
+    let origin = serve(&[("/", "<body style='margin:0'><p id=p style='position:relative;margin:0;width:50px;height:50px;background:#f00'></p>\
+        <script>let n=0;setInterval(()=>{p.style.left='200px';p.offsetLeft;p.style.left='0';document.title=++n},50)</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", |b| b.complete());
+    for _ in 0..5 {
+        t.b.open_tab("about:blank", false, Instant::now());
+        frames_of(&mut t, Duration::from_millis(300), |_| {});
+        t.b.close_tab(1, Instant::now());
+        let mut between = 0;
+        let frames = frames_of(&mut t, Duration::from_millis(300), |t| between += usize::from(t.color(220.0, 20.0, 1.0) == 0xff0000));
+        assert!(frames > 0 && between == 0, "{between} of {frames}");
+        assert_eq!(t.color(20.0, 20.0, 1.0), 0xff0000);
+    }
+}
+
 /// Scrolling goes on while a script keeps the page busy.
 /// Documents in frames are painted by the window itself. Scrolling one paints
 /// only the tiles that it is on.
@@ -951,7 +1220,7 @@ fn hidden_pages_freeze() {
         let _ = tx.send(());
     });
     let b = Browser::new(options, SIZE, 1.0, waker);
-    let mut t = Bench { b, pixels: vec![0; (SIZE.0 * SIZE.1) as usize], size: SIZE, wake };
+    let mut t = Bench::of(b, SIZE, wake);
     t.b.navigate(&origin, Instant::now());
     t.shows("5");
     t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
@@ -1357,7 +1626,7 @@ fn tabs_come_back_from_every_state() {
         t.b.select_tab(0, Instant::now());
         // The first frame shows it already, though no page has answered yet.
         t.pixels.fill(0);
-        t.b.draw(&mut t.pixels, Instant::now());
+        t.draw();
         t.b.frame_done(Instant::now(), Instant::now(), Duration::from_millis(16));
         let from = (HEIGHT as u32 * t.size.0) as usize;
         assert!(t.pixels[from..] == looks[from..], "{state:?}");
@@ -1388,7 +1657,7 @@ fn a_tab_left_for_a_moment_is_there_at_once() {
     for i in 0..20 {
         t.b.select_tab(0, Instant::now());
         t.pixels.fill(0);
-        t.b.draw(&mut t.pixels, Instant::now());
+        t.draw();
         assert!(t.pixels[from..] == looks[from..], "{i}");
         if i % 3 == 0 {
             t.settle();
@@ -1526,7 +1795,7 @@ fn a_page_moves_once_per_frame() {
         }
         let now = Instant::now();
         assert!(t.b.next_wakeup(now).is_none_or(|at| at > now + Duration::from_millis(20)) || !t.b.moving());
-        t.b.draw(&mut t.pixels, now);
+        t.draw();
         t.b.frame_done(now, Instant::now(), Duration::from_millis(16));
         assert!(t.b.next_wakeup(now).is_some_and(|at| at <= now) || !t.b.moving(), "the next frame is due");
         frames += 1;
@@ -1932,4 +2201,101 @@ fn a_spinner_in_a_stuck_box_goes_with_it() {
         }
     }
     assert!(seen.contains(&0xff0000) && seen.contains(&0x0000ff), "{seen:x?}");
+}
+
+/// A page whose red box is on the right only while a script measures. `rest` comes
+/// later.
+fn measured(every: &'static str, rest: &'static str, later: Duration) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let _ = s.read(&mut [0; 4096]);
+            let start = "<!doctype html><title>x</title><body style='margin:0'><div id=p style='position:relative;width:100px;height:50px;background:#f00'>\
+                <select id=s style='position:absolute;left:10px;top:10px;width:60px'><option>1<option>2<option>3</select></div>\
+                <script>const m=()=>{p.style.left='200px';p.offsetLeft;p.style.left='0'};EVERY</script>".replace("EVERY", every);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{start}", start.len() + rest.len());
+            let _ = s.flush();
+            std::thread::sleep(later);
+            let _ = write!(s, "{rest}");
+        }
+    });
+    origin
+}
+
+/// The list of a `<select>` is where the page shows the box, not where a script has
+/// measured it.
+#[test]
+fn a_list_opens_where_its_box_is_seen() {
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&measured("setInterval(m,20)", "<p>x", Duration::ZERO), Instant::now());
+    t.until("loaded", |b| b.complete());
+    t.click(20.0, 20.0 + HEIGHT);
+    let paper = |t: &Bench, x: f32| (60..100).all(|y| t.color(x, y as f32, 1.0) == 0xffffff);
+    // The border of the list runs down on the left.
+    let listed = |t: &Bench, from: u32| (from..from + 60).any(|x| !paper(t, x as f32));
+    let start = Instant::now();
+    while !listed(&t, 0) {
+        assert!(start.elapsed() < Duration::from_secs(20), "no list");
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    let (mut between, mut there) = (0, 0);
+    let frames = frames_of(&mut t, Duration::from_millis(800), |t| {
+        between += usize::from(listed(t, 205));
+        there += usize::from(listed(t, 0));
+    });
+    assert!(between == 0 && there == frames, "{between} between, {there} there, of {frames}");
+}
+
+/// The first picture does not wait until a page that measures all the time is
+/// complete, and does not show it in between.
+#[test]
+fn a_page_that_measures_is_seen_while_it_loads() {
+    for every in ["", "m()", "setInterval(m,20)", "setInterval(m,0)", "(function f(){m();requestAnimationFrame(f)})()"] {
+        let mut t = Bench::new(1.0);
+        t.b.navigate(&measured(every, "<p id=end>x", Duration::from_secs(3)), Instant::now());
+        let (mut between, mut early) = (0, 0);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2500) {
+            frames_of(&mut t, Duration::from_millis(50), |t| {
+                between += usize::from(t.color(290.0, 5.0, 1.0) == 0xff0000);
+                early += usize::from(t.color(90.0, 5.0, 1.0) == 0xff0000);
+            });
+        }
+        println!("{every:?}: {between} between, {early} before the end, after {:?}", start.elapsed());
+        assert!(between == 0 && early > 0, "{every}: {between} between, {early} before the end");
+    }
+}
+
+/// A long script has had the page laid out in between. Meanwhile the user scrolls
+/// what was there, and what he types arrives after it.
+#[test]
+fn scrolling_and_typing_under_a_script_that_has_measured() {
+    let origin = serve(&[("/", "<body style='margin:0'><p id=p style='position:relative;margin:0;width:50px;height:50px;background:#f00'></p>\
+        <input id=i autofocus><div style='height:5000px'></div><script>i.focus({preventScroll:true})</script>")]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", |b| b.complete());
+    t.settle();
+    t.click_on("#i");
+    t.settle();
+    t.b.eval("p.style.left='200px';p.offsetLeft;{const e=performance.now()+800;while(performance.now()<e);}p.style.left='0';'done'");
+    std::thread::sleep(Duration::from_millis(50));
+    t.write("abc");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        let y = (start.elapsed().as_millis() / 20) as f32;
+        t.b.scroll_to(y, Instant::now());
+        t.frame();
+        assert_eq!(t.y(), y);
+        assert_eq!((t.color(20.0, 2.0, 1.0), t.color(220.0, 2.0, 1.0)), (0xff0000, 0xffffff), "at {y}");
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert!(t.b.take_evaluated().is_none(), "the script has not run all the time");
+    t.until("the script", |b| b.settled());
+    t.settle();
+    let _ = t.b.take_evaluated();
+    assert_eq!(t.eval("i.value + ' ' + p.offsetLeft"), "abc 0");
+    assert_eq!((t.color(20.0, 2.0, 1.0), t.color(220.0, 2.0, 1.0)), (0xff0000, 0xffffff));
 }

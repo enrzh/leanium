@@ -50,6 +50,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         "computed": computed_style,
         "media": match_media,
         "imageSize": image_size,
+        "imageSource": image_source,
         "cssNames": css_names,
         "observe": observe,
         "disconnect": disconnect,
@@ -1088,6 +1089,17 @@ fn image_size(scope: Scope, args: Args, mut rv: Ret) {
     if let Some((w, h)) = size {
         let values = [w, h].map(|v| v8::Integer::new_from_unsigned(scope, v).into());
         rv.set(v8::Array::new_with_elements(scope, &values).into());
+    }
+}
+
+/// `imageSource(img)`: the URL that it has chosen.
+fn image_source(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let source = ffi::shared(scope).host.borrow_mut().image_source(node);
+    if let Some(source) = source {
+        rv.set(js_str(scope, &source).into());
     }
 }
 

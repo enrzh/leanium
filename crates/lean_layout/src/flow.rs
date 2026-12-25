@@ -6,7 +6,7 @@
 //! solid follows it, which is what makes margins collapse. Until then the top
 //! of every box that would move along is unknown (NaN).
 
-use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, Size as Dim, TextAlign};
+use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, TextAlign};
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Flowed, Laid};
@@ -691,8 +691,9 @@ impl Engine<'_> {
         let (mut def, mut min, max) = self.heights(id, ch, &e);
         if def.is_none() {
             if let Some(h) = Self::ratio_height(st, w, &e) {
-                let h = h.min(max).max(min);
-                if b.has(CLIP | PCT_H) {
+                let size = &st.layout.height;
+                let h = self.sized(id, size, h, ch, &e, 1).min(max).max(min);
+                if b.has(CLIP | PCT_H) || crate::sized::has_height(st) {
                     def = Some(h);
                 } else {
                     min = h;
@@ -728,7 +729,8 @@ impl Engine<'_> {
                 } else {
                     fl.y - fl.top()
                 };
-                d = self.limit_by_content(id, d, inside + e.bottom());
+                let content = inside + e.bottom();
+                d = self.height_by_content(id, def, content, (min, max), ch, &e);
             }
             if fl.top().is_nan() && d > 0.0 {
                 fl.settle();
@@ -743,12 +745,17 @@ impl Engine<'_> {
                 fl.settle();
                 fl.y += e.bottom();
             }
-            if fl.top().is_nan() && min > 0.0 {
+            let by_content = crate::build::content_limits(st);
+            let used = |en: &Self, h: f32| match by_content {
+                true => en.height_by_content(id, None, h, (min, max), ch, &e),
+                false => h.min(max).max(min),
+            };
+            if fl.top().is_nan() && (min > 0.0 || by_content && used(self, 0.0) > 0.0) {
                 fl.settle();
             }
             if !fl.top().is_nan() {
                 h = fl.y - fl.top();
-                let used = h.min(max).max(min);
+                let used = used(self, h);
                 // Less is rounding, which must not cost a margin.
                 if (used - h).abs() > 0.002 {
                     fl.y = fl.top() + used;
@@ -1074,7 +1081,7 @@ impl Engine<'_> {
     ) -> (Laid, f32, Option<(f32, f32)>) {
         const EPS: f32 = 0.01;
         let shrinks = self.shrinks(id);
-        let fills = !shrinks && self.st(id).layout.width == Dim::Auto;
+        let fills = !shrinks && crate::sized::is_auto(&self.st(id).layout.width);
         let own = (cx + m[3], cx + cw - m[1]);
         // The height that has to be free of floats.
         let mut tall = 1.0f32;

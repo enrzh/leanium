@@ -26,6 +26,20 @@ pub(crate) fn all<T>(list: &[T], sep: &str, f: impl Fn(&T) -> String) -> String 
     list.iter().map(f).collect::<Vec<_>>().join(sep)
 }
 
+/// `animation-range-start` or `-end`; a name alone stands for the place `whole`.
+fn range_edges(list: &[crate::motion::RangeEdge], whole: f32) -> String {
+    use crate::motion::RangeEdge as E;
+    match list {
+        [] => "normal".into(),
+        v => all(v, ", ", |e| match e {
+            E::Normal => "normal".into(),
+            E::At(None, at) => length(at),
+            E::At(Some(n), at) if *at == LengthPercentage::Percent(whole) => n.as_str().into(),
+            E::At(Some(n), at) => format!("{} {}", n.as_str(), length(at)),
+        }),
+    }
+}
+
 fn calc(node: &CalcNode) -> String {
     match node {
         CalcNode::Linear { px, percent: 0.0 } => format!("{}px", number(*px)),
@@ -35,6 +49,19 @@ fn calc(node: &CalcNode) -> String {
             format!("{}% {sign} {}px", number(percent * 100.0), number(px.abs()))
         }
         CalcNode::Sum(v) => all(v, " + ", |n| format!("({})", calc(n))),
+        CalcNode::Basis => "size".into(),
+        CalcNode::Sized(c) => {
+            use crate::values::{Size, SizeBasis};
+            let (basis, value) = c.parts();
+            let basis = match basis {
+                SizeBasis::Any => "any".into(),
+                SizeBasis::Content => "content".into(),
+                SizeBasis::Size(Size::Length(l)) => length(l),
+                SizeBasis::Size(s) => size(s),
+            };
+            format!("calc-size({basis}, {})", calc(value))
+        }
+        CalcNode::Scale(f, n) if **n == CalcNode::Basis => format!("{} * size", number(*f)),
         CalcNode::Scale(f, n) => format!("{} * ({})", number(*f), calc(n)),
         CalcNode::Min(v) => format!("min({})", all(v, ", ", calc)),
         CalcNode::Max(v) => format!("max({})", all(v, ", ", calc)),
@@ -49,10 +76,30 @@ pub(crate) fn length(l: &LengthPercentage) -> String {
         LengthPercentage::Px(v) => format!("{}px", number(*v)),
         LengthPercentage::Percent(f) => format!("{}%", number(f * 100.0)),
         LengthPercentage::Calc(n) => match &**n {
-            n @ (CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Within(..)) => calc(n),
+            n @ (CalcNode::Min(_)
+            | CalcNode::Max(_)
+            | CalcNode::Within(..)
+            | CalcNode::Sized(_)) => calc(n),
             n @ CalcNode::Math(m) if m.is_function() => calc(n),
+            // A percentage of nothing is only kept between two values.
+            CalcNode::Linear { px, percent: 0.0 } => {
+                let sign = if *px < 0.0 { '-' } else { '+' };
+                format!("calc(0% {sign} {}px)", number(px.abs()))
+            }
             n => format!("calc({})", calc(n)),
         },
+    }
+}
+
+fn size(s: &Size) -> String {
+    match s {
+        Size::Auto => "auto".into(),
+        Size::None => "none".into(),
+        Size::MinContent => "min-content".into(),
+        Size::MaxContent => "max-content".into(),
+        Size::Length(l) => length(l),
+        Size::FitContent => "fit-content".into(),
+        Size::Stretch => "stretch".into(),
     }
 }
 
@@ -489,6 +536,9 @@ pub(crate) fn long_value(style: &ComputedStyle, id: PropertyId) -> Option<String
     if id.name().starts_with("grid-") || id == PropertyId::FitTolerance {
         return grid_value(style, id.name());
     }
+    if let Some(text) = crate::color::exact_text(style, id) {
+        return Some(text);
+    }
     value_text(style, style.value(id))
 }
 
@@ -550,7 +600,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         };
         Continue(v) => v.as_str().into();
         TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
-        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
+        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | TextDecorationInset | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
         PerspectiveOrigin(v) => position(&v);
         CaretColor(v) => v.map_or("auto".into(), color);
         TextUnderlineOffset(v) => v.map_or("auto".into(), |v| length(&v));
@@ -694,15 +744,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | TextIndent(v) => length(&v);
         RowGap(v) => if style.rare.row_gap_normal { "normal".into() } else { length(&v) };
         ColumnGap(v) => if style.rare.column_gap_normal { "normal".into() } else { length(&v) };
-        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight(v) => match v {
-            Size::Auto => "auto".into(),
-            Size::None => "none".into(),
-            Size::MinContent => "min-content".into(),
-            Size::MaxContent => "max-content".into(),
-            Size::Length(l) => length(&l),
-            Size::FitContent => "fit-content".into(),
-            Size::Stretch => "stretch".into(),
-        };
+        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight(v) => size(&v);
         FlexBasis(v) => match v {
             crate::values::FlexBasis::Auto => "auto".into(),
             crate::values::FlexBasis::Content => "content".into(),
@@ -714,7 +756,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
             crate::values::LineHeight::Number(v) => number(v),
             crate::values::LineHeight::Px(v) => px(v),
         };
-        VerticalAlign(v) => match v {
+        VerticalAlign | BaselineShift(v) => match v {
             crate::values::VerticalAlign::Length(l) => length(&l),
             crate::values::VerticalAlign::Baseline => "baseline".into(),
             crate::values::VerticalAlign::Sub => "sub".into(),
@@ -801,6 +843,8 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         AnimationFillMode(v) => keywords!(v, "none");
         AnimationPlayState(v) => keywords!(v, "running");
         AnimationComposition(v) => keywords!(v, "replace");
+        AnimationRangeStart(v) => range_edges(&v, 0.0);
+        AnimationRangeEnd(v) => range_edges(&v, 1.0);
         TransitionBehavior(v) => keywords!(v, "normal");
         TransitionProperty(v) => match &*v {
             [] => "all".into(),

@@ -52,6 +52,7 @@ impl PageSession<'_> {
         }
         if let Engine::Live(l) = &mut self.engine {
             l.sync_windows();
+            l.run_frame_code();
         }
         if let Engine::Live(l) = &self.engine {
             crate::frames::adopt_filled(&self.services, l.js());
@@ -305,6 +306,26 @@ impl PageSession<'_> {
             lead.and_then(|l| services.frames.lead(l))
         };
         self.updates.extend(own.map(|(to, _)| Update::Navigate { to, new_tab: false, replace: false }));
+    }
+
+    /// Runs the script in an address that this document has, in the document that
+    /// it leads to. The engine asks the policies of both, and whether they are of
+    /// one origin.
+    pub(super) fn run_code(&mut self, code: &Url, target: &str) {
+        let goal = self.services.borrow().frames.known_goal(target);
+        let id = match goal {
+            Some(Goal::Here) => None,
+            Some(Goal::Window(id)) => Some(id),
+            // Nothing would be there that it could run in.
+            Some(Goal::NewTab) | None => return,
+        };
+        if id.is_some_and(|id| !Asker::of(&self.services.borrow()).may_lead(Whom::Window(id), false)) {
+            return;
+        }
+        if let Engine::Live(l) = &mut self.engine {
+            l.run_code(id, code);
+            self.after_script();
+        }
     }
 
     pub(super) fn navigation(&self, to: Url, post: Option<FormBody>, referrer: Option<ReferrerPolicy>, form: bool) -> Navigation {

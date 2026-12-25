@@ -33,6 +33,9 @@ fn serve(pages: Vec<(&'static str, &'static str, String)>) -> Arc<Client> {
                 let path = head.split(' ').nth(1).unwrap_or("/");
                 let host = head.lines().find_map(|l| l.strip_prefix("Host: ").or(l.strip_prefix("host: "))).unwrap_or("");
                 let url = format!("{host}{path}");
+                if path == "/slow" {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
                 let (extra, body) = pages.iter().find(|p| p.0 == url).map_or(("", ""), |p| (p.1, p.2.as_str()));
                 let body = format!("<!doctype html><style>*{{margin:0;border:0}}</style>{body}");
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
@@ -184,7 +187,12 @@ impl Page<'_> {
 
 /// The page, and a frame of somebody else in it.
 fn said(name: &FullscreenName) -> String {
-    name.frame.as_ref().map_or(name.page.clone(), |f| format!("{}+{f}", name.page))
+    let mut all = vec![name.page.as_str()];
+    all.extend(name.frame.as_deref());
+    if !all.contains(&name.asker.as_str()) {
+        all.push(&name.asker);
+    }
+    all.join("+")
 }
 
 const NOW: &str = "(document.fullscreenElement?.id ?? '-') + ' ' + [...document.querySelectorAll(':fullscreen')].map(e => e.id).join()";
@@ -383,7 +391,7 @@ fn which_frames_may() {
         (format!("{data} allow=\"fullscreen *\""), "", "", Some("a.test")),
         // The same origin again, but below another one.
         ("src=http://b.test/mid".into(), "", "", None),
-        ("src=http://b.test/mid allow=fullscreen".into(), "", "", Some("a.test")),
+        ("src=http://b.test/mid allow=fullscreen".into(), "", "", Some("a.test+b.test")),
     ];
     for (attrs, outer, inner, name) in cases {
         let attrs: &str = &attrs;
@@ -515,10 +523,8 @@ fn empty_frames_say_whether_they_may() {
     visit(&refused, |p| assert_eq!(p.eval(both), "false false"));
 }
 
-/// `lean_js` refuses the promise, although it has happened: `fullscreenChanged`
-/// in `prelude_dom.js` compares `null` with the element that is on top now.
+/// Whoever leaves has what was wanted, also if there is an element below.
 #[test]
-#[ignore = "for lean_js"]
 fn leaving_one_of_two() {
     let body = format!("{BOX}<div id=c>c</div>");
     visit(&alone(&body), |p| {
@@ -530,6 +536,35 @@ fn leaving_one_of_two() {
         p.eval("log.length = 0; document.exitFullscreen().then(() => log.push('out'), () => log.push('refused')); 1");
         assert_eq!((p.eval(NOW), p.eval("log.join()")), ("a a".into(), "change a,out".into()));
     });
+}
+
+/// A frame that is led elsewhere still shows its document, but that one does not
+/// fill the screen any more, and may not ask.
+#[test]
+fn a_frame_that_is_about_to_go() {
+    for granted in ["before", "late"] {
+        visit(&with_frame("src=http://b.test/in allow=fullscreen", "", ""), |p| {
+            p.until("heard.join()", "may");
+            p.click(300.0, 200.0);
+            let ask = p.ask();
+            if granted == "before" {
+                p.answer(FullscreenAnswer::Granted(ask.number));
+                p.until("heard.includes('fills')", "true");
+            }
+            p.eval("f.src = 'http://b.test/slow'");
+            p.withdrawn();
+            p.answer(FullscreenAnswer::Granted(ask.number));
+            p.linger();
+            let want = if granted == "before" { "may,fills,yes,left" } else { "may,no" };
+            assert_eq!(p.eval("heard.join()"), want);
+            assert_eq!(p.eval(NOW), "- ", "{granted}");
+            p.eval("heard.length = 0");
+            p.click(300.0, 200.0);
+            p.until("heard.join()", "no");
+            p.linger();
+            assert_eq!((p.asks(), p.eval(NOW)), (Vec::new(), "- ".to_owned()), "{granted}");
+        });
+    }
 }
 
 /// The frame is gone, or something else is in it, before the browser answers.
@@ -596,7 +631,7 @@ fn an_emptied_frame_is_over() {
         let (inner, frame) = (INNER.to_owned(), format!("{HEAR}<iframe id=f src={src} allow=fullscreen style='width:600px;height:400px;display:block'></iframe>"));
         serve(vec![("a.test/", "", frame), ("a.test/in", "", inner.clone()), ("b.test/in", "", inner.clone()), ("c.test/in", "", inner), ("b.test/mid", "", deep.into()), ("b.test/plain", "", "x".into())])
     };
-    for (src, name) in [("http://b.test/in", "a.test+b.test"), ("http://a.test/in", "a.test"), ("http://b.test/mid", "a.test+c.test")] {
+    for (src, name) in [("http://b.test/in", "a.test+b.test"), ("http://a.test/in", "a.test"), ("http://b.test/mid", "a.test+b.test+c.test")] {
         let ways = ["f.src = 'about:blank'", "f.removeAttribute('src')", "f.srcdoc = '<p>x'", "f.src = 'http://b.test/plain'", "f.remove()", "f.src = 'about:blank'; f.src = 'http://b.test/plain'", "f.contentWindow.postMessage(1, '*')"];
         for how in ways.into_iter().take(if src.ends_with("mid") { 7 } else { 6 }) {
             visit(&client(src), |p| {

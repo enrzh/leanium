@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{TrustedTypes,
     EventData, EventTarget, TrustedEvent,
-    script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
+    script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
@@ -31,18 +31,18 @@ use lean_net::Client;
 use lean_paint::{FontContext, Point};
 use lean_style::{ScopedSheets, SheetSet, StyleContext, StyleMap, Url};
 
-use crate::canvas;
 use crate::clock::Clock;
 use crate::engine::Js;
 use crate::frames::{windows::Windows, Letter, TOP};
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
-use crate::page::{LoadedImage, ResourceError, ResourceKind};
+use crate::pictures;
+use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::images::{self, ahead, has_lazy};
 use crate::script_host::{too_deep, LayoutCost, Need, Services, ShellHost};
 use crate::security::{
-    element_nonce, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
+    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting,
 };
 
 /// The parser and the requests of the document itself.
@@ -246,9 +246,6 @@ pub(crate) enum Tag {
     Worker(u32, u32, bool),
     /// A script or module that the parser has not reached, by URL.
     Ahead(String, bool),
-    /// The picture of an `<img>` that script may draw, with its URL and the key
-    /// it is kept by.
-    Picture(NodeId, String, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,83 +283,6 @@ fn allowed(page: &Url, target: &Url) -> bool {
         "http" | "https" | "data" => true,
         "file" => page.scheme() == "file",
         _ => false,
-    }
-}
-
-/// Stops scripts that do not return: a thread that interrupts the runtime when
-/// an armed deadline passes.
-pub(crate) struct Watchdog {
-    shared: Arc<(Mutex<WatchState>, Condvar)>,
-}
-
-#[derive(Default)]
-struct WatchState {
-    deadline: Option<Instant>,
-    fired: bool,
-    quit: bool,
-}
-
-impl Watchdog {
-    pub fn new(handle: InterruptHandle) -> Watchdog {
-        let shared = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
-        let theirs = shared.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
-            let (lock, wake) = &*theirs;
-            let Ok(mut state) = lock.lock() else { return };
-            while !state.quit {
-                let now = Instant::now();
-                let next = match state.deadline {
-                    Some(at) if at <= now => {
-                        // Under the lock, so it cannot hit a later task.
-                        state.fired = true;
-                        state.deadline = None;
-                        handle.interrupt();
-                        continue;
-                    }
-                    Some(at) => wake.wait_timeout(state, at - now).map(|r| r.0).map_err(drop),
-                    None => wake.wait(state).map_err(drop),
-                };
-                match next {
-                    Ok(s) => state = s,
-                    Err(()) => return,
-                }
-            }
-        }));
-        Watchdog { shared }
-    }
-
-    fn set(&self, f: impl FnOnce(&mut WatchState) -> bool) -> bool {
-        let Ok(mut state) = self.shared.0.lock() else {
-            return false;
-        };
-        let result = f(&mut state);
-        self.shared.1.notify_one();
-        result
-    }
-
-    pub fn arm(&self, deadline: Instant) {
-        self.set(|s| {
-            s.deadline = Some(deadline);
-            s.fired = false;
-            false
-        });
-    }
-
-    /// Returns whether the script was interrupted.
-    pub fn disarm(&self) -> bool {
-        self.set(|s| {
-            s.deadline = None;
-            s.fired
-        })
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.set(|s| {
-            s.quit = true;
-            false
-        });
     }
 }
 
@@ -820,17 +740,22 @@ impl Driver {
         // One script that hangs must leave time for the others.
         let limit = self.left.min(most).min(self.opts.scripts.budget / 2);
         let t = Instant::now();
-        self.js.watchdog().arm(t + limit);
+        if !self.js.watchdog().arm(limit) {
+            // One has not ended for so long that no other gets to run.
+            self.js.watchdog().disarm();
+            self.left = Duration::ZERO;
+            return;
+        }
         let result = js.on(f);
-        if self.js.watchdog().disarm() {
+        let done = self.js.watchdog().disarm();
+        if done.interrupted {
             self.js.clear_interrupt();
         }
         if let Some(Err(error)) = result {
             self.script_failed(&error);
         }
-        let spent = t.elapsed();
-        self.report.script_time += spent;
-        self.left = self.left.saturating_sub(spent);
+        self.report.script_time += t.elapsed();
+        self.left = self.left.saturating_sub(done.spent);
         let before = self.js.ran();
         let now = self.js.stir();
         if self.seen == before {
@@ -959,10 +884,12 @@ impl Driver {
         self.send_for_workers();
         self.send_requests();
         self.obey_sockets();
-        self.send_for_drawn();
         let violations = self.security.take_violations(self.services.borrow().referrer.as_deref());
         self.answers.extend(violations.into_iter().map(|v| Answer::Violation(Box::new(v))));
         self.drain_mutations();
+        if !self.services.borrow().pictures.live {
+            self.mind_pictures();
+        }
     }
 
     /// Has the requests from now on checked against the policies that scripts
@@ -1021,6 +948,7 @@ impl Driver {
         {
             let services = &mut *self.services.borrow_mut();
             services.forget_nodes(&new);
+            self.js.with_document(|doc| services.follow_pictures(doc, &new));
             if !services.files.is_empty() {
                 self.js.with_view(|view| services.files.tidy(view));
             }
@@ -1042,7 +970,7 @@ impl Driver {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
-        if self.read_streams() | self.read_sockets() | self.read_frames() | self.read_storage() {
+        if self.read_streams() | self.read_sockets() | self.read_frames() | self.read_storage() | self.read_pictures() {
             self.received += 1;
             return true;
         }
@@ -1086,21 +1014,6 @@ impl Driver {
             }
             // Only leaves `Orders::next` as what it stands for.
             Tag::Ahead(..) => {}
-            Tag::Picture(node, url, key) => {
-                let image = {
-                    let services = &mut *self.services.borrow_mut();
-                    let store = services.canvases.borrow().images.clone();
-                    let image = result.and_then(images::body_of).and_then(|body| images::add(&store, body));
-                    if let Ok(image) = &image {
-                        services.pictures.by_url.insert(key, *image);
-                    }
-                    image
-                };
-                if let Err(message) = &image {
-                    self.resource_error(url.clone(), ResourceKind::Image, message.clone());
-                }
-                self.picture_arrived(node, &url, image.ok());
-            }
             Tag::Worker(id, worker, first) => {
                 let source = self.worker_source(worker, first, result);
                 self.answers.push_back(Answer::Worker(id, source));
@@ -1150,6 +1063,34 @@ impl Driver {
             follow_frames(&self.js, &self.services);
         }
         self.sync_windows();
+        self.run_frame_code();
+    }
+
+    /// Runs the script of a `javascript:` URL that this document has, in a
+    /// document of the page or in this one. Whether this one may lead that one
+    /// elsewhere is for the caller to ask.
+    pub fn run_code(&mut self, id: Option<u32>, code: &Url) {
+        let from = self.js.frame();
+        let target = match id {
+            Some(id) => self.js.page(|js| self.js.windows().borrow().document(js, id)),
+            None => Some(from),
+        };
+        let Some(target) = target else {
+            return self.security.warn("a javascript: URL was refused, as it leads to a document of another origin".into());
+        };
+        self.prime();
+        self.enter(|js| {
+            js.in_frame(target, |js| js.run_javascript_url(from, code.as_str()));
+            Ok(())
+        });
+    }
+
+    /// Runs the scripts that new frames have for their addresses.
+    pub fn run_frame_code(&mut self) {
+        let all = self.services.borrow_mut().frames.take_code();
+        for (id, code) in all {
+            self.run_code(Some(id), &code);
+        }
     }
 
     /// Makes the engine know the other documents of the page.
@@ -1232,52 +1173,80 @@ impl Driver {
         });
     }
 
-    /// Before `load`, a page with canvases has the pictures of the document.
-    fn want_pictures(&mut self) {
-        let services = &self.services;
-        let base = self.loading.as_ref().map_or(&*self.page_url, |l| l.base());
-        self.js.with_document(|doc| {
-            let services = &mut *services.borrow_mut();
-            let drawn = !services.canvases.borrow().is_empty();
-            if services.pictures.loader.is_some() && (drawn || doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::CANVAS))) {
-                services.pictures.want_all(doc, base);
+    /// Finds out what `<img>` elements ask for, sends for it, and has those
+    /// told that know.
+    pub(crate) fn mind_pictures(&mut self) {
+        if !self.services.borrow().pictures.has_news() {
+            return;
+        }
+        let blobs = {
+            let services = &mut *self.services.borrow_mut();
+            let page = services.page.security.clone();
+            self.js.with_document(|doc| services.look_at_pictures(doc, &self.cx, &page, Vec::new()));
+            services.pictures.take_blobs()
+        };
+        for url in blobs {
+            let known = Url::parse(&url).is_ok_and(|u| self.security.allows_blob(&u));
+            let blob = if known { self.js.blob(&url) } else { None };
+            let services = &mut *self.services.borrow_mut();
+            let store = services.canvases.borrow().images.clone();
+            let image = blob.and_then(|b| images::add(&store, images::Body { bytes: b.bytes, readable: true }).ok());
+            services.pictures.landed(&url, image);
+        }
+        let services = &mut *self.services.borrow_mut();
+        self.js.with_document(|doc| services.pictures.send(doc, |to| pictures::may_ask(&self.security, to)));
+        if !services.pictures.live {
+            let jobs = services.pictures.take_jobs();
+            if !jobs.is_empty() {
+                crate::warm::send_late(jobs, &self.orders.client, &self.orders.budget, &self.security, &self.opts, &self.orders.wake);
             }
-        });
-        self.send_for_drawn();
+        }
+        for id in services.pictures.take_loose() {
+            services.canvases.borrow().images.remove(id);
+        }
+        let ready = services.pictures.take_ready();
+        if !services.pictures.live {
+            ready.iter().filter(|r| r.1).for_each(|r| services.show_picture(r.0));
+        }
+        self.answers.extend(ready.into_iter().map(|(node, loaded)| Answer::Picture(node, loaded)));
     }
 
-    /// Sends for the pictures that script wants to draw.
-    fn send_for_drawn(&mut self) {
-        let ready = self.services.borrow_mut().pictures.take_ready();
-        self.answers.extend(ready.into_iter().map(|(node, loaded)| Answer::Picture(node, loaded)));
-        let wanted = self.services.borrow_mut().pictures.take_wanted();
-        for (node, url) in wanted {
-            let request = Url::parse(&url).ok().filter(|u| allowed(&self.page_url, u)).filter(|_| self.opts.load_images);
-            let Some(target) = request else {
-                self.picture_arrived(node, &url, None);
-                continue;
-            };
-            let request = self.js.with_document(|doc| SubresourceRequest::of_element(target, Destination::Image, doc, node));
-            let key = canvas::key(&url, request.mode == RequestMode::Cors);
-            let known = self.services.borrow().pictures.by_url.get(&key).copied();
-            match known {
-                Some(image) => self.picture_arrived(node, &url, Some(image)),
-                None => {
-                    let (_, job) = images::image_job(request, &self.opts);
-                    self.submit(Tag::Picture(node, url, key), job);
+    /// Takes the pictures that have arrived for a captured page. Returns
+    /// whether there were any.
+    fn read_pictures(&mut self) -> bool {
+        if self.services.borrow().pictures.live {
+            return false;
+        }
+        let mut arrived = Vec::new();
+        self.orders.budget.with_early(|early| {
+            let Some(early) = early else { return };
+            while let Some((asset, result)) = early.fetcher.next(Duration::ZERO) {
+                match asset {
+                    images::Asset::Image(key) => {
+                        early.images.retain(|i| *i != key);
+                        arrived.push((key, result));
+                    }
+                    // Until a rule asks for it.
+                    images::Asset::EarlyFont(url) => drop(early.fonts.arrived(&url, result.map(|b| b.bytes))),
+                    _ => {}
                 }
             }
+        });
+        let any = !arrived.is_empty();
+        for (key, result) in arrived {
+            let services = &mut *self.services.borrow_mut();
+            let store = services.canvases.borrow().images.clone();
+            let image = result.and_then(|body| images::add(&store, body));
+            if let Err(message) = &image {
+                let url = pictures::url_of(&key).chars().take(160).collect();
+                services.errors.push(ResourceError { url, kind: ResourceKind::Image, message: message.clone() });
+            }
+            services.pictures.landed(&key, image.ok());
         }
-    }
-
-    /// Tells the element about its picture.
-    fn picture_arrived(&mut self, node: NodeId, url: &str, image: Option<LoadedImage>) {
-        if image.is_some() {
-            self.services.borrow_mut().show_picture(node);
+        if any {
+            self.mind_pictures();
         }
-        if self.services.borrow_mut().pictures.arrived(node, url, image) {
-            self.answers.push_back(Answer::Picture(node, image.is_some()));
-        }
+        any
     }
 
     /// Whether something may arrive for scripts.
@@ -1559,7 +1528,7 @@ impl Driver {
     fn pending_before_load(&self) -> bool {
         let waiting = |s: &Script| s.when == When::Async && !matches!(s.source, Source::Done);
         self.loading.as_ref().is_some_and(Loading::is_busy)
-            || self.services.borrow().pictures.is_waiting()
+            || { let p = &self.services.borrow().pictures; p.is_waiting() || p.has_news() }
             || self.services.borrow().frames.is_loading()
             || self.answers.iter().any(|a| matches!(a, Answer::Frame(_) | Answer::Picture(..)))
             || self.orders.in_flight > 0
@@ -1687,15 +1656,20 @@ impl Driver {
             }
             let Some(styles) = &services.boxes.styles else { return };
             let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
-            jobs.retain(|j| !services.tried.urls.contains(j.1.request.url.as_str()));
-            crate::warm::send_late(jobs, &orders.client, &orders.budget, page, &opts);
+            jobs.retain(|j| match &j.0 {
+                images::Asset::Image(key) => !services.tried.urls.contains(key) && services.pictures.begin(key),
+                _ => !services.tried.urls.contains(j.1.request.url.as_str()),
+            });
+            crate::warm::send_late(jobs, &orders.client, &orders.budget, page, &opts, &orders.wake);
         });
     }
 
     fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed>> {
-        self.js.watchdog().arm(Instant::now() + Duration::from_millis(200));
+        self.js.watchdog().arm(Duration::from_millis(200));
         self.js.hide_unslotted();
-        self.js.watchdog().disarm();
+        if self.js.watchdog().disarm().interrupted {
+            self.js.clear_interrupt();
+        }
         self.drain_mutations();
         // V8 can only do it while the scripts are there.
         // They are written once the services are gone.

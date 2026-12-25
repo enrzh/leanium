@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -31,13 +31,13 @@ use crate::moving::{Moving, Sight};
 use crate::page::{PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
-use crate::scene::{MovingLayer, Scene};
+use crate::scene::{MovingLayer, Scene, Spot};
 use crate::scroll::Scroll;
 use crate::stats::{FrameSample, FrameStats};
 use crate::threads::Threads;
 use crate::tiles::{
-    ahead, budget_for, compose_layer, compose_page, tile_cost, visible, Frame, Gaps, Pixels, PxRect, Tile, TileCache,
-    TileKey,
+    ahead, budget_for, changes, compose_layer, compose_page, joined, tile_cost, visible, Frame, Gaps, Image, Mark, Pixels, PxRect,
+    Tile, TileCache, TileKey,
 };
 #[cfg(feature = "gpu")]
 use crate::tiles::TILE;
@@ -46,6 +46,13 @@ use crate::urlbar::{interpret, LineEdit, Motion};
 
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
+/// A key that is held down is heard of again before that.
+const KEY_HELD: Duration = Duration::from_secs(3);
+/// What is seen of a key before the window has it comes to the window by then, if
+/// no input method keeps it.
+const KEY_COMES: Duration = Duration::from_millis(500);
+/// Texts of a composition, and keys that are down, that are remembered.
+const REMEMBERED: usize = 32;
 /// Sizes that follow each other within this time are one movement.
 const RESIZING: Duration = Duration::from_millis(50);
 /// Time for pressing the keys that delete browsing data once more.
@@ -140,10 +147,14 @@ pub struct Options {
     pub saved: Saved,
 }
 
+/// Leads nowhere. What is mistyped in a test does not leave the machine; the
+/// program says where else to look.
+pub const NO_SEARCH: &str = "http://127.0.0.1:9/?q=%s";
+
 impl Default for Options {
     fn default() -> Self {
         Options {
-            search_url: "https://html.duckduckgo.com/html/?q=%s".into(),
+            search_url: NO_SEARCH.into(),
             load_images: true,
             http_cache_bytes: 8 << 20,
             console: false,
@@ -533,9 +544,66 @@ impl Tiles {
 
 /// The debug panel as drawn last.
 struct Panel {
-    pixels: PageVec<u32>,
-    size: (u32, u32),
+    picture: Above,
     drawn: Instant,
+}
+
+/// Something small that lies above the page.
+struct Above {
+    at: (i32, i32),
+    pixels: PageVec<u32>,
+    width: u32,
+    id: u64,
+}
+
+impl Above {
+    fn new(at: (i32, i32), pixels: PageVec<u32>, width: u32) -> Above {
+        let id = Image::of(&pixels, width).id;
+        Above { at, pixels, width, id }
+    }
+
+    fn draw(&self, f: &mut Frame, area: PxRect) {
+        f.blend(self.at.0, self.at.1, Image { pixels: &self.pixels, width: self.width, id: self.id }, area);
+    }
+}
+
+/// What the last frames looked like.
+#[derive(Default)]
+struct Drawn {
+    whole: PxRect,
+    marks: Vec<Mark>,
+    /// What each of them changed, the last one first.
+    changes: VecDeque<Vec<PxRect>>,
+}
+
+impl Drawn {
+    /// More than there are surfaces in turn.
+    const FRAMES: usize = 8;
+
+    /// Adds a frame, one that looks like the one before only if `always`.
+    /// Returns whether it looks different.
+    fn add(&mut self, whole: PxRect, marks: Vec<Mark>, always: bool) -> bool {
+        // Of the first one nobody has seen anything.
+        let first = self.whole != whole || self.changes.is_empty();
+        if first {
+            *self = Drawn { whole, ..Drawn::default() };
+        }
+        let new = changes(&self.marks, &marks);
+        let differs = first || !new.is_empty();
+        self.marks = marks;
+        if !differs && !always {
+            return false;
+        }
+        self.changes.truncate(Self::FRAMES - 1);
+        self.changes.push_front(new);
+        differs
+    }
+
+    /// What is different from `age` frames ago; `None` if all of it can be.
+    fn since(&self, age: usize) -> Option<Vec<PxRect>> {
+        let of = (1..=self.changes.len()).contains(&age).then(|| self.changes.range(..age))?;
+        Some(joined(of.flatten().copied()))
+    }
 }
 
 /// Memory of one tab, for the debug panel and statistics.
@@ -562,6 +630,15 @@ fn again(url: String, space: Option<AddressSpace>, led: Option<&Initiator>, cach
     let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https") || sandbox.is_some());
     let initiator = target.zip(space).map(|(u, s)| Initiator { sandbox, ..Initiator::again(u, s) });
     Navigation { url, initiator, cache_mode, ..Navigation::default() }
+}
+
+/// The search in a page.
+struct Find {
+    page: PageId,
+    edit: LineEdit,
+    /// The keyboard is there.
+    focused: bool,
+    found: Found,
 }
 
 /// Who wants a page that is on its way.
@@ -612,8 +689,11 @@ pub struct Browser {
     choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
     /// The page that fills the screen, and the name of the document in it.
     full: Option<(PageId, FullscreenName)>,
-    /// Escape has ended that and is still down.
-    escaped: bool,
+    /// Escape has ended that and was still down then. The release may never come.
+    escaped: Option<Instant>,
+    /// The keys whose press a page has got, with that page. It gets the release of
+    /// no others.
+    down: Vec<(PageId, Key)>,
     /// The window has the keyboard.
     in_front: bool,
     /// Since when it has shown this tab without a break.
@@ -624,8 +704,13 @@ pub struct Browser {
     toolbar: Toolbar,
     toolbar_dirty: bool,
     dirty: bool,
+    drawn: Drawn,
     edit: LineEdit,
     focused: bool,
+    /// The search in the page, while it is open.
+    find: Option<Find>,
+    /// What was looked for last.
+    sought: String,
     hover: Option<Zone>,
     pointer: (f32, f32),
     /// The button that went down in the page, and with which modifiers.
@@ -642,6 +727,8 @@ pub struct Browser {
     uncomposed: bool,
     /// What the input method has sent last, until it is done.
     preedit: String,
+    /// What it was before. An input method may go back to that by itself.
+    composed_before: Vec<String>,
     /// When the page was moved for a frame that is not drawn yet.
     ticked: Option<Instant>,
     /// How often the page was moved.
@@ -761,7 +848,10 @@ impl Browser {
             keeper,
             choosing: None,
             full: None,
-            escaped: false,
+            escaped: None,
+            down: Vec::new(),
+            find: None,
+            sought: String::new(),
             in_front: true,
             in_front_since: Instant::now(),
             downloads,
@@ -778,6 +868,7 @@ impl Browser {
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
             dirty: true,
+            drawn: Drawn::default(),
             edit: LineEdit::default(),
             focused: false,
             hover: None,
@@ -790,6 +881,7 @@ impl Browser {
             composing: None,
             uncomposed: false,
             preedit: String::new(),
+            composed_before: Vec::new(),
             ticked: None,
             ticks: 0,
             on_bar: false,
@@ -1209,8 +1301,9 @@ impl Browser {
         }
         let area = PxRect::new(0, 0, area.w, area.h);
         let mut pixels = PageVec::<u32>::zeroed(area.w as usize * area.h as usize);
-        let mut f = Frame { pixels: &mut pixels, width: area.w, height: area.h };
-        compose(&mut f, area, &mut self.tiles, &s.info, view);
+        let mut f = Frame::new(&mut pixels, area.w, area.h);
+        let seen = Seen::new(&mut self.tiles, &s.info, view);
+        compose(&mut f, area, &self.tiles, &s.info, &seen);
         t.picture = Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)));
     }
 
@@ -1528,12 +1621,98 @@ impl Browser {
         self.full.as_ref().filter(|f| f.0 == page).map(|f| &f.1)
     }
 
+    /// How the search in the page stands, if it is open.
+    pub fn found(&self) -> Option<Found> {
+        self.find.as_ref().map(|f| f.found)
+    }
+
+    /// Opens the search in the page, or goes back to its field.
+    fn start_find(&mut self) {
+        let Some(page) = self.shown().map(|s| s.page.id) else { return };
+        if self.focused {
+            self.focused = false;
+            self.sync_address();
+        }
+        self.composing = None;
+        self.choose(None);
+        self.toolbar_dirty = true;
+        if let Some(f) = self.find.as_mut().filter(|f| f.page == page) {
+            f.focused = true;
+            f.edit.select_all();
+            return;
+        }
+        let mut edit = LineEdit::default();
+        edit.set(&self.sought);
+        edit.select_all();
+        self.find = Some(Find { page, edit, focused: true, found: Found::default() });
+        self.look_for();
+    }
+
+    /// The marks go, and what was typed is kept for the next time.
+    fn end_find(&mut self) {
+        let Some(f) = self.find.take() else { return };
+        self.composing = None;
+        self.sought = f.edit.text().to_owned();
+        self.toolbar_dirty = true;
+        if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == f.page) {
+            s.page.send(Command::Find(String::new()));
+        }
+    }
+
+    /// Has the page look for what is in the field.
+    fn look_for(&mut self) {
+        let Some(f) = &self.find else { return };
+        if let Some(s) = self.shown().filter(|s| s.page.id == f.page) {
+            s.page.send(Command::Find(f.edit.text().to_owned()));
+        }
+        self.toolbar_dirty = true;
+    }
+
+    fn find_next(&mut self, back: bool, now: Instant) {
+        if self.find.is_none() {
+            return self.start_find();
+        }
+        self.act(now);
+        if let Some(s) = self.shown_mut() {
+            s.target = None;
+            s.page.send(Command::FindNext { back });
+        }
+    }
+
+    fn finds(&self) -> bool {
+        self.find.as_ref().is_some_and(|f| f.focused)
+    }
+
+    /// Whether the keyboard is in a field of the browser.
+    fn in_field(&self) -> bool {
+        self.focused || self.finds()
+    }
+
+    fn find_key(&mut self, key: &Key, mods: Mods, now: Instant) {
+        match key {
+            Key::Enter => return self.find_next(mods.shift, now),
+            Key::Escape => return self.end_find(),
+            _ => {}
+        }
+        let Some(f) = &mut self.find else { return };
+        let before = f.edit.text().to_owned();
+        type_into(&mut f.edit, key, mods);
+        self.toolbar_dirty = true;
+        if f.edit.text() != before {
+            self.look_for();
+        }
+    }
+
     /// The window got the keyboard, or lost it. Without it, no page can begin
     /// to fill the screen.
     pub fn set_in_front(&mut self, on: bool) {
         self.in_front = on;
         self.in_front_since = Instant::now();
-        self.escaped &= on;
+        self.escaped.take_if(|_| !on);
+        if !on {
+            // The releases go to others.
+            self.down.clear();
+        }
     }
 
     /// Nothing fills the screen any more. The page is told, not asked, and
@@ -1553,7 +1732,7 @@ impl Browser {
     /// in the page it was in.
     fn ask_fullscreen(&mut self, index: usize, from_loading: bool, ask: FullscreenAsk, now: Instant) {
         let chooses = self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1);
-        let free = index == self.active && self.in_front && !self.focused && !chooses;
+        let free = index == self.active && self.in_front && !self.in_field() && !chooses;
         let Some(t) = self.tabs.get_mut(index) else { return };
         let quiet = t.loading.is_none();
         if from_loading {
@@ -1674,6 +1853,10 @@ impl Browser {
         if self.full.is_some() && self.fullscreen().is_none() {
             // Its page is gone.
             self.leave_fullscreen();
+        }
+        if self.find.as_ref().is_some_and(|f| self.shown().is_none_or(|s| s.page.id != f.page)) {
+            // Its page is not in front any more.
+            self.end_find();
         }
         // Before the inbox, so that all events of these commands are in it.
         let done = self.shown().map(|s| (s.page.id, s.page.done()));
@@ -2105,6 +2288,13 @@ impl Browser {
                 }
             }
             Update::Evaluated(result) => self.evaluated = Some(result),
+            Update::Found(found) => {
+                let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
+                if let Some(f) = self.find.as_mut().filter(|f| Some(f.page) == page) {
+                    f.found = found;
+                    self.toolbar_dirty = true;
+                }
+            }
             Update::Contains(yes) => self.contains = Some(yes),
             _ => {}
         }
@@ -2286,10 +2476,24 @@ impl Browser {
             (None, Some(Loading { info: Some(i), scroll, .. })) => view_of(i, *scroll, area),
             _ => PxRect::default(),
         };
-        for (key, tile) in new {
+        // What is on screen in the place of a new one, which may look the same:
+        // a canvas is often drawn on again without a difference.
+        let older: Vec<(TileKey, TileKey)> = match t.shown.as_ref().filter(|_| !new.is_empty()) {
+            Some(s) => {
+                let spots = s.info.scene.spots(&visible(view, s.info.content_px)).into_iter().filter_map(|p| Some((p.key?, p.before?)));
+                let layers = s.info.scene.layers().into_iter().flatten().filter_map(|(_, key, before)| Some((key, before?)));
+                spots.chain(layers).collect()
+            }
+            None => Vec::new(),
+        };
+        for (key, mut tile) in new {
             // It may have been asked for so long ago that nobody needs it.
             if !self.tiles.keep.contains(&key) {
                 continue;
+            }
+            if let Some((_, old)) = older.iter().find(|o| o.0 == key) {
+                let old = if key.is_layer() { self.tiles.layers.get(old) } else { self.tiles.cache.get(old) };
+                old.inspect(|old| TileCache::name(old, &mut tile));
             }
             // One that is here already was painted without its images.
             let known = self.tiles.cache.contains(&key) || self.tiles.layers.contains_key(&key);
@@ -2564,6 +2768,11 @@ impl Browser {
             return true;
         }
         let zone = self.zone_at(x, y);
+        if zone != Some(Zone::UrlBar) {
+            if let Some(f) = &mut self.find {
+                self.toolbar_dirty |= std::mem::take(&mut f.focused);
+            }
+        }
         if zone != Some(Zone::UrlBar) && self.focused {
             self.focused = false;
             self.sync_address();
@@ -2590,6 +2799,17 @@ impl Browser {
             Some(Zone::Forward) => self.traverse(1, now),
             Some(Zone::Reload) if self.loading() => self.stop(),
             Some(Zone::Reload) => self.reload(mods.shift, now),
+            Some(Zone::UrlBar) if self.find.is_some() => {
+                let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+                if ui::on_end_of_find(width, x, y) {
+                    self.end_find();
+                } else if let Some(f) = &mut self.find {
+                    let at = self.toolbar.offset_at(&f.edit, x);
+                    f.edit.place(at, mods.shift && f.focused);
+                    f.focused = true;
+                    self.toolbar_dirty = true;
+                }
+            }
             Some(Zone::UrlBar) if self.focused => {
                 let at = self.toolbar.offset_at(&self.edit, x);
                 self.edit.place(at, mods.shift);
@@ -2751,6 +2971,7 @@ impl Browser {
 
     fn focus_address(&mut self) {
         self.leave_fullscreen();
+        self.end_find();
         self.composing = None;
         self.choose(None);
         self.focused = true;
@@ -2760,10 +2981,25 @@ impl Browser {
 
     /// A key press. Returns false if the last tab was closed.
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        self.press_key(key, mods, false, now)
+    }
+
+    /// Whether Escape has just ended fullscreen. `again` says that a key which is
+    /// down has come again.
+    fn is_escaping(&self, again: bool, now: Instant) -> bool {
+        let time = if again { KEY_HELD } else { KEY_COMES };
+        self.escaped.is_some_and(|at| now.saturating_duration_since(at) < time)
+    }
+
+    fn press_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
+        if !again {
+            // The release may have gone elsewhere.
+            self.down.retain(|d| d.1 != *key);
+        }
         // The page does not see this one, so it cannot keep the user in.
-        if *key == Key::Escape && (self.escaped || self.fullscreen().is_some()) {
-            self.escaped = true;
+        if *key == Key::Escape && (self.is_escaping(again, now) || self.fullscreen().is_some()) {
+            self.escaped = Some(now);
             self.escape();
             return true;
         }
@@ -2771,12 +3007,24 @@ impl Browser {
             self.leave_fullscreen();
             return open;
         }
-        if self.focused {
+        if self.finds() {
+            self.find_key(key, mods, now);
+        } else if self.focused {
             self.edit_key(key, mods, now);
         } else {
             self.page_key(key, mods, now);
         }
         true
+    }
+
+    /// Escape went down, whoever keeps it: an input method may want the first one
+    /// for its list. In fullscreen the user is out at once. The press and the
+    /// release may still come here, and do nothing more.
+    pub fn escape_seen(&mut self) {
+        if self.fullscreen().is_some() {
+            self.escaped = Some(Instant::now());
+            self.escape();
+        }
     }
 
     /// Out of fullscreen, and of what an input method is at.
@@ -2791,7 +3039,7 @@ impl Browser {
     /// A key that is still down comes again. For pages that is no new click.
     pub fn key_again(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         let before = self.shown().and_then(|s| s.touched);
-        let open = self.key(key, mods, now);
+        let open = self.press_key(key, mods, true, now);
         if let Some(s) = self.shown_mut() {
             s.touched = s.touched.and(before);
         }
@@ -2800,27 +3048,32 @@ impl Browser {
 
     /// A key was released.
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
-        if *key == Key::Escape && std::mem::take(&mut self.escaped) {
-            return;
-        }
-        if *key == Key::Escape && self.fullscreen().is_some() {
+        self.release(key, key, mods);
+    }
+
+    /// The same for a key that may have been another one when it was pressed, as
+    /// Shift was down then.
+    pub fn release(&mut self, pressed: &Key, key: &Key, mods: Mods) {
+        if *key == Key::Escape && self.escaped.take().is_none() && self.fullscreen().is_some() {
             // An input method has kept the press for itself.
             return self.escape();
         }
-        if let Some(s) = self.shown().filter(|s| !self.focused && (s.live.listens.keys || s.heard < s.acting)) {
+        let Some(at) = self.down.iter().position(|d| d.1 == *pressed) else { return };
+        let (page, _) = self.down.swap_remove(at);
+        if let Some(s) = self.shown().filter(|s| s.page.id == page && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
         }
     }
 
     /// Whether typed text goes into a field, so that an input method is of use.
     pub fn takes_text(&self) -> bool {
-        self.focused || self.shown().is_some_and(|s| s.live.listens.editing)
+        self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
     /// method. It is the pointer if nobody knows.
     pub fn caret(&self) -> Rect {
-        let over = self.shown().filter(|_| !self.focused).map(|s| (&s.live.overlay, s.scroll.offset()));
+        let over = self.shown().filter(|_| !self.in_field()).map(|s| (&s.live.overlay, s.scroll.offset()));
         match over.and_then(|(o, scroll)| Some((o.caret?, if o.fixed { (0.0, 0.0) } else { scroll }))) {
             Some((r, (dx, dy))) => Rect::new(r.x - dx, r.y - dy + ui::HEIGHT, r.width, r.height),
             None => Rect::new(self.pointer.0.max(0.0), self.pointer.1.max(0.0), 1.0, 20.0),
@@ -2850,16 +3103,27 @@ impl Browser {
 
     fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool, now: Instant) {
         // The end of it may come by itself, without any key.
-        let acts = !text.is_empty() && text != self.preedit;
-        self.preedit.clear();
+        let before = text == self.preedit || self.composed_before.iter().any(|b| b == text);
+        let acts = !text.is_empty() && !before && !self.is_escaping(true, now);
+        let last = std::mem::take(&mut self.preedit);
+        if done && !text.is_empty() {
+            self.composed_before.clear();
+        } else if !last.is_empty() && !self.composed_before.contains(&last) {
+            self.composed_before.truncate(REMEMBERED - 1);
+            self.composed_before.insert(0, last);
+        }
         if !done {
             self.preedit.push_str(text);
         }
-        if self.focused {
-            let old = self.composing.take().flatten().unwrap_or_else(|| self.edit.selection());
-            let new = self.edit.replace(old, text, caret);
+        if self.in_field() {
+            let edit = self.find.as_mut().filter(|f| f.focused).map_or(&mut self.edit, |f| &mut f.edit);
+            let old = self.composing.take().flatten().unwrap_or_else(|| edit.selection());
+            let new = edit.replace(old, text, caret);
             self.composing = (!done).then_some(Some(new));
             self.toolbar_dirty = true;
+            if self.finds() {
+                self.look_for();
+            }
             return;
         }
         self.composing = (!done).then_some(None);
@@ -2875,7 +3139,7 @@ impl Browser {
     fn shortcut(&mut self, key: &Key, mods: Mods, now: Instant) -> Option<bool> {
         let count = self.tabs.len().max(1);
         // In a text field these move by words.
-        let editing = self.focused || self.shown().is_some_and(|s| s.live.listens.editing);
+        let editing = self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing);
         match key {
             Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
             Key::F(12) => {
@@ -2896,6 +3160,8 @@ impl Browser {
             Key::Right if mods.alt && !editing => self.traverse(1, now),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
+                "f" => self.start_find(),
+                "g" => self.find_next(mods.shift, now),
                 "t" => self.open_tab("about:newtab", false, now),
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
@@ -2916,34 +3182,13 @@ impl Browser {
     }
 
     fn edit_key(&mut self, key: &Key, mods: Mods, now: Instant) {
-        let word = mods.word();
-        let line = cfg!(target_os = "macos") && mods.meta;
-        let left = if line {
-            Motion::Start
-        } else if word {
-            Motion::WordLeft
-        } else {
-            Motion::Left
-        };
-        let right = if line {
-            Motion::End
-        } else if word {
-            Motion::WordRight
-        } else {
-            Motion::Right
-        };
         match key {
-            Key::Text(t) if mods.primary() => match t.to_lowercase().as_str() {
-                "a" => self.edit.select_all(),
-                "c" => clipboard::write(self.copied()),
-                "x" => {
-                    clipboard::write(self.copied());
+            Key::Text(t) if mods.primary() && matches!(t.to_lowercase().as_str(), "c" | "x") => {
+                clipboard::write(self.copied());
+                if t.eq_ignore_ascii_case("x") {
                     self.edit.insert("");
                 }
-                "v" => self.edit.insert(&clipboard::read()),
-                _ => {}
-            },
-            Key::Text(t) if !mods.ctrl => self.edit.insert(t),
+            }
             Key::Enter => {
                 if let Some(url) = interpret(self.meant(), &self.options.search_url) {
                     self.navigate(&url, now);
@@ -2953,13 +3198,7 @@ impl Browser {
                 self.focused = false;
                 self.sync_address();
             }
-            Key::Backspace => self.edit.delete(left),
-            Key::Delete => self.edit.delete(right),
-            Key::Left => self.edit.move_caret(left, mods.shift),
-            Key::Right => self.edit.move_caret(right, mods.shift),
-            Key::Home | Key::Up => self.edit.move_caret(Motion::Start, mods.shift),
-            Key::End | Key::Down => self.edit.move_caret(Motion::End, mods.shift),
-            _ => {}
+            _ => type_into(&mut self.edit, key, mods),
         }
         self.toolbar_dirty = true;
     }
@@ -2998,6 +3237,11 @@ impl Browser {
         let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
         let paste = pastes.then(clipboard::read);
         s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
+        let press = (s.page.id, key.clone());
+        if !self.down.contains(&press) {
+            self.down.truncate(REMEMBERED - 1);
+            self.down.insert(0, press);
+        }
         match key {
             Key::Escape => self.act(now),
             _ if key.is_modifier() => {}
@@ -3079,11 +3323,68 @@ impl Browser {
 
     /// Composes the window contents. `pixels` has the size of the window.
     pub fn draw(&mut self, pixels: &mut [u32], now: Instant) {
+        self.draw_on(pixels, self.size.0 as usize, 0, now);
+    }
+
+    /// The same for pixels that still show what the window looked like `age`
+    /// frames ago, with `stride` of them from one row to the next: only what
+    /// looks different since is drawn. 0 if nobody knows what they show.
+    /// Returns whether the window looks different from the last frame.
+    pub fn draw_on(&mut self, pixels: &mut [u32], stride: usize, age: usize, now: Instant) -> bool {
+        self.draw_frame(now, true, || Ok::<_, ()>((pixels, stride, age))) == Ok(true)
+    }
+
+    /// Draws a frame if the window looks different from the last one, and
+    /// returns whether it does. Only then `canvas` is asked for the pixels, the
+    /// stride and the age, as in [`draw_on`](Self::draw_on), and only then the
+    /// frame counts for the age of others.
+    pub fn draw_if_new<'p, E>(&mut self, now: Instant, canvas: impl FnOnce() -> Result<(&'p mut [u32], usize, usize), E>) -> Result<bool, E> {
+        self.draw_frame(now, false, canvas)
+    }
+
+    fn draw_frame<'p, E>(&mut self, now: Instant, always: bool, canvas: impl FnOnce() -> Result<(&'p mut [u32], usize, usize), E>) -> Result<bool, E> {
         let (w, h) = self.size;
-        if pixels.len() != w as usize * h as usize {
-            return;
-        }
         self.ticked = None;
+        let above = self.prepare(now);
+        self.dirty = false;
+        let area = self.page_area();
+        let shown = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()).filter(|_| self.showing == Showing::Page);
+        let seen = shown.map(|s| Seen::new(&mut self.tiles, &s.info, view_of(&s.info, s.scroll.offset(), area)));
+        // What there is to draw is asked first, by the same code that draws it.
+        let (w, h) = (w as i32, h as i32);
+        let mut marks = Vec::with_capacity(self.drawn.marks.len());
+        self.gaps = self.paint(&mut Frame::marking(&mut marks, w, h), seen.as_ref(), &above, now);
+        // Something has come near, or has become much larger.
+        let blurred = self.shown().zip(seen.as_ref()).is_some_and(|(s, seen)| self.tiles.moving.is_blurred(&seen.moving, &sight_of(&s.info, seen.view)));
+        let whole = PxRect::new(0, 0, w, h);
+        let differs = self.drawn.add(whole, marks, always);
+        if differs || always {
+            let room = |c: &(&mut [u32], usize, usize)| c.1 >= w as usize && c.0.len() >= c.1 * h as usize;
+            match canvas() {
+                Ok(c) if room(&c) => {
+                    let (pixels, stride, age) = c;
+                    for part in self.drawn.since(age).unwrap_or_else(|| vec![whole]) {
+                        self.paint(&mut Frame::part(pixels, stride, part), seen.as_ref(), &above, now);
+                    }
+                }
+                // Nobody has seen this frame, so the next one is different.
+                Ok(_) => self.drawn = Drawn::default(),
+                Err(e) => {
+                    self.drawn = Drawn::default();
+                    return Err(e);
+                }
+            }
+        }
+        if blurred {
+            self.refresh_tiles();
+        }
+        Ok(differs)
+    }
+
+    /// Brings up to date what is drawn in one piece, and returns those pieces
+    /// that lie above the page.
+    fn prepare(&mut self, now: Instant) -> Vec<Above> {
+        let w = self.size.0;
         if std::mem::take(&mut self.toolbar_dirty) {
             let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
@@ -3098,39 +3399,26 @@ impl Browser {
                 loading: self.loading(),
                 edit: &self.edit,
                 focused: self.focused,
+                find: self.find.as_ref().map(|f| ui::FindState { edit: &f.edit, focused: f.focused, found: f.found }),
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
-        self.dirty = false;
         let area = self.page_area();
-        let mut f = Frame {
-            pixels,
-            width: w as i32,
-            height: h as i32,
-        };
-        let bounds = f.bounds();
-
-        self.gaps = Gaps::default();
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let mut above = Vec::new();
         self.showing = Showing::Page;
-        self.tiles.moving.begin();
         if let Some(t) = self.tabs.get_mut(self.active) {
             let view = t.shown.as_ref().map(|s| view_of(&s.info, s.scroll.offset(), area));
             let whole = t.shown.as_ref().zip(view).is_some_and(|(s, v)| self.tiles.complete(&s.info, v));
             // The picture is of use until the page is painted or was scrolled.
             let same = |p: &Picture| !whole && view.is_none_or(|v| p.scroll == (v.x, v.y));
             t.picture = t.picture.take().filter(same);
-            if t.picture.as_ref().is_some_and(|p| p.draw(&mut f, area)) {
-                self.gaps.missing = 1;
+            if t.picture.as_ref().is_some_and(|p| p.can_draw(area)) {
                 self.showing = Showing::Picture;
-            } else if let Some((s, view)) = t.shown.as_ref().zip(view) {
-                self.gaps = compose(&mut f, area, &mut self.tiles, &s.info, view);
-                draw_overlay(&mut f, area, (view.x, view.y), &s.live.overlay, self.scale);
-                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), self.scale, |r, c| f.blend_rect(r, area, c));
-            } else {
-                f.fill(area, bounds, 0xffff_ffff);
+            } else if t.shown.is_none() {
                 self.showing = Showing::Nothing;
                 if t.waits() {
                     let note = match (t.wake == Wake::Guilty, t.url().is_empty()) {
@@ -3141,39 +3429,55 @@ impl Browser {
                     };
                     let (pixels, size) = self.toolbar.panel(&[note.into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
-                    f.blend(area.x + at(area.w, size.0), area.y + at(area.h, size.1), &pixels, size.0, area);
+                    above.push(Above::new((area.x + at(area.w, size.0), area.y + at(area.h, size.1)), pixels, size.0));
                 }
             }
-        } else {
-            f.fill(area, bounds, 0xffff_ffff);
         }
-
-        self.tiles.moving.end();
-        // Something has come near, or has become much larger.
-        let blurred = self.shown().is_some_and(|s| {
-            let view = view_of(&s.info, s.scroll.offset(), area);
-            self.tiles.moving.is_blurred(&moving_in(&s.info, view), &sight_of(&s.info, view))
-        });
-        if blurred {
-            self.refresh_tiles();
-        }
-
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
             if let Some(p) = &s.live.popup {
                 let (pixels, size) = self.toolbar.list(&p.options, s.live.marked, rows, r.width, self.scale);
-                let px = |v: f32| (v * self.scale).round() as i32;
-                f.blend(px(r.x), px(r.y), &pixels, size.0, area);
+                above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
             }
         }
-
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
-            let px = |v: f32| (v * self.scale).round() as i32;
-            f.blend(px(x), px(y), &pixels, size.0, area);
+            above.push(Above::new((px(x), px(y)), pixels, size.0));
         }
+        let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);
+        if self.panel_on && self.panel.as_ref().is_none_or(is_old) {
+            let (pixels, size) = self.toolbar.panel(&self.panel_lines(), self.scale);
+            let gap = (12.0 * self.scale) as i32;
+            let picture = Above::new((area.w - size.0 as i32 - gap, area.y + gap), pixels, size.0);
+            self.panel = Some(Panel { picture, drawn: now });
+        }
+        above
+    }
 
-        let (toolbar, size) = self.toolbar.pixels();
-        f.copy(0, 0, toolbar, size.0, bounds);
+    /// Draws a frame, or a part of it. Does the same each time with the same
+    /// arguments, which nothing may be asked beside that other threads change.
+    fn paint(&mut self, f: &mut Frame, seen: Option<&Seen>, above: &[Above], now: Instant) -> Gaps {
+        let area = self.page_area();
+        let bounds = f.bounds();
+        let mut gaps = Gaps::default();
+        match self.tabs.get(self.active) {
+            Some(t) if self.showing == Showing::Picture => {
+                if !t.picture.as_ref().is_some_and(|p| p.draw(f, area)) {
+                    f.fill(area, bounds, 0xffff_ffff);
+                }
+                gaps.missing = 1;
+            }
+            Some(Tab { shown: Some(s), .. }) => {
+                let view = view_of(&s.info, s.scroll.offset(), area);
+                gaps = seen.map_or(gaps, |seen| compose(f, area, &self.tiles, &s.info, seen));
+                draw_overlay(f, area, (view.x, view.y), &s.live.overlay, self.scale);
+                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), self.scale, |r, c| f.blend_rect(r, area, c));
+            }
+            _ => f.fill(area, bounds, 0xffff_ffff),
+        }
+        for a in above {
+            a.draw(f, area);
+        }
+        f.copy(0, 0, self.toolbar.pixels(), bounds);
         if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()) {
             // The loader reports no progress, so the bar shows time: it nears
             // its end but only reaches it when the page is there.
@@ -3184,34 +3488,13 @@ impl Browser {
                 0.05 + 0.75 * (1.0 - (-t / 1.5).exp())
             };
             let height = (2.0 * self.scale).round() as i32;
-            let bar = PxRect::new(0, area.y - height, (w as f32 * part) as i32, height);
+            let bar = PxRect::new(0, area.y - height, (self.size.0 as f32 * part) as i32, height);
             f.fill(bar, bounds, 0xff1a_73e8);
         }
-
-        if self.panel_on {
-            if self
-                .panel
-                .as_ref()
-                .is_none_or(|p| now.saturating_duration_since(p.drawn) > Duration::from_millis(250))
-            {
-                let (pixels, size) = self.toolbar.panel(&self.panel_lines(), self.scale);
-                self.panel = Some(Panel {
-                    pixels,
-                    size,
-                    drawn: now,
-                });
-            }
-            if let Some(p) = &self.panel {
-                let gap = (12.0 * self.scale) as i32;
-                f.blend(
-                    area.w - p.size.0 as i32 - gap,
-                    area.y + gap,
-                    &p.pixels,
-                    p.size.0,
-                    area,
-                );
-            }
+        if let Some(p) = self.panel.as_ref().filter(|_| self.panel_on) {
+            p.picture.draw(f, area);
         }
+        gaps
     }
 
     /// Like [`draw`](Self::draw), on the GPU. What is on screen for a moment
@@ -3239,14 +3522,14 @@ impl Browser {
             let mut pixels = vec![0; w as usize * h as usize];
             self.draw(&mut pixels, now);
             gpu.window(&pixels, (w, h));
-            let (toolbar, size) = self.toolbar.pixels();
-            gpu.toolbar(Some(toolbar), size);
+            let (toolbar, size) = (self.toolbar.pixels(), self.toolbar.size());
+            gpu.toolbar(Some(toolbar.pixels), size);
             return gpu.present();
         }
         self.dirty = false;
         self.gaps = Gaps::default();
         self.showing = Showing::Page;
-        let bar = self.toolbar.pixels().1;
+        let bar = self.toolbar.size();
         let scale = self.scale;
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.picture = None;
@@ -3280,13 +3563,6 @@ impl Browser {
         gpu.toolbar(None, bar);
         self.gaps = gaps;
         gpu.present()
-    }
-
-    /// What the last frame shows differently because parts of the page have
-    /// moved, in pixels of the window: the place of each before and after. A
-    /// surface that has an older frame needs those of all frames since.
-    pub fn moved(&self) -> &[PxRect] {
-        self.tiles.moving.damage()
     }
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
@@ -3378,29 +3654,44 @@ impl Browser {
     }
 }
 
-/// Draws what is painted of a page.
-fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, view: PxRect) -> Gaps {
-    let spots = info.scene.spots(&visible(view, info.content_px));
-    let Tiles { cache, layers, moving, .. } = tiles;
-    for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
-        cache.unpack(&key);
+/// What a scene shows in a view. The page changes scenes at any time, so all of
+/// one frame goes by the same.
+struct Seen {
+    view: PxRect,
+    spots: Vec<Spot>,
+    layers: Option<Vec<(PxRect, TileKey, Option<TileKey>)>>,
+    moving: Vec<MovingLayer>,
+}
+
+impl Seen {
+    fn new(tiles: &mut Tiles, info: &LayoutInfo, view: PxRect) -> Seen {
+        let spots = info.scene.spots(&visible(view, info.content_px));
+        for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
+            tiles.cache.unpack(&key);
+        }
+        Seen { view, spots, layers: info.scene.layers(), moving: moving_in(info, view) }
     }
-    let mut gaps = compose_page(f, area, cache, &spots, info.content_px, (view.x, view.y), info.background);
-    let all_moving = moving_in(info, view);
+}
+
+/// Draws what is painted of a page.
+fn compose(f: &mut Frame, area: PxRect, tiles: &Tiles, info: &LayoutInfo, seen: &Seen) -> Gaps {
+    let Tiles { cache, layers, moving, .. } = tiles;
+    let view = seen.view;
+    let mut gaps = compose_page(f, area, cache, &seen.spots, info.content_px, (view.x, view.y), info.background);
     let sight = Sight { area, ..sight_of(info, view) };
-    moving.draw(f, all_moving.iter().filter(|l| !l.fixed), &sight, |k| layers.get(k), &mut gaps);
-    let Some(all) = info.scene.layers() else {
+    moving.draw(f, seen.moving.iter().filter(|l| !l.fixed), &sight, |k| layers.get(k), &mut gaps);
+    let Some(all) = &seen.layers else {
         gaps.missing += 1;
         return gaps;
     };
     for (rect, key, before) in all {
-        gaps.stale += usize::from(before.is_some() && !layers.contains_key(&key));
-        match layers.get(&key).or_else(|| layers.get(&before?)) {
-            Some(tile) => compose_layer(f, area, rect, tile),
+        gaps.stale += usize::from(before.is_some() && !layers.contains_key(key));
+        match layers.get(key).or_else(|| layers.get(before.as_ref()?)) {
+            Some(tile) => compose_layer(f, area, *rect, tile),
             None => gaps.missing += 1,
         }
     }
-    moving.draw(f, all_moving.iter().filter(|l| l.fixed), &sight, |k| layers.get(k), &mut gaps);
+    moving.draw(f, seen.moving.iter().filter(|l| l.fixed), &sight, |k| layers.get(k), &mut gaps);
     gaps
 }
 
@@ -3426,6 +3717,35 @@ fn discard(t: &mut Tab, now: Instant) {
     }
 }
 
+/// What a key does in a field of the browser, besides Enter and Escape.
+fn type_into(edit: &mut LineEdit, key: &Key, mods: Mods) {
+    let word = mods.word();
+    let line = cfg!(target_os = "macos") && mods.meta;
+    let motion = |line_to, word_to, one| if line { line_to } else if word { word_to } else { one };
+    let left = motion(Motion::Start, Motion::WordLeft, Motion::Left);
+    let right = motion(Motion::End, Motion::WordRight, Motion::Right);
+    match key {
+        Key::Text(t) if mods.primary() => match t.to_lowercase().as_str() {
+            "a" => edit.select_all(),
+            "c" => clipboard::write(edit.selected()),
+            "x" => {
+                clipboard::write(edit.selected());
+                edit.insert("");
+            }
+            "v" => edit.insert(&clipboard::read()),
+            _ => {}
+        },
+        Key::Text(t) if !mods.ctrl => edit.insert(t),
+        Key::Backspace => edit.delete(left),
+        Key::Delete => edit.delete(right),
+        Key::Left => edit.move_caret(left, mods.shift),
+        Key::Right => edit.move_caret(right, mods.shift),
+        Key::Home | Key::Up => edit.move_caret(Motion::Start, mods.shift),
+        Key::End | Key::Down => edit.move_caret(Motion::End, mods.shift),
+        _ => {}
+    }
+}
+
 /// Draws selection, caret and focus ring of a page scrolled by `scroll`
 /// device pixels.
 fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32) {
@@ -3440,6 +3760,13 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut 
         let (x, y) = (edge(r.x), edge(r.y));
         PxRect::new(area.x + x - dx, area.y + y - dy, edge(r.right()) - x, edge(r.bottom()) - y)
     };
+    for (rects, color) in [(&o.found, 0x7066_5200), (&o.found_now, 0x9090_4400)] {
+        for r in rects {
+            // They do not follow a box that stays where it is.
+            let moved = if o.fixed { Rect::new(r.x - scroll.0 as f32 / scale, r.y - scroll.1 as f32 / scale, r.width, r.height) } else { *r };
+            rect(px(&moved), color);
+        }
+    }
     for r in &o.selection {
         rect(px(r), 0x5a09_2951);
     }
@@ -3555,7 +3882,7 @@ mod tests {
         let mut bar = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
         let painted = |bar: &Bar, now| {
             let mut pixels = vec![0u32; 220 * 220];
-            let mut f = Frame { pixels: &mut pixels, width: 220, height: 220 };
+            let mut f = Frame::new(&mut pixels, 220, 220);
             let all = f.bounds();
             bar_rects(bar, now, (10, 20), 2.0, |r, c| f.blend_rect(r, all, c));
             let count = pixels.iter().filter(|p| **p != 0).count();

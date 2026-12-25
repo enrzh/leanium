@@ -37,23 +37,29 @@ pub struct FullscreenAsk {
 
 /// Who fills the screen. Each is a host in ASCII, or a few words for a document
 /// without one; they do not come from the page.
+///
+/// Every document can cover the frames in it, so nothing is shown under the name
+/// of the one that has asked alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FullscreenName {
-    /// The page. It can cover any frame in it, so nothing is shown under the name
-    /// of a frame alone.
+    /// The page.
     pub page: String,
-    /// The document that has asked, if it is in a frame and of somebody else.
+    /// The outermost document on the way to the one that has asked, that one
+    /// included, that is of somebody else than the page.
     pub frame: Option<String>,
+    /// The one that has asked, which may be either of these.
+    pub asker: String,
 }
 
 impl FullscreenName {
-    fn new(page: String, asker: &str) -> FullscreenName {
-        let frame = (page != asker).then(|| asker.to_owned());
-        FullscreenName { page, frame }
+    fn new(page: String) -> FullscreenName {
+        FullscreenName { asker: page.clone(), page, frame: None }
     }
 
-    fn asker(self) -> String {
-        self.frame.unwrap_or(self.page)
+    /// The same as seen from the document around the first one.
+    fn within(self, page: String) -> FullscreenName {
+        let frame = if self.page == page { self.frame } else { Some(self.page) };
+        FullscreenName { page, frame, asker: self.asker }
     }
 }
 
@@ -72,7 +78,7 @@ pub enum FullscreenAnswer {
 #[derive(Clone, Debug)]
 struct Asked {
     number: u64,
-    name: String,
+    name: FullscreenName,
     node: NodeId,
     /// `node` is a frame, and the document in it with this number has asked.
     frame: Option<u64>,
@@ -85,8 +91,8 @@ struct Filler {
     /// The document in the frame that has asked, as in [`Asked`]. If another one
     /// is there, it is over.
     frame: Option<u64>,
-    /// Whose document it is: this one's name, or that of one in the frame.
-    name: String,
+    /// Whose document it is, seen from this one.
+    name: FullscreenName,
     /// How many of `Screen::top` lie below it.
     below: usize,
 }
@@ -107,7 +113,7 @@ pub(crate) struct Screen {
     /// The browser was asked, and does not know yet that nothing came of it.
     up: bool,
     /// The name that the browser shows, if that is known.
-    told: Option<String>,
+    told: Option<FullscreenName>,
 }
 
 impl Screen {
@@ -214,7 +220,7 @@ impl PageSession<'_> {
         }
         if let Some(node) = enter {
             let number = ASKS.fetch_add(1, Ordering::Relaxed);
-            let name = self.security.name();
+            let name = FullscreenName::new(self.security.name());
             self.ask_screen(Asked { number, name, node, frame: None });
         }
         self.settle_screen();
@@ -228,7 +234,7 @@ impl PageSession<'_> {
     }
 
     fn ask_screen(&mut self, asked: Asked) {
-        let ask = FullscreenAsk { number: asked.number, name: FullscreenName::new(self.security.name(), &asked.name) };
+        let ask = FullscreenAsk { number: asked.number, name: asked.name.clone() };
         let s = &mut self.view.borrow_mut().screen;
         s.asked = Some(asked);
         s.up = true;
@@ -241,7 +247,7 @@ impl PageSession<'_> {
         let s = &mut self.view.borrow_mut().screen;
         if let Some(name) = s.stack.last().map(|f| &f.name).filter(|n| s.told.as_ref() != Some(*n)).cloned() {
             s.told = Some(name.clone());
-            self.updates.push(Update::FullscreenName(FullscreenName::new(self.security.name(), &name)));
+            self.updates.push(Update::FullscreenName(name));
         }
         if s.up && s.stack.is_empty() && s.asked.is_none() && s.enter.is_none() {
             s.up = false;
@@ -344,19 +350,64 @@ impl PageSession<'_> {
             let no = FullscreenAnswer::Refused(ask.number);
             return self.order(node, Order::Command(Command::Fullscreen(no)));
         }
-        self.ask_screen(Asked { number: ask.number, name: ask.name.asker(), node, frame: Some(document) });
+        self.ask_screen(Asked { number: ask.number, name: ask.name.within(self.security.name()), node, frame: Some(document) });
     }
 
     /// Another document in the frame than before fills the screen.
     pub(super) fn frame_screen_name(&mut self, node: NodeId, name: FullscreenName) {
         if let Some(f) = self.view.borrow_mut().screen.stack.iter_mut().find(|f| f.node == node) {
-            f.name = name.asker();
+            f.name = name.within(self.security.name());
         }
         self.settle_screen();
+    }
+
+    /// The document is about to be left. Nothing of it fills the screen from now
+    /// on, and an answer that is still on its way comes too late.
+    pub(crate) fn leave_screen(&mut self) {
+        let asked = self.view.borrow().screen.asked.as_ref().map(|a| a.number);
+        if let Some(number) = asked {
+            self.answer_screen(FullscreenAnswer::Refused(number));
+        }
+        self.answer_screen(FullscreenAnswer::Left);
     }
 
     /// Whether the browser has to be told when this document ends.
     pub(crate) fn has_screen(&self) -> bool {
         self.view.borrow().screen.up
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FullscreenName;
+
+    /// From the outermost document to the one that asks.
+    fn named(chain: &[&str]) -> String {
+        let (asker, around) = chain.split_last().unwrap();
+        let name = around.iter().rev().fold(FullscreenName::new((*asker).into()), |n, page| n.within((*page).into()));
+        let mut all: Vec<String> = [Some(name.page), name.frame, Some(name.asker)].into_iter().flatten().collect();
+        if all[..all.len() - 1].contains(&all[all.len() - 1]) {
+            all.pop();
+        }
+        all.join(" ")
+    }
+
+    #[test]
+    fn who_can_cover_the_one_that_asks_is_named() {
+        for (chain, want) in [
+            (&["a"][..], "a"),
+            (&["a", "a"], "a"),
+            (&["a", "b"], "a b"),
+            (&["a", "a", "b"], "a b"),
+            (&["a", "b", "b"], "a b"),
+            (&["a", "b", "a"], "a b"),
+            (&["a", "b", "c"], "a b c"),
+            (&["a", "a", "b", "c"], "a b c"),
+            (&["a", "b", "c", "b"], "a b"),
+            (&["a", "b", "c", "d"], "a b d"),
+            (&["a", "b", "a", "b", "a"], "a b"),
+        ] {
+            assert_eq!(named(chain), want, "{chain:?}");
+        }
     }
 }

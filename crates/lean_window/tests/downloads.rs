@@ -145,6 +145,15 @@ fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+        // Long enough for the page before to do something.
+        "/late" => {
+            std::thread::sleep(Duration::from_millis(1500));
+            send("200 OK", web, b"<title>late</title>");
+        }
+        "/lively" => send("200 OK", web, &html(format!(
+            "<div {LINK} onclick=\"location = '/late'; setTimeout(() => fetch('/alive').then(() => document.title = 'alive'), 300)\">go</div>
+             <script>onpagehide = () => navigator.sendBeacon('/bye')</script>"
+        ))),
         "/link" => send("200 OK", web, &html(format!("<a href=/a {LINK}>file</a>"))),
         "/named" => send("200 OK", web, &html(format!("<a href=/page.html download=mine.html {LINK}>file</a>"))),
         "/blob" => {
@@ -349,6 +358,27 @@ fn no_content_changes_nothing() {
     // The error page of a server is no file.
     t.open(&format!("{base}/failed"));
     assert!(t.rows().is_empty() && t.files().is_empty());
+}
+
+/// The page before goes on until the answer is there, with its requests.
+#[test]
+fn a_page_stays_until_the_answer() {
+    let ((base, asked), mut t) = (serve(), Bench::new("late"));
+    t.open(&format!("{base}/lively"));
+    t.click(20.0, HEIGHT + 20.0);
+    t.until("the old page", |b| b.title() == "alive");
+    let so_far = asked.lock().unwrap().clone();
+    assert_eq!(so_far.iter().filter(|p| *p != "/favicon.ico").collect::<Vec<_>>(), ["/lively", "/late", "/alive"]);
+    t.until("the new page", |b| b.title() == "late");
+    let log = asked.clone();
+    t.until("the last word of the old one", move |_| log.lock().unwrap().iter().any(|p| p == "/bye"));
+    // Given up, the old one is there as before.
+    t.open(&format!("{base}/lively"));
+    t.b.navigate(&format!("{base}/late"), Instant::now());
+    t.step();
+    t.b.stop();
+    t.click(20.0, HEIGHT + 20.0);
+    t.until("the old page again", |b| b.title() == "alive");
 }
 
 #[test]

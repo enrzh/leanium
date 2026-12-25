@@ -530,3 +530,69 @@ fn the_end_of_a_composition_is_no_click() {
         t.until("fullscreen", |b| b.fullscreen().is_some());
     }
 }
+
+/// What an input method gives back at Escape is not put in by the user.
+#[test]
+fn text_that_comes_back_is_no_click() {
+    for seen in [true, false] {
+        let mut t = Bench::at(&page());
+        t.eval("document.body.insertAdjacentHTML('beforeend', '<input id=i style=position:absolute;top:0;left:0;width:600px;height:200px>'); onmousedown = null; setInterval(() => a.requestFullscreen().catch(() => refused++), 10); 1");
+        t.click_page();
+        t.until("fullscreen", |b| b.fullscreen().is_some());
+        for text in ["ka", "kana", "KANJI"] {
+            t.b.compose(text, None, Instant::now());
+            t.run(50);
+        }
+        if seen {
+            t.b.escape_seen();
+            t.b.compose("kana", None, Instant::now());
+            // Not even one that was not there before.
+            t.b.compose("kan", None, Instant::now());
+        } else {
+            t.key("Escape");
+            t.b.compose("kana", None, Instant::now());
+        }
+        t.run(300);
+        assert_eq!(t.b.fullscreen(), None, "{seen}");
+        assert_eq!(t.eval("i.value"), if seen { "kan" } else { "kana" });
+    }
+}
+
+/// The browser hears of Escape before the window does. Whatever of the key comes
+/// after that is for nobody.
+#[test]
+fn escape_that_was_seen_before() {
+    for comes in ["both", "release", "nothing"] {
+        let mut t = Bench::at(&page());
+        t.b.escape_seen();
+        assert_eq!(t.eval("keys.join()"), "", "it means nothing without fullscreen");
+        t.fill();
+        t.b.escape_seen();
+        assert_eq!(t.b.fullscreen(), None);
+        let (k, m) = parse_key("Escape").unwrap();
+        if comes == "both" {
+            t.b.key(&k, m, Instant::now());
+            t.b.key_again(&k, m, Instant::now());
+        }
+        if comes != "nothing" {
+            t.b.key_up(&k, m);
+        }
+        t.is_out();
+        assert_eq!(t.eval("keys.join()"), "", "{comes}");
+        // The next one is the page's again.
+        if comes != "nothing" {
+            t.key("Escape");
+        } else {
+            // An input method has kept all of it.
+            t.run(600);
+            t.b.key(&k, m, Instant::now());
+            t.b.key_up(&k, m);
+        }
+        t.run(50);
+        assert_eq!(t.eval("keys.join()"), "keydownEscape,keyupEscape", "{comes}");
+        // And again.
+        t.fill();
+        t.b.escape_seen();
+        t.is_out();
+    }
+}

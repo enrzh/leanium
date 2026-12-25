@@ -46,6 +46,7 @@ mod loader;
 mod options;
 mod page;
 mod past;
+mod pictures;
 mod pipeline;
 mod places;
 mod pool;
@@ -62,6 +63,7 @@ mod svg;
 pub mod sys;
 mod urls;
 mod warm;
+mod watchdog;
 mod web_moves;
 mod web_storage;
 

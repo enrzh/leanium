@@ -57,26 +57,10 @@ struct Held {
     used: bool,
 }
 
-/// A part in a frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Placed {
-    id: u64,
-    key: TileKey,
-    /// From pixels of its picture to those of the window.
-    matrix: Affine,
-    /// Up to 255.
-    opacity: u32,
-    /// What can be seen of it.
-    rect: PxRect,
-}
-
-/// The pictures of all parts that move, and where the last frame had them.
+/// The pictures of all parts that move.
 #[derive(Default)]
 pub struct Moving {
     held: HashMap<(u64, usize), Held>,
-    now: Vec<Placed>,
-    last: Vec<Placed>,
-    damage: Vec<PxRect>,
 }
 
 fn name(l: &MovingLayer) -> (u64, usize) {
@@ -213,14 +197,9 @@ impl Moving {
         layers.iter().filter(seen).all(|l| self.held.get(&name(l)).is_some_and(|h| ready(&h.key)))
     }
 
-    /// Begins a new frame.
-    pub fn begin(&mut self) {
-        self.now.clear();
-    }
-
     /// Draws some parts, in their order.
     pub fn draw<'l, 't>(
-        &mut self,
+        &self,
         f: &mut Frame,
         layers: impl Iterator<Item = &'l MovingLayer>,
         sight: &Sight,
@@ -242,28 +221,7 @@ impl Moving {
             };
             let matrix = sight.matrix(l, h.scale);
             f.blend_through(picture, &matrix, rect, opacity);
-            self.now.push(Placed { id: l.id, key: h.key, matrix, opacity, rect });
         }
-    }
-
-    /// Ends a frame: finds out what has moved since the one before.
-    pub fn end(&mut self) {
-        self.damage.clear();
-        // In another order, all of them can look different.
-        let ids = |all: &[Placed]| all.iter().map(|p| p.id).collect::<Vec<_>>();
-        if ids(&self.now) == ids(&self.last) {
-            let pairs = self.last.iter().zip(&self.now).filter(|(old, new)| old != new);
-            self.damage.extend(pairs.flat_map(|(old, new)| [old.rect, new.rect]));
-        } else {
-            self.damage.extend(self.last.iter().chain(&self.now).map(|p| p.rect));
-        }
-        std::mem::swap(&mut self.last, &mut self.now);
-    }
-
-    /// What looks different in the last frame because parts have moved, in
-    /// pixels of the window: the place of each before and after.
-    pub fn damage(&self) -> &[PxRect] {
-        &self.damage
     }
 
     /// Forgets the pictures, as with another page.
@@ -296,7 +254,7 @@ mod tests {
     /// Red on the left, blue on the right.
     fn halves(key: TileKey, w: u32, h: u32) -> (TileKey, Tile) {
         let pixels = (0..w * h).map(|i| if i % w < w / 2 { 0xffff_0000 } else { 0xff00_00ff }).collect::<PageVec<u32>>();
-        (key, Tile { width: w, height: h, pixels: Pixels::Bitmap(pixels), dense: false })
+        (key, Tile { width: w, height: h, pixels: Pixels::Bitmap(pixels), dense: false, id: 0 })
     }
 
     struct Window {
@@ -324,12 +282,10 @@ mod tests {
 
         fn frame(&mut self, layers: &[MovingLayer], sight: &Sight) -> Gaps {
             self.pixels = vec![0xffff_ffff; 60 * 60];
-            let mut f = Frame { pixels: &mut self.pixels, width: 60, height: 60 };
+            let mut f = Frame::new(&mut self.pixels, 60, 60);
             let mut gaps = Gaps::default();
-            self.moving.begin();
             let tiles = &self.tiles;
             self.moving.draw(&mut f, layers.iter(), sight, |k| tiles.get(k), &mut gaps);
-            self.moving.end();
             gaps
         }
 
@@ -349,23 +305,15 @@ mod tests {
         assert_eq!(w.frame(&all, &SIGHT), Gaps::default());
         // It is at (5, 15) in the window, exactly.
         assert_eq!([w.at(4, 15), w.at(5, 15), w.at(9, 24), w.at(10, 15), w.at(14, 24), w.at(15, 24), w.at(5, 14)], [0xff_ffff, 0xff_0000, 0xff_0000, 0xff, 0xff, 0xff_ffff, 0xff_ffff]);
-        w.frame(&all, &SIGHT);
-        assert!(w.moving.damage().is_empty(), "nothing has moved");
         // Turned about its middle, blue is at the bottom.
         all[0].matrix = Affine::translate(10.0, 10.0).concat(&Affine::rotate_degrees(90.0)).concat(&Affine::translate(-10.0, -10.0));
         w.frame(&all, &SIGHT);
         assert_eq!([w.at(10, 17), w.at(10, 23)], [0xff_0000, 0xff]);
-        assert_eq!(w.moving.damage().len(), 2);
         all[0].matrix = Affine::translate(20.0, 0.0);
         all[0].opacity = 0.5;
         w.frame(&all, &SIGHT);
         assert_eq!([w.at(6, 16), w.at(26, 16)], [0xff_ffff, 0xff_7f7f]);
-        let [old, new] = w.moving.damage() else { panic!() };
-        assert!(old.x <= 5 && old.x + old.w >= 15 && new.x <= 25 && new.x + new.w >= 35);
         assert!(w.wanted(&all, &SIGHT).is_empty(), "nothing to paint for all that");
-        // Gone: its old place has to be drawn again.
-        w.frame(&[], &SIGHT);
-        assert_eq!(w.moving.damage().len(), 1);
     }
 
     #[test]

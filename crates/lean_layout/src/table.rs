@@ -258,7 +258,7 @@ impl Engine<'_> {
 
     fn is_fixed(&self, id: u32) -> bool {
         let l = &self.st(id).layout;
-        l.table_layout == TableLayout::Fixed && l.width != Dim::Auto
+        l.table_layout == TableLayout::Fixed && !crate::sized::is_auto(&l.width)
     }
 
     fn cell_sizes(&mut self, id: u32, fixed: bool) -> Column {
@@ -276,7 +276,7 @@ impl Engine<'_> {
             ..Default::default()
         };
         match &l.width {
-            Dim::Length(v) if v.has_percent() => {
+            s @ Dim::Length(v) if v.has_percent() && s.calc_size().is_none() => {
                 k.percent = finite(v.resolve(1.0)).clamp(0.0, 1.0);
                 if l.box_sizing == lean_style::BoxSizing::ContentBox {
                     k.edges = e.x();
@@ -482,7 +482,7 @@ impl Engine<'_> {
                 }
             }
             // Then rows without a height grow, or all if there are none.
-            let auto = |id: u32| self.st(id).layout.height == Dim::Auto;
+            let auto = |id: u32| crate::sized::is_auto(&self.st(id).layout.height);
             let mut free: Vec<bool> = g.rows.iter().map(|r| auto(r.id)).collect();
             for c in g.cells.iter().filter(|c| c.rows == 1) {
                 free[c.row as usize] &= auto(c.id);
@@ -699,6 +699,16 @@ impl Engine<'_> {
             }
             g.cells.get(at[r as usize * cols + c as usize] as usize)
         };
+        // The table comes before its cells, so that the list is in order
+        // already for most pages.
+        let place = self.t.collapsed.len();
+        if !g.cells.is_empty() {
+            self.t.collapsed.push(CollapsedBorder {
+                id,
+                width: outer,
+                from: [(id, 0); 4],
+            });
+        }
         for c in &g.cells {
             let (right, bottom) = (c.col + c.cols, c.row + c.rows);
             let row = g.rows[c.row as usize];
@@ -790,11 +800,7 @@ impl Engine<'_> {
             self.t.m(c).flags |= COLLAPSED;
         }
         if !g.cells.is_empty() {
-            self.t.collapsed.push(CollapsedBorder {
-                id,
-                width: outer,
-                from: [(id, 0); 4],
-            });
+            self.t.collapsed[place].width = outer;
             self.t.m(id).flags |= COLLAPSED;
         }
         true

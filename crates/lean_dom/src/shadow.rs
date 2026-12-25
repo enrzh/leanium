@@ -720,8 +720,12 @@ impl Document {
     /// for assigned nodes, and at the microtask checkpoint before
     /// [`Document::take_slot_changes`]. [`Document::take_mutations`] calls it.
     pub fn update_slots(&mut self) {
-        while let Some(root) = self.shadow.as_mut().and_then(|s| s.changed.pop()) {
-            self.update_shadow(root);
+        // In the order of the changes, which is that of the signals. An update
+        // may lead to more.
+        while let Some(shadow) = self.shadow.as_mut().filter(|s| !s.changed.is_empty()) {
+            for root in std::mem::take(&mut shadow.changed) {
+                self.update_shadow(root);
+            }
         }
     }
 
@@ -1083,7 +1087,9 @@ impl Document {
         deep: bool,
         adopt: bool,
     ) -> Vec<(NodeId, NodeId)> {
+        self.sweep_names_if_worthwhile();
         let mut pairs = Vec::new();
+        let mut names = HashMap::new();
         // Node, new parent, and whether to go into it.
         let mut stack = vec![(node, None, deep)];
         while let Some((src, parent, deep)) = stack.pop() {
@@ -1092,12 +1098,9 @@ impl Document {
                 Some(NodeKind::Element) => {
                     let tag = self.intern(from.atom_str(Atom(n.b)));
                     let copy = self.create_element_ns(n.ns, tag);
-                    for a in from.attrs(src) {
-                        let name = self.intern(from.atom_str(a.name));
-                        // Cannot fail: `copy` is a live element.
-                        let _ = self.put_attr(copy, a.namespace, name, a.value);
-                    }
-                    self.copy_names(Some(from), src, copy);
+                    let attrs = from.attrs(src).map(|a| (a.namespace, a.name, a.value));
+                    self.init_attrs(copy, attrs, |doc, name| doc.intern(from.atom_str(name)));
+                    self.copy_names(Some((from, &mut names)), src, copy);
                     if from.is_integration_point(src) {
                         self.mark_integration_point(copy);
                     }

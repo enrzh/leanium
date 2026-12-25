@@ -51,6 +51,6 @@ pub mod tiles;
 pub mod ui;
 pub mod urlbar;
 
-pub use browser::{Browser, Chooser, Options};
+pub use browser::{Browser, Chooser, Options, NO_SEARCH};
 pub use keep::Recovery;
 pub use lifecycle::{Return, TabState};

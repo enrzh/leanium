@@ -26,6 +26,7 @@
 mod again;
 mod driver;
 mod edit;
+mod find;
 pub(crate) mod files;
 pub(crate) mod forms;
 mod frames;
@@ -68,6 +69,7 @@ pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
+pub use find::Found;
 pub use screen::{FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
 
@@ -78,12 +80,13 @@ use crate::feed::Edits;
 use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
 use crate::fonts;
-use crate::canvas::{self, SharedCanvases};
+use crate::canvas::SharedCanvases;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
+use crate::pictures;
 use crate::pool::Wake;
 use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
@@ -323,6 +326,15 @@ pub enum Command {
     Fragment(String),
     /// Runs a script and answers with [`Update::Evaluated`].
     Eval(String),
+    /// The user looks for a text: [`Update::Found`]. With an empty one the
+    /// search ends. The page learns nothing of it.
+    Find(String),
+    /// Goes to the next match, or the one before: opens what it is in, after a
+    /// `beforematch`, and scrolls there.
+    FindNext {
+        /// The one before.
+        back: bool,
+    },
     /// Asks whether the visible text contains this: [`Update::Contains`].
     Contains(String),
 }
@@ -399,6 +411,8 @@ pub enum Update {
     Console(String),
     /// The answer to [`Command::Eval`]: the value, or the error.
     Evaluated(Result<String, String>),
+    /// How the search of the user stands, also when the page has changed.
+    Found(Found),
     /// The answer to [`Command::Contains`].
     Contains(bool),
 }
@@ -473,6 +487,13 @@ pub struct Arrived {
     seat: Seat,
     /// Who has led here, as far as he may be known.
     referrer: String,
+    /// It is in a frame.
+    framed: bool,
+    /// The fragment may lead to a passage of the text: where that is says
+    /// something about the text.
+    may_seek: bool,
+    /// Those that the URL was about; it does not show them any more.
+    passages: Vec<find::Passage>,
 }
 
 impl std::fmt::Debug for Arrived {
@@ -533,7 +554,8 @@ impl Arrived {
         if head.is_file {
             let boxed = load.initiator.as_ref().is_some_and(|by| !by.may_save || by.sandbox.sandboxes("allow-downloads"));
             if boxed || frame.is_some_and(|f| f.sandboxes("allow-downloads")) {
-                return Err(failed("a sandbox forbids to save files (allow-downloads)".into()));
+                let message = "a sandbox forbids to save files (allow-downloads)".into();
+                return Err(PageError::Unsaved { url: url.to_string(), message });
             }
             return Ok(Reply::File(Box::new(Answer::new(to, head.response, head.total, head.request, incoming))));
         }
@@ -542,7 +564,8 @@ impl Arrived {
             return Ok(Reply::Nothing);
         }
         incoming.check(response.charset.as_deref()).map_err(failed)?;
-        let url = Url::parse(&response.final_url).unwrap_or(url);
+        let mut url = Url::parse(&response.final_url).unwrap_or(url);
+        let passages = cut_directive(&mut url);
         let security = match frame {
             Some(frame) => frame.document(&url, &response.headers, space),
             None => {
@@ -557,6 +580,11 @@ impl Arrived {
         security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
+        // The user wants to go there, or it is a page of the same origin. Never in
+        // a frame, where the page around it could watch.
+        let clicked = to.touched.is_some_and(|at| began.saturating_duration_since(at) < crate::frames::ACTIVATION);
+        let own = |by: &Initiator| by.origin == *security.origin();
+        let may_seek = frame.is_none() && (clicked || load.initiator.as_ref().is_none_or(own));
         Ok(Reply::Page(Box::new(Arrived {
             security,
             url,
@@ -567,6 +595,9 @@ impl Arrived {
             errors: Vec::new(),
             seat: Seat::default(),
             referrer,
+            framed: frame.is_some(),
+            may_seek,
+            passages,
         })))
     }
 
@@ -599,6 +630,9 @@ impl Arrived {
             errors: Vec::new(),
             seat: Seat::default(),
             referrer: frame.referrer(),
+            framed: true,
+            may_seek: false,
+            passages: Vec::new(),
         }
     }
 
@@ -843,7 +877,7 @@ pub fn resolve_link(page: &Url, base: &Url, href: &str) -> Option<Url> {
 
 /// The same for a document in another encoding.
 pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'static encoding_rs::Encoding) -> Option<Url> {
-    let href = href.trim();
+    let href = crate::urls::bare(href);
     // Fragments of a `data:` document cannot be joined to other bases.
     let base = if page.scheme() == "data" && href.starts_with('#') { page } else { base };
     let url = crate::urls::join(base, href, encoding)?;
@@ -853,6 +887,23 @@ pub(crate) fn resolve_link_in(page: &Url, base: &Url, href: &str, encoding: &'st
         "data" => (page.scheme() == "data" && href.starts_with('#')).then_some(url),
         _ => None,
     }
+}
+
+/// The script in the address of a link, a form or a frame, if that is what it is.
+/// Such an address is never a [`Navigation`], so nobody can take it for one:
+/// [`resolve_link`] does not know it. It runs in a document, under the policies of
+/// that and of the one that has the address, or not at all.
+pub(crate) fn code_in(base: &Url, address: &str) -> Option<Url> {
+    base.join(address).ok().filter(|u| u.scheme() == "javascript")
+}
+
+/// Takes what is for the browser alone out of a fragment, so that script does not
+/// see it.
+fn cut_directive(url: &mut Url) -> Vec<find::Passage> {
+    let Some((rest, Some(directive))) = url.fragment().map(find::split_directive) else { return Vec::new() };
+    let (rest, passages) = (rest.to_owned(), find::passages(directive));
+    url.set_fragment(Some(&rest));
+    passages
 }
 
 /// Decodes `%XX`, and `+` in form data. Broken sequences stay as they are.
@@ -986,6 +1037,15 @@ pub struct PageSession<'a> {
     /// Number of the current history entry, and the last one given out.
     entry: u32,
     last_entry: u32,
+    /// What the fragment of the URL is for has been looked for.
+    met: bool,
+    /// The user looks for text.
+    search: Option<find::Search>,
+    framed: bool,
+    /// What the link to this page is about, until the page is there, and where
+    /// that is until the user does something.
+    passages: Vec<find::Passage>,
+    passage: Option<find::Match>,
     /// What script has written into the entries, by their number.
     states: States,
     title: String,
@@ -1053,7 +1113,7 @@ impl<'a> PageSession<'a> {
         drawn: Option<SharedCanvases>,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
-        let Arrived { url, body, security, options, client, errors, seat, referrer, .. } = arrived;
+        let Arrived { url, body, security, options, client, errors, seat, referrer, framed, may_seek, passages, .. } = arrived;
         let (page_url, options) = (Rc::new(url.clone()), Rc::new(options.clone()));
         let opts = &options.load;
         let (incoming, charset) = body.take()?;
@@ -1146,6 +1206,11 @@ impl<'a> PageSession<'a> {
         if let Some(f) = fragment {
             current.set_fragment(Some(f));
         }
+        let mut passages = std::mem::take(passages);
+        passages.extend(cut_directive(&mut current));
+        if !*may_seek {
+            passages.clear();
+        }
         let now = Instant::now();
         Some(PageSession {
             engine: Engine::Still(Box::new(document)),
@@ -1170,6 +1235,11 @@ impl<'a> PageSession<'a> {
             url: current,
             entry: 0,
             last_entry: 0,
+            met: false,
+            search: None,
+            framed: *framed,
+            passages,
+            passage: None,
             states: States::default(),
             title: String::new(),
             bridge: None,
@@ -1257,6 +1327,12 @@ impl<'a> PageSession<'a> {
         if s.no_engine {
             return None;
         }
+        if adopts {
+            // Nobody has looked what its pictures are.
+            let mut found = Vec::new();
+            s.engine.doc(|doc| pictures::within(doc, doc.root(), &mut HashSet::new(), &mut found));
+            s.services.borrow_mut().pictures.found = found;
+        }
         s.assets.shown = true;
         s.pending.all = true;
         s.pending.layout = true;
@@ -1286,13 +1362,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
         }
@@ -1504,22 +1580,29 @@ impl<'a> PageSession<'a> {
     /// Sends for images and fonts that the markup of the document names, before
     /// styles and layout ask for them.
     fn send_assets(&mut self) {
+        if let Engine::Live(l) = &mut self.engine {
+            l.mind_pictures();
+        }
         let jobs = match &mut self.engine {
             Engine::Live(l) => l.take_assets(),
             Engine::Still(_) => self.loading.as_mut().map(|l| std::mem::take(&mut l.assets)).unwrap_or_default(),
         };
         for (asset, job) in jobs {
             match &asset {
-                Asset::Image(url) => {
-                    let by_url = &mut self.view.borrow_mut().images.by_url;
-                    if by_url.contains_key(url) {
+                Asset::Image(key) => {
+                    self.view.borrow_mut().images.by_url.entry(key.clone()).or_insert(None);
+                    if !self.services.borrow_mut().pictures.begin(key) {
                         continue;
                     }
-                    by_url.insert(url.clone(), None);
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
                 Asset::Font { .. } | Asset::Drawing(_) => {}
             }
+            self.fetch(asset, job);
+        }
+        // Those that elements ask for, whether they are shown or not.
+        let jobs = self.services.borrow_mut().pictures.take_jobs();
+        for (asset, job) in jobs {
             self.fetch(asset, job);
         }
     }
@@ -1716,6 +1799,11 @@ impl<'a> PageSession<'a> {
         self.is_outdated() && !self.is_held(Instant::now())
     }
 
+    /// The next layout does not wait for more of the document.
+    pub fn hurry(&mut self) {
+        self.pace.urgent = true;
+    }
+
     /// Whether a new layout has to wait for more of the document.
     fn is_held(&self, now: Instant) -> bool {
         !self.pace.urgent && now < self.pace.next && self.is_parsing()
@@ -1799,6 +1887,7 @@ impl<'a> PageSession<'a> {
         }
         add(self.plays_at());
         add(self.again_at(now));
+        add(self.search_at(now).filter(|_| self.visible));
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -2001,6 +2090,7 @@ impl<'a> PageSession<'a> {
             self.thaw();
         }
         if command.is_activation() {
+            self.passage = None;
             self.touch(now);
         }
         match command {
@@ -2038,6 +2128,8 @@ impl<'a> PageSession<'a> {
                 self.after_script();
                 self.updates.push(Update::Evaluated(result));
             }
+            Command::Find(what) => self.find(&what),
+            Command::FindNext { back } => self.find_next(back),
             Command::Contains(text) => {
                 self.refresh_now();
                 let all = self.text();
@@ -2095,6 +2187,9 @@ impl<'a> PageSession<'a> {
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
+        if self.visible {
+            self.follow_search(Instant::now());
+        }
     }
 
     /// Runs the callbacks of `requestAnimationFrame` and of observers, and says
@@ -2513,6 +2608,8 @@ impl<'a> PageSession<'a> {
     /// Brings styles and layout up to date. Returns whether there is a new
     /// layout to paint. Does nothing if nothing changed.
     pub fn refresh(&mut self) -> bool {
+        self.meet_fragment();
+        self.meet_passage();
         let new = !self.is_held(Instant::now()) && self.refresh_now();
         self.view.borrow_mut().end_frame();
         new
@@ -2866,7 +2963,7 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
             let services = &mut *self.services.borrow_mut();
-            let (pictures, asked) = (&services.pictures, &services.canvas_fonts.asked);
+            let (pictures, asked) = (&mut services.pictures, &services.canvas_fonts.asked);
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
@@ -2892,21 +2989,21 @@ impl<'a> PageSession<'a> {
                         images.by_node.remove(&e.node);
                         continue;
                     };
-                    let key = request.url.to_string();
-                    if !images.by_url.contains_key(&key) {
-                        // Script may have loaded it already.
-                        if let Some(image) = pictures.by_url.get(&canvas::key(&key, request.mode == crate::security::RequestMode::Cors)) {
-                            images.by_url.insert(key.clone(), Some(*image));
+                    let key = pictures::key_of(&request);
+                    if !matches!(images.by_url.get(&key), Some(Some(_))) {
+                        if let Some(image) = pictures.by_url.get(&key).copied() {
+                            // It was loaded for an element that is not shown.
+                            pictures.begin(&key);
+                            images.by_url.insert(key.clone(), Some(image));
                             brought.push(image.id);
-                        }
-                    }
-                    if !images.by_url.contains_key(&key) {
-                        if e.lazy {
+                        } else if !images.by_url.contains_key(&key) && e.lazy && !pictures.flies(&key) {
                             assets.lazy.retain(|l| l.0 != e.node);
                             assets.lazy.push((e.node, request));
                         } else {
                             images.by_url.insert(key.clone(), None);
-                            jobs.push(image_job(request, opts));
+                            if pictures.begin(&key) {
+                                jobs.push(image_job(request, opts));
+                            }
                         }
                     }
                     let here = matches!(images.by_url.get(&key), Some(Some(_)));
@@ -2922,8 +3019,21 @@ impl<'a> PageSession<'a> {
                     }
                 }
                 for request in found.styles {
-                    if !images.by_url.contains_key(request.url.as_str()) {
-                        images.by_url.insert(request.url.to_string(), None);
+                    let key = pictures::key_of(&request);
+                    if matches!(images.by_url.get(&key), Some(Some(_))) {
+                        continue;
+                    }
+                    let here = pictures.by_url.get(&key).copied();
+                    let new = pictures.begin(&key);
+                    if let Some(image) = here {
+                        // Styles look their pictures up when the page is laid out.
+                        brought.push(image.id);
+                        self.pending.layout = true;
+                        v.look.relayout();
+                        v.layout_version = None;
+                    }
+                    images.by_url.insert(key, here);
+                    if new {
                         jobs.push(image_job(request, opts));
                     }
                 }
@@ -2973,6 +3083,7 @@ impl<'a> PageSession<'a> {
             let (scroll, index, images) = (v.scroll, v.index.get_mut(), &mut v.images);
             let (Some(layout), Some(fonts)) = (&v.layout, &v.fonts) else { return };
             let assets = &mut self.assets;
+            let pictures = &mut self.services.borrow_mut().pictures;
             self.engine.doc(|doc| {
                 assets.lazy.retain(|(node, request)| {
                     if !connected(doc, *node) {
@@ -2986,9 +3097,12 @@ impl<'a> PageSession<'a> {
                     if !is_near {
                         return true;
                     }
-                    if !images.by_url.contains_key(request.url.as_str()) {
-                        images.by_url.insert(request.url.to_string(), None);
-                        jobs.push(image_job(request.clone(), opts));
+                    let key = pictures::key_of(request);
+                    if !images.by_url.contains_key(&key) {
+                        images.by_url.insert(key.clone(), None);
+                        if pictures.begin(&key) {
+                            jobs.push(image_job(request.clone(), opts));
+                        }
                     }
                     false
                 });
@@ -3033,8 +3147,14 @@ impl<'a> PageSession<'a> {
 
     fn image_arrived(&mut self, url: String, result: Result<Body, String>) {
         let v = &mut *self.view.borrow_mut();
-        let Some(image) = result.ok().and_then(|body| images::add(&v.images.store, body).ok()) else { return };
+        let image = result.ok().and_then(|body| images::add(&v.images.store, body).ok());
+        self.services.borrow_mut().pictures.landed(&url, image);
+        let Some(image) = image else { return };
         v.images.store.load_svg_fonts(image.id, v.fonts.get_or_insert_with(FontContext::new));
+        if !v.images.by_url.contains_key(&url) {
+            // Only an element has asked for it that is not shown.
+            return;
+        }
         let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
         let before = v.arrived.len();
         v.arrived.extend(shows);
@@ -3364,7 +3484,15 @@ impl<'a> PageSession<'a> {
 
     /// The user goes to a place of this page, by a link if there is one. Script
     /// may have something else in mind.
-    fn go_to_fragment(&mut self, to: Url, link: Option<NodeId>) {
+    fn go_to_fragment(&mut self, mut to: Url, link: Option<NodeId>) {
+        let passages = cut_directive(&mut to);
+        self.go_to_place(to, link);
+        if !passages.is_empty() && !self.framed {
+            self.go_to_passage(&passages);
+        }
+    }
+
+    fn go_to_place(&mut self, to: Url, link: Option<NodeId>) {
         if to == self.url {
             return self.follow_fragment();
         }
@@ -3381,11 +3509,72 @@ impl<'a> PageSession<'a> {
         self.follow_fragment();
     }
 
+    /// Shows what is around the target of a new document, as soon as it is there.
+    fn meet_fragment(&mut self) {
+        if self.met || self.frozen || self.frost.bare || self.frost.packed.is_some() {
+            return;
+        }
+        let Some(fragment) = self.url.fragment().filter(|f| !f.is_empty()) else {
+            self.met = true;
+            return;
+        };
+        let target = self.engine.doc(|d| fragment_target(d, fragment));
+        self.met = target.is_some() || self.is_loaded();
+        if let Some(target) = target {
+            self.uncover(target);
+        }
+    }
+
+    /// The user is led to a node: shows it if it is in something that is
+    /// `hidden=until-found`, after a `beforematch` for it, or in a closed
+    /// `<details>`. Script may take it out of the document meanwhile.
+    fn uncover(&mut self, target: NodeId) {
+        let covers: Vec<(NodeId, bool)> = self.engine.doc(|d| {
+            let mut below = None;
+            let mut all = Vec::new();
+            for n in std::iter::once(target).chain(around(d, target)) {
+                if is_until_found(d, n) {
+                    all.push((n, true));
+                }
+                if d.tag(n) == Some(a::DETAILS) && d.is_html_element(n) && d.attr_by_name(n, "open").is_none() {
+                    let summary = d.children(n).find(|c| d.tag(*c) == Some(a::SUMMARY));
+                    if below.is_some() && below != summary {
+                        all.push((n, false));
+                    }
+                }
+                below = Some(n);
+            }
+            all
+        });
+        for (node, hidden) in covers {
+            let here = |s: &Self| s.engine.doc(|d| d.is_alive(node) && d.is_connected(node));
+            if !here(self) {
+                return;
+            }
+            if !hidden {
+                self.open_details(node, true);
+                continue;
+            }
+            self.fire_plain(node, "beforematch", true);
+            if !here(self) {
+                return;
+            }
+            // Its listener may have made it visible, or hidden for good.
+            if self.engine.doc(|d| is_until_found(d, node)) {
+                self.set_attr(node, "hidden", None);
+            }
+        }
+    }
+
     /// Scrolls to the fragment of the URL and marks its element as `:target`.
     fn follow_fragment(&mut self) {
+        self.met = true;
         self.mark_target();
-        self.refresh_now();
         let fragment = self.url.fragment().unwrap_or("").to_owned();
+        if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
+            self.uncover(target);
+        }
+        self.refresh_now();
         if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
             if self.rect_of(target).is_some() {
                 return self.scroll_into_view(target, ScrollAlign::Start);
@@ -3441,6 +3630,10 @@ impl<'a> PageSession<'a> {
 }
 
 /// The element a URL fragment names: by id, or `<a name>`.
+fn is_until_found(doc: &Document, node: NodeId) -> bool {
+    doc.is_html_element(node) && doc.attr_by_name(node, "hidden").is_some_and(|h| h.eq_ignore_ascii_case("until-found"))
+}
+
 fn fragment_target(doc: &Document, fragment: &str) -> Option<NodeId> {
     if fragment.is_empty() {
         return None;

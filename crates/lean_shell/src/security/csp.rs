@@ -118,6 +118,8 @@ pub struct CspSubject<'a> {
     /// The URL that was asked for, if the request was redirected; paths are then
     /// not compared.
     pub redirected_from: Option<&'a Url>,
+    /// A style sheet wants it, which may be one that the page cannot read.
+    pub of_sheet: bool,
 }
 
 impl Policy {
@@ -557,7 +559,7 @@ mod tests {
             (hash.as_str(), "", "", true, false),
         ];
         for (text, nonce, integrity, parser_inserted, want) in cases {
-            let subject = CspSubject { nonce, integrity, parser_inserted, redirected_from: None };
+            let subject = CspSubject { nonce, integrity, parser_inserted, ..CspSubject::default() };
             let got = policy(text).allows_url(CspUse::Script, &u("https://b.test/x.js"), &page, subject);
             assert_eq!(got.is_ok(), want, "{text} {nonce} {integrity}");
         }

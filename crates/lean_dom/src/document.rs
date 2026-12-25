@@ -13,6 +13,7 @@ use crate::mutation::{Mutation, MutationKind};
 use crate::parse::ParseReport;
 use crate::shadow::ShadowStore;
 use crate::storage::{SlicePool, Span, StrArena, ValueArena};
+use crate::steps;
 
 /// Index of a node in its [`Document`].
 ///
@@ -184,6 +185,21 @@ struct RareName {
     uri: Atom,
 }
 
+/// A namespace URL that has been looked up: it can be long, and there is no need
+/// to read it again for each element and attribute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Uri {
+    pub known: Option<Namespace>,
+    /// `EMPTY` if it is known.
+    pub atom: Atom,
+}
+
+impl Uri {
+    pub fn known(namespace: Namespace) -> Uri {
+        Uri { known: Some(namespace), atom: Atom::EMPTY }
+    }
+}
+
 /// Bytes held by a document, by category. Counts heap blocks and pages in use,
 /// not just live data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -338,6 +354,10 @@ struct RecentValues([(u32, u32); RecentValues::SIZE]);
 
 impl RecentValues {
     const SIZE: usize = 1024;
+
+    fn new() -> Box<RecentValues> {
+        Box::new(RecentValues([(0, 0); RecentValues::SIZE]))
+    }
 }
 
 /// An HTML document: every node, name and piece of text in it.
@@ -348,7 +368,8 @@ impl RecentValues {
 /// Freed node slots, attribute blocks and class lists are recycled through
 /// free lists. Dead text is reclaimed by compacting the text arena once more
 /// than half of it is dead, which keeps mutation amortised O(changed data).
-/// Interned names are never freed while the document lives.
+/// Names of elements and attributes are never freed while the document lives,
+/// ids and classes are if there are many; see [`Document::set_max_name_bytes`].
 ///
 /// Each store is one [`PageVec`]: past 32 KB it is a mapping of its own, so
 /// dropping the document returns its memory to the OS at once.
@@ -370,6 +391,8 @@ pub struct Document {
     classes: SlicePool<Atom>,
     values: ValueArena,
     recent: Option<Box<RecentValues>>,
+    /// The same for copies of elements, from the first on.
+    copied: Option<Box<RecentValues>>,
     text: StrArena,
     interner: Interner,
     doctypes: HashMap<NodeId, Doctype>,
@@ -391,6 +414,8 @@ pub struct Document {
     mutations: Vec<Mutation>,
     max_depth: usize,
     report: ParseReport,
+    /// Units of work that went into class lists so far, for the parsers.
+    pub(crate) class_work: u64,
 }
 
 /// Default for [`Document::max_depth`]: elements nested deeper than this are
@@ -439,6 +464,7 @@ impl Document {
             classes: SlicePool::default(),
             values: ValueArena::default(),
             recent: None,
+            copied: None,
             text: StrArena::default(),
             interner: Interner::default(),
             doctypes: HashMap::new(),
@@ -457,6 +483,7 @@ impl Document {
             mutations: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             report: ParseReport::default(),
+            class_work: 0,
         }
     }
 
@@ -687,14 +714,69 @@ impl Document {
 
     // ----- names -----
 
-    /// Interns a string, case-sensitively.
+    /// Interns a string, case-sensitively, for the life of the document. It is
+    /// [`Atom::EMPTY`] if the document has 4 GB of names already.
     pub fn intern(&mut self, s: &str) -> Atom {
         self.interner.intern(s)
     }
 
+    /// The size of all names, ids and classes that this document knows: their
+    /// text, and 16 bytes for each or 4 if it is forgotten. O(1).
+    pub fn name_bytes(&self) -> usize {
+        self.interner.size()
+    }
+
+    /// Sets the [size](Document::name_bytes) at which the document forgets ids
+    /// and classes that no element has and nobody asked for, see [`Atom`]. That
+    /// is a walk over all elements, before an attribute is set, markup is
+    /// parsed or nodes are copied. The next is not before the size has doubled.
+    /// The default is 64 MB.
+    pub fn set_max_name_bytes(&mut self, bytes: usize) {
+        self.interner.set_max_bytes(bytes);
+    }
+
+    /// How often names were forgotten. Who keeps atoms from
+    /// [`Document::peek_atom`] has to drop them when this changes.
+    pub fn name_sweeps(&self) -> u32 {
+        self.interner.sweeps
+    }
+
+    pub(crate) fn sweep_names_if_worthwhile(&mut self) {
+        if self.interner.wants_sweep() {
+            self.sweep_names();
+        }
+    }
+
+    /// Only for when all atoms in use are pinned or stored in an element.
+    #[cold]
+    fn sweep_names(&mut self) {
+        let mut used = self.interner.used();
+        // Freed elements have nothing.
+        for e in self.elements.iter() {
+            used.add(e.id);
+            for &c in self.classes.get(e.classes, e.classes_len) {
+                used.add(c);
+            }
+            for slot in self.attrs.get(e.attrs, e.attrs_len) {
+                if slot.address().is_none() {
+                    used.add(Atom(slot.value & !ATOM_VALUE));
+                }
+            }
+        }
+        self.interner.sweep(&used);
+    }
+
     /// The atom for a string if this document already knows it. `None` means
-    /// that nothing in the document can have this name, id or class.
+    /// that nothing in the document can have this name, id or class. The
+    /// document keeps the string from now on; if the atom is only for a
+    /// comparison, [`Document::peek_atom`] is better.
     pub fn atom(&self, s: &str) -> Option<Atom> {
+        self.interner.lookup_pinned(s)
+    }
+
+    /// [`Document::atom`] for use before the next change of the document: after
+    /// one, the atom of an id or class may be forgotten.
+    pub fn peek_atom(&self, s: &str) -> Option<Atom> {
         self.interner.lookup(s)
     }
 
@@ -986,21 +1068,39 @@ impl Document {
     /// A clonable shadow root is copied with all that is in it, also without
     /// `deep`.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
-        let tracking = std::mem::replace(&mut self.tracking, false);
-        let mut stack = Vec::new();
+        self.sweep_names_if_worthwhile();
         let top = self.clone_one(id);
+        self.clone_inside(id, top, deep, |_, _| true);
+        top
+    }
+
+    /// The part of [`Document::clone_node`] after the node itself: `top` is its
+    /// copy. Asks `go_on` before each further node and ends when that says no.
+    pub(crate) fn clone_inside(
+        &mut self,
+        id: NodeId,
+        top: NodeId,
+        deep: bool,
+        mut go_on: impl FnMut(&Document, NodeId) -> bool,
+    ) {
+        let tracking = std::mem::replace(&mut self.tracking, false);
+        // Each is to be copied with all its next siblings.
+        let mut stack = Vec::new();
         self.push_shadow_clone_work(id, top, &mut stack);
         if deep {
             self.push_clone_work(id, top, &mut stack);
         }
         while let Some((src, dst_parent)) = stack.pop() {
+            if !go_on(self, src) {
+                break;
+            }
             let c = self.clone_one(src);
             self.link(dst_parent, c, None);
+            stack.extend(self.next_sibling(src).map(|n| (n, dst_parent)));
             self.push_shadow_clone_work(src, c, &mut stack);
             self.push_clone_work(src, c, &mut stack);
         }
         self.tracking = tracking;
-        top
     }
 
     /// Gives `dst` a copy of the shadow root of `src` if that is clonable, and
@@ -1016,19 +1116,20 @@ impl Document {
             return;
         };
         let copy = self.new_shadow_root(dst, info.init, info.declarative);
-        stack.extend(self.children(root).rev().map(|c| (c, copy)));
+        stack.extend(self.first_child(root).map(|c| (c, copy)));
     }
 
     /// Queues the children of `src` (and template contents) to be copied
-    /// below `dst`, last first so that they pop in order.
+    /// below `dst`.
     fn push_clone_work(&self, src: NodeId, dst: NodeId, stack: &mut Vec<(NodeId, NodeId)>) {
-        stack.extend(self.children(src).rev().map(|c| (c, dst)));
+        stack.extend(self.first_child(src).map(|c| (c, dst)));
         if let (Some(from), Some(to)) = (self.template_contents(src), self.template_contents(dst)) {
-            stack.extend(self.children(from).rev().map(|c| (c, to)));
+            stack.extend(self.first_child(from).map(|c| (c, to)));
         }
     }
 
-    fn clone_one(&mut self, src: NodeId) -> NodeId {
+    /// Copies one node without its children.
+    pub(crate) fn clone_one(&mut self, src: NodeId) -> NodeId {
         let n = *self.node(src);
         match n.kind {
             Some(NodeKind::Element) => {
@@ -1037,13 +1138,16 @@ impl Document {
                     .attrs(src)
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
                     .collect();
-                for (ns, name, value) in attrs {
-                    if value.len() <= SHARE_LIMIT {
-                        // Where there is one copy there are often many.
-                        self.interner.intern(&value);
-                    }
-                    // Cannot fail: `copy` is a live element.
-                    let _ = self.put_attr(copy, ns, name, &value);
+                // Where there is one copy there are often many: they share a
+                // value from the second on. The parser has its own list.
+                let parsing = self.recent.is_some();
+                if !parsing {
+                    self.recent = self.copied.take().or_else(|| Some(RecentValues::new()));
+                }
+                let all = attrs.iter().map(|(ns, name, value)| (*ns, *name, &value[..]));
+                self.init_attrs(copy, all, |_, name| name);
+                if !parsing {
+                    self.copied = self.recent.take();
                 }
                 self.copy_names(None, src, copy);
                 copy
@@ -1214,12 +1318,24 @@ impl Document {
     /// and [`Document::namespace_uri`] has the URL. An empty `uri` stands for
     /// no namespace. Names are not checked.
     pub fn create_element_qualified(&mut self, uri: &str, qualified: &str) -> NodeId {
+        let uri = self.intern_uri(uri);
+        self.create_element_in(uri, qualified)
+    }
+
+    pub(crate) fn intern_uri(&mut self, uri: &str) -> Uri {
+        match Namespace::from_url(uri) {
+            Some(known) => Uri::known(known),
+            None => Uri { known: None, atom: self.intern(uri) },
+        }
+    }
+
+    /// [`Document::create_element_qualified`] without looking at the URL.
+    pub(crate) fn create_element_in(&mut self, uri: Uri, qualified: &str) -> NodeId {
         let (prefix, local) = qualified.split_once(':').unwrap_or(("", qualified));
-        let known = Namespace::from_url(uri);
         let local = self.intern(local);
-        let id = self.create_element_ns(known.unwrap_or_default(), local);
-        if known.is_none() || !prefix.is_empty() {
-            let uri = if known.is_none() { self.intern(uri) } else { Atom::EMPTY };
+        let id = self.create_element_ns(uri.known.unwrap_or_default(), local);
+        if uri.known.is_none() || !prefix.is_empty() {
+            let uri = uri.atom;
             let prefix = self.intern(prefix);
             self.names.insert((id, Atom::EMPTY), RareName { prefix, uri });
             self.node_mut(id).flags |= NAMED;
@@ -1289,6 +1405,7 @@ impl Document {
             }
             None => {
                 let uri = self.intern(uri);
+                steps::add(self.attrs(id).len());
                 // One that is there keeps its prefix.
                 let old = self.attrs(id).find(|a| {
                     let name = self.atom_str(a.name);
@@ -1306,6 +1423,29 @@ impl Document {
         }
     }
 
+    /// Sets the attributes of a new element, given with namespace, qualified and
+    /// local name, like one call of [`Document::set_attr_qualified`] for each.
+    /// Those make as many steps as there are attributes, every time. No two may
+    /// have the same qualified name, or namespace and local name.
+    pub(crate) fn init_attrs_qualified<'a>(
+        &mut self,
+        id: NodeId,
+        attrs: impl ExactSizeIterator<Item = (Uri, &'a str, &'a str, &'a str)>,
+    ) {
+        let attrs = attrs.map(|(uri, qualified, local, value)| {
+            let name = if uri.known.is_some() { local } else { qualified };
+            (uri.known.unwrap_or(Namespace::Other), (uri, name), value)
+        });
+        self.init_attrs(id, attrs, |doc, (uri, name)| {
+            let name = doc.intern(name);
+            if uri.known.is_none() {
+                doc.names.insert((id, name), RareName { prefix: Atom::EMPTY, uri: uri.atom });
+                doc.node_mut(id).flags |= NAMED;
+            }
+            name
+        });
+    }
+
     /// The namespace URL of an attribute, given as [`Document::attrs`] has it;
     /// `None` for no namespace.
     pub fn attr_namespace_uri(&self, id: NodeId, namespace: Namespace, name: Atom) -> Option<&str> {
@@ -1316,22 +1456,32 @@ impl Document {
         }
     }
 
-    /// Gives `to` the prefixes and unusual namespaces of `from`, a node of
-    /// `doc` or, if that is `None`, of this document.
-    pub(crate) fn copy_names(&mut self, doc: Option<&Document>, from: NodeId, to: NodeId) {
-        let source = doc.unwrap_or(self);
+    /// Gives `to` the prefixes and unusual namespaces of `from`, a node of this
+    /// document or of `other`. That comes with the names that were looked up so
+    /// far, because the URL of a namespace may be long and used often.
+    pub(crate) fn copy_names(
+        &mut self,
+        other: Option<(&Document, &mut HashMap<Atom, Atom>)>,
+        from: NodeId,
+        to: NodeId,
+    ) {
+        let source = other.as_ref().map_or(&*self, |o| o.0);
         if source.node(from).flags & NAMED == 0 {
             return;
         }
         let names = std::iter::once(Atom::EMPTY).chain(source.attrs(from).map(|a| a.name));
-        let found: Vec<[String; 3]> = names
+        let mut found: Vec<[Atom; 3]> = names
             .filter_map(|n| {
                 let rare = source.names.get(&(from, n))?;
-                Some([n, rare.prefix, rare.uri].map(|a| source.atom_str(a).to_owned()))
+                Some([n, rare.prefix, rare.uri])
             })
             .collect();
+        if let Some((source, known)) = other {
+            for a in found.iter_mut().flatten() {
+                *a = *known.entry(*a).or_insert_with(|| self.intern(source.atom_str(*a)));
+            }
+        }
         for [name, prefix, uri] in found {
-            let [name, prefix, uri] = [name, prefix, uri].map(|s| self.intern(&s));
             self.names.insert((to, name), RareName { prefix, uri });
         }
         self.node_mut(to).flags |= NAMED;
@@ -1375,7 +1525,7 @@ impl Document {
     /// The value of an attribute without a namespace, by name. Case-sensitive;
     /// HTML attribute names are stored lowercase.
     pub fn attr_by_name(&self, id: NodeId, name: &str) -> Option<&str> {
-        self.attr(id, self.atom(name)?)
+        self.attr(id, self.peek_atom(name)?)
     }
 
     /// All attributes in source order, including `id` and `class`.
@@ -1396,6 +1546,16 @@ impl Document {
     pub fn classes(&self, id: NodeId) -> &[Atom] {
         let e = self.element(id);
         self.classes.get(e.classes, e.classes_len)
+    }
+
+    /// The text of the element's classes, in order and without duplicates: from
+    /// the attribute, so it is complete even if [`Document::classes`] is not
+    /// because the document has 4 GB of names. O(length of the attribute). For
+    /// who writes the attribute again.
+    pub fn class_names(&self, id: NodeId) -> Vec<&str> {
+        let all = self.attr(id, atoms::CLASS).unwrap_or("").split_ascii_whitespace();
+        let mut seen = HashSet::new();
+        all.filter(|&c| seen.insert(c)).collect()
     }
 
     /// Whether the element has the class (case-sensitive).
@@ -1591,7 +1751,9 @@ impl Document {
         name: Atom,
         value: &str,
     ) -> Result<(), DomError> {
+        self.sweep_names_if_worthwhile();
         let e = self.element_slot(id)?;
+        steps::add(self.elements[e].attrs_len as usize);
         let key = AttrSlot::key(namespace, name);
         let noted = self.shadow.is_some()
             && [atoms::SLOT.0, atoms::NAME.0].contains(&key)
@@ -1646,9 +1808,9 @@ impl Document {
     /// [`Document::set_attr`]. Returns whether it existed.
     pub fn remove_attr(&mut self, id: NodeId, name: &str) -> Result<bool, DomError> {
         let name = if self.is_html_element(id) {
-            self.atom(&name.to_ascii_lowercase())
+            self.peek_atom(&name.to_ascii_lowercase())
         } else {
-            self.atom(name)
+            self.peek_atom(name)
         };
         match name {
             Some(name) => self.remove_attr_ns(id, Namespace::None, name),
@@ -1720,7 +1882,8 @@ impl Document {
     /// Stores a value and updates the parsed id or class list.
     fn store_attr(&mut self, e: usize, key: u32, value: &str) -> AttrSlot {
         if key == AttrSlot::key(Namespace::None, atoms::ID) {
-            let id = self.interner.intern(value);
+            // Without an atom, at 4 GB, it is only a value like others.
+            let id = self.interner.intern_value(value);
             self.elements[e].id = id;
             if id != Atom::EMPTY {
                 return AttrSlot::atom(key, id);
@@ -1740,7 +1903,7 @@ impl Document {
             if let Some(recent) = &self.recent {
                 let (seen, at) = recent.0[hash as usize % RecentValues::SIZE];
                 if seen == (hash >> 32) as u32 && self.values.get(at) == value {
-                    let a = self.interner.intern(value);
+                    let a = self.interner.intern_value(value);
                     if a != Atom::EMPTY {
                         return AttrSlot::atom(key, a);
                     }
@@ -1765,7 +1928,7 @@ impl Document {
     /// Turns the sharing of repeated attribute values on or off; see
     /// [`RecentValues`].
     pub(crate) fn share_repeated_values(&mut self, on: bool) {
-        self.recent = on.then(|| Box::new(RecentValues([(0, 0); RecentValues::SIZE])));
+        self.recent = on.then(RecentValues::new);
     }
 
     fn release_value(&mut self, slot: AttrSlot) {
@@ -1779,12 +1942,17 @@ impl Document {
         // is cheapest for them; long ones switch to a set so that hostile
         // input stays linear.
         const SHORT: usize = 16;
+        // Units of work for a class: to look it up, and with the set. Two bytes
+        // of markup can be a class, so more would cut long lists that come once.
+        const CLASS_WORK: u64 = 10;
+        const CLASS_IN_SET_WORK: u64 = 40;
         let mut short = [Atom::EMPTY; SHORT];
         let mut n = 0;
         let mut tokens = value.split_ascii_whitespace();
         for token in &mut tokens {
-            let c = self.interner.intern(token);
-            if short[..n].contains(&c) {
+            self.class_work += CLASS_WORK;
+            let c = self.interner.intern_value(token);
+            if c == Atom::EMPTY || short[..n].contains(&c) {
                 continue;
             }
             if n == SHORT {
@@ -1793,8 +1961,9 @@ impl Document {
                 seen.insert(c);
                 list.push(c);
                 for token in tokens {
-                    let c = self.interner.intern(token);
-                    if seen.insert(c) && list.len() < u16::MAX as usize {
+                    self.class_work += CLASS_IN_SET_WORK;
+                    let c = self.interner.intern_value(token);
+                    if c != Atom::EMPTY && seen.insert(c) && list.len() < u16::MAX as usize {
                         list.push(c);
                     }
                 }

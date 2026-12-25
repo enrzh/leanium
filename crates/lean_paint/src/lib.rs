@@ -85,6 +85,8 @@ mod jpeg;
 mod nested;
 mod opened;
 mod pack;
+#[cfg(test)]
+mod random;
 mod raster;
 mod reclaim;
 mod scan;

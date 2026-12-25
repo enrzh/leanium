@@ -8,10 +8,10 @@ use lean_paint::{
     render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
     ImageStore, Point, Rect,
 };
-use lean_shell::session::FullscreenName;
+use lean_shell::session::{Found, FullscreenName};
 
 use crate::downloads::{Act, Row};
-use crate::tiles::to_argb;
+use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
 
 /// Height of the tab strip.
@@ -82,9 +82,40 @@ pub struct State<'a> {
     pub hover: Option<Zone>,
     /// There are downloads to list.
     pub downloads: bool,
+    /// The user looks for text in the page: this is in place of the address.
+    pub find: Option<FindState<'a>>,
     /// The host of the document that fills the screen. That is all there is
     /// to see then, and the way out.
     pub full: Option<&'a FullscreenName>,
+}
+
+/// The search in the page.
+#[derive(Clone, Copy)]
+pub struct FindState<'a> {
+    /// What the user looks for.
+    pub edit: &'a LineEdit,
+    /// The keyboard is there.
+    pub focused: bool,
+    /// How it stands.
+    pub found: Found,
+}
+
+/// What there is to say about a search.
+fn standing(f: &FindState) -> String {
+    let more = if f.found.more { "+" } else { "" };
+    match (f.found.at, f.found.count) {
+        _ if f.edit.text().is_empty() => String::new(),
+        (_, 0) => "Not found".into(),
+        (Some(at), n) => format!("{} of {n}{more}", at + 1),
+        (None, 1) => "1 match".into(),
+        (None, n) => format!("{n}{more} matches"),
+    }
+}
+
+/// Whether the button that ends the search is at a point. `width` is without
+/// what is right of the field.
+pub(crate) fn on_end_of_find(width: f32, x: f32, y: f32) -> bool {
+    (TABS..HEIGHT).contains(&y) && (width - 8.0 - 28.0..width - 8.0).contains(&x)
 }
 
 fn tab_width(width: f32, count: usize) -> f32 {
@@ -173,6 +204,8 @@ pub struct Toolbar {
     request: FontRequest,
     pixels: PageVec<u32>,
     size: (u32, u32),
+    /// Names what is drawn.
+    id: u64,
     /// How far the address is scrolled to the left.
     shift: f32,
 }
@@ -192,13 +225,19 @@ impl Toolbar {
             request: FontRequest::new([FontFamily::Generic(GenericFamily::SystemUi)]),
             pixels: PageVec::new(),
             size: (0, 0),
+            id: 0,
             shift: 0.0,
         }
     }
 
-    /// The pixels drawn last, and their size.
-    pub fn pixels(&self) -> (&[u32], (u32, u32)) {
-        (&self.pixels, self.size)
+    /// The pixels drawn last.
+    pub fn pixels(&self) -> Image<'_> {
+        Image { pixels: &self.pixels, width: self.size.0, id: self.id }
+    }
+
+    /// Their size.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     fn width_of(&self, text: &str) -> f32 {
@@ -245,9 +284,17 @@ impl Toolbar {
     }
 
     /// Who fills the screen: always the page, which may cover its frames, and
-    /// the frame that has asked. Both keep their ends if there is little room.
+    /// the outermost frame of somebody else, which may cover those in it. Both
+    /// keep their ends if there is little room. The one that has asked is named
+    /// too if there is enough.
     fn who(&self, name: &FullscreenName, room: f32) -> String {
         let Some(frame) = &name.frame else { return self.end_of(&name.page, room) };
+        if name.asker != name.page && name.asker != *frame {
+            let all = format!("{}, with frames of {frame} and {}", name.page, name.asker);
+            if self.width_of(&all) <= room {
+                return all;
+            }
+        }
         let of = |page: &str, frame: &str| format!("{page}, with a frame of {frame}");
         let all = of(&name.page, frame);
         if self.width_of(&all) <= room {
@@ -330,7 +377,8 @@ impl Toolbar {
             self.centered(&mut l, "↓", 18.0, r, INK);
         }
         let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
-        if s.focused {
+        let (edit, focused) = s.find.map_or((s.edit, s.focused), |f| (f.edit, f.focused));
+        if focused {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
             let inner = Rect::new(
                 field.x + 2.0,
@@ -342,18 +390,26 @@ impl Toolbar {
         } else {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), FIELD);
         }
-        let text = s.edit.text();
-        let room = (field.width - 28.0).max(0.0);
-        let caret = self.width_of(&text[..s.edit.caret()]);
-        self.shift = if s.focused {
+        let text = edit.text();
+        let mut room = (field.width - 28.0).max(0.0);
+        if let Some(f) = &s.find {
+            let end = Rect::new(field.right() - 28.0, field.y, 28.0, field.height);
+            self.centered(&mut l, "×", 15.0, end, INK);
+            let says = standing(f);
+            let wide = self.width_of(&says);
+            self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, FAINT);
+            room = (room - wide - 28.0).max(0.0);
+        }
+        let caret = self.width_of(&text[..edit.caret()]);
+        self.shift = if focused {
             self.shift.clamp(caret - room, caret).max(0.0)
         } else {
             0.0
         };
         let x = field.x + 14.0 - self.shift;
         l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room + 2.0, field.height));
-        if s.focused && !s.edit.selection().is_empty() {
-            let sel = s.edit.selection();
+        if focused && !edit.selection().is_empty() {
+            let sel = edit.selection();
             let (from, to) = (
                 self.width_of(&text[..sel.start]),
                 self.width_of(&text[..sel.end]),
@@ -366,7 +422,7 @@ impl Toolbar {
         if text.is_empty() {
             self.text(
                 &mut l,
-                "Search or type an address",
+                if s.find.is_some() { "Find in page" } else { "Search or type an address" },
                 TEXT,
                 x,
                 field.y + 15.0,
@@ -375,7 +431,7 @@ impl Toolbar {
         } else {
             self.text(&mut l, text, TEXT, x, field.y + 15.0, INK);
         }
-        if s.focused {
+        if focused {
             l.fill_rect(Rect::new(x + caret, field.y + 6.0, 1.0, 18.0), INK);
         }
         l.pop_clip();
@@ -398,6 +454,7 @@ impl Toolbar {
         if let Ok(p) = render(l, &self.images, &self.fonts, width, height, scale, SURFACE) {
             self.pixels = to_argb(p.data());
             self.size = (width, height);
+            self.id = new_id();
         }
     }
 
@@ -551,9 +608,12 @@ mod tests {
     #[test]
     fn the_page_is_named_before_its_frame() {
         let t = Toolbar::new();
-        let of = |page: &str, frame: &str| FullscreenName { page: page.into(), frame: Some(frame.into()) };
-        assert_eq!(t.who(&FullscreenName { page: "a.test".into(), frame: None }, 400.0), "a.test");
+        let of = |page: &str, frame: &str| FullscreenName { page: page.into(), frame: Some(frame.into()), asker: frame.into() };
+        assert_eq!(t.who(&FullscreenName { page: "a.test".into(), frame: None, asker: "a.test".into() }, 400.0), "a.test");
         assert_eq!(t.who(&of("a.test", "b.test"), 400.0), "a.test, with a frame of b.test");
+        let three = FullscreenName { asker: "c.test".into(), ..of("a.test", "b.test") };
+        assert_eq!(t.who(&three, 500.0), "a.test, with frames of b.test and c.test");
+        assert_eq!(t.who(&three, t.width_of("a.test, with frames of b.test and c.test") - 1.0), "a.test, with a frame of b.test");
         let long = |end: &str| format!("bank.test.{}.{end}", "x".repeat(200));
         for (name, page, frame) in [
             (of(&long("evil.example"), "bank.test"), ".evil.example", "bank.test"),
@@ -581,10 +641,11 @@ mod tests {
             focused: true,
             hover: None,
             downloads: true,
+            find: None,
             full: None,
         };
         t.draw(&state, 1600, 2.0);
-        let (pixels, size) = t.pixels();
+        let (pixels, size) = (t.pixels().pixels, t.size());
         assert_eq!(size, (1600, 148));
         assert_eq!(pixels.len(), 1600 * 148);
         assert!(pixels.contains(&0xff1a_73e8), "focus ring");

@@ -1121,20 +1121,28 @@ pub trait JsHost {
     /// document: `new Image()`. A host that fetches the picture now, or has it
     /// already, returns true and calls
     /// [`JsRuntime::image_done`](crate::JsRuntime::image_done) for the last
-    /// request of the element, but not from here. Until then, `complete` is
-    /// false. With false, `src` of a picture seems to have loaded at once.
+    /// request of the element, but not from here. With false, `src` of a
+    /// picture whose [`state`](JsHost::image_state) is not known either seems
+    /// to have loaded at once: for hosts that load none.
     ///
-    /// Of pictures in markup the host hears by itself.
+    /// Of pictures in markup the host hears by itself, and calls the same.
     fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
         let _ = (view, request);
         false
     }
 
     /// How far the picture of an `<img>` is, for `complete` and `decode()`.
-    /// `None` if the host does not keep track. If it is
-    /// [`Loading`](ImageState::Loading),
+    /// `None` if the host does not keep track, or if the element asks for no
+    /// picture. If it is [`Loading`](ImageState::Loading),
     /// [`JsRuntime::image_done`](crate::JsRuntime::image_done) is to follow.
-    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+    fn image_state(&mut self, view: &DomView, node: NodeId) -> Option<ImageState> {
+        let _ = (view, node);
+        None
+    }
+
+    /// The URL that an `<img>` has chosen from `srcset` and `<picture>`, for
+    /// `currentSrc`. `None` if the host does not know: then it is that of `src`.
+    fn image_source(&mut self, node: NodeId) -> Option<String> {
         let _ = node;
         None
     }

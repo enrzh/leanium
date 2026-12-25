@@ -641,7 +641,7 @@ impl Client {
     }
 
     fn ws_plan(&self, req: &WsRequest) -> Result<Plan, NetError> {
-        let mut url = Url::parse(req.url.trim()).map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
+        let mut url = Url::parse(&req.url).map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let scheme = match url.scheme() {
             "ws" | "http" => "ws",
             "wss" | "https" => "wss",
@@ -1111,7 +1111,7 @@ fn close_payload(code: u16, reason: &[u8]) -> Vec<u8> {
 
 /// What a frame header says.
 #[derive(Debug, PartialEq, Eq)]
-struct FrameHead {
+pub(crate) struct FrameHead {
     fin: bool,
     rsv1: bool,
     opcode: u8,
@@ -1121,7 +1121,7 @@ struct FrameHead {
 
 /// Parses a server frame header from the start of `b`. `Ok(None)`: more bytes are needed.
 /// `Err`: a protocol violation, with the text for the host.
-fn parse_frame_head(b: &[u8], deflate: bool) -> Result<Option<FrameHead>, &'static str> {
+pub(crate) fn parse_frame_head(b: &[u8], deflate: bool) -> Result<Option<FrameHead>, &'static str> {
     if b.len() < 2 {
         return Ok(None);
     }
@@ -1203,7 +1203,7 @@ impl Inflater {
                 return Err(InflateError::TooBig);
             }
             if out.capacity() - out.len() < 1024 {
-                out.reserve_exact(64 * 1024.min(max + 1 - out.len()).max(1024));
+                out.reserve_exact((max + 1 - out.len()).clamp(1024, 64 * 1024));
             }
             let (before_in, before_out) = (d.total_in(), d.total_out());
             let room = out.capacity() - out.len();

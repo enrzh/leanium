@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ use html5ever::data::NAMED_ENTITIES;
 use memchr::{memchr, memchr3};
 
 use crate::atom::atoms;
-use crate::document::{Doctype, Document, Namespace, NodeId, QuirksMode};
+use crate::document::{Doctype, Document, Namespace, NodeId, QuirksMode, Uri};
 use crate::parse::{floor_char_boundary, LimitHit, ParseLimits, ParseOptions, ParseReport};
 
 /// Text that entities and default attributes may add: this much, and this many
@@ -326,19 +327,6 @@ fn wrong<T>(message: String) -> Res<T> {
     Err(Fault::Wrong(message.into()))
 }
 
-/// A namespace URL.
-#[derive(Clone)]
-struct Uri {
-    text: Rc<str>,
-    known: Option<Namespace>,
-}
-
-impl Uri {
-    fn new(text: &str) -> Uri {
-        Uri { text: text.into(), known: Namespace::from_url(text) }
-    }
-}
-
 enum Entity {
     Internal(Rc<str>),
     /// Never loaded.
@@ -348,6 +336,7 @@ enum Entity {
 }
 
 /// What an `ATTLIST` says about an attribute.
+#[derive(Clone)]
 struct Declared {
     /// Whether white space at the ends is dropped and runs of it are one space.
     tokens: bool,
@@ -387,7 +376,7 @@ struct Parser {
     entities: HashMap<Rc<str>, Entity>,
     parameters: HashMap<Rc<str>, Entity>,
     /// By element name and attribute name.
-    declared: HashMap<String, BTreeMap<String, Declared>>,
+    declared: HashMap<String, Rc<BTreeMap<String, Declared>>>,
     /// The doctype stands for a DTD with the character references of HTML.
     html_names: bool,
     /// There are declarations that were not read, so an unknown entity need
@@ -631,8 +620,8 @@ impl Parser {
             deadline: limits.deadline,
             ticks: 0,
         };
-        parser.bind("", Uri::new(""));
-        parser.bind("xml", Uri::new(Namespace::Xml.url()));
+        parser.bind("", Uri::known(Namespace::None));
+        parser.bind("xml", Uri::known(Namespace::Xml));
         parser
     }
 
@@ -656,7 +645,7 @@ impl Parser {
 
     fn lookup(&self, prefix: &str) -> Res<Uri> {
         match self.scope.get(prefix).and_then(|l| l.last()) {
-            Some(uri) => Ok(uri.clone()),
+            Some(&uri) => Ok(uri),
             None => wrong(format!("the prefix `{prefix}` has no namespace")),
         }
     }
@@ -680,7 +669,8 @@ impl Parser {
             let own = |s: Option<&str>| s.unwrap_or("").to_owned();
             found.push((own(doc.prefix(n)), own(doc.namespace_uri(n))));
             for (prefix, uri) in found {
-                self.bind(&prefix, Uri::new(&uri));
+                let uri = self.doc.intern_uri(&uri);
+                self.bind(&prefix, uri);
             }
         }
     }
@@ -969,6 +959,8 @@ impl Parser {
         }
         let name = c.name()?;
         let mut attrs: Vec<(Cow<'_, str>, String)> = Vec::new();
+        // Once, as the name may be long.
+        let declared = self.declared.get(name).cloned();
         let mut size = 0usize;
         let empty = loop {
             let space = c.space();
@@ -985,13 +977,14 @@ impl Parser {
                 Some(_) if !space => return Err("white space is missing".into()),
                 Some(_) => {}
             }
+            self.tick()?;
             let key = c.name()?;
             c.space();
             c.need("=")?;
             c.space();
             let raw = c.quoted()?;
             let mut value = self.attribute_value(raw)?;
-            let declared = self.declared.get(name).and_then(|d| d.get(key));
+            let declared = declared.as_ref().and_then(|d| d.get(key));
             if declared.is_some_and(|d| d.tokens) {
                 value = collapse(&value);
             }
@@ -1003,7 +996,9 @@ impl Parser {
             attrs.push((Cow::Borrowed(key), value));
         };
         distinct(attrs.iter().map(|a| ("", &a.0[..])))?;
-        self.add_defaults(name, &mut attrs)?;
+        if let Some(declared) = declared {
+            self.add_defaults(&declared, &mut attrs)?;
+        }
 
         let bound = self.bound.len();
         for (key, value) in &attrs {
@@ -1012,7 +1007,7 @@ impl Parser {
                 Some(p) if p.starts_with(':') => split(key)?.1,
                 _ => continue,
             };
-            let uri = Uri::new(value);
+            let uri = self.doc.intern_uri(value);
             let fine = match uri.known {
                 Some(Namespace::XmlNs) => false,
                 Some(Namespace::Xml) => prefix == "xml",
@@ -1033,13 +1028,13 @@ impl Parser {
         for (key, _) in &attrs {
             let (prefix, local) = split(key)?;
             let uri = match prefix {
-                _ if key == "xmlns" || prefix == "xmlns" => Uri::new(Namespace::XmlNs.url()),
-                "" => Uri { text: Rc::from(""), known: Some(Namespace::None) },
+                _ if key == "xmlns" || prefix == "xmlns" => Uri::known(Namespace::XmlNs),
+                "" => Uri::known(Namespace::None),
                 p => self.lookup(p)?,
             };
             names.push((uri, local));
         }
-        distinct(names.iter().map(|(uri, local)| (&uri.text[..], *local)))?;
+        distinct(names.iter().copied())?;
 
         self.count_node()?;
         let id = match uri.known {
@@ -1047,18 +1042,11 @@ impl Parser {
                 let tag = self.doc.intern(local);
                 self.doc.create_element_ns(known, tag)
             }
-            _ => self.doc.create_element_qualified(&uri.text, name),
+            _ => self.doc.create_element_in(uri, name),
         };
-        for ((uri, local), (key, value)) in names.iter().zip(&attrs) {
-            // Cannot fail: the element is live.
-            let _ = match uri.known {
-                Some(known) => {
-                    let name = self.doc.intern(local);
-                    self.doc.set_attr_ns(id, known, name, value)
-                }
-                None => self.doc.set_attr_qualified(id, &uri.text, key, value),
-            };
-        }
+        let all = names.iter().zip(&attrs);
+        let all = all.map(|(&(uri, local), (key, value))| (uri, &key[..], local, &value[..]));
+        self.doc.init_attrs_qualified(id, all);
         self.append(id);
         self.seen_root = true;
         if empty {
@@ -1071,8 +1059,11 @@ impl Parser {
     }
 
     /// Adds the default attributes that the element does not have.
-    fn add_defaults(&mut self, name: &str, attrs: &mut Vec<(Cow<'_, str>, String)>) -> Res<()> {
-        let Some(declared) = self.declared.get(name) else { return Ok(()) };
+    fn add_defaults(
+        &mut self,
+        declared: &BTreeMap<String, Declared>,
+        attrs: &mut Vec<(Cow<'_, str>, String)>,
+    ) -> Res<()> {
         let have: HashSet<&str> = attrs.iter().map(|a| &a.0[..]).collect();
         let mut new = Vec::new();
         let mut cost = declared.len();
@@ -1291,9 +1282,13 @@ impl Parser {
     fn declare_attributes(&mut self, c: &mut Cursor<'_>) -> Res<()> {
         c.need_space()?;
         let element = c.name()?;
+        // Put back at the end, as the name may be long. An error ends the parse.
+        let known = self.declared.remove(element);
+        let mut of = known.map(Rc::unwrap_or_clone).unwrap_or_default();
         loop {
             let space = c.space();
             if c.eat(">") {
+                self.declared.insert(element.to_owned(), of.into());
                 return Ok(());
             }
             if !space {
@@ -1328,7 +1323,6 @@ impl Parser {
                 let value = self.attribute_value(c.quoted()?)?;
                 Some(if tokens { collapse(&value) } else { value }.into())
             };
-            let of = self.declared.entry(element.to_owned()).or_default();
             of.entry(name.to_owned()).or_insert(Declared { tokens, default });
         }
     }
@@ -1422,7 +1416,9 @@ fn entity_text(value: &str) -> Res<String> {
 }
 
 /// Checks that no name comes twice.
-fn distinct<'b>(names: impl ExactSizeIterator<Item = (&'b str, &'b str)> + Clone) -> Res<()> {
+fn distinct<'b, N: Copy + Eq + Hash>(
+    names: impl ExactSizeIterator<Item = (N, &'b str)> + Clone,
+) -> Res<()> {
     let twice = |name: &str| wrong(format!("there are two attributes `{name}`"));
     if names.len() <= 8 {
         for (i, a) in names.clone().enumerate() {

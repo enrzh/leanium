@@ -454,7 +454,9 @@ fn has_percent_padding(st: &ComputedStyle) -> bool {
 fn keyword_width(st: &ComputedStyle) -> bool {
     let l = &st.layout;
     let key = |s: &Dim| {
-        matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent) || s.within().is_some()
+        matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent)
+            || s.within().is_some()
+            || s.calc_size().is_some()
     };
     key(&l.width) || key(&l.min_width) || key(&l.max_width)
 }

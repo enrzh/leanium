@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/lean_dom", "crates/lean_net", "crates/lean_style", "crates/lean_paint", "crates/lean_layout", "crates/lean_shell", "crates/lean_js", "crates/lean_sys", "crates/lean_mem", "crates/lean_window"]
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.0.1"
@@ -22,3 +23,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 panic = "abort"
+
+# A copy with four `unwrap()` less that a web page reaches; see README.leanium.md there.
+[patch.crates-io]
+tiny-skia-path = { path = "third_party/tiny-skia-path" }

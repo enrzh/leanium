@@ -947,7 +947,7 @@ impl Client {
     /// as [`preconnect_many`](Self::preconnect_many) does. The budget counts origins, and the
     /// connections to one origin are limited by [`ClientConfig::max_connections_per_host`].
     pub fn preconnect_many_for(&self, url: &str, connections: usize, partition: Option<&str>, addresses: AddressPolicy) -> bool {
-        let Ok(u) = Url::parse(url.trim()) else { return false };
+        let Ok(u) = Url::parse(url) else { return false };
         let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
         if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
             return false;
@@ -999,7 +999,7 @@ impl Client {
 
     #[cfg_attr(not(feature = "http3"), allow(unused_variables))]
     fn warm(&self, url: &str, connections: usize, partition: Option<&str>, addresses: AddressPolicy) {
-        let Ok(u) = Url::parse(url.trim()) else { return };
+        let Ok(u) = Url::parse(url) else { return };
         let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
         if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
             return;
@@ -1108,7 +1108,7 @@ impl Client {
         let body = std::cell::RefCell::new(Vec::new());
         let mut fetched = self.fetch_into(req, &mut Sink::new(
             &mut |_, _, size| {
-                body.borrow_mut().reserve_exact(size);
+                body.borrow_mut().reserve_exact(size.min(MAX_PRESIZE));
                 true
             },
             &mut |d| {
@@ -1205,7 +1205,7 @@ impl Client {
     }
 
     fn fetch_scoped(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
-        let url = Url::parse(req.url.trim())
+        let url = Url::parse(&req.url)
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let limit = req.max_response_bytes.unwrap_or(self.config.default_max_response_bytes);
         let mut timer = Timer::new();
@@ -1291,7 +1291,7 @@ impl Client {
         let keys: Vec<String> = requests
             .iter()
             .map(|r| {
-                Url::parse(r.url.trim())
+                Url::parse(&r.url)
                     .ok()
                     .filter(|u| matches!(u.scheme(), "http" | "https"))
                     .and_then(|u| u.as_str().parse::<ureq::http::Uri>().ok())
@@ -1611,7 +1611,7 @@ impl Client {
                         return Err(NetError::TooManyRedirects);
                     }
                     let next = url
-                        .join(loc.trim())
+                        .join(&loc)
                         .map_err(|e| NetError::InvalidUrl(format!("redirect target {loc:?}: {e}")))?;
                     if !matches!(next.scheme(), "http" | "https") {
                         return Err(NetError::UnsupportedScheme(next.scheme().to_string()));

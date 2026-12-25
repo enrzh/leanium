@@ -14,8 +14,8 @@
     const BROKEN = 3;
     // 0 if nobody knows.
     const pictureState = (image) => {
-      const own = pictures.get(image)?.state;
-      return own === LOADING ? own : rare(8).player(0, image) || own || 0;
+      // One that is at hand counts as loaded before its event has come.
+      return rare(8).player(0, image) || pictures.get(image)?.state || 0;
     };
     const awaitPicture = (image) => {
       for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
@@ -27,7 +27,9 @@
     const badPicture = () => new DOMException('the picture cannot be decoded', 'EncodingError');
     const decodePicture = (image) => new Promise((yes, no) => {
       const state = pictureState(image);
-      if (state === BROKEN) no(badPicture());
+      const asks = ownAttr(image, 'src') || ownAttr(image, 'srcset') || state !== 0;
+      // A document that nobody shows loads nothing.
+      if (state === BROKEN || !asks || image.ownerDocument.defaultView === null) no(badPicture());
       else if (state !== LOADING) yes();
       else {
         let entry = pictures.get(image);

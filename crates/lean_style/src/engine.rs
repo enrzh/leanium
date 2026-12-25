@@ -6,7 +6,8 @@
 //! computed. Results are then reduced to shared groups and shared styles.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::mem::{size_of, take};
 use std::rc::{Rc, Weak};
@@ -16,6 +17,7 @@ use selectors::parser::AncestorHashes;
 use url::Url;
 
 use crate::animate::{Animations, Before, Was};
+use crate::attr::{names_in, Attributes};
 use crate::cascade::With;
 use crate::collect::{collect_sheets, SheetSet};
 use crate::containers::{Containers, Questions};
@@ -37,7 +39,7 @@ use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tr
 use crate::slots::Slots;
 use crate::stylesheet::{Keyframes, Stylesheet};
 use crate::values::*;
-use crate::vars::{CustomProperties, Names, NamesUsed, Registry};
+use crate::vars::{has_attr, CustomProperties, Names, NamesUsed, Registered, Registry};
 use crate::within::{self, Scopes};
 use crate::{ColorScheme, MediaType, StyleContext};
 
@@ -197,6 +199,7 @@ pub(crate) fn compute_in(
     map.explicit_ids = engine.styler.explicit_ids;
     map.animations = take(&mut engine.styler.animations);
     map.sized = take(&mut engine.styler.sized);
+    map.has_siblings = engine.styler.has_siblings;
     map.names = take(&mut engine.styler.names);
     map.names.shrink_to_fit();
     map.containers = take(&mut engine.styler.containers);
@@ -249,6 +252,7 @@ impl Basis {
         cx.states.is_some().hash(&mut h);
         (cx.shadow.is_some(), cx.is_defined.is_some()).hash(&mut h);
         doc.quirks_mode().hash(&mut h);
+        sheets.registered.hash(&mut h);
         Basis {
             sheets: sheets
                 .entries
@@ -293,6 +297,16 @@ impl Basis {
             ..cx.clone()
         };
         let resized = self.viewport != new.viewport;
+        let mut inner = cx.shadow.into_iter().flat_map(|s| s.scopes());
+        let mut all = sheets
+            .sheets()
+            .chain(inner.by_ref().flat_map(|(_, s)| s.set.sheets()));
+        if resized
+            && (sheets.registered.iter().any(Registered::sees_viewport)
+                || all.any(|s| s.properties.iter().any(|p| p.1.sees_viewport())))
+        {
+            return None;
+        }
         let flips = |s: &Stylesheet| s.active_conditions(&old) != s.active_conditions(cx);
         let mut inner = cx.shadow.into_iter().flat_map(|s| s.scopes());
         if resized && inner.any(|(_, s)| s.set.entries.iter().any(|e| flips(&e.sheet))) {
@@ -530,6 +544,9 @@ impl Engine {
             if let Some(s) = &mut engine.shadows {
                 s.roots = scoped.roots.clone();
             }
+        }
+        for p in sheets.registered.iter() {
+            engine.styler.register(p);
         }
         engine.styler.register_initial();
         engine.styler.find_keyframes(tree, cx, sheets);
@@ -917,6 +934,18 @@ pub(crate) struct Styled {
 pub(crate) type ResultKey = [u32; 4];
 /// Set in the list number for pseudo-elements.
 const PSEUDO: u32 = 1 << 31;
+/// Set in the number of the inline block if it is one in
+/// [`Styler::attributes`] instead.
+const WITH_ATTRIBUTES: u32 = 1 << 31;
+
+/// The attributes that `attr()` in some blocks asks for.
+#[derive(Clone)]
+enum Asks {
+    Nothing,
+    Some(Rc<[Rc<str>]>),
+    /// Which ones shows only when the values are computed.
+    Any,
+}
 
 /// Custom properties by the address of the inherited ones and those of the
 /// declarations. Keeps what is inherited, and the names that were looked at.
@@ -938,6 +967,20 @@ pub(crate) struct Styler {
     /// `blocks` beyond this come from attributes and may be dropped.
     pub rule_blocks: usize,
     inline: PageMap<Box<str>, u32>,
+    /// Inline blocks, each with some attributes of the elements that have it.
+    attributes: Vec<(u32, Rc<Attributes>)>,
+    /// Their positions, by all that is in them.
+    attribute_sets: PageMap<Box<str>, u32>,
+    /// By match list and inline block.
+    asks: FastMap<(u32, u32), (Asks, bool)>,
+    /// There is an `attr()` in some block.
+    has_attr: bool,
+    /// There may be a `sibling-index()` or `sibling-count()` in one of them,
+    /// or in an animation.
+    pub has_siblings: bool,
+    /// The place of the element that was asked for last in a parent, and how
+    /// many there are. Empty between two updates.
+    pub places: HashMap<NodeId, (NodeId, u32, u32)>,
     hints: PageMap<Box<str>, u32>,
     pub hint_cx: HintContext,
     pub attr_env: Rc<Env>,
@@ -962,6 +1005,8 @@ pub(crate) struct Styler {
     pub viewport: (f32, f32),
     pub pixel_ratio: f32,
     pub dark: bool,
+    print: bool,
+    reduced_motion: bool,
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
     /// As in [`StyleMap`].
@@ -1010,6 +1055,12 @@ impl Styler {
             scopes: Scopes::default(),
             rule_blocks: 0,
             inline: PageMap::default(),
+            attributes: Vec::new(),
+            attribute_sets: PageMap::default(),
+            asks: FastMap::default(),
+            has_attr: false,
+            has_siblings: false,
+            places: HashMap::new(),
             hints: PageMap::default(),
             hint_cx: HintContext::new(tree.doc, attr_env.clone()),
             attr_env,
@@ -1031,6 +1082,8 @@ impl Styler {
                 _ => 1.0,
             },
             dark: cx.color_scheme == ColorScheme::Dark,
+            print: cx.media == MediaType::Print,
+            reduced_motion: cx.reduced_motion,
             styles: Vec::new(),
             explicit: Bits::default(),
             explicit_ids: IdSet::default(),
@@ -1069,7 +1122,7 @@ impl Styler {
         let active = sheet.active_conditions(cx);
         for (condition, p) in &sheet.properties {
             if active[*condition as usize] {
-                self.registry.insert(p.name.clone(), p.clone());
+                self.register(p);
             }
         }
         // Also those that are not active, so that the numbers stay the same.
@@ -1134,6 +1187,8 @@ impl Styler {
             }
             if used {
                 self.has_starting |= rule.block.starting;
+                self.has_attr |= rule.block.attr;
+                self.note_siblings(rule.block.siblings);
                 self.blocks.push((origin, layer, rule.block.clone()));
             }
         }
@@ -1152,15 +1207,44 @@ impl Styler {
         }
     }
 
+    /// Whether something is so in what media queries are about.
+    pub fn is_met(&self, question: impl FnOnce(&StyleContext) -> bool) -> bool {
+        let (width, height) = self.viewport;
+        let mut cx = StyleContext::new(width, height);
+        cx.device_pixel_ratio = self.pixel_ratio;
+        cx.reduced_motion = self.reduced_motion;
+        if self.dark {
+            cx.color_scheme = ColorScheme::Dark;
+        }
+        if self.print {
+            cx.media = MediaType::Print;
+        }
+        question(&cx)
+    }
+
     /// Drops the blocks of attributes, so that rules can be added.
     fn forget_attr_blocks(&mut self) {
         self.results = FastMap::default();
         self.epoch += 1;
         self.variables = RefCell::default();
         self.inline = PageMap::default();
+        self.attributes = Vec::new();
+        self.attribute_sets = PageMap::default();
+        self.asks = FastMap::default();
         self.hints = PageMap::default();
         self.blocks.truncate(self.rule_blocks);
         self.cache_bytes = 0;
+    }
+
+    fn register(&mut self, rule: &Registered) {
+        let style = &self.initial.text;
+        let cx = crate::parse::Cx {
+            viewport: self.viewport,
+            container: self.viewport,
+            dark: self.dark,
+            ..crate::parse::Cx::probe(&self.attr_env, style)
+        };
+        self.registry.insert(rule.clone(), &cx);
     }
 
     /// Gives the initial style the initial values of registered properties.
@@ -1322,6 +1406,7 @@ impl Styler {
     /// For when the numbers of match lists change.
     pub fn forget_results(&mut self) {
         self.results = FastMap::default();
+        self.asks = FastMap::default();
         self.epoch += 1;
     }
 
@@ -1351,6 +1436,9 @@ impl Styler {
             inline = self.inline_block(doc, id);
         }
         let parent = parent.unwrap_or(NONE);
+        if self.has_attr || self.has_siblings {
+            inline = self.ask_attributes(doc, id, inline, Some((found.element, lists)));
+        }
         let key = [parent, found.element, hint, inline];
         let (mut element, asked) = self.style(key, lists);
         let mut inside = None;
@@ -1403,7 +1491,11 @@ impl Styler {
             if !is_there {
                 return NONE;
             }
-            let key = [element, list | PSEUDO, NONE, NONE];
+            let own = match self.has_attr || self.has_siblings {
+                true => self.ask_attributes(doc, id, NONE, Some((list, lists))),
+                false => NONE,
+            };
+            let key = [element, list | PSEUDO, NONE, own];
             let (mut i, asked) = self.style(key, lists);
             inside[which] = asked;
             self.names.copy(element, i);
@@ -1478,9 +1570,148 @@ impl Styler {
             return b;
         }
         let block = parse_style_attribute(text, &self.attr_env);
+        self.has_attr |= block.attr;
+        self.note_siblings(block.siblings);
         let b = self.add_attr_block(Origin::Inline, block, text.len());
         self.inline.insert(text.into(), b);
         b
+    }
+
+    /// The inline block for a key, with the attributes that the blocks of a
+    /// match list or it ask for, or without a list with all. Elements that
+    /// have the same ones share it, and with it their styles.
+    pub fn ask_attributes(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        inline: u32,
+        list: Option<(u32, &Lists)>,
+    ) -> u32 {
+        let inline = self.with_attributes(inline).0;
+        let (mut asks, place) = match list {
+            None => (Asks::Any, self.has_siblings),
+            Some((list, lists)) => match self.asks.get(&(list, inline)) {
+                Some(known) => known.clone(),
+                None => {
+                    let asks = self.asks_of(&lists.lists[list as usize], inline);
+                    self.asks.insert((list, inline), asks.clone());
+                    asks
+                }
+            },
+        };
+        let html = doc.is_html_document() && doc.is_html_element(id);
+        if let Asks::Some(names) = &asks {
+            // One can ask for others itself.
+            let value = |n: &Rc<str>| match html {
+                true => doc.attr_by_name(id, &n.to_ascii_lowercase()),
+                false => doc.attr_by_name(id, n),
+            };
+            if names.iter().filter_map(value).any(has_attr) {
+                asks = Asks::Any;
+            }
+        }
+        let mut values: Vec<(Rc<str>, Option<Rc<str>>)> = Vec::new();
+        match asks {
+            Asks::Nothing if !place => return inline,
+            Asks::Nothing => {}
+            Asks::Some(names) => values.extend(names.iter().map(|n| {
+                let name = match html {
+                    true => n.to_ascii_lowercase().into(),
+                    false => n.clone(),
+                };
+                let value = doc.attr_by_name(id, &name).map(Rc::from);
+                (name, value)
+            })),
+            Asks::Any => {
+                let own = doc.attrs(id).filter(|a| a.namespace == Namespace::None);
+                values.extend(own.map(|a| (doc.atom_str(a.name).into(), Some(a.value.into()))));
+            }
+        }
+        let place = place.then(|| self.place(doc, id));
+        let mut key = format!("{inline} {html} {place:?}");
+        for (name, value) in &values {
+            let _ = match value {
+                Some(v) => write!(key, " {} {} {name}{v}", name.len(), v.len()),
+                None => write!(key, " {} - {name}", name.len()),
+            };
+        }
+        if let Some(&known) = self.attribute_sets.get(key.as_str()) {
+            return known | WITH_ATTRIBUTES;
+        }
+        self.cache_bytes += 128 + 2 * key.len();
+        let number = self.attributes.len() as u32;
+        self.attribute_sets.insert(key.into(), number);
+        let set = Rc::new(Attributes::new(html, values, place));
+        self.attributes.push((inline, set));
+        number | WITH_ATTRIBUTES
+    }
+
+    /// What the last number in a key stands for.
+    pub fn with_attributes(&self, inline: u32) -> (u32, Option<&Rc<Attributes>>) {
+        if inline == NONE || inline & WITH_ATTRIBUTES == 0 {
+            return (inline, None);
+        }
+        let (block, set) = &self.attributes[(inline & !WITH_ATTRIBUTES) as usize];
+        (*block, Some(set))
+    }
+
+    /// Blocks with or without a question for the place among the siblings
+    /// were added.
+    pub fn note_siblings(&mut self, asks: bool) {
+        if asks && !self.has_siblings {
+            self.has_siblings = true;
+            self.asks = FastMap::default();
+        }
+    }
+
+    /// The place of an element among its siblings and how many there are.
+    fn place(&mut self, doc: &Document, id: NodeId) -> (u32, u32) {
+        let Some(parent) = doc.parent(id) else {
+            return (1, 1);
+        };
+        let known = self.places.get(&parent).copied();
+        let (mut cur, mut steps) = (id, 0);
+        let index = loop {
+            if let Some((_, index, _)) = known.filter(|k| k.0 == cur) {
+                break index + steps;
+            }
+            steps += 1;
+            match doc.prev_element_sibling(cur) {
+                Some(n) => cur = n,
+                None => break steps,
+            }
+        };
+        let all = known.map_or_else(
+            || doc.children(parent).filter(|n| doc.is_element(*n)).count() as u32,
+            |k| k.2,
+        );
+        self.places.insert(parent, (id, index, all));
+        (index, all)
+    }
+
+    /// Also whether the place among the siblings matters. A `var()` may lead
+    /// to it.
+    fn asks_of(&self, list: &[u32], inline: u32) -> (Asks, bool) {
+        let mut names = Vec::new();
+        let blocks = list.iter().chain([&inline]);
+        let mut blocks = blocks.filter_map(|i| self.blocks.get(*i as usize));
+        let place = self.has_siblings
+            && blocks.any(|b| b.2.siblings || b.2.replaced().any(|t| t.contains("var(")));
+        for i in list.iter().chain([&inline]) {
+            // The list has marks in it, too.
+            let Some((_, _, block)) = self.blocks.get(*i as usize).filter(|b| b.2.attr) else {
+                continue;
+            };
+            if !block.replaced().all(|t| names_in(t, &mut names)) {
+                return (Asks::Any, place);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        match names.is_empty() {
+            true => (Asks::Nothing, place),
+            false => (Asks::Some(names.into()), place),
+        }
     }
 
     fn add_attr_block(&mut self, origin: Origin, block: Block, key: usize) -> u32 {

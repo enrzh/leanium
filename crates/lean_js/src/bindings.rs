@@ -846,7 +846,7 @@ const RARE: &[(u32, &str)] = &[
     ),
     (
         8,
-        "player playing media imageSize fullscreen fontsLoading watchSight watchSize unwatch \
+        "player playing media imageSize imageSource fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
          random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets isOf nameIs registerProperty openWindow maySteer mayOpen historyGo historyPush \
          historyLength",
@@ -900,7 +900,7 @@ const ABOUT_A_NODE: &[&str] = &[
     // Frames and forms
     "chosenFiles", "filesSet", "frameDocument", "globalOf", "nodeKind", "submitForm",
     // Layout and media
-    "computed", "imageSize", "list", "offset", "offsetParent", "offsetSize", "playing", "rect", "scrollBox",
+    "computed", "imageSize", "imageSource", "list", "offset", "offsetParent", "offsetSize", "playing", "rect", "scrollBox",
     "scrollIntoView", "scrollTo", "setTop", "start",
 ];
 
@@ -2460,12 +2460,16 @@ fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
         return;
     };
     let Some(node) = receiver(scope, &args, &[0]) else { return };
-    let mut handler = None;
+    let (mut handler, mut source) = (None, None);
     {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let State { doc, strings, .. } = state;
         let lower = doc.is_html_element(node);
         if let Some(name) = strings.atom(scope, doc, name, lower, false) {
+            // What waits for a picture that nobody wants any more is to know.
+            if doc.tag(node) == Some(atoms::IMG) && doc.attr(node, name).is_some() && crate::media::is_source(Some(atoms::IMG), name) {
+                source = Some(name);
+            }
             handler = doc.attr(node, name).and_then(|_| body_handler(doc, node, name));
             // Cannot fail: the receiver is a live element.
             let first = match doc.has_rare_names(node) {
@@ -2482,8 +2486,11 @@ fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
         }
     }
     settle(scope);
-    if handler.is_some() {
+    if handler.is_some() || source.is_some() {
         if let Some(node) = node_arg(scope, args.this().into()) {
+            if let Some(name) = source {
+                crate::media::source_set(scope, node, name);
+            }
             body_handler_set(scope, node, handler);
         }
     }

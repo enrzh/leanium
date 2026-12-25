@@ -316,9 +316,9 @@
   // 1 if it loads, 0 if nobody knows, see `ImageState`.
   const pictureState = (image) => mediaParts?.pictureState(image) ?? rare(8).player(0, image);
   const requestImage = (image) => {
-    if (pictureState(image) === 1) return;
-    // The host does not say when it has the picture. Script that waits for one
-    // goes on as if it had arrived.
+    if (pictureState(image) !== 0) return;
+    // The host loads no pictures. Script that waits for one goes on as if it
+    // had arrived.
     later(() => { if (ownAttr(image, 'src')) dispatch(image, new Event('load'), true); });
   };
 
@@ -422,8 +422,7 @@
       bool(p, 'isMap');
       const size = (name, axis) => accessor(p, name,
         function get() {
-          const r = native.rect(this);
-          if (r) return Math.round(r[axis + 2]);
+          if (native.rect(this)) return native.offsetSize(this, axis === 1, true);
           return parseInt(ownAttr(this, name), 10) || (rare(8).imageSize(this)?.[axis] ?? 0);
         },
         function set(v) { v >>>= 0; putAttr(this, name, v > 0x7fffffff ? 0 : v); });
@@ -440,8 +439,14 @@
           putAttr(this, 'src', v);
           requestImage(this);
         },
-        get currentSrc() { return this.src; },
-        get complete() { return pictureState(this) !== 1; },
+        get currentSrc() {
+          const chosen = rare(8).imageSource(this) ?? this.src;
+          // One that is no URL is told as it is written.
+          return chosen || (ownAttr(this, 'srcset') === null && ownAttr(this, 'src') || '');
+        },
+        get complete() {
+          return pictureState(this) !== 1 || !ownAttr(this, 'src') && ownAttr(this, 'srcset') === null;
+        },
         get naturalWidth() { return natural(this, 0); },
         get naturalHeight() { return natural(this, 1); },
         get x() { return boxOf(this).left; },

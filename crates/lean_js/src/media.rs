@@ -531,7 +531,11 @@ fn image_state(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let shared = ffi::shared(scope);
-    let state = shared.host.borrow_mut().image_state(node);
+    let state = {
+        let state = &mut *shared.state.borrow_mut();
+        let mut host = shared.host.borrow_mut();
+        host.image_state(&state.view(), node)
+    };
     if args.get(2).is_true() {
         shared.players.borrow_mut().pictures.insert(node);
     }

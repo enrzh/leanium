@@ -46,6 +46,8 @@ mod grid_tests;
 mod hit;
 #[cfg(test)]
 mod hit_tests;
+#[cfg(test)]
+mod hostile;
 mod inline;
 mod leads;
 mod letter;
@@ -65,6 +67,9 @@ mod scroll;
 #[cfg(test)]
 mod scroll_tests;
 mod shape;
+mod sized;
+#[cfg(test)]
+mod sized_tests;
 mod skip;
 mod slices;
 mod subgrid;

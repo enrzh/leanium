@@ -305,6 +305,45 @@ pub struct CollapsedBorder {
     pub from: [(u32, u8); 4],
 }
 
+/// Looks for a box in a list in the order of ids. The cells of a table are
+/// about as far from each other everywhere, so that the search starts where the
+/// box would be if they all were, and goes on from there in growing steps.
+fn near(all: &[CollapsedBorder], id: u32) -> Option<&CollapsedBorder> {
+    let (first, last) = (all.first()?.id, all.last()?.id);
+    if id < first || id > last {
+        return None;
+    }
+    let (part, whole) = (u64::from(id - first), u64::from(last - first).max(1));
+    let guess = (part * (all.len() as u64 - 1) / whole) as usize;
+    // `id` can only be in `from..to`.
+    let (mut from, mut to) = (0, all.len());
+    let mut step = 1;
+    if all.get(guess)?.id <= id {
+        from = guess;
+        while from + step < to {
+            if all[from + step].id > id {
+                to = from + step;
+                break;
+            }
+            from += step;
+            step *= 2;
+        }
+    } else {
+        to = guess;
+        while step < to {
+            if all[to - step].id <= id {
+                from = to - step;
+                break;
+            }
+            to -= step;
+            step *= 2;
+        }
+    }
+    let part = &all[from..to];
+    let i = part.binary_search_by_key(&id, |c| c.id).ok()?;
+    part.get(i)
+}
+
 /// A box painted by a stacking context.
 #[derive(Clone, Copy, Debug)]
 pub struct Layer {
@@ -555,8 +594,7 @@ impl Tree {
     }
 
     pub fn collapsed_border(&self, id: u32) -> Option<&CollapsedBorder> {
-        let i = self.collapsed.binary_search_by_key(&id, |c| c.id).ok()?;
-        self.collapsed.get(i)
+        near(&self.collapsed, id)
     }
 
     pub fn memory(&self) -> usize {
@@ -682,5 +720,33 @@ mod tests {
         assert_eq!(size_of::<Line>(), 16);
         assert_eq!(size_of::<Frag>(), 32);
         assert_eq!(size_of::<Ifc>(), 16);
+    }
+
+    /// However far the cells are from each other.
+    #[test]
+    fn borders_are_found_by_their_box() {
+        let border = |id: &u32| CollapsedBorder {
+            id: *id,
+            width: [0.0; 4],
+            from: [(*id, 0); 4],
+        };
+        let lists: [Vec<u32>; 8] = [
+            vec![],
+            vec![7],
+            vec![0, u32::MAX],
+            vec![3, 4, 5],
+            (0..500).map(|i| 9 + i * 3).collect(),
+            (0..60).map(|i| i * i * i).collect(),
+            (0..60).map(|i| 300_000 - (60 - i) * (60 - i)).collect(),
+            (0..40).chain(5000..5003).chain(90_000..90_100).collect(),
+        ];
+        for ids in lists {
+            let all: Vec<_> = ids.iter().map(border).collect();
+            let around = |id: &u32| [id.saturating_sub(1), *id, id.saturating_add(1)];
+            for id in ids.iter().flat_map(around).chain([0, 1, u32::MAX]) {
+                let found = near(&all, id).map(|c| c.id);
+                assert_eq!(found, ids.contains(&id).then_some(id), "{id} in {ids:?}");
+            }
+        }
     }
 }

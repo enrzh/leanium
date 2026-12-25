@@ -3,7 +3,7 @@
 //! use smaller inputs and a loose bound. `examples/hostile.rs` prints times.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{
@@ -224,6 +224,148 @@ fn each_limit_cuts_and_says_so() {
     assert!(d.memory_usage().total() < 300 << 20);
 }
 
+/// How many names all parsers keep is counted for the process, so tests that
+/// keep many take turns.
+static KEEPS_NAMES: Mutex<()> = Mutex::new(());
+
+/// Formatting elements with 4,000 new names each.
+fn many_names(tags: usize, end: &str) -> String {
+    let tag = |t: usize| {
+        let names = (0..4_000).map(|i| format!(" attribute{t}-{i}")).collect::<String>();
+        format!("<b{names}>{end}")
+    };
+    (0..tags).map(tag).collect()
+}
+
+#[test]
+fn names_that_are_kept_are_limited() {
+    let _turn = KEEPS_NAMES.lock();
+    let all = ParseLimits::default();
+    assert_eq!(limited(&many_names(6, "</b>"), all).parse_report().stopped, None);
+    assert_eq!(limited(&many_names(6, ""), all).parse_report().stopped, Some(LimitHit::Work));
+    // The same names again and again are not many.
+    let same = "<b data-one=1 data-two=2><my-element/>".to_owned();
+    assert_eq!(limited(&same.repeat(3_000), all).parse_report().stopped, None);
+}
+
+#[test]
+fn names_that_another_parser_keeps_count_for_that_one() {
+    let _turn = KEEPS_NAMES.lock();
+    let feed = |html: &str| {
+        let mut p = HtmlParser::new(&ParseOptions::default(), &ParseLimits::default());
+        p.feed(html.as_bytes());
+        p
+    };
+    let first = feed(&many_names(2, ""));
+    // An ordinary page is not cut for what another does, one that adds many is.
+    let page: String = (0..2_000).map(|i| format!("<my-tag data-{i}={i}>x</my-tag>")).collect();
+    assert_eq!(feed(&page).finish().parse_report().stopped, None);
+    assert_eq!(feed(&many_names(1, "")).finish().parse_report().stopped, Some(LimitHit::Work));
+    // Until the names are gone.
+    assert_eq!(first.finish().parse_report().stopped, None);
+    assert_eq!(feed(&many_names(1, "")).finish().parse_report().stopped, None);
+}
+
+#[test]
+fn a_fragment_with_too_many_nodes_does_not_make_them_first() {
+    let mut d = Document::new();
+    let div = d.create_element("div");
+    let limits = ParseLimits { max_nodes: 1_000, ..ParseLimits::default() };
+    let f = d.parse_fragment_limited(div, &"<br>".repeat(50_000), &limits);
+    assert_eq!(f.report.stopped, Some(LimitHit::Nodes));
+    // Places of nodes that are gone stay until `shrink_to_fit`.
+    assert!(d.node_capacity() < 3_000, "{}", d.node_capacity());
+}
+
+#[test]
+fn names_of_html_are_not_dearer_when_others_are_kept() {
+    let _turn = KEEPS_NAMES.lock();
+    // Nearly all of the elements are closed early, and their names are kept.
+    let open: String = (0..6_000).map(|i| format!("<x-name{i}>")).collect();
+    let page = |tag: &dyn Fn(usize) -> String| {
+        open.clone() + &(0..50_000).map(tag).collect::<String>()
+    };
+    let all = ParseLimits::default();
+    // These two share a place in the tokenizer's cache, so each is looked up
+    // every time, but not in the table with the names that are kept.
+    let known = page(&|_| "<br maxlength=1 minlength=2>".to_owned());
+    assert_eq!(limited(&known, all).parse_report().stopped, None);
+    let new = page(&|i| format!("<br data-a{i} data-b{i}>"));
+    assert_eq!(limited(&new, all).parse_report().stopped, Some(LimitHit::Work));
+}
+
+#[test]
+fn classes_of_elements_that_are_made_again_are_work() {
+    // The `<b>` is made again in each paragraph.
+    let page = |name: &str| {
+        let list: String = (0..2_000).map(|i| format!("{i:x} ")).collect();
+        format!("<!DOCTYPE html><p><b {name}='{list}'></p>{}", "<p>x</p>".repeat(1_000))
+    };
+    let all = ParseLimits::default();
+    assert_eq!(limited(&page("title"), all).parse_report().stopped, None);
+    assert_eq!(limited(&page("class"), all).parse_report().stopped, Some(LimitHit::Work));
+    // A long list that comes once is fine, even with the shortest names.
+    let once = format!("<!DOCTYPE html><p class='{}'>x", "a b ".repeat(1_000_000));
+    assert_eq!(limited(&once, all).parse_report().stopped, None);
+    let many: String = (0..500_000).map(|i| format!("{i:x} ")).collect();
+    let once = format!("<!DOCTYPE html><p class='{many}'>x");
+    assert_eq!(limited(&once, all).parse_report().stopped, None);
+}
+
+/// Options that are open at the end of the input are all closed at once, and
+/// each is copied with all that is in it, including the options after it.
+fn open_options(options: usize, content: &str) -> String {
+    let options = "<option selected><div>".repeat(options);
+    format!("<select><button><selectedcontent></selectedcontent></button>{options}{content}")
+}
+
+#[test]
+fn copies_of_open_options_have_limits() {
+    let all = ParseLimits::default();
+    let page = |options, content: &str| format!("<!DOCTYPE html>{}", open_options(options, content));
+
+    // Without limits: 15 nodes, and copies of 2, 4 and 6.
+    let d = limited(&page(3, "<br>"), all);
+    assert_eq!((d.node_count(), d.parse_report().stopped), (27, None));
+
+    // Many nodes, many times.
+    let many = "<br>".repeat(20_000);
+    let d = limited(&page(100, &many), ParseLimits { max_nodes: 100_000, ..all });
+    assert_eq!(d.parse_report().stopped, Some(LimitHit::Nodes));
+    assert!((99_000..100_010).contains(&d.node_count()), "{}", d.node_count());
+
+    // One copy, which ends in the middle.
+    let d = limited(&page(1, &many), ParseLimits { max_nodes: 30_000, ..all });
+    assert_eq!(d.parse_report().stopped, Some(LimitHit::Nodes));
+    assert!((29_000..30_010).contains(&d.node_count()), "{}", d.node_count());
+
+    // Few nodes, but a long text.
+    let long = "x".repeat(1_000_000);
+    let d = limited(&page(100, &long), all);
+    assert_eq!(d.parse_report().stopped, Some(LimitHit::Work));
+    assert!(d.memory_usage().total() < 32 << 20, "{:?}", d.memory_usage());
+
+    // The same for `innerHTML`.
+    let mut d = Document::new();
+    let div = d.create_element("div");
+    let limits = ParseLimits { max_nodes: 100_000, ..all };
+    let f = d.parse_fragment_limited(div, &open_options(100, &many), &limits);
+    assert_eq!(f.report.stopped, Some(LimitHit::Nodes));
+    assert!(d.node_count() < 100_010, "{}", d.node_count());
+    let f = d.parse_fragment_limited(div, &open_options(100, &long), &all);
+    assert_eq!(f.report.stopped, Some(LimitHit::Work));
+}
+
+#[test]
+fn a_long_select_next_to_a_selected_content_is_no_work() {
+    let options = "<option>x</option>".repeat(5_000);
+    let d = limited(&format!("{}</div></option></select><select>{options}", open_options(1, "y")), ParseLimits::default());
+    let report = d.parse_report();
+    assert_eq!(report.stopped, None);
+    // With a walk through the list for each option it would be 25 million more.
+    assert!(report.work < 5_000_000, "{}", report.work);
+}
+
 #[test]
 fn fragments_have_limits_too() {
     let mut d = Document::new();
@@ -360,4 +502,90 @@ fn the_result_does_not_depend_on_the_cuts() {
         let f = d.parse_fragment_limited(context, &src, &limits);
         assert!(f.nodes.iter().all(|&n| d.is_alive(n) && d.parent(n).is_none()));
     }
+}
+
+/// A list of classes as text.
+fn class_text(d: &Document, id: NodeId) -> Vec<&str> {
+    d.classes(id).iter().map(|&c| d.atom_str(c)).collect()
+}
+
+#[test]
+fn values_set_one_after_the_other_do_not_stay() {
+    const MAX: usize = 1 << 20;
+    let mut d = Document::new();
+    d.set_max_name_bytes(MAX);
+    let [el, other, quiet] = [(); 3].map(|_| d.create_element("p"));
+    d.set_attr(other, "id", "known").unwrap();
+    let known = d.atom("known").unwrap();
+    // Of these nobody but the elements knows.
+    d.set_attr(quiet, "id", "quiet").unwrap();
+    d.set_attr(quiet, "class", "one two one").unwrap();
+    let id = d.id(quiet);
+    // Asked for by a script, and then on no element.
+    let kept = d.intern("asked-for");
+    // 10 MB each, as an id, in a class list and in markup.
+    let long = "x".repeat(50_000);
+    for i in 0..200 {
+        let (id, class) = (format!("{i}{long}"), format!("known {i}-{long} known {long}-{i}"));
+        d.set_attr(el, "id", &id).unwrap();
+        d.set_attr(el, "class", &class).unwrap();
+        // All are complete and found, however many there were.
+        assert!(d.id(el).is_some() && d.id(el) == d.peek_atom(&id));
+        assert!(class_text(&d, el) == d.class_names(el) && d.classes(el).len() == 3);
+        for n in d.parse_fragment(el, &format!("<i id={i}_{long}>")) {
+            assert!(d.id(n).is_some());
+            d.remove(n).unwrap();
+        }
+    }
+    let sweeps = d.name_sweeps();
+    assert!((20..200).contains(&sweeps), "{sweeps}");
+    // And many short ones, as an application makes them all day.
+    for i in 0..300_000 {
+        d.set_attr(el, "id", &format!("an-id-like-others-{i}")).unwrap();
+        assert!(d.id(el).is_some());
+    }
+    assert!(d.name_bytes() <= 4 * MAX, "{}", d.name_bytes());
+    assert!(d.memory_usage().total() < 16 * MAX, "{:?}", d.memory_usage());
+    assert_eq!(d.id(el).map(|a| d.atom_str(a)), Some("an-id-like-others-299999"));
+    assert_eq!((d.id(quiet), d.peek_atom("quiet")), (id, id));
+    assert_eq!((d.atom_str(id.unwrap()), class_text(&d, quiet)), ("quiet", vec!["one", "two"]));
+    assert_eq!((d.id(other), d.atom("known")), (Some(known), Some(known)));
+    assert_eq!((d.peek_atom("asked-for"), d.atom_str(kept)), (Some(kept), "asked-for"));
+    assert_eq!(d.peek_atom("an-id-like-others-7"), None);
+}
+
+#[test]
+fn many_names_in_use_are_not_looked_through_again_and_again() {
+    let mut d = Document::new();
+    d.set_max_name_bytes(10_000);
+    for i in 0..50_000 {
+        let el = d.create_element("p");
+        d.set_attr(el, "id", &format!("name-{i}")).unwrap();
+    }
+    // After each doubling.
+    assert!((5..15).contains(&d.name_sweeps()), "{}", d.name_sweeps());
+    let ids = (1..d.node_capacity()).filter_map(NodeId::from_index).filter_map(|n| d.id(n));
+    assert_eq!(ids.filter(|&a| d.atom_str(a).starts_with("name-")).count(), 50_000);
+}
+
+#[test]
+fn values_of_copies_do_not_become_names_at_once() {
+    let mut d = Document::new();
+    let el = d.create_element("p");
+    let before = d.name_bytes();
+    for i in 0..1_000 {
+        d.set_attr(el, "style", &format!("top:{i}px")).unwrap();
+        let copy = d.clone_node(el, false);
+        assert_eq!(d.attr_by_name(copy, "style"), d.attr_by_name(el, "style"));
+        d.remove(copy).unwrap();
+    }
+    assert_eq!(d.name_bytes(), before);
+    // Many copies share one.
+    let long = "y".repeat(250);
+    d.set_attr(el, "data-x", &long).unwrap();
+    let before = d.memory_usage().total();
+    let copies: Vec<NodeId> = (0..10_000).map(|_| d.clone_node(el, false)).collect();
+    assert!(copies.iter().all(|&n| d.attr_by_name(n, "data-x") == Some(&long[..])));
+    let more = d.memory_usage().total() - before;
+    assert!(more < 2_200_000, "{more}");
 }

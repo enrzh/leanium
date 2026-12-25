@@ -20,6 +20,7 @@ use std::rc::{Rc, Weak};
 
 use lean_dom::{Atom, Document, NodeId};
 
+use crate::attr;
 use crate::cascade::{adjust, modern_bit, whole_pixels, Computed, With};
 use crate::collect::SheetSet;
 use crate::declarations::{parse_frames_text, Block, Decl};
@@ -520,7 +521,7 @@ impl Animation {
         }
         let start = self.start?;
         let now = if self.waits { start } else { now };
-        let time = (now - start) * self.rate;
+        let time = exact((now - start) * self.rate);
         Some(match () {
             _ if self.rate > 0.0 => time.min(self.timing.end_time()),
             _ if self.rate < 0.0 => time.max(0.0),
@@ -660,6 +661,8 @@ struct Mixer<'a> {
     current: Rgba,
     registry: Option<&'a Registry>,
     em: f32,
+    /// See [`Blend::keywords`].
+    keywords: bool,
 }
 
 impl Mixer<'_> {
@@ -670,13 +673,20 @@ impl Mixer<'_> {
                     op,
                     current: self.current,
                     oklab,
+                    keywords: self.keywords,
                 };
                 by.value(a, b).map(Val::Long)
             }
             (Val::Custom(Some(a)), Val::Custom(Some(b))) => {
                 let rule = self.registry?.get(name?)?;
-                let text = crate::typed::combine(&rule.syntax, a, b, op, self.current, self.em)?;
-                Some(Val::Custom(Some(text.into())))
+                let (x, y) = (attr::plain(a), attr::plain(b));
+                let text = crate::typed::combine(&rule.syntax, x, y, op, self.current, self.em)?;
+                Some(Val::Custom(Some(
+                    match attr::is_marked(a) || attr::is_marked(b) {
+                        true => attr::seal(&attr::mark(&text)).into(),
+                        false => text.into(),
+                    },
+                )))
             }
             _ => None,
         }
@@ -690,8 +700,17 @@ impl Mixer<'_> {
         };
         mixed.unwrap_or_else(|| match (a, b) {
             (Val::Long(a), Val::Long(b)) => Val::Long(flip(a, b, t)),
-            _ if t < 0.5 => a.clone(),
-            _ => b.clone(),
+            _ => {
+                let is_marked = |v: &Val| matches!(v, Val::Custom(Some(v)) if attr::is_marked(v));
+                match if t < 0.5 { a } else { b } {
+                    // That it is this one tells something about the other.
+                    Val::Custom(Some(v)) if is_marked(a) != is_marked(b) => {
+                        let new = attr::seal(&attr::mark(attr::plain(v)));
+                        Val::Custom(Some(new.into()))
+                    }
+                    v => v.clone(),
+                }
+            }
         })
     }
 }
@@ -713,6 +732,23 @@ impl Prop {
             }
         }
     }
+}
+
+fn is_size(id: P) -> bool {
+    matches!(
+        id,
+        P::Width
+            | P::Height
+            | P::MinWidth
+            | P::MinHeight
+            | P::MaxWidth
+            | P::MaxHeight
+            | P::FlexBasis
+    )
+}
+
+fn allows_keywords(style: &ComputedStyle) -> bool {
+    style.fine().interpolate_size == InterpolateSize::AllowKeywords
 }
 
 /// Whether a value counts as a keyword although it is a number.
@@ -864,6 +900,8 @@ impl Track {
             Prop::Long(id) => is_padded(id),
             Prop::Custom(_) => true,
         };
+        // One that is a keyword becomes a `calc-size()` there, too.
+        let whole = padded || by.keywords && matches!(self.prop, Prop::Long(id) if is_size(id));
         if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
             let own = on_top(x);
             // Sums may be out of range.
@@ -878,8 +916,8 @@ impl Track {
             false => 1.0,
         };
         match t {
-            0.0 if !padded => on_top(x),
-            1.0 if !padded => on_top(y),
+            0.0 if !whole => on_top(x),
+            1.0 if !whole => on_top(y),
             t => by.mix((&on_top(x), x), (&on_top(y), y), t, &self.prop),
         }
     }
@@ -1523,6 +1561,20 @@ fn pixel_ratio(cx: &StyleContext) -> f32 {
     }
 }
 
+/// Whether there are units of it, so that others are computed with it.
+fn is_for_units(id: P) -> bool {
+    matches!(id, P::FontSize | P::LineHeight)
+}
+
+/// A difference of two times on the clock without what only comes from how
+/// large those are: whole nanoseconds.
+fn exact(ms: f64) -> f64 {
+    match ms.abs() < 1e9 {
+        true => (ms * 1e6).round() / 1e6 + 0.0,
+        false => ms,
+    }
+}
+
 /// What it costs when a property moves.
 fn cost_of(id: P, base: &ComputedStyle) -> Cost {
     match id {
@@ -1530,12 +1582,14 @@ fn cost_of(id: P, base: &ComputedStyle) -> Cost {
         id if is_transform(id) => Cost::Compositor,
         // These have a say in other values, or in the children's.
         P::FontSize
+        | P::LineHeight
         | P::FontFamily
         | P::Display
         | P::Position
         | P::Float
         | P::Clear
         | P::VerticalAlign
+        | P::BaselineShift
         | P::OverflowX
         | P::OverflowY
         | P::WhiteSpace
@@ -1656,6 +1710,15 @@ impl Styler {
         });
         match target {
             Some(t) if !t.animations.is_empty() => {
+                let own = t.animations.clone();
+                let rules = own.iter().filter_map(|i| all.at(*i)?.rule.as_ref());
+                let mut key = key;
+                let frames = rules.flat_map(|r| r.frames.iter().map(|f| &f.block));
+                let asks = frames.fold((false, false), |a, b| (a.0 | b.attr, a.1 | b.siblings));
+                self.note_siblings(asks.1);
+                if asks.0 || asks.1 {
+                    key[3] = self.ask_attributes(doc, id, key[3], None);
+                }
                 out = self.compose(&mut all, place, base, key, lists, now);
             }
             Some(_) => {
@@ -1751,6 +1814,13 @@ impl Styler {
                 let parts = [P::BackgroundPositionX, P::BackgroundPositionY];
                 let is = |id: &P| rest.value(*id) != new.value(*id);
                 parts.into_iter().filter(is).for_each(add);
+            } else if id == P::VerticalAlign {
+                // It is made of others; as of now, of this one.
+                let shift = |s: &ComputedStyle| s.layout.vertical_align.shift();
+                match shift(&rest) == shift(new) {
+                    true => add(id),
+                    false => add(P::BaselineShift),
+                }
             } else {
                 add(id);
             }
@@ -1761,7 +1831,7 @@ impl Styler {
                 _ => None,
             });
             let names: HashSet<Rc<str>> = named
-                .chain(self.registry.keys().cloned())
+                .chain(self.registry.names().cloned())
                 .take(MAX_CUSTOM)
                 .collect();
             let mut names: Vec<Rc<str>> = names.into_iter().collect();
@@ -1834,7 +1904,13 @@ impl Styler {
                     .is_some();
             let allowed = smooth || behavior == TransitionBehavior::AllowDiscrete;
             // The rules of animations hold above those of transitions.
-            let taken = theirs.iter().any(|t| t.iter().any(|t| t.prop == prop));
+            let whole = match prop {
+                Prop::Long(id) => Prop::Long(id.whole().unwrap_or(id)),
+                Prop::Custom(_) => prop.clone(),
+            };
+            let taken = theirs
+                .iter()
+                .any(|t| t.iter().any(|t| t.prop == prop || t.prop == whole));
             if start == end || !allowed || taken || duration.max(0.0) + delay <= 0.0 {
                 stop(all);
                 continue;
@@ -1926,6 +2002,7 @@ impl Styler {
             current: style.text.color,
             registry: Some(&self.registry),
             em: style.text.font_size,
+            keywords: allows_keywords(style),
         }
     }
 
@@ -2327,7 +2404,7 @@ impl Styler {
                         if matches!(id, P::Opacity | P::ClipPath | P::MaskImage) {
                             moving |= 1;
                         }
-                        if *id == P::FontSize {
+                        if is_for_units(*id) {
                             let v = fold(list_all, &t.animations, s, &base_style, &by);
                             if let Val::Long(v) = v {
                                 declared.push(Decl::Value(v));
@@ -2350,7 +2427,7 @@ impl Styler {
         let mut fix = false;
         for s in &t.stacks {
             if let Prop::Long(id) = &s.prop {
-                if *id == P::FontSize {
+                if is_for_units(*id) {
                     continue;
                 }
                 fix |= matches!(id, P::Position | P::Float | P::Display);
@@ -2642,6 +2719,7 @@ impl StyleMap {
                 current: style.text.color,
                 registry: None,
                 em: 0.0,
+                keywords: allows_keywords(&base),
             };
             let mut differs = false;
             for s in &t.stacks {
@@ -3354,7 +3432,9 @@ impl StyleMap {
                         crate::serialize::property_value(&own, id.name())
                             .map(|v| format!("{}: {v};", id.name()))
                     }
-                    (Prop::Custom(n), Val::Custom(Some(v))) => Some(format!("{n}: {v};")),
+                    (Prop::Custom(n), Val::Custom(Some(v))) => {
+                        Some(format!("{n}: {};", attr::plain(&v)))
+                    }
                     _ => None,
                 };
                 // Without the noise of numbers with less precision.
@@ -3415,6 +3495,7 @@ impl StyleMap {
             current: style.text.color,
             registry,
             em: style.text.font_size,
+            keywords: allows_keywords(base),
         };
         let last = t.animations.iter().position(|i| *i == id.index);
         let mut out: Vec<(Rc<str>, String)> = Vec::new();
@@ -3435,7 +3516,7 @@ impl StyleMap {
                     }
                 }
                 (Prop::Custom(name), Val::Custom(Some(v))) => {
-                    out.push((name.clone(), v.to_string()));
+                    out.push((name.clone(), attr::plain(&v).to_owned()));
                 }
                 _ => {}
             }

@@ -9,6 +9,8 @@
 //!
 //! Parse errors are not reported.
 
+use std::collections::HashSet;
+
 use html5ever::data::NAMED_ENTITIES;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
@@ -16,11 +18,17 @@ use html5ever::tokenizer::{Doctype, Tag, TagKind, Token, TokenSink, TokenSinkRes
 use html5ever::{ns, Attribute, LocalName, QualName};
 use memchr::{memchr, memchr2, memchr3, memmem};
 
+use crate::steps;
+
 /// What receives the tokens.
 pub(crate) trait Receiver: TokenSink {
     /// Called before a comment that stands for a processing instruction with
     /// this target.
     fn processing_instruction(&self, _target: &str) {}
+
+    /// Called before a tag for which `count` names were looked up in the table
+    /// that all parsers share. The tokenizer keeps `kept` names of that table.
+    fn looked_up_names(&self, _count: u64, _kept: u64) {}
 }
 
 /// Text that only ends at a certain end tag.
@@ -138,13 +146,22 @@ pub(crate) enum State {
 
 /// Remembers the names seen last, as making one means to look for it in a
 /// table that all threads share.
-struct Names(Box<[LocalName; Names::SIZE]>);
+struct Names {
+    slots: Box<[LocalName; Names::SIZE]>,
+    /// How many were looked for in that table since the last tag.
+    looked_up: u64,
+    /// How many of `slots` are in that table.
+    shared: u64,
+}
 
 impl Names {
     const SIZE: usize = 256;
-
     fn new() -> Names {
-        Names(Box::new(std::array::from_fn(|_| LocalName::default())))
+        Names {
+            slots: Box::new(std::array::from_fn(|_| LocalName::default())),
+            looked_up: 0,
+            shared: 0,
+        }
     }
 
     #[inline]
@@ -161,13 +178,22 @@ impl Names {
             .wrapping_add(usize::from(b[n / 2]))
             .wrapping_mul(7)
             .wrapping_add(n);
-        let slot = &mut self.0[hash % Names::SIZE];
+        let slot = &mut self.slots[hash % Names::SIZE];
         if &**slot != name {
+            // Short names and those of HTML are not in that table.
+            self.shared -= u64::from(slot.is_dynamic());
             *slot = LocalName::from(name);
+            let shared = u64::from(slot.is_dynamic());
+            self.looked_up += shared;
+            self.shared += shared;
         }
         slot.clone()
     }
 }
+
+/// Up to so many attributes of a tag are compared with a new one. Real tags
+/// hardly ever have more.
+const FEW_ATTRIBUTES: usize = 32;
 
 /// Longest name with capitals that is lowercased on the stack.
 const SHORT_NAME: usize = 64;
@@ -191,6 +217,9 @@ pub(crate) struct Tokenizer<S: Receiver> {
     name: String,
     self_closing: bool,
     attributes: Vec<Attribute>,
+    /// The names of all `attributes` if those are more than
+    /// [`FEW_ATTRIBUTES`]; else left from another tag.
+    seen: HashSet<String>,
     duplicates: bool,
     /// The current attribute, if `in_attribute`.
     attribute: String,
@@ -292,6 +321,7 @@ impl<S: Receiver> Tokenizer<S> {
             name: String::new(),
             self_closing: false,
             attributes: Vec::new(),
+            seen: HashSet::new(),
             duplicates: false,
             attribute: String::new(),
             value: String::new(),
@@ -479,6 +509,10 @@ impl<S: Receiver> Tokenizer<S> {
             self.dropped = true;
             return;
         }
+        if self.attributes.len() > FEW_ATTRIBUTES && self.seen.contains(&self.attribute) {
+            self.duplicates = true;
+            return;
+        }
         let name = self.names.get(&self.attribute);
         let value = StrTendril::from_slice(&self.value);
         self.add_attribute(name, value);
@@ -486,12 +520,42 @@ impl<S: Receiver> Tokenizer<S> {
 
     #[inline]
     fn add_attribute(&mut self, name: LocalName, value: StrTendril) {
-        if self.attributes.iter().any(|a| a.name.local == name) {
-            self.duplicates = true;
-            return;
+        let n = self.attributes.len();
+        // If there are more, the caller has looked.
+        if n <= FEW_ATTRIBUTES {
+            steps::add(n);
+            if self.attributes.iter().any(|a| a.name.local == name) {
+                self.duplicates = true;
+                return;
+            }
         }
         let name = QualName::new(None, ns!(), name);
         self.attributes.push(Attribute { name, value });
+        if n >= FEW_ATTRIBUTES {
+            self.remember_name();
+        }
+    }
+
+    /// Keeps `seen` up to date after an attribute was added.
+    #[cold]
+    fn remember_name(&mut self) {
+        let mut new = &self.attributes[..];
+        if new.len() == FEW_ATTRIBUTES + 1 {
+            self.seen.clear();
+        } else {
+            new = &new[new.len() - 1..];
+        }
+        self.seen.extend(new.iter().map(|a| a.name.local.to_string()));
+    }
+
+    /// Whether a tag with many attributes has one with this name, in any case.
+    #[cold]
+    fn is_repeated(&self, name: &str) -> bool {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.seen.contains(&name.to_ascii_lowercase())
+        } else {
+            self.seen.contains(name)
+        }
     }
 
     /// At the `>`.
@@ -504,6 +568,10 @@ impl<S: Receiver> Tokenizer<S> {
     #[inline]
     fn send_tag_named(&mut self, name: LocalName) {
         self.state = State::Data;
+        let looked_up = std::mem::take(&mut self.names.looked_up);
+        if looked_up > 0 {
+            self.sink.looked_up_names(looked_up, self.names.shared);
+        }
         let kind = if self.end_tag {
             TagKind::EndTag
         } else {
@@ -610,6 +678,10 @@ impl<S: Receiver> Tokenizer<S> {
                     }
                     if self.attributes.len() >= self.max_attributes {
                         self.dropped = true;
+                        continue;
+                    }
+                    if self.attributes.len() > FEW_ATTRIBUTES && self.is_repeated(name) {
+                        self.duplicates = true;
                         continue;
                     }
                     let name = self.lowercase_name(name)?;

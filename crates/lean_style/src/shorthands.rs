@@ -139,7 +139,9 @@ shorthands! {
     Animation "animation" | "-webkit-animation" => [
         AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount,
         AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition,
+        AnimationRangeStart, AnimationRangeEnd,
     ];
+    AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
     Transition "transition" | "-webkit-transition" => [
         TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior,
     ];
@@ -518,6 +520,7 @@ impl Table {
         let long = P::ALL.iter().filter(|id| {
             matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
         });
+        let long = long.filter(|id| crate::parse::CALC_SIZE || **id != P::InterpolateSize);
         let long = long.map(|&id| (id.name(), Property::Long(id)));
         let aliases = ALIASES.iter().map(|&(n, id)| (n, Property::Long(id)));
         let short = Shorthand::NAMES
@@ -1000,6 +1003,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             Ok(())
         }
         S::Animation => crate::motion::animation(i, cx, out),
+        S::AnimationRange => crate::motion::animation_range(i, cx, out),
         S::Transition => crate::motion::transition(i, cx, out),
         S::BorderRadius => border_radius(i, cx, out),
         S::Background => background(i, cx, out),
