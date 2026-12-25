@@ -1,6 +1,6 @@
 //! The messages of a page as still pictures.
 
-use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{frame, Frames, Message};
@@ -65,6 +65,10 @@ fn favors_and_deeds_arrive_as_sent() {
     let list = List { area: [1.0, 2.0, 3.0, 4.0], fixed: true, options: vec![("a".into(), true), ("b".into(), false)], selected: Some(1) };
     there_and_back(Up::Favor(Favor::List(Some(list))));
     there_and_back(Up::Favor(Favor::List(None)));
+    there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into() }));
+    there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1 }));
+    there_and_back(Up::Saved(Saved::Piece(vec![1])));
+    assert!(hostile(&Up::Saved(Saved::Piece(Vec::new())), |_| {}).is_err());
     there_and_back(Up::Favor(Favor::Files { ask: 7, multiple: true }));
     there_and_back(Up::Favor(Favor::Read { file: 1, start: 2, length: 3 }));
     there_and_back(post(vec![(3, 1), (3, 2), (10, 1)]));

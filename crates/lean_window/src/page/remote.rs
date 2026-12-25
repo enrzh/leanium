@@ -16,7 +16,7 @@
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
 //! | input, scroll, visible | passed on, see `lean_ipc::act`              |
-//! | lists, files           | see `remote/desk.rs`                        |
+//! | lists, files, saving   | see `remote/desk.rs`                        |
 //! | find, print            | dropped                                     |
 //! | `FindLink`             | answered with "none"                        |
 //! | `Part`                 | nothing to lose                             |
@@ -227,18 +227,28 @@ impl Process {
                 return Err("the page is dropped".into());
             }
             match self.from.recv_timeout(LOOK) {
-                Ok((_, Up::Ask(question))) => self.consent(question)?,
-                Ok((about, Up::Want(want))) => self.fetch(about, want)?,
-                Ok((about, Up::Favor(Favor::Read { file, start, length }))) => {
-                    self.read_file(about, file, start, length)?;
-                    end = Instant::now() + patience;
-                }
-                Ok(message) => return Ok(message),
+                Ok(message) => match self.serve(message)? {
+                    Some(message) => return Ok(message),
+                    None => end = Instant::now() + patience,
+                },
                 Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Err("the page process takes too long".into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    /// Does what does not wait for its turn: the page may not go on before that.
+    /// Returns every other message.
+    fn serve(&mut self, message: (u64, Up)) -> Result<Option<(u64, Up)>, String> {
+        match message {
+            (_, Up::Ask(question)) => self.consent(question)?,
+            (about, Up::Want(want)) => self.fetch(about, want)?,
+            (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,
+            (_, Up::Saved(saved)) => self.desk.save(saved)?,
+            other => return Ok(Some(other)),
+        }
+        Ok(None)
     }
 
     /// What is there, without waiting.
@@ -248,10 +258,11 @@ impl Process {
         }
         loop {
             match self.from.try_recv() {
-                Ok((_, Up::Ask(question))) => self.consent(question)?,
-                Ok((about, Up::Want(want))) => self.fetch(about, want)?,
-                Ok((about, Up::Favor(Favor::Read { file, start, length }))) => self.read_file(about, file, start, length)?,
-                Ok(message) => return Ok(Some(message)),
+                Ok(message) => {
+                    if let Some(message) = self.serve(message)? {
+                        return Ok(Some(message));
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("the page process has ended".into()),
             }
@@ -461,7 +472,7 @@ impl Remote<'_> {
             }
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
-            Up::Ask(_) | Up::Want(_) => {}
+            Up::Ask(_) | Up::Want(_) | Up::Saved(_) => {}
             Up::Favor(favor) => {
                 if let Some(event) = self.favor(about, favor)? {
                     post.send(event);
@@ -685,6 +696,9 @@ pub(super) fn show(
             if mailbox.lock().quit {
                 return Ok(());
             }
+        }
+        if let Some(r) = remote.as_mut() {
+            r.saved().into_iter().for_each(|save| post.send(PageEvent::Update(r.passed, Update::Save(save))));
         }
         let (request, rows) = {
             let mut s = mailbox.lock();

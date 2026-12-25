@@ -1,6 +1,6 @@
 //! What a page asks of the user by way of the browser ([`Favor`], and
 //! [`Question`] for dialogs of scripts), and what the browser says to that
-//! ([`Deed`], [`Reply`]): lists of `<select>` and files.
+//! ([`Deed`], [`Reply`]): lists of `<select>`, files, and what is to be saved.
 //!
 //! A page process never hears where a file is. It gets a number, a name, a size
 //! and a time, and asks for the bytes with [`Favor::Read`]; the browser reads
@@ -20,6 +20,8 @@ pub const MAX_FILES: usize = 1000;
 pub const MAX_NAME: usize = 1024;
 /// Most bytes of a file that are asked for at once.
 pub const MAX_READ: usize = 1 << 20;
+/// Most bytes of one [`Saved::Piece`].
+pub const MAX_SAVED: usize = 256 << 10;
 /// Longest message of a dialog, and text of a prompt.
 const MAX_WORDS: usize = 16 << 10;
 const MAX_REPLY: usize = 8 << 10;
@@ -95,6 +97,61 @@ pub enum Favor {
     },
     /// Leave the page with a form that has files.
     Post(Post),
+    /// Save what is at this address, as a link with `download` asks for.
+    Save {
+        /// Of the page's own origin, or `data:`.
+        url: String,
+        /// What the page would call the file; may be empty.
+        name: String,
+    },
+}
+
+/// A file that the page has made, to be saved: the head, then as many bytes as it
+/// says. One file comes after the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// What it is.
+    Head {
+        /// What the page would call it; may be empty.
+        name: String,
+        /// Its content type.
+        mime: String,
+        /// How many bytes follow.
+        length: u64,
+    },
+    /// The next bytes, not none.
+    Piece(Vec<u8>),
+}
+
+impl Saved {
+    /// Longest body.
+    pub const MAX: usize = MAX_SAVED + 16;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        match self {
+            Saved::Head { name, mime, length } => {
+                to.u8(0);
+                to.text(cut(name, MAX_NAME));
+                to.text(cut(mime, MAX_NAME));
+                to.u64(*length);
+            }
+            Saved::Piece(bytes) => {
+                to.u8(1);
+                to.bytes(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Saved, Fault> {
+        Ok(match from.u8()? {
+            0 => Saved::Head { name: text(from, MAX_NAME)?, mime: text(from, MAX_NAME)?, length: from.u64()? },
+            1 => match from.bytes(MAX_SAVED, "part of a file")? {
+                [] => return Err(Fault::Value("part of a file")),
+                bytes => Saved::Piece(bytes.to_vec()),
+            },
+            _ => return Err(Fault::Value("saved")),
+        })
+    }
 }
 
 /// What the browser says to a page process. The number in `about` is that of a
@@ -303,6 +360,11 @@ impl Favor {
                 to.u8(3);
                 post.write(to);
             }
+            Favor::Save { url, name } => {
+                to.u8(4);
+                to.text(url);
+                to.text(cut(name, MAX_NAME));
+            }
         }
     }
 
@@ -318,6 +380,7 @@ impl Favor {
                 Favor::Read { file, start, length }
             }
             3 => Favor::Post(Post::read(from)?),
+            4 => Favor::Save { url: text(from, MAX_PASTE)?, name: text(from, MAX_NAME)? },
             _ => return Err(Fault::Value("favor")),
         })
     }

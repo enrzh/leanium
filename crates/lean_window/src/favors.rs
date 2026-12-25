@@ -7,15 +7,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use lean_ipc::favor::{Ask, Deed, Favor, List, Post, Question, MAX_READ};
+use lean_ipc::act::MAX_PASTE;
+use lean_ipc::favor::{Ask, Deed, Favor, List, Post, Question, MAX_NAME, MAX_READ};
 use lean_paint::Rect;
 use lean_shell::dialogs::{self, DialogKind};
+use lean_shell::download::Save;
 use lean_shell::session::{Command, PickedFile, Update};
+
+/// Most bytes of a file that a page has made.
+pub const MAX_FILE: usize = 128 << 20;
 
 /// What becomes of an update.
 pub enum Outgoing {
     /// It is for the browser or the user to do.
     Favor(Favor),
+    /// A file to be saved: its name, type and bytes.
+    File(String, String, Vec<u8>),
     /// It cannot be sent from here.
     Nothing,
     /// It is none of these; see [`hand::tell`](crate::hand::tell).
@@ -35,6 +42,14 @@ pub fn outgoing(update: Update) -> Outgoing {
             selected: p.selected.and_then(|s| u32::try_from(s).ok()),
             options: p.options,
         }))),
+        Update::Save(Save::Fetch(to)) => {
+            let name = to.download.unwrap_or_default();
+            (to.url.len() <= MAX_PASTE && name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name })
+        }
+        Update::Save(Save::Take(offer)) => {
+            let file = offer.take().and_then(|a| a.into_bytes(MAX_FILE));
+            return file.map_or(Outgoing::Nothing, |(name, mime, bytes)| Outgoing::File(name, mime, bytes));
+        }
         Update::Files { ask, multiple } => Some(Favor::Files { ask, multiple }),
         Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty()) => {
             to.post.and_then(|body| {

@@ -17,7 +17,7 @@
 //! ```
 
 use crate::act::{Act, Tell};
-use crate::favor::{Deed, Favor, Question, Reply, MAX_READ};
+use crate::favor::{Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
 use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
@@ -55,6 +55,7 @@ const REFUSED: u16 = FIRST_OWN + 41;
 const DEED: u16 = FIRST_OWN + 48;
 const BYTES: u16 = FIRST_OWN + 49;
 const FAVOR: u16 = FIRST_OWN + 48;
+const SAVED: u16 = FIRST_OWN + 49;
 const LAID: u16 = FIRST_OWN + 32;
 const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
@@ -279,6 +280,8 @@ pub enum Up {
     /// Something that the user or the browser has to do; `about` is the number
     /// of the last command, for [`Favor::Read`] one of the page process.
     Favor(Favor),
+    /// A file to be saved.
+    Saved(Saved),
 }
 
 impl Message for Up {
@@ -291,6 +294,7 @@ impl Message for Up {
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
             Up::Favor(_) => FAVOR,
+            Up::Saved(_) => SAVED,
         }
     }
 
@@ -308,6 +312,7 @@ impl Message for Up {
             Up::Ask(question) => question.write(to),
             Up::Want(want) => want.write(to),
             Up::Favor(favor) => favor.write(to),
+            Up::Saved(saved) => saved.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -320,6 +325,8 @@ impl Message for Up {
             ASK => Some(Rule::urgent(Question::MAX)),
             WANT => Some(Rule::bulk(MAX_WANT)),
             FAVOR => Some(Rule::urgent(Favor::MAX)),
+            // In the slow lane, all of it, so that it stays in order.
+            SAVED => Some(Rule::bulk(Saved::MAX)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -342,6 +349,7 @@ impl Message for Up {
             ASK => Question::read(from).map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
             FAVOR => Favor::read(from).map(Up::Favor),
+            SAVED => Saved::read(from).map(Up::Saved),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

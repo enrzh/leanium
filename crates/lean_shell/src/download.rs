@@ -114,8 +114,8 @@ impl Answer {
         }
     }
 
-    /// Bytes that script has made, under a `blob:` URL.
-    pub(crate) fn of(name: &str, mime: &str, bytes: Vec<u8>, touched: Option<Instant>) -> Answer {
+    /// Bytes that script has made, under a `blob:` URL. The name may be any.
+    pub fn of(name: &str, mime: &str, bytes: Vec<u8>, touched: Option<Instant>) -> Answer {
         let total = Some(bytes.len() as u64);
         let mime = mime.split(';').next().unwrap_or("").trim().to_owned();
         let name = match name.trim() {
@@ -124,6 +124,22 @@ impl Answer {
         };
         let head = Response { status: 200, headers: Vec::new(), body: Vec::new(), final_url: String::new(), mime, charset: None };
         Answer { name, typed: false, touched, head, total, request: None, incoming: Incoming::of(bytes, Kind::Html) }
+    }
+
+    /// Its name, type and bytes, if they are all here already, as with
+    /// [`of`](Self::of), and no more than `max`.
+    pub fn into_bytes(mut self, max: usize) -> Option<(String, String, Vec<u8>)> {
+        let total = self.total.filter(|_| self.request.is_none()).and_then(|t| usize::try_from(t).ok())?;
+        if total > max {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while bytes.len() < total {
+            let piece = self.incoming.next_piece()?;
+            // It mostly comes in one.
+            if bytes.is_empty() { bytes = piece } else { bytes.extend(piece) }
+        }
+        Some((self.name, self.head.mime, bytes))
     }
 
     /// What the file is to be called.

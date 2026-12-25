@@ -1,4 +1,5 @@
-//! What a page in a process of its own asks of the user: lists and files.
+//! What a page in a process of its own asks of the user or the window: lists,
+//! files, dialogs, downloads.
 #![cfg(target_os = "macos")]
 
 use std::io::{Read, Write};
@@ -153,6 +154,13 @@ impl Bench {
         }
     }
 
+    /// Waits for a file and returns what is in it.
+    fn saved(&mut self, name: &str) -> Vec<u8> {
+        let path = self.dir.join("saved").join(name);
+        self.until(name, |b| path.is_file() && b.downloads().running() == 0);
+        std::fs::read(path).unwrap()
+    }
+
     fn write(&self, name: &str, bytes: &[u8]) {
         std::fs::write(self.dir.join("chosen").join(name), bytes).unwrap();
     }
@@ -290,4 +298,41 @@ fn a_page_that_was_used_is_asked_before_it_is_left() {
     t.until("the question again", |b| b.dialog().is_some());
     t.key("Enter");
     t.titled("next");
+}
+
+const LINKS: &str = "<title>links</title><style>a{display:block;width:200px;height:40px}</style>
+<a href=/data download='mine.txt'>x</a><a id=b download='made.txt'>x</a><a href=/attached>x</a>
+<script>
+const big = new Uint8Array(1000000).fill(97);
+b.href = URL.createObjectURL(new Blob([big], { type: 'text/plain' }));
+</script>";
+
+#[test]
+fn links_save_files() {
+    let (at, _) = serve(&[("/links", LINKS), ("/data", "the data"), ("/attached", "attached")]);
+    let mut t = Bench::new("links");
+    t.open(&format!("{at}/links"));
+    t.click(20.0, 20.0);
+    assert!(t.saved("mine.txt").ends_with(b"the data"));
+    t.click(20.0, 60.0);
+    let made = t.saved("made.txt");
+    assert!(made.len() == 1_000_000 && made.iter().all(|b| *b == b'a'));
+    t.click(20.0, 100.0);
+    assert_eq!(t.saved("a.bin"), b"attached");
+    assert_eq!(t.b.title(), "links", "the page stays");
+}
+
+#[test]
+fn what_a_script_saves_waits_for_the_user() {
+    let (at, _) = serve(&[("/links", LINKS)]);
+    let mut t = Bench::new("unasked");
+    t.open(&format!("{at}/links"));
+    t.eval("b.click(); 0");
+    t.until("the entry", |b| !b.downloads().is_empty());
+    for _ in 0..40 {
+        t.step();
+    }
+    assert!(!t.dir.join("saved/made.txt").exists());
+    t.b.downloads().act(0, lean_window::downloads::Act::Save);
+    assert_eq!(t.saved("made.txt").len(), 1_000_000);
 }

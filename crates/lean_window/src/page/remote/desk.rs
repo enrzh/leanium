@@ -7,22 +7,33 @@
 //! | files                | the same, once for each press                      |
 //! | bytes of a file      | the user has chosen that file for this page        |
 //! | a form with files    | the same, for each of them                         |
+//! | saving an address    | it is of the origin of the page, or `data:`        |
+//! | saving bytes         | no sandbox forbids it, as for the one above        |
 //! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
 //! | the one before the page is left | the browser wants to leave it, and the user has used it |
+//!
+//! What is saved without a press waits for the user in the list of downloads.
 //!
 //! Whether the user has pressed something is what the browser has seen, not
 //! what the page says. Paths stay here.
 
 use std::collections::HashMap;
 
-use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, MAX_FILES};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved, MAX_FILES};
 use lean_shell::dialogs::DialogKind;
+use lean_shell::download::{Answer, Offer, Save};
 use lean_shell::session::{PickedFile, Popup};
 
 use super::*;
+use crate::favors::MAX_FILE;
 
 /// Most files that one page may read at a time. No more can be chosen then.
 const MAX_KEPT: usize = 10_000;
+
+/// Most bytes of a file that the user has not asked for: it waits in memory.
+const MAX_UNASKED: usize = 16 << 20;
+/// Most files that have arrived and are not looked at yet.
+const MAX_DONE: usize = 16;
 
 /// Files that the page asks the user for.
 struct Asked {
@@ -32,15 +43,56 @@ struct Asked {
     multiple: bool,
 }
 
+/// A file that the page has made.
+struct Made {
+    name: String,
+    mime: String,
+    /// How many bytes it has when it is complete.
+    length: usize,
+    bytes: Vec<u8>,
+}
+
 /// What is open between a page process and the user.
 #[derive(Default)]
 pub(super) struct Desk {
     asked: Option<Asked>,
     /// The files that the user has chosen for this page.
     files: HashMap<u64, PickedFile>,
+    /// The file that arrives, and those that have.
+    coming: Option<Made>,
+    made: Vec<Made>,
 }
 
 impl Desk {
+    /// Takes in a part of a file that the page has made.
+    pub(super) fn save(&mut self, saved: Saved) -> Result<(), String> {
+        let mut made = match (saved, self.coming.take()) {
+            (Saved::Head { name, mime, length }, None) => {
+                let length = usize::try_from(length).unwrap_or(usize::MAX);
+                let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
+                if length > MAX_FILE.saturating_sub(held) || self.made.len() >= MAX_DONE {
+                    return Err("the page process has too much to save".into());
+                }
+                Made { name, mime, length, bytes: Vec::new() }
+            }
+            (Saved::Piece(bytes), Some(mut made)) => {
+                if bytes.len() > made.length - made.bytes.len() {
+                    return Err("a file is longer than it said".into());
+                }
+                made.bytes.extend(bytes);
+                made
+            }
+            _ => return Err("parts of files out of order".into()),
+        };
+        if made.bytes.len() < made.length {
+            self.coming = Some(made);
+        } else {
+            made.bytes.shrink_to_fit();
+            self.made.push(made);
+        }
+        Ok(())
+    }
+
     /// Takes files that the user has chosen, and says what the page may know.
     fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool) -> Vec<Picked> {
         let most = if multiple { MAX_FILES } else { 1 };
@@ -158,10 +210,31 @@ impl Remote<'_> {
                 let Some(update) = self.post(post) else { return Ok(None) };
                 update
             }
+            Favor::Save { url, name } => {
+                let Some(mut to) = self.process.judge.download(&url, name) else { return Ok(None) };
+                to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+                Update::Save(Save::Fetch(to))
+            }
             // Answered where it arrives.
             Favor::Read { .. } => return Ok(None),
         };
         Ok(Some(PageEvent::Update(about, update)))
+    }
+
+    /// The files that have arrived meanwhile.
+    pub(super) fn saved(&mut self) -> Vec<Save> {
+        let mut out = Vec::new();
+        for made in std::mem::take(&mut self.process.desk.made) {
+            if !self.process.judge.may_save() {
+                continue;
+            }
+            // One for each press, as for links.
+            let touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+            if touched.is_some() || made.bytes.len() <= MAX_UNASKED {
+                out.push(Save::Take(Offer::from(Answer::of(&made.name, &made.mime, made.bytes, touched))));
+            }
+        }
+        out
     }
 
     fn post(&mut self, post: Post) -> Option<Update> {
@@ -210,6 +283,23 @@ mod tests {
         std::fs::write(&paths[0], "something else").unwrap();
         assert_eq!(desk.bytes(number, 0, 1), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_of_a_page_are_as_long_as_they_say() {
+        let head = |length| Saved::Head { name: "a".into(), mime: String::new(), length };
+        let mut desk = Desk::default();
+        desk.save(head(3)).unwrap();
+        desk.save(Saved::Piece(vec![1, 2])).unwrap();
+        assert!(desk.made.is_empty());
+        desk.save(Saved::Piece(vec![3])).unwrap();
+        desk.save(head(0)).unwrap();
+        assert_eq!(desk.made.iter().map(|m| m.bytes.len()).collect::<Vec<_>>(), [3, 0]);
+        assert!(desk.save(Saved::Piece(vec![1])).is_err(), "of none");
+        assert!(desk.save(head(MAX_FILE as u64)).is_err(), "too much with the others");
+        desk.save(head(1)).unwrap();
+        assert!(desk.save(Saved::Piece(vec![1, 2])).is_err());
+        assert!(Desk::default().save(head(u64::MAX)).is_err());
     }
 
     #[test]

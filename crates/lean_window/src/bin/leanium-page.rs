@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
+use lean_ipc::favor::{Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
 use lean_ipc::want::{Got, Want};
@@ -383,6 +384,13 @@ impl Page<'_, '_> {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
                 Outgoing::Nothing => {}
+                Outgoing::File(name, mime, bytes) => {
+                    let length = bytes.len() as u64;
+                    send(self.port, self.command, Up::Saved(Saved::Head { name, mime, length }))?;
+                    for piece in bytes.chunks(MAX_SAVED) {
+                        send(self.port, self.command, Up::Saved(Saved::Piece(piece.to_vec())))?;
+                    }
+                }
                 Outgoing::Other(update) => {
                     if let Some(tell) = hand::tell(update) {
                         send(self.port, self.command, Up::Tell(tell))?;

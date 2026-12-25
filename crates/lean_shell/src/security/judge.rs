@@ -50,6 +50,23 @@ impl Judge {
         Some(Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() })
     }
 
+    /// What a link with `download` wants to have saved, under the rules that the
+    /// page itself goes by. `None` if it may not.
+    pub fn download(&self, url: &str, name: String) -> Option<Navigation> {
+        let to = Url::parse(url).ok()?;
+        let own = matches!(to.scheme(), "http" | "https") && to.origin() == self.security.url().origin();
+        if !self.may_save() || !(own || to.scheme() == "data") {
+            return None;
+        }
+        let initiator = Some(self.security.as_initiator());
+        Some(Navigation { url: to.into(), download: Some(name), initiator, ..Navigation::default() })
+    }
+
+    /// Whether the document may have files saved.
+    pub fn may_save(&self) -> bool {
+        !self.security.is_sandboxed("allow-downloads")
+    }
+
     /// Whether the document may call itself by this address, as with
     /// `history.pushState`.
     pub fn may_rename(&self, url: &str) -> bool {
