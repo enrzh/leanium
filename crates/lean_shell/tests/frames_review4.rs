@@ -611,6 +611,31 @@ fn a_large_blob_is_loaded_again() {
     });
 }
 
+/// A frame of another site fills what all may keep. That of the page still goes
+/// back to its own small `srcdoc`.
+#[test]
+fn nobody_takes_the_history_of_others() {
+    let (client, _) = serve(&framed("src=http://a.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.eval("var g = document.createElement('iframe'); g.src = 'http://b.test/hog'; document.body.append(g); 0");
+        p.until("heard.at(-1)", "http://b.test /hog here");
+        let fill = format!("const m = {MADE:?} + '<!--'; location = URL.createObjectURL(new Blob([m, new Uint8Array((32 << 20) - m.length).fill(32)], {{ type: 'text/html' }}))");
+        p.eval(&format!("heard.length = 0; g.contentWindow.postMessage({fill:?}, '*'); 0"));
+        p.until("heard[0]?.startsWith('http://b.test blob') ?? false", "true");
+        p.eval("g.contentWindow.postMessage(\"location = 'http://b.test/away'\", '*'); 0");
+        p.until("heard.at(-1)", "http://b.test /away here");
+        p.eval(&format!("heard.length = 0; f.srcdoc = {OBEYS:?}; 0"));
+        p.until("heard.length", "1");
+        p.say("location = 'http://a.test/next'");
+        p.until("heard.at(-1)", "http://a.test /next here");
+        p.eval("heard.length = 0; 0");
+        p.say("history.back()");
+        p.until("heard.length", "1");
+        p.until("heard[0].includes('/next')", "false");
+    });
+}
+
 /// A sandboxed page and its `data:` workers both make URLs that say `null`, so
 /// what they stand for is of nobody. It is shown, with the policies of the page.
 #[test]

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_js::BroadcastGroup;
 
-use super::mail::{Mailbox, Wish};
+use super::mail::{Inline, Mailbox, Wish};
 use crate::script_host::Bell;
 use crate::session::Navigation;
 
@@ -17,7 +17,8 @@ const MAX_LETTER_BYTES: usize = 32 << 20;
 const GUESS: usize = 2 << 20;
 
 /// What all frames of a page may keep to go back to: `srcdoc` texts and blobs,
-/// which nobody can send for again. It counts for no heap of a script.
+/// which nobody can send for again. It counts for no heap of a script. Who keeps
+/// most makes room first, so each of n frames is sure of the nth part.
 const MAX_KEPT: usize = 32 << 20;
 
 /// The document of the page itself.
@@ -54,9 +55,11 @@ struct Member {
     inbox_bytes: usize,
     mail: Option<Arc<Mailbox>>,
     bytes: usize,
-    /// What its history holds in bytes: the document that is shown, and those
-    /// before and after it.
-    kept: (usize, usize),
+    /// The bytes of the document that is shown, if it is an [`Inline`] one.
+    shown: usize,
+    /// What its history can go back or on to, the closest first. The frame
+    /// itself only knows of them, so that they can be let go of from here.
+    kept: Vec<Arc<Inline>>,
     /// Where it was led last, until the document around it has seen to that. One
     /// by its own document and one by others: which of them counts depends on
     /// whether that document is still there then.
@@ -67,6 +70,10 @@ impl Member {
     /// See [`Mailbox::document`].
     fn document(&self) -> u64 {
         self.mail.as_ref().map_or(0, |m| m.document())
+    }
+
+    fn kept_bytes(&self) -> usize {
+        self.kept.iter().map(|i| i.bytes()).sum()
     }
 
     /// Nobody reads letters here any more. Those that are here are lost.
@@ -88,6 +95,32 @@ struct Tree {
 }
 
 impl Tree {
+    /// Lets go of old documents until all fit. Who holds most gives first, but
+    /// is left what everybody can have: so there is always somebody to give.
+    /// Returns what is to be dropped.
+    fn make_room(&mut self) -> Vec<Arc<Inline>> {
+        let mut gone = Vec::new();
+        loop {
+            let holders = self.members.values().filter(|m| m.kept_bytes() > 0).count();
+            let all: usize = self.members.values().map(Member::kept_bytes).sum();
+            if all <= MAX_KEPT {
+                return gone;
+            }
+            let Some(m) = self.members.values_mut().max_by_key(|m| m.kept_bytes()) else { return gone };
+            let own = m.kept_bytes();
+            let room = own.saturating_sub(all - MAX_KEPT).max(MAX_KEPT / holders.max(1));
+            let mut left = 0;
+            for i in std::mem::take(&mut m.kept) {
+                if left + i.bytes() <= room {
+                    left += i.bytes();
+                    m.kept.push(i);
+                } else {
+                    gone.push(i);
+                }
+            }
+        }
+    }
+
     /// See [`Group::is_there`].
     fn is_there(&self, id: u32, own: u64) -> bool {
         let (mut at, mut own) = (id, own);
@@ -234,7 +267,7 @@ impl Group {
         // One that is still waiting for its first document has a box too.
         if let Some(m) = tree.members.get_mut(&id).filter(|m| m.entered || m.mail.is_some()) {
             m.close_box();
-            (m.origin, m.entered, m.mail, m.bytes, m.kept) = (None, false, None, 0, (0, 0));
+            (m.origin, m.entered, m.mail, m.bytes, m.shown, m.kept) = (None, false, None, 0, 0, Vec::new());
             self.stir(tree, None);
         }
     }
@@ -275,7 +308,7 @@ impl Group {
     pub fn set_mail(&self, id: u32, mail: Arc<Mailbox>) {
         if let Some(m) = self.lock().members.get_mut(&id) {
             m.mail = Some(mail);
-            (m.bytes, m.kept) = (GUESS, (0, 0));
+            (m.bytes, m.shown, m.kept) = (GUESS, 0, Vec::new());
         }
     }
 
@@ -285,27 +318,28 @@ impl Group {
         }
     }
 
-    /// The history of the frame with the box `mail` has changed. `slim` gets the
-    /// bytes that others leave for what is not shown, and says what is held.
-    pub fn keep(&self, id: u32, mail: &Arc<Mailbox>, slim: impl FnOnce(usize) -> (usize, usize)) {
-        let mut tree = self.lock();
-        // One that has ended takes its history along.
-        let is_it = |m: &Member| m.mail.as_ref().is_some_and(|own| Arc::ptr_eq(own, mail));
-        if !tree.members.get(&id).is_some_and(is_it) {
-            return;
-        }
-        let others: usize = tree.members.iter().filter(|(other, _)| **other != id).map(|(_, m)| m.kept.1).sum();
-        let kept = slim(MAX_KEPT.saturating_sub(others));
-        if let Some(m) = tree.members.get_mut(&id) {
-            m.kept = kept;
-        }
+    /// The history of the frame with the box `mail` has changed: it shows
+    /// something of `shown` bytes, and can go to what is in `kept`, the closest
+    /// first. If that is too much, some frame loses what it kept.
+    pub fn keep(&self, id: u32, mail: &Arc<Mailbox>, shown: usize, kept: Vec<Arc<Inline>>) {
+        let gone = {
+            let tree = &mut *self.lock();
+            // One that has ended takes its history along.
+            let is_it = |m: &&mut Member| m.mail.as_ref().is_some_and(|own| Arc::ptr_eq(own, mail));
+            let Some(m) = tree.members.get_mut(&id).filter(is_it) else { return };
+            m.shown = shown;
+            let old = std::mem::replace(&mut m.kept, kept);
+            (old, tree.make_room())
+        };
+        // Not while others wait.
+        drop(gone);
     }
 
     /// Frames with a document, and what they take in bytes.
     pub fn weight(&self) -> (usize, usize) {
         let tree = self.lock();
         let frames = tree.members.values().filter(|m| m.mail.is_some());
-        frames.fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.bytes + m.kept.0 + m.kept.1))
+        frames.fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.bytes + m.shown + m.kept_bytes()))
     }
 
     pub fn ring(&self, id: u32) {
@@ -647,36 +681,47 @@ mod tests {
         assert_eq!((left().len(), g.inside(a, 8, a), g.inside(inner, 6, a)), (0, Some(0), Some(0)));
     }
 
-    /// One frame leaves less for the others, and all of it counts.
+    /// All that is kept counts. Who keeps most makes room for the others, what is
+    /// furthest away first.
     #[test]
     fn what_histories_hold_is_shared() {
+        const PART: usize = MAX_KEPT / 8;
         let g = Group::default();
         let show = |id| {
             let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
             g.set_mail(id, mail.clone());
             mail
         };
-        let (a, b) = (g.add(TOP, ""), g.add(TOP, ""));
-        let (first, second) = (show(a), show(b));
-        let holds = |id, mail, own, old: usize| {
-            let mut left = None;
-            g.keep(id, mail, |room| {
-                left = Some(room);
-                (own, old.min(room))
-            });
-            left
+        let (a, b, c) = (g.add(TOP, ""), g.add(TOP, ""), g.add(TOP, ""));
+        let (first, second, third) = (show(a), show(b), show(c));
+        // Which of them are there afterwards is seen from outside.
+        let keep = |id, mail, shown, sizes: &[usize]| {
+            let url = lean_style::Url::parse("http://a.test/").unwrap();
+            let all: Vec<_> = sizes.iter().map(|n| Arc::new(Inline::Srcdoc("x".repeat(*n), url.clone()))).collect();
+            let seen: Vec<_> = all.iter().map(Arc::downgrade).collect();
+            g.keep(id, mail, shown, all);
+            seen
         };
-        let bytes = |own| g.weight().1 - 2 * GUESS == own;
-        assert_eq!(holds(a, &first, 7 * MAX_KEPT, 10), Some(MAX_KEPT));
-        assert!(bytes(7 * MAX_KEPT + 10), "what is shown takes no room of the others, but counts");
-        assert_eq!(holds(b, &second, 5, MAX_KEPT), Some(MAX_KEPT - 10));
-        assert!(bytes(8 * MAX_KEPT + 5));
-        assert_eq!(holds(a, &first, 5, 0), Some(10));
+        let there = |seen: &[std::sync::Weak<Inline>]| seen.iter().map(|w| w.upgrade().is_some()).collect::<Vec<_>>();
+        let holds = |bytes| g.weight().1 == 3 * GUESS + bytes;
+        let hog = keep(a, &first, 7 * MAX_KEPT, &[6 * PART, PART, PART]);
+        assert_eq!(there(&hog), [true; 3]);
+        assert!(holds(8 * MAX_KEPT), "what is shown takes no room of the others, but counts");
+        let small = keep(b, &second, 0, &[PART]);
+        assert_eq!((there(&hog), there(&small)), (vec![true, true, false], vec![true]));
+        // A large one close by does not take the place of a small one.
+        let more = keep(c, &third, 0, &[2 * PART]);
+        assert_eq!((there(&hog), there(&small), there(&more)), (vec![false, true, false], vec![true], vec![true]));
+        assert!(holds(7 * MAX_KEPT + 4 * PART));
+        // Too much for anybody.
+        let huge = keep(c, &third, 0, &[MAX_KEPT + 1, PART]);
+        assert_eq!((there(&huge), there(&more), there(&small)), (vec![false, true], vec![false], vec![true]));
         // The next one in the same place.
-        let third = show(b);
-        assert_eq!((holds(b, &second, 5, 5), holds(b, &third, 0, 0)), (None, Some(MAX_KEPT)));
+        let next = show(c);
+        assert_eq!((there(&huge), there(&keep(c, &third, 5, &[1])), there(&keep(c, &next, 0, &[1]))), (vec![false; 2], vec![false], vec![true]));
         g.empty(a);
-        assert_eq!((g.weight(), holds(a, &first, 5, 5)), ((1, GUESS), None));
+        assert_eq!((there(&hog), there(&keep(a, &first, 5, &[5]))), (vec![false; 3], vec![false]));
+        assert_eq!(g.weight(), (2, 2 * GUESS + PART + 1));
     }
 
     /// Only who is on the page leads it elsewhere.

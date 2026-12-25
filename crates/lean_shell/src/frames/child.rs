@@ -2,7 +2,7 @@
 //! as a guest ([`Near`]) on that of the document around it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lean_net::Client;
@@ -243,6 +243,11 @@ pub(super) struct State {
     /// The documents that were here, and which of them is.
     past: Vec<Entry>,
     at: usize,
+    /// What `inline` of the current entry is. The others are with the group,
+    /// see [`State::kept`],
+    inline: Option<Arc<Inline>>,
+    /// but for those that it has not been told of yet.
+    left: Vec<Arc<Inline>>,
     /// The number of the next document.
     next: u32,
     /// How many entries there were.
@@ -257,12 +262,12 @@ struct Entry {
     /// No other entry of the frame ever has the same, see [`Step::To`].
     number: u64,
     to: Navigation,
-    inline: Option<Arc<Inline>>,
+    /// It is gone if there was no room for it, see [`Group::keep`].
+    ///
+    /// [`Group::keep`]: super::Group::keep
+    inline: Option<Weak<Inline>>,
     /// See [`Target::maker`].
     maker: Option<Arc<PageSecurity>>,
-    /// There was something in `inline`, but no room for it, see
-    /// [`State::slim`].
-    lost: bool,
     /// The document that it belongs to, by number, and which one of its
     /// entries it is. Entries of a document that is gone load it again.
     document: u32,
@@ -300,7 +305,8 @@ impl State {
     /// There is another entry, after the current one or instead of it.
     fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, maker: Option<Arc<PageSecurity>>, document: u32, state: u32, replace: bool) {
         self.entries += 1;
-        let entry = Entry { number: self.entries, to, inline, maker, lost: false, document, state };
+        let entry = Entry { number: self.entries, to, inline: inline.as_ref().map(Arc::downgrade), maker, document, state };
+        self.left.extend(std::mem::replace(&mut self.inline, inline));
         if !replace || self.past.is_empty() {
             if !self.past.is_empty() {
                 self.at += 1;
@@ -316,38 +322,25 @@ impl State {
         }
     }
 
-    /// Lets go of old documents that were in the page if they take more than
-    /// `room`, those that are furthest away first. Never of the one that is
-    /// shown. Returns the bytes of that and of the others that stay.
-    fn slim(&mut self, room: usize) -> (usize, usize) {
-        let shown = self.past.get(self.at).and_then(|e| e.inline.as_ref());
-        let own = shown.map_or(0, |i| i.bytes());
-        // Entries of one document have the same.
-        let mut kept: Vec<*const Inline> = shown.map(Arc::as_ptr).into_iter().collect();
+    /// The documents that were in the page and can be shown again, but for the
+    /// one that is shown now: the closest first, each of them once.
+    fn kept(&self) -> Vec<Arc<Inline>> {
         let mut order: Vec<usize> = (0..self.past.len()).collect();
         order.sort_by_key(|i| i.abs_diff(self.at));
-        let mut old = 0;
-        for i in order {
-            let e = &mut self.past[i];
-            let Some(inline) = &e.inline else { continue };
-            let (which, bytes) = (Arc::as_ptr(inline), inline.bytes());
-            if kept.contains(&which) {
-                continue;
-            }
-            if old + bytes <= room {
-                old += bytes;
-                kept.push(which);
-            } else {
-                (e.inline, e.lost) = (None, true);
+        let mut kept: Vec<Arc<Inline>> = Vec::new();
+        for inline in order.into_iter().filter_map(|i| self.past[i].inline.as_ref()?.upgrade()) {
+            // Entries of one document have the same.
+            if !self.inline.iter().chain(&kept).any(|k| Arc::ptr_eq(k, &inline)) {
+                kept.push(inline);
             }
         }
-        (own, old)
+        kept
     }
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { size: None, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, next: 0, entries: 0 }
+        State { size: None, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, inline: None, left: Vec::new(), next: 0, entries: 0 }
     }
 }
 
@@ -426,10 +419,12 @@ impl Birth {
         false
     }
 
-    /// Counts what the history holds, which is more than one page has room for
-    /// in all of its frames.
+    /// Hands what the history holds to the group: it may be more than one page
+    /// has room for in all of its frames.
     fn keep(&self, state: &mut State) {
-        self.seat.group.keep(self.seat.me, &self.mail, |room| state.slim(room));
+        let shown = state.inline.as_ref().map_or(0, |i| i.bytes());
+        self.seat.group.keep(self.seat.me, &self.mail, shown, state.kept());
+        state.left.clear();
     }
 
     /// The frame shows nothing, as that could not be loaded.
@@ -804,7 +799,7 @@ impl Page {
                         if let Some(by) = &mut to.initiator {
                             by.rewritten |= by.origin != *self.session.security().origin();
                         }
-                        let (inline, maker) = (now.inline.clone(), now.maker.clone());
+                        let (inline, maker) = (state.inline.clone(), now.maker.clone());
                         state.note(to, inline, maker, state.next, number, !push);
                         birth.keep(state);
                     }
@@ -812,14 +807,15 @@ impl Page {
                         // Not beyond the first one: that is the history of the page.
                         let to = usize::try_from(state.at as i64 + i64::from(by)).ok();
                         let Some((to, entry)) = to.and_then(|i| Some((i, state.past.get(i)?))) else { continue };
-                        if entry.document != state.next && entry.lost {
+                        let inline = entry.inline.as_ref().map(Weak::upgrade);
+                        if entry.document != state.next && matches!(inline, Some(None)) {
                             self.mail.news(News::Console("Warn: a frame stays as it is: what was there before took too much room to be kept".into()));
                             continue;
                         }
                         if entry.document != state.next {
                             // Nothing is sent twice.
                             let target = Navigation { post: None, ..entry.to.clone() };
-                            self.ask(target, entry.inline.clone(), entry.maker.clone(), Step::To(entry.number));
+                            self.ask(target, inline.flatten(), entry.maker.clone(), Step::To(entry.number));
                             continue;
                         }
                         let travel = Command::Travel { url: entry.to.url.clone(), state: entry.state };
@@ -829,7 +825,7 @@ impl Page {
                     Update::Reload(_) => {
                         let Some(now) = state.past.get(state.at) else { continue };
                         let to = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..now.to.clone() };
-                        self.ask(to, now.inline.clone(), now.maker.clone(), Step::Same);
+                        self.ask(to, state.inline.clone(), now.maker.clone(), Step::Same);
                     }
                     Update::Hover { cursor, link } => self.mail.news(News::Hover(cursor, link)),
                     Update::Popup(popup) => {
@@ -1014,8 +1010,8 @@ mod tests {
         assert_eq!((state.at, state.past.len()), (1, 2));
     }
 
-    /// A frame cannot pile up documents in its history, but the one that is
-    /// shown stays, whatever its size.
+    /// What is not shown is only there as long as the group keeps it. The one that
+    /// is shown stays.
     #[test]
     fn old_blobs_are_let_go() {
         let mut state = State::default();
@@ -1027,14 +1023,22 @@ mod tests {
             // As with a fragment: this costs nothing more.
             state.note(Navigation::to(url.as_str()), inline, None, state.next, 1, false);
         }
-        let kept = |s: &State| s.past.iter().step_by(2).map(|e| e.inline.is_some()).collect::<Vec<_>>();
-        assert_eq!((state.slim(120), kept(&state)), ((1000, 120), vec![true; 4]));
-        assert_eq!((state.slim(100), kept(&state)), ((1000, 90), vec![false, true, true, true]));
-        assert!(state.past[0].lost && state.past[1].lost && !state.past[2].lost);
+        let bytes = |kept: &[Arc<Inline>]| kept.iter().map(|i| i.bytes()).collect::<Vec<_>>();
+        let mut kept = state.kept();
+        assert_eq!(bytes(&kept), [50, 40, 30]);
+        state.left.clear();
+        // The group has let go of the furthest one.
+        kept.pop();
+        assert_eq!(bytes(&state.kept()), [50, 40]);
+        let there = |s: &State| s.past.iter().step_by(2).map(|e| e.inline.as_ref().unwrap().upgrade().is_some()).collect::<Vec<_>>();
+        assert_eq!(there(&state), [false, true, true, true]);
         // Back at a smaller one, the large one is old.
-        state.at = 4;
-        assert_eq!((state.slim(100), kept(&state)), ((50, 40), vec![false, true, true, false]));
-        assert_eq!((state.slim(0), kept(&state)), ((50, 0), vec![false, false, true, false]));
-        assert!(state.past[4].inline.is_some() && state.past[5].inline.is_some(), "both are of the document that is shown");
+        let back = Target { inline: Some(kept[0].clone()), ..target(Step::To(state.past[4].number)) };
+        state.begin(&back);
+        assert_eq!((state.at, bytes(&state.kept())), (4, vec![40, 1000]));
+        drop((back, kept));
+        state.left.clear();
+        assert_eq!(state.inline.as_ref().map(|i| i.bytes()), Some(50));
+        assert_eq!(there(&state), [false, false, true, false]);
     }
 }
