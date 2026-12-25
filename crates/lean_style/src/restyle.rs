@@ -239,6 +239,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::Scroll
         | P::Motion
         | P::ModernColors
+        | P::FlowSides
         | P::ExactColors
         | P::ExactText
         | P::FontRest
@@ -1676,7 +1677,7 @@ fn mark_in_all_trees(
     // What depends on more than the host itself.
     for (slot, s) in shadows.scopes.iter().enumerate() {
         let Some(s) = s.as_ref() else { continue };
-        if s.loose.is_empty() && s.slotted_loose.is_empty() {
+        if s.loose.is_empty() && s.slotted_loose.is_empty() && s.inside.is_empty() {
             continue;
         }
         for (top, changes) in &trees {
@@ -1685,6 +1686,12 @@ fn mark_in_all_trees(
                 hits.map(|c| place_of(c)).collect()
             };
             let (around, slotted) = (hits(&s.loose), hits(&s.slotted_loose));
+            if !s.inside.is_empty() && shadows.scope(*top).is_some_and(|(i, _)| i == slot) {
+                let mut all = changes.iter();
+                if all.any(|c| s.inside.is_hit(doc, &s.rules, c)) {
+                    mark_instance(doc, shadows, marks, *top, false);
+                }
+            }
             if around.is_empty() && slotted.is_empty() {
                 continue;
             }

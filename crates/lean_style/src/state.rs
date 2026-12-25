@@ -48,7 +48,10 @@ impl ElementState {
     /// [`ElementStates::set`] for a host and for elements below the topmost.
     pub const FULLSCREEN: Self = Self(1 << 12);
 
-    pub(crate) const COUNT: usize = 13;
+    /// `:indeterminate` of a checkbox, which only scripts can set.
+    pub const INDETERMINATE: Self = Self(1 << 13);
+
+    pub(crate) const COUNT: usize = 14;
 
     /// Whether all states in `other` are set.
     pub fn contains(self, other: Self) -> bool {
@@ -348,7 +351,7 @@ pub(crate) fn is_open(doc: &Document, node: NodeId) -> bool {
     matches!(html_tag(doc, node), Some(a::DETAILS | a::DIALOG)) && doc.attr(node, a::OPEN).is_some()
 }
 
-fn html_tag(doc: &Document, node: NodeId) -> Option<Atom> {
+pub(crate) fn html_tag(doc: &Document, node: NodeId) -> Option<Atom> {
     doc.tag(node).filter(|_| doc.is_html_element(node))
 }
 
@@ -363,11 +366,16 @@ pub(crate) fn is_disabled(doc: &Document, node: NodeId) -> Option<bool> {
     let own = doc.attr(node, a::DISABLED).is_some();
     let off = |n: NodeId| doc.attr(n, a::DISABLED).is_some();
     match tag {
-        a::OPTGROUP => Some(own),
-        a::OPTION => Some(
-            own || doc
-                .parent_element(node)
-                .is_some_and(|p| html_tag(doc, p) == Some(a::OPTGROUP) && off(p)),
+        a::OPTGROUP | a::OPTION => Some(
+            own || {
+                let in_group = |p| html_tag(doc, p) == Some(a::OPTGROUP) && off(p);
+                let select = || {
+                    let mut up = doc.ancestors(node);
+                    up.find(|n| html_tag(doc, *n) == Some(a::SELECT))
+                };
+                tag == a::OPTION && doc.parent_element(node).is_some_and(in_group)
+                    || select().is_some_and(|s| is_disabled(doc, s) == Some(true))
+            },
         ),
         a::BUTTON | a::INPUT | a::SELECT | a::TEXTAREA | a::FIELDSET => {
             if own {

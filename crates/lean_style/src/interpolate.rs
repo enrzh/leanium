@@ -267,7 +267,8 @@ impl Blend {
             }
             return from_oklab([0, 1, 2].map(|i| part(u[i], v[i])), sum);
         }
-        let byte = |v: f32| (v.clamp(0.0, 255.0) + 0.5).floor() as u8;
+        // Half of a step goes up, also if the clock is a hair before it.
+        let byte = |v: f32| (v.clamp(0.0, 255.0) + 0.501).floor() as u8;
         let part = |v: u8, w: u8| byte(part(f32::from(v), f32::from(w)));
         Rgba {
             r: part(a.r, b.r),
@@ -967,8 +968,14 @@ impl Blend {
             } => ContainIntrinsicWidth | ContainIntrinsicHeight;
             |a: &crate::values::AspectRatio, b: &crate::values::AspectRatio| {
                 let (x, y) = (a.ratio?, b.ratio?);
-                if a.auto != b.auto || x <= 0.0 || y <= 0.0 || !self.is_mix() {
+                if a.auto != b.auto || x <= 0.0 || y <= 0.0 {
                     return None;
+                }
+                // Ratios cannot be added. CSS Values 4 now has the second
+                // value then, but the tests of `aspect-ratio` keep the one
+                // below, as an older text had it.
+                if !self.is_mix() {
+                    return Some(*a);
                 }
                 let ratio = finite(self.num(x.ln(), y.ln()).exp());
                 (ratio > 0.0).then_some(crate::values::AspectRatio {

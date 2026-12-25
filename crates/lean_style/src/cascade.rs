@@ -307,6 +307,9 @@ impl Styler {
             rest.apply(P::BackgroundPositionY, &mut style);
             rest.apply(P::BaselineShift, &mut style);
         }
+        if rest.flow_sides != 0 {
+            style.set(&Value::FlowSides(rest.flow_sides));
+        }
         cascade.fix_line_widths(&mut style);
         adjust(&mut style, is_root, parent_style);
         let quirky = style.layout.quirky_margins;
@@ -774,12 +777,17 @@ struct Resolver<'c, 's> {
     late: Vec<(*const Late, LateResult, Modern)>,
     /// Gets the properties that do not inherit by themselves and do here.
     explicit: Option<&'c Cell<IdSet>>,
-    /// The last value has a colour that changes through Oklab.
+    /// What [`settle`](Self::settle) gave last has a colour that changes
+    /// through Oklab.
     modern: Modern,
+    /// Colours with more than 8 bits are inherited.
+    exact: bool,
     /// `values.line` is the line height of the element and not the parent's.
     own_line: bool,
     /// `line-height` refers to itself.
     no_line: bool,
+    /// For [`ComputedStyle`]: see `flow_sides` there.
+    flow_sides: u8,
 }
 
 impl<'c, 's> Resolver<'c, 's> {
@@ -819,8 +827,10 @@ impl<'c, 's> Resolver<'c, 's> {
             late: Vec::new(),
             explicit: None,
             modern: None,
+            exact: !parent.fine().exact_text.is_empty(),
             own_line: false,
             no_line: false,
+            flow_sides: 0,
         }
     }
 
@@ -860,8 +870,9 @@ impl<'c, 's> Resolver<'c, 's> {
         // the one of a whole that this is a part of.
         if let Some((_, Decl::Value(v))) = self.cascade.winner(id) {
             if v.id() == id {
-                self.modern = None;
-                crate::color::forget(style, id);
+                if self.exact {
+                    crate::color::forget(style, id);
+                }
                 return style.set(v);
             }
         }
@@ -880,10 +891,11 @@ impl<'c, 's> Resolver<'c, 's> {
             Some(Settled::Value(v)) => {
                 crate::color::forget(style, id);
                 style.set(&v);
-                if let Some(all) = &self.modern {
-                    crate::color::keep(style, &v, all);
-                }
-                if let Some(bit) = modern_bit(id).filter(|_| self.modern.is_some()) {
+                let modern = match &self.modern {
+                    Some(all) => crate::color::keep(style, &v, all),
+                    None => false,
+                };
+                if let Some(bit) = modern_bit(id).filter(|_| modern) {
                     style.set(&Value::ModernColors(style.rare.modern_colors | bit));
                 }
             }
@@ -903,6 +915,24 @@ impl<'c, 's> Resolver<'c, 's> {
         }
     }
 
+    /// `float` and `clear` go by the text around: `left` stands for the start
+    /// here, wherever that is.
+    fn flow_side(&mut self, value: Value) -> Value {
+        let (is_start, bits) = match value {
+            Value::Float(f) => (f == Float::Left, [1, 2]),
+            Value::Clear(c) => (c == Clear::Left, [4, 8]),
+            _ => return value,
+        };
+        self.flow_sides |= bits[usize::from(!is_start)];
+        let is_left = is_start == (self.parent.text.direction == Direction::Ltr);
+        match (value, is_left) {
+            (Value::Float(_), true) => Value::Float(Float::Left),
+            (Value::Float(_), false) => Value::Float(Float::Right),
+            (_, true) => Value::Clear(Clear::Left),
+            (_, false) => Value::Clear(Clear::Right),
+        }
+    }
+
     /// The value of a property, or `None` if nothing was declared.
     fn settle(&mut self, id: PropertyId) -> Option<Settled> {
         let unset = if id.inherited() {
@@ -917,7 +947,10 @@ impl<'c, 's> Resolver<'c, 's> {
             let (m, decl) = winner;
             let wide = match decl {
                 Decl::Value(v) => return Some(Settled::Value(v.clone())),
-                Decl::Logical(v) => return Some(Settled::Value(v.clone().moved(id))),
+                Decl::Logical(v) => {
+                    let v = v.clone().moved(id);
+                    return Some(Settled::Value(self.flow_side(v)));
+                }
                 Decl::Wide(_, w, _) => *w,
                 Decl::Late(own, late) => match self.parse_late(late) {
                     (LateResult::Values(v), modern) => {

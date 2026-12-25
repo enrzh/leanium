@@ -23,6 +23,7 @@ use lean_dom::{Atom, Document, NodeId};
 use crate::attr;
 use crate::cascade::{adjust, modern_bit, whole_pixels, Computed, With};
 use crate::collect::SheetSet;
+use crate::color::{self, Exact};
 use crate::declarations::{parse_frames_text, Block, Decl};
 use crate::easing::Easing;
 use crate::engine::{ResultKey, Styled, Styler};
@@ -56,6 +57,14 @@ const MAX_LAYERS: usize = 16_384;
 /// Bytes that the keyframes of all animations of a document may take. One
 /// that has no room left has no effect; its times and events go on.
 const MAX_BYTES: usize = 32 << 20;
+/// How much of that has to be given back before keyframes that there was no
+/// room for are tried again, so that this happens only a few times.
+const ROOM_STEP: usize = MAX_BYTES / 32;
+/// Elements that wait for such room. More of them get it only with their next
+/// style.
+const MAX_CROWDED: usize = 4096;
+/// How many of those are tried again in one frame.
+const MAX_RETRIES: usize = 16;
 /// Among how many keyframes of a rule to look for equal ones.
 const MAX_ALIKE: usize = 8;
 
@@ -322,8 +331,12 @@ struct Frame {
     value: Option<Val>,
     /// A colour in it was written in a way that changes through Oklab.
     modern: bool,
+    /// The colour that it is, if it has more than 8 bits.
+    exact: Option<Box<Exact>>,
     /// It is a keyword that is kept as a number.
     word: bool,
+    /// See [`sides_of`].
+    sides: u8,
 }
 
 /// The keyframes of one property.
@@ -357,12 +370,14 @@ impl Frame {
     fn says_the_same(&self, other: &Frame) -> bool {
         self.value == other.value
             && self.easing == other.easing
-            && (self.composite, self.modern, self.word)
-                == (other.composite, other.modern, other.word)
+            && self.exact == other.exact
+            && (self.composite, self.modern, self.word, self.sides)
+                == (other.composite, other.modern, other.word, other.sides)
     }
 
     fn bytes(&self) -> usize {
         size_of::<Frame>()
+            + self.exact.as_ref().map_or(0, |_| size_of::<Exact>())
             + match &self.value {
                 Some(Val::Long(v)) => v.heap(),
                 Some(Val::Custom(v)) => v.heap(),
@@ -374,6 +389,14 @@ impl Frame {
 /// What the keyframes of a document take.
 #[derive(Debug, Default)]
 struct Budget(Cell<usize>);
+
+impl Budget {
+    /// Whether to try again what did not fit when others took this much.
+    /// What had everything for itself never does.
+    fn has_room_since(&self, others: usize) -> bool {
+        others > 0 && self.0.get() + ROOM_STEP.min(others) <= others
+    }
+}
 
 /// A part of a [`Budget`], given back in the end.
 #[derive(Debug)]
@@ -421,18 +444,18 @@ impl Drop for Share {
 #[derive(Debug)]
 struct Tracks {
     list: Vec<Track>,
-    /// There was no room for them.
-    refused: bool,
+    /// There was no room for them, and this is what others took then.
+    refused: Option<usize>,
     /// For its end.
-    _share: Share,
+    share: Share,
 }
 
 impl Tracks {
-    fn refused(budget: &Rc<Budget>) -> Tracks {
+    fn refused(budget: &Rc<Budget>, others: usize) -> Tracks {
         Tracks {
             list: Vec::new(),
-            refused: true,
-            _share: Share::new(budget),
+            refused: Some(others),
+            share: Share::new(budget),
         }
     }
 }
@@ -492,6 +515,9 @@ struct Animation {
     timing: EffectTiming,
     rate: f64,
     start: Option<f64>,
+    /// The time when `start` was found; no clock is behind it, although the
+    /// one for styles may lag after that of the frame.
+    since: f64,
     hold: Option<f64>,
     /// Stays at `start` until the next frame.
     waits: bool,
@@ -520,7 +546,11 @@ impl Animation {
             return self.hold;
         }
         let start = self.start?;
-        let now = if self.waits { start } else { now };
+        let now = match () {
+            _ if self.waits => start,
+            _ if now < self.since => self.since,
+            _ => now,
+        };
         let time = exact((now - start) * self.rate);
         Some(match () {
             _ if self.rate > 0.0 => time.min(self.timing.end_time()),
@@ -760,6 +790,38 @@ fn is_word(prop: &Prop, style: &ComputedStyle) -> bool {
     }
 }
 
+/// The bits of `flow_sides` that are about `float` or `clear`.
+fn side_bits(id: P) -> u8 {
+    match id {
+        P::Float => 3,
+        P::Clear => 12,
+        _ => 0,
+    }
+}
+
+/// For `float` and `clear`: whether it was written as a side of the text.
+fn sides_of(prop: &Prop, style: &ComputedStyle) -> u8 {
+    match prop {
+        Prop::Long(id) => style.rare.flow_sides & side_bits(*id),
+        Prop::Custom(_) => 0,
+    }
+}
+
+/// After a value was set by an animation: the same for it.
+fn put_sides(style: &mut ComputedStyle, id: P, sides: u8) {
+    let new = style.rare.flow_sides & !side_bits(id) | sides;
+    if new != style.rare.flow_sides {
+        style.set(&Value::FlowSides(new));
+    }
+}
+
+fn exact_of(prop: &Prop, style: &ComputedStyle) -> Option<Exact> {
+    match prop {
+        Prop::Long(id) => color::exact_of(style, *id),
+        Prop::Custom(_) => None,
+    }
+}
+
 fn is_modern(prop: &Prop, style: &ComputedStyle) -> bool {
     let bits = style.rare.modern_colors;
     match prop {
@@ -881,6 +943,39 @@ impl Track {
         whole(&self.frames[a]) && whole(&self.frames[b])
     }
 
+    /// How far it is from one of two keyframes to the other. `None` if it is
+    /// only the first.
+    fn way(&self, p: f64, (a, b): (usize, usize)) -> Option<f64> {
+        let (x, y) = (&self.frames[a], &self.frames[b]);
+        if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
+            return None;
+        }
+        let size = y.at - x.at;
+        Some(match size > 0.0 {
+            true => x.easing.at((p - x.at) / size, false),
+            false => 1.0,
+        })
+    }
+
+    /// The colour, if it is one that has more than 8 bits. `below` is what is
+    /// below, if that is known.
+    fn exact(&self, p: f64, below: Option<Exact>, by: &Mixer) -> Option<Exact> {
+        let (a, b) = self.segment(p);
+        let of = |f: &Frame| match (&f.value, f.composite, &f.exact) {
+            (None, ..) => below,
+            (_, Composite::Replace, Some(e)) => Some(**e),
+            (Some(Val::Long(v)), Composite::Replace, None) => color::plain_of(v, by.current),
+            _ => None,
+        };
+        let is = |f: &Frame| f.modern || f.value.is_none() && below.is_some_and(|b| !b.is_legacy());
+        let (x, y) = (&self.frames[a], &self.frames[b]);
+        match self.way(p, (a, b)) {
+            None => of(x).filter(|c| !c.is_legacy()),
+            Some(_) if !is(x) && !is(y) => None,
+            Some(t) => Some(color::between(of(x)?, of(y)?, t)),
+        }
+    }
+
     fn sample(&self, p: f64, below: &Val, by: &Mixer) -> Val {
         let (a, b) = self.segment(p);
         let on_top = |f: &Frame| -> Val {
@@ -896,24 +991,20 @@ impl Track {
                 .unwrap_or_else(|| own.clone())
         };
         let (x, y) = (&self.frames[a], &self.frames[b]);
+        let t = self.way(p, (a, b));
         let padded = match self.prop {
             Prop::Long(id) => is_padded(id),
             Prop::Custom(_) => true,
         };
         // One that is a keyword becomes a `calc-size()` there, too.
         let whole = padded || by.keywords && matches!(self.prop, Prop::Long(id) if is_size(id));
-        if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
+        let Some(t) = t else {
             let own = on_top(x);
             // Sums may be out of range.
             return match padded && x.composite == Composite::Accumulate {
                 true => by.mix((&own, x), (&own, x), 1.0, &self.prop),
                 false => own,
             };
-        }
-        let size = y.at - x.at;
-        let t = match size > 0.0 {
-            true => x.easing.at((p - x.at) / size, false),
-            false => 1.0,
         };
         match t {
             0.0 if !whole => on_top(x),
@@ -994,33 +1085,54 @@ impl Target {
 }
 
 /// Keyframes with the values that they have for some style: many elements and
-/// many animations of one share them.
+/// many animations of one share them. Nothing here keeps them: with the last
+/// animation that has them, their part of the budget is given back.
 #[derive(Default)]
 struct Made {
     epoch: u64,
     all: FastMap<(usize, ResultKey), Vec<MadeOf>>,
+    /// Size of `all` at which to look for those that nobody has any more.
+    sweep_at: usize,
     /// By rule: some that were made, for elements that differ in what does
     /// not matter to them.
     alike: FastMap<usize, (Rc<Keyframes>, Vec<Weak<Tracks>>)>,
-    /// Rules that there was no room for.
-    refused: FastMap<usize, Rc<Keyframes>>,
+    /// Rules that there was no room for, with what others took then.
+    refused: FastMap<usize, (Rc<Keyframes>, usize)>,
 }
 
-type MadeOf = (Rc<Keyframes>, Easing, Composite, Rc<Tracks>);
+type MadeOf = (Rc<Keyframes>, Easing, Composite, Weak<Tracks>);
 
 impl Made {
     fn get(&self, a: &Animation, key: ResultKey, epoch: u64) -> Option<Rc<Tracks>> {
         let rule = a.rule.as_ref().filter(|_| self.epoch == epoch)?;
         let place = (Rc::as_ptr(rule) as usize, key);
         let mut all = self.all.get(&place)?.iter();
-        let own = all.find(|m| m.1 == a.easing && m.2 == a.composite)?;
-        Some(own.3.clone())
+        all.find_map(|m| match m.1 == a.easing && m.2 == a.composite {
+            true => m.3.upgrade(),
+            false => None,
+        })
     }
 
-    /// Whether there was no room for the keyframes of another element.
-    fn is_refused(&self, a: &Animation, epoch: u64) -> bool {
-        let rule = a.rule.as_ref().filter(|_| self.epoch == epoch);
-        rule.is_some_and(|r| self.refused.contains_key(&(Rc::as_ptr(r) as usize)))
+    /// Whether there was no room for the keyframes of another element, and
+    /// there is not more by now; with what others took then.
+    fn is_refused(&self, a: &Animation, epoch: u64, budget: &Budget) -> Option<usize> {
+        let rule = a.rule.as_ref().filter(|_| self.epoch == epoch)?;
+        let (_, others) = self.refused.get(&(Rc::as_ptr(rule) as usize))?;
+        (!budget.has_room_since(*others)).then_some(*others)
+    }
+
+    /// Forgets what nobody has any more, now and then.
+    fn sweep(&mut self) {
+        if self.all.len() < self.sweep_at.max(64) {
+            return;
+        }
+        self.all.retain(|_, list| {
+            list.retain(|m| m.3.strong_count() > 0);
+            !list.is_empty()
+        });
+        let is_used = |all: &Vec<Weak<Tracks>>| all.iter().any(|t| t.strong_count() > 0);
+        self.alike.retain(|_, (_, all)| is_used(all));
+        self.sweep_at = 2 * self.all.len();
     }
 
     /// Notes new ones; gives equal ones that are there already.
@@ -1028,6 +1140,7 @@ impl Made {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.all.clear();
+            self.sweep_at = 0;
             self.refused.clear();
             self.alike
                 .retain(|_, (_, all)| all.iter().any(|t| t.strong_count() > 0));
@@ -1037,10 +1150,12 @@ impl Made {
             return Rc::new(tracks);
         };
         let place = Rc::as_ptr(rule) as usize;
-        if tracks.refused {
-            self.refused.insert(place, rule.clone());
+        if let Some(others) = tracks.refused {
+            self.refused.insert(place, (rule.clone(), others));
             return Rc::new(tracks);
         }
+        self.refused.remove(&place);
+        self.sweep();
         let (_, alike) = self
             .alike
             .entry(place)
@@ -1056,8 +1171,15 @@ impl Made {
             alike.push(Rc::downgrade(&new));
             new
         });
-        let own = (rule.clone(), a.easing.clone(), a.composite, tracks.clone());
-        self.all.entry((place, key)).or_default().push(own);
+        let own = (
+            rule.clone(),
+            a.easing.clone(),
+            a.composite,
+            Rc::downgrade(&tracks),
+        );
+        let list = self.all.entry((place, key)).or_default();
+        list.retain(|m| m.3.strong_count() > 0);
+        list.push(own);
         tracks
     }
 }
@@ -1073,6 +1195,10 @@ pub(crate) struct Animations {
     events: Vec<AnimationEvent>,
     /// Have to be styled again.
     dirty: HashSet<Key>,
+    /// Those with keyframes that there was no room for, and what others took
+    /// then. It is less each time that one is tried again in vain, so that
+    /// this comes to an end.
+    crowded: FastMap<Key, usize>,
     /// The styles under animations and what they would be if nothing moved.
     rest: FastMap<u32, u32>,
     /// The own styles of animated elements; with whether another style was
@@ -1191,7 +1317,7 @@ impl Animations {
                 break;
             };
             let hidden = tracks.iter().all(|t| above.get(&t.prop).is_some());
-            if hidden && !tracks.refused && a.replace == ReplaceState::Active {
+            if hidden && tracks.refused.is_none() && a.replace == ReplaceState::Active {
                 a.replace = ReplaceState::Removed;
                 gone.push(*i);
                 let Some(node) = key.id() else { continue };
@@ -1226,6 +1352,58 @@ impl Animations {
             t.stacks.clear();
         }
         Some(gone)
+    }
+
+    /// Gives the keyframes of an animation up before others take their place,
+    /// if there might be no room for both and nobody else has them.
+    fn make_room(&mut self, index: u32) {
+        let used = self.budget.0.get();
+        let Some(Some(a)) = self.all.get_mut(index as usize) else {
+            return;
+        };
+        let is_tight = |t: &Rc<Tracks>| {
+            Rc::strong_count(t) == 1 && used.saturating_add(t.share.bytes) > MAX_BYTES
+        };
+        if a.tracks.as_ref().is_some_and(is_tight) {
+            a.tracks = None;
+        }
+    }
+
+    /// Notes whether an element waits for room for keyframes.
+    fn note_crowded(&mut self, key: Key, list: &[u32]) {
+        let refused = |i: &u32| self.at(*i)?.tracks.as_ref()?.refused;
+        // With nothing from others there will never be more.
+        match list.iter().filter_map(refused).max().filter(|n| *n > 0) {
+            Some(others) => {
+                if self.crowded.len() < MAX_CROWDED || self.crowded.contains_key(&key) {
+                    self.crowded.insert(key, others);
+                }
+            }
+            None if self.crowded.is_empty() => {}
+            None => drop(self.crowded.remove(&key)),
+        }
+    }
+
+    /// Whether one of those that wait may have room now.
+    fn has_room_again(&self) -> bool {
+        let mut all = self.crowded.values();
+        all.any(|others| self.budget.has_room_since(*others))
+    }
+
+    /// Has some of them styled again. They wait again if that fails.
+    fn retry_crowded(&mut self) {
+        if self.crowded.is_empty() {
+            return;
+        }
+        let all = self.crowded.iter();
+        let some = all.filter(|(_, others)| self.budget.has_room_since(**others));
+        let some: Vec<Key> = some.map(|(key, _)| *key).take(MAX_RETRIES).collect();
+        for key in some {
+            self.crowded.remove(&key);
+            if self.targets.contains_key(&key) {
+                self.dirty.insert(key);
+            }
+        }
     }
 
     /// Brings the events of an animation up to date.
@@ -1380,6 +1558,7 @@ impl Animations {
                 self.remove(i);
             }
             self.dirty.remove(&key);
+            self.crowded.remove(&key);
         }
     }
 
@@ -1452,6 +1631,7 @@ impl Animations {
         self.all.capacity() * size_of::<Option<Animation>>()
             + self.targets.capacity() * (size_of::<Target>() + 8)
             + self.budget.0.get()
+            + self.crowded.capacity() * 17
             + (self.rest.capacity() + self.owned.capacity()) * 9
     }
 
@@ -1539,6 +1719,58 @@ fn fold(
         value = Some(track.sample(p, &below, by));
     }
     value.unwrap_or_else(|| stack.prop.of(base))
+}
+
+/// What [`sides_of`] is for the value that [`fold`] gives. There is nothing
+/// between two sides, so it is always the one of a keyframe or of `base`.
+fn fold_sides(all: &[Option<Animation>], list: &[u32], stack: &Stack, base: &ComputedStyle) -> u8 {
+    if !matches!(stack.prop, Prop::Long(P::Float | P::Clear)) {
+        return 0;
+    }
+    let own = stack.by.iter().rev().find_map(|(n, k)| {
+        let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
+        let (track, p) = (a.tracks.as_ref()?.get(*k as usize)?, a.moment.progress?);
+        let (x, y) = track.segment(p);
+        let frame = match track.way(p, (x, y)) {
+            Some(t) if t >= 0.5 => &track.frames[y],
+            _ => &track.frames[x],
+        };
+        frame.value.as_ref().map(|_| frame.sides)
+    });
+    own.unwrap_or_else(|| sides_of(&stack.prop, base))
+}
+
+/// The same for a colour, with what scripts read.
+fn fold_color(
+    all: &[Option<Animation>],
+    list: &[u32],
+    stack: &Stack,
+    base: &ComputedStyle,
+    by: &Mixer,
+) -> (Val, Option<Exact>) {
+    let value = fold(all, list, stack, base, by);
+    let Val::Long(v) = &value else {
+        return (value, None);
+    };
+    let exact = || {
+        if !color::is_color(v) {
+            return None;
+        }
+        let (n, k) = stack.by.last()?;
+        let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
+        let (tracks, p) = (a.tracks.as_ref()?, a.moment.progress?);
+        // Of several on top of each other only the last one is looked at.
+        let below = match stack.by.len() {
+            1 => exact_of(&stack.prop, base)
+                .or_else(|| color::plain_of(&base.value(v.id()), by.current)),
+            _ => None,
+        };
+        tracks.get(*k as usize)?.exact(p, below, by)
+    };
+    match exact() {
+        Some(e) => (Val::Long(color::with_color(v.clone(), e.rgba())), Some(e)),
+        None => (value, None),
+    }
 }
 
 /// Lines have whole device pixels.
@@ -1723,6 +1955,7 @@ impl Styler {
             }
             Some(_) => {
                 all.targets.remove(&place);
+                all.crowded.remove(&place);
             }
             None => {}
         }
@@ -1893,11 +2126,18 @@ impl Styler {
                 let a = all.at(r)?;
                 let track = a.tracks.as_ref()?.first()?;
                 let p = a.at(now).progress?;
-                Some(track.sample(p, &end, &by))
+                let exact = track.exact(p, None, &by);
+                let value = match (track.sample(p, &end, &by), exact) {
+                    (Val::Long(v), Some(e)) => Val::Long(color::with_color(v, e.rgba())),
+                    (v, _) => v,
+                };
+                Some((value, exact))
             });
-            let start = current.unwrap_or_else(|| prop.of(&live));
+            let (start, exact) =
+                current.unwrap_or_else(|| (prop.of(&live), exact_of(&prop, &live)));
+            let exacts = [exact, exact_of(&prop, new)].map(|e| e.map(Box::new));
             let word = is_word(&prop, &live) || is_word(&prop, new);
-            let modern = is_modern(&prop, &live) || is_modern(&prop, new);
+            let modern = exact.is_some() || is_modern(&prop, &live) || is_modern(&prop, new);
             let smooth = !word
                 && by
                     .blend(Op::Mix(0.5), &start, &end, modern, prop.custom())
@@ -1941,26 +2181,33 @@ impl Styler {
                 }
             }
             stop(all);
-            let frame = |at, value| Frame {
+            let [from, to] = exacts;
+            let sides = [sides_of(&prop, &live), sides_of(&prop, new)];
+            let frame = |at, value, exact, sides| Frame {
                 at,
                 easing: easing.clone(),
                 composite: Composite::Replace,
                 value: Some(value),
                 modern,
+                exact,
                 word,
+                sides,
             };
             all.waiting |= self.between_frames;
             let track = Track {
                 prop: prop.clone(),
-                frames: vec![frame(0.0, start), frame(1.0, end.clone())],
+                frames: vec![
+                    frame(0.0, start, from, sides[0]),
+                    frame(1.0, end.clone(), to, sides[1]),
+                ],
                 skipped: List::EMPTY,
             };
             let mut share = Share::new(&all.budget);
             share.add(size_of::<Track>() + track.frames.iter().map(Frame::bytes).sum::<usize>());
             let tracks = Tracks {
                 list: vec![track],
-                refused: false,
-                _share: share,
+                refused: None,
+                share,
             };
             all.add(|id| Animation {
                 id,
@@ -1981,6 +2228,7 @@ impl Styler {
                 .checked(),
                 rate: 1.0,
                 start: Some(now),
+                since: now,
                 hold: None,
                 waits: self.between_frames,
                 easing: Easing::Linear,
@@ -2125,7 +2373,7 @@ impl Styler {
                         }
                         AnimationPlayState::Running if a.start.is_none() => {
                             let at = a.hold.take().unwrap_or(0.0);
-                            a.start = Some(now - at / a.rate);
+                            (a.start, a.since) = (Some(now - at / a.rate), now);
                         }
                         _ => {}
                     }
@@ -2146,6 +2394,7 @@ impl Styler {
                 timing,
                 rate: 1.0,
                 start: (!paused).then_some(now),
+                since: now,
                 hold: paused.then_some(0.0),
                 waits,
                 easing,
@@ -2175,7 +2424,7 @@ impl Styler {
     /// Computes the values of keyframes for an element.
     fn tracks(&self, a: &Animation, key: ResultKey, list: &[u32], budget: &Rc<Budget>) -> Tracks {
         let Some(rule) = &a.rule else {
-            return Tracks::refused(budget);
+            return Tracks::refused(budget, 0);
         };
         let mut share = Share::new(budget);
         let is_script = matches!(a.kind, Kind::Script);
@@ -2237,10 +2486,12 @@ impl Styler {
                     composite,
                     value: Some(prop.of(&c.style)),
                     modern: is_modern(&prop, &c.style),
+                    exact: exact_of(&prop, &c.style).map(Box::new),
                     word: is_word(&prop, &c.style),
+                    sides: sides_of(&prop, &c.style),
                 };
                 if !share.try_add(frame.bytes()) {
-                    return Tracks::refused(budget);
+                    return Tracks::refused(budget, budget.0.get() - share.bytes);
                 }
                 let Some(place) = places.get(&prop) else {
                     if places.custom.len() >= MAX_CUSTOM && prop.custom().is_some() {
@@ -2289,7 +2540,9 @@ impl Styler {
                 composite: Composite::Replace,
                 value: None,
                 modern: false,
+                exact: None,
                 word: false,
+                sides: 0,
             };
             if t.frames.first().is_none_or(|f| f.at > 0.0) {
                 t.frames.insert(0, below(0.0));
@@ -2301,8 +2554,8 @@ impl Styler {
         }
         Tracks {
             list: tracks,
-            refused: false,
-            _share: share,
+            refused: None,
+            share,
         }
     }
 
@@ -2336,14 +2589,24 @@ impl Styler {
                 None => true,
                 Some(_) if matches!(a.kind, Kind::Transition { .. }) => false,
                 // Not again and again while there is little room.
-                Some(t) if t.refused && all.budget.0.get() > MAX_BYTES / 2 => false,
-                Some(_) => again,
+                Some(t) => match t.refused {
+                    Some(others) if all.budget.has_room_since(others) => true,
+                    Some(_) => again && all.budget.0.get() <= MAX_BYTES / 2,
+                    None => again,
+                },
             };
             if anew {
-                let tracks = all.made.get(a, key, self.epoch).unwrap_or_else(|| {
-                    let new = match all.made.is_refused(a, self.epoch) {
-                        true => Tracks::refused(&all.budget),
-                        false => self.tracks(a, key, list, &all.budget),
+                let known = all.made.get(a, key, self.epoch);
+                if known.is_none() {
+                    all.make_room(i);
+                }
+                let Some(a) = all.all.get(i as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let tracks = known.unwrap_or_else(|| {
+                    let new = match all.made.is_refused(a, self.epoch, &all.budget) {
+                        Some(others) => Tracks::refused(&all.budget, others),
+                        None => self.tracks(a, key, list, &all.budget),
                     };
                     all.made.add(a, key, self.epoch, new)
                 });
@@ -2355,6 +2618,7 @@ impl Styler {
                 });
             }
         }
+        all.note_crowded(place, &indices);
         if !indices
             .iter()
             .any(|i| all.at(*i).is_some_and(|a| a.matters(now)))
@@ -2431,8 +2695,13 @@ impl Styler {
                     continue;
                 }
                 fix |= matches!(id, P::Position | P::Float | P::Display);
-                if let Val::Long(v) = fold(list_all, &t.animations, s, &again, &by) {
-                    style.set(&snapped(v, self.pixel_ratio));
+                let found = fold_color(list_all, &t.animations, s, &again, &by);
+                if let (Val::Long(v), exact) = found {
+                    let v = snapped(v, self.pixel_ratio);
+                    style.set(&v);
+                    color::put(&mut style, &v, exact);
+                    let sides = fold_sides(list_all, &t.animations, s, &again);
+                    put_sides(&mut style, *id, sides);
                 }
             }
         }
@@ -2517,6 +2786,7 @@ impl StyleMap {
         }
         if let Some(mut all) = self.animations.take() {
             self.move_targets(doc, cx, &mut all, now, is_seen, out);
+            all.retry_crowded();
             self.animations = Some(all);
         }
         let dirty = self
@@ -2724,10 +2994,20 @@ impl StyleMap {
             let mut differs = false;
             for s in &t.stacks {
                 let Prop::Long(id) = s.prop else { continue };
-                if let Val::Long(v) = fold(list, &t.animations, s, &base, &by) {
+                let (value, exact) = fold_color(list, &t.animations, s, &base, &by);
+                if let Val::Long(v) = value {
                     let v = snapped(v, ratio);
-                    if style.value(id) != v {
+                    let same = style.value(id) == v;
+                    if !same {
                         Rc::make_mut(style).set(&v);
+                        differs = true;
+                    }
+                    if exact.is_some() || !same {
+                        color::put(Rc::make_mut(style), &v, exact);
+                    }
+                    let sides = fold_sides(list, &t.animations, s, &base);
+                    if sides != sides_of(&s.prop, style) {
+                        put_sides(Rc::make_mut(style), id, sides);
                         differs = true;
                     }
                 }
@@ -2804,7 +3084,8 @@ impl StyleMap {
     ) -> Option<f64> {
         let now = cx.now?;
         let all = self.animations.as_deref()?;
-        if all.waiting || !all.events.is_empty() || !all.dirty.is_empty() {
+        let is_due = all.waiting || !all.events.is_empty() || !all.dirty.is_empty();
+        if is_due || all.has_room_again() {
             return Some(now);
         }
         let mut next: Option<f64> = None;
@@ -3037,6 +3318,7 @@ impl StyleMap {
         for key in gone {
             all.cancel_css(key, now);
             all.dirty.remove(&key);
+            all.crowded.remove(&key);
             let alive = key.id().is_some_and(|n| doc.is_alive(n));
             if !alive {
                 let left = all.targets.get(&key).map(|t| t.animations.clone());
@@ -3094,6 +3376,7 @@ impl StyleMap {
             timing: timing.checked(),
             rate: 1.0,
             start: Some(now),
+            since: now,
             hold: None,
             waits: false,
             easing: Easing::Linear,
@@ -3317,7 +3600,9 @@ impl StyleMap {
         self.change(cx, id, |a, now| {
             let time = finite_time(time);
             match a.start {
-                Some(_) if a.rate != 0.0 => a.start = Some(now - time / a.rate),
+                Some(_) if a.rate != 0.0 => {
+                    (a.start, a.since) = (Some(now - time / a.rate), now);
+                }
                 _ => a.hold = Some(time),
             }
             Ok(())
@@ -3333,7 +3618,10 @@ impl StyleMap {
     ) -> Result<(), AnimationError> {
         self.change(cx, id, |a, now| {
             match start {
-                Some(s) => (a.start, a.hold) = (Some(finite_time(s)), None),
+                Some(s) => {
+                    (a.start, a.hold) = (Some(finite_time(s)), None);
+                    a.since = f64::NEG_INFINITY;
+                }
                 None => (a.hold, a.start) = (a.time(now), None),
             }
             Ok(())
@@ -3359,6 +3647,7 @@ impl StyleMap {
             if a.rate.abs() < 1e-6 {
                 a.rate = 0.0;
             }
+            a.since = now;
             if let (Some(_), Some(t)) = (a.start, time) {
                 match a.rate == 0.0 {
                     true => (a.start, a.hold) = (Some(now), Some(t)),
@@ -3429,6 +3718,10 @@ impl StyleMap {
                     (Prop::Long(id), Val::Long(v)) => {
                         let mut own = base.map_or_else(Default::default, |b| (**b).clone());
                         own.set(&v);
+                        color::put(&mut own, &v, f.exact.as_deref().copied());
+                        if f.value.is_some() {
+                            put_sides(&mut own, *id, f.sides);
+                        }
                         crate::serialize::property_value(&own, id.name())
                             .map(|v| format!("{}: {v};", id.name()))
                     }
@@ -3461,7 +3754,7 @@ impl StyleMap {
                 }
             }
         }
-        if a.tracks.as_ref().is_none_or(|t| t.refused) {
+        if a.tracks.as_ref().is_none_or(|t| t.refused.is_some()) {
             for f in a.rule.iter().flat_map(|r| &r.frames) {
                 out.extend(f.offsets.iter().map(|at| AnimationFrame {
                     offset: Some((f64::from(*at) * 1e6).round() / 1e6),
@@ -3511,6 +3804,8 @@ impl StyleMap {
                 (Prop::Long(id), Val::Long(v)) => {
                     let mut own = (**style).clone();
                     own.set(&v);
+                    let sides = fold_sides(&all.all, &t.animations, &below, base);
+                    put_sides(&mut own, *id, sides);
                     if let Some(text) = crate::serialize::property_value(&own, id.name()) {
                         out.push((id.name().into(), text));
                     }
@@ -3529,12 +3824,13 @@ impl Animation {
     /// Ends the time of waiting for a frame.
     fn begin(&mut self, now: f64) {
         if take(&mut self.waits) {
-            self.start = Some(now);
+            (self.start, self.since) = (Some(now), now);
         }
     }
 
     /// Runs from this time on.
     fn release(&mut self, now: f64, at: f64) {
+        self.since = now;
         if self.rate == 0.0 {
             (self.start, self.hold) = (Some(now), Some(at));
         } else {

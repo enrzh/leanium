@@ -1,8 +1,9 @@
 //! Glue between the `selectors` crate and `lean_dom`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use selectors::parser::{
 };
 use selectors::{Element, OpaqueElement, SelectorImpl};
 
+use crate::forms::FormState;
 use crate::parse::Res;
 use crate::rules::PageMap;
 use crate::state::{is_disabled, is_open, ElementState, ElementStates};
@@ -92,11 +94,11 @@ impl Name {
     #[inline]
     fn bind(&self, tree: &Tree) -> u32 {
         let bound = self.0.bound.load(Ordering::Relaxed);
-        if (bound >> 32) as u32 == tree.session {
+        if (bound >> 32) as u32 == tree.session.0 {
             return bound as u32;
         }
         let atom = tree.doc.atom(&self.0.text).map_or(u32::MAX, Atom::index);
-        let bound = (tree.session as u64) << 32 | atom as u64;
+        let bound = (tree.session.0 as u64) << 32 | atom as u64;
         self.0.bound.store(bound, Ordering::Relaxed);
         atom
     }
@@ -169,6 +171,9 @@ pub(crate) enum PseudoClass {
     Open,
     /// `:host-context()`; only made inside of `:host()`.
     HostContext(SelectorList<Selectors>),
+    /// `:has()` next to `:host`, about the shadow tree; only made inside of
+    /// `:host()`. The selectors start at `:host`.
+    HostHas(SelectorList<Selectors>),
     Lang(Arc<[Box<str>]>),
     /// `:dir()`; true for rtl.
     Dir(bool),
@@ -178,6 +183,8 @@ pub(crate) enum PseudoClass {
     Checked,
     /// `:disabled`, or `:enabled` if false.
     Disabled(bool),
+    /// `:required`, `:valid` and the like.
+    Form(FormState),
     /// `:heading`, or `:heading()` with the levels.
     Heading(Arc<[i32]>),
     /// `:has-slotted`.
@@ -191,6 +198,7 @@ impl ToCss for PseudoClass {
         match self {
             // Its names are what matters, see `Debug` of a selector.
             PseudoClass::HostContext(_) => dest.write_str(":host-context"),
+            PseudoClass::HostHas(_) => dest.write_str(":host-has"),
             _ => write!(dest, ":{self:?}"),
         }
     }
@@ -274,6 +282,8 @@ struct SelectorParser<'a> {
     nested: bool,
     /// There is a `:host-context()`.
     host_context: Cell<bool>,
+    /// It was changed by [`wrap_host`].
+    wrapped: bool,
     /// For `@supports`: nothing unknown is let pass.
     strict: bool,
 }
@@ -336,17 +346,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         const UNTRACKED: &[&str] = &[
             "visited",
             "target-within",
-            "indeterminate",
-            "default",
-            "required",
-            "optional",
-            "valid",
-            "invalid",
-            "in-range",
-            "out-of-range",
-            "read-only",
-            "read-write",
-            "placeholder-shown",
             "autofill",
             "-webkit-autofill",
             "playing",
@@ -385,7 +384,10 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
                 PseudoClass::Is(ElementState::FULLSCREEN)
             }
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
-            _ => return unsupported(name),
+            _ => match FormState::from_name(name) {
+                Some(s) => PseudoClass::Form(s),
+                None => return unsupported(name),
+            },
         })
     }
 
@@ -426,6 +428,26 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             return match list.slice() {
                 [one] if is_plain(one) => Ok(PseudoClass::HostContext(list)),
                 _ => Err(cssparser::ParseError::custom(SelectorError(None))),
+            };
+        }
+        if self.wrapped && name == HOST_HAS {
+            let mut all = Vec::new();
+            input.parse_comma_separated(|i| -> SelRes<()> {
+                let start = i.position();
+                while i.next().is_ok() {}
+                let text = format!(":host {}", i.slice_from(start));
+                let list = SelectorList::parse(self, &mut Parser::new(&text), ParseRelative::No)?;
+                all.extend(list.slice().iter().cloned());
+                Ok(())
+            })?;
+            let is_plain = |s: &Selector<Selectors>| {
+                s.pseudo_element().is_none() && !s.is_slotted() && !s.is_part() && !uses_has(s)
+            };
+            return match all.iter().all(is_plain) {
+                true => Ok(PseudoClass::HostHas(SelectorList::from_iter(
+                    all.into_iter(),
+                ))),
+                false => Err(cssparser::ParseError::custom(SelectorError(None))),
             };
         }
         const UNTRACKED: &[&str] = &["state", "active-view-transition-type"];
@@ -502,11 +524,13 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
     }
 }
 
-/// The crate matches one combinator per stack frame, so length is bounded.
+/// The crate matches one combinator per stack frame, so the length of a
+/// selector is bounded, with that of the longest one in each list inside.
 const MAX_COMPONENTS: usize = 512;
 
-/// Bound on the simple selectors a nested rule stands for when every `&` is
-/// written out; each level can multiply it.
+/// Bound on the simple selectors in one selector with all lists inside, and on
+/// those a nested rule stands for when every `&` is written out; each level can
+/// multiply it.
 const MAX_WEIGHT: usize = 4096;
 
 /// The selectors of an enclosing style rule.
@@ -514,7 +538,7 @@ const MAX_WEIGHT: usize = 4096;
 pub(crate) struct Parent {
     /// What `&` stands for; empty if it can match nothing.
     list: SelectorList<Selectors>,
-    weight: usize,
+    size: Size,
 }
 
 /// Parses a selector list without namespaces or nesting.
@@ -530,10 +554,11 @@ pub(crate) fn supports_strictly(input: &mut Parser, namespaces: &Namespaces) -> 
         namespaces,
         nested: true,
         host_context: Cell::new(false),
+        wrapped: false,
         strict: true,
     };
     SelectorList::parse(&parser, input, ParseRelative::No)
-        .is_ok_and(|l| l.slice().len() == 1 && l.slice()[0].len() <= MAX_COMPONENTS)
+        .is_ok_and(|l| l.slice().len() == 1 && Size::of(l.slice(), Size::default()).fits())
 }
 
 /// Whether a selector list can be used here, as `querySelector` asks. Pseudo-classes that never match are valid.
@@ -566,10 +591,11 @@ pub(crate) fn parse_rule_selectors(
     parent: Option<&Parent>,
     scoped: bool,
 ) -> Result<SelectorList<Selectors>, Rejected> {
-    let parser = SelectorParser {
+    let mut parser = SelectorParser {
         namespaces,
         nested: parent.is_some(),
         host_context: Cell::new(false),
+        wrapped: false,
         strict: false,
     };
     let relative = match parent {
@@ -583,33 +609,65 @@ pub(crate) fn parse_rule_selectors(
     };
     let start = input.position();
     let mut list = SelectorList::parse(&parser, input, relative).map_err(rejected)?;
-    if parser.host_context.get() {
+    let text = input.slice_from(start);
+    let has = |name: &[u8]| {
+        let mut all = text.as_bytes().windows(name.len());
+        all.any(|w| w.eq_ignore_ascii_case(name))
+    };
+    if parser.host_context.get() || has(b":has(") && has(b":host") {
         // The host has no features, so only `:host()` can look at it.
-        let text = wrap_host_context(input.slice_from(start));
+        let text = wrap_host(text);
+        parser.wrapped = true;
         let mut wrapped = Parser::new(&text);
         list = SelectorList::parse(&parser, &mut wrapped, relative).map_err(rejected)?;
     }
-    if list.slice().iter().any(|s| s.len() > MAX_COMPONENTS) {
-        return Err(Rejected(None));
-    }
     let Some(parent) = parent else {
-        return Ok(list);
+        // Most have no lists inside.
+        let is_plain = !text.as_bytes().contains(&b'(');
+        let fits = |s: &Selector<Selectors>| match is_plain {
+            true => s.len() <= MAX_COMPONENTS,
+            false => Size::of(std::slice::from_ref(s), Size::default()).fits(),
+        };
+        return match list.slice().iter().all(fits) {
+            true => Ok(list),
+            false => Err(Rejected(None)),
+        };
     };
-    if weight(&list, parent.weight) > MAX_WEIGHT || parent.list.slice().is_empty() {
+    if !Size::of(list.slice(), parent.size).fits() || parent.list.slice().is_empty() {
         return Err(Rejected(None));
     }
     Ok(list.replace_parent_selector(&parent.list))
 }
 
-/// Turns `:host-context(x)` into `:host(:host-context(x))`.
-fn wrap_host_context(text: &str) -> String {
-    const NAME: &str = ":host-context(";
+/// The name of [`PseudoClass::HostHas`] in what [`wrap_host`] writes.
+const HOST_HAS: &str = "-host-has";
+
+/// Turns `:host-context(x)` into `:host(:host-context(x))`, and `:has(x)` next
+/// to `:host` into `:host(:-host-has(x))`.
+fn wrap_host(text: &str) -> String {
+    /// A pair of parentheses, or the text as a whole.
+    #[derive(Clone, Copy, Default)]
+    struct Level {
+        /// It is closed twice.
+        twice: bool,
+        /// What is in here is about the host from the start.
+        outer: bool,
+        /// The present compound selector is about the host.
+        host: bool,
+        /// There is something in that compound selector.
+        started: bool,
+    }
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    // Where the parentheses around end; `true` for the ones to close twice.
-    let mut open: Vec<bool> = Vec::new();
+    let mut out = String::with_capacity(text.len() + 24);
+    let mut open = vec![Level::default()];
     let (mut at, mut copied) = (0, 0);
     while let Some(&b) = bytes.get(at) {
+        let here = |name: &str| {
+            let own = bytes.get(at..at + name.len());
+            own.is_some_and(|h| h.eq_ignore_ascii_case(name.as_bytes()))
+        };
+        let last = open.len() - 1;
+        let now = &mut open[last];
         match b {
             b'\\' => at += 1,
             b'"' | b'\'' => {
@@ -618,25 +676,63 @@ fn wrap_host_context(text: &str) -> String {
                     at += 1 + (c == b'\\') as usize;
                 }
             }
+            b'/' if here("/*") => {
+                let end = text.get(at + 2..).and_then(|t| t.find("*/"));
+                at = end.map_or(bytes.len(), |e| at + 2 + e + 1);
+            }
+            b':' if here(":host-context(") => {
+                (now.host, now.started) = (true, true);
+                out.push_str(&text[copied..at]);
+                out.push_str(":host(");
+                (copied, at) = (at, at + ":host-context".len());
+                open.push(Level {
+                    twice: true,
+                    ..Level::default()
+                });
+            }
+            b':' if now.host && here(":has(") => {
+                out.push_str(&text[copied..at]);
+                out.push_str(":host(:");
+                out.push_str(HOST_HAS);
+                at += ":has".len();
+                copied = at;
+                open.push(Level {
+                    twice: true,
+                    ..Level::default()
+                });
+            }
             b':' => {
-                let end = at + NAME.len();
-                let here = bytes.get(at..end);
-                if here.is_some_and(|h| h.eq_ignore_ascii_case(NAME.as_bytes())) {
-                    out.push_str(&text[copied..at]);
-                    out.push_str(":host(");
-                    (copied, at) = (at, end - 1);
-                    open.push(true);
+                now.started = true;
+                let inner = [":not(", ":is(", ":where("].iter().find(|n| here(n));
+                if let Some(name) = inner {
+                    let outer = now.host;
+                    at += name.len() - 1;
+                    open.push(Level {
+                        outer,
+                        host: outer,
+                        ..Level::default()
+                    });
+                } else if here(":host") {
+                    let next = bytes.get(at + ":host".len());
+                    let goes_on = |c: &u8| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'\\') || *c > 127
+                    };
+                    now.host |= !next.is_some_and(goes_on);
                 }
             }
-            b'(' => open.push(false),
-            b')' => {
-                if open.pop() == Some(true) {
+            b'(' => open.push(Level::default()),
+            b')' if last > 0 => {
+                if now.twice {
                     out.push_str(&text[copied..at]);
                     out.push(')');
                     copied = at;
                 }
+                open.pop();
             }
-            _ => {}
+            b',' => (now.host, now.started) = (now.outer, false),
+            b'>' | b'+' | b'~' => now.host = false,
+            _ if b.is_ascii_whitespace() => now.host &= !now.started,
+            _ => now.started = true,
         }
         at += 1;
     }
@@ -654,10 +750,14 @@ pub(crate) fn host_context_specificity(s: &Selector<Selectors>) -> u32 {
             continue;
         };
         for c in inner.iter_raw_match_order() {
-            if let Component::NonTSPseudoClass(PseudoClass::HostContext(l)) = c {
-                let own = l.slice().iter().map(Selector::specificity).max();
-                specificity = specificity.saturating_sub(class) + own.unwrap_or(0);
-            }
+            // `:host` counts in each part of a `:has()`, too.
+            let (l, extra) = match c {
+                Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => (l, class),
+                Component::NonTSPseudoClass(PseudoClass::HostHas(l)) => (l, 3 * class),
+                _ => continue,
+            };
+            let own = l.slice().iter().map(Selector::specificity).max();
+            specificity = (specificity + own.unwrap_or(0)).saturating_sub(extra);
         }
     }
     specificity
@@ -675,41 +775,72 @@ impl Parent {
             SelectorList::from_iter(some.into_iter())
         };
         Parent {
-            weight: weight(&list, 0),
+            size: Size::of(list.slice(), Size::default()),
             list,
         }
     }
 }
 
-/// The number of simple selectors in a list, `parent` for each `&`. Stops
-/// counting some way past the limit.
-fn weight(list: &SelectorList<Selectors>, parent: usize) -> usize {
-    fn add(list: &[Selector<Selectors>], parent: usize, sum: &mut usize) {
-        for s in list {
-            for c in s.iter_raw_match_order() {
-                if *sum > MAX_WEIGHT {
-                    return;
-                }
-                *sum += 1;
-                match c {
-                    Component::ParentSelector => *sum += parent,
-                    Component::Is(l) | Component::Where(l) | Component::Negation(l) => {
-                        add(l.slice(), parent, sum)
-                    }
-                    Component::NthOf(n) => add(n.selectors(), parent, sum),
-                    Component::Has(l) => {
-                        for r in l.iter() {
-                            add(std::slice::from_ref(&r.selector), parent, sum);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+/// How large selectors are.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    /// The simple selectors in all of them and in all lists inside. Counting
+    /// stops some way past the limit.
+    all: usize,
+    /// The parts of the longest one, with those of the longest one in a list
+    /// inside, and so on: what matching may need of the stack.
+    long: usize,
+}
+
+impl Size {
+    /// The size of a list with `parent` for each `&`.
+    fn of(list: &[Selector<Selectors>], parent: Size) -> Size {
+        let mut size = Size::default();
+        size.long = size.add(list, parent);
+        size
     }
-    let mut sum = 0;
-    add(list.slice(), parent, &mut sum);
-    sum
+
+    fn fits(self) -> bool {
+        self.all <= MAX_WEIGHT && self.long <= MAX_COMPONENTS
+    }
+
+    /// Counts a list and gives what is `long` for it.
+    fn add(&mut self, list: &[Selector<Selectors>], parent: Size) -> usize {
+        let mut long = 0;
+        for s in list {
+            let mut inside = 0;
+            for c in s.iter_raw_match_order() {
+                if self.all > MAX_WEIGHT {
+                    return long.max(s.len() + inside);
+                }
+                self.all += 1;
+                let own = match c {
+                    Component::ParentSelector => {
+                        self.all += parent.all;
+                        parent.long
+                    }
+                    Component::Is(l) | Component::Where(l) | Component::Negation(l) => {
+                        self.add(l.slice(), parent)
+                    }
+                    Component::NthOf(n) => self.add(n.selectors(), parent),
+                    Component::Has(l) => {
+                        let each = l.iter().map(|r| std::slice::from_ref(&r.selector));
+                        each.map(|s| self.add(s, parent)).max().unwrap_or(0)
+                    }
+                    Component::Host(Some(s)) | Component::Slotted(s) => {
+                        self.add(std::slice::from_ref(s), parent)
+                    }
+                    Component::NonTSPseudoClass(
+                        PseudoClass::HostContext(l) | PseudoClass::HostHas(l),
+                    ) => self.add(l.slice(), parent),
+                    _ => 0,
+                };
+                inside = inside.max(own);
+            }
+            long = long.max(s.len() + inside);
+        }
+        long
+    }
 }
 
 /// Whether the selector can only match in a state that is not tracked or, for
@@ -753,7 +884,9 @@ pub(crate) fn uses(s: &Selector<Selectors>) -> (bool, bool) {
             Component::Is(l) | Component::Where(l) | Component::Negation(l) => any(l.slice()),
             Component::NthOf(n) => any(n.selectors()),
             Component::Host(Some(s)) | Component::Slotted(s) => uses(s),
-            Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => any(l.slice()),
+            Component::NonTSPseudoClass(PseudoClass::HostContext(l) | PseudoClass::HostHas(l)) => {
+                any(l.slice())
+            }
             Component::NonTSPseudoClass(PseudoClass::Defined) => (false, true),
             _ => continue,
         };
@@ -771,17 +904,92 @@ pub(crate) fn asks_for_scope(s: &Selector<Selectors>) -> bool {
         Component::Is(l) | Component::Where(l) | Component::Negation(l) => any(l.slice()),
         Component::NthOf(n) => any(n.selectors()),
         Component::Host(Some(s)) | Component::Slotted(s) => asks_for_scope(s),
-        Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => any(l.slice()),
+        Component::NonTSPseudoClass(PseudoClass::HostContext(l) | PseudoClass::HostHas(l)) => {
+            any(l.slice())
+        }
         _ => false,
     })
 }
 
 // ----- matching -----
 
+/// Answers that are kept at least, before those about other elements go.
+const MIN_ANSWERS: usize = 1 << 15;
+
+/// What was found out about an element while a document is matched, by element
+/// and question. Many elements and many rules can ask the same.
+struct Answers<Q> {
+    /// That of the [`Tree`].
+    session: u32,
+    all: HashMap<(NodeId, Q), bool>,
+    /// How many there can be until some have to go.
+    room: usize,
+}
+
+impl<Q> Default for Answers<Q> {
+    fn default() -> Self {
+        Answers {
+            session: 0,
+            all: HashMap::new(),
+            room: MIN_ANSWERS,
+        }
+    }
+}
+
+impl<Q: Copy + Eq + Hash> Answers<Q> {
+    fn get(&self, session: u32, key: (NodeId, Q)) -> Option<bool> {
+        let all = Some(&self.all).filter(|_| self.session == session)?;
+        all.get(&key).copied()
+    }
+
+    fn add(&mut self, session: u32, key: (NodeId, Q), answer: bool) {
+        if self.session != session {
+            *self = Answers {
+                session,
+                ..Answers::default()
+            };
+        }
+        if self.all.len() >= self.room {
+            // Those about this one are asked for again right now. If all of
+            // them are, there are just as many questions.
+            self.all.retain(|k, _| k.0 == key.0);
+            self.room = MIN_ANSWERS.max(2 * self.all.len());
+        }
+        self.all.insert(key, answer);
+    }
+
+    /// Gives the memory back if it is of this session.
+    fn end(&mut self, session: u32) {
+        if self.session == session {
+            *self = Answers::default();
+        }
+    }
+}
+
+thread_local! {
+    /// Whether something in the shadow tree of a host matches a list, which
+    /// is known by its address, with what `:scope` is there.
+    static ANSWERS: RefCell<Answers<(usize, Option<OpaqueElement>)>> = RefCell::default();
+    /// What the pseudo-classes of form controls say.
+    static FORMS: RefCell<Answers<FormState>> = RefCell::default();
+}
+
+/// With the end of this, what the thread has found out in a session goes.
+/// Other threads end before.
+struct Session(u32);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // There is nothing to do if the thread is ending.
+        let _ = ANSWERS.try_with(|a| a.borrow_mut().end(self.0));
+        let _ = FORMS.try_with(|a| a.borrow_mut().end(self.0));
+    }
+}
+
 /// A document prepared for matching.
 pub(crate) struct Tree<'a> {
     pub doc: &'a Document,
-    session: u32,
+    session: Session,
     root: Option<NodeId>,
     /// Shadow trees are styled as well, and what is styled is the flat tree.
     pub flat: bool,
@@ -801,7 +1009,7 @@ impl<'a> Tree<'a> {
         }
         Tree {
             doc,
-            session,
+            session: Session(session),
             root: doc.document_element(),
             states,
             undefined: None,
@@ -939,6 +1147,49 @@ impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
             at = doc.shadow_host(doc.root_node(n));
         }
         None
+    }
+
+    /// Whether one of the selectors matches something in the shadow tree of
+    /// this host.
+    fn has_inside(
+        &self,
+        list: &SelectorList<Selectors>,
+        cx: &mut MatchingContext<Selectors>,
+    ) -> bool {
+        let doc = self.tree.doc;
+        let Some(root) = doc.shadow_root(self.id) else {
+            return false;
+        };
+        let key = (self.id, (list.slice().as_ptr() as usize, cx.scope_element));
+        let session = self.tree.session.0;
+        if let Some(known) = ANSWERS.with_borrow(|a| a.get(session, key)) {
+            return known;
+        }
+        let mut below = doc.descendants(root).filter(|n| doc.is_element(*n));
+        let found = below.any(|n| {
+            let e = self.tree.element::<FLAT>(n);
+            let mut all = list.slice().iter();
+            all.any(|s| matches_selector(s, 0, None, e, cx))
+        });
+        ANSWERS.with_borrow_mut(|a| a.add(session, key, found));
+        found
+    }
+
+    fn has_form_state(&self, s: FormState) -> bool {
+        let doc = self.tree.doc;
+        let Some(states) = self.tree.states else {
+            return false;
+        };
+        if !s.is_costly(doc, self.id) {
+            return s.holds(doc, states, self.id);
+        }
+        let (session, key) = (self.tree.session.0, (self.id, s));
+        if let Some(known) = FORMS.with_borrow(|a| a.get(session, key)) {
+            return known;
+        }
+        let holds = s.holds(doc, states, self.id);
+        FORMS.with_borrow_mut(|a| a.add(session, key, holds));
+        holds
     }
 
     /// Whether one of the selectors matches the element or anything around
@@ -1083,6 +1334,8 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
                 .is_some_and(|all| all.contains(&self.id)),
             PseudoClass::Open => is_open(self.tree.doc, self.id),
             PseudoClass::HostContext(list) => self.is_around(list, cx),
+            PseudoClass::HostHas(list) => self.has_inside(list, cx),
+            PseudoClass::Form(s) => self.has_form_state(*s),
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self
                 .tree
@@ -1292,6 +1545,13 @@ fn is_rtl(doc: &Document, id: NodeId) -> bool {
 fn text_is_rtl(doc: &Document, id: NodeId) -> bool {
     let first = |text: &str| text.chars().find_map(letter_is_rtl);
     if doc.tag(id) == Some(atoms::INPUT) {
+        const WITHOUT_TEXT: &str = "date month week time datetime-local number range color \
+             checkbox radio file image";
+        let mut kinds = WITHOUT_TEXT.split_ascii_whitespace();
+        let own = doc.attr(id, atoms::TYPE).unwrap_or("");
+        if kinds.any(|k| k.eq_ignore_ascii_case(own)) {
+            return false;
+        }
         return doc.attr(id, atoms::VALUE).and_then(first) == Some(true);
     }
     let mut at = doc.first_child(id);
@@ -1347,4 +1607,52 @@ fn element_hashes(doc: &Document, id: NodeId, f: &mut dyn FnMut(u32)) {
         add(i)
     }
     doc.classes(id).iter().for_each(|c| add(*c));
+}
+
+#[cfg(test)]
+mod tests {
+    use lean_dom::parse_html;
+
+    use super::*;
+
+    #[test]
+    fn answers_are_bounded_and_given_back() {
+        let doc = parse_html(b"<p><p><p>", None);
+        let all: Vec<NodeId> = doc.descendants(doc.root()).collect();
+        let (a, b) = (all[0], all[1]);
+        let mut answers = Answers::default();
+        for q in 0..MIN_ANSWERS {
+            answers.add(1, (a, q), q % 2 == 0);
+        }
+        assert_eq!(answers.get(1, (a, 1)), Some(false));
+        assert_eq!(answers.get(2, (a, 1)), None);
+        // Another one has no room next to it.
+        answers.add(1, (b, 0), true);
+        assert_eq!((answers.all.len(), answers.get(1, (a, 1))), (1, None));
+        // But one can ask as much as it wants.
+        for q in 0..3 * MIN_ANSWERS {
+            answers.add(1, (b, q), true);
+        }
+        assert_eq!(answers.all.len(), 3 * MIN_ANSWERS);
+        answers.end(2);
+        assert_eq!(answers.get(1, (b, 1)), Some(true));
+        answers.add(2, (b, 1), false);
+        assert_eq!(answers.all.len(), 1);
+        answers.end(2);
+        assert_eq!(answers.all.capacity(), 0);
+    }
+
+    #[test]
+    fn nothing_is_kept_after_matching() {
+        let doc = parse_html(b"<p>", None);
+        let node = doc.document_element().unwrap();
+        let count = || ANSWERS.with_borrow(|a| a.all.capacity());
+        let tree = Tree::new(&doc, None);
+        ANSWERS.with_borrow_mut(|a| a.add(tree.session.0, (node, (1, None)), true));
+        assert!(count() > 0);
+        drop(Tree::new(&doc, None));
+        assert!(count() > 0, "that was another one");
+        drop(tree);
+        assert_eq!(count(), 0);
+    }
 }

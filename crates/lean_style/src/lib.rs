@@ -38,6 +38,7 @@ mod declared;
 mod dropped;
 mod easing;
 mod engine;
+mod forms;
 mod hints;
 mod interpolate;
 mod invalidate;
@@ -158,6 +159,9 @@ impl<F: Fn(&str) -> Option<LoadedCss>> StylesheetLoader for F {
 pub struct StyleContext<'a> {
     /// Width and height in CSS px.
     pub viewport: (f32, f32),
+    /// Width and height of the screen in CSS px, for `device-width` and the
+    /// like. Without it, the viewport stands for the screen.
+    pub screen: Option<(f32, f32)>,
     /// Device pixels per CSS px.
     pub device_pixel_ratio: f32,
     /// The document's URL.
@@ -214,6 +218,7 @@ impl<'a> StyleContext<'a> {
     pub fn new(width: f32, height: f32) -> Self {
         StyleContext {
             viewport: (width, height),
+            screen: None,
             device_pixel_ratio: 1.0,
             base_url: None,
             loader: None,

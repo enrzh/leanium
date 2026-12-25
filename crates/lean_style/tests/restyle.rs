@@ -25,7 +25,7 @@ impl Rng {
 
 const TAGS: &[&str] = &[
     "div", "p", "span", "ul", "li", "a", "b", "input", "fieldset", "legend", "table", "td",
-    "option", "h2", "bdi",
+    "option", "h2", "bdi", "textarea", "select", "progress",
 ];
 const CLASSES: &[&str] = &["c0", "c1", "c2", "c3", "c4", "C5", "c6", "late"];
 const VARS: &[&str] = &["--a", "--b", "--reg"];
@@ -70,7 +70,22 @@ fn compound(r: &mut Rng, depth: usize) -> String {
                     ":user-invalid",
                 ])
                 .into(),
-            10 => ":checked".into(),
+            10 => r
+                .pick(&[
+                    ":checked",
+                    ":required",
+                    ":optional",
+                    ":read-only",
+                    ":read-write",
+                    ":placeholder-shown",
+                    ":valid",
+                    ":invalid",
+                    ":in-range",
+                    ":out-of-range",
+                    ":default",
+                    ":indeterminate",
+                ])
+                .into(),
             11 => ":disabled".into(),
             12 => ":enabled".into(),
             13 => ":link".into(),
@@ -329,6 +344,14 @@ impl Page {
                     "class",
                     "headingoffset",
                     "headingreset",
+                    "type",
+                    "required",
+                    "readonly",
+                    "value",
+                    "max",
+                    "placeholder",
+                    "contenteditable",
+                    "selected",
                 ]);
                 let c = StyleChange::attribute(&self.doc, n, name);
                 if r.chance(30) {
@@ -339,6 +362,8 @@ impl Page {
                         "dir" => r.pick(&["rtl", "ltr", "auto", "x"]).into(),
                         "lang" => r.pick(&["de", "en"]).into(),
                         "style" => declarations(r),
+                        "type" => r.pick(&["number", "text", "checkbox", "email"]).into(),
+                        "value" | "contenteditable" => r.pick(&["", "3", "x"]).into(),
                         _ => r.below(3).to_string(),
                     };
                     self.doc.set_attr(n, name, &v).unwrap();
@@ -970,6 +995,26 @@ fn another_window_only_reaches_what_refers_to_it() {
     assert_eq!(go((450.0, 700.0)), (2, 1, false));
 }
 
+#[test]
+fn another_screen_is_noticed() {
+    let css = "@media (device-width: 1000px) { p { height: 1px } }";
+    let doc = parse_html(format!("<style>{css}</style><p>").as_bytes(), None);
+    let mut cx = context();
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut go = |screen| {
+        cx.screen = screen;
+        let r = map.restyle(&doc, &cx, &sheets, &[]);
+        check_resized(&doc, &cx, &sheets, &map);
+        r.changed.len()
+    };
+    // As wide as the viewport, which stood for it.
+    assert_eq!(go(Some((1000.0, 500.0))), 0);
+    assert_eq!(go(Some((900.0, 500.0))), 1);
+    assert_eq!(go(Some((900.0, 500.0))), 0);
+    assert_eq!(go(None), 1);
+}
+
 fn check_resized(doc: &Document, cx: &StyleContext, sheets: &SheetSet, map: &StyleMap) {
     let fresh = compute_styles_with(doc, cx, sheets);
     for n in doc.descendants(doc.root()).filter(|n| doc.is_element(*n)) {
@@ -1172,4 +1217,122 @@ fn a_thousand_popovers_one_by_one() {
     states.remove(all[500].0);
     assert_eq!(states.top_layer().len(), 999);
     assert_eq!(states.set_top_layer(&[]).len(), 999);
+}
+
+/// What pseudo-classes of forms read, changed one by one.
+#[test]
+fn forms_follow_what_they_are_made_of() {
+    let html = "<style>:invalid { top: 1px } :invalid + p { top: 2px } div:has(:invalid) { top: 3px }
+         :indeterminate { left: 1px } :indeterminate + p { left: 2px } div:has(:indeterminate) { left: 3px }
+         :placeholder-shown { right: 1px } :placeholder-shown + p { right: 2px }</style>
+         <div><select id=s required><option id=o value=''>x<option value=1>y</select><p>x</div>
+         <div><input id=c type=checkbox><p>x</div>
+         <div><textarea id=t placeholder=x required></textarea><p>x</div>";
+    let mut doc = parse_html(html.as_bytes(), None);
+    let by_id = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let [s, o, c, t] = ["s", "o", "c", "t"].map(|id| by_id(&doc, id));
+    let mut states = ElementStates::new();
+    states.set(c, ElementState::INDETERMINATE);
+    let sheets = collect_sheets(&doc, &context());
+    let mut map = compute_styles_with(&doc, &context().with_states(&states), &sheets);
+    let mut after = |doc: &Document, change: StyleChange| {
+        let cx = context().with_states(&states);
+        map.restyle(doc, &cx, &sheets, &[change]);
+        check_resized(doc, &cx, &sheets, &map);
+        let get = |n, name: &str| property_value(map.get(n).unwrap(), name).unwrap();
+        [
+            get(s, "top"),
+            get(c, "left"),
+            get(t, "top"),
+            get(t, "right"),
+        ]
+    };
+    let text = doc.create_text("");
+    doc.append_child(t, text).unwrap();
+    let now = after(&doc, StyleChange::Inserted { node: text });
+    assert_eq!(now, ["1px", "1px", "1px", "1px"]);
+
+    let mut set = |doc: &mut Document, n, name: &str, value: &str| {
+        let change = StyleChange::attribute(doc, n, name);
+        doc.set_attr(n, name, value).unwrap();
+        after(doc, change)
+    };
+    // The first option is a choice as soon as it has a value.
+    assert_eq!(set(&mut doc, o, "value", "x")[0], "auto");
+    assert_eq!(set(&mut doc, o, "value", "")[0], "1px");
+    // Only a checkbox shows that it is neither.
+    assert_eq!(set(&mut doc, c, "type", "text")[1], "auto");
+    assert_eq!(set(&mut doc, c, "type", "checkbox")[1], "1px");
+
+    // Of a textarea only the text right in it counts.
+    let (inner, more) = (doc.create_element("span"), doc.create_text("y"));
+    doc.append_child(t, inner).unwrap();
+    after(&doc, StyleChange::Inserted { node: inner });
+    doc.append_child(inner, more).unwrap();
+    let now = after(&doc, StyleChange::Inserted { node: more });
+    assert_eq!(now[2..], ["1px", "1px"]);
+    let own = doc.create_text("z");
+    doc.append_child(t, own).unwrap();
+    let now = after(&doc, StyleChange::Inserted { node: own });
+    assert_eq!(now[2..], ["auto", "auto"]);
+}
+
+/// The value of an option without the attribute is its text.
+#[test]
+fn text_in_an_option_reaches_the_list() {
+    let html = "<style>select:invalid { top: 1px } select:invalid + p { top: 2px } div:has(:invalid) { top: 3px }</style>
+         <div><select id=s required><option id=o></option><option value=1>y</select><p>x</div>";
+    let mut doc = parse_html(html.as_bytes(), None);
+    let by_id = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let (s, o) = (by_id(&doc, "s"), by_id(&doc, "o"));
+    let states = ElementStates::new();
+    let cx = context().with_states(&states);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut top = |doc: &Document, change: Option<StyleChange>| {
+        map.restyle(doc, &cx, &sheets, change.as_slice());
+        check_resized(doc, &cx, &sheets, &map);
+        property_value(map.get(s).unwrap(), "top").unwrap()
+    };
+    assert_eq!(top(&doc, None), "1px");
+    // A comment is no text, and white space is no value.
+    let comment = doc.create_comment("x");
+    doc.append_child(o, comment).unwrap();
+    assert_eq!(
+        top(&doc, Some(StyleChange::Inserted { node: comment })),
+        "1px"
+    );
+    let text = doc.create_text(" ");
+    doc.append_child(o, text).unwrap();
+    assert_eq!(top(&doc, Some(StyleChange::Inserted { node: text })), "1px");
+    doc.set_text(text, "x").unwrap();
+    assert_eq!(top(&doc, Some(StyleChange::Text { node: text })), "auto");
+    let more = doc.create_text("y");
+    doc.append_child(o, more).unwrap();
+    assert_eq!(
+        top(&doc, Some(StyleChange::Inserted { node: more })),
+        "auto"
+    );
+}
+
+#[test]
+fn a_comment_in_a_textarea_is_no_text() {
+    let html = "<style>:placeholder-shown { top: 1px } :invalid { left: 1px }</style><textarea placeholder=a required></textarea>";
+    let mut doc = parse_html(html.as_bytes(), None);
+    let mut all = doc.descendants(doc.root());
+    let t = all.find(|n| doc.tag_name(*n) == Some("textarea")).unwrap();
+    let comment = doc.create_comment("x");
+    doc.append_child(t, comment).unwrap();
+    let states = ElementStates::new();
+    let map = compute_styles(&doc, &context().with_states(&states));
+    let get = |name: &str| property_value(map.get(t).unwrap(), name).unwrap();
+    assert_eq!([get("top"), get("left")], ["1px"; 2]);
 }

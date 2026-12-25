@@ -762,6 +762,128 @@ fn too_many_animations() {
     p.tick(2000.0);
 }
 
+/// A rule `k` whose keyframes take some MB for each size of a font.
+fn heavy_rule() -> String {
+    let names = "left top right bottom width height min-width min-height max-width max-height \
+         margin-top margin-right margin-bottom margin-left padding-top padding-right \
+         padding-bottom padding-left text-indent letter-spacing word-spacing row-gap column-gap \
+         outline-offset";
+    let mut css = String::from("@keyframes k {");
+    for i in 0..=1000 {
+        css += &format!("{}% {{", f64::from(i) / 10.0);
+        for name in names.split_ascii_whitespace() {
+            css += &format!("{name}: {}em;", i + 1);
+        }
+        css += "}";
+    }
+    css + "} .on { animation: k 100s linear -50s paused }"
+}
+
+#[test]
+fn room_for_keyframes_is_given_back() {
+    let mut html = format!("<style>{}</style>", heavy_rule());
+    for i in 0..64 {
+        html += &format!("<p id=e{i} style='font-size: {}px'>x", i + 1);
+    }
+    let mut p = Page::new(&html);
+    let on = |p: &mut Page, i: i32| {
+        p.set(&format!("e{i}"), "class", "on");
+        p.get(&format!("e{i}"), "left") != "auto"
+    };
+    // Until there is no room.
+    let full = (0..60).find(|i| !on(&mut p, *i));
+    let full = full.expect("the limit is reached");
+    assert!(full > 1, "{full}");
+    assert!(!on(&mut p, full + 1), "there is still none");
+    for i in 1..full {
+        p.set(&format!("e{i}"), "class", "");
+    }
+    assert!(on(&mut p, full + 2), "another element");
+    p.set(&format!("e{full}"), "class", "");
+    assert!(on(&mut p, full), "the one that had to wait");
+    assert_ne!(p.get("e0", "left"), "auto");
+}
+
+#[test]
+fn new_keyframes_take_the_place_of_the_old_ones() {
+    let mut html = format!("<style>{}</style>", heavy_rule());
+    for i in 0..64 {
+        html += &format!("<p id=e{i} style='font-size: {}px'>x", i + 1);
+    }
+    let mut p = Page::new(&html);
+    let full = (0..60).find(|i| {
+        p.set(&format!("e{i}"), "class", "on");
+        p.get(&format!("e{i}"), "left") == "auto"
+    });
+    assert!(full.expect("the limit is reached") > 1);
+    // There is no room for both, and no frame without.
+    for size in 100..104 {
+        p.set("e1", "style", &format!("font-size: {size}px"));
+        assert_ne!(p.get("e1", "left"), "auto", "{size}");
+    }
+    assert_ne!(p.get("e0", "left"), "auto");
+}
+
+#[test]
+fn who_waits_for_room_gets_it_without_being_touched() {
+    let mut html = format!("<style>{}</style>", heavy_rule());
+    for i in 0..64 {
+        html += &format!("<p id=e{i} style='font-size: {}px'>x", i + 1);
+    }
+    let mut p = Page::new(&html);
+    let moves = |p: &Page, i: i32| p.get(&format!("e{i}"), "left") != "auto";
+    // Nobody is tried again and again: at some time there is no next frame.
+    let settle = |p: &mut Page| {
+        let ends = (0..100).any(|i| {
+            p.tick(f64::from(i));
+            p.next().is_none()
+        });
+        assert!(ends, "it goes on for ever");
+    };
+    let full = (0..60).find(|i| {
+        p.set(&format!("e{i}"), "class", "on");
+        !moves(&p, *i)
+    });
+    let full = full.expect("the limit is reached");
+    assert!(full > 2, "{full}");
+    p.set(&format!("e{}", full + 1), "class", "on");
+    let waiting = [full, full + 1];
+    let count = |p: &Page| waiting.iter().filter(|i| moves(p, **i)).count();
+    settle(&mut p);
+    assert_eq!(count(&p), 0);
+    // Room for one of them.
+    p.set("e1", "class", "");
+    settle(&mut p);
+    assert_eq!(count(&p), 1);
+    for i in 2..full {
+        p.set(&format!("e{i}"), "class", "");
+    }
+    settle(&mut p);
+    assert_eq!(count(&p), 2);
+    // One that is gone does not wait.
+    for i in 1..full {
+        p.set(&format!("e{i}"), "class", "on");
+    }
+    for i in 1..full + 2 {
+        p.set(&format!("e{i}"), "style", "display: none");
+    }
+    settle(&mut p);
+    assert!(moves(&p, 0) && count(&p) == 0);
+}
+
+#[test]
+fn animations_one_after_another_take_room_once() {
+    let css = heavy_rule();
+    let mut p = Page::new(&format!("<style>{css}</style><p id=a>x"));
+    for i in 1..60 {
+        p.set("a", "style", &format!("font-size: {i}px"));
+        p.set("a", "class", "on");
+        assert_eq!(p.get("a", "left"), format!("{}px", 501 * i), "{i}");
+        p.set("a", "class", "");
+        assert_eq!(p.get("a", "left"), "auto");
+    }
+}
+
 #[test]
 fn hidden_animations_are_replaced() {
     let mut p = Page::new("<p id=a>x");
@@ -920,6 +1042,35 @@ fn how_far_transforms_reach() {
     ));
     let part = AnimatedPart::Element;
     assert_eq!(p.map.reach(p.id("a"), part, (9.0, 9.0)), None);
+}
+
+#[test]
+fn ratios_are_not_added() {
+    for how in ["add", "accumulate"] {
+        // Below, on top, and what is there halfway and at the end.
+        for (below, top, half, end) in [
+            ("3 / 1", "2 / 1", 1.5, 3.0),
+            // One that cannot be combined takes the place of the other.
+            ("auto", "3 / 1", 1.5, 3.0),
+            ("0 / 1", "3 / 1", 1.5, 3.0),
+            ("auto 5 / 1", "3 / 1", 1.5, 3.0),
+        ] {
+            let mut p = Page::new(&format!(
+                "<style>p {{ aspect-ratio: {below}; animation: k 1s linear both }}
+                 @keyframes k {{ from {{ aspect-ratio: 0.75 }}
+                 to {{ aspect-ratio: {top}; animation-composition: {how} }} }}</style><p id=a>x",
+            ));
+            for (now, want) in [(500.0, half), (1000.0, end)] {
+                p.tick(now);
+                let is = p.style("a").rare.aspect_ratio;
+                let ratio = is.ratio.unwrap();
+                assert!(
+                    !is.auto && (ratio - want).abs() < 1e-4,
+                    "{how} {top} to {below} at {now}: {is:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1734,4 +1885,132 @@ fn keyframes_of_a_document_have_a_limit() {
     p.tick(300.0);
     let bytes = p.map.memory_usage().other_bytes;
     assert!(bytes < 1_000_000, "{bytes}");
+}
+
+/// What a script sets is the time, whatever the clock says.
+#[test]
+fn times_that_are_set_are_exact_for_every_clock() {
+    let mut p = Page::new(
+        "<style>@keyframes k { 0%, 50% { filter: blur(20px) } 50.0001% { filter: blur(5px) } to { filter: blur(0) } }
+         #a { animation: k 1000ms linear }</style><p id=a>x",
+    );
+    p.tick(0.0);
+    let id = p.map.animations(&p.doc, &p.cx, None, true)[0];
+    // A script counts from where its document began.
+    let zero = 1234.567_89;
+    let mut now = 0.1;
+    for i in 0..5000 {
+        now += 0.123_456_7 * f64::from(i % 977) + 1.0 / 3.0;
+        p.cx.now = Some(now);
+        for rate in [1.0, -1.0, 0.3, 7.0] {
+            p.map.set_animation_rate(&p.cx, id, rate).unwrap();
+            for time in [500.0, 0.0, 333.25, 999.999] {
+                p.map.seek_animation(&p.cx, id, time).unwrap();
+                let info = p.map.animation(&p.cx, id).unwrap();
+                assert_eq!(info.current_time, Some(time), "{now} {rate}");
+                let start = (now - zero - time / rate) + zero;
+                p.map.set_animation_start(&p.cx, id, Some(start)).unwrap();
+                let info = p.map.animation(&p.cx, id).unwrap();
+                assert_eq!(info.current_time, Some(time), "{now} {rate}");
+            }
+        }
+        if i % 50 == 0 {
+            p.map.set_animation_rate(&p.cx, id, 1.0).unwrap();
+            p.map.seek_animation(&p.cx, id, 500.0).unwrap();
+            let moment = p.map.animation(&p.cx, id).unwrap().moment;
+            assert_eq!(moment.progress, Some(0.5));
+            p.tick(now);
+            assert_eq!(p.get("a", "filter"), "blur(20px)", "{now}");
+        }
+    }
+}
+
+#[test]
+fn colours_on_their_way_have_more_than_8_bits() {
+    let at = |from: &str, to: &str, t: f64| {
+        let p = Page::new(&format!(
+            "<style>@keyframes k {{ from {{ color: {from} }} to {{ color: {to} }} }}
+             #a {{ animation: k 100s linear -{}s paused; color: oklab(0.5 0 0) }}</style><p id=a><b id=b>x",
+            t * 100.0
+        ));
+        assert_eq!(p.get("a", "color"), p.get("b", "color"));
+        p.get("a", "color")
+    };
+    let [black, white] = ["color(srgb 0 0 0)", "color(srgb 1 1 1)"];
+    for (from, to, t, want) in [
+        ("black", white, 0.0, "oklab(0 0 0)"),
+        ("black", white, 0.3, "oklab(0.3 0 0)"),
+        (black, "white", 0.6, "oklab(0.6 0 0)"),
+        (black, white, 0.3, "oklab(0.3 0 0)"),
+        (
+            "transparent",
+            "color(srgb 1 1 1 / 0.5)",
+            0.5,
+            "oklab(1 0 0 / 0.25)",
+        ),
+        ("black", "white", 0.6, "rgb(153, 153, 153)"),
+        // A clock with whole nanoseconds is a hair before the half.
+        ("black", "orange", 0.299_999_99, "rgb(77, 50, 0)"),
+    ] {
+        assert_eq!(at(from, to, t), want, "{from} {to} {t}");
+    }
+    // From what is below, and a transition in its own style.
+    let mut p = Page::new(
+        "<style>@keyframes k { to { background-color: oklab(1 0 0) } }
+         #a { background-color: oklab(0.5 0 0); animation: k 1s linear }
+         #c { color: black; transition: color 1s linear } #c.t { color: oklab(0.8 0 0) }
+         </style><p id=a>x<p id=c>x",
+    );
+    p.tick(0.0);
+    p.set("c", "class", "t");
+    p.tick(500.0);
+    assert_eq!(p.get("a", "background-color"), "oklab(0.75 0 0)");
+    assert_eq!(p.get("c", "color"), "oklab(0.4 0 0)");
+    p.set("c", "class", "");
+    p.tick(500.0);
+    assert_eq!(p.get("c", "color"), "oklab(0.4 0 0)");
+    p.tick(1100.0);
+    assert_eq!(p.get("c", "color"), "rgb(0, 0, 0)");
+    assert_eq!(p.get("a", "background-color"), "oklab(0.5 0 0)");
+}
+
+/// The clock of styles may lag behind that of the frame that started one.
+#[test]
+fn a_clock_that_lags_does_not_go_back_before_the_start() {
+    let mut p = Page::new(
+        "<style>@keyframes k { from { left: 0 } to { left: 100px } }
+         #a { animation: k 100ms linear -50ms }</style><p id=a>x",
+    );
+    p.tick(20.0);
+    let id = p.map.animations(&p.doc, &p.cx, None, false)[0];
+    p.map.seek_animation(&p.cx, id, 50.0).unwrap();
+    p.tick(12.0);
+    assert_eq!(p.map.animation(&p.cx, id).unwrap().current_time, Some(50.0));
+}
+
+#[test]
+fn an_animated_float_says_what_the_keyframe_says() {
+    let mut p = Page::new(
+        "<style>@keyframes side { from, to { float: right; clear: left } }
+         @keyframes text { from { float: left; clear: both } to { float: inline-end; clear: inline-start } }
+         @keyframes last { to { float: right } }
+         p { animation: 1s linear } #a { float: inline-start; clear: inline-end; animation-name: side }
+         #b { float: left; animation-name: text } #c { float: inline-start; animation-name: last }</style>
+         <p id=a>x<p id=b>x<p id=c>x",
+    );
+    let both = |p: &Page, id: &str| p.get(id, "float") + " " + &p.get(id, "clear");
+    p.tick(250.0);
+    assert_eq!(p.style("a").layout.float, Float::Right);
+    assert_eq!(both(&p, "a"), "right left");
+    assert_eq!(both(&p, "b"), "left both");
+    // Of this one there is only an end.
+    assert_eq!(both(&p, "c"), "inline-start none");
+    p.tick(750.0);
+    assert_eq!(p.style("b").layout.float, Float::Right);
+    assert_eq!(both(&p, "b"), "inline-end inline-start");
+    assert_eq!(both(&p, "c"), "right none");
+    p.tick(1100.0);
+    assert_eq!(both(&p, "a"), "inline-start inline-end");
+    assert_eq!(both(&p, "b"), "left none");
+    assert_eq!(both(&p, "c"), "inline-start none");
 }

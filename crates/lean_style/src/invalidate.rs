@@ -13,8 +13,9 @@ use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selecto
 
 use lean_sys::PageVec;
 
+use crate::forms::FormState;
 use crate::map::Bits;
-use crate::rules::{compound_keys, subject_keys, AtomCache, PageMap, Rule, RuleSet};
+use crate::rules::{compound_keys, subject_keys, AtomCache, Key, PageMap, Rule, RuleSet};
 use crate::scope::{ScopeRules, DEFINED, HAS_SLOTTED};
 use crate::selector::{has_auto_direction, parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
@@ -584,7 +585,48 @@ impl Builder<'_> {
                 self.attr("headingreset", &inherited);
             }
             // For the first, see `Loose`.
-            PseudoClass::HostContext(_) | PseudoClass::Never => {}
+            PseudoClass::HostContext(_) | PseudoClass::HostHas(_) | PseudoClass::Never => {}
+            PseudoClass::Form(s) => {
+                for name in s.attributes() {
+                    self.attr(name, path);
+                }
+                if s.asks_disabled() {
+                    self.attr("disabled", &inherited);
+                }
+                if matches!(s, FormState::Writable(_)) {
+                    self.attr("contenteditable", &inherited);
+                }
+                if s.asks_content() {
+                    // The text of a `textarea` and the options of a list.
+                    let d = self.deps(path);
+                    self.deps.empty.extend(d);
+                }
+                self.state(s.states(), path);
+                if matches!(s, FormState::Valid(_)) {
+                    // Of an option somewhere inside.
+                    let far = match path.up {
+                        0 => Path {
+                            up: ANCESTORS,
+                            own: 0,
+                            ..path.clone()
+                        },
+                        _ => Path::new(ANYWHERE),
+                    };
+                    let d = self.deps(&far);
+                    self.deps.has.extend(d);
+                    self.attr("selected", &far);
+                    self.state(s.states(), &far);
+                    // Many others have a value that changes.
+                    let option = Path {
+                        own: self.rules.bucket(&Key::Tag("option")),
+                        ..far
+                    };
+                    self.attr("value", &option);
+                    // Without one, its text is the value.
+                    let d = self.deps(&option);
+                    self.deps.empty.extend(d);
+                }
+            }
         }
     }
 
@@ -593,17 +635,24 @@ impl Builder<'_> {
         if depth > MAX_DEPTH {
             return;
         }
-        // From right to left the way to the anchor gets shorter.
-        let combinators = |parts: &[Component<Selectors>]| {
-            parts.iter().fold(0, |up, c| match c {
-                Component::Combinator(Combinator::Child | Combinator::Descendant) => up | ANCESTORS,
-                Component::Combinator(Combinator::NextSibling | Combinator::LaterSibling) => {
-                    up | BEFORE
-                }
-                _ => up,
-            })
-        };
         let parts = s.iter_raw_match_order().as_slice();
+        // For each compound selector the combinators between it and the
+        // anchor. From right to left that way gets shorter.
+        let mut ways: Vec<Up> = Vec::new();
+        let combinators = parts.iter().rev().filter_map(|c| match c {
+            Component::Combinator(c) => Some(*c),
+            _ => None,
+        });
+        let mut way = 0;
+        for c in combinators {
+            way |= match c {
+                Combinator::Child | Combinator::Descendant => ANCESTORS,
+                Combinator::NextSibling | Combinator::LaterSibling => BEFORE,
+                _ => 0,
+            };
+            ways.push(way);
+        }
+        ways.reverse();
         let anchored = |up: Up| match path.up {
             0 => Path {
                 up,
@@ -616,22 +665,14 @@ impl Builder<'_> {
             // Nested `:has()` is invalid, but `&` may bring one in.
             _ => Path::new(ANYWHERE),
         };
-        let d = self.deps(&anchored(combinators(parts)));
+        let d = self.deps(&anchored(way));
         self.deps.has.extend(d);
         let keys = self.keys(parts);
-        for (i, compound) in parts
-            .split(|c| matches!(c, Component::Combinator(_)))
-            .enumerate()
-        {
-            // The parts from the i-th combinator on lie between here and the anchor.
-            let start = parts
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| matches!(c, Component::Combinator(_)))
-                .nth(i);
-            let Some((start, _)) = start else { return };
+        // The last one is the anchor itself.
+        let compounds = parts.split(|c| matches!(c, Component::Combinator(_)));
+        for (i, (compound, way)) in compounds.zip(ways).enumerate() {
             let compound: Vec<&Component<Selectors>> = compound.iter().collect();
-            let mut path = anchored(combinators(&parts[start..]));
+            let mut path = anchored(way);
             path.own = keys[i].own;
             if keys[i].outer != 0 {
                 path.outer = keys[i].outer;

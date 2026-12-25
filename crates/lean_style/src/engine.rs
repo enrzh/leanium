@@ -247,6 +247,9 @@ impl Basis {
         }
         (cx.color_scheme == ColorScheme::Dark).hash(&mut h);
         (cx.media == MediaType::Print).hash(&mut h);
+        // Windows seldom move to another one.
+        let screen = cx.screen.map(|(w, h)| (w.to_bits(), h.to_bits()));
+        screen.hash(&mut h);
         cx.skip_hidden.hash(&mut h);
         cx.reduced_motion.hash(&mut h);
         cx.states.is_some().hash(&mut h);

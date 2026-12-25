@@ -619,6 +619,10 @@ longhands! {
         /// Which colours were written in a way that makes them change through
         /// Oklab, one bit per property.
         "-lean-modern-colors" modern_colors: u16 = 0, ModernColors, internal;
+        /// Which of `float` and `clear` were written as a side of the text:
+        /// 1 and 2 are the start and the end for the first, 4 and 8 for the
+        /// other.
+        "-lean-flow-sides" flow_sides: u8 = 0, FlowSides, internal;
     }
 
     ;

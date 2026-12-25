@@ -172,8 +172,8 @@ fn document_base(doc: &Document, url: Option<&Url>) -> Option<Rc<Url>> {
             .find_map(|n| doc.attr(n, a::HREF))
     });
     let joined = match (href, url) {
-        (Some(h), Some(u)) => u.join(h.trim()).ok(),
-        (Some(h), None) => Url::parse(h.trim()).ok(),
+        (Some(h), Some(u)) => u.join(h).ok(),
+        (Some(h), None) => Url::parse(h).ok(),
         (None, _) => None,
     };
     joined.or_else(|| url.cloned()).map(Rc::new)
@@ -335,8 +335,7 @@ impl<'a> Collector<'a> {
                 {
                     return None;
                 }
-                let href = doc.attr(id, a::HREF).map(str::trim);
-                let href = href.filter(|h| !h.is_empty())?;
+                let href = doc.attr(id, a::HREF).filter(|h| !h.is_empty())?;
                 let url = absolute(self.set.base.as_deref(), href)?;
                 self.load(&url)
             }

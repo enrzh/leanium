@@ -315,6 +315,50 @@ fn heights_of_lines_are_a_unit() {
     assert_eq!(width("c"), Size::Length(PX(21.0)));
 }
 
+/// On the root element, for `line-height: normal`, in calculations inside of
+/// others and in `calc-size()`.
+#[test]
+fn heights_of_lines_in_all_places() {
+    let page = Page::new(
+        "<style>html { font-size: 10px; line-height: 3; width: 2lh; height: 2rlh; min-width: calc(1lh + (2rlh - 1lh) / 2) }
+         #a { font-size: 20px; line-height: normal; width: 1lh; height: calc(1px * 2 + max(1lh, calc(1rlh * 3)) - (1lh + 1px)) }
+         #b { font-size: 40px; line-height: 0.5; width: calc-size(auto, size + 2lh + calc(1rlh / 3));
+              height: calc-size(1lh, size * 2); min-height: calc(2 * calc(1lh + 1rlh)); zoom: 2 }
+         #c { line-height: calc(1lh + 2rlh); width: 1lh; --x: 3lh; height: var(--x) }
+         #d { line-height: 1e30; width: 1e30lh; height: calc(infinity * 1lh) }</style>
+         <p id=a><p id=b><p id=c><p id=d>",
+    );
+    let root = &*page.style("html");
+    let of = |s: &ComputedStyle, name: &str| property_value(s, name).unwrap();
+    assert_eq!(of(root, "width"), "60px");
+    assert_eq!(of(root, "height"), "60px");
+    assert_eq!(of(root, "min-width"), "45px");
+    let get = |id: &str, name: &str| of(&page.style(id), name);
+    assert_eq!(get("a", "width"), "24px");
+    assert_eq!(get("a", "height"), "67px");
+    assert_eq!(get("b", "width"), "calc-size(auto, 50px + size)");
+    assert_eq!(get("b", "height"), "40px");
+    assert_eq!(get("b", "min-height"), "100px");
+    assert_eq!(get("c", "line-height"), "90px");
+    assert_eq!(get("c", "width"), "90px");
+    assert_eq!(get("c", "height"), "270px");
+    let Size::Length(LengthPercentage::Length(w)) = page.style("d").layout.width else {
+        panic!("no length");
+    };
+    assert!(w.is_finite());
+
+    // The root refers to the initial line for what decides about its own.
+    let page = Page::new("<style>html { font-size: 2rlh; line-height: 1rlh; width: 1lh; height: 1rlh }</style><p id=a style='width: 1rlh'>");
+    let root = &*page.style("html");
+    assert_eq!(root.text.font_size, 38.4);
+    assert_eq!(root.text.line_height, LineHeight::Px(19.2));
+    assert_eq!(
+        (of(root, "width"), of(root, "height")),
+        ("19.2px".into(), "19.2px".into())
+    );
+    assert_eq!(of(&page.style("a"), "width"), "19.2px");
+}
+
 #[test]
 fn quirks_tables_reset_fonts() {
     let html = "<div style='font-size:30px;font-weight:bold'><table><td id=c>x";
@@ -1058,6 +1102,67 @@ fn nesting_bombs_are_bounded() {
         "@media screen { p { ".repeat(100_000)
     ))
     .style("x");
+}
+
+#[test]
+fn long_selectors_are_bounded_wherever_they_are() {
+    let chain = |n: usize, by: &str| vec!["p"; n].join(by);
+    let around = [
+        ("", ""),
+        (":is(", ")"),
+        (":where(a, ", ")"),
+        ("p:not(", ")"),
+        ("p:has(", ")"),
+        (":nth-child(1 of ", ")"),
+        (":host:has(", ")"),
+        (":not(:is(", "))"),
+        ("i ~ p:is(b, :not(", "))"),
+    ];
+    for by in [" ", ">", "+", "~"] {
+        for (open, close) in around {
+            let of = |n: usize| format!("{open}{}{close}", chain(n, by));
+            assert!(supports_selector(&of(200)), "{open}{by}");
+            assert!(!supports_selector(&of(300)), "{open}{by}");
+            assert!(!supports_selector(&of(100_000)), "{open}{by}");
+        }
+    }
+    // Compound selectors, too.
+    let many = |n: usize| ".a".repeat(n);
+    for open in [":host(", "::slotted(", ":host-context("] {
+        assert!(supports_selector(&format!("{open}{})", many(200))));
+        assert!(!supports_selector(&format!("{open}{})", many(100_000))));
+    }
+    // One in the other counts as one.
+    let (a, b) = (chain(150, "~"), chain(150, " "));
+    assert!(supports_selector(&format!(":is({a}, {b})")));
+    assert!(!supports_selector(&format!("{a}:is({b})")));
+    // So do nested rules.
+    let nested = |n: usize| {
+        let p = chain(n, "~");
+        sheet(&format!(
+            "{p} {{ & ~ {p} {{ left: 1px }} }} p {{ top: 1px }}"
+        ))
+    };
+    nested(100).style("y");
+    nested(200).style("y");
+    // Many short ones are fine, up to a point.
+    let list = |n: usize| format!(":is({})", vec!["a"; n].join(","));
+    assert!(supports_selector(&list(3000)) && !supports_selector(&list(5000)));
+    assert!(supports_selector(&vec!["a"; 20_000].join(",")));
+}
+
+#[test]
+fn a_long_selector_does_not_need_much_stack() {
+    let long = vec!["p"; 100_000].join("~");
+    let fits = vec!["p"; 250].join("~");
+    let many = "<p>".repeat(600);
+    for s in [&long, &fits] {
+        let page = Page::new(&format!(
+            "<style>:is({s}) {{ left: 1px }} p:not({s}) {{ top: 1px }} div:has({s}) {{ left: 2px }}
+             @scope (:is({s})) to (:not({s})) {{ p {{ right: 1px }} }}</style><div id=x>{many}</div>"
+        ));
+        page.style("x");
+    }
 }
 
 #[test]
@@ -4843,4 +4948,215 @@ fn calc_has_a_limit_of_levels() {
     let long = "calc(1%".to_string() + &" * 2".repeat(200) + &" + 1px".repeat(200) + ")";
     let p = Page::new(&format!("<div id=a style='width: {long}'>x"));
     assert_ne!(read(&p, "width"), "auto");
+}
+
+#[test]
+fn each_side_of_a_border_has_its_own_colour() {
+    let page = Page::new(
+        "<p id=a style='border-color: lime color(srgb 0 1 0)'><p id=b style='border-color: color(srgb 0 1 0) lime #0f0'>
+         <p id=c style='border-color: color(srgb 0 1 0)'>",
+    );
+    let of = |id| {
+        ["top", "right", "bottom", "left"]
+            .map(|side| property_value(&page.style(id), &format!("border-{side}-color")).unwrap())
+    };
+    let [old, new] = ["rgb(0, 255, 0)", "color(srgb 0 1 0)"];
+    assert_eq!(of("a"), [old, new, old, new]);
+    assert_eq!(of("b"), [new, old, old, old]);
+    assert_eq!(of("c"), [new; 4]);
+}
+
+#[test]
+fn form_controls_have_their_states() {
+    let states = ElementStates::new();
+    let all = |html: &str, selector: &str| -> String {
+        let html = format!("<!doctype html><style>{selector} {{ top: 7px }}</style>{html}");
+        let doc = parse_html(html.as_bytes(), None);
+        let cx = StyleContext::new(800.0, 600.0).with_states(&states);
+        let styles = compute_styles(&doc, &cx);
+        let ids = doc.descendants(doc.root()).filter_map(|n| {
+            let is = styles.get(n)?.layout.top == px(7.0);
+            doc.attr_by_name(n, "id").filter(|_| is)
+        });
+        ids.collect::<Vec<_>>().join(" ")
+    };
+    let html = "<input id=a required><input id=b type=checkbox><input id=c type=button required>\
+        <select id=d required><option value='' id=e>x<option id=f>y</select><textarea id=g></textarea>\
+        <progress id=h></progress><progress id=i value=1></progress><p id=j contenteditable>x<b id=k>y</b>\
+        <input id=l readonly value=x><input id=m disabled><textarea id=n placeholder=x></textarea>\
+        <textarea id=o placeholder=x>y</textarea><input id=q placeholder=''><input id=r placeholder=x>\
+        <input id=s placeholder=x value=y><input id=t type=checkbox checked>";
+    for (selector, want) in [
+        (":required", "a d"),
+        (":optional", "b g l m n o q r s t"),
+        (":read-write", "a g j k n o q r s"),
+        ("input:read-only", "b c l m t"),
+        (":placeholder-shown", "n r"),
+        (":indeterminate", "h"),
+        (":default", "t"),
+        (":invalid", "a d"),
+        (":valid", "b g n o q r s t"),
+    ] {
+        assert_eq!(all(html, selector), want, "{selector}");
+    }
+    let field = |attributes: &str| {
+        let html = format!("<input id=x {attributes}>");
+        [":in-range", ":out-of-range", ":valid", ":invalid"].map(|s| !all(&html, s).is_empty())
+    };
+    let [inside, outside] = [[true, false, true, false], [false, true, false, true]];
+    let [right, wrong, unknown] = [
+        [false, false, true, false],
+        [false, false, false, true],
+        [false; 4],
+    ];
+    for (attributes, want) in [
+        ("type=number min=1 max=10 value=5", inside),
+        ("type=number min=1 max=10 value=12", outside),
+        ("type=number min=1 value=", inside),
+        ("type=number value=12", right),
+        ("type=number value=1.5", wrong),
+        ("type=number value=1.5 step=0.1", right),
+        ("type=number value=1.5 step=any", right),
+        ("type=number min=1 max=10 value=12 readonly", unknown),
+        ("type=number min=1 max=10 value=12 disabled", unknown),
+        ("type=range value=1000", inside),
+        ("type=date min=2024-02-01 value=2024-02-29", inside),
+        ("type=date max=2024-02-01 value=2024-02-29", outside),
+        ("type=date min=2024-02-01 value=2023-02-29", inside),
+        ("type=time min=22:00 max=06:00 value=23:30:01.5", inside),
+        ("type=time min=22:00 max=06:00 value=12:00", outside),
+        ("type=week min=2024-W10 value=2024-W09", outside),
+        ("type=month max=2024-10 value=2025-01", outside),
+        (
+            "type=datetime-local max=2024-10-01T10:00 value=2024-10-01T10:01",
+            outside,
+        ),
+        ("type=email value=a@b.c", right),
+        ("type=email value='a b@c'", wrong),
+        ("type=email multiple value='a@b, c@d'", right),
+        ("type=url value=x:y", right),
+        ("type=url value=x", wrong),
+        ("pattern=a value=b", unknown),
+        ("type=radio required", unknown),
+        ("type=radio required checked", right),
+        ("type=checkbox required", wrong),
+        ("type=hidden required", unknown),
+    ] {
+        assert_eq!(field(attributes), want, "{attributes}");
+    }
+    let html = "<select disabled><option id=a><optgroup id=b><option id=c></select><fieldset disabled><select><option id=d></select>";
+    assert_eq!(all(html, "option:disabled, optgroup:disabled"), "a b c d");
+}
+
+#[test]
+fn the_screen_is_not_the_viewport() {
+    let mut cx = StyleContext::new(400.0, 300.0);
+    let is = |cx: &StyleContext, q: &str| MediaQueryList::parse(q).matches(cx);
+    assert!(is(
+        &cx,
+        "(device-width: 400px) and (device-aspect-ratio: 4/3)"
+    ));
+    cx.screen = Some((1000.0, 500.0));
+    assert!(is(
+        &cx,
+        "(device-width: 1000px) and (min-device-height: 500px)"
+    ));
+    assert!(is(
+        &cx,
+        "(device-aspect-ratio: 2/1) and (width: 400px) and (aspect-ratio: 4/3)"
+    ));
+    assert!(!is(&cx, "(max-device-width: 999px)"));
+    // Of televisions only.
+    for no in [
+        "(scan)",
+        "(scan: progressive)",
+        "(resolution: -3dpi)",
+        "not all and (resolution: -3dpi)",
+    ] {
+        assert!(!is(&cx, no), "{no}");
+    }
+    for yes in [
+        "not all and (scan)",
+        "(display-state: normal)",
+        "(resizable)",
+        "not all and (prefers-bold-text)",
+    ] {
+        assert!(is(&cx, yes), "{yes}");
+    }
+}
+
+#[test]
+fn addresses_are_trimmed_as_the_url_standard_says() {
+    let log = RefCell::new(Vec::new());
+    let loader = |url: &str| -> Option<LoadedCss> {
+        log.borrow_mut().push(url.to_owned());
+        None
+    };
+    let load = |head: &str| {
+        let html = format!("<!doctype html>{head}<p id=p>");
+        let cx = StyleContext::new(100.0, 100.0)
+            .with_base_url("https://e.com/")
+            .with_loader(&loader);
+        Page::with(&html, &cx);
+        log.borrow_mut().drain(..).collect::<Vec<_>>().join(" ")
+    };
+    // Control characters and the space go, any other white space is a part.
+    let link = |href: &str| load(&format!("<link rel=stylesheet href='{href}'>"));
+    assert_eq!(link(" \n\u{1}a.css\u{1f}\t "), "https://e.com/a.css");
+    assert_eq!(
+        link("\u{a0}a.css\u{3000}"),
+        "https://e.com/%C2%A0a.css%E3%80%80"
+    );
+    assert_eq!(link("\u{85}"), "https://e.com/%C2%85");
+    assert_eq!(link(""), "");
+    let base = |href: &str| {
+        load(&format!(
+            "<base href='{href}'><link rel=stylesheet href=a.css>"
+        ))
+    };
+    assert_eq!(base("\u{1} b/ "), "https://e.com/b/a.css");
+    assert_eq!(base("\u{2003}b/"), "https://e.com/%E2%80%83b/a.css");
+    let image = |url: &str| {
+        let cx = StyleContext::new(100.0, 100.0).with_base_url("https://e.com/");
+        let html = format!("<!doctype html><p id=p style='background: url(\"{url}\")'>");
+        let BackgroundImage::Url(u) =
+            Page::with(&html, &cx).style("p").visual.background_image[0].clone()
+        else {
+            panic!("no image");
+        };
+        u.to_string()
+    };
+    assert_eq!(image(" \u{1}a.png "), "https://e.com/a.png");
+    assert_eq!(image("\u{a0}a.png"), "https://e.com/%C2%A0a.png");
+}
+
+#[test]
+fn boxes_float_to_sides_of_the_text() {
+    let page = Page::new(
+        "<style>.s { float: inline-start; clear: Inline-End } .e { float: inline-end; clear: inline-start }</style>
+         <div><p id=a class=s><p id=b class=e></div>
+         <div dir=rtl><p id=c class=s><p id=d class=e><p id=e class=s dir=ltr>
+         <p id=f class=s style='float: left; clear: both'><p id=g class=s style='position: absolute'></div>",
+    );
+    let of = |id: &str| {
+        let s = page.style(id);
+        let text = |name| property_value(&s, name).unwrap();
+        (
+            s.layout.float,
+            s.layout.clear,
+            text("float") + " " + &text("clear"),
+        )
+    };
+    let (start, end) = ("inline-start inline-end", "inline-end inline-start");
+    assert_eq!(of("a"), (Float::Left, Clear::Right, start.into()));
+    assert_eq!(of("b"), (Float::Right, Clear::Left, end.into()));
+    assert_eq!(of("c"), (Float::Right, Clear::Left, start.into()));
+    assert_eq!(of("d"), (Float::Left, Clear::Right, end.into()));
+    // Not its own direction, but the one around it.
+    assert_eq!(of("e"), (Float::Right, Clear::Left, start.into()));
+    assert_eq!(of("f"), (Float::Left, Clear::Both, "left both".into()));
+    assert_eq!(
+        of("g"),
+        (Float::None, Clear::Left, "none inline-end".into())
+    );
 }

@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::color::Exact;
 use crate::more::{self as x, *};
 use crate::parse::{self as p, err, try_word, Cx, Res};
 use crate::properties::{parse_longhand, PropertyId, Value};
@@ -729,6 +730,8 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 return err();
             }
             let end = i.state();
+            let is_modern = matches!(s, S::BorderColor) && cx.modern.get();
+            let mut exact = Vec::new();
             for (side, id) in ids.iter().enumerate() {
                 let source = match (count, side) {
                     (1, _) => 0,
@@ -740,8 +743,14 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 for _ in 0..source {
                     parse_longhand(ids[0], i, cx)?;
                 }
+                cx.exact.take();
                 out.push(parse_longhand(*id, i, cx)?);
+                if is_modern {
+                    let own = cx.exact.take().pop();
+                    exact.push(own.unwrap_or(Exact::of(Rgba::TRANSPARENT)));
+                }
             }
+            cx.exact.set(exact);
             i.reset(&end);
             Ok(())
         }
