@@ -1862,8 +1862,15 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        most_tracks(&r.grid_template_rows)
-            + most_tracks(&r.grid_template_columns)
+        let tracks = most_tracks(&r.grid_template_rows) + most_tracks(&r.grid_template_columns);
+        // Stand-ins in lanes, which are larger than tracks.
+        let lanes = crate::subgrid::is_lanes(self.st(id));
+        let subs = items
+            .iter()
+            .filter(|c| lanes && self.takes(**c) != [false; 2]);
+        let ghosts = 3 * (subs.count() * tracks).min(crate::subgrid::MAX_STAND_INS);
+        tracks
+            + ghosts
             + areas
             + 4 * line.min(MAX_LINE as u32) as usize
             + (spans + items.len()).min(MAX_ROWS as usize)

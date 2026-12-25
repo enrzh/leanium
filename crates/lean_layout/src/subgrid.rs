@@ -468,9 +468,23 @@ fn own_span(list: &[GridTrack]) -> u32 {
 /// Stand-ins and the tracks they are in.
 type Ghosts = Vec<(Ghost, (usize, usize))>;
 
-/// One stand-in for all that are in as many tracks.
-fn largest(all: &Ghosts) -> Ghosts {
+/// The most stand-ins in lanes for subgrids that can be anywhere.
+pub const MAX_STAND_INS: usize = 20_000;
+
+/// Where those of [`largest`] are if they count in each of `n` tracks. If they
+/// are too many, only the first ones ask for room.
+fn everywhere(all: &Ghosts, n: usize) -> Ghosts {
+    let most = (MAX_STAND_INS / n.max(1)).max(1);
     let mut out = Ghosts::new();
+    for (g, at) in all.iter().take(most) {
+        let span = at.1 - at.0;
+        out.extend((0..n.saturating_sub(span) + 1).map(|p| (*g, (p, p + span))));
+    }
+    out
+}
+
+/// Keeps one stand-in in `out` for all that are in as many tracks.
+fn largest(all: &Ghosts, out: &mut Ghosts) {
     for (g, at) in all {
         let same = |o: &&mut (Ghost, (usize, usize))| {
             o.1 .1 - o.1 .0 == at.1 - at.0 && o.0.shrinks == g.shrinks
@@ -484,7 +498,6 @@ fn largest(all: &Ghosts) -> Ghosts {
             None => out.push((*g, *at)),
         }
     }
-    out
 }
 
 /// The heights of rows and the gap between them.
@@ -886,19 +899,15 @@ impl Engine<'_> {
             // Without a place of its own it counts in every one, and so does
             // what is in it.
             if self.is_free(c, k) {
-                free.append(&mut ghosts);
-                free = largest(&free);
+                largest(&ghosts, &mut free);
                 continue;
             }
             for (g, slot) in ghosts {
                 self.haunt(g, slot, &at, k, &mut with);
             }
         }
-        for (g, slot) in free {
-            let span = slot.1 - slot.0;
-            for p in 0..at.tracks.len().saturating_sub(span) + 1 {
-                self.haunt(g, (p, p + span), &at, k, &mut with);
-            }
+        for (g, slot) in everywhere(&free, at.tracks.len()) {
+            self.haunt(g, slot, &at, k, &mut with);
         }
         if widths && !rows {
             *items = with;
@@ -1475,5 +1484,40 @@ impl Engine<'_> {
             _ => (other, line(at)),
         };
         to.push_ghost(ghost, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stand_ins_everywhere() {
+        let ghost = |min: f32| Ghost {
+            min,
+            max: min,
+            height: 0.0,
+            shrinks: false,
+        };
+        let mut all = Ghosts::new();
+        largest(&vec![(ghost(1.0), (0, 1)), (ghost(5.0), (2, 4))], &mut all);
+        largest(&vec![(ghost(3.0), (7, 8)), (ghost(4.0), (0, 2))], &mut all);
+        let at = |g: &Ghosts| -> Vec<_> { g.iter().map(|g| (g.0.min, g.1)).collect() };
+        assert_eq!(at(&all), [(3.0, (0, 1)), (5.0, (2, 4))]);
+        let some = everywhere(&all, 3);
+        let want = [
+            (3.0, (0, 1)),
+            (3.0, (1, 2)),
+            (3.0, (2, 3)),
+            (5.0, (0, 2)),
+            (5.0, (1, 3)),
+        ];
+        assert_eq!(at(&some), want);
+        // Spans times tracks have a limit.
+        let many: Ghosts = (1..=1_000).map(|n| (ghost(1.0), (0, n))).collect();
+        for tracks in [1, 100, 10_000, 30_000] {
+            let n = everywhere(&many, tracks).len();
+            assert!(n <= MAX_STAND_INS.max(tracks), "{tracks}: {n}");
+        }
     }
 }
