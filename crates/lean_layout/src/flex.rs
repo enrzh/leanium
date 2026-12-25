@@ -578,7 +578,7 @@ fn most_tracks(list: &[GridTrack]) -> usize {
             // It has those of the grid around, which can be as many.
             GridTrack::Subgrid => tracks += MAX_TRACKS,
             GridTrack::Repeat(count, l) => {
-                let (mut sizes, mut named) = (0, 0);
+                let (mut sizes, mut named) = (0usize, 0usize);
                 for t in l.iter() {
                     match t {
                         GridTrack::Size(_) => sizes += 1,
@@ -1861,7 +1861,7 @@ impl<'a> Engine<'a> {
         });
         // Tracks that there are only because items are in them, which can be
         // on both sides.
-        let (mut line, mut spans) = (0, 0);
+        let (mut line, mut spans) = (0u32, 0usize);
         for &c in items {
             let r = &self.st(c).rare;
             for l in [

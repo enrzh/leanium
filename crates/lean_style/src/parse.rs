@@ -3187,7 +3187,7 @@ pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
                     a.column_start = a.column_start.min(c);
                 }
                 None => {
-                    known.insert(name, areas.len());
+                    known.insert(*name, areas.len());
                     counts.push(1);
                     areas.push(GridArea {
                         name: (*name).into(),
