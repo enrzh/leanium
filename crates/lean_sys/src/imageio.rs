@@ -1,5 +1,6 @@
 //! AVIF pictures, read by ImageIO. The system parses the file in this
-//! process, so the caller has looked at its header before it gets here.
+//! process, so only `leanium-decode` calls this, behind its fence. The browser
+//! goes through `lean_decode`, after a look at the header.
 
 use crate::PageVec;
 

@@ -39,6 +39,36 @@ impl Source for Vec<u8> {
     }
 }
 
+/// What a [`Speaker`] plays.
+pub trait Samples {
+    /// 1 or 2.
+    fn channels(&self) -> u32;
+    /// Fills `into` with interleaved samples; the number of frames, 0 at the end.
+    fn read(&mut self, into: &mut [i16]) -> usize;
+}
+
+impl Samples for Decoder {
+    fn channels(&self) -> u32 {
+        Decoder::channels(self)
+    }
+
+    fn read(&mut self, into: &mut [i16]) -> usize {
+        Decoder::read(self, into)
+    }
+}
+
+/// Whether a file that begins like this is given to the system at all. 12 bytes
+/// are enough.
+pub fn is_known(head: &[u8]) -> bool {
+    file_type(head).is_some()
+}
+
+/// Loads the framework, for a process that is about to be fenced in.
+#[cfg(target_os = "macos")]
+pub(crate) fn load() -> bool {
+    mac::loaded()
+}
+
 /// The containers that are given to the system, by their first bytes. All else
 /// is refused: the fewer parsers see bytes of a page, the better.
 fn file_type(bytes: &[u8]) -> Option<u32> {
@@ -116,7 +146,7 @@ mod none {
             match self.0 {}
         }
         /// Takes the next samples if there is room.
-        pub fn fill(&mut self, _source: &mut Decoder) {
+        pub fn fill(&mut self, _source: &mut impl super::Samples) {
             match self.0 {}
         }
         /// Begins to play.
@@ -235,6 +265,10 @@ mod mac {
     fn api() -> Option<&'static Api> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
         API.get_or_init(load).as_ref()
+    }
+
+    pub(super) fn loaded() -> bool {
+        api().is_some()
     }
 
     fn load() -> Option<Api> {
@@ -590,7 +624,7 @@ mod mac {
         }
 
         /// Gives the queue the next samples while it has room.
-        pub fn fill(&mut self, source: &mut Decoder) {
+        pub fn fill(&mut self, source: &mut impl super::Samples) {
             loop {
                 let buffer = {
                     // SAFETY: the box is alive.
