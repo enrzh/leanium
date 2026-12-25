@@ -566,7 +566,7 @@ struct Player {
     /// Only while it plays with sound.
     speaker: Option<Speaker>,
     /// The room of the file, as long as the decoders have it.
-    held: Option<Held>,
+    _held: Option<Held>,
     want: bool,
     suspended: bool,
     ended: bool,
@@ -589,7 +589,7 @@ impl Player {
             shows,
             tail: false,
             speaker: None,
-            held: None,
+            _held: None,
             want: false,
             suspended: false,
             ended: false,
@@ -746,7 +746,7 @@ impl Player {
             }
         };
         let size = film.as_ref().map_or((0, 0), Film::size);
-        (self.clip, self.film, self.held) = (clip, film, Some(held));
+        (self.clip, self.film, self._held) = (clip, film, Some(held));
         let duration = self.duration();
         self.at = self.at.min(duration);
         self.link.tell(id, MediaUpdate::Metadata { duration, size });
