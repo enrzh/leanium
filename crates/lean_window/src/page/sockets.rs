@@ -63,8 +63,6 @@ pub(super) struct Sockets {
     all: Arc<Mutex<All>>,
     /// Until the thread has begun.
     tell: Option<Tell>,
-    /// The number of the newest.
-    last: u64,
 }
 
 type All = BTreeMap<u64, Socket>;
@@ -167,7 +165,7 @@ impl Socket {
 
 impl Sockets {
     pub fn new(judge: Arc<Judge>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Sockets {
-        Sockets { judge, bell: Arc::default(), all: Arc::default(), tell: Some(Box::new(tell)), last: 0 }
+        Sockets { judge, bell: Arc::default(), all: Arc::default(), tell: Some(Box::new(tell)) }
     }
 
     /// Does what the page wants. After an error the page process is not to be
@@ -175,9 +173,6 @@ impl Sockets {
     pub fn act(&mut self, id: u64, act: SocketAct) -> Result<(), String> {
         if let SocketAct::Open { url, protocols, document } = act {
             return self.open(id, &url, protocols, document);
-        }
-        if id > self.last {
-            return Err("a socket that was never opened".into());
         }
         let mut all = lock(&self.all);
         let others: usize = all.iter().filter(|(&other, _)| other != id).map(|(_, s)| s.kept()).sum();
@@ -208,13 +203,12 @@ impl Sockets {
     }
 
     fn open(&mut self, id: u64, url: &str, protocols: Vec<String>, document: u32) -> Result<(), String> {
-        if id <= self.last {
-            return Err("a socket that there was before".into());
+        if lock(&self.all).contains_key(&id) {
+            return Err("a socket that there is already".into());
         }
         if document != 0 {
             return Err("a socket of a document that there is not".into());
         }
-        self.last = id;
         if let Some(tell) = self.tell.take() {
             let (all, bell) = (self.all.clone(), self.bell.clone());
             let thread = std::thread::Builder::new().name("page-sockets".into()).stack_size(128 << 10);

@@ -24,15 +24,19 @@
 //! same build: `cargo build -p lean_decode` first.
 //!
 //! What this does not do: a process that was taken over by one picture may see
-//! the next few of the same site (16 at most); and a page in a process of its own
-//! (`leanium-page`) cannot start another one, so it has no such media.
+//! the next few of the same site (16 at most).
+//!
+//! A page in a process of its own (`leanium-page`) cannot start another one. It
+//! asks the browser ([`far`]), which has the decoders for it ([`relay`]).
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod aac;
 pub mod audio;
 mod client;
+pub mod far;
 mod picture;
+pub mod relay;
 pub mod serve;
 pub mod video;
 

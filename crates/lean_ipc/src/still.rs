@@ -18,6 +18,8 @@
 
 use crate::act::{Act, Tell};
 use crate::frame::{Message, Rule};
+use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
+use crate::media;
 use crate::scene::News;
 use crate::socket::{SocketAct, SocketNews};
 use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
@@ -58,8 +60,11 @@ const ASK: u16 = FIRST_OWN + 35;
 const WANT: u16 = FIRST_OWN + 36;
 
 // What the browser does for a page aside from showing it, both ways the same:
-// 64 to 95.
+// 64 to 95, and from 96 the numbers of `media` as they are.
 const SOCKET: u16 = FIRST_OWN + 64;
+const DECODER: u16 = FIRST_OWN + 65;
+const SPEAKER: u16 = FIRST_OWN + 66;
+const MEDIA: std::ops::RangeInclusive<u16> = FIRST_OWN + 96..=FIRST_OWN + 127;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -148,6 +153,12 @@ pub enum Down {
 
     /// Of a WebSocket; `about` is its number.
     Socket(SocketNews),
+    /// Of a decoder, see [`crate::devices`].
+    Decoder(DecoderNews),
+    /// From a decoder.
+    Decoded(media::News),
+    /// Of a loudspeaker.
+    Speaker(SpeakerNews),
 }
 
 impl Message for Down {
@@ -164,6 +175,9 @@ impl Message for Down {
             Down::Piece(_) => PIECE_OF,
             Down::Refused(_) => REFUSED,
             Down::Socket(_) => SOCKET,
+            Down::Decoder(_) => DECODER,
+            Down::Decoded(news) => news.kind(),
+            Down::Speaker(_) => SPEAKER,
         }
     }
 
@@ -196,6 +210,9 @@ impl Message for Down {
             Down::Piece(bytes) => to.bytes(bytes),
             Down::Refused(why) => to.text(&why[..why.floor_char_boundary(MAX_REASON)]),
             Down::Socket(news) => news.write(to),
+            Down::Decoder(news) => news.write(to),
+            Down::Decoded(news) => news.write(to),
+            Down::Speaker(news) => news.write(to),
         }
     }
 
@@ -213,6 +230,9 @@ impl Message for Down {
             PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
             REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
             SOCKET => Some(Rule::bulk(SocketNews::MAX)),
+            DECODER => Some(Rule::bulk(DecoderNews::MAX)),
+            SPEAKER => Some(Rule::bulk(SpeakerNews::MAX)),
+            _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
     }
@@ -242,6 +262,9 @@ impl Message for Down {
             PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
             REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
             SOCKET => SocketNews::read(from).map(Down::Socket),
+            DECODER => DecoderNews::read(from).map(Down::Decoder),
+            SPEAKER => SpeakerNews::read(from).map(Down::Speaker),
+            _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -283,6 +306,12 @@ pub enum Up {
 
     /// Of a WebSocket; `about` is a number of the page process.
     Socket(SocketAct),
+    /// Of a decoder, see [`crate::devices`].
+    Decoder(DecoderAct),
+    /// To a decoder.
+    Decode(media::Order),
+    /// Of a loudspeaker; `about` is a number of the page process.
+    Speaker(SpeakerAct),
 }
 
 impl Message for Up {
@@ -295,6 +324,9 @@ impl Message for Up {
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
             Up::Socket(_) => SOCKET,
+            Up::Decoder(_) => DECODER,
+            Up::Decode(order) => order.kind(),
+            Up::Speaker(_) => SPEAKER,
         }
     }
 
@@ -312,6 +344,9 @@ impl Message for Up {
             Up::Ask(number) => to.u32(*number),
             Up::Want(want) => want.write(to),
             Up::Socket(act) => act.write(to),
+            Up::Decoder(act) => act.write(to),
+            Up::Decode(order) => order.write(to),
+            Up::Speaker(act) => act.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -324,6 +359,9 @@ impl Message for Up {
             ASK => Some(Rule::urgent(4)),
             WANT => Some(Rule::bulk(MAX_WANT)),
             SOCKET => Some(Rule::bulk(SocketAct::MAX)),
+            DECODER => Some(Rule::bulk(DecoderAct::MAX)),
+            SPEAKER => Some(Rule::bulk(SpeakerAct::MAX)),
+            _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -346,6 +384,9 @@ impl Message for Up {
             ASK => from.u32().map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
             SOCKET => SocketAct::read(from).map(Up::Socket),
+            DECODER => DecoderAct::read(from).map(Up::Decoder),
+            SPEAKER => SpeakerAct::read(from).map(Up::Speaker),
+            _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

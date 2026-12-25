@@ -1,0 +1,39 @@
+//! What the browser does for a page in a process of its own that has no network,
+//! may start no other process and reaches no device, see `lean_shell::far`:
+//! WebSockets, decoders and loudspeakers. All of it is taken in by the thread
+//! that reads from the page process, and none of it makes that thread wait.
+
+use std::sync::Arc;
+
+use lean_ipc::still::{Down, Up};
+use lean_shell::far::{Decoders, Speakers};
+use lean_shell::security::Judge;
+
+use super::sockets::Sockets;
+
+pub(super) struct Help {
+    sockets: Sockets,
+    decoders: Decoders,
+    speakers: Speakers,
+}
+
+impl Help {
+    /// For the page of this document. `tell` sends to its process and waits for
+    /// room; it returns `false` if that is gone.
+    pub fn new(judge: Arc<Judge>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+        Help { sockets: Sockets::new(judge, tell.clone()), decoders: Decoders::new(tell.clone()), speakers: Speakers::new(tell) }
+    }
+
+    /// Does what is for here; anything else is returned. After an error the page
+    /// process is not to be listened to any more.
+    pub fn take(&mut self, about: u64, message: Up) -> Result<Option<Up>, String> {
+        match message {
+            Up::Socket(act) => self.sockets.act(about, act)?,
+            Up::Decoder(act) => self.decoders.act(about, act)?,
+            Up::Decode(order) => self.decoders.order(about, order)?,
+            Up::Speaker(act) => self.speakers.act(about, act)?,
+            other => return Ok(Some(other)),
+        }
+        Ok(None)
+    }
+}

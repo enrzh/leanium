@@ -4,13 +4,21 @@
 //! process of the browser there is no [`line`], and everything is done on the
 //! spot.
 //!
+//! For the browser there is what answers: [`Decoders`] and [`Speakers`]; its
+//! sockets are in the window.
+//!
 //! Documents and their files are asked for elsewhere, in `security::fetch`.
 
 pub(crate) mod socket;
+pub(crate) mod speaker;
+mod speakers;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use lean_ipc::still::{Down, Up};
+
+pub use lean_decode::relay::Decoders;
+pub use speakers::Speakers;
 
 /// The connection to the browser.
 pub(crate) struct Line(Box<dyn Fn(u64, Up) -> bool + Send + Sync>);
@@ -27,8 +35,13 @@ impl Line {
 /// For a process that shows a page for the browser: how to reach that. `send`
 /// waits for room, and returns whether the message is on its way.
 pub fn connect(send: impl Fn(u64, Up) -> bool + Send + Sync + 'static) {
+    let send = Arc::new(send);
+    let same = send.clone();
     // One process has one browser.
-    let _ = LINE.set(Line(Box::new(send)));
+    let _ = LINE.set(Line(Box::new(move |about, message| send(about, message))));
+    lean_decode::far::connect(move |about, message| same(about, message));
+    // Whether the page is heard is for the browser to say.
+    crate::use_sound();
 }
 
 /// The connection to the browser, if this is the process of a page.
@@ -39,8 +52,9 @@ pub(crate) fn line() -> Option<&'static Line> {
 /// Takes what the browser says, if it is for what is asked for here; else it is
 /// returned. Never waits, so that the thread which reads can call it.
 pub fn hear(about: u64, message: Down) -> Option<Down> {
-    match message {
+    match lean_decode::far::hear(about, message)? {
         Down::Socket(news) => socket::hear(about, news),
+        Down::Speaker(news) => speaker::hear(about, news),
         other => return Some(other),
     }
     None

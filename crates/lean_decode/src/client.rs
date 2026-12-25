@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
+use lean_ipc::control::{greet, Role, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::media::{News, Order, BUILD, MAX_DATA};
-use lean_ipc::{Port, Receiver, SendError};
+use lean_ipc::Port;
 use lean_sys::{current_job, Decodes};
+
+use crate::far::{is_connected, End, Far};
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-decode";
@@ -100,9 +102,7 @@ pub fn memory() -> usize {
 pub(crate) struct Live {
     // Before the process, whose number may be given to another one afterwards.
     listed: Listed,
-    helper: Helper,
-    port: Port,
-    from: Receiver,
+    end: End,
     /// The question under way.
     number: u64,
     /// Pictures that it has drawn.
@@ -155,6 +155,10 @@ impl Live {
     }
 
     fn begin(what: Decodes, seat: Seat) -> Result<Live, String> {
+        if is_connected() {
+            let end = End::Far(Far::start(what)?);
+            return Ok(Live { listed: Listed::new(end.id()), end, number: 0, drawn: 0, site: None, _seat: seat });
+        }
         static NUMBER: AtomicU32 = AtomicU32::new(1);
         let program = program().ok_or("its place is not known")?;
         let (helper, socket) = Helper::start(&program, &[name(what)], None).map_err(|e| e.to_string())?;
@@ -163,7 +167,7 @@ impl Live {
         let instance = NUMBER.fetch_add(1, Ordering::Relaxed);
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Media, instance };
         greet(&port, &mut from, &welcome, GREETING).map_err(|e| e.to_string())?;
-        Ok(Live { listed: Listed::new(helper.id()), helper, port, from, number: 0, drawn: 0, site: None, _seat: seat })
+        Ok(Live { listed: Listed::new(helper.id()), end: End::Own { helper, port, from }, number: 0, drawn: 0, site: None, _seat: seat })
     }
 
     /// For the pictures of a site.
@@ -172,7 +176,7 @@ impl Live {
     }
 
     pub fn id(&self) -> u32 {
-        self.helper.id()
+        self.end.id()
     }
 
     /// The number of the next question.
@@ -183,19 +187,7 @@ impl Live {
 
     /// Sends, and waits for room until `end`. After `None` this must go.
     pub fn send(&self, end: Instant, order: Order) -> Option<()> {
-        let message: FromBrowser<Order> = Sent::Own(order);
-        loop {
-            match self.port.send(self.number, &message) {
-                Ok(()) => return Some(()),
-                Err(SendError::Full) => {
-                    let left = end.saturating_duration_since(Instant::now());
-                    if left.is_zero() || !self.port.flush(left) {
-                        return None;
-                    }
-                }
-                Err(_) => return None,
-            }
-        }
+        self.end.send(end, self.number, order)
     }
 
     /// Sends bytes whose number was told before.
@@ -206,10 +198,19 @@ impl Live {
     /// The next message about the question. After `None` this must go: it is too
     /// late, the process has ended, or it has said something wrong.
     pub fn next(&mut self, end: Instant) -> Option<News> {
-        let message = self.from.next_until::<FromHelper<News>>(Some(end)).ok()??;
-        match message.message {
-            Sent::Own(news) if message.about == self.number => Some(news),
-            _ => None,
+        self.end.next(Some(end)).filter(|(number, _)| *number == self.number).map(|(_, news)| news)
+    }
+
+    /// The same about any question and whenever it comes, for who passes it on.
+    pub fn hear(&mut self) -> Option<(u64, News)> {
+        self.end.next(None)
+    }
+
+    /// The way to a process of this one.
+    pub fn port(&self) -> Option<Port> {
+        match &self.end {
+            End::Own { port, .. } => Some(port.clone()),
+            End::Far(_) => None,
         }
     }
 

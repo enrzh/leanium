@@ -1,5 +1,7 @@
 //! The messages of a page as still pictures.
 
+use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
+use lean_ipc::media;
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Want};
@@ -70,4 +72,27 @@ fn sockets() {
     assert!(is_refused(&Up::Socket(SocketAct::Part { binary: true, last: false, bytes: Vec::new() })));
     let bytes = vec![0; MAX_PART + 1];
     assert!(is_refused(&Up::Socket(SocketAct::Part { binary: true, last: true, bytes })));
+}
+
+#[test]
+fn decoders_and_loudspeakers() {
+    there_and_back(Up::Decoder(DecoderAct::Start(2)));
+    there_and_back(Up::Decoder(DecoderAct::End));
+    there_and_back(Up::Decode(media::Order::Draw(3)));
+    there_and_back(Up::Decode(media::Order::Data(vec![1, 2])));
+    there_and_back(Down::Decoder(DecoderNews::Started));
+    there_and_back(Down::Decoder(DecoderNews::Ended));
+    there_and_back(Down::Decoded(media::News::Size(64, 32)));
+    there_and_back(Down::Decoded(media::News::Nothing));
+    let open = |rate, volume| Up::Speaker(SpeakerAct::Open { rate, channels: 2, volume, speed: 1.5, keeps_pitch: true });
+    there_and_back(open(44_100.0, 0.5));
+    there_and_back(Up::Speaker(SpeakerAct::Samples(vec![0; 8])));
+    there_and_back(Up::Speaker(SpeakerAct::Volume(1.0)));
+    there_and_back(Up::Speaker(SpeakerAct::End));
+    there_and_back(Down::Speaker(SpeakerNews::Opened));
+    there_and_back(Down::Speaker(SpeakerNews::Played(1 << 33)));
+    there_and_back(Down::Speaker(SpeakerNews::Ended));
+    assert!(is_refused(&open(f64::NAN, 0.5)) && is_refused(&open(1e9, 0.5)) && is_refused(&open(44_100.0, 7.0)));
+    assert_eq!(question(7, 9).map(asked), Some((7, 9)));
+    assert_eq!(question(7, 1 << 32), None);
 }

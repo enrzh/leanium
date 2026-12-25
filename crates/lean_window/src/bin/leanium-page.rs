@@ -329,7 +329,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Socket(_))) => {}
+            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_))) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_))) => {}
             None => {}
         }
         page.run(Instant::now());

@@ -50,6 +50,7 @@ use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::TILE;
 
+mod help;
 mod remote;
 mod sockets;
 

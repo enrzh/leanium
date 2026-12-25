@@ -79,6 +79,11 @@ impl Judge {
             request.headers = want.headers;
             request.body = want.body;
         }
+        // A player asks for a file in parts, and for nothing else.
+        if destination == Destination::Media {
+            let part = want.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range"));
+            request.headers = part.and_then(|(_, range)| one_range(range)).map(|r| ("Range".to_owned(), r)).into_iter().collect();
+        }
         match destination {
             Destination::Module | Destination::Font if request.mode == RequestMode::NoCors => request.mode = RequestMode::Cors,
             Destination::Worker => request.mode = RequestMode::SameOrigin,
@@ -130,6 +135,13 @@ impl Judge {
         };
         Ok((got, response.body))
     }
+}
+
+/// `bytes=N-M` as it is sent, `None` if it is anything else.
+fn one_range(range: &str) -> Option<String> {
+    let (from, to) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let (from, to) = (from.parse::<u64>().ok()?, to.parse::<u64>().ok()?);
+    (from <= to).then(|| format!("bytes={from}-{to}"))
 }
 
 /// What a page process has to know of a response that the page cannot read:
@@ -344,6 +356,14 @@ mod tests {
 
     /// The page process may ask for any socket: the browser goes by the policies
     /// and the address that it knows.
+    #[test]
+    fn a_player_asks_for_one_part() {
+        assert_eq!(one_range("bytes=0-99").as_deref(), Some("bytes=0-99"));
+        for odd in ["bytes=9-1", "bytes=0-", "bytes=-5", "bytes=0-1,3-4", "bytes=0-1\r\nCookie: a", "items=0-1"] {
+            assert_eq!(one_range(odd), None, "{odd:?}");
+        }
+    }
+
     #[test]
     fn sockets_are_judged_by_the_browser() {
         let socket = |page: &str, policy: &str, to: &str| {

@@ -1,0 +1,88 @@
+//! Films in a page in a process of its own (`--page-processes`), from a server
+//! on this machine that sends parts of files. The decoders are started by the
+//! browser. Needs `leanium-page` and `leanium-decode` next to `leanium-window`.
+#![cfg(target_os = "macos")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+const FILM: &str = "<title>waits</title><video id=v src=/red.mp4 muted></video><script>
+    v.onended = () => document.body.append('ended ' + v.videoWidth + 'x' + v.videoHeight);
+    v.onerror = () => document.body.append('error ' + v.error.message);
+    v.play().catch(e => document.title = e.name)</script>";
+
+/// Script gives the film to the player in one piece.
+const FED: &str = "<title>waits</title><video id=v></video><script>
+    const ms = new MediaSource();
+    v.src = URL.createObjectURL(ms);
+    v.onerror = () => document.body.append('error ' + v.error.message);
+    v.onended = () => document.body.append('ended ' + v.videoWidth + 'x' + v.videoHeight);
+    ms.onsourceopen = async () => {
+        const b = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d400a,mp4a.40.2\"');
+        b.appendBuffer(await (await fetch('/both-frag.mp4')).arrayBuffer());
+        b.onupdateend = () => { b.onupdateend = null; ms.endOfStream(); v.muted = true; v.play() };
+    }</script>";
+
+/// Returns the address, and the ranges that were asked for.
+fn serve(page: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let asked = Arc::<Mutex<Vec<String>>>::default();
+    let ranges = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+            let lines: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+            let path = lines.first().and_then(|l| l.split(' ').nth(1)).unwrap_or("/");
+            let (kind, body): (_, &[u8]) = match path {
+                "/red.mp4" => ("video/mp4", include_bytes!("../../lean_shell/tests/data/red.mp4")),
+                "/both-frag.mp4" => ("video/mp4", include_bytes!("../../lean_shell/tests/data/both-frag.mp4")),
+                _ => ("text/html", page.as_bytes()),
+            };
+            let range = lines.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_owned));
+            let part = range.as_deref().and_then(|r| r.split_once('-')).and_then(|(from, to)| {
+                let (from, to) = (from.parse::<usize>().ok()?, to.parse::<usize>().ok()?);
+                Some((from, to.min(body.len() - 1)))
+            });
+            ranges.lock().unwrap().extend(range.clone());
+            let (status, extra, body) = match part {
+                Some((from, to)) => ("206 X", format!("content-range: bytes {from}-{to}/{}\r\n", body.len()), &body[from..=to]),
+                None => ("200 OK", String::new(), body),
+            };
+            let head = format!("HTTP/1.1 {status}\r\ncontent-type: {kind}\r\nconnection: close\r\n{extra}");
+            let _ = write!(stream, "{head}content-length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all(body);
+        }
+    });
+    (url, asked)
+}
+
+fn shows(name: &str, url: &str, text: &str) {
+    let file = std::env::temp_dir().join(format!("lean_window-page-media-{name}-{}.txt", std::process::id()));
+    std::fs::write(&file, format!("open {url}\nwait-loaded\nwait-for {text}\nquit\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}: {errors}", out.status);
+    assert!(!errors.contains("leanium-page:") && !errors.contains("is given up") && !errors.contains("not heard"), "{errors}");
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn a_film_plays_in_a_page_process() {
+    let (url, asked) = serve(FILM);
+    shows("film", &url, "ended 64x32");
+    // The part that the player wants gets through to the server.
+    assert!(asked.lock().unwrap().iter().any(|r| r.starts_with("0-")), "{:?}", asked.lock().unwrap());
+}
+
+#[test]
+fn a_source_is_fed_in_a_page_process() {
+    let (url, _) = serve(FED);
+    shows("fed", &url, "ended 64x32");
+}
