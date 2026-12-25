@@ -66,13 +66,13 @@ fn an_early_dialog_does_not_hold_up_the_page() {
         for mut stream in listener.incoming().flatten() {
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
             while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
-            let body = "<title>page</title><p>text</p><script>setTimeout(() => { alert('early'); document.title = 'answered' }, 200)</script>";
+            let body = "<title>page</title><p>text</p><script>setTimeout(() => { alert('early'); document.body.append('answered') }, 200)</script>";
             let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/html";
             let _ = write!(stream, "{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
         }
     });
     let file = std::env::temp_dir().join(format!("lean_window-early-{}.txt", std::process::id()));
-    std::fs::write(&file, format!("open {url}\nexpect-dialog early\nwait-loaded\nexpect-title page\ndialog accept\nwait-idle\nexpect-title answered\nquit\n")).unwrap();
+    std::fs::write(&file, format!("open {url}\nexpect-dialog early\nwait-loaded\nexpect-title page\ndialog accept\nwait-for answered\nquit\n")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
         .arg(&file)
