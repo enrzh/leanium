@@ -1214,7 +1214,7 @@ fn define_element(scope: Scope, args: Args, _rv: Ret) {
     let Some(name) = to_text(scope, args.get(0)) else {
         return;
     };
-    if !ffi::shared(scope).state.borrow().may_name(&[&name]) {
+    if !ffi::shared(scope).state.borrow_mut().may_name(&[&name]) {
         return throw_too_many_names(scope);
     }
     let state = &mut *ffi::shared(scope).state.borrow_mut();
