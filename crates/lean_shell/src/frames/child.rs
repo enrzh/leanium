@@ -15,7 +15,7 @@ use crate::engine::Js;
 use crate::options::Viewport;
 use crate::page::PageError;
 use crate::security::{Origin, PageSecurity};
-use crate::session::{Arrived, Command, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
+use crate::session::{Arrived, Command, FullscreenAnswer, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A document waits this long for the size it is shown at.
@@ -61,50 +61,52 @@ pub(crate) struct Handed {
     arrived: Arrived,
 }
 
+impl Handed {
+    pub(super) fn split(self) -> (Birth, State, Next) {
+        (self.birth, self.state, Next::Page(self.target, Box::new(self.arrived)))
+    }
+}
+
+/// What became of the request for a document.
+pub(super) type Outcome = Result<Reply, PageError>;
+
+/// What follows a document.
+pub(super) enum Next {
+    /// Another one that has begun to arrive, and is in the history already.
+    Page(Target, Box<Arrived>),
+    /// Nothing, as it could not be loaded.
+    Rest,
+}
+
+/// Where a frame is led. What it shows stays there until the answer comes, and
+/// also afterwards if that is nothing to be shown.
+struct Going {
+    target: Target,
+    /// The request was sent.
+    sent: bool,
+    /// Which entry of the history [`Step::To`] means.
+    entry: Option<u64>,
+}
+
 /// Shows one document after the other until the frame ends, or until one goes
 /// to the engine of the document around it.
-pub(super) fn live(birth: Birth, state: State, first: Target) {
-    go_on(birth, state, Some(first), None);
+pub(super) fn live(birth: Birth, mut state: State, first: Target) {
+    state.lead(first);
+    live_on(birth, state, Next::Rest);
 }
 
-/// The same for one that has begun to arrive, and cannot be a guest any more.
-pub(super) fn live_after(handed: Handed) {
-    let Handed { birth, state, target, arrived } = handed;
-    go_on(birth, state, None, Some((target, arrived)));
-}
-
-fn go_on(birth: Birth, mut state: State, mut next: Option<Target>, mut here: Option<(Target, Arrived)>) {
+/// The same from the middle.
+pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
     loop {
-        let (target, arrived) = match (here.take(), next.take()) {
-            (Some((target, arrived)), _) => (target, Ok(Reply::Page(Box::new(arrived)))),
-            (None, Some(target)) => {
-                let arrived = birth.fetch(&target);
-                if birth.mail.is_led() {
-                    // Nobody sees this one.
-                    next = birth.rest(&mut state);
-                    continue;
+        let (target, arrived) = match next {
+            Next::Page(target, arrived) => (target, *arrived),
+            Next::Rest => match birth.rest(&mut state) {
+                Some((target, arrived)) => {
+                    state.begin(&target);
+                    (target, *arrived)
                 }
-                state.begin(&target);
-                (target, arrived)
-            }
-            (None, None) => return,
-        };
-        let arrived = match arrived {
-            Ok(Reply::Page(arrived)) => *arrived,
-            other => {
-                if birth.mail.is_ended() {
-                    return;
-                }
-                match other {
-                    Ok(Reply::File(file)) => birth.mail.news(News::Save(Save::Take(Offer::from(*file)))),
-                    Err(error) => birth.mail.news(News::Console(format!("Warn: a frame shows nothing: {error}"))),
-                    Ok(_) => {}
-                }
-                birth.mail.clear();
-                state.loads += 1;
-                next = birth.rest(&mut state);
-                continue;
-            }
+                None => return,
+            },
         };
         if birth.around.takes(arrived.security().origin()) {
             let mail = birth.mail.clone();
@@ -115,12 +117,15 @@ fn go_on(birth: Birth, mut state: State, mut next: Option<Target>, mut here: Opt
         }
         let Some(mut page) = birth.open(arrived, target, &state, None) else { return };
         let after = loop {
-            match page.step(&mut state) {
+            match page.step(&birth, &mut state) {
                 Ok(until) => page.mail.sleep(until),
                 Err(after) => break after,
             }
         };
-        next = page.close(after);
+        next = match page.close(after, &birth, &mut state) {
+            Some(next) => next,
+            None => return,
+        };
     }
 }
 
@@ -140,7 +145,8 @@ pub(super) struct Near {
 pub(super) struct Leave {
     pub birth: Birth,
     pub state: State,
-    pub next: Option<Target>,
+    /// `None` if the frame has ended.
+    pub next: Option<Next>,
 }
 
 impl Near {
@@ -195,21 +201,28 @@ impl Near {
             return Err(Leave { birth: self.birth, state: self.state, next: None });
         };
         page.mail.wake_up();
-        let after = match page.step(&mut self.state) {
+        let after = match page.step(&self.birth, &mut self.state) {
             Ok(until) => {
                 self.until = until;
                 return Ok(self);
             }
             Err(after) => after,
         };
-        let next = self.page.take().and_then(|p| p.close(after));
-        Err(Leave { birth: self.birth, state: self.state, next })
+        let page = self.page.take();
+        let next = page.and_then(|p| p.close(after, &self.birth, &mut self.state));
+        match next {
+            Some(Next::Page(target, arrived)) if self.birth.around.takes(arrived.security().origin()) => {
+                (self.arrived, self.adopts, self.until) = (Some((*arrived, target)), false, None);
+                Ok(self)
+            }
+            next => Err(Leave { birth: self.birth, state: self.state, next }),
+        }
     }
 
     /// Ends the document. It has a moment for its last script.
-    pub fn close(self) {
+    pub fn close(mut self) {
         if let Some(page) = self.page {
-            page.close(After::End);
+            page.close(After::End, &self.birth, &mut self.state);
         }
     }
 }
@@ -220,11 +233,16 @@ pub(super) struct State {
     shown: bool,
     visible: bool,
     loads: u32,
+    /// See [`Status::settled`].
+    settled: bool,
+    going: Option<Going>,
     /// The documents that were here, and which of them is.
     past: Vec<Entry>,
     at: usize,
     /// The number of the next document.
     next: u32,
+    /// How many entries there were.
+    entries: u64,
 }
 
 /// Most entries of the history of a frame.
@@ -232,6 +250,7 @@ const MAX_PAST: usize = 50;
 
 /// An entry in the history of a frame.
 struct Entry {
+    number: u64,
     to: Navigation,
     inline: Option<Arc<Inline>>,
     /// The document that it belongs to, by number, and which one of its
@@ -241,18 +260,27 @@ struct Entry {
 }
 
 impl State {
+    /// The frame is to show something else than what it shows, or was about to.
+    fn lead(&mut self, target: Target) {
+        let entry = if let Step::To(at) = target.step { self.past.get(at).map(|e| e.number) } else { None };
+        self.going = Some(Going { target, sent: false, entry });
+        self.settled = false;
+    }
+
     /// Another document begins.
     fn begin(&mut self, target: &Target) {
         self.next += 1;
         if let Step::To(at) = target.step {
             self.at = at.min(self.past.len().saturating_sub(1));
         }
-        let entry = Entry { to: target.to.clone(), inline: target.inline.clone(), document: self.next, state: 0 };
-        self.note(entry, target.step != Step::New);
+        let (to, inline, document) = (target.to.clone(), target.inline.clone(), self.next);
+        self.note(to, inline, document, 0, target.step != Step::New);
     }
 
     /// There is another entry, after the current one or instead of it.
-    fn note(&mut self, entry: Entry, replace: bool) {
+    fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, document: u32, state: u32, replace: bool) {
+        self.entries += 1;
+        let entry = Entry { number: self.entries, to, inline, document, state };
         if !replace || self.past.is_empty() {
             if !self.past.is_empty() {
                 self.at += 1;
@@ -271,7 +299,7 @@ impl State {
 
 impl Default for State {
     fn default() -> Self {
-        State { size: None, shown: true, visible: true, loads: 0, past: Vec::new(), at: 0, next: 0 }
+        State { size: None, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, next: 0, entries: 0 }
     }
 }
 
@@ -300,9 +328,55 @@ impl Birth {
             Some(_) => Ok(Reply::Page(Box::new(self.inline(target)))),
             None => {
                 let (embedding, cancel) = (Some(&target.embedding), self.mail.begin_request());
-                Arrived::fetch_for(&self.client, &target.to, self.options.clone(), embedding, cancel)
+                let reply = Arrived::fetch_for(&self.client, &target.to, self.options.clone(), embedding, cancel);
+                self.mail.end_request();
+                reply
             }
         }
+    }
+
+    /// Looks after the request for the document that follows the one that is
+    /// shown. Returns what became of it.
+    fn pursue(&self, state: &mut State) -> Option<(Target, Outcome)> {
+        let going = state.going.as_mut()?;
+        let outcome = if going.target.inline.is_some() {
+            self.mail.give_up();
+            Ok(Reply::Page(Box::new(self.inline(&going.target))))
+        } else if going.sent {
+            self.mail.take_answer()?
+        } else {
+            let (number, cancel) = self.mail.ask()?;
+            going.sent = true;
+            let errand = Errand { mail: self.mail.clone(), number, outcome: None };
+            let (client, options) = (self.client.clone(), self.options.clone());
+            let (to, embedding) = (going.target.to.clone(), going.target.embedding.clone());
+            let run = move || errand.done(Arrived::fetch_for(&client, &to, options, Some(&embedding), cancel));
+            let thread = std::thread::Builder::new().name("frame request".into());
+            // If there is no thread, the errand is dropped, and that is the answer.
+            drop(thread.spawn(lean_sys::same_job(run)));
+            return None;
+        };
+        let Going { mut target, entry, .. } = state.going.take()?;
+        if let (Step::To(_), Some(entry)) = (target.step, entry) {
+            // The document has perhaps changed the history since.
+            target.step = state.past.iter().position(|e| e.number == entry).map_or(Step::New, Step::To);
+        }
+        Some((target, outcome))
+    }
+
+    /// Passes on what is no page. Returns whether the frame is empty now.
+    fn note(&self, outcome: Outcome) -> bool {
+        match outcome {
+            Ok(Reply::File(file)) => self.mail.news(News::Save(Save::Take(Offer::from(*file)))),
+            Ok(_) => {}
+            Err(error) => {
+                let stays = matches!(error, PageError::Unsaved { .. });
+                let what = if stays { "stays as it is" } else { "shows nothing" };
+                self.mail.news(News::Console(format!("Warn: a frame {what}: {error}")));
+                return !stays;
+            }
+        }
+        false
     }
 
     /// Begins to show a document, in an engine of its own or as a guest.
@@ -348,18 +422,38 @@ impl Birth {
         Some(page)
     }
 
-    /// Nothing is shown. Waits for something else.
-    fn rest(&self, state: &mut State) -> Option<Target> {
+    /// Nothing is shown. Waits for a page.
+    fn rest(&self, state: &mut State) -> Option<(Target, Box<Arrived>)> {
         loop {
-            self.mail.set_status(Status { loads: state.loads, ..Status::default() });
-            self.seat.group.set_bytes(self.seat.me, 0);
-            self.mail.sleep(None);
+            if let Some(Going { target, .. }) = state.going.take() {
+                let outcome = self.fetch(&target);
+                match outcome {
+                    _ if self.mail.is_ended() => return None,
+                    // Nobody sees this one.
+                    _ if self.mail.is_led() => {}
+                    Ok(Reply::Page(arrived)) => return Some((target, arrived)),
+                    other => {
+                        if self.note(other) {
+                            state.begin(&target);
+                            self.mail.clear();
+                            state.loads += 1;
+                        }
+                        state.settled = true;
+                    }
+                }
+            }
+            if !self.mail.is_waiting() {
+                self.mail.set_status(Status { loads: state.loads, settled: state.settled, ..Status::default() });
+                self.seat.group.set_bytes(self.seat.me, 0);
+                self.mail.sleep(None);
+            }
+            self.mail.wake_up();
             if self.mail.is_ended() {
                 return None;
             }
             while let Some(order) = self.mail.next() {
                 match order {
-                    Order::Go(target) => return Some(*target),
+                    Order::Go(target) => state.lead(*target),
                     Order::Size(size) => state.size = Some(size),
                     Order::Shown(on) => state.shown = on,
                     Order::Visible(on) => state.visible = on,
@@ -370,12 +464,34 @@ impl Birth {
     }
 }
 
+/// A request on a thread of its own. It answers in any case.
+struct Errand {
+    mail: Arc<Mailbox>,
+    number: u64,
+    outcome: Option<Outcome>,
+}
+
+impl Errand {
+    fn done(mut self, outcome: Outcome) {
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for Errand {
+    fn drop(&mut self) {
+        let lost = || Err(PageError::Fetch { url: String::new(), message: "the request was lost".into() });
+        self.mail.answer(self.number, self.outcome.take().unwrap_or_else(lost));
+    }
+}
+
 /// The numbers of documents.
 static DOCUMENTS: AtomicU64 = AtomicU64::new(1);
 
-pub(super) enum After {
+enum After {
     End,
-    Go(Box<Target>),
+    Page(Target, Box<Arrived>),
+    /// The next one could not be loaded.
+    Fail(Target),
 }
 
 struct Page {
@@ -400,8 +516,8 @@ struct Page {
 }
 
 impl Page {
-    /// Ends the document. Returns what follows it, `None` for nothing.
-    fn close(self, after: After) -> Option<Target> {
+    /// Ends the document. Returns what follows it, `None` if the frame ends too.
+    fn close(self, after: After, birth: &Birth, state: &mut State) -> Option<Next> {
         if self.session.has_screen() {
             self.mail.news(News::Fullscreen(self.number, None));
         }
@@ -409,8 +525,27 @@ impl Page {
         self.session.close();
         match after {
             After::End => None,
-            After::Go(target) => Some(*target),
+            After::Page(target, arrived) => {
+                state.begin(&target);
+                Some(Next::Page(target, arrived))
+            }
+            After::Fail(target) => {
+                state.begin(&target);
+                state.loads += 1;
+                birth.mail.clear();
+                Some(Next::Rest)
+            }
         }
+    }
+
+    /// The frame is led elsewhere, by whomever. Leaving begins now for what is
+    /// not in the frame alone: it does not fill the screen any more.
+    fn lead(&mut self, target: Target, state: &mut State) {
+        if self.session.has_screen() {
+            self.mail.news(News::Fullscreen(self.number, None));
+            self.session.command(Command::Fullscreen(FullscreenAnswer::Left), Instant::now());
+        }
+        state.lead(target);
     }
 
     /// Wants to show something else. The document around has the last word: its
@@ -421,14 +556,21 @@ impl Page {
 
     /// Does what is due. Returns when there is more to do, or what comes after
     /// this document.
-    fn step(&mut self, state: &mut State) -> Result<Option<Instant>, After> {
+    fn step(&mut self, birth: &Birth, state: &mut State) -> Result<Option<Instant>, After> {
         if self.mail.is_ended() {
             return Err(After::End);
         }
         let now = Instant::now();
         while let Some(order) = self.mail.next() {
-            if let Some(after) = self.obey(order, state, now) {
-                return Err(after);
+            self.obey(order, state, now);
+        }
+        match birth.pursue(state) {
+            None => {}
+            Some((target, Ok(Reply::Page(arrived)))) => return Err(After::Page(target, arrived)),
+            Some((target, other)) => {
+                if birth.note(other) {
+                    return Err(After::Fail(target));
+                }
             }
         }
         if self.session.wake_at(now).is_some_and(|t| t <= now) {
@@ -464,13 +606,16 @@ impl Page {
             }
             self.paint();
         }
-        if self.loaded.is_none() && self.session.is_loaded() {
+        // While it is being left, nobody hears that it was loaded; if it stays
+        // after all, they do then.
+        let going = state.going.is_some();
+        if self.loaded.is_none() && !going && self.session.is_loaded() {
             self.loaded = Some(Instant::now());
             state.loads += 1;
-            self.status.loads = state.loads;
         }
+        (self.status.loads, self.status.settled) = (state.loads, state.settled);
         let busy = self.is_busy(paints, now) || blocked;
-        self.tell(busy);
+        self.tell(busy || going);
         if !busy && !std::mem::replace(&mut self.weighed, true) {
             self.seat.group.set_bytes(self.seat.me, self.session.memory().total());
         }
@@ -511,7 +656,7 @@ impl Page {
         self.session.set_parked(!on);
     }
 
-    fn obey(&mut self, order: Order, state: &mut State, now: Instant) -> Option<After> {
+    fn obey(&mut self, order: Order, state: &mut State, now: Instant) {
         self.weighed = false;
         match order {
             Order::Command(command) => {
@@ -548,9 +693,8 @@ impl Page {
                 self.focused = false;
                 self.session.unfocus();
             }
-            Order::Go(target) => return Some(After::Go(target)),
+            Order::Go(target) => self.lead(*target, state),
         }
-        None
     }
 
     /// Does what the page wants from its browser.
@@ -589,7 +733,8 @@ impl Page {
                         if let Some(by) = &mut to.initiator {
                             by.rewritten |= by.origin != *self.session.security().origin();
                         }
-                        state.note(Entry { to, inline: now.inline.clone(), document: state.next, state: number }, !push);
+                        let inline = now.inline.clone();
+                        state.note(to, inline, state.next, number, !push);
                     }
                     Update::Travel(by) => {
                         // Not beyond the first one: that is the history of the page.
@@ -619,6 +764,10 @@ impl Page {
                             }
                             p
                         })));
+                    }
+                    Update::Fullscreen(Some(ask)) if state.going.is_some() => {
+                        let answer = FullscreenAnswer::Refused(ask.number);
+                        self.session.command(Command::Fullscreen(answer), Instant::now());
                     }
                     Update::Fullscreen(ask) => self.mail.news(News::Fullscreen(self.number, ask)),
                     Update::FullscreenName(name) => self.mail.news(News::FullscreenName(name)),

@@ -61,13 +61,20 @@ pub enum PageError {
         /// The reason.
         message: String,
     },
+    /// It is a file, and who asked for it may not save any. What is there stays.
+    Unsaved {
+        /// The URL.
+        url: String,
+        /// The reason.
+        message: String,
+    },
 }
 
 impl fmt::Display for PageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PageError::InvalidUrl(m) => write!(f, "invalid URL: {m}"),
-            PageError::Fetch { url, message } => write!(f, "cannot load {url}: {message}"),
+            PageError::Fetch { url, message } | PageError::Unsaved { url, message } => write!(f, "cannot load {url}: {message}"),
         }
     }
 }

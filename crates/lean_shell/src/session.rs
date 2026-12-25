@@ -554,7 +554,8 @@ impl Arrived {
         if head.is_file {
             let boxed = load.initiator.as_ref().is_some_and(|by| !by.may_save || by.sandbox.sandboxes("allow-downloads"));
             if boxed || frame.is_some_and(|f| f.sandboxes("allow-downloads")) {
-                return Err(failed("a sandbox forbids to save files (allow-downloads)".into()));
+                let message = "a sandbox forbids to save files (allow-downloads)".into();
+                return Err(PageError::Unsaved { url: url.to_string(), message });
             }
             return Ok(Reply::File(Box::new(Answer::new(to, head.response, head.total, head.request, incoming))));
         }

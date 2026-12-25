@@ -2747,6 +2747,189 @@ fn pictures_of_scripts_follow_the_rules() {
     assert!(!seen.iter().any(|r| r.url.contains("c.test") || r.url.ends_with("/n.svg") || r.url.ends_with("/loud.svg")), "{seen:?}");
 }
 
+// ----- while a frame is led elsewhere -----
+
+/// A document that answers `ping`, tells when it ends, and does what it is told.
+const LIVELY: &str = "tell('here ' + location.pathname); onpagehide = () => navigator.sendBeacon('/bye?hide'); onunload = () => navigator.sendBeacon('/bye?unload');
+    onmessage = (e) => { if (e.data === 'ping') tell('pong ' + location.pathname); else eval(e.data) }";
+
+/// Answers that wait until they are let go.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+
+    fn pass(&self) {
+        let shut = self.0.0.lock().unwrap();
+        drop(self.0.1.wait_timeout_while(shut, Duration::from_secs(20), |open| !*open).unwrap());
+    }
+}
+
+/// What a frame can be led to.
+fn places(gate: Gate) -> impl Fn(&Seen) -> Reply + Send + Sync {
+    move |r| match r.url.rsplit('/').next().unwrap() {
+        "none" => (204, String::new(), String::new()),
+        "file" => (200, "content-type: application/zip\ncontent-disposition: attachment; filename=f.zip".into(), "zip".into()),
+        "slow" => {
+            gate.pass();
+            html("", &tells(LIVELY))
+        }
+        "refuses" => html("x-frame-options: deny", ""),
+        "part" => open_to_all("text/plain", "part"),
+        _ => html("referrer-policy: origin\ncontent-security-policy: connect-src a.test b.test", &tells(LIVELY)),
+    }
+}
+
+impl World {
+    /// The document in a frame has just ended, and nothing else has asked.
+    fn ended(&self, p: &mut Page) {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut byes = Vec::new();
+        while byes.len() < 2 {
+            assert!(Instant::now() < end, "{byes:?}");
+            p.linger();
+            byes.extend(self.outside.urls().into_iter().filter_map(|u| Some(u.split_once("/bye?")?.1.to_owned())));
+        }
+        byes.sort();
+        assert_eq!(byes, ["hide", "unload"]);
+    }
+
+    /// Waits until the server was asked for something, and forgets the others.
+    fn asked(&self, p: &mut Page, url: &str) -> Seen {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(r) = self.outside.take().into_iter().find(|r| r.url == url) {
+                return r;
+            }
+            assert!(Instant::now() < end, "nobody asks for {url}");
+            p.settle();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// A guest of the page, a frame of its own and one in a sandbox.
+const STAYING: [(&str, &str); 3] = [("a.test", ""), ("b.test", ""), ("a.test", "sandbox='allow-scripts'")];
+
+#[test]
+fn a_frame_keeps_its_document_until_the_answer() {
+    for (host, attrs) in STAYING {
+        let gate = Gate::default();
+        let w = framing("", &format!("<script>let loads = 0</script><iframe {attrs} id=f onload=loads++ src=http://{host}/old></iframe>"), places(gate.clone()));
+        let what = format!("{host} {attrs}");
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            let origin = if attrs.is_empty() { format!("http://{host}") } else { "null".to_owned() };
+            p.until("heard.splice(0).join(';')", &format!("{origin} here /old"));
+            p.until("loads", "1");
+            let says = |p: &mut Page, js: &str, want: &str| {
+                p.eval(&format!("f.contentWindow.postMessage(`{js}`, '*'); 0"));
+                p.until("heard.join(';')", &format!("{origin} {want}"));
+                p.eval("heard.length = 0");
+            };
+            // Nothing to be shown: everything stays as it is.
+            for place in ["none", "file"] {
+                p.eval(&format!("f.src = 'http://{host}/{place}'; 0"));
+                w.asked(p, &format!("http://{host}/{place}"));
+                p.linger();
+                says(p, "ping", "pong /old");
+                let saves = p.updates.iter().filter(|u| matches!(u, Update::Save(_))).count();
+                assert_eq!(saves, usize::from(place == "file" && attrs.is_empty()), "{what} {place}");
+                p.updates.clear();
+            }
+            assert_eq!(p.eval("loads"), "1", "{what}");
+            // As long as the answer is on its way, the old one asks and hears,
+            // by its own rules.
+            p.eval(&format!("f.src = 'http://{host}/slow'; 0"));
+            w.asked(p, &format!("http://{host}/slow"));
+            if attrs.is_empty() {
+                says(p, "fetch('/part').then(r => r.text()).then(tell)", "part");
+                let part = w.asked(p, &format!("http://{host}/part"));
+                assert_eq!(part.header("referer"), format!("http://{host}/"), "{what}");
+            }
+            says(p, "fetch('http://c.test/part').catch(() => tell('refused'))", "refused");
+            p.linger();
+            says(p, "ping", "pong /old");
+            assert!(w.outside.urls().iter().all(|u| !u.contains("c.test") && !u.contains("bye")));
+            assert_eq!(p.eval("loads"), "1", "{what}");
+            gate.open();
+            p.until("heard.join(';')", &format!("{origin} here /slow"));
+            w.ended(p);
+            p.until("loads", "2");
+            // What came to nothing is not in the history.
+            p.eval("heard.length = 0; f.contentWindow.postMessage('history.back()', '*'); 0");
+            p.until("heard.join(';')", &format!("{origin} here /old"));
+            w.ended(p);
+            // Something that may not be shown is an answer too.
+            p.eval(&format!("heard.length = 0; f.src = 'http://{host}/refuses'; 0"));
+            p.until("loads", "4");
+            w.ended(p);
+            p.eval("f.contentWindow.postMessage('ping', '*'); 0");
+            p.linger();
+            assert_eq!(p.eval("heard.join(';')"), "", "{what}");
+        });
+    }
+}
+
+#[test]
+fn a_frame_without_an_answer_holds_nobody() {
+    for (host, attrs) in STAYING {
+        let gate = Gate::default();
+        let body = format!("<script>let loads = 0</script><iframe id=e onload=loads++ src=http://{host}/none></iframe><iframe {attrs} id=f src=http://{host}/old></iframe>");
+        let w = framing("", &body, places(gate.clone()));
+        let began = Instant::now();
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            // The first one has no document, and is no reason to wait.
+            p.until("document.readyState + loads", "complete0");
+            p.eval(&format!("f.src = 'http://{host}/slow'; 0"));
+            w.asked(p, &format!("http://{host}/slow"));
+            // What is asked for later counts, whoever asks, and only the last.
+            p.eval("for (let i = 0; i < 10000; i++) f.contentWindow.location = '/late?' + i; f.contentWindow.location = 'http://b.test/other'; 0");
+            p.until("heard.at(-1)", if attrs.is_empty() { "http://b.test here /other" } else { "null here /other" });
+            p.linger();
+            let asked = w.outside.urls();
+            assert!(asked.len() < 20, "{asked:?}");
+            // The document that is still there leads itself elsewhere, then the
+            // page has the last word.
+            p.eval("heard.length = 0; f.contentWindow.postMessage(`location = 'http://b.test/slow'`, '*'); 0");
+            w.asked(p, "http://b.test/slow");
+            p.eval(&format!("f.src = 'http://{host}/last'; 0"));
+            p.until("String(heard.at(-1)).slice(-10)", "here /last");
+            p.eval(&format!("f.src = 'http://{host}/slow'; 0"));
+            w.asked(p, &format!("http://{host}/slow"));
+        });
+        assert!(began.elapsed() < Duration::from_secs(8), "{host} {attrs}: {:?}", began.elapsed());
+        gate.open();
+    }
+}
+
+/// A new request ends the old one, but not a file or a document whose body is
+/// still coming.
+#[test]
+fn a_document_that_stays_loads_to_its_end() {
+    let gate = Gate::default();
+    let held = gate.clone();
+    let w = framing("", "<script>let loads = 0</script><iframe id=f onload=loads++ src=http://b.test/first></iframe>", move |r| match r.url.rsplit('/').next().unwrap() {
+        "first" => html("", &tells(&format!("document.write('<p>x'); {LIVELY}; location = '/none'; </script><script src=/late.js></script><script>"))),
+        "none" => (204, String::new(), String::new()),
+        _ => {
+            held.pass();
+            open_to_all("text/javascript", "tell('ran')")
+        }
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        w.asked(p, "http://b.test/none");
+        p.linger();
+        assert_eq!(p.eval("document.readyState + loads"), "interactive0");
+        gate.open();
+        p.until("heard.join(';')", "http://b.test here /first;http://b.test ran");
+        p.until("document.readyState + loads", "complete1");
+    });
+}
+
 /// A policy that script adds is for all that is asked for afterwards, by
 /// whatever way; what was here before stays. Without it, all of that comes.
 #[test]

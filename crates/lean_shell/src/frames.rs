@@ -596,7 +596,8 @@ impl Frames {
             (Ok(near), Some(i)) => self.list[i].near = Some(Box::new(near)),
             (Ok(near), None) => self.dying.push(near),
             (Err(Leave { birth, state, next: Some(next) }), Some(i)) if !birth.mail.is_ended() => {
-                self.show(i, birth, state, next);
+                birth.mail.set_near(false);
+                self.spawn(i, move || child::live_on(birth, state, next));
             }
             (Err(_), Some(i)) => {
                 // There is nothing to wait for.
@@ -731,7 +732,8 @@ impl Frames {
             }
         }
         for (index, handed) in late {
-            self.spawn(index, move || child::live_after(*handed));
+            let (birth, state, here) = handed.split();
+            self.spawn(index, move || child::live_on(birth, state, here));
         }
         any
     }
@@ -756,7 +758,8 @@ impl Frames {
     /// Whether `load` of the document has to wait for a frame.
     pub fn is_loading(&self) -> bool {
         !self.loads.is_empty() || self.list.iter().any(|f| {
-                f.mail.as_ref().is_some_and(|m| m.status().loads == 0 || m.status().loads != f.status.loads)
+                let status = f.mail.as_ref().map(|m| m.status());
+                status.is_some_and(|s| s.loads == 0 && !s.settled || s.loads != f.status.loads)
             })
     }
 
