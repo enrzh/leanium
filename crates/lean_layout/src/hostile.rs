@@ -731,3 +731,14 @@ fn very_many_lines_of_subgrids() {
     assert_eq!((p.rect("v").x, p.rect("v").width), (30.0, 7_969.0));
     assert_eq!(p.rect("a").width, p.rect("z").width);
 }
+
+/// Lines that a page asks for end at 1,000, but not the tracks that there are.
+#[test]
+fn stand_ins_behind_a_thousand_tracks() {
+    let html = "<div style='display:grid-lanes;width:0;\
+                grid-template-columns:repeat(1000,auto) repeat(500,auto)'>\
+                <div style='display:grid;grid-template-columns:subgrid'>\
+                <b style='width:7px'></b></div>\
+                <b id=x style='grid-column:-2'></b></div>";
+    assert_eq!(page(html).rect("x").x, 1_499.0 * 7.0);
+}

@@ -174,7 +174,7 @@ fn keep_inside(line: &mut Line<taffy::GridPlacement<Name>>, lines: &Lines, areas
     };
     let z = z.clamp(1, n.max(1));
     let a = a.clamp(0, z - 1);
-    let to = |v: i32| crate::flex::placement(&GridLine::Line(v + 1));
+    let to = |v: i32| line_at(v + 1);
     *line = Line {
         start: to(a),
         end: to(z),
@@ -190,6 +190,13 @@ pub struct Axis {
     /// Start and end of each track.
     tracks: Vec<Line<f32>>,
     names: Vec<Vec<Name>>,
+}
+
+/// A line that is known to be there, counted from 1 or backwards from -1. Those
+/// that a page asks for end at 1,000, but there can be more tracks.
+fn line_at(n: i32) -> taffy::GridPlacement<Name> {
+    let most = i16::MAX as i32;
+    taffy::GridPlacement::Line((n.clamp(-most, most) as i16).into())
 }
 
 impl Axis {
@@ -211,10 +218,10 @@ impl Axis {
         }
     }
 
-    /// A line as it is written in CSS.
-    fn line(&self, i: usize) -> GridLine {
+    /// A line that exists, for an item.
+    fn line(&self, i: usize) -> taffy::GridPlacement<Name> {
         let at = i as i32 - self.before as i32;
-        GridLine::Line(match at {
+        line_at(match at {
             0.. => at + 1,
             _ => at - self.explicit as i32 - 1,
         })
@@ -751,8 +758,8 @@ impl Engine<'_> {
             items.pin(|i, s| {
                 let Some(at) = found.slots.get(i) else { return };
                 let line = |a: &Axis, at: (usize, usize)| Line {
-                    start: crate::flex::placement(&a.line(at.0)),
-                    end: crate::flex::placement(&a.line(at.1)),
+                    start: a.line(at.0),
+                    end: a.line(at.1),
                 };
                 s.grid_row = line(&found.rows, at.rows);
                 s.grid_column = line(&found.columns, at.columns);
@@ -937,7 +944,7 @@ impl Engine<'_> {
                 true => (&mut s.grid_row, slot.rows),
                 false => (&mut s.grid_column, slot.columns),
             };
-            let to = |v: usize| crate::flex::placement(&GridLine::Line(v as i32 + 1));
+            let to = |v: usize| line_at(v as i32 + 1);
             let free = |l: &taffy::GridPlacement<Name>| {
                 use taffy::GridPlacement as At;
                 matches!(l, At::Auto | At::Span(_) | At::NamedSpan(..))
@@ -1459,8 +1466,8 @@ impl Engine<'_> {
 
     fn haunt(&self, ghost: Ghost, at: (usize, usize), axis: &Axis, k: usize, to: &mut Items) {
         let line = |at: (usize, usize)| Line {
-            start: crate::flex::placement(&axis.line(at.0)),
-            end: crate::flex::placement(&axis.line(at.1)),
+            start: axis.line(at.0),
+            end: axis.line(at.1),
         };
         let mut s = Style {
             align_self: Some(crate::flex::items(Align::Start)),
