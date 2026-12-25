@@ -906,7 +906,7 @@ impl Frames {
         } else if self.seat.me == TOP {
             return Some((to, step));
         } else {
-            self.seat.group.leave(to);
+            self.seat.group.leave(self.seat.me, self.seat.document, to);
         }
         None
     }

@@ -483,3 +483,33 @@ fn a_thread_that_ends_does_not_enter_an_empty_frame() {
     }
     assert!(late.is_empty(), "the empty frame is that of b.test after waits of {late:?} ms");
 }
+
+/// A document in a removed frame still runs, and has led the page elsewhere
+/// before that; or it does so while it says its last words.
+#[test]
+fn a_document_that_was_removed_does_not_lead_the_page() {
+    let leaves = |p: &mut Page| p.updates.iter().any(|u| matches!(u, Update::Navigate { .. }));
+    for how in ["top.location = '/led'; for (;;);", "addEventListener('pagehide', () => { top.location = '/led' }); tell('set')"] {
+        let (client, _) = serve(&framed("src=http://b.test/old"));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            // One of the page's origin, which may lead it without a click.
+            p.say("const i = document.createElement('iframe'); i.src = 'http://a.test/inner'; document.body.append(i)");
+            p.until("heard.at(-1)", "http://a.test /inner here");
+            p.eval(&format!("f.contentWindow[0].postMessage({how:?}, '*'); 0"));
+            p.live(150);
+            assert!(!leaves(p), "{how}");
+            p.eval("f.remove(); 0");
+            p.live(500);
+            assert!(!leaves(p), "{how}");
+        });
+    }
+    // One that is there may.
+    let (client, _) = serve(&framed("src=http://a.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.say("top.location = '/led'");
+        p.live(500);
+        assert!(leaves(p));
+    });
+}

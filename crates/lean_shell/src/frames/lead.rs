@@ -96,13 +96,16 @@ impl<'a> Asker<'a> {
     }
 
     /// The lead, if it may. A document that is not there any more, or is just
-    /// saying its last words, does not lead the frame that it was in.
+    /// saying its last words, leads nobody.
     pub fn lead(&self, whom: Whom, mut to: Navigation, step: Step, needs_touch: bool) -> Option<Lead> {
         to.touched = to.touched.filter(|_| !self.empty).or(self.touched);
         if !self.may_lead(whom, needs_touch) {
             return None;
         }
         let group = &self.seat.group;
+        if !group.is_there(self.seat.me, self.seat.document) {
+            return None;
+        }
         let by = match whom {
             Whom::Window(id) if id != TOP => group.inside(self.seat.me, self.seat.document, id),
             _ => None,

@@ -80,6 +80,18 @@ struct Tree {
     away: Option<Navigation>,
 }
 
+impl Tree {
+    /// See [`Group::is_there`].
+    fn is_there(&self, id: u32, own: u64) -> bool {
+        let (mut at, mut own) = (id, own);
+        loop {
+            let Some(m) = self.members.get(&at).filter(|m| m.document() == own) else { return false };
+            let Some(around) = m.around else { return true };
+            (at, own) = (around, m.within);
+        }
+    }
+}
+
 /// A document as others see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Spot {
@@ -418,9 +430,22 @@ impl Group {
         all
     }
 
-    /// Leads the page itself elsewhere.
-    pub fn leave(&self, to: Navigation) {
-        self.lock().away = Some(to);
+    /// Whether the document of `id` with the number `own` is on the page, and all
+    /// that are around it.
+    pub fn is_there(&self, id: u32, own: u64) -> bool {
+        self.lock().is_there(id, own)
+    }
+
+    /// The document of `from` with the number `own` leads the page itself
+    /// elsewhere, if it is still there.
+    pub fn leave(&self, from: u32, own: u64, to: Navigation) {
+        {
+            let mut tree = self.lock();
+            if !tree.is_there(from, own) {
+                return;
+            }
+            tree.away = Some(to);
+        }
         self.ring(TOP);
     }
 
@@ -588,6 +613,34 @@ mod tests {
         asks(Some(7));
         g.remove(a);
         assert_eq!((left().len(), g.inside(a, 8, a), g.inside(inner, 6, a)), (0, Some(0), Some(0)));
+    }
+
+    /// Only who is on the page leads it elsewhere.
+    #[test]
+    fn who_is_gone_does_not_lead_the_page() {
+        let g = Group::default();
+        let show = |id, document| {
+            let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
+            mail.set_document(document);
+            g.set_mail(id, mail.clone());
+            mail
+        };
+        let leads = |id, own| {
+            g.leave(id, own, Navigation::default());
+            g.take_away().is_some()
+        };
+        let a = g.add(TOP, "");
+        let outer = show(a, 5);
+        let inner = g.add(a, "");
+        show(inner, 6);
+        assert!(g.is_there(TOP, 0) && leads(a, 5) && leads(inner, 6));
+        assert!(!leads(inner, 4), "the one before");
+        outer.set_document(7);
+        assert!(leads(a, 7) && !leads(a, 5) && !leads(inner, 6), "the one around it has gone");
+        outer.end();
+        assert!(!leads(a, 7));
+        g.remove(a);
+        assert!(!leads(a, 7) && !leads(inner, 6));
     }
 
     #[test]
