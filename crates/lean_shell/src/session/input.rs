@@ -849,7 +849,7 @@ impl PageSession<'_> {
                 let Engine::Live(l) = &mut self.engine else { return true };
                 let Some(data) = l.js().blob(url.as_str()) else { return true };
                 let touched = self.services.borrow().just_touched();
-                Save::Take(Offer::from(Answer::of(&name, &data.mime, data.bytes, touched)))
+                Save::Take(Offer::from(Answer::of(&name, &data.mime, data.bytes, touched).made_in(&self.security)))
             }
             "http" | "https" | "data" if url.scheme() == "data" || url.origin() == self.page_url.origin() => {
                 Save::Fetch(Navigation { download: Some(name), ..self.navigation(url, None, None, false) })

@@ -38,6 +38,7 @@ mod databases;
 pub mod dialogs;
 pub mod download;
 mod engine;
+pub mod far;
 mod feed;
 mod fonts;
 mod frames;

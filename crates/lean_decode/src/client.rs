@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
+use lean_ipc::control::{greet, Role, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::media::{News, Order, BUILD, MAX_DATA};
-use lean_ipc::{Port, Receiver, SendError};
+use lean_ipc::Port;
 use lean_sys::Decodes;
 
+use crate::far::{is_connected, End, Far};
 use crate::seats::{Listed, Seat};
 
 /// The program, next to this one.
@@ -53,9 +54,7 @@ pub enum Denied {
 pub(crate) struct Live {
     // Before the process, whose number may be given to another one afterwards.
     _listed: Listed,
-    helper: Helper,
-    port: Port,
-    from: Receiver,
+    end: End,
     /// The question under way.
     number: u64,
     /// Pictures that it has drawn.
@@ -88,12 +87,17 @@ pub(crate) fn name(what: Decodes) -> &'static str {
 impl Live {
     /// Starts one and waits until its fence is up. There is no other way to get
     /// anything decoded. If the page has too many, it waits up to `patience` for
-    /// one of them to end.
+    /// one of them to end. In the process of a page the browser starts it, and
+    /// waits as well; the seat here keeps the page from asking for more than it
+    /// gets.
     pub fn start(what: Decodes, patience: Duration) -> Result<Live, Denied> {
         if !cfg!(target_os = "macos") {
             return Err(Denied::Unfit);
         }
         let seat = Seat::take(what, patience).ok_or(Denied::Busy)?;
+        if is_connected() {
+            return Far::start(what).map(|far| Live::with(End::Far(far), seat));
+        }
         match Live::begin(what, seat) {
             Ok(live) => Ok(live),
             Err(why) => {
@@ -117,7 +121,11 @@ impl Live {
         let instance = NUMBER.fetch_add(1, Ordering::Relaxed);
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Media, instance };
         greet(&port, &mut from, &welcome, GREETING).map_err(|e| e.to_string())?;
-        Ok(Live { _listed: seat.list(helper.id()), helper, port, from, number: 0, drawn: 0, site: None, seat })
+        Ok(Live::with(End::Own { helper, port, from }, seat))
+    }
+
+    fn with(end: End, seat: Seat) -> Live {
+        Live { _listed: seat.list(end.id()), end, number: 0, drawn: 0, site: None, seat }
     }
 
     /// For the pictures of a site.
@@ -126,7 +134,7 @@ impl Live {
     }
 
     pub fn id(&self) -> u32 {
-        self.helper.id()
+        self.end.id()
     }
 
     /// The number of the next question.
@@ -137,19 +145,7 @@ impl Live {
 
     /// Sends, and waits for room until `end`. After `None` this must go.
     pub fn send(&self, end: Instant, order: Order) -> Option<()> {
-        let message: FromBrowser<Order> = Sent::Own(order);
-        loop {
-            match self.port.send(self.number, &message) {
-                Ok(()) => return Some(()),
-                Err(SendError::Full) => {
-                    let left = end.saturating_duration_since(Instant::now());
-                    if left.is_zero() || !self.port.flush(left) {
-                        return None;
-                    }
-                }
-                Err(_) => return None,
-            }
-        }
+        self.end.send(end, self.number, order)
     }
 
     /// Sends bytes whose number was told before.
@@ -160,10 +156,19 @@ impl Live {
     /// The next message about the question. After `None` this must go: it is too
     /// late, the process has ended, or it has said something wrong.
     pub fn next(&mut self, end: Instant) -> Option<News> {
-        let message = self.from.next_until::<FromHelper<News>>(Some(end)).ok()??;
-        match message.message {
-            Sent::Own(news) if message.about == self.number => Some(news),
-            _ => None,
+        self.end.next(Some(end)).filter(|(number, _)| *number == self.number).map(|(_, news)| news)
+    }
+
+    /// The same about any question and whenever it comes, for who passes it on.
+    pub fn hear(&mut self) -> Option<(u64, News)> {
+        self.end.next(None)
+    }
+
+    /// The way to a process of this one.
+    pub fn port(&self) -> Option<Port> {
+        match &self.end {
+            End::Own { port, .. } => Some(port.clone()),
+            End::Far(_) => None,
         }
     }
 
@@ -296,10 +301,11 @@ pub(crate) fn spare(site: &str) -> Option<Live> {
 }
 
 /// Keeps it for the next picture of its site. Only for one that has done what it
-/// should.
+/// should. Not in the process of a page: the browser could not end it for another
+/// page that needs the seat.
 pub(crate) fn keep(mut live: Live) {
     live.drawn += 1;
-    if live.drawn >= PICTURES || live.site.is_none() {
+    if live.drawn >= PICTURES || live.site.is_none() || is_connected() {
         return;
     }
     let mut all = lock(&ALL);

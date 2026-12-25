@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use lean_net::{AddressSpace, Client};
+use lean_net::{AddressSpace, Client, WebSocket, WsFlushed};
 use lean_style::Url;
 
 use super::PageSecurity;
-use crate::session::{FormBody, Navigation};
+use crate::session::Navigation;
 
 /// A document, as the browser knows it.
 #[derive(Clone)]
@@ -40,21 +40,8 @@ impl Judge {
         self.security.space()
     }
 
-    /// Where the page wants to go, with the document as the one that leads
-    /// there. `None` for an address that a page does not lead to.
-    pub fn navigation(&self, url: &str, post: Option<(String, Vec<u8>)>, form: bool) -> Option<Navigation> {
-        let to = Url::parse(url).ok()?;
-        if !matches!(to.scheme(), "http" | "https") && to.as_str() != "about:blank" {
-            return None;
-        }
-        // Nothing but a form has a body.
-        let initiator = if form || post.is_some() { self.security.as_form_initiator() } else { self.security.as_initiator() };
-        let post = post.map(|(kind, bytes)| FormBody { kind, bytes, files: Vec::new() });
-        Some(Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() })
-    }
-
-    /// What a link with `download` wants to have saved, under the rules that the
-    /// page itself goes by. `None` if it may not.
+    /// What a link with `download` in it wants to have saved, under the rules that
+    /// the page itself goes by. `None` if it may not.
     pub fn download(&self, url: &str, name: String) -> Option<Navigation> {
         let to = Url::parse(url).ok()?;
         let own = matches!(to.scheme(), "http" | "https") && to.origin() == self.security.url().origin();
@@ -74,5 +61,16 @@ impl Judge {
     /// `history.pushState`.
     pub fn may_rename(&self, url: &str) -> bool {
         Url::parse(url).is_ok_and(|to| self.security.origin().is_origin_of(&to))
+    }
+
+    /// Connects a WebSocket for the document, with its origin, its cookies and
+    /// what its policies and its network allow. `wake` is called when there is
+    /// something to look at.
+    pub fn socket(&self, url: &str, protocols: Vec<String>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<WebSocket, String> {
+        // The page hears of refusals in its own process, not here.
+        let mut request = self.security.silent().socket_request(self.client.profile(), url, protocols)?;
+        let left = wake.clone();
+        request.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
+        self.client.websocket(request, Some(wake)).map_err(|e| e.to_string())
     }
 }

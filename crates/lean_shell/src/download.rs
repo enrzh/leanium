@@ -23,6 +23,7 @@ use lean_net::{
 use lean_style::Url;
 
 use crate::arrive::{Incoming, Kind};
+use crate::security::{document_of, PageSecurity};
 use crate::session::Navigation;
 
 /// Something that a page or the user wants to be saved.
@@ -74,6 +75,9 @@ pub struct Answer {
     name: String,
     typed: bool,
     touched: Option<Instant>,
+    /// Of what script has made: the number of its document, see
+    /// [`document`](Self::document).
+    document: Option<u32>,
     head: Response,
     total: Option<u64>,
     /// For another try. The answer to a form has none.
@@ -107,6 +111,7 @@ impl Answer {
             name,
             typed: to.initiator.is_none(),
             touched: to.touched,
+            document: None,
             total,
             request: (request.method == "GET").then_some(request),
             head,
@@ -123,7 +128,18 @@ impl Answer {
             name => lean_net::safe_file_name(name),
         };
         let head = Response { status: 200, headers: Vec::new(), body: Vec::new(), final_url: String::new(), mime, charset: None };
-        Answer { name, typed: false, touched, head, total, request: None, incoming: Incoming::of(bytes, Kind::Html) }
+        Answer { name, typed: false, touched, document: None, head, total, request: None, incoming: Incoming::of(bytes, Kind::Html) }
+    }
+
+    /// Notes which document has made it.
+    pub(crate) fn made_in(self, page: &PageSecurity) -> Answer {
+        Answer { document: document_of(page), ..self }
+    }
+
+    /// In a page process: the number by which the browser knows the document that
+    /// has made it, `None` if it knows none that may speak for that.
+    pub fn document(&self) -> Option<u32> {
+        self.document
     }
 
     /// Its name, type and bytes, if they are all here already, as with

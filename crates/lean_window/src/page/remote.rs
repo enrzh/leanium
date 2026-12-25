@@ -5,13 +5,33 @@
 //! a [`Scene`] like those of a page in this process.
 //!
 //! What a page loads it asks for here, see `lean_ipc::want`: `Judge::fetch`
-//! does the checks with what the browser knows of the document. That includes the
+//! does the checks with what the browser knows of the document that asks, that of
+//! the tab or of a frame in it (`lean_shell::security::Documents`). That includes the
 //! policies from its `<meta>` elements, once the page process has told of them;
 //! one that is taken over before that never does, see `lean_shell::security`.
+//! WebSockets, decoders and loudspeakers are in `help`.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, controls of players, full screen, frames that load,
-//! web sockets, answers that arrive in parts, freezing and memory figures.
+//! that are fixed or stick, controls of players, full screen, answers that arrive
+//! in parts, freezing and memory figures.
+//!
+//! What a frame asks of the user goes by the record of its own document: dialogs,
+//! what it saves, forms with files. A document in the page with an origin like no
+//! other (`srcdoc` in a sandbox, `data:`) has none, so it gets no dialogs, saves
+//! nothing and loads nothing. In a frame, a form with files cannot be sent to
+//! that frame, and an answer that is a file is not saved.
+//!
+//! Frames of the site of the page live in its process. One of another site
+//! stays empty, which is noted on `stderr` once for a page: its bytes never get
+//! into that process, and there is no other one for it yet. That one would be
+//! started here by `Documents`, with a `Process` of its own; what is missing is
+//!
+//! * where the frame is in the page, and what covers it, with each layout, so
+//!   that its rows go over those of the page and clicks to the right process;
+//! * the focus, scrolling that goes on in the page around it, and its size;
+//! * letters (`postMessage`) between the processes, on which the browser writes
+//!   the origin, and `window.length`, `parent`, `top` and names across them;
+//! * leading such a frame elsewhere, or the page from it.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
@@ -49,9 +69,10 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::session::Key;
-use lean_shell::security::Judge;
+use lean_shell::security::{Documents, Judge};
 use lean_shell::session::Mods;
 
+use super::help::Help;
 use super::*;
 use crate::hand;
 
@@ -98,14 +119,21 @@ fn window(v: Viewport) -> Window {
 }
 
 /// Reads what the page process says and wakes the thread of the page.
-fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Up)>, mailbox: Arc<Mailbox>) {
+fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Up)>, mailbox: Arc<Mailbox>, mut help: Help) {
     while let Ok(Some(envelope)) = from.next::<FromHelper<Up>>() {
         match envelope.message {
-            Sent::Own(message) => {
-                if to.send((envelope.about, message)).is_err() {
-                    return;
+            Sent::Own(message) => match help.take(envelope.about, message) {
+                Ok(None) => continue,
+                Ok(Some(message)) => {
+                    if to.send((envelope.about, message)).is_err() {
+                        return;
+                    }
                 }
-            }
+                Err(why) => {
+                    eprintln!("leanium-window: a page process is not heard any more: {why}");
+                    break;
+                }
+            },
             Sent::Control(Control::Stop | Control::Grant(_) | Control::Cancel) => continue,
         }
         mailbox.lock().news = true;
@@ -157,9 +185,10 @@ struct Process {
     leaving: bool,
     /// Questions that the user has not answered.
     asking: Arc<AtomicUsize>,
-    /// What the browser knows of the document, and its requests under way, which
+    /// What the browser knows of the documents in the process. Requests under way
     /// keep the policies that they have begun with.
-    judge: Arc<Judge>,
+    documents: Arc<Documents>,
+    /// How many of those there are.
     loading: Arc<AtomicUsize>,
     /// What the page has asked the user for.
     desk: desk::Desk,
@@ -183,8 +212,12 @@ impl Process {
         greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
         let (to, queue) = mpsc::sync_channel(QUEUE);
         let theirs = mailbox.clone();
+        let documents = Arc::new(Documents::new(judge));
+        let tells = port.clone();
+        let help = Help::new(documents.clone(), move |about, message| send(&tells, about, message).is_ok());
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(128 << 10);
-        thread.spawn(move || read(from, to, theirs)).map_err(told)?;
+        // What it starts works for this page.
+        thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
         Ok(Process {
             _helper: helper,
             port,
@@ -195,7 +228,7 @@ impl Process {
             used: false,
             leaving: false,
             asking: Arc::default(),
-            judge: Arc::new(judge),
+            documents,
             loading: Arc::default(),
             desk: desk::Desk::default(),
         })
@@ -246,7 +279,6 @@ impl Process {
         match message {
             (_, Up::Ask(question)) => self.consent(question)?,
             (about, Up::Want(want)) => self.fetch(about, want)?,
-            (_, Up::Meta(meta)) => Arc::make_mut(&mut self.judge).restrict(&meta),
             (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,
             (_, Up::Saved(saved)) => self.desk.save(saved)?,
             other => return Ok(Some(other)),
@@ -278,11 +310,11 @@ impl Process {
         if self.loading.load(Ordering::Acquire) >= REQUESTS {
             return self.send(about, Down::Refused("too many requests at once".into()));
         }
-        let (judge, port, loading, mailbox) = (self.judge.clone(), self.port.clone(), self.loading.clone(), self.mailbox.clone());
+        let (documents, port, loading, mailbox) = (self.documents.clone(), self.port.clone(), self.loading.clone(), self.mailbox.clone());
         loading.fetch_add(1, Ordering::AcqRel);
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
-            let _ = match judge.fetch(want) {
+            let _ = match documents.fetch(want) {
                 Ok((got, body)) => send(&port, about, Down::Got(got))
                     .and_then(|()| body.chunks(MAX_PIECE).try_for_each(|piece| send(&port, about, Down::Piece(piece.to_vec())))),
                 Err(why) => send(&port, about, Down::Refused(why)),
@@ -479,7 +511,8 @@ impl Remote<'_> {
             }
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
-            Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(_) => {}
+            Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
+            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) => {}
             Up::Favor(favor) => {
                 if let Some(event) = self.favor(about, favor)? {
                     post.send(event);
@@ -498,8 +531,8 @@ impl Remote<'_> {
     fn weigh(&mut self, about: u64, tell: Tell) -> Option<Update> {
         Some(match tell {
             Tell::Listens(bits) => Update::Listens(hand::listens(bits)),
-            Tell::Navigate { url, post, form, new_tab, replace, refresh } => {
-                let mut to = self.process.judge.navigation(&url, post, form)?;
+            Tell::Navigate { url, post, form, new_tab, replace, refresh, by } => {
+                let mut to = self.process.documents.navigation(by, &url, post, form, new_tab)?;
                 to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
                 if refresh {
                     to.refreshes = if self.process.used { 1 } else { self.refreshes.saturating_add(1) };
@@ -509,10 +542,10 @@ impl Remote<'_> {
                 }
                 Update::Navigate { to, new_tab, replace }
             }
-            Tell::Reload => Update::Reload(self.process.judge.space()),
+            Tell::Reload => Update::Reload(self.process.documents.first().space()),
             Tell::Travel(delta) => Update::Travel(delta.clamp(-100, 100)),
             Tell::SameDocument { url, state, push } => {
-                self.process.judge.may_rename(&url).then_some(Update::SameDocument { url, state, push })?
+                self.process.documents.first().may_rename(&url).then_some(Update::SameDocument { url, state, push })?
             }
             Tell::Title(title) => Update::Title(title),
             Tell::Hover { cursor, link } => Update::Hover { cursor: hand::cursor(cursor), link },

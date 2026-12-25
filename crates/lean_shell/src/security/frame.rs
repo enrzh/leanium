@@ -125,7 +125,7 @@ impl Embedding {
     pub fn made_by(self, maker: &PageSecurity, stranger: Option<&Url>) -> Embedding {
         let mut by = maker.clone();
         if let Some(url) = stranger {
-            (by.url, by.origin, by.local) = (url.clone(), Origin::opaque(), false);
+            (by.url, by.origin, by.local, by.document) = (url.clone(), Origin::opaque(), false, None);
         }
         let mut shown = by.twin();
         shown.confine(&self.framing.sandbox);
@@ -134,6 +134,22 @@ impl Embedding {
         // That was all there is to ask, see `enclose`.
         let fullscreen = Grant::new(Some("fullscreen *"), false, &by.origin, || None);
         Embedding { by, framing: self.framing, fullscreen }
+    }
+
+    /// The same frame in these sandboxes too.
+    pub(super) fn within(mut self, sandboxes: &Confinement) -> Embedding {
+        Arc::make_mut(&mut self.framing).sandbox.extend(sandboxes.policies().iter().cloned());
+        self
+    }
+
+    /// What takes something away from what the frame shows: what each allows.
+    pub(super) fn sandbox_words(&self) -> Vec<String> {
+        self.framing.sandbox.iter().filter_map(Policy::sandbox_words).collect()
+    }
+
+    /// The number of the document that the frame is in.
+    pub(super) fn document_around(&self) -> Option<u32> {
+        self.by.document
     }
 
     /// Whether a sandbox takes something away from what the frame shows.
@@ -341,6 +357,8 @@ impl PageSecurity {
         }
         if !self.origin.is_opaque() && self.is_sandboxed("allow-same-origin") {
             self.origin = Origin::opaque();
+            // The browser knows it with its origin.
+            self.document = None;
         }
     }
 

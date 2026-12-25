@@ -10,12 +10,15 @@
 
 use std::sync::OnceLock;
 
+use lean_ipc::frame_want::{Framed, MAX_SANDBOX, MAX_SANDBOXES, UNKNOWN};
 use lean_js::{FetchCache, FetchRedirect};
 use lean_net::Response;
 use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT, MAX_SMALL, MAX_URL};
 
 use super::*;
+use crate::security::frame::Embedding;
 use crate::security::Judge;
+use crate::session::Navigation;
 
 /// Longest a request may take.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -49,15 +52,15 @@ fn of<T: Copy>(all: &[T], code: u8) -> Result<T, String> {
 /// Asks the browser, and waits for what it says: the head and the body.
 type Ask = Box<dyn Fn(Want) -> Result<(Got, Vec<u8>), String> + Send + Sync>;
 
-/// One process shows one document.
-static BROKER: OnceLock<(Origin, Ask)> = OnceLock::new();
+/// One process has one browser.
+static BROKER: OnceLock<Ask> = OnceLock::new();
 
 impl Judge {
     /// For a process without a network: the requests of this document, and of
-    /// what has the same origin, go to `ask` from now on.
+    /// those in it, go to `ask` from now on.
     pub fn fetch_through(&self, ask: impl Fn(Want) -> Result<(Got, Vec<u8>), String> + Send + Sync + 'static) {
         // The first one stays.
-        let _ = BROKER.set((self.security.origin.clone(), Box::new(ask)));
+        let _ = BROKER.set(Box::new(ask));
     }
 
     /// In the browser: fetches what the page process of this document wants,
@@ -78,6 +81,11 @@ impl Judge {
             request.method = want.method;
             request.headers = want.headers;
             request.body = want.body;
+        }
+        // A player asks for a file in parts, and for nothing else.
+        if destination == Destination::Media {
+            let part = want.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range"));
+            request.headers = part.and_then(|(_, range)| one_range(range)).map(|r| ("Range".to_owned(), r)).into_iter().collect();
         }
         match destination {
             Destination::Module | Destination::Font if request.mode == RequestMode::NoCors => request.mode = RequestMode::Cors,
@@ -127,9 +135,17 @@ impl Judge {
             redirected,
             exposed,
             length: response.body.len() as u32,
+            shown: None,
         };
         Ok((got, response.body))
     }
+}
+
+/// `bytes=N-M` as it is sent, `None` if it is anything else.
+fn one_range(range: &str) -> Option<String> {
+    let (from, to) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let (from, to) = (from.parse::<u64>().ok()?, to.parse::<u64>().ok()?);
+    (from <= to).then(|| format!("bytes={from}-{to}"))
 }
 
 /// What a page process has to know of a response that the page cannot read:
@@ -184,6 +200,52 @@ pub(super) fn installed() -> bool {
     BROKER.get().is_some()
 }
 
+/// In the page process: the number by which the browser knows a document, `None`
+/// if it knows none that may speak for it.
+pub(crate) fn document_of(page: &PageSecurity) -> Option<u32> {
+    BROKER.get().and(page.document)
+}
+
+/// In a page process: has the browser fetch the document of a frame, if that is
+/// on the web. What the page around it says is asked here once more, as the
+/// page hears of it here and `<meta>` policies count.
+pub(crate) fn ask_for_frame(client: &Client, frame: &Embedding, url: &Url, to: &Navigation) -> Option<Result<(Got, Vec<u8>), String>> {
+    let ask = BROKER.get().filter(|_| matches!(url.scheme(), "http" | "https"))?;
+    let answer = || -> Result<(Got, Vec<u8>), String> {
+        let led = to.initiator.as_ref();
+        // Where others lead the frame is not for the page around it to know.
+        let quiet = !led.is_some_and(|by| !by.rewritten && frame.is_led_by(&by.origin));
+        let mut url = url.clone();
+        if quiet { frame.silent().admit(client.profile(), &mut url, None)? } else { frame.admit(client.profile(), &mut url, None)? }
+        let rules = led.and_then(|by| by.form.as_ref());
+        if rules.is_some_and(|r| !r.policies.iter().all(|p| p.allows_form_action(&url, &r.origin, false))) {
+            return Err("the content security policy of the page forbids sending the form there (form-action)".into());
+        }
+        let around = frame.document_around().ok_or("a document in the page with an origin like no other cannot have frames yet")?;
+        let sandbox = frame.sandbox_words();
+        let post = to.post.as_ref();
+        let long = url.as_str().len() > MAX_URL
+            || sandbox.len() > MAX_SANDBOXES
+            || sandbox.iter().any(|words| words.len() > MAX_SANDBOX)
+            || post.is_some_and(|body| !body.files.is_empty() || body.bytes.len() > MAX_SENT || body.kind.len() > MAX_SMALL);
+        if long {
+            return Err("the request is too large to be sent from here".into());
+        }
+        let led_by = led.map_or(around, |by| by.document.unwrap_or(UNKNOWN));
+        ask(Want {
+            url: url.into(),
+            method: if post.is_some() { "POST" } else { "GET" }.into(),
+            headers: post.map(|body| ("Content-Type".to_owned(), body.kind.clone())).into_iter().collect(),
+            body: post.map(|body| body.bytes.clone()).unwrap_or_default(),
+            document: around,
+            frame: Some(Framed { sandbox, led_by, form: rules.is_some() }),
+            ..Want::default()
+        })
+    };
+    // The page hears of it as of any frame that stays empty.
+    Some(answer())
+}
+
 /// Has the browser make a request. The rules that only the page process knows,
 /// what a frame or a worker has set for itself among them, are applied here, in
 /// the same order as in [`super::run`]. The browser judges all of it once more by
@@ -198,12 +260,12 @@ pub(super) fn through(
     (timeout, max_bytes): (Duration, usize),
     sink: Option<&mut dyn FnMut(Part) -> bool>,
 ) -> Result<SubresourceResponse, Failure> {
-    let Some((origin, ask)) = BROKER.get() else { return refuse("there is no network") };
-    // The browser judges by the document of the tab. A frame with another
-    // origin must not borrow it.
-    if page.origin != *origin {
-        return refuse("frames of another origin cannot load yet");
-    }
+    let Some(ask) = BROKER.get() else { return refuse("there is no network") };
+    // The browser judges by the document that it knows. One with another origin
+    // must not borrow that.
+    let Some(document) = page.document else {
+        return refuse("a document in the page with an origin like no other cannot load yet");
+    };
     // Upgraded here, too, as the policies are asked about what it becomes.
     // The client here has no profile, so it does not know which hosts want it.
     let mut url = request.url.clone();
@@ -237,13 +299,16 @@ pub(super) fn through(
         nonce: request.nonce.clone(),
         parser_inserted: request.parser_inserted,
         of_sheet: request.of_sheet,
-        // The browser may not know that of the document, if a `<meta>` has set it.
+        // Always said: the browser is not told of one that a `<meta>` loosens, nor
+        // of that of a document in this one.
         referrer_policy: code(&POLICIES, &request.referrer_policy.unwrap_or(page.referrer_policy)) + 1,
         referrer: options.referrer.clone(),
         cache: code(&CACHES, &options.cache),
         redirect: code(&REDIRECTS, &options.redirect),
         timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
         max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
+        document,
+        frame: None,
     };
     let (got, body) = ask(want).map_err(Failure::Network)?;
     let tainting = of(&TAINTINGS, got.tainting).map_err(Failure::Network)?;
@@ -360,6 +425,31 @@ mod tests {
             let why = judge.fetch(want(url)).unwrap_err();
             assert!(why.contains("content security policy"), "{url}: {why}");
         }
+    }
+
+    #[test]
+    fn a_player_asks_for_one_part() {
+        assert_eq!(one_range("bytes=0-99").as_deref(), Some("bytes=0-99"));
+        for odd in ["bytes=9-1", "bytes=0-", "bytes=-5", "bytes=0-1,3-4", "bytes=0-1\r\nCookie: a", "items=0-1"] {
+            assert_eq!(one_range(odd), None, "{odd:?}");
+        }
+    }
+
+    /// The page process may ask for any socket: the browser goes by the policies
+    /// and the address that it knows.
+    #[test]
+    fn sockets_are_judged_by_the_browser() {
+        let socket = |page: &str, policy: &str, to: &str| {
+            let client = std::sync::Arc::new(Client::new(lean_net::ClientConfig::default()));
+            let headers = [("content-security-policy".to_owned(), policy.to_owned())];
+            let security = PageSecurity::new(&Url::parse(page).unwrap(), &headers, None);
+            Judge { security, client }.socket(to, Vec::new(), std::sync::Arc::new(|| ())).err()
+        };
+        // Refused before anything is sent.
+        assert!(socket("http://127.0.0.1:1/", "connect-src 'none'", "ws://127.0.0.1:1/").is_some());
+        assert!(socket("https://a.test/", "", "ws://b.test/").is_some());
+        assert!(socket("http://127.0.0.1:1/", "", "file:///etc/hosts").is_some());
+        assert!(socket("http://127.0.0.1:1/", "connect-src *", "ws://127.0.0.1:1/").is_none());
     }
 
     #[test]

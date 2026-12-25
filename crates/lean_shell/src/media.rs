@@ -29,9 +29,9 @@ use lean_js::{
 };
 use lean_net::{CancelHandle, Client};
 use lean_style::Url;
-use lean_sys::audio::Speaker;
 
 use crate::controls::State;
+use crate::far::speaker::Speaker;
 use crate::film::{Film, Frame};
 use crate::held::Held;
 use crate::mse::Stock;

@@ -260,6 +260,24 @@ fn a_script_waits_for_each_answer() {
     t.titled("true,n,false");
 }
 
+const AROUND: &str = "<title>-</title><script>onmessage = (e) => { document.title = e.data };</script>
+<iframe src=/inner style='display:block;width:300px;height:200px'></iframe>";
+const INNER: &str = "<a href=/data download='mine.txt' style='display:block;width:200px;height:40px'>x</a>
+<script>setTimeout(() => parent.postMessage('said ' + confirm('in a frame'), '*'), 50)</script>";
+
+#[test]
+fn a_frame_asks_and_saves_as_itself() {
+    let (at, _) = serve(&[("/around", AROUND), ("/inner", INNER), ("/data", "the data")]);
+    let mut t = Bench::new("frame");
+    t.b.navigate(&format!("{at}/around"), Instant::now());
+    t.until("the dialog", |b| b.dialog().is_some_and(|d| d.1 == "in a frame"));
+    assert_eq!(t.b.dialog().map(|d| format!("http://{}", d.0)), Some(at));
+    t.key("Enter");
+    t.titled("said true");
+    t.click(20.0, 20.0);
+    assert!(t.saved("mine.txt").ends_with(b"the data"));
+}
+
 const LOOPS: &str = "<title>-</title><script>
 setTimeout(() => { for (let i = 0; i < 100; i++) alert('again'); document.title = 'out'; }, 50);
 </script>";

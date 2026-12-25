@@ -15,14 +15,19 @@
 //!   it are the word of the page process, too. What the browser holds for sure are
 //!   the places that no kind of request may go to, and the upgrade to https; and a
 //!   form that is sent with `GET` can pass for a link;
+//! - a document that comes from the one around it (`srcdoc`, `blob:`) has no record
+//!   of its own in the browser, which judges by that one. What such a document sets
+//!   for itself is only judged in the page process;
 //! - what needs no request (inline script, `eval`, `data:` and `blob:`) is only
 //!   judged in the page process.
 //!
 //! The policies in the headers of the response have none of the first gap: the
 //! browser reads them itself.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use lean_ipc::frame_want::FIRST;
 use lean_ipc::want::{Meta, MAX_META};
 
 use super::{Judge, PageSecurity, ReferrerPolicy};
@@ -32,7 +37,10 @@ use super::{Judge, PageSecurity, ReferrerPolicy};
 const MAX_POLICIES: usize = 64;
 const MAX_BYTES: usize = 256 << 10;
 
-type Tell = Box<dyn Fn(Meta) + Send + Sync>;
+/// Documents of which is remembered what was told. The browser keeps no more.
+const MAX_DOCUMENTS: usize = 512;
+
+type Tell = Box<dyn Fn(u32, Meta) + Send + Sync>;
 
 #[derive(Default)]
 struct Told {
@@ -61,13 +69,13 @@ impl Told {
     }
 }
 
-/// In a page process, which shows one document.
-static BROWSER: OnceLock<(Tell, Mutex<Told>)> = OnceLock::new();
+/// In a page process: its documents by the numbers that the browser gave them.
+static BROWSER: OnceLock<(Tell, Mutex<BTreeMap<u32, Told>>)> = OnceLock::new();
 
 impl Judge {
-    /// For a page process: `tell` hears of the policies that the document sets
-    /// from now on.
-    pub fn tell_policies(&self, tell: impl Fn(Meta) + Send + Sync + 'static) {
+    /// For a page process: `tell` hears of the policies that its documents set
+    /// from now on, with the number of the document.
+    pub fn tell_policies(&self, tell: impl Fn(u32, Meta) + Send + Sync + 'static) {
         // The first one stays.
         let _ = BROWSER.set((Box::new(tell), Mutex::default()));
     }
@@ -93,16 +101,20 @@ impl Judge {
 }
 
 impl PageSecurity {
-    /// Tells the browser of new policies, if this is the document of a page
-    /// process. To be called before they are used. The policies of a frame are
-    /// not those of the document that the browser judges by.
+    /// Tells the browser of new policies, if this is a document of a page process
+    /// that the browser has a record of. To be called before they are used.
     pub(crate) fn tell_browser(&self) {
         let Some((tell, told)) = BROWSER.get() else { return };
-        if self.framing.is_some() || self.inner.is_some() || self.silent {
-            return;
+        let Some(document) = self.document.filter(|_| self.inner.is_none() && !self.silent) else { return };
+        let mut all = told.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= MAX_DOCUMENTS && !all.contains_key(&document) {
+            if let Some(oldest) = all.keys().copied().find(|number| *number != FIRST) {
+                all.remove(&oldest);
+            }
         }
-        let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
-        told.news(self).into_iter().for_each(tell);
+        // Told with the lock, so that another thread does not take for told what is
+        // not on its way.
+        all.entry(document).or_default().news(self).into_iter().for_each(|meta| tell(document, meta));
     }
 }
 
@@ -139,7 +151,7 @@ fn tells_no_more(new: ReferrerPolicy, old: ReferrerPolicy) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::{CspSubject, CspUse};
+    use crate::security::{CspSubject, CspUse, Documents};
     use lean_style::Url;
 
     fn page(url: &str, headers: &[(String, String)]) -> PageSecurity {
@@ -180,14 +192,14 @@ mod tests {
 
     #[test]
     fn forms_go_where_the_page_lets_them() {
-        let mut judge = judge(&[]);
-        judge.restrict(&policy("form-action 'self'"));
+        let all = Documents::new(judge(&[]));
+        all.restrict(FIRST, &policy("form-action 'self'"));
         let post = || Some(("text/plain".to_owned(), Vec::new()));
         let ruled = |to: Option<crate::session::Navigation>| to.unwrap().initiator.unwrap().form.is_some_and(|f| f.policies.len() == 1);
-        assert!(ruled(judge.navigation("https://b.test/", None, true)));
+        assert!(ruled(all.navigation(FIRST, "https://b.test/", None, true, false)));
         // Only a form has a body, whatever is said.
-        assert!(ruled(judge.navigation("https://b.test/", post(), false)));
-        assert!(!ruled(judge.navigation("https://b.test/", None, false)));
+        assert!(ruled(all.navigation(FIRST, "https://b.test/", post(), false, false)));
+        assert!(!ruled(all.navigation(FIRST, "https://b.test/", None, false, false)));
     }
 
     #[test]

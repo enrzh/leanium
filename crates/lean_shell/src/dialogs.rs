@@ -34,6 +34,9 @@ pub struct Question {
     pub again: bool,
     /// It is whether the page may be left, in the browser's words.
     pub leaves: bool,
+    /// In a page process: the number by which the browser knows the document that
+    /// asks, `None` if it knows none that may speak for that.
+    pub document: Option<u32>,
 }
 
 /// What the user says.
@@ -123,22 +126,23 @@ impl Dialogs {
     /// Waits for the answer; true if nobody can be asked.
     pub fn confirm_leave(&self, site: String) -> bool {
         let question = "Leave this page? Changes that you have made may not be saved.";
-        self.wait(DialogKind::Confirm, question, "", site, true).is_none_or(|a| a.accept)
+        self.wait(DialogKind::Confirm, question, "", (site, None), true).is_none_or(|a| a.accept)
     }
 
     /// Asks what a page in another process wants to know, and waits. Dismissed,
     /// with `stop`, if nobody can be asked any more.
     pub fn relay(&self, kind: DialogKind, message: &str, default: &str, site: String) -> Answer {
-        self.wait(kind, message, default, site, false).unwrap_or(Answer { stop: true, ..Answer::default() })
+        self.wait(kind, message, default, (site, None), false).unwrap_or(Answer { stop: true, ..Answer::default() })
     }
 
-    /// Waits for the answer. The text if it was accepted.
-    pub(crate) fn ask(&self, kind: DialogKind, message: &str, default: &str, origin: String) -> Option<String> {
-        self.wait(kind, message, default, origin, false).filter(|a| a.accept).map(|a| a.text)
+    /// Waits for the answer. The text if it was accepted. `by` is who asks, and
+    /// [`Question::document`].
+    pub(crate) fn ask(&self, kind: DialogKind, message: &str, default: &str, by: (String, Option<u32>)) -> Option<String> {
+        self.wait(kind, message, default, by, false).filter(|a| a.accept).map(|a| a.text)
     }
 
     /// `None` if nobody could be asked, or the page has ended meanwhile.
-    fn wait(&self, kind: DialogKind, message: &str, default: &str, origin: String, leaves: bool) -> Option<Answer> {
+    fn wait(&self, kind: DialogKind, message: &str, default: &str, (origin, document): (String, Option<u32>), leaves: bool) -> Option<Answer> {
         let gate = self.0.as_ref()?;
         let question = {
             let mut state = gate.lock();
@@ -159,6 +163,7 @@ impl Dialogs {
                 origin,
                 again: state.asked > 1,
                 leaves,
+                document,
             }
         };
         (gate.show)(question);
@@ -204,7 +209,7 @@ mod tests {
         });
         let theirs = dialogs.clone();
         let asks = std::thread::spawn(move || {
-            let ask = || theirs.ask(DialogKind::Prompt, "name?", "x", "a.test".into());
+            let ask = || theirs.ask(DialogKind::Prompt, "name?", "x", ("a.test".into(), None));
             [ask(), ask(), ask(), ask()]
         });
         let first = rx.recv().unwrap();
@@ -251,7 +256,7 @@ mod tests {
             let _ = tx.lock().map(|t| t.send(()));
         });
         let theirs = dialogs.clone();
-        let asks = std::thread::spawn(move || theirs.ask(DialogKind::Confirm, "?", "", String::new()));
+        let asks = std::thread::spawn(move || theirs.ask(DialogKind::Confirm, "?", "", (String::new(), None)));
         rx.recv().unwrap();
         dialogs.close();
         assert_eq!(asks.join().unwrap(), None);

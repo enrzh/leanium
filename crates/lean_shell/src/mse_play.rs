@@ -16,8 +16,9 @@ use lean_decode::aac;
 use lean_decode::video::{Decoder, Picture};
 use lean_js::{MediaFailure, MediaId, MediaReadiness, MediaUpdate};
 use lean_sys::aac::Config as Aac;
-use lean_sys::audio::{Samples, Speaker};
+use lean_sys::audio::Samples;
 
+use crate::far::speaker::Speaker;
 use crate::film::{self, Frame};
 use crate::media::{Command, Link, FILM_TICK, SOUND, TICK};
 use crate::mse::{micros, seconds, Info, Key, Stock, GAP};

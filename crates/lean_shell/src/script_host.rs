@@ -1266,10 +1266,10 @@ impl ShellHost {
 
 impl JsHost for ShellHost {
     fn dialog(&mut self, kind: lean_js::DialogKind, message: &str, default: &str) -> Option<Option<String>> {
-        let (dialogs, sandboxed, origin) = {
+        let (dialogs, sandboxed, by) = {
             let services = self.services.borrow();
             let security = &services.page.security;
-            (services.dialogs.clone(), security.is_sandboxed("allow-modals"), crate::dialogs::named(security.origin()))
+            (services.dialogs.clone(), security.is_sandboxed("allow-modals"), (crate::dialogs::named(security.origin()), crate::security::document_of(security)))
         };
         if !dialogs.can_ask() {
             return None;
@@ -1279,7 +1279,7 @@ impl JsHost for ShellHost {
         }
         // The time the user takes is not that of the script.
         let Some(_pause) = crate::watchdog::pause() else { return Some(None) };
-        Some(dialogs.ask(kind, message, default, origin))
+        Some(dialogs.ask(kind, message, default, by))
     }
 
     fn user_state(&mut self, node: NodeId) -> UserState {

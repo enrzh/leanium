@@ -41,7 +41,7 @@ impl PageSession<'_> {
         let Some(file) = file else { return };
         let title = self.title().trim();
         let name = format!("{}.pdf", if title.is_empty() { "page" } else { title });
-        let answer = Answer::of(&name, "application/pdf", file, touched);
+        let answer = Answer::of(&name, "application/pdf", file, touched).made_in(&self.security);
         self.updates.push(Update::Save(Save::Take(Offer::from(answer))));
     }
 

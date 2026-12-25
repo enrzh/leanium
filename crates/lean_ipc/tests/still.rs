@@ -1,6 +1,10 @@
 //! The messages of a page as still pictures.
 
+use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, Post, Question, Reply, Saved};
+use lean_ipc::frame_want::{Framed, Shown, MAX_SANDBOXES, UNKNOWN};
+use lean_ipc::media;
+use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Meta, Want};
 use lean_ipc::{frame, Frames, Message};
@@ -33,9 +37,15 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
-    there_and_back(Up::Meta(Meta::Policy("img-src 'none'".into())));
-    there_and_back(Up::Meta(Meta::Referrer("no-referrer".into())));
+    there_and_back(Up::Meta(0, Meta::Policy("img-src 'none'".into())));
+    there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
+    // The document of a frame.
+    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true };
+    there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
+    there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into() }), ..Got::default() }));
+    let much = Framed { sandbox: vec![String::new(); MAX_SANDBOXES + 1], ..Framed::default() };
+    assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));
     there_and_back(Down::Piece(vec![7]));
     there_and_back(Down::Refused("no".into()));
 }
@@ -59,7 +69,7 @@ fn hostile(message: &Up, change: impl FnOnce(&mut Vec<u8>)) -> Result<Up, lean_i
 }
 
 fn post(files: Vec<(u32, u64)>) -> Up {
-    Up::Favor(Favor::Post(Post { url: "http://127.0.0.1/".into(), kind: "k".into(), body: vec![1; 10], files, new_tab: false, replace: true }))
+    Up::Favor(Favor::Post(Post { url: "http://127.0.0.1/".into(), kind: "k".into(), body: vec![1; 10], files, new_tab: false, replace: true, by: 2 }))
 }
 
 #[test]
@@ -75,8 +85,8 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Down::Deed(Deed::Find("words".into())));
     there_and_back(Down::Deed(Deed::FindNext { back: true }));
     there_and_back(Down::Deed(Deed::Print));
-    there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into() }));
-    there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1 }));
+    there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into(), by: 3 }));
+    there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1, by: 3 }));
     there_and_back(Up::Saved(Saved::Piece(vec![1])));
     assert!(hostile(&Up::Saved(Saved::Piece(Vec::new())), |_| {}).is_err());
     there_and_back(Up::Favor(Favor::Files { ask: 7, multiple: true }));
@@ -92,10 +102,10 @@ fn favors_and_deeds_arrive_as_sent() {
 #[test]
 fn dialogs_arrive_as_sent() {
     for ask in [Ask::Alert, Ask::Confirm, Ask::Prompt, Ask::Leave] {
-        there_and_back(Up::Ask(Question { number: 3, ask, message: "m".into(), default: "d".into() }));
+        there_and_back(Up::Ask(Question { number: 3, ask, message: "m".into(), default: "d".into(), document: 4 }));
     }
     there_and_back(Down::Answer(Reply { number: 3, accept: true, text: "t".into(), stop: true }));
-    let long = Up::Ask(Question { number: 3, ask: Ask::Alert, message: "ä".repeat(50_000), default: String::new() });
+    let long = Up::Ask(Question { number: 3, ask: Ask::Alert, message: "ä".repeat(50_000), default: String::new(), document: 0 });
     assert!(matches!(hostile(&long, |_| {}), Ok(Up::Ask(q)) if q.message.len() == 16 << 10));
 }
 
@@ -121,4 +131,55 @@ fn a_long_list_is_cut() {
     let Ok(Up::Favor(Favor::List(Some(got)))) = hostile(&Up::Favor(Favor::List(Some(list))), |_| {}) else { panic!("no list") };
     assert!(got.options.len() < 5000 && got.options.iter().all(|o| o.0.len() == 1024));
     assert_eq!((got.area, got.selected), ([1e8, 0.0, 0.0, 1.0], None));
+}
+
+fn is_refused<M: Message + std::fmt::Debug>(message: &M) -> bool {
+    let (bytes, _) = frame::encode(1, message, 0).expect("fits");
+    let mut frames = Frames::default();
+    frames.push(&bytes, &mut Vec::new());
+    frames.next::<M>().is_err()
+}
+
+#[test]
+fn sockets() {
+    there_and_back(Up::Socket(SocketAct::Open { url: "ws://a.test/".into(), protocols: vec!["p".into()], document: 0 }));
+    there_and_back(Up::Socket(SocketAct::Part { binary: true, last: false, bytes: vec![1] }));
+    there_and_back(Up::Socket(SocketAct::Read(9)));
+    there_and_back(Up::Socket(SocketAct::Close { code: Some(1000), reason: "r".into() }));
+    there_and_back(Up::Socket(SocketAct::Drop));
+    there_and_back(Down::Socket(SocketNews::Opened { protocol: "p".into(), extensions: String::new() }));
+    there_and_back(Down::Socket(SocketNews::Part { binary: false, last: true, bytes: Vec::new() }));
+    there_and_back(Down::Socket(SocketNews::Left(1 << 40)));
+    there_and_back(Down::Socket(SocketNews::Failed("no".into())));
+    there_and_back(Down::Socket(SocketNews::Closed { code: 1005, reason: String::new() }));
+    // One could send these for ever, or too much at once.
+    assert!(is_refused(&Up::Socket(SocketAct::Part { binary: true, last: false, bytes: Vec::new() })));
+    let bytes = vec![0; MAX_PART + 1];
+    assert!(is_refused(&Up::Socket(SocketAct::Part { binary: true, last: true, bytes })));
+}
+
+#[test]
+fn decoders_and_loudspeakers() {
+    there_and_back(Up::Decoder(DecoderAct::Start(2)));
+    there_and_back(Up::Decoder(DecoderAct::End));
+    there_and_back(Up::Decode(media::Order::Draw(3)));
+    there_and_back(Up::Decode(media::Order::Data(vec![1, 2])));
+    there_and_back(Down::Decoder(DecoderNews::Started));
+    there_and_back(Down::Decoder(DecoderNews::Ended));
+    for why in [Refusal::Unfit, Refusal::Busy, Refusal::Lost] {
+        there_and_back(Down::Decoder(DecoderNews::Refused(why)));
+    }
+    there_and_back(Down::Decoded(media::News::Size(64, 32)));
+    there_and_back(Down::Decoded(media::News::Nothing));
+    let open = |rate, volume| Up::Speaker(SpeakerAct::Open { rate, channels: 2, volume, speed: 1.5, keeps_pitch: true });
+    there_and_back(open(44_100.0, 0.5));
+    there_and_back(Up::Speaker(SpeakerAct::Samples(vec![0; 8])));
+    there_and_back(Up::Speaker(SpeakerAct::Volume(1.0)));
+    there_and_back(Up::Speaker(SpeakerAct::End));
+    there_and_back(Down::Speaker(SpeakerNews::Opened));
+    there_and_back(Down::Speaker(SpeakerNews::Played(1 << 33)));
+    there_and_back(Down::Speaker(SpeakerNews::Ended));
+    assert!(is_refused(&open(f64::NAN, 0.5)) && is_refused(&open(1e9, 0.5)) && is_refused(&open(44_100.0, 7.0)));
+    assert_eq!(question(7, 9).map(asked), Some((7, 9)));
+    assert_eq!(question(7, 1 << 32), None);
 }

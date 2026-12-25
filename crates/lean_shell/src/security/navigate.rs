@@ -41,6 +41,9 @@ pub struct Initiator {
     /// has written it, with `pushState` for instance. The page around that
     /// does not hear of it.
     pub rewritten: bool,
+    /// In the process of a page: the number by which the browser knows that
+    /// document.
+    pub document: Option<u32>,
 }
 
 /// The sandbox of a tab that a sandboxed document has opened without
@@ -65,6 +68,11 @@ impl Confinement {
         Confinement(all.iter().map(|words| Policy::of_sandbox(words)).collect())
     }
 
+    /// What it consists of.
+    pub(super) fn policies(&self) -> &[Policy] {
+        &self.0
+    }
+
     /// Whether it takes something away.
     pub(crate) fn sandboxes(&self, allowance: &str) -> bool {
         self.0.iter().any(|p| p.sandboxes(allowance))
@@ -83,7 +91,7 @@ impl Initiator {
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
-        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false }
+        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false, document: None }
     }
 }
 

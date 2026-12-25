@@ -138,11 +138,16 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
 - `leanium-page` (experiment, `leanium-window --page-processes`): the document,
   its scripts, layout and raster of one page. It has no network, no profile
   and no cookies. The browser fetches for it and applies the rules of the
-  security layer itself (`lean_ipc::want`, `lean_window::page::remote`). What it
-  does not do yet: scrolling boxes, fixed and sticky boxes, the caret and the
-  selection, lists of `<select>`, file choosers, full screen, dialogs, frames
-  that load, WebSockets, answers in parts, freezing, find and printing. The
-  list is at the top of `remote.rs`.
+  security layer itself (`lean_ipc::want`, `lean_window::page::remote`). It has the
+  connections of WebSockets, starts the decoders and opens the loudspeakers for it
+  (`lean_window::page::help`, `lean_shell::far`), and asks the user: lists, files,
+  dialogs, downloads, find, printing (`remote/desk.rs`). Frames of the same site
+  live in the process of the page, each with a record of its own in the browser
+  (`security::Documents`), which its requests, sockets, dialogs and downloads are
+  judged by. What does not work there yet: frames of another site (they stay
+  empty), scrolling boxes, fixed and sticky boxes, the controls of players, full
+  screen, answers in parts, freezing and memory figures. The list is at the top of
+  `remote.rs`. *Merged with wave38, not built yet.*
 - `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound
   has a process of its own; pictures share one only within one site on pages
   of one site. If the process or its fence cannot be had, the medium fails;
@@ -207,7 +212,8 @@ mechanisms. Every request but the document itself goes through one gate
   https instead; other insecure sub-resources are refused.
   `upgrade-insecure-requests` upgrades all of them.
 - With `--page-processes` the browser judges requests by the headers of the
-  document, and by the policies of its `<meta>` elements once the page process has
+  document that asks, that of the tab or of a frame in it, and by the policies of its
+  `<meta>` elements once the page process has
   told of them (`security/meta.rs`): they are added, never taken back. A page
   process that is taken over before that never tells, and what a request is for,
   its nonce and its integrity stay its word.

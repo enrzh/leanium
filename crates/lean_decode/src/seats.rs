@@ -6,6 +6,10 @@
 //! only a moment and must not wait for a film to end. Of the seats for films and
 //! sounds the last ones are only for pages that have few, so that some pages
 //! with many films cannot keep another tab from playing one.
+//!
+//! What a page in a process of its own asks for ([`crate::relay`]) is counted
+//! here, too, in the browser, on a thread with the job of the page. That process
+//! counts its own as well, so that it ends what is idle before it asks for more.
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -107,10 +111,11 @@ impl Seat {
         }
     }
 
-    /// The process that has it. The number is forgotten with what this returns.
+    /// The process that has it, 0 if the browser has that. The number is forgotten
+    /// with what this returns.
     pub fn list(&self, process: u32) -> Listed {
         if let Some(own) = lock(&SEATS).of(self.0) {
-            own.process = Some(process);
+            own.process = (process != 0).then_some(process);
         }
         Listed(self.0)
     }

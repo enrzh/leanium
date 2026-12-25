@@ -98,6 +98,8 @@ pub struct Post {
     pub new_tab: bool,
     /// Without an entry in the history.
     pub replace: bool,
+    /// The document that sends it, see [`crate::frame_want`].
+    pub by: u32,
 }
 
 /// What a page wants.
@@ -125,10 +127,12 @@ pub enum Favor {
     Post(Post),
     /// Save what is at this address, as a link with `download` asks for.
     Save {
-        /// Of the page's own origin, or `data:`.
+        /// Of the document's own origin, or `data:`.
         url: String,
         /// What the page would call the file; may be empty.
         name: String,
+        /// The document that wants it, see [`crate::frame_want`].
+        by: u32,
     },
     /// What is drawn over the page from now on.
     Marks(Marks),
@@ -155,6 +159,8 @@ pub enum Saved {
         mime: String,
         /// How many bytes follow.
         length: u64,
+        /// The document that has made it, see [`crate::frame_want`].
+        by: u32,
     },
     /// The next bytes, not none.
     Piece(Vec<u8>),
@@ -162,15 +168,16 @@ pub enum Saved {
 
 impl Saved {
     /// Longest body.
-    pub const MAX: usize = MAX_SAVED + 16;
+    pub const MAX: usize = MAX_SAVED + 32;
 
     pub(crate) fn write(&self, to: &mut Writer) {
         match self {
-            Saved::Head { name, mime, length } => {
+            Saved::Head { name, mime, length, by } => {
                 to.u8(0);
                 to.text(cut(name, MAX_NAME));
                 to.text(cut(mime, MAX_NAME));
                 to.u64(*length);
+                to.u32(*by);
             }
             Saved::Piece(bytes) => {
                 to.u8(1);
@@ -181,7 +188,7 @@ impl Saved {
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Saved, Fault> {
         Ok(match from.u8()? {
-            0 => Saved::Head { name: text(from, MAX_NAME)?, mime: text(from, MAX_NAME)?, length: from.u64()? },
+            0 => Saved::Head { name: text(from, MAX_NAME)?, mime: text(from, MAX_NAME)?, length: from.u64()?, by: from.u32()? },
             1 => match from.bytes(MAX_SAVED, "part of a file")? {
                 [] => return Err(Fault::Value("part of a file")),
                 bytes => Saved::Piece(bytes.to_vec()),
@@ -228,8 +235,8 @@ pub enum Ask {
     Leave,
 }
 
-/// A script waits for the answer to a dialog. It does not say who asks: the
-/// browser knows.
+/// A script waits for the answer to a dialog. It only says which document asks:
+/// who that is, and whether it may, the browser knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     /// For the answer.
@@ -240,6 +247,9 @@ pub struct Question {
     pub message: String,
     /// What a prompt offers as answer.
     pub default: String,
+    /// The document of the script, see [`crate::frame_want`]. Not for
+    /// [`Ask::Leave`], which is about that of the tab.
+    pub document: u32,
 }
 
 /// The answer to a [`Question`].
@@ -269,6 +279,7 @@ impl Question {
         });
         to.text(cut(&self.message, MAX_WORDS));
         to.text(cut(&self.default, MAX_REPLY));
+        to.u32(self.document);
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Question, Fault> {
@@ -280,7 +291,7 @@ impl Question {
             3 => Ask::Leave,
             _ => return Err(Fault::Value("dialog")),
         };
-        Ok(Question { number, ask, message: text(from, MAX_WORDS)?, default: text(from, MAX_REPLY)? })
+        Ok(Question { number, ask, message: text(from, MAX_WORDS)?, default: text(from, MAX_REPLY)?, document: from.u32()? })
     }
 }
 
@@ -389,6 +400,7 @@ impl Post {
         });
         to.bool(self.new_tab);
         to.bool(self.replace);
+        to.u32(self.by);
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Post, Fault> {
@@ -403,7 +415,7 @@ impl Post {
             }
             Ok((at, number))
         })?;
-        Ok(Post { url, kind, body, files, new_tab: from.bool()?, replace: from.bool()? })
+        Ok(Post { url, kind, body, files, new_tab: from.bool()?, replace: from.bool()?, by: from.u32()? })
     }
 }
 
@@ -432,10 +444,11 @@ impl Favor {
                 to.u8(3);
                 post.write(to);
             }
-            Favor::Save { url, name } => {
+            Favor::Save { url, name, by } => {
                 to.u8(4);
                 to.text(url);
                 to.text(cut(name, MAX_NAME));
+                to.u32(*by);
             }
             Favor::Marks(marks) => {
                 to.u8(5);
@@ -462,7 +475,7 @@ impl Favor {
                 Favor::Read { file, start, length }
             }
             3 => Favor::Post(Post::read(from)?),
-            4 => Favor::Save { url: text(from, MAX_PASTE)?, name: text(from, MAX_NAME)? },
+            4 => Favor::Save { url: text(from, MAX_PASTE)?, name: text(from, MAX_NAME)?, by: from.u32()? },
             5 => Favor::Marks(Marks::read(from)?),
             6 => {
                 let (count, more, at) = (from.u32()?, from.bool()?, from.option(Reader::u32)?);

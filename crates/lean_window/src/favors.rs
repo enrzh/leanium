@@ -9,10 +9,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::act::MAX_PASTE;
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Post, Question, MAX_NAME, MAX_READ};
+use lean_ipc::frame_want::UNKNOWN;
 use lean_paint::Rect;
 use lean_shell::dialogs::{self, DialogKind};
 use lean_shell::download::Save;
 use lean_shell::session::{Command, Overlay, PickedFile, Update};
+
+use crate::hand::led_by;
 
 /// Most bytes of a file that a page has made.
 pub const MAX_FILE: usize = 128 << 20;
@@ -21,12 +24,24 @@ pub const MAX_FILE: usize = 128 << 20;
 pub enum Outgoing {
     /// It is for the browser or the user to do.
     Favor(Favor),
-    /// A file to be saved: its name, type and bytes.
-    File(String, String, Vec<u8>),
+    /// A file to be saved.
+    File(File),
     /// It cannot be sent from here.
     Nothing,
     /// It is none of these; see [`hand::tell`](crate::hand::tell).
     Other(Update),
+}
+
+/// A file that a script has made.
+pub struct File {
+    /// What the page would call it.
+    pub name: String,
+    /// Its content type.
+    pub mime: String,
+    /// All of it.
+    pub bytes: Vec<u8>,
+    /// The number of the document of the script.
+    pub by: u32,
 }
 
 fn area(r: &Rect) -> [f32; 4] {
@@ -43,12 +58,15 @@ pub fn outgoing(update: Update) -> Outgoing {
             options: p.options,
         }))),
         Update::Save(Save::Fetch(to)) => {
+            let by = led_by(&to);
             let name = to.download.unwrap_or_default();
-            (to.url.len() <= MAX_PASTE && name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name })
+            (to.url.len() <= MAX_PASTE && name.len() <= MAX_NAME).then_some(Favor::Save { url: to.url, name, by })
         }
         Update::Save(Save::Take(offer)) => {
-            let file = offer.take().and_then(|a| a.into_bytes(MAX_FILE));
-            return file.map_or(Outgoing::Nothing, |(name, mime, bytes)| Outgoing::File(name, mime, bytes));
+            let Some(answer) = offer.take() else { return Outgoing::Nothing };
+            let by = answer.document().unwrap_or(UNKNOWN);
+            let file = answer.into_bytes(MAX_FILE);
+            return file.map_or(Outgoing::Nothing, |(name, mime, bytes)| Outgoing::File(File { name, mime, bytes, by }));
         }
         Update::Found(f) => {
             let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -56,12 +74,13 @@ pub fn outgoing(update: Update) -> Outgoing {
         }
         Update::Files { ask, multiple } => Some(Favor::Files { ask, multiple }),
         Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty()) => {
+            let by = led_by(&to);
             to.post.and_then(|body| {
                 // One that the browser does not know has no number: script has
                 // made it, and it was too large. Then nothing is sent.
                 let file = |(at, file): &(usize, PickedFile)| Some((u32::try_from(*at).ok()?, file.number()?));
                 let files = body.files.iter().map(file).collect::<Option<Vec<_>>>()?;
-                let post = Post { url: to.url, kind: body.kind, body: body.bytes, files, new_tab, replace };
+                let post = Post { url: to.url, kind: body.kind, body: body.bytes, files, new_tab, replace, by };
                 post.fits().then_some(Favor::Post(post))
             })
         }
@@ -112,7 +131,7 @@ pub fn question(q: dialogs::Question) -> Question {
         DialogKind::Confirm => Ask::Confirm,
         DialogKind::Prompt => Ask::Prompt,
     };
-    Question { number: q.number, ask, message: q.message, default: q.default }
+    Question { number: q.number, ask, message: q.message, default: q.default, document: q.document.unwrap_or(UNKNOWN) }
 }
 
 /// The command of what the browser has said.

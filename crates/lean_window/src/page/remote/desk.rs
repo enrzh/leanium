@@ -7,12 +7,17 @@
 //! | files                | the same, once for each press                      |
 //! | bytes of a file      | the user has chosen that file for this page        |
 //! | a form with files    | the same, for each of them                         |
-//! | saving an address    | it is of the origin of the page, or `data:`        |
+//! | saving an address    | it is of the origin of the document, or `data:`, and no sandbox forbids it |
 //! | saving bytes         | no sandbox forbids it, as for the one above        |
 //! | saving a PDF         | the user prints, or as for other bytes             |
 //! | results of a search  | the user searches the page                         |
 //! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
 //! | the one before the page is left | the browser wants to leave it, and the user has used it |
+//!
+//! The origin and the sandbox are those of the document that asks, which may be in
+//! a frame. The process may name any of its own documents: all are of one site.
+//! For files that the user chooses no sandbox counts, so a frame gets them as the
+//! page does.
 //!
 //! What is saved without a press waits for the user in the list of downloads.
 //!
@@ -22,6 +27,7 @@
 use std::collections::HashMap;
 
 use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved, MAX_FILES};
+use lean_ipc::frame_want::FIRST;
 use lean_shell::dialogs::DialogKind;
 use lean_shell::download::{Answer, Offer, Save};
 use lean_shell::session::{Found, PickedFile, Popup};
@@ -51,6 +57,8 @@ struct Asked {
 struct Made {
     name: String,
     mime: String,
+    /// The document that has made it.
+    by: u32,
     /// How many bytes are still to come.
     left: u64,
     /// Else it is too much, and dropped.
@@ -75,10 +83,10 @@ impl Desk {
     /// Takes in a part of a file that the page has made.
     pub(super) fn save(&mut self, saved: Saved) -> Result<(), String> {
         let mut made = match (saved, self.coming.take()) {
-            (Saved::Head { name, mime, length }, None) => {
+            (Saved::Head { name, mime, length, by }, None) => {
                 let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
                 let kept = self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
-                Made { name, mime, left: length, kept, bytes: Vec::new() }
+                Made { name, mime, by, left: length, kept, bytes: Vec::new() }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -155,17 +163,24 @@ impl Process {
             return Err("the page process asks again".into());
         }
         let number = question.number;
+        // It is the page that is left, whoever minds.
+        let who = match question.ask {
+            Ask::Leave => Some(self.documents.first()),
+            _ => self.documents.get(question.document).filter(|who| who.may_ask()),
+        };
+        // Nobody that the browser knows, or one that may not.
+        let Some(who) = who else { return self.send(0, Down::Answer(Reply { number, ..Reply::default() })) };
         let kind = match question.ask {
             // A page that the user has not used cannot keep him.
             Ask::Leave if self.leaving && self.used => None,
             Ask::Leave => return self.send(0, Down::Answer(Reply { number, accept: self.leaving, ..Reply::default() })),
             // Nor can one that is being left ask anything else.
-            _ if self.leaving || !self.judge.may_ask() => return self.send(0, Down::Answer(Reply { number, ..Reply::default() })),
+            _ if self.leaving => return self.send(0, Down::Answer(Reply { number, ..Reply::default() })),
             Ask::Alert => Some(DialogKind::Alert),
             Ask::Confirm => Some(DialogKind::Confirm),
             Ask::Prompt => Some(DialogKind::Prompt),
         };
-        let (dialogs, port, asking, site) = (self.dialogs.clone(), self.port.clone(), self.asking.clone(), self.judge.site());
+        let (dialogs, port, asking, site) = (self.dialogs.clone(), self.port.clone(), self.asking.clone(), who.site());
         asking.fetch_add(1, Ordering::AcqRel);
         let thread = std::thread::Builder::new().name("page-dialog".into()).stack_size(128 << 10);
         let spawned = thread.spawn(move || {
@@ -213,8 +228,8 @@ impl Remote<'_> {
                 let Some(update) = self.post(post) else { return Ok(None) };
                 update
             }
-            Favor::Save { url, name } => {
-                let Some(mut to) = self.process.judge.download(&url, name) else { return Ok(None) };
+            Favor::Save { url, name, by } => {
+                let Some(mut to) = self.process.documents.get(by).and_then(|who| who.download(&url, name)) else { return Ok(None) };
                 to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
                 Update::Save(Save::Fetch(to))
             }
@@ -242,8 +257,8 @@ impl Remote<'_> {
         let mut out = Vec::new();
         for made in std::mem::take(&mut self.process.desk.made) {
             // The user has asked for this one, not the page.
-            let printed = self.process.desk.printing.take_if(|_| made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
-            if printed.is_none() && !self.process.judge.may_save() {
+            let printed = self.process.desk.printing.take_if(|_| made.by == FIRST && made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
+            if printed.is_none() && !self.process.documents.get(made.by).is_some_and(|who| who.may_save()) {
                 continue;
             }
             // Else one for each press, as for links.
@@ -257,7 +272,7 @@ impl Remote<'_> {
 
     fn post(&mut self, post: Post) -> Option<Update> {
         let files = self.process.desk.placed(&post.files)?;
-        let mut to = self.process.judge.navigation(&post.url, Some((post.kind, post.body)), true)?;
+        let mut to = self.process.documents.navigation(post.by, &post.url, Some((post.kind, post.body)), true, post.new_tab)?;
         to.post.as_mut()?.files = files;
         to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
         Some(Update::Navigate { to, new_tab: post.new_tab, replace: post.replace })
@@ -311,7 +326,7 @@ mod tests {
 
     #[test]
     fn files_of_a_page_are_as_long_as_they_say() {
-        let head = |length| Saved::Head { name: "a".into(), mime: String::new(), length };
+        let head = |length| Saved::Head { name: "a".into(), mime: String::new(), length, by: FIRST };
         let mut desk = Desk::default();
         desk.save(head(3)).unwrap();
         desk.save(Saved::Piece(vec![1, 2])).unwrap();
