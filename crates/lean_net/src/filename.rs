@@ -178,6 +178,7 @@ fn extension(mime: &str) -> &'static str {
         "application/zip" => ".zip",
         "audio/mpeg" => ".mp3",
         "audio/wave" | "audio/wav" => ".wav",
+        "image/avif" => ".avif",
         "image/gif" => ".gif",
         "image/jpeg" => ".jpg",
         "image/png" => ".png",

@@ -100,6 +100,7 @@ fn image(h: &[u8]) -> Option<&'static str> {
         _ if container(h, b"RIFF", b"WEBPVP") => "image/webp",
         _ if h.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
         _ if h.starts_with(b"\xff\xd8\xff") => "image/jpeg",
+        _ if h.get(4..12).is_some_and(|b| b == b"ftypavif" || b == b"ftypavis") => "image/avif",
         _ => return None,
     })
 }
@@ -207,6 +208,7 @@ mod tests {
             (b"\xff\xfea\0b\0", "text/plain"),
             (b"\x89PNG\r\n\x1a\n\0", "image/png"),
             (b"RIFF\x01\x02\x03\x04WEBPVP8 ", "image/webp"),
+            (b"\0\0\0\x14ftypavif", "image/avif"),
             (b"RIFF\x01\x02\x03\x04WAVEfmt", "audio/wave"),
             (b"\0\0\0\x18ftypisom\0\0\0\0isommp42....", "video/mp4"),
             (b"\0\0\0\x14ftypheic\0\0\0\0heic", "application/octet-stream"),
