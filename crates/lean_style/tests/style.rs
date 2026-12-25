@@ -342,7 +342,7 @@ fn heights_of_lines_in_all_places() {
     assert_eq!(get("c", "line-height"), "90px");
     assert_eq!(get("c", "width"), "90px");
     assert_eq!(get("c", "height"), "270px");
-    let Size::Length(LengthPercentage::Length(w)) = page.style("d").layout.width else {
+    let Size::Length(LengthPercentage::Px(w)) = page.style("d").layout.width else {
         panic!("no length");
     };
     assert!(w.is_finite());

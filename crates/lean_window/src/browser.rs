@@ -3533,7 +3533,8 @@ impl Browser {
             self.toolbar.draw(&state, w, self.scale);
         }
         let area = self.page_area();
-        let px = |v: f32| (v * self.scale).round() as i32;
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
         let mut above = Vec::new();
         self.showing = Showing::Page;
         if let Some(t) = self.tabs.get_mut(self.active) {
