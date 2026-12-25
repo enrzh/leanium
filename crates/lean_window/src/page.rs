@@ -423,7 +423,16 @@ struct Post {
     waker: Waker,
 }
 
+/// Most events of a page process that wait for the window. One can have 1 MB.
+const CROWD: usize = 64;
+
 impl Post {
+    /// Whether the window has not come to look at a lot of this page.
+    fn is_crowded(&self) -> bool {
+        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.iter().filter(|e| e.0 == self.id).count() >= CROWD
+    }
+
     fn send(&self, event: PageEvent) {
         self.inbox
             .lock()
@@ -1421,6 +1430,19 @@ mod tests {
             })
             .collect();
         assert_eq!(left, [(1, ""), (1, "tab"), (2, "other"), (1, "click"), (1, "999")]);
+    }
+
+    #[test]
+    fn a_page_waits_for_the_window() {
+        let (inbox, waker): (Inbox, Waker) = (Inbox::default(), Arc::new(|| {}));
+        let [one, other] = [1, 2].map(|id| Post { id, inbox: inbox.clone(), waker: waker.clone() });
+        for _ in 0..CROWD {
+            assert!(!one.is_crowded());
+            one.send(PageEvent::Loaded);
+        }
+        assert!(one.is_crowded() && !other.is_crowded());
+        inbox.lock().unwrap().clear();
+        assert!(!one.is_crowded());
     }
 
     #[test]

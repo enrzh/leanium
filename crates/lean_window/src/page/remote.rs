@@ -795,6 +795,13 @@ pub(super) fn show(
     loop {
         // What the page process has to say.
         while let Some(r) = remote.as_mut() {
+            // Not faster than the window can hear of it. Then the process waits, too.
+            while post.is_crowded() {
+                if mailbox.lock().quit {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let heard = r.process.take().and_then(|m| match m {
                 Some((about, message)) => r.hear(about, message, post).map(|()| true),
                 None => Ok(false),
