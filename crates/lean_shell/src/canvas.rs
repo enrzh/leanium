@@ -32,6 +32,8 @@ pub(crate) struct Canvases {
     nodes: HashMap<NodeId, u32>,
     /// What frames show, by the number of their canvas.
     frames: HashMap<u32, crate::frames::Picture>,
+    /// The players whose film is of another origin: not for script.
+    opaque: std::collections::HashSet<u32>,
     framed: Vec<ImageId>,
     /// Elements that show one since [`take_shown`](Self::take_shown).
     shown: Vec<NodeId>,
@@ -50,6 +52,7 @@ impl Canvases {
             images,
             nodes: HashMap::new(),
             frames: HashMap::new(),
+            opaque: Default::default(),
             framed: Vec::new(),
             shown: Vec::new(),
             drawn: false,
@@ -92,8 +95,11 @@ impl Canvases {
     }
 
     /// A `<video>` shows this picture from now on.
-    pub fn show_film(&mut self, node: NodeId, player: u32, frame: &crate::film::Frame) {
+    pub fn show_film(&mut self, node: NodeId, player: u32, frame: &crate::film::Frame, readable: bool) {
         let surface = Self::film(player);
+        if !readable {
+            self.opaque.insert(surface);
+        }
         let (width, height) = (frame.width, frame.height);
         if self.nodes.get(&node) != Some(&surface) {
             self.store.open(surface, width, height, &self.images);
@@ -111,6 +117,23 @@ impl Canvases {
         self.shown.extend(self.nodes.iter().filter(|(_, c)| **c == surface).map(|(n, _)| *n));
         self.store.close(surface, &self.images);
         self.nodes.retain(|_, c| *c != surface);
+        self.opaque.remove(&surface);
+    }
+
+    /// The surface of the film that an element shows.
+    fn film_of(&self, node: NodeId) -> Option<u32> {
+        self.nodes.get(&node).copied().filter(|surface| surface & (1 << 30) != 0)
+    }
+
+    /// The size of the pictures of the film that an element shows.
+    pub fn film_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        let image = self.store.image(self.film_of(node)?)?;
+        self.images.size(image)
+    }
+
+    /// Whether script may read the film of an element, if it shows one.
+    pub fn film_readable(&self, node: NodeId) -> Option<bool> {
+        Some(!self.opaque.contains(&self.film_of(node)?))
     }
 
     // ----- pictures of frames, see `frames.rs` -----
@@ -273,7 +296,11 @@ impl Canvases {
         use js::CanvasCommand as From;
         use paint::CanvasCommand as To;
         let image = |source| match source {
-            js::CanvasSource::Element(node) => picture(node),
+            // A film is drawn as it is now, not as its poster.
+            js::CanvasSource::Element(node) => match self.film_of(node) {
+                Some(surface) => self.store.image(surface),
+                None => picture(node),
+            },
             js::CanvasSource::Canvas(id) => self.store.image(id.0),
         };
         let paint = |p| {

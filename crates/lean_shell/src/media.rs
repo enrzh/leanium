@@ -27,7 +27,7 @@ use crate::film::{Film, Frame};
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
-    SubresourceRequest,
+    SubresourceRequest, Tainting,
 };
 
 /// Players that a document has at once.
@@ -179,6 +179,8 @@ struct Own {
     ended: bool,
     element: NodeId,
     frame: Arc<Mutex<Option<Frame>>>,
+    /// Set if a part of the file is of another origin without CORS.
+    opaque: Arc<AtomicBool>,
 }
 
 /// The players of a document. Dropping it ends them all.
@@ -296,6 +298,7 @@ impl PageMedia {
             ended: false,
             element: request.element,
             frame: link.frame.clone(),
+            opaque: Arc::default(),
         };
         send(Command::Open(id, link, film));
         if request.preload != MediaPreload::None {
@@ -325,14 +328,14 @@ impl PageMedia {
     }
 
     /// The frames that have come since the last call.
-    pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame)> {
+    pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame, bool)> {
         let take = |(&id, own): (&MediaId, &Own)| {
             let frame = own
                 .frame
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()?;
-            Some((own.element, id, frame))
+            Some((own.element, id, frame, !own.opaque.load(Ordering::Acquire)))
         };
         self.players.iter().filter_map(take).collect()
     }
@@ -393,10 +396,11 @@ fn load(id: MediaId, own: &mut Own) {
         Source::Refused => send(Command::Loaded(id, Err("the source is not allowed".into()))),
         Source::Web(request) => {
             let cancel = own.cancel.clone();
+            let opaque = own.opaque.clone();
             let spawned = std::thread::Builder::new()
                 .name("audio fetch".into())
                 .spawn(lean_sys::same_job(move || {
-                    send(Command::Loaded(id, fetch(&client, &page, &request, cancel)));
+                    send(Command::Loaded(id, fetch(&client, &page, &request, cancel, &opaque)));
                 }));
             if spawned.is_err() {
                 send(Command::Loaded(id, Err("no thread".into())));
@@ -410,13 +414,14 @@ fn fetch(
     page: &PageSecurity,
     request: &SubresourceRequest,
     cancel: CancelHandle,
+    opaque: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    let first = piece(client, page, request, &cancel, 0, PIECE - 1, &mut body)?;
+    let first = piece(client, page, request, &cancel, opaque, 0, PIECE - 1, &mut body)?;
     // An empty file has no first byte to give.
     if first.status == 416 {
         body.clear();
-        let all = piece(client, page, request, &cancel, 0, usize::MAX, &mut body)?;
+        let all = piece(client, page, request, &cancel, opaque, 0, usize::MAX, &mut body)?;
         return match all.status {
             200..=299 => Ok(body),
             status => Err(format!("HTTP status {status}")),
@@ -442,7 +447,7 @@ fn fetch(
     while body.len() < total {
         let from = body.len();
         let to = from.saturating_add(PIECE - 1).min(total - 1);
-        let next = piece(client, page, request, &cancel, from, to, &mut body)?;
+        let next = piece(client, page, request, &cancel, opaque, from, to, &mut body)?;
         // Every piece is of the same file from the same place.
         let same = next.status == 206
             && next.url == first.url
@@ -473,6 +478,7 @@ fn piece(
     page: &PageSecurity,
     request: &SubresourceRequest,
     cancel: &CancelHandle,
+    opaque: &AtomicBool,
     from: usize,
     to: usize,
     body: &mut Vec<u8>,
@@ -504,7 +510,11 @@ fn piece(
         &how,
         &mut |part| match part {
             Part::Head(answer) => {
-                // The page never reads these bytes, so opaque ones can be played.
+                // The page never reads these bytes, so opaque ones can be played;
+                // a canvas that they are drawn on is not for script then.
+                if answer.tainting == Tainting::Opaque {
+                    opaque.store(true, Ordering::Release);
+                }
                 let response = answer.into_internal();
                 head = Head {
                     status: response.status,

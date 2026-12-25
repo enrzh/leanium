@@ -1533,7 +1533,8 @@ impl JsHost for ShellHost {
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
-        self.services.borrow().pictures.size(node)
+        let film = self.canvases.borrow().film_size(node);
+        film.or_else(|| self.services.borrow().pictures.size(node))
     }
 
     fn nodes_freed(&mut self, nodes: &[NodeId]) {
@@ -1577,7 +1578,8 @@ impl JsHost for ShellHost {
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {
-        self.services.borrow().pictures.here(node).is_some_and(|i| i.readable)
+        let film = self.canvases.borrow().film_readable(node);
+        film.unwrap_or_else(|| self.services.borrow().pictures.here(node).is_some_and(|i| i.readable))
     }
 
     fn told(&mut self, _: &DomView, name: &str, values: &[HostArg]) -> JsValue {
