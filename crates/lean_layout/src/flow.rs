@@ -268,6 +268,7 @@ struct Scene {
     strut: Strut,
     start: bool,
     across: Option<(f32, f32)>,
+    twice: u8,
 }
 
 /// Where layout was interrupted in a box. What it needs to go on there.
@@ -277,6 +278,8 @@ pub struct Partial {
     /// The next child, and the flow in front of it.
     child: u32,
     flow: Flow,
+    /// `reach` of what is in front of it, or more.
+    reach: u8,
 }
 
 /// What is needed to undo what a block did to a flow.
@@ -414,7 +417,10 @@ impl Engine<'_> {
         full: bool,
     ) {
         if self.t.b(id).has(INLINE_KIDS) {
-            return self.layout_inline(id, fl, px, cx, cw, ch, full);
+            let reach = self.enter();
+            self.layout_inline(id, fl, px, cx, cw, ch, full);
+            self.leave(reach);
+            return;
         }
         if !self.memory.all || self.clamp.is_some() {
             if self.memory.all {
@@ -433,8 +439,10 @@ impl Engine<'_> {
                 (f.w, f.left, f.ch, f.strut) == (cw, cx - px, ch, strut)
                     && (f.loose, f.floats) == (loose, floats)
                     && fl.floats.bottom() <= y + f.least
+                    && self.fits(f.depth)
             };
             if let Some(f) = self.memory.flows.get(id).filter(same).copied() {
+                self.reuse(f.depth);
                 fl.least = fl.least.min(y + f.least);
                 if let Some(lead) = f.lead {
                     fl.strut = lead;
@@ -453,7 +461,9 @@ impl Engine<'_> {
         let around = (fl.first.take(), fl.last.take(), fl.turned.take());
         let least = std::mem::replace(&mut fl.least, f32::INFINITY);
         let count = fl.floats.count();
+        let reach = self.enter();
         self.flow_blocks(id, fl, px, cx, cw, ch, full);
+        let depth = self.leave(reach);
         if self.stopped {
             return;
         }
@@ -474,6 +484,7 @@ impl Engine<'_> {
                 y: fl.y - y,
                 first: fl.first.map(|v| v - y),
                 last: fl.last.map(|v| v - y),
+                depth,
             };
             self.memory.flows.insert(id, flowed);
         }
@@ -506,6 +517,7 @@ impl Engine<'_> {
             strut: fl.strut,
             start: fl.start,
             across: self.across,
+            twice: self.twice,
         };
         if !self.memory.partial.is_empty() {
             // Around it everything must be as it was, too.
@@ -515,6 +527,7 @@ impl Engine<'_> {
                 if known && p.scene == scene {
                     (*fl, c) = (p.flow, p.child);
                     fl.resumed = true;
+                    self.reach = self.reach.max(p.reach);
                 }
             }
         }
@@ -558,6 +571,7 @@ impl Engine<'_> {
                         scene,
                         child,
                         flow,
+                        reach: self.reach,
                     });
                     return;
                 }

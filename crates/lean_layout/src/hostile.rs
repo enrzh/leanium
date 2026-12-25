@@ -672,6 +672,9 @@ fn nested_containers_are_not_laid_out_exponentially_often() {
         ("display:flex;flex:1;padding:1px", gone),
         ("display:flex;flex:1;flex-direction:column;height:99%;padding:1px", gone),
         ("display:flex;flex:1;flex-wrap:wrap;padding:1px", gone),
+        // First as high as they are, and then as high as they have to be.
+        ("display:grid;row-gap:9%;padding:1px", "<i></i>"),
+        ("display:grid;grid-template-rows:.9fr;padding:1px", "<i></i>"),
         // Only `taffy` decides how often.
         ("display:grid;grid-template-rows:99%;padding:1px", ""),
         ("display:grid;height:99%;grid-template-rows:99%;padding:1px", ""),
@@ -695,6 +698,72 @@ fn nested_containers_are_not_laid_out_exponentially_often() {
         }
     }
     assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
+/// Rows of `50% 50%` in the innermost of many grids.
+const HALVES: &str = "<div><div style='display:grid;grid-template-rows:50% 50%'>\
+    <i style='height:40px'></i><b id=x style='height:10px'></b></div></div>";
+
+/// Percentages lead to a second layout only where the height is not known.
+#[test]
+fn grids_with_a_height_do_not_count() {
+    let y = |style: &str, n: usize| {
+        let open = format!("<div style='display:grid;{style}'>").repeat(n);
+        page(&format!("{open}{HALVES}")).rect("x").y
+    };
+    for n in [1, 8, 9, 30] {
+        assert_eq!(y("height:900px;grid-template-rows:100%", n), 25.0, "{n}");
+    }
+    let auto = "align-items:start;grid-template-rows:100%";
+    assert_eq!((y(auto, 7), y(auto, 8), y(auto, 30)), (25.0, 40.0, 40.0));
+}
+
+/// What is remembered is only true with as many containers around, and an
+/// update has to say the same as a new page.
+#[test]
+fn updates_around_and_inside_of_many_containers() {
+    let at = |live: &Live, id: &str| {
+        let mut all = live.doc.descendants(live.doc.root());
+        all.find(|n| live.doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    };
+    let set = |live: &mut Live, id: &str, style: &str| {
+        let n = at(live, id);
+        live.change(|doc| {
+            let c = StyleChange::attribute(doc, n, "style");
+            doc.set_attr(n, "style", style).unwrap();
+            vec![c]
+        });
+        assert_eq!(live.difference(), None, "{id}: {style}");
+    };
+    let fixed = "display:grid;height:900px;grid-template-rows:100%";
+    let auto = "display:grid;align-items:start;grid-template-rows:100%";
+    for around in [fixed, auto] {
+        let open = format!("<div style='{around}'>").repeat(7);
+        let mut live = Live::new(&format!(
+            "<div id=a style='{fixed}'>{open}<div><p id=p>x</p><section>{HALVES}</section>\
+             <span style='display:inline-grid;grid-template-rows:50% 50%'>\
+             <i style='height:40px'></i><u style='height:10px'></u></span></div>"
+        ));
+        for _ in 0..2 {
+            set(&mut live, "a", auto);
+            set(&mut live, "a", fixed);
+            set(
+                &mut live,
+                "a",
+                "display:grid;height:900px;grid-template-rows:900px",
+            );
+        }
+        // Something inside is laid out without what is around it.
+        set(&mut live, "a", auto);
+        set(&mut live, "p", "display:grid;grid-template-rows:50% 50%");
+        set(&mut live, "p", "height:30px");
+        set(
+            &mut live,
+            "p",
+            "display:grid;grid-template-rows:.5fr;row-gap:10%",
+        );
+    }
 }
 
 /// Every subgrid has all lines of the grid around it for itself.
