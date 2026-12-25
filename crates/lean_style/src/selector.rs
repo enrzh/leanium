@@ -968,6 +968,8 @@ thread_local! {
     /// Whether something in the shadow tree of a host matches a list, which
     /// is known by its address.
     static ANSWERS: RefCell<Answers<usize>> = RefCell::default();
+    /// What the pseudo-classes of form controls say.
+    static FORMS: RefCell<Answers<FormState>> = RefCell::default();
 }
 
 /// With the end of this, what the thread has found out in a session goes.
@@ -978,6 +980,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         // There is nothing to do if the thread is ending.
         let _ = ANSWERS.try_with(|a| a.borrow_mut().end(self.0));
+        let _ = FORMS.try_with(|a| a.borrow_mut().end(self.0));
     }
 }
 
@@ -1170,6 +1173,23 @@ impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
         found
     }
 
+    fn has_form_state(&self, s: FormState) -> bool {
+        let doc = self.tree.doc;
+        let Some(states) = self.tree.states else {
+            return false;
+        };
+        if !s.is_costly(doc, self.id) {
+            return s.holds(doc, states, self.id);
+        }
+        let (session, key) = (self.tree.session.0, (self.id, s));
+        if let Some(known) = FORMS.with_borrow(|a| a.get(session, key)) {
+            return known;
+        }
+        let holds = s.holds(doc, states, self.id);
+        FORMS.with_borrow_mut(|a| a.add(session, key, holds));
+        holds
+    }
+
     /// Whether one of the selectors matches the element or anything around
     /// it, out of all shadow trees.
     fn is_around(
@@ -1313,10 +1333,7 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
             PseudoClass::Open => is_open(self.tree.doc, self.id),
             PseudoClass::HostContext(list) => self.is_around(list, cx),
             PseudoClass::HostHas(list) => self.has_inside(list, cx),
-            PseudoClass::Form(s) => {
-                let states = self.tree.states;
-                states.is_some_and(|t| s.holds(self.tree.doc, t, self.id))
-            }
+            PseudoClass::Form(s) => self.has_form_state(*s),
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self
                 .tree

@@ -11,7 +11,7 @@ use lean_dom::{atoms as a, Atom, Document, NodeId};
 use crate::state::{html_tag, is_disabled, ElementState, ElementStates};
 
 /// What a pseudo-class of a form control asks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FormState {
     /// `:required`, or `:optional` if false.
     Required(bool),
@@ -95,7 +95,21 @@ impl FormState {
         }
     }
 
+    /// Whether the whole value of this element may have to be read, or all that
+    /// is in it, so that the answer is worth remembering.
+    pub fn is_costly(self, doc: &Document, node: NodeId) -> bool {
+        use FormState::*;
+        matches!(self, PlaceholderShown | InRange(_) | Valid(_))
+            && matches!(
+                html_tag(doc, node),
+                Some(a::INPUT | a::SELECT | a::TEXTAREA | a::BUTTON)
+            )
+    }
+
     pub fn holds(self, doc: &Document, states: &ElementStates, node: NodeId) -> bool {
+        #[cfg(test)]
+        tests::READ.set(tests::READ.get() + 1);
+
         if !doc.is_html_element(node) {
             return false;
         }
@@ -478,4 +492,44 @@ fn is_address(text: &str) -> bool {
             && !l.ends_with('-')
     };
     !name.is_empty() && name.bytes().all(is_letter) && host.split('.').all(is_label)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::Cell;
+
+    use lean_dom::parse_html;
+
+    use crate::{compute_styles, property_value, ElementStates, StyleContext};
+
+    thread_local! {
+        /// How often a state was found out.
+        pub static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn many_rules_read_a_control_once() {
+        let rules: String = (0..200)
+            .map(|i| format!("select:valid {{ top: {i}px }} input:invalid + p {{ left: {i}px }}"))
+            .collect();
+        let options = "<option value=1>x".repeat(100);
+        let html = format!(
+            "<style>{rules}</style><select required><option value=''>{options}</select>
+             <input type=url value='http://a/b'><p>x"
+        );
+        let doc = parse_html(html.as_bytes(), None);
+        let states = ElementStates::new();
+        let mut cx = StyleContext::new(800.0, 600.0).with_states(&states);
+        cx.threads = 1;
+        READ.set(0);
+        let map = compute_styles(&doc, &cx);
+        // The second one is right, and the first one has no choice.
+        assert_eq!(READ.get(), 2);
+        let get = |name: &str, property: &str| {
+            let mut all = doc.descendants(doc.root());
+            let n = all.find(|n| doc.tag_name(*n) == Some(name)).unwrap();
+            property_value(map.get(n).unwrap(), property).unwrap()
+        };
+        assert_eq!([get("select", "top"), get("p", "left")], ["auto"; 2]);
+    }
 }
