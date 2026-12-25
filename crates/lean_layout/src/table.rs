@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use lean_style::{
-    BorderCollapse, BorderStyle, CaptionSide, Direction, Display, LengthPercentage, Size as Dim,
-    TableLayout, VerticalAlign, Visibility,
+    BorderCollapse, BorderStyle, CaptionSide, Direction, Display, FlexBasis, FlexDirection,
+    LengthPercentage, Size as Dim, TableLayout, VerticalAlign, Visibility,
 };
 
 use lean_sys::PageVec;
@@ -455,7 +455,15 @@ impl Engine<'_> {
         // The style is about the height without the captions. One that comes
         // from outside, as for a stretched item, is that of all together.
         let mut h = h;
-        if h.is_some() && !g.captions.is_empty() && self.st(id).layout.height == Dim::Auto {
+        // But the main size that a column gives a table is that of its rows.
+        let parent = self.t.b(id).parent;
+        let in_column = parent != NONE && {
+            let st = self.st(parent);
+            self.t.b(parent).kind == Kind::Flex
+                && matches!(st.rare.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+                && !matches!(self.st(id).rare.flex_basis, FlexBasis::Auto)
+        };
+        if h.is_some() && !in_column && !g.captions.is_empty() && self.st(id).layout.height == Dim::Auto {
             let mut under = 0.0;
             caption(CaptionSide::Bottom, &mut under, self);
             h = h.map(|h| (h - area_y - under).max(0.0));
@@ -493,13 +501,20 @@ impl Engine<'_> {
         for r in 0..heights.len() {
             heights[r] = heights[r].max(bases[r] + below[r]);
         }
+        // Rows that a cell begins in.
+        let mut begun = vec![false; heights.len()];
+        for c in &g.cells {
+            begun[c.row as usize] = true;
+        }
         for (c, l) in g.cells.iter().zip(&laid).filter(|(c, _)| c.rows > 1) {
+            let ends_begun = begun[(c.row + c.rows - 1) as usize];
             let rows = &mut heights[c.row as usize..(c.row + c.rows) as usize];
             let filled = rows.iter().sum::<f32>();
             let more = l.h - filled - gy * (c.rows - 1) as f32;
             match rows.last_mut() {
-                // Of rows without any height, the last one takes it all.
-                Some(last) if filled <= 0.0 => *last += more.max(0.0),
+                // Of rows without any height, the last one takes it all,
+                // unless nothing but spans is in it.
+                Some(last) if filled <= 0.0 && ends_begun => *last += more.max(0.0),
                 _ => grow(rows, more),
             }
         }
