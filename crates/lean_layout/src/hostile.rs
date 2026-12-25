@@ -807,3 +807,22 @@ fn many_containers_to_balance() {
     // Those with few items always are.
     assert_eq!(p.rect("few").x, 30.0);
 }
+
+/// Every element looks through the counters around it.
+#[test]
+fn many_elements_that_look_for_counters() {
+    let set: String = (0..5_000).map(|i| format!("c{i} ")).collect();
+    let html = |set: &str| {
+        format!(
+            "<style>p{{counter-increment:c0}}p::before{{content:counter(c0) ' '}}</style>\
+             <div style='counter-reset:{set}'>{}</div>",
+            "<p>x</p>".repeat(3_000)
+        )
+    };
+    // With few of them all count.
+    let p = page(&html("c0 c1 c2"));
+    assert!(p.out.tree.text.contains("3000 x"));
+    // Setting up so many is 25 million already, and there is less room in tests.
+    let p = page(&html(&set));
+    assert!(p.out.tree.text.ends_with("0 x") && !p.out.tree.text.contains("3000 x"));
+}
