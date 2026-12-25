@@ -65,6 +65,7 @@ mod script_host;
 mod stream;
 mod scripts;
 pub mod security;
+mod segments;
 pub mod session;
 mod shadow;
 mod stats;
