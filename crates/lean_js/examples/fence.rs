@@ -110,7 +110,9 @@ mod page {
 (deny default)
 (allow process-info* (target self))
 (allow signal (target self))
-(allow sysctl-read)
+(allow sysctl-read
+  (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat") (sysctl-name "hw.ncpu") (sysctl-name "hw.memsize")
+  (sysctl-name-prefix "hw.optional.arm."))
 (allow file-read*
   (literal "/") (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
   (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
